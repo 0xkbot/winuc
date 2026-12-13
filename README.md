@@ -8,6 +8,22 @@
 
 [构建部署与 Python 使用](ops.md) · [架构与模块设计](docs/README.md) · [协作规范](AGENTS.md)
 
+## 给 LLM 的使用提示词
+
+```text
+WinUc 是 UC 的扩展，增加了外部模块复用的能力。仿真算法中的 Windows API 调用自动交给真实 Windows / Wine 执行，返回样本代码后继续仿真。它直接使用 Windows 地址空间，guest 指针即真实指针，已有内存无需另行映射到 UC。
+
+from unicorn import WinUc, UC_MODE_32, UC_MODE_64
+uc = WinUc(UC_MODE_64, path=str(CONTENT_DIR / file_path))
+x86 使用 UC_MODE_32，Windows Python 与目标同位数。path 装载 EXE/DLL，省略时可运行脚本写入内存的代码。构造准备初始栈和返回地址，不执行样本；uc.win_info 提供实际基址 image_base、入口 entry、TLS callback 数组 tls_callbacks、初始栈 sp 和返回地址 return_address。
+
+按算法需要安排初始 TLS callbacks、DLL 入口及目标例程，按目标 ABI 设置参数。内存接口直接作用于 Windows：mem_map 分配，mem_protect 改权，mem_read/mem_write 读写；mem_map_ptr 和 MMIO 不支持。
+
+用 uc.emu_start(target, uc.win_info.return_address, timeout=timeout_us, count=0) 执行，target 为例程实际地址，其余分析操作沿用 UC。CODE/MEM hooks 和 count 只覆盖仿真执行；原生 API 阻塞期间，停止请求待控制返回后端后处理。未被用户 hook 消费的异常先交 Windows，公开实例最终未处理的异常返回 UC_ERR_EXCEPTION。
+
+重复分析时，context_restore 只恢复 CPU，不回滚真实内存、Windows 对象或原生调用帧；mem_unmap 只撤提交，地址保留至实例关闭，同一实例可重新提交；mem_regions 只列出样本受管范围。
+```
+
 ## 能力概览
 
 - **系统 API 与回调**：在同一真实线程上切换仿真执行与原生执行。普通 API、资源、调度、TLS/FLS 和异常分派使用 Windows 原有机制。
