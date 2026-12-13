@@ -1,0 +1,2865 @@
+diff --git a/bindings/python/unicorn/__init__.py b/bindings/python/unicorn/__init__.py
+index a93e12a..98c0199 100644
+--- a/bindings/python/unicorn/__init__.py
++++ b/bindings/python/unicorn/__init__.py
+@@ -2,3 +2,8 @@
+ from . import arm_const, arm64_const, mips_const, sparc_const, m68k_const, x86_const, riscv_const, s390x_const, tricore_const
+ from .unicorn_const import *
+ from .unicorn import Uc, ucsubclass, uc_version, uc_arch_supported, version_bind, debug, UcError, __version__
++import sys as _sys
++
++if _sys.version_info.major >= 3:
++    # Windows 原生后端的接管实例（docs/runtime.md#python-绑定）
++    from .unicorn import WinUc
+diff --git a/bindings/python/unicorn/unicorn_py3/__init__.py b/bindings/python/unicorn/unicorn_py3/__init__.py
+index e3ef4c3..dc0a99e 100644
+--- a/bindings/python/unicorn/unicorn_py3/__init__.py
++++ b/bindings/python/unicorn/unicorn_py3/__init__.py
+@@ -1,1 +1,2 @@
+ from .unicorn import *
++from .win import *
+diff --git a/bindings/python/unicorn/unicorn_py3/win.py b/bindings/python/unicorn/unicorn_py3/win.py
+new file mode 100644
+index 0000000..83ec463
+--- /dev/null
++++ b/bindings/python/unicorn/unicorn_py3/win.py
+@@ -0,0 +1,46 @@
++"""Windows initialization; all execution and analysis methods are inherited."""
++from __future__ import annotations
++import ctypes
++import os
++import weakref
++from unicorn import unicorn_const as uc
++from .unicorn import Uc, UcError, UcTupledStruct, uclib
++from .arch.intel import UcIntel
++from .arch.types import uc_engine, uc_err
++
++class uc_win_info(UcTupledStruct):
++    _fields_ = tuple((name, ctypes.c_uint64) for name in
++                    ('image_base', 'entry', 'tls_callbacks', 'sp', 'return_address'))
++
++class WinUc(UcIntel):
++    def __new__(cls, mode, path=None, base=0, cpu=None):
++        if not getattr(Uc, '_Uc__is_compliant')():
++            raise UcError(uc.UC_ERR_VERSION)
++        return object.__new__(cls)
++
++    def __init__(self, mode, path=None, base=0, cpu=None):
++        init = uclib.uc_win_init
++        init.restype = uc_err
++        init.argtypes = (ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_uint64,
++                         ctypes.POINTER(uc_engine), ctypes.POINTER(uc_win_info))
++        self._arch = uc.UC_ARCH_X86
++        self._mode = mode
++        self._uch = uc_engine()
++        self.win_info = uc_win_info()
++        status = init(mode, None if path is None else os.fspath(path), base,
++                      ctypes.byref(self._uch), ctypes.byref(self.win_info))
++        if status != uc.UC_ERR_OK:
++            self._uch = None
++            raise UcError(status)
++        self._Uc__finalizer = weakref.finalize(self, Uc.release_handle, self._uch)
++        self._callbacks = {}
++        self._mmio_callbacks = {}
++        self._hook_exception = None
++        if cpu is not None:
++            try:
++                self.ctl_set_cpu_model(cpu)
++            except BaseException:
++                self._Uc__finalizer()
++                raise
++
++__all__ = ['WinUc']
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 0be8bcf..407f8b0 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -269,8 +269,18 @@ static inline bool _hook_exists_bounded(struct list_item *cur, uint64_t addr)
+ typedef struct TargetPageBits TargetPageBits;
+ typedef struct TCGContext TCGContext;
+ 
++/* 集成补丁：后端（src/backend）直接使用的 Unicorn 内部函数。 */
++void uc_win_x86_attach(struct uc_struct *uc, uint64_t teb); /* 段基址（x64 GS / x86 FS）与 CPL 3 */
++struct runtime_cpu_state;
++/* 接管实例 CPU 状态整体读写：通用寄存器、PC、EFLAGS、x87/SSE（FXSAVE 映像）与 YMM 上半部（env 的 CONTEXT 导出/导入） */
++void uc_win_x86_cpuid(struct uc_struct *uc, unsigned leaf, unsigned sub, unsigned regs[4]);
++void uc_win_x86_state_get(struct uc_struct *uc, struct runtime_cpu_state *state);
++void uc_win_x86_state_set(struct uc_struct *uc, const struct runtime_cpu_state *state);
++
+ struct uc_struct {
+     uc_arch arch;
++    struct runtime_instance *win; // 接管实例的后端状态（src/backend/runtime/runtime.h）；普通实例为 NULL
++    bool win_exit;            // 后端请求退出内层执行（tcg_cpu_exec 消费）
+     uc_mode mode;
+     uc_err errnum; // qemu/cpu-exec.c
+     AddressSpace address_space_memory;
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+index b4ffc6b..89db8b2 100644
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -1449,6 +1449,17 @@ size_t uc_context_size(uc_engine *uc);
+ UNICORN_EXPORT
+ uc_err uc_context_free(uc_context *context);
+ 
++/* Windows 扩展的唯一公开入口；装载不执行样本。见 docs/runtime.md。 */
++typedef struct uc_win_info {
++    uint64_t image_base, entry, tls_callbacks;
++    uint64_t sp, return_address;
++} uc_win_info;
++/* path 为 NULL 时只初始化；mode 与宿主位数一致。CPU 保持 lazy 初始化，
++ * 调用方仍可在首次 CPU 操作前设置型号。info 归调用方，uc 以 uc_close 释放。 */
++UNICORN_EXPORT
++uc_err uc_win_init(uc_mode mode, const wchar_t *path, uint64_t base,
++                   uc_engine **uc, uc_win_info *info);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
+index 77168f3..2ca33de 100644
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -27,7 +27,60 @@
+ #include "exec/tb-hash.h"
+ #include "exec/tb-lookup.h"
+ #include "sysemu/cpus.h"
++#include "translate-all.h"
+ #include "uc_priv.h"
++#include "backend/runtime/runtime.h"
++
++/* 块覆盖页的内容及执行资格按进程代次消费；失效同时解除已有直链。 */
++bool win_tb_stale(CPUState *cpu, TranslationBlock *tb)
++{
++    struct uc_struct *uc = cpu->uc;
++    if (tb_cflags(tb) & CF_INVALID) {
++        return true;
++    }
++    int i;
++    for (i = 0; i < 2; i++) {
++        tb_page_addr_t page = tb->page_addr[i];
++        if (page != -1) {
++            page &= TARGET_PAGE_MASK;
++            if (runtime_code_changed(uc->win, page)) {
++                tb_invalidate_phys_range(uc, page, page + TARGET_PAGE_SIZE);
++                /* Invalidation can release this TB's code-page records. */
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++unsigned uc_win_tb_flush_count(uc_engine *uc)
++{
++    return uc->tcg_ctx->tb_ctx.tb_flush_count;
++}
++
++/* A whole flush removes the TB index; only the unchanged generation permits
++ * looking up this callback's still-active JIT caller. */
++void uc_win_hook_return(uc_engine *uc, uintptr_t jit_return,
++                        unsigned flush_count, bool counted)
++{
++    if (uc->stop_request || uc->win_exit || uc->invalid_error != UC_ERR_OK || uc->quit_request) {
++        return;
++    }
++    bool stale = flush_count != uc->tcg_ctx->tb_ctx.tb_flush_count;
++    if (!stale) {
++        TranslationBlock *tb = tcg_tb_lookup(uc->tcg_ctx, jit_return - GETPC_ADJ);
++        stale = win_tb_stale(uc->cpu, tb);
++    }
++    if (stale) {
++        /* The current instruction has not completed. BLOCK callbacks precede
++         * counting; CODE and pre-commit memory callbacks have already counted. */
++        if (counted && uc->count_hook != 0) {
++            uc->emu_counter--;
++        }
++        uc->quit_request = true;
++        cpu_exit(uc->cpu);
++    }
++}
+ 
+ /* -icount align implementation. */
+ 
+@@ -112,7 +165,7 @@ static void cpu_exec_nocache(CPUState *cpu, int max_cycles,
+                              TranslationBlock *orig_tb, bool ignore_icount)
+ {
+     TranslationBlock *tb;
+-    uint32_t cflags = curr_cflags() | CF_NOCACHE;
++    uint32_t cflags = curr_cflags(cpu->uc->win != NULL) | CF_NOCACHE;
+ 
+     if (ignore_icount) {
+         cflags &= ~CF_USE_ICOUNT;
+@@ -354,6 +407,20 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+                 break;
+             }
+         }
++#if defined(TARGET_X86_64)
++        if (!catched && uc->win) {
++            /* 接管实例：后端记录原始信息（docs/exception.md#真机重放）；DELIVER 层完全退出由后端投递，STOP 层沿原语义停止 */
++            CPUX86State *xenv = cpu->env_ptr;
++            uint32_t info = xenv->win_insn_info;
++            xenv->win_insn_info = 0;
++            if (runtime_cpu_exception(uc, cpu->exception_index, false, xenv->eip, info)) {
++                cpu->exception_index = -1;
++                uc->win_exit = true;
++                *ret = EXCP_HLT;
++                return true;
++            }
++        }
++#endif
+         if (!catched) {
+             uc->invalid_error = UC_ERR_INSN_INVALID;
+             // we want to stop emulation
+@@ -380,10 +447,16 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+     } else {
+ #if defined(TARGET_X86_64)
+         CPUArchState *env = cpu->env_ptr;
++        target_ulong win_start = env->eip; /* 集成补丁：软件中断改写 EIP 前的指令起点（docs/exception.md#真机重放） */
+         if (env->exception_is_int) {
+             // point EIP to the next instruction after INT
+             env->eip = env->exception_next_eip;
+         }
++        if (uc->win) {
++            /* 接管实例：本次异常由 hook 或后端消费，不再作为下一次异常的嵌套前序（原实现只在 do_interrupt
++             * 中清除，Unicorn 不调用它，第二次 #DE / #GP 会被 check_exception 升级为 #DF） */
++            env->old_exception = -1;
++        }
+ #endif
+ #if defined(TARGET_MIPS) || defined(TARGET_MIPS64)
+         // Unicorn: Imported from https://github.com/unicorn-engine/unicorn/pull/1098
+@@ -412,6 +485,19 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+             JIT_CALLBACK_GUARD(((uc_cb_hookintr_t)hook->callback)(uc, cpu->exception_index, hook->user_data));
+             catched = true;
+         }
++#if defined(TARGET_X86_64)
++        if (!catched && uc->win) {
++            /* 接管实例：后端记录原始信息，x86 int 2eh 进入 syscall 门；DELIVER 层完全退出由后端投递，STOP 层沿原语义停止 */
++            uint32_t info = env->win_insn_info;
++            env->win_insn_info = 0;
++            if (runtime_cpu_exception(uc, cpu->exception_index, env->exception_is_int, win_start, info)) {
++                cpu->exception_index = -1;
++                uc->win_exit = true;
++                *ret = EXCP_HLT;
++                return true;
++            }
++        }
++#endif
+         // Unicorn: If un-catched interrupt, stop executions.
+         if (!catched) {
+             // printf("AAAAAAAAAAAA\n"); qq
+@@ -605,7 +691,7 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
+                have CF_INVALID set, -1 is a convenient invalid value that
+                does not require tcg headers for cpu_common_reset.  */
+             if (cflags == -1) {
+-                cflags = curr_cflags();
++                cflags = curr_cflags(cpu->uc->win != NULL);
+             } else {
+                 cpu->cflags_next_tb = -1;
+             }
+diff --git a/qemu/accel/tcg/tcg-runtime.c b/qemu/accel/tcg/tcg-runtime.c
+index 777287a..6e17e97 100644
+--- a/qemu/accel/tcg/tcg-runtime.c
++++ b/qemu/accel/tcg/tcg-runtime.c
+@@ -153,7 +153,7 @@ void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+     uint32_t flags;
+     struct uc_struct *uc = (struct uc_struct *)cpu->uc;
+ 
+-    tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, curr_cflags());
++    tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, curr_cflags(cpu->uc->win != NULL));
+     if (tb == NULL) {
+         return uc->tcg_ctx->code_gen_epilogue;
+     }
+diff --git a/qemu/accel/tcg/tcg-runtime.h b/qemu/accel/tcg/tcg-runtime.h
+index 8ba10e1..4737a93 100644
+--- a/qemu/accel/tcg/tcg-runtime.h
++++ b/qemu/accel/tcg/tcg-runtime.h
+@@ -28,51 +28,51 @@ DEF_HELPER_FLAGS_1(lookup_tb_ptr, TCG_CALL_NO_WG_SE, ptr, env)
+ 
+ DEF_HELPER_FLAGS_1(exit_atomic, TCG_CALL_NO_WG, noreturn, env)
+ 
+-DEF_HELPER_FLAGS_5(atomic_cmpxchgb, TCG_CALL_NO_WG,
++DEF_HELPER_FLAGS_5(atomic_cmpxchgb, 0,
+                    i32, env, tl, i32, i32, i32)
+-DEF_HELPER_FLAGS_5(atomic_cmpxchgw_be, TCG_CALL_NO_WG,
++DEF_HELPER_FLAGS_5(atomic_cmpxchgw_be, 0,
+                    i32, env, tl, i32, i32, i32)
+-DEF_HELPER_FLAGS_5(atomic_cmpxchgw_le, TCG_CALL_NO_WG,
++DEF_HELPER_FLAGS_5(atomic_cmpxchgw_le, 0,
+                    i32, env, tl, i32, i32, i32)
+-DEF_HELPER_FLAGS_5(atomic_cmpxchgl_be, TCG_CALL_NO_WG,
++DEF_HELPER_FLAGS_5(atomic_cmpxchgl_be, 0,
+                    i32, env, tl, i32, i32, i32)
+-DEF_HELPER_FLAGS_5(atomic_cmpxchgl_le, TCG_CALL_NO_WG,
++DEF_HELPER_FLAGS_5(atomic_cmpxchgl_le, 0,
+                    i32, env, tl, i32, i32, i32)
+-#ifdef CONFIG_ATOMIC64
+-DEF_HELPER_FLAGS_5(atomic_cmpxchgq_be, TCG_CALL_NO_WG,
++#if defined(CONFIG_ATOMIC64) || defined(CONFIG_WIN32)
++DEF_HELPER_FLAGS_5(atomic_cmpxchgq_be, 0,
+                    i64, env, tl, i64, i64, i32)
+-DEF_HELPER_FLAGS_5(atomic_cmpxchgq_le, TCG_CALL_NO_WG,
++DEF_HELPER_FLAGS_5(atomic_cmpxchgq_le, 0,
+                    i64, env, tl, i64, i64, i32)
+ #endif
+ 
+-#ifdef CONFIG_ATOMIC64
++#if defined(CONFIG_ATOMIC64) || defined(CONFIG_WIN32)
+ #define GEN_ATOMIC_HELPERS(NAME)                                  \
+     DEF_HELPER_FLAGS_4(glue(glue(atomic_, NAME), b),              \
+-                       TCG_CALL_NO_WG, i32, env, tl, i32, i32)    \
++                       0, i32, env, tl, i32, i32)    \
+     DEF_HELPER_FLAGS_4(glue(glue(atomic_, NAME), w_le),           \
+-                       TCG_CALL_NO_WG, i32, env, tl, i32, i32)    \
++                       0, i32, env, tl, i32, i32)    \
+     DEF_HELPER_FLAGS_4(glue(glue(atomic_, NAME), w_be),           \
+-                       TCG_CALL_NO_WG, i32, env, tl, i32, i32)    \
++                       0, i32, env, tl, i32, i32)    \
+     DEF_HELPER_FLAGS_4(glue(glue(atomic_, NAME), l_le),           \
+-                       TCG_CALL_NO_WG, i32, env, tl, i32, i32)    \
++                       0, i32, env, tl, i32, i32)    \
+     DEF_HELPER_FLAGS_4(glue(glue(atomic_, NAME), l_be),           \
+-                       TCG_CALL_NO_WG, i32, env, tl, i32, i32)    \
++                       0, i32, env, tl, i32, i32)    \
+     DEF_HELPER_FLAGS_4(glue(glue(atomic_, NAME), q_le),           \
+-                       TCG_CALL_NO_WG, i64, env, tl, i64, i32)    \
++                       0, i64, env, tl, i64, i32)    \
+     DEF_HELPER_FLAGS_4(glue(glue(atomic_, NAME), q_be),           \
+-                       TCG_CALL_NO_WG, i64, env, tl, i64, i32)
++                       0, i64, env, tl, i64, i32)
+ #else
+ #define GEN_ATOMIC_HELPERS(NAME)                                  \
+     DEF_HELPER_FLAGS_4(glue(glue(atomic_, NAME), b),              \
+-                       TCG_CALL_NO_WG, i32, env, tl, i32, i32)    \
++                       0, i32, env, tl, i32, i32)    \
+     DEF_HELPER_FLAGS_4(glue(glue(atomic_, NAME), w_le),           \
+-                       TCG_CALL_NO_WG, i32, env, tl, i32, i32)    \
++                       0, i32, env, tl, i32, i32)    \
+     DEF_HELPER_FLAGS_4(glue(glue(atomic_, NAME), w_be),           \
+-                       TCG_CALL_NO_WG, i32, env, tl, i32, i32)    \
++                       0, i32, env, tl, i32, i32)    \
+     DEF_HELPER_FLAGS_4(glue(glue(atomic_, NAME), l_le),           \
+-                       TCG_CALL_NO_WG, i32, env, tl, i32, i32)    \
++                       0, i32, env, tl, i32, i32)    \
+     DEF_HELPER_FLAGS_4(glue(glue(atomic_, NAME), l_be),           \
+-                       TCG_CALL_NO_WG, i32, env, tl, i32, i32)
++                       0, i32, env, tl, i32, i32)
+ #endif /* CONFIG_ATOMIC64 */
+ 
+ GEN_ATOMIC_HELPERS(fetch_add)
+diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
+index 17ceb19..cc19167 100644
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -1031,7 +1031,7 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
+     uint32_t cflags = cpu->cflags_next_tb;
+ 
+     if (cflags == -1) {
+-        cflags = curr_cflags();
++        cflags = curr_cflags(cpu->uc->win != NULL);
+     }
+ 
+     cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
+@@ -1819,7 +1819,12 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
+     if (current_tb_modified) {
+         page_collection_unlock(pages);
+         /* Force execution of one insn next time.  */
+-        cpu->cflags_next_tb = 1 | curr_cflags();
++        cpu->cflags_next_tb = 1 | curr_cflags(cpu->uc->win != NULL);
++        if (uc->win && uc->count_hook != 0) {
++            /* This write has not committed. Its single-instruction retry
++             * must consume the CODE count already charged to this attempt. */
++            uc->emu_counter--;
++        }
+         mmap_unlock();
+         cpu_loop_exit_noexc(cpu);
+     }
+@@ -1997,7 +2002,7 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
+ #endif
+ 
+     /* Generate a new TB executing the I/O insn.  */
+-    cpu->cflags_next_tb = curr_cflags() | CF_LAST_IO | n;
++    cpu->cflags_next_tb = curr_cflags(cpu->uc->win != NULL) | CF_LAST_IO | n;
+ 
+     if (tb_cflags(tb) & CF_NOCACHE) {
+         if (tb->orig_tb) {
+diff --git a/qemu/fpu/softfloat.c b/qemu/fpu/softfloat.c
+index 0e7938d..f7a8e6d 100644
+--- a/qemu/fpu/softfloat.c
++++ b/qemu/fpu/softfloat.c
+@@ -684,6 +684,9 @@ static FloatParts sf_canonicalize(FloatParts part, const FloatFmt *parm,
+             part.cls = float_class_zero;
+             part.frac = 0;
+         } else {
++            if (status->x86_denormal_operand) {
++                float_raise(float_flag_input_denormal, status);
++            }
+             int shift = clz64(part.frac) - 1;
+             part.cls = float_class_normal;
+             part.exp = parm->frac_shift - parm->exp_bias - shift + 1;
+@@ -3389,9 +3392,9 @@ float16 float16_squash_input_denormal(float16 a, float_status *status)
+ 
+ float32 float32_squash_input_denormal(float32 a, float_status *status)
+ {
+-    if (status->flush_inputs_to_zero) {
++    if (status->flush_inputs_to_zero || status->x86_denormal_operand) {
+         FloatParts p = float32_unpack_raw(a);
+-        if (parts_squash_denormal(p, status)) {
++        if (parts_squash_denormal(p, status) && status->flush_inputs_to_zero) {
+             return float32_set_sign(float32_zero, p.sign);
+         }
+     }
+@@ -3400,9 +3403,9 @@ float32 float32_squash_input_denormal(float32 a, float_status *status)
+ 
+ float64 float64_squash_input_denormal(float64 a, float_status *status)
+ {
+-    if (status->flush_inputs_to_zero) {
++    if (status->flush_inputs_to_zero || status->x86_denormal_operand) {
+         FloatParts p = float64_unpack_raw(a);
+-        if (parts_squash_denormal(p, status)) {
++        if (parts_squash_denormal(p, status) && status->flush_inputs_to_zero) {
+             return float64_set_sign(float64_zero, p.sign);
+         }
+     }
+diff --git a/qemu/include/exec/exec-all.h b/qemu/include/exec/exec-all.h
+index 68c6567..0bf53ad 100644
+--- a/qemu/include/exec/exec-all.h
++++ b/qemu/include/exec/exec-all.h
+@@ -375,9 +375,9 @@ static inline uint32_t tb_cflags(const TranslationBlock *tb)
+ }
+ 
+ /* current cflags for hashing/comparison */
+-static inline uint32_t curr_cflags(void)
++static inline uint32_t curr_cflags(bool managed)
+ {
+-    return 0;
++    return managed ? CF_PARALLEL : 0;
+ }
+ 
+ /* TranslationBlock invalidate API */
+diff --git a/qemu/include/exec/tb-lookup.h b/qemu/include/exec/tb-lookup.h
+index 685217d..344c79a 100644
+--- a/qemu/include/exec/tb-lookup.h
++++ b/qemu/include/exec/tb-lookup.h
+@@ -16,6 +16,9 @@
+ #include "exec/exec-all.h"
+ #include "exec/tb-hash.h"
+ 
++/* 接管实例：块已失效，或覆盖页的内容/执行资格变化时失效并返回 true。 */
++bool win_tb_stale(CPUState *cpu, TranslationBlock *tb);
++
+ /* Might cause an exception, so have a longjmp destination ready */
+ static inline TranslationBlock *
+ tb_lookup__cpu_state(CPUState *cpu, target_ulong *pc, target_ulong *cs_base,
+@@ -38,12 +41,18 @@ tb_lookup__cpu_state(CPUState *cpu, target_ulong *pc, target_ulong *cs_base,
+                tb->flags == *flags &&
+                tb->trace_vcpu_dstate == *cpu->trace_dstate &&
+                (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cf_mask)) {
++        if (env->uc->win && win_tb_stale(cpu, tb)) {
++            return NULL;
++        }
+         return tb;
+     }
+     tb = tb_htable_lookup(cpu, *pc, *cs_base, *flags, cf_mask);
+     if (tb == NULL) {
+         return NULL;
+     }
++    if (env->uc->win && win_tb_stale(cpu, tb)) {
++        return NULL;
++    }
+     cpu->tb_jmp_cache[hash] = tb;
+     return tb;
+ }
+diff --git a/qemu/include/fpu/softfloat-types.h b/qemu/include/fpu/softfloat-types.h
+index 565dced..851c3ea 100644
+--- a/qemu/include/fpu/softfloat-types.h
++++ b/qemu/include/fpu/softfloat-types.h
+@@ -174,6 +174,8 @@ typedef struct float_status {
+     flag flush_to_zero;
+     /* should denormalised inputs go to zero and set the input_denormal flag? */
+     flag flush_inputs_to_zero;
++    /* Managed x86 status: report non-flushed denormal operands. */
++    flag x86_denormal_operand;
+     flag default_nan_mode;
+     /* not always used -- see snan_bit_is_one() in softfloat-specialize.h */
+     flag snan_bit_is_one;
+diff --git a/qemu/include/sysemu/os-win32.h b/qemu/include/sysemu/os-win32.h
+index d77d0fb..3fb1d26 100644
+--- a/qemu/include/sysemu/os-win32.h
++++ b/qemu/include/sysemu/os-win32.h
+@@ -31,33 +31,42 @@
+ #include <winnt.h> // For vectorized handler
+ #include <ws2tcpip.h>
+ 
+-#if defined(_WIN64)
++/* QEMU uses sigsetjmp()/siglongjmp() as the portable way to specify
++ * "longjmp and don't touch the signal masks". Since we know that the
++ * savemask parameter will always be zero we can safely define these
++ * in terms of setjmp/longjmp on Win32.
++ */
++#define sigjmp_buf jmp_buf
++
++#if defined(_WIN64) && defined(_MSC_VER)   // MSVC / clang-cl x64
++/* The CRT longjmp (vcruntime140, ntdll, msvcrt, ucrtbase) fast-fails on a
++ * jump buffer with Frame == 0 when CFG is enforced in the process, and with
++ * Frame != 0 it unwinds through generated code that has no unwind info.
++ * uc_setjmp / uc_longjmp (qemu/util/setjmp-wrapper-win32.asm) save and restore
++ * the non-volatile state without the CRT and without unwinding; the global
++ * setjmp / longjmp are left untouched. */
++#if defined(__clang__)
++__attribute__((returns_twice))
++#endif
++int uc_setjmp(jmp_buf env);
++__declspec(noreturn) void uc_longjmp(jmp_buf env, int val);
++#define sigsetjmp(env, savemask) uc_setjmp(env)
++#define siglongjmp(env, val) uc_longjmp(env, val)
++
++#else
++
++#if defined(_WIN64)   // MingW
+ /* On w64, setjmp is implemented by _setjmp which needs a second parameter.
+  * If this parameter is NULL, longjump does no stack unwinding.
+  * That is what we need for QEMU. Passing the value of register rsp (default)
+  * lets longjmp try a stack unwinding which will crash with generated code. */
+-#if defined(_MSC_VER)   // MSVC
+-// See qemu/include/utils/setjmp-wrapper-win32.asm for details.
+-extern int _setjmp_wrapper(jmp_buf);
+-#undef setjmp
+-#define setjmp(env) _setjmp_wrapper(env)
+-
+-#else // MingW
+-
+ #undef setjmp
+ #define setjmp(env) _setjmp(env, NULL)
+ #endif
+ 
+-#endif
+-
+-/* QEMU uses sigsetjmp()/siglongjmp() as the portable way to specify
+- * "longjmp and don't touch the signal masks". Since we know that the
+- * savemask parameter will always be zero we can safely define these
+- * in terms of setjmp/longjmp on Win32.
+- */
+-#define sigjmp_buf jmp_buf
+ #define sigsetjmp(env, savemask) setjmp(env)
+ #define siglongjmp(env, val) longjmp(env, val)
++#endif
+ 
+ int getpagesize(void);
+ 
+diff --git a/qemu/include/tcg/tcg-op.h b/qemu/include/tcg/tcg-op.h
+index 93026d1..208218c 100644
+--- a/qemu/include/tcg/tcg-op.h
++++ b/qemu/include/tcg/tcg-op.h
+@@ -47,7 +47,7 @@ static inline void gen_uc_tracecode(TCGContext *tcg_ctx, int32_t size, int32_t t
+     };
+ 
+     const int hook_type = type & UC_HOOK_IDX_MASK;
+-    if (puc->hooks_count[hook_type] == 1 && !(type & UC_HOOK_FLAG_NO_STOP)) {
++    if (!puc->win && puc->hooks_count[hook_type] == 1 && !(type & UC_HOOK_FLAG_NO_STOP)) {
+         cur = puc->hook[hook_type].head;
+         
+         while (cur) {
+diff --git a/qemu/include/tcg/tcg.h b/qemu/include/tcg/tcg.h
+index bbeb4b9..daba512 100644
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -1488,7 +1488,7 @@ TYPE helper_atomic_ ## NAME ## SUFFIX ## _mmu         \
+     (CPUArchState *env, target_ulong addr, TYPE val,  \
+      TCGMemOpIdx oi, uintptr_t retaddr);
+ 
+-#ifdef CONFIG_ATOMIC64
++#if defined(CONFIG_ATOMIC64) || defined(CONFIG_WIN32)
+ #define GEN_ATOMIC_HELPER_ALL(NAME)          \
+     GEN_ATOMIC_HELPER(NAME, uint32_t, b)     \
+     GEN_ATOMIC_HELPER(NAME, uint32_t, w_le)  \
+diff --git a/qemu/softmmu/cpus.c b/qemu/softmmu/cpus.c
+index afb8bbe..500b278 100644
+--- a/qemu/softmmu/cpus.c
++++ b/qemu/softmmu/cpus.c
+@@ -30,6 +30,7 @@
+ #include "accel/tcg/translate-all.h"
+ 
+ #include "uc_priv.h"
++#include "backend/runtime/runtime.h"
+ 
+ 
+ int64_t cpu_icount_to_ns(int64_t icount)
+@@ -97,7 +98,8 @@ static int tcg_cpu_exec(struct uc_struct *uc)
+             r = cpu_exec(uc, cpu);
+ 
+             // quit current TB but continue emulating?
+-            if (uc->quit_request && !uc->stop_request) {
++            if (uc->quit_request && !uc->stop_request &&
++                (!uc->win || (!uc->win_exit && uc->invalid_error == UC_ERR_OK))) {
+                 // reset stop_request
+                 uc->stop_request = false;
+ 
+@@ -106,12 +108,24 @@ static int tcg_cpu_exec(struct uc_struct *uc)
+                 cpu->exit_request = 0;
+                 cpu->exception_index = -1;
+                 cpu_resume(cpu);
++                if (uc->win) {
++                    /* Retranslation stays in this public execution scope. The
++                     * explicit PC write has now completed its exit handoff. */
++                    uc->skip_sync_pc_on_exit = false;
++                    continue;
++                }
+             } else if (uc->stop_request) {
+                 //printf(">>> got STOP request!!!\n");
+                 finish = true;
+                 break;
+             }
+ 
++            // 接管实例：后端请求退出内层执行（原生目标、故障输入）
++            if (uc->win_exit) {
++                finish = true;
++                break;
++            }
++
+             // save invalid memory access error & quit
+             if (uc->invalid_error) {
+                 // printf(">>> invalid memory accessed, STOP = %u!!!\n", env->invalid_error);
+@@ -119,6 +133,13 @@ static int tcg_cpu_exec(struct uc_struct *uc)
+                 break;
+             }
+ 
++            // 接管实例：TCG 缓冲区耗尽或已退休指令的缓存退出返回后端执行边界
++            if (uc->win && r == EXCP_INTERRUPT) {
++                runtime_exit_request(uc);
++                finish = true;
++                break;
++            }
++
+             // printf(">>> stop with r = %x, HLT=%x\n", r, EXCP_HLT);
+             if (r == EXCP_DEBUG) {
+                 cpu_handle_guest_debug(cpu);
+@@ -207,7 +228,10 @@ void resume_all_vcpus(struct uc_struct* uc)
+ {
+     CPUState *cpu = uc->cpu;
+     cpu->halted = 0;
+-    cpu->exit_request = 0;
++    // 接管实例保留原生交接期间实际到达的退出请求，返回仿真时先消费停止或缓存退出。
++    if (!uc->win) {
++        cpu->exit_request = 0;
++    }
+     cpu->exception_index = -1;
+     cpu_resume(cpu);
+     /* static void qemu_tcg_cpu_loop(struct uc_struct *uc) */
+diff --git a/qemu/target/i386/cpu.h b/qemu/target/i386/cpu.h
+index 10d93b8..47b453e 100644
+--- a/qemu/target/i386/cpu.h
++++ b/qemu/target/i386/cpu.h
+@@ -998,6 +998,7 @@ typedef uint64_t FeatureWordArray[FEATURE_WORDS];
+ #define EXCP10_COPR	16
+ #define EXCP11_ALGN	17
+ #define EXCP12_MCHK	18
++#define EXCP13_XM       19
+ 
+ #define EXCP_VMEXIT     0x100 /* only for system emulation */
+ #define EXCP_SYSCALL    0x101 /* only for user emulation */
+@@ -1203,7 +1204,8 @@ typedef struct {
+ #define MAX_FIXED_COUNTERS 3
+ #define MAX_GP_COUNTERS    (MSR_IA32_PERF_STATUS - MSR_P6_EVNTSEL0)
+ 
+-#define TARGET_INSN_START_EXTRA_WORDS 1
++/* 集成补丁：第 2 附加字为接管实例的指令信息（RUNTIME_INSN_*，后端 env.h；docs/exception.md#真机重放）。 */
++#define TARGET_INSN_START_EXTRA_WORDS 2
+ 
+ #define NB_OPMASK_REGS 8
+ 
+@@ -1506,6 +1508,10 @@ typedef struct CPUX86State {
+         struct CPUWatchpoint *cpu_watchpoint[4];
+     }; /* break/watchpoints for dr[0..3] */
+     int old_exception;  /* exception in flight */
++    /* 集成补丁：接管实例最近一次异常所属指令的信息；低 8 位为 x64 RIP 相对 disp32 的指令内偏移（无为 0），
++     * RUNTIME_INSN_VEX 为被 VEX 闸门拒绝（RUNTIME_INSN_* 见后端 env.h）。翻译期异常由生成代码写入，运行期异常由 restore_state_to_opc 写入，
++     * cpu_handle_exception 交后端后清零；非异常的现场恢复也会写入，后端只对需要的形式取用。 */
++    uint32_t win_insn_info;
+ 
+     uint64_t vm_vmcb;
+     uint64_t tsc_offset;
+diff --git a/qemu/target/i386/fpu_helper.c b/qemu/target/i386/fpu_helper.c
+index b3f5370..9a3000e 100644
+--- a/qemu/target/i386/fpu_helper.c
++++ b/qemu/target/i386/fpu_helper.c
+@@ -133,6 +133,19 @@ static inline floatx80 double_to_floatx80(CPUX86State *env, double a)
+     return float64_to_floatx80(u.f64, &env->fp_status);
+ }
+ 
++static unsigned win_float_flags(float_status *status)
++{
++    unsigned flags = get_float_exception_flags(status);
++    unsigned x86 = flags & (float_flag_invalid | float_flag_divbyzero |
++                            float_flag_overflow | float_flag_underflow |
++                            float_flag_inexact);
++    if (flags & float_flag_input_denormal) {
++        x86 |= 2;
++    }
++    return x86;
++}
++
++
+ static void fpu_set_exception(CPUX86State *env, int mask)
+ {
+     env->fpus |= mask;
+@@ -141,8 +154,30 @@ static void fpu_set_exception(CPUX86State *env, int mask)
+     }
+ }
+ 
++static void win_x87_begin(CPUX86State *env)
++{
++    if (env->uc->win) {
++        set_float_exception_flags(0, &env->fp_status);
++    }
++}
++
++static bool win_x87_exception(CPUX86State *env)
++{
++    if (env->uc->win) {
++        fpu_set_exception(env, win_float_flags(&env->fp_status));
++        return (env->fpus & FPUS_SE) != 0;
++    }
++    return false;
++}
++
+ static inline floatx80 helper_fdiv(CPUX86State *env, floatx80 a, floatx80 b)
+ {
++    if (env->uc->win) {
++        set_float_exception_flags(0, &env->fp_status);
++        floatx80 result = floatx80_div(a, b, &env->fp_status);
++        fpu_set_exception(env, win_float_flags(&env->fp_status));
++        return result;
++    }
+     if (floatx80_is_zero(b)) {
+         fpu_set_exception(env, FPUS_ZE);
+     }
+@@ -343,7 +378,9 @@ void helper_fpush(CPUX86State *env)
+ 
+ void helper_fpop(CPUX86State *env)
+ {
+-    fpop(env);
++    if (!env->uc->win || !(env->fpus & FPUS_SE)) {
++        fpop(env);
++    }
+ }
+ 
+ void helper_fdecstp(CPUX86State *env)
+@@ -402,7 +439,11 @@ void helper_fcom_ST0_FT0(CPUX86State *env)
+ {
+     int ret;
+ 
++    win_x87_begin(env);
+     ret = floatx80_compare(ST0, FT0, &env->fp_status);
++    if (win_x87_exception(env)) {
++        return;
++    }
+     env->fpus = (env->fpus & ~0x4500) | fcom_ccval[ret + 1];
+ }
+ 
+@@ -410,7 +451,11 @@ void helper_fucom_ST0_FT0(CPUX86State *env)
+ {
+     int ret;
+ 
++    win_x87_begin(env);
+     ret = floatx80_compare_quiet(ST0, FT0, &env->fp_status);
++    if (win_x87_exception(env)) {
++        return;
++    }
+     env->fpus = (env->fpus & ~0x4500) | fcom_ccval[ret + 1];
+ }
+ 
+@@ -421,7 +466,11 @@ void helper_fcomi_ST0_FT0(CPUX86State *env)
+     int eflags;
+     int ret;
+ 
++    win_x87_begin(env);
+     ret = floatx80_compare(ST0, FT0, &env->fp_status);
++    if (win_x87_exception(env)) {
++        return;
++    }
+     eflags = cpu_cc_compute_all(env, CC_OP);
+     eflags = (eflags & ~(CC_Z | CC_P | CC_C)) | fcomi_ccval[ret + 1];
+     CC_SRC = eflags;
+@@ -432,7 +481,11 @@ void helper_fucomi_ST0_FT0(CPUX86State *env)
+     int eflags;
+     int ret;
+ 
++    win_x87_begin(env);
+     ret = floatx80_compare_quiet(ST0, FT0, &env->fp_status);
++    if (win_x87_exception(env)) {
++        return;
++    }
+     eflags = cpu_cc_compute_all(env, CC_OP);
+     eflags = (eflags & ~(CC_Z | CC_P | CC_C)) | fcomi_ccval[ret + 1];
+     CC_SRC = eflags;
+@@ -440,54 +493,94 @@ void helper_fucomi_ST0_FT0(CPUX86State *env)
+ 
+ void helper_fadd_ST0_FT0(CPUX86State *env)
+ {
+-    ST0 = floatx80_add(ST0, FT0, &env->fp_status);
++    win_x87_begin(env);
++    floatx80 result = floatx80_add(ST0, FT0, &env->fp_status);
++    if (!win_x87_exception(env)) {
++        ST0 = result;
++    }
+ }
+ 
+ void helper_fmul_ST0_FT0(CPUX86State *env)
+ {
+-    ST0 = floatx80_mul(ST0, FT0, &env->fp_status);
++    win_x87_begin(env);
++    floatx80 result = floatx80_mul(ST0, FT0, &env->fp_status);
++    if (!win_x87_exception(env)) {
++        ST0 = result;
++    }
+ }
+ 
+ void helper_fsub_ST0_FT0(CPUX86State *env)
+ {
+-    ST0 = floatx80_sub(ST0, FT0, &env->fp_status);
++    win_x87_begin(env);
++    floatx80 result = floatx80_sub(ST0, FT0, &env->fp_status);
++    if (!win_x87_exception(env)) {
++        ST0 = result;
++    }
+ }
+ 
+ void helper_fsubr_ST0_FT0(CPUX86State *env)
+ {
+-    ST0 = floatx80_sub(FT0, ST0, &env->fp_status);
++    win_x87_begin(env);
++    floatx80 result = floatx80_sub(FT0, ST0, &env->fp_status);
++    if (!win_x87_exception(env)) {
++        ST0 = result;
++    }
+ }
+ 
+ void helper_fdiv_ST0_FT0(CPUX86State *env)
+ {
++    floatx80 original = ST0;
+     ST0 = helper_fdiv(env, ST0, FT0);
++    if (env->uc->win && (env->fpus & FPUS_SE)) {
++        ST0 = original;
++    }
+ }
+ 
+ void helper_fdivr_ST0_FT0(CPUX86State *env)
+ {
++    floatx80 original = ST0;
+     ST0 = helper_fdiv(env, FT0, ST0);
++    if (env->uc->win && (env->fpus & FPUS_SE)) {
++        ST0 = original;
++    }
+ }
+ 
+ /* fp operations between STN and ST0 */
+ 
+ void helper_fadd_STN_ST0(CPUX86State *env, int st_index)
+ {
+-    ST(st_index) = floatx80_add(ST(st_index), ST0, &env->fp_status);
++    win_x87_begin(env);
++    floatx80 result = floatx80_add(ST(st_index), ST0, &env->fp_status);
++    if (!win_x87_exception(env)) {
++        ST(st_index) = result;
++    }
+ }
+ 
+ void helper_fmul_STN_ST0(CPUX86State *env, int st_index)
+ {
+-    ST(st_index) = floatx80_mul(ST(st_index), ST0, &env->fp_status);
++    win_x87_begin(env);
++    floatx80 result = floatx80_mul(ST(st_index), ST0, &env->fp_status);
++    if (!win_x87_exception(env)) {
++        ST(st_index) = result;
++    }
+ }
+ 
+ void helper_fsub_STN_ST0(CPUX86State *env, int st_index)
+ {
+-    ST(st_index) = floatx80_sub(ST(st_index), ST0, &env->fp_status);
++    win_x87_begin(env);
++    floatx80 result = floatx80_sub(ST(st_index), ST0, &env->fp_status);
++    if (!win_x87_exception(env)) {
++        ST(st_index) = result;
++    }
+ }
+ 
+ void helper_fsubr_STN_ST0(CPUX86State *env, int st_index)
+ {
+-    ST(st_index) = floatx80_sub(ST0, ST(st_index), &env->fp_status);
++    win_x87_begin(env);
++    floatx80 result = floatx80_sub(ST0, ST(st_index), &env->fp_status);
++    if (!win_x87_exception(env)) {
++        ST(st_index) = result;
++    }
+ }
+ 
+ void helper_fdiv_STN_ST0(CPUX86State *env, int st_index)
+@@ -495,7 +588,11 @@ void helper_fdiv_STN_ST0(CPUX86State *env, int st_index)
+     floatx80 *p;
+ 
+     p = &ST(st_index);
++    floatx80 original = *p;
+     *p = helper_fdiv(env, *p, ST0);
++    if (env->uc->win && (env->fpus & FPUS_SE)) {
++        *p = original;
++    }
+ }
+ 
+ void helper_fdivr_STN_ST0(CPUX86State *env, int st_index)
+@@ -503,7 +600,11 @@ void helper_fdivr_STN_ST0(CPUX86State *env, int st_index)
+     floatx80 *p;
+ 
+     p = &ST(st_index);
++    floatx80 original = *p;
+     *p = helper_fdiv(env, ST0, *p);
++    if (env->uc->win && (env->fpus & FPUS_SE)) {
++        *p = original;
++    }
+ }
+ 
+ /* misc FPU operations */
+@@ -631,7 +732,12 @@ void helper_fclex(CPUX86State *env)
+ 
+ void helper_fwait(CPUX86State *env)
+ {
+-    if (env->fpus & FPUS_SE) {
++    bool pending = env->uc->win ? (env->fpus & ~env->fpuc & FPUC_EM) != 0 :
++                   (env->fpus & FPUS_SE) != 0;
++    if (pending) {
++        if (env->uc->win) {
++            env->fpus |= FPUS_SE | FPUS_B;
++        }
+         fpu_raise_exception(env, GETPC());
+     }
+ }
+@@ -926,11 +1032,15 @@ void helper_fyl2xp1(CPUX86State *env)
+ 
+ void helper_fsqrt(CPUX86State *env)
+ {
+-    if (floatx80_is_neg(ST0)) {
++    if (!env->uc->win && floatx80_is_neg(ST0)) {
+         env->fpus &= ~0x4700;  /* (C3,C2,C1,C0) <-- 0000 */
+         env->fpus |= 0x400;
+     }
+-    ST0 = floatx80_sqrt(ST0, &env->fp_status);
++    win_x87_begin(env);
++    floatx80 result = floatx80_sqrt(ST0, &env->fp_status);
++    if (!win_x87_exception(env)) {
++        ST0 = result;
++    }
+ }
+ 
+ void helper_fsincos(CPUX86State *env)
+@@ -950,7 +1060,11 @@ void helper_fsincos(CPUX86State *env)
+ 
+ void helper_frndint(CPUX86State *env)
+ {
+-    ST0 = floatx80_round_to_int(ST0, &env->fp_status);
++    win_x87_begin(env);
++    floatx80 result = floatx80_round_to_int(ST0, &env->fp_status);
++    if (!win_x87_exception(env)) {
++        ST0 = result;
++    }
+ }
+ 
+ void helper_fscale(CPUX86State *env)
+@@ -1604,11 +1718,18 @@ void update_mxcsr_status(CPUX86State *env)
+     set_flush_inputs_to_zero((mxcsr & SSE_DAZ) ? 1 : 0, &env->sse_status);
+ 
+     /* set flush to zero */
+-    set_flush_to_zero((mxcsr & SSE_FZ) ? 1 : 0, &env->fp_status);
++    if (env->uc->win) {
++        set_flush_to_zero((mxcsr & SSE_FZ) && (mxcsr & (1u << 11)), &env->sse_status);
++    } else {
++        set_flush_to_zero((mxcsr & SSE_FZ) != 0, &env->fp_status);
++    }
+ }
+ 
+ void helper_ldmxcsr(CPUX86State *env, uint32_t val)
+ {
++    if (env->uc->win && (val & 0xffff0000u)) {
++        raise_exception_ra(env, EXCP0D_GPF, GETPC());
++    }
+     cpu_set_mxcsr(env, val);
+ }
+ 
+@@ -1632,6 +1753,55 @@ void helper_movq(CPUX86State *env, void *d, void *s)
+     *(uint64_t *)d = *(uint64_t *)s;
+ }
+ 
++/* Windows managed execution commits SIMD results only after exception priority
++ * and MXCSR masks have been applied.  Plain Unicorn keeps its upstream path. */
++
++static void win_sse_begin(CPUX86State *env)
++{
++    if (env->uc->win) {
++        set_float_exception_flags(0, &env->sse_status);
++    }
++}
++
++static bool win_sse_exception(CPUX86State *env, unsigned allowed)
++{
++    if (env->uc->win) {
++        unsigned flags = win_float_flags(&env->sse_status) & allowed;
++        if (env->mxcsr & SSE_DAZ) {
++            flags &= ~2u;
++        }
++        if (get_float_exception_flags(&env->sse_status) & float_flag_output_denormal) {
++            flags |= 0x30 & allowed;
++        }
++        /* Invalid and denormal operands preempt the computational exceptions. */
++        unsigned unmasked = flags & ~(env->mxcsr >> 7) & 0x3f;
++        if (unmasked & 1) {
++            flags &= 1;
++        } else if (unmasked & 2) {
++            flags &= 3;
++        } else if (unmasked & 0x18) {
++            flags &= ~0x20u;
++        }
++        env->mxcsr |= flags;
++        return unmasked != 0;
++    }
++    return false;
++}
++
++#define WIN_SSE_BEGIN()                       \
++    __typeof__(*d) win_saved;                 \
++    win_sse_begin(env);                       \
++    if (env->uc->win) {                       \
++        memcpy(&win_saved, d, sizeof(*d));    \
++    }
++#define WIN_SSE_END_MASK(mask)                         \
++    if (win_sse_exception(env, mask)) {             \
++        memcpy(d, &win_saved, sizeof(*d));    \
++        raise_exception_ra(env, EXCP13_XM, GETPC()); \
++    }
++
++#define WIN_SSE_END() WIN_SSE_END_MASK(0x3f)
++
+ #define SHIFT 0
+ #include "ops_sse.h"
+ 
+diff --git a/qemu/target/i386/helper.h b/qemu/target/i386/helper.h
+index 399cc0d..fb4f30a 100644
+--- a/qemu/target/i386/helper.h
++++ b/qemu/target/i386/helper.h
+@@ -77,6 +77,7 @@ DEF_HELPER_1(rsm, void, env)
+ DEF_HELPER_2(into, void, env, int)
+ DEF_HELPER_2(cmpxchg8b_unlocked, void, env, tl)
+ DEF_HELPER_2(cmpxchg8b, void, env, tl)
++DEF_HELPER_2(win_atomic_retire, void, env, tl)
+ #ifdef TARGET_X86_64
+ DEF_HELPER_2(cmpxchg16b_unlocked, void, env, tl)
+ DEF_HELPER_2(cmpxchg16b, void, env, tl)
+@@ -173,6 +174,7 @@ DEF_HELPER_1(fnstcw, i32, env)
+ DEF_HELPER_2(fldcw, void, env, i32)
+ DEF_HELPER_1(fclex, void, env)
+ DEF_HELPER_1(fwait, void, env)
++DEF_HELPER_2(win_sse_align, void, env, tl)
+ DEF_HELPER_1(fninit, void, env)
+ DEF_HELPER_2(fbld_ST0, void, env, tl)
+ DEF_HELPER_2(fbst_ST0, void, env, tl)
+diff --git a/qemu/target/i386/mem_helper.c b/qemu/target/i386/mem_helper.c
+index 3917ee1..0bc5109 100644
+--- a/qemu/target/i386/mem_helper.c
++++ b/qemu/target/i386/mem_helper.c
+@@ -26,6 +26,19 @@
+ #include "qemu/atomic128.h"
+ #include "tcg/tcg.h"
+ 
++/* Translation has already written this instruction's results and flags. */
++void helper_win_atomic_retire(CPUX86State *env, target_ulong next_eip)
++{
++    struct uc_struct *uc = env->uc;
++    if (cpu_loop_exit_requested(uc->cpu)) {
++        if (!uc->quit_request) {
++            env->eip = next_eip;
++        }
++        uc->skip_sync_pc_on_exit = false;
++        uc->cpu->tcg_exit_req = 0;
++        cpu_loop_exit(uc->cpu);
++    }
++}
+ 
+ void helper_cmpxchg8b_unlocked(CPUX86State *env, target_ulong a0)
+ {
+@@ -55,7 +68,7 @@ void helper_cmpxchg8b_unlocked(CPUX86State *env, target_ulong a0)
+ 
+ void helper_cmpxchg8b(CPUX86State *env, target_ulong a0)
+ {
+-#ifdef CONFIG_ATOMIC64
++#if defined(CONFIG_ATOMIC64) || defined(CONFIG_WIN32)
+     uint64_t oldv, cmpv, newv;
+     int eflags;
+ 
+diff --git a/qemu/target/i386/misc_helper.c b/qemu/target/i386/misc_helper.c
+index ccc12c8..a51195b 100644
+--- a/qemu/target/i386/misc_helper.c
++++ b/qemu/target/i386/misc_helper.c
+@@ -25,8 +25,17 @@
+ #include "exec/ioport.h"
+ 
+ #include "uc_priv.h"
++#include "backend/runtime/runtime.h"
+ #include "tcg/tcg-apple-jit.h"
+ 
++/* Aligned SIMD memory operands fault before memory access. */
++void helper_win_sse_align(CPUX86State *env, target_ulong address)
++{
++    if (address & 15) {
++        raise_exception_ra(env, EXCP0D_GPF, GETPC());
++    }
++}
++
+ void helper_outb(CPUX86State *env, uint32_t port, uint32_t data)
+ {
+ // #ifdef UNICORN_ARCH_POSTFIX
+@@ -139,6 +148,15 @@ void helper_cpuid(CPUX86State *env)
+     if (!skip_cpuid) {
+         cpu_x86_cpuid(env, (uint32_t)env->regs[R_EAX], (uint32_t)env->regs[R_ECX],
+                     &eax, &ebx, &ecx, &edx);
++        if (uc->win) {
++            /* 接管实例：以当前型号的模拟值为输入合成（docs/handlers/hardware.md#cpuid）。 */
++            unsigned regs[4] = {eax, ebx, ecx, edx};
++            hardware_cpuid((uint32_t)env->regs[R_EAX], (uint32_t)env->regs[R_ECX], regs);
++            eax = regs[0];
++            ebx = regs[1];
++            ecx = regs[2];
++            edx = regs[3];
++        }
+         env->regs[R_EAX] = eax;
+         env->regs[R_EBX] = ebx;
+         env->regs[R_ECX] = ecx;
+@@ -249,7 +267,7 @@ void helper_rdtsc(CPUX86State *env)
+     }
+ 
+     if (!skip_rdtsc) {
+-        val = cpu_get_tsc(env) + env->tsc_offset;
++        val = uc->win ? time_tsc() : cpu_get_tsc(env) + env->tsc_offset; /* 接管实例：时间视图 */
+         env->regs[R_EAX] = (uint32_t)(val);
+         env->regs[R_EDX] = (uint32_t)(val >> 32);
+     }
+@@ -293,7 +311,7 @@ void helper_rdtscp(CPUX86State *env)
+     }
+ 
+     if (!skip_rdtscp) {
+-        val = cpu_get_tsc(env) + env->tsc_offset;
++        val = uc->win ? time_tsc() : cpu_get_tsc(env) + env->tsc_offset; /* 接管实例：时间视图 */
+         env->regs[R_EAX] = (uint32_t)(val);
+         env->regs[R_EDX] = (uint32_t)(val >> 32);
+ 
+diff --git a/qemu/target/i386/ops_sse.h b/qemu/target/i386/ops_sse.h
+index ec1ec74..4d6db0a 100644
+--- a/qemu/target/i386/ops_sse.h
++++ b/qemu/target/i386/ops_sse.h
+@@ -582,26 +582,34 @@ void glue(helper_pshufhw, SUFFIX)(Reg *d, Reg *s, int order)
+ #define SSE_HELPER_S(name, F)                                           \
+     void helper_ ## name ## ps(CPUX86State *env, Reg *d, Reg *s)        \
+     {                                                                   \
++        WIN_SSE_BEGIN();                                             \
+         d->ZMM_S(0) = F(32, d->ZMM_S(0), s->ZMM_S(0));                  \
+         d->ZMM_S(1) = F(32, d->ZMM_S(1), s->ZMM_S(1));                  \
+         d->ZMM_S(2) = F(32, d->ZMM_S(2), s->ZMM_S(2));                  \
+         d->ZMM_S(3) = F(32, d->ZMM_S(3), s->ZMM_S(3));                  \
++        WIN_SSE_END();                                               \
+     }                                                                   \
+                                                                         \
+     void helper_ ## name ## ss(CPUX86State *env, Reg *d, Reg *s)        \
+     {                                                                   \
++        WIN_SSE_BEGIN();                                             \
+         d->ZMM_S(0) = F(32, d->ZMM_S(0), s->ZMM_S(0));                  \
++        WIN_SSE_END();                                               \
+     }                                                                   \
+                                                                         \
+     void helper_ ## name ## pd(CPUX86State *env, Reg *d, Reg *s)        \
+     {                                                                   \
++        WIN_SSE_BEGIN();                                             \
+         d->ZMM_D(0) = F(64, d->ZMM_D(0), s->ZMM_D(0));                  \
+         d->ZMM_D(1) = F(64, d->ZMM_D(1), s->ZMM_D(1));                  \
++        WIN_SSE_END();                                               \
+     }                                                                   \
+                                                                         \
+     void helper_ ## name ## sd(CPUX86State *env, Reg *d, Reg *s)        \
+     {                                                                   \
++        WIN_SSE_BEGIN();                                             \
+         d->ZMM_D(0) = F(64, d->ZMM_D(0), s->ZMM_D(0));                  \
++        WIN_SSE_END();                                               \
+     }
+ 
+ #define FPU_ADD(size, a, b) float ## size ## _add(a, b, &env->sse_status)
+@@ -631,81 +639,105 @@ SSE_HELPER_S(sqrt, FPU_SQRT)
+ /* float to float conversions */
+ void helper_cvtps2pd(CPUX86State *env, Reg *d, Reg *s)
+ {
++    WIN_SSE_BEGIN();
+     float32 s0, s1;
+ 
+     s0 = s->ZMM_S(0);
+     s1 = s->ZMM_S(1);
+     d->ZMM_D(0) = float32_to_float64(s0, &env->sse_status);
+     d->ZMM_D(1) = float32_to_float64(s1, &env->sse_status);
++    WIN_SSE_END();
+ }
+ 
+ void helper_cvtpd2ps(CPUX86State *env, Reg *d, Reg *s)
+ {
++    WIN_SSE_BEGIN();
+     d->ZMM_S(0) = float64_to_float32(s->ZMM_D(0), &env->sse_status);
+     d->ZMM_S(1) = float64_to_float32(s->ZMM_D(1), &env->sse_status);
+     d->Q(1) = 0;
++    WIN_SSE_END();
+ }
+ 
+ void helper_cvtss2sd(CPUX86State *env, Reg *d, Reg *s)
+ {
++    WIN_SSE_BEGIN();
+     d->ZMM_D(0) = float32_to_float64(s->ZMM_S(0), &env->sse_status);
++    WIN_SSE_END();
+ }
+ 
+ void helper_cvtsd2ss(CPUX86State *env, Reg *d, Reg *s)
+ {
++    WIN_SSE_BEGIN();
+     d->ZMM_S(0) = float64_to_float32(s->ZMM_D(0), &env->sse_status);
++    WIN_SSE_END();
+ }
+ 
+ /* integer to float */
+ void helper_cvtdq2ps(CPUX86State *env, Reg *d, Reg *s)
+ {
++    WIN_SSE_BEGIN();
+     d->ZMM_S(0) = int32_to_float32(s->ZMM_L(0), &env->sse_status);
+     d->ZMM_S(1) = int32_to_float32(s->ZMM_L(1), &env->sse_status);
+     d->ZMM_S(2) = int32_to_float32(s->ZMM_L(2), &env->sse_status);
+     d->ZMM_S(3) = int32_to_float32(s->ZMM_L(3), &env->sse_status);
++    WIN_SSE_END();
+ }
+ 
+ void helper_cvtdq2pd(CPUX86State *env, Reg *d, Reg *s)
+ {
++    WIN_SSE_BEGIN();
+     int32_t l0, l1;
+ 
+     l0 = (int32_t)s->ZMM_L(0);
+     l1 = (int32_t)s->ZMM_L(1);
+     d->ZMM_D(0) = int32_to_float64(l0, &env->sse_status);
+     d->ZMM_D(1) = int32_to_float64(l1, &env->sse_status);
++    WIN_SSE_END();
+ }
+ 
+ void helper_cvtpi2ps(CPUX86State *env, ZMMReg *d, MMXReg *s)
+ {
++    WIN_SSE_BEGIN();
+     d->ZMM_S(0) = int32_to_float32(s->MMX_L(0), &env->sse_status);
+     d->ZMM_S(1) = int32_to_float32(s->MMX_L(1), &env->sse_status);
++    WIN_SSE_END();
+ }
+ 
+ void helper_cvtpi2pd(CPUX86State *env, ZMMReg *d, MMXReg *s)
+ {
++    WIN_SSE_BEGIN();
+     d->ZMM_D(0) = int32_to_float64(s->MMX_L(0), &env->sse_status);
+     d->ZMM_D(1) = int32_to_float64(s->MMX_L(1), &env->sse_status);
++    WIN_SSE_END();
+ }
+ 
+ void helper_cvtsi2ss(CPUX86State *env, ZMMReg *d, uint32_t val)
+ {
++    WIN_SSE_BEGIN();
+     d->ZMM_S(0) = int32_to_float32(val, &env->sse_status);
++    WIN_SSE_END();
+ }
+ 
+ void helper_cvtsi2sd(CPUX86State *env, ZMMReg *d, uint32_t val)
+ {
++    WIN_SSE_BEGIN();
+     d->ZMM_D(0) = int32_to_float64(val, &env->sse_status);
++    WIN_SSE_END();
+ }
+ 
+ #ifdef TARGET_X86_64
+ void helper_cvtsq2ss(CPUX86State *env, ZMMReg *d, uint64_t val)
+ {
++    WIN_SSE_BEGIN();
+     d->ZMM_S(0) = int64_to_float32(val, &env->sse_status);
++    WIN_SSE_END();
+ }
+ 
+ void helper_cvtsq2sd(CPUX86State *env, ZMMReg *d, uint64_t val)
+ {
++    WIN_SSE_BEGIN();
+     d->ZMM_D(0) = int64_to_float64(val, &env->sse_status);
++    WIN_SSE_END();
+ }
+ #endif
+ 
+@@ -744,100 +776,156 @@ WRAP_FLOATCONV(int64_t, float64_to_int64_round_to_zero, float64, INT64_MIN)
+ 
+ void helper_cvtps2dq(CPUX86State *env, ZMMReg *d, ZMMReg *s)
+ {
++    WIN_SSE_BEGIN();
+     d->ZMM_L(0) = x86_float32_to_int32(s->ZMM_S(0), &env->sse_status);
+     d->ZMM_L(1) = x86_float32_to_int32(s->ZMM_S(1), &env->sse_status);
+     d->ZMM_L(2) = x86_float32_to_int32(s->ZMM_S(2), &env->sse_status);
+     d->ZMM_L(3) = x86_float32_to_int32(s->ZMM_S(3), &env->sse_status);
++    WIN_SSE_END_MASK(0x21);
+ }
+ 
+ void helper_cvtpd2dq(CPUX86State *env, ZMMReg *d, ZMMReg *s)
+ {
++    WIN_SSE_BEGIN();
+     d->ZMM_L(0) = x86_float64_to_int32(s->ZMM_D(0), &env->sse_status);
+     d->ZMM_L(1) = x86_float64_to_int32(s->ZMM_D(1), &env->sse_status);
+     d->ZMM_Q(1) = 0;
++    WIN_SSE_END_MASK(0x21);
+ }
+ 
+ void helper_cvtps2pi(CPUX86State *env, MMXReg *d, ZMMReg *s)
+ {
++    WIN_SSE_BEGIN();
+     d->MMX_L(0) = x86_float32_to_int32(s->ZMM_S(0), &env->sse_status);
+     d->MMX_L(1) = x86_float32_to_int32(s->ZMM_S(1), &env->sse_status);
++    WIN_SSE_END_MASK(0x21);
+ }
+ 
+ void helper_cvtpd2pi(CPUX86State *env, MMXReg *d, ZMMReg *s)
+ {
++    WIN_SSE_BEGIN();
+     d->MMX_L(0) = x86_float64_to_int32(s->ZMM_D(0), &env->sse_status);
+     d->MMX_L(1) = x86_float64_to_int32(s->ZMM_D(1), &env->sse_status);
++    WIN_SSE_END_MASK(0x21);
+ }
+ 
+ int32_t helper_cvtss2si(CPUX86State *env, ZMMReg *s)
+ {
+-    return x86_float32_to_int32(s->ZMM_S(0), &env->sse_status);
++    win_sse_begin(env);
++    int32_t result = x86_float32_to_int32(s->ZMM_S(0), &env->sse_status);
++    if (win_sse_exception(env, 0x21)) {
++        raise_exception_ra(env, EXCP13_XM, GETPC());
++    }
++    return result;
+ }
+ 
+ int32_t helper_cvtsd2si(CPUX86State *env, ZMMReg *s)
+ {
+-    return x86_float64_to_int32(s->ZMM_D(0), &env->sse_status);
++    win_sse_begin(env);
++    int32_t result = x86_float64_to_int32(s->ZMM_D(0), &env->sse_status);
++    if (win_sse_exception(env, 0x21)) {
++        raise_exception_ra(env, EXCP13_XM, GETPC());
++    }
++    return result;
+ }
+ 
+ #ifdef TARGET_X86_64
+ int64_t helper_cvtss2sq(CPUX86State *env, ZMMReg *s)
+ {
+-    return x86_float32_to_int64(s->ZMM_S(0), &env->sse_status);
++    win_sse_begin(env);
++    int64_t result = x86_float32_to_int64(s->ZMM_S(0), &env->sse_status);
++    if (win_sse_exception(env, 0x21)) {
++        raise_exception_ra(env, EXCP13_XM, GETPC());
++    }
++    return result;
+ }
+ 
+ int64_t helper_cvtsd2sq(CPUX86State *env, ZMMReg *s)
+ {
+-    return x86_float64_to_int64(s->ZMM_D(0), &env->sse_status);
++    win_sse_begin(env);
++    int64_t result = x86_float64_to_int64(s->ZMM_D(0), &env->sse_status);
++    if (win_sse_exception(env, 0x21)) {
++        raise_exception_ra(env, EXCP13_XM, GETPC());
++    }
++    return result;
+ }
+ #endif
+ 
+ /* float to integer truncated */
+ void helper_cvttps2dq(CPUX86State *env, ZMMReg *d, ZMMReg *s)
+ {
++    WIN_SSE_BEGIN();
+     d->ZMM_L(0) = x86_float32_to_int32_round_to_zero(s->ZMM_S(0), &env->sse_status);
+     d->ZMM_L(1) = x86_float32_to_int32_round_to_zero(s->ZMM_S(1), &env->sse_status);
+     d->ZMM_L(2) = x86_float32_to_int32_round_to_zero(s->ZMM_S(2), &env->sse_status);
+     d->ZMM_L(3) = x86_float32_to_int32_round_to_zero(s->ZMM_S(3), &env->sse_status);
++    WIN_SSE_END_MASK(0x21);
+ }
+ 
+ void helper_cvttpd2dq(CPUX86State *env, ZMMReg *d, ZMMReg *s)
+ {
++    WIN_SSE_BEGIN();
+     d->ZMM_L(0) = x86_float64_to_int32_round_to_zero(s->ZMM_D(0), &env->sse_status);
+     d->ZMM_L(1) = x86_float64_to_int32_round_to_zero(s->ZMM_D(1), &env->sse_status);
+     d->ZMM_Q(1) = 0;
++    WIN_SSE_END_MASK(0x21);
+ }
+ 
+ void helper_cvttps2pi(CPUX86State *env, MMXReg *d, ZMMReg *s)
+ {
++    WIN_SSE_BEGIN();
+     d->MMX_L(0) = x86_float32_to_int32_round_to_zero(s->ZMM_S(0), &env->sse_status);
+     d->MMX_L(1) = x86_float32_to_int32_round_to_zero(s->ZMM_S(1), &env->sse_status);
++    WIN_SSE_END_MASK(0x21);
+ }
+ 
+ void helper_cvttpd2pi(CPUX86State *env, MMXReg *d, ZMMReg *s)
+ {
++    WIN_SSE_BEGIN();
+     d->MMX_L(0) = x86_float64_to_int32_round_to_zero(s->ZMM_D(0), &env->sse_status);
+     d->MMX_L(1) = x86_float64_to_int32_round_to_zero(s->ZMM_D(1), &env->sse_status);
++    WIN_SSE_END_MASK(0x21);
+ }
+ 
+ int32_t helper_cvttss2si(CPUX86State *env, ZMMReg *s)
+ {
+-    return x86_float32_to_int32_round_to_zero(s->ZMM_S(0), &env->sse_status);
++    win_sse_begin(env);
++    int32_t result = x86_float32_to_int32_round_to_zero(s->ZMM_S(0), &env->sse_status);
++    if (win_sse_exception(env, 0x21)) {
++        raise_exception_ra(env, EXCP13_XM, GETPC());
++    }
++    return result;
+ }
+ 
+ int32_t helper_cvttsd2si(CPUX86State *env, ZMMReg *s)
+ {
+-    return x86_float64_to_int32_round_to_zero(s->ZMM_D(0), &env->sse_status);
++    win_sse_begin(env);
++    int32_t result = x86_float64_to_int32_round_to_zero(s->ZMM_D(0), &env->sse_status);
++    if (win_sse_exception(env, 0x21)) {
++        raise_exception_ra(env, EXCP13_XM, GETPC());
++    }
++    return result;
+ }
+ 
+ #ifdef TARGET_X86_64
+ int64_t helper_cvttss2sq(CPUX86State *env, ZMMReg *s)
+ {
+-    return x86_float32_to_int64_round_to_zero(s->ZMM_S(0), &env->sse_status);
++    win_sse_begin(env);
++    int64_t result = x86_float32_to_int64_round_to_zero(s->ZMM_S(0), &env->sse_status);
++    if (win_sse_exception(env, 0x21)) {
++        raise_exception_ra(env, EXCP13_XM, GETPC());
++    }
++    return result;
+ }
+ 
+ int64_t helper_cvttsd2sq(CPUX86State *env, ZMMReg *s)
+ {
+-    return x86_float64_to_int64_round_to_zero(s->ZMM_D(0), &env->sse_status);
++    win_sse_begin(env);
++    int64_t result = x86_float64_to_int64_round_to_zero(s->ZMM_D(0), &env->sse_status);
++    if (win_sse_exception(env, 0x21)) {
++        raise_exception_ra(env, EXCP13_XM, GETPC());
++    }
++    return result;
+ }
+ #endif
+ 
+@@ -923,82 +1011,118 @@ void helper_insertq_i(CPUX86State *env, ZMMReg *d, int index, int length)
+ 
+ void helper_haddps(CPUX86State *env, ZMMReg *d, ZMMReg *s)
+ {
++    WIN_SSE_BEGIN();
+     ZMMReg r;
+ 
+     r.ZMM_S(0) = float32_add(d->ZMM_S(0), d->ZMM_S(1), &env->sse_status);
+     r.ZMM_S(1) = float32_add(d->ZMM_S(2), d->ZMM_S(3), &env->sse_status);
+     r.ZMM_S(2) = float32_add(s->ZMM_S(0), s->ZMM_S(1), &env->sse_status);
+     r.ZMM_S(3) = float32_add(s->ZMM_S(2), s->ZMM_S(3), &env->sse_status);
+-    *d = r;
++    if (env->uc->win) {
++        memcpy(d, &r, 16); /* legacy SSE preserves the upper vector state */
++    } else {
++        *d = r;
++    }
++    WIN_SSE_END();
+ }
+ 
+ void helper_haddpd(CPUX86State *env, ZMMReg *d, ZMMReg *s)
+ {
++    WIN_SSE_BEGIN();
+     ZMMReg r;
+ 
+     r.ZMM_D(0) = float64_add(d->ZMM_D(0), d->ZMM_D(1), &env->sse_status);
+     r.ZMM_D(1) = float64_add(s->ZMM_D(0), s->ZMM_D(1), &env->sse_status);
+-    *d = r;
++    if (env->uc->win) {
++        memcpy(d, &r, 16); /* legacy SSE preserves the upper vector state */
++    } else {
++        *d = r;
++    }
++    WIN_SSE_END();
+ }
+ 
+ void helper_hsubps(CPUX86State *env, ZMMReg *d, ZMMReg *s)
+ {
++    WIN_SSE_BEGIN();
+     ZMMReg r;
+ 
+     r.ZMM_S(0) = float32_sub(d->ZMM_S(0), d->ZMM_S(1), &env->sse_status);
+     r.ZMM_S(1) = float32_sub(d->ZMM_S(2), d->ZMM_S(3), &env->sse_status);
+     r.ZMM_S(2) = float32_sub(s->ZMM_S(0), s->ZMM_S(1), &env->sse_status);
+     r.ZMM_S(3) = float32_sub(s->ZMM_S(2), s->ZMM_S(3), &env->sse_status);
+-    *d = r;
++    if (env->uc->win) {
++        memcpy(d, &r, 16); /* legacy SSE preserves the upper vector state */
++    } else {
++        *d = r;
++    }
++    WIN_SSE_END();
+ }
+ 
+ void helper_hsubpd(CPUX86State *env, ZMMReg *d, ZMMReg *s)
+ {
++    WIN_SSE_BEGIN();
+     ZMMReg r;
+ 
+     r.ZMM_D(0) = float64_sub(d->ZMM_D(0), d->ZMM_D(1), &env->sse_status);
+     r.ZMM_D(1) = float64_sub(s->ZMM_D(0), s->ZMM_D(1), &env->sse_status);
+-    *d = r;
++    if (env->uc->win) {
++        memcpy(d, &r, 16); /* legacy SSE preserves the upper vector state */
++    } else {
++        *d = r;
++    }
++    WIN_SSE_END();
+ }
+ 
+ void helper_addsubps(CPUX86State *env, ZMMReg *d, ZMMReg *s)
+ {
++    WIN_SSE_BEGIN();
+     d->ZMM_S(0) = float32_sub(d->ZMM_S(0), s->ZMM_S(0), &env->sse_status);
+     d->ZMM_S(1) = float32_add(d->ZMM_S(1), s->ZMM_S(1), &env->sse_status);
+     d->ZMM_S(2) = float32_sub(d->ZMM_S(2), s->ZMM_S(2), &env->sse_status);
+     d->ZMM_S(3) = float32_add(d->ZMM_S(3), s->ZMM_S(3), &env->sse_status);
++    WIN_SSE_END();
+ }
+ 
+ void helper_addsubpd(CPUX86State *env, ZMMReg *d, ZMMReg *s)
+ {
++    WIN_SSE_BEGIN();
+     d->ZMM_D(0) = float64_sub(d->ZMM_D(0), s->ZMM_D(0), &env->sse_status);
+     d->ZMM_D(1) = float64_add(d->ZMM_D(1), s->ZMM_D(1), &env->sse_status);
++    WIN_SSE_END();
+ }
+ 
+ /* XXX: unordered */
+ #define SSE_HELPER_CMP(name, F)                                         \
+     void helper_ ## name ## ps(CPUX86State *env, Reg *d, Reg *s)        \
+     {                                                                   \
++        WIN_SSE_BEGIN();                                             \
+         d->ZMM_L(0) = F(32, d->ZMM_S(0), s->ZMM_S(0));                  \
+         d->ZMM_L(1) = F(32, d->ZMM_S(1), s->ZMM_S(1));                  \
+         d->ZMM_L(2) = F(32, d->ZMM_S(2), s->ZMM_S(2));                  \
+         d->ZMM_L(3) = F(32, d->ZMM_S(3), s->ZMM_S(3));                  \
++        WIN_SSE_END();                                               \
+     }                                                                   \
+                                                                         \
+     void helper_ ## name ## ss(CPUX86State *env, Reg *d, Reg *s)        \
+     {                                                                   \
++        WIN_SSE_BEGIN();                                             \
+         d->ZMM_L(0) = F(32, d->ZMM_S(0), s->ZMM_S(0));                  \
++        WIN_SSE_END();                                               \
+     }                                                                   \
+                                                                         \
+     void helper_ ## name ## pd(CPUX86State *env, Reg *d, Reg *s)        \
+     {                                                                   \
++        WIN_SSE_BEGIN();                                             \
+         d->ZMM_Q(0) = F(64, d->ZMM_D(0), s->ZMM_D(0));                  \
+         d->ZMM_Q(1) = F(64, d->ZMM_D(1), s->ZMM_D(1));                  \
++        WIN_SSE_END();                                               \
+     }                                                                   \
+                                                                         \
+     void helper_ ## name ## sd(CPUX86State *env, Reg *d, Reg *s)        \
+     {                                                                   \
++        WIN_SSE_BEGIN();                                             \
+         d->ZMM_Q(0) = F(64, d->ZMM_D(0), s->ZMM_D(0));                  \
++        WIN_SSE_END();                                               \
+     }
+ 
+ #define FPU_CMPEQ(size, a, b)                                           \
+@@ -1031,45 +1155,61 @@ static const int comis_eflags[4] = {CC_C, CC_Z, 0, CC_Z | CC_P | CC_C};
+ 
+ void helper_ucomiss(CPUX86State *env, Reg *d, Reg *s)
+ {
++    win_sse_begin(env);
+     int ret;
+     float32 s0, s1;
+ 
+     s0 = d->ZMM_S(0);
+     s1 = s->ZMM_S(0);
+     ret = float32_compare_quiet(s0, s1, &env->sse_status);
++    if (win_sse_exception(env, 0x21)) {
++        raise_exception_ra(env, EXCP13_XM, GETPC());
++    }
+     CC_SRC = comis_eflags[ret + 1];
+ }
+ 
+ void helper_comiss(CPUX86State *env, Reg *d, Reg *s)
+ {
++    win_sse_begin(env);
+     int ret;
+     float32 s0, s1;
+ 
+     s0 = d->ZMM_S(0);
+     s1 = s->ZMM_S(0);
+     ret = float32_compare(s0, s1, &env->sse_status);
++    if (win_sse_exception(env, 0x21)) {
++        raise_exception_ra(env, EXCP13_XM, GETPC());
++    }
+     CC_SRC = comis_eflags[ret + 1];
+ }
+ 
+ void helper_ucomisd(CPUX86State *env, Reg *d, Reg *s)
+ {
++    win_sse_begin(env);
+     int ret;
+     float64 d0, d1;
+ 
+     d0 = d->ZMM_D(0);
+     d1 = s->ZMM_D(0);
+     ret = float64_compare_quiet(d0, d1, &env->sse_status);
++    if (win_sse_exception(env, 0x21)) {
++        raise_exception_ra(env, EXCP13_XM, GETPC());
++    }
+     CC_SRC = comis_eflags[ret + 1];
+ }
+ 
+ void helper_comisd(CPUX86State *env, Reg *d, Reg *s)
+ {
++    win_sse_begin(env);
+     int ret;
+     float64 d0, d1;
+ 
+     d0 = d->ZMM_D(0);
+     d1 = s->ZMM_D(0);
+     ret = float64_compare(d0, d1, &env->sse_status);
++    if (win_sse_exception(env, 0x21)) {
++        raise_exception_ra(env, EXCP13_XM, GETPC());
++    }
+     CC_SRC = comis_eflags[ret + 1];
+ }
+ 
+@@ -1751,6 +1891,7 @@ void glue(helper_phminposuw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
+ void glue(helper_roundps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
+                                   uint32_t mode)
+ {
++    WIN_SSE_BEGIN();
+     signed char prev_rounding_mode;
+ 
+     prev_rounding_mode = env->sse_status.float_rounding_mode;
+@@ -1776,19 +1917,19 @@ void glue(helper_roundps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
+     d->ZMM_S(2) = float32_round_to_int(s->ZMM_S(2), &env->sse_status);
+     d->ZMM_S(3) = float32_round_to_int(s->ZMM_S(3), &env->sse_status);
+ 
+-#if 0 /* TODO */
+-    if (mode & (1 << 3)) {
++    if (env->uc->win && (mode & (1 << 3))) {
+         set_float_exception_flags(get_float_exception_flags(&env->sse_status) &
+                                   ~float_flag_inexact,
+                                   &env->sse_status);
+     }
+-#endif
+     env->sse_status.float_rounding_mode = prev_rounding_mode;
++    WIN_SSE_END_MASK(0x21);
+ }
+ 
+ void glue(helper_roundpd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
+                                   uint32_t mode)
+ {
++    WIN_SSE_BEGIN();
+     signed char prev_rounding_mode;
+ 
+     prev_rounding_mode = env->sse_status.float_rounding_mode;
+@@ -1812,19 +1953,19 @@ void glue(helper_roundpd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
+     d->ZMM_D(0) = float64_round_to_int(s->ZMM_D(0), &env->sse_status);
+     d->ZMM_D(1) = float64_round_to_int(s->ZMM_D(1), &env->sse_status);
+ 
+-#if 0 /* TODO */
+-    if (mode & (1 << 3)) {
++    if (env->uc->win && (mode & (1 << 3))) {
+         set_float_exception_flags(get_float_exception_flags(&env->sse_status) &
+                                   ~float_flag_inexact,
+                                   &env->sse_status);
+     }
+-#endif
+     env->sse_status.float_rounding_mode = prev_rounding_mode;
++    WIN_SSE_END_MASK(0x21);
+ }
+ 
+ void glue(helper_roundss, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
+                                   uint32_t mode)
+ {
++    WIN_SSE_BEGIN();
+     signed char prev_rounding_mode;
+ 
+     prev_rounding_mode = env->sse_status.float_rounding_mode;
+@@ -1847,19 +1988,19 @@ void glue(helper_roundss, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
+ 
+     d->ZMM_S(0) = float32_round_to_int(s->ZMM_S(0), &env->sse_status);
+ 
+-#if 0 /* TODO */
+-    if (mode & (1 << 3)) {
++    if (env->uc->win && (mode & (1 << 3))) {
+         set_float_exception_flags(get_float_exception_flags(&env->sse_status) &
+                                   ~float_flag_inexact,
+                                   &env->sse_status);
+     }
+-#endif
+     env->sse_status.float_rounding_mode = prev_rounding_mode;
++    WIN_SSE_END_MASK(0x21);
+ }
+ 
+ void glue(helper_roundsd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
+                                   uint32_t mode)
+ {
++    WIN_SSE_BEGIN();
+     signed char prev_rounding_mode;
+ 
+     prev_rounding_mode = env->sse_status.float_rounding_mode;
+@@ -1882,14 +2023,13 @@ void glue(helper_roundsd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
+ 
+     d->ZMM_D(0) = float64_round_to_int(s->ZMM_D(0), &env->sse_status);
+ 
+-#if 0 /* TODO */
+-    if (mode & (1 << 3)) {
++    if (env->uc->win && (mode & (1 << 3))) {
+         set_float_exception_flags(get_float_exception_flags(&env->sse_status) &
+                                   ~float_flag_inexact,
+                                   &env->sse_status);
+     }
+-#endif
+     env->sse_status.float_rounding_mode = prev_rounding_mode;
++    WIN_SSE_END_MASK(0x21);
+ }
+ 
+ #define FBLENDP(d, s, m) (m ? s : d)
+@@ -1899,6 +2039,7 @@ SSE_HELPER_I(helper_pblendw, W, 8, FBLENDP)
+ 
+ void glue(helper_dpps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
+ {
++    WIN_SSE_BEGIN();
+     float32 iresult = float32_zero;
+ 
+     if (mask & (1 << 4)) {
+@@ -1929,10 +2070,12 @@ void glue(helper_dpps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
+     d->ZMM_S(1) = (mask & (1 << 1)) ? iresult : float32_zero;
+     d->ZMM_S(2) = (mask & (1 << 2)) ? iresult : float32_zero;
+     d->ZMM_S(3) = (mask & (1 << 3)) ? iresult : float32_zero;
++    WIN_SSE_END();
+ }
+ 
+ void glue(helper_dppd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
+ {
++    WIN_SSE_BEGIN();
+     float64 iresult = float64_zero;
+ 
+     if (mask & (1 << 4)) {
+@@ -1949,6 +2092,7 @@ void glue(helper_dppd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
+     }
+     d->ZMM_D(0) = (mask & (1 << 0)) ? iresult : float64_zero;
+     d->ZMM_D(1) = (mask & (1 << 1)) ? iresult : float64_zero;
++    WIN_SSE_END();
+ }
+ 
+ void glue(helper_mpsadbw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
+diff --git a/qemu/target/i386/seg_helper.c b/qemu/target/i386/seg_helper.c
+index 97447fe..df98bab 100644
+--- a/qemu/target/i386/seg_helper.c
++++ b/qemu/target/i386/seg_helper.c
+@@ -26,6 +26,7 @@
+ #include "exec/cpu_ldst.h"
+ 
+ #include "uc_priv.h"
++#include "backend/runtime/runtime.h"
+ #include <unicorn/unicorn.h>
+ 
+ //#define DEBUG_PCALL
+@@ -975,6 +976,7 @@ void helper_syscall(CPUX86State *env, int next_eip_addend)
+     struct hook *hook;
+     uc_engine *uc = env->uc;
+     bool synced = false;
++    bool hooked = false;
+ 
+     HOOK_FOREACH_VAR_DECLARE;
+     HOOK_FOREACH(env->uc, hook, UC_HOOK_INSN) {
+@@ -983,6 +985,7 @@ void helper_syscall(CPUX86State *env, int next_eip_addend)
+         if (!HOOK_BOUND_CHECK(hook, env->eip))
+             continue;
+         if (hook->insn == UC_X86_INS_SYSCALL) {
++            hooked = true;
+             uintptr_t pc = GETPC();
+             if (!synced && !uc->skip_sync_pc_on_exit && pc) {
+                 cpu_restore_state(uc->cpu, pc, false);
+@@ -996,6 +999,15 @@ void helper_syscall(CPUX86State *env, int next_eip_addend)
+             break;
+     }
+ 
++    if (uc->win && !hooked) {
++        /* 接管实例：无 hook 处理时内层执行完全退出，交 syscall 门路径（docs/syscall.md）；不返回。 */
++        cpu_restore_state(uc->cpu, GETPC(), true);
++        runtime_syscall_exit(uc, env->eip + next_eip_addend, RUNTIME_GATE_SYSCALL);
++        uc->win_exit = true;
++        cpu_exit(uc->cpu);
++        cpu_loop_exit(uc->cpu);
++    }
++
+     env->eip += next_eip_addend;
+ }
+ #endif
+@@ -2359,6 +2371,7 @@ void helper_sysenter(CPUX86State *env, int next_eip_addend)
+     struct hook *hook;
+     uc_engine *uc = env->uc;
+     bool synced = false;
++    bool hooked = false;
+ 
+     HOOK_FOREACH_VAR_DECLARE;
+     HOOK_FOREACH(env->uc, hook, UC_HOOK_INSN) {
+@@ -2367,6 +2380,7 @@ void helper_sysenter(CPUX86State *env, int next_eip_addend)
+         if (!HOOK_BOUND_CHECK(hook, env->eip))
+             continue;
+         if (hook->insn == UC_X86_INS_SYSENTER) {
++            hooked = true;
+             uintptr_t pc = GETPC();
+             if (!synced && !uc->skip_sync_pc_on_exit && pc) {
+                 cpu_restore_state(uc->cpu, pc, false);
+@@ -2380,6 +2394,15 @@ void helper_sysenter(CPUX86State *env, int next_eip_addend)
+             break;
+     }
+ 
++    if (uc->win && !hooked) {
++        /* 接管实例：无 hook 处理时内层执行完全退出，交 syscall 门路径（docs/syscall.md）；不返回。 */
++        cpu_restore_state(uc->cpu, GETPC(), true);
++        runtime_syscall_exit(uc, env->eip + next_eip_addend, RUNTIME_GATE_SYSENTER);
++        uc->win_exit = true;
++        cpu_exit(uc->cpu);
++        cpu_loop_exit(uc->cpu);
++    }
++
+     env->eip += next_eip_addend;
+ }
+ 
+diff --git a/qemu/target/i386/translate.c b/qemu/target/i386/translate.c
+index 505fd19..7e6c6fb 100644
+--- a/qemu/target/i386/translate.c
++++ b/qemu/target/i386/translate.c
+@@ -28,6 +28,7 @@
+ #include "exec/helper-proto.h"
+ #include "exec/helper-gen.h"
+ #include "qemu/compiler.h"
++#include "backend/runtime/runtime.h"
+ 
+ #include "unicorn/platform.h"
+ #include "uc_priv.h"
+@@ -187,6 +188,10 @@ typedef struct DisasContext {
+     // Unicorn
+     struct uc_struct *uc;
+     target_ulong prev_pc; /* save address of the previous instruction */
++    /* 集成补丁：本条指令的 RUNTIME_INSN_* 信息与其 insn_start 操作（docs/exception.md#真机重放） */
++    uint32_t win_insn_info;
++    TCGOp *win_insn_start;
++    bool win_atomic_rmw; /* 本条原子生成点写；正常指令末尾消费，insn_start清除。 */
+ } DisasContext;
+ 
+ static void gen_eob(DisasContext *s);
+@@ -746,7 +751,11 @@ static void gen_check_io(DisasContext *s, MemOp ot, target_ulong cur_eip,
+                          uint32_t svm_flags)
+ {
+     // Unicorn: allow all I/O instructions
+-    return;
++    /* 集成补丁：接管实例按 Windows 用户态恢复 I/O 权限检查（docs/exception.md#非访存故障）。CPL 3 且 IOPL 不足时
++     * helper_check_io 因 TR 非可用 32 位 TSS 按 GETPC 抛 #GP，经真机重放投递；检查先于 IN/OUT hook。 */
++    if (s->uc->win == NULL) {
++        return;
++    }
+ 
+     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+     target_ulong next_eip;
+@@ -1461,12 +1470,32 @@ static void gen_helper_fp_arith_STN_ST0(TCGContext *tcg_ctx, int op, int opreg)
+     }
+ }
+ 
++/* 集成补丁（docs/exception.md#真机重放）：win_insn_info_set 把本条指令信息记入 insn_start 附加字，经 GETPC 恢复现场的
++ * helper 异常由 restore_state_to_opc 取回；gen_exception / gen_interrupt 不恢复现场，由 win_insn_info_store 直接写入。 */
++static void win_insn_info_set(DisasContext *s, uint32_t bits)
++{
++    if (s->uc->win != NULL) {
++        s->win_insn_info |= bits;
++        tcg_set_insn_start_param(s->win_insn_start, 2, s->win_insn_info);
++    }
++}
++
++static void win_insn_info_store(DisasContext *s)
++{
++    TCGContext *tcg_ctx = s->uc->tcg_ctx;
++    if (s->uc->win != NULL) {
++        tcg_gen_st_i32(tcg_ctx, tcg_const_i32(tcg_ctx, s->win_insn_info), tcg_ctx->cpu_env,
++                       offsetof(CPUX86State, win_insn_info));
++    }
++}
++
+ static void gen_exception(DisasContext *s, int trapno, target_ulong cur_eip)
+ {
+     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+ 
+     gen_update_cc_op(s);
+     gen_jmp_im(s, cur_eip);
++    win_insn_info_store(s);
+     gen_helper_raise_exception(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, trapno));
+     s->base.is_jmp = DISAS_NORETURN;
+ }
+@@ -1500,6 +1529,7 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
+         gen_compute_eflags_c(s1, s1->tmp4);
+         if (s1->prefix & PREFIX_LOCK) {
+             tcg_gen_add_tl(tcg_ctx, s1->T0, s1->tmp4, s1->T1);
++            s1->win_atomic_rmw = true;
+             tcg_gen_atomic_add_fetch_tl(tcg_ctx, s1->T0, s1->A0, s1->T0,
+                                         s1->mem_index, ot | MO_LE);
+         } else {
+@@ -1515,6 +1545,7 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
+         if (s1->prefix & PREFIX_LOCK) {
+             tcg_gen_add_tl(tcg_ctx, s1->T0, s1->T1, s1->tmp4);
+             tcg_gen_neg_tl(tcg_ctx, s1->T0, s1->T0);
++            s1->win_atomic_rmw = true;
+             tcg_gen_atomic_add_fetch_tl(tcg_ctx, s1->T0, s1->A0, s1->T0,
+                                         s1->mem_index, ot | MO_LE);
+         } else {
+@@ -1527,6 +1558,7 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
+         break;
+     case OP_ADDL:
+         if (s1->prefix & PREFIX_LOCK) {
++            s1->win_atomic_rmw = true;
+             tcg_gen_atomic_add_fetch_tl(tcg_ctx, s1->T0, s1->A0, s1->T1,
+                                         s1->mem_index, ot | MO_LE);
+         } else {
+@@ -1539,6 +1571,7 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
+     case OP_SUBL:
+         if (s1->prefix & PREFIX_LOCK) {
+             tcg_gen_neg_tl(tcg_ctx, s1->T0, s1->T1);
++            s1->win_atomic_rmw = true;
+             tcg_gen_atomic_fetch_add_tl(tcg_ctx, s1->cc_srcT, s1->A0, s1->T0,
+                                         s1->mem_index, ot | MO_LE);
+             tcg_gen_sub_tl(tcg_ctx, s1->T0, s1->cc_srcT, s1->T1);
+@@ -1567,6 +1600,7 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
+     default:
+     case OP_ANDL:
+         if (s1->prefix & PREFIX_LOCK) {
++            s1->win_atomic_rmw = true;
+             tcg_gen_atomic_and_fetch_tl(tcg_ctx, s1->T0, s1->A0, s1->T1,
+                                         s1->mem_index, ot | MO_LE);
+         } else {
+@@ -1578,6 +1612,7 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
+         break;
+     case OP_ORL:
+         if (s1->prefix & PREFIX_LOCK) {
++            s1->win_atomic_rmw = true;
+             tcg_gen_atomic_or_fetch_tl(tcg_ctx, s1->T0, s1->A0, s1->T1,
+                                        s1->mem_index, ot | MO_LE);
+         } else {
+@@ -1589,6 +1624,7 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
+         break;
+     case OP_XORL:
+         if (s1->prefix & PREFIX_LOCK) {
++            s1->win_atomic_rmw = true;
+             tcg_gen_atomic_xor_fetch_tl(tcg_ctx, s1->T0, s1->A0, s1->T1,
+                                         s1->mem_index, ot | MO_LE);
+         } else {
+@@ -1633,6 +1669,7 @@ static void gen_inc(DisasContext *s1, MemOp ot, int d, int c)
+             return;
+         }
+         tcg_gen_movi_tl(tcg_ctx, s1->T0, c > 0 ? 1 : -1);
++        s1->win_atomic_rmw = true;
+         tcg_gen_atomic_add_fetch_tl(tcg_ctx, s1->T0, s1->A0, s1->T0,
+                                     s1->mem_index, ot | MO_LE);
+     } else {
+@@ -2244,6 +2281,7 @@ static AddressParts gen_lea_modrm_0(CPUX86State *env, DisasContext *s,
+                 if (CODE64(s) && !havesib) {
+                     base = -2;
+                     disp += s->pc + s->rip_offset;
++                    win_insn_info_set(s, (uint32_t)(s->pc - 4 - s->pc_start));
+                 }
+             }
+             break;
+@@ -2767,6 +2805,7 @@ static void gen_interrupt(DisasContext *s, int intno,
+     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+     gen_update_cc_op(s);
+     gen_jmp_im(s, cur_eip);
++    win_insn_info_store(s);
+     gen_helper_raise_interrupt(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, intno),
+                                tcg_const_i32(tcg_ctx, next_eip - cur_eip));
+     s->base.is_jmp = DISAS_NORETURN;
+@@ -3308,6 +3347,13 @@ static const struct SSEOpHelper_eppi sse_op_table7[256] = {
+     [0xdf] = AESNI_OP(aeskeygenassist),
+ };
+ 
++static void gen_win_sse_alignment(DisasContext *s)
++{
++    if (s->uc->win) {
++        gen_helper_win_sse_align(s->uc->tcg_ctx, s->uc->tcg_ctx->cpu_env, s->A0);
++    }
++}
++
+ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+                     target_ulong pc_start, int rex_r)
+ {
+@@ -3404,6 +3450,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+             if (mod == 3)
+                 goto illegal_op;
+             gen_lea_modrm(env, s, modrm);
++            gen_win_sse_alignment(s);
+             gen_sto_env_A0(s, offsetof(CPUX86State, xmm_regs[reg]));
+             break;
+         case 0x3f0: /* lddqu */
+@@ -3479,6 +3526,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+         case 0x26f: /* movdqu xmm, ea */
+             if (mod != 3) {
+                 gen_lea_modrm(env, s, modrm);
++                if (b == 0x028 || b == 0x128 || b == 0x16f) {
++                    gen_win_sse_alignment(s);
++                }
+                 gen_ldo_env_A0(s, offsetof(CPUX86State, xmm_regs[reg]));
+             } else {
+                 rm = (modrm & 7) | REX_B(s);
+@@ -3671,6 +3721,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+         case 0x27f: /* movdqu ea, xmm */
+             if (mod != 3) {
+                 gen_lea_modrm(env, s, modrm);
++                if (b == 0x029 || b == 0x129 || b == 0x17f) {
++                    gen_win_sse_alignment(s);
++                }
+                 gen_sto_env_A0(s, offsetof(CPUX86State, xmm_regs[reg]));
+             } else {
+                 rm = (modrm & 7) | REX_B(s);
+@@ -3780,7 +3833,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+             break;
+         case 0x02a: /* cvtpi2ps */
+         case 0x12a: /* cvtpi2pd */
+-            gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
++            if (!s->uc->win) {
++                gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
++            }
+             if (mod != 3) {
+                 gen_lea_modrm(env, s, modrm);
+                 op2_offset = offsetof(CPUX86State,mmx_t0);
+@@ -3801,6 +3856,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+                 gen_helper_cvtpi2pd(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1);
+                 break;
+             }
++            if (s->uc->win) {
++                gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
++            }
+             break;
+         case 0x22a: /* cvtsi2ss */
+         case 0x32a: /* cvtsi2sd */
+@@ -3825,9 +3883,14 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+         case 0x12c: /* cvttpd2pi */
+         case 0x02d: /* cvtps2pi */
+         case 0x12d: /* cvtpd2pi */
+-            gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
++            if (!s->uc->win) {
++                gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
++            }
+             if (mod != 3) {
+                 gen_lea_modrm(env, s, modrm);
++                if (b == 0x12c || b == 0x12d) {
++                    gen_win_sse_alignment(s);
++                }
+                 op2_offset = offsetof(CPUX86State,xmm_t0);
+                 gen_ldo_env_A0(s, op2_offset);
+             } else {
+@@ -3851,6 +3914,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+                 gen_helper_cvtpd2pi(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1);
+                 break;
+             }
++            if (s->uc->win) {
++                gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
++            }
+             break;
+         case 0x22c: /* cvttss2si */
+         case 0x32c: /* cvttsd2si */
+@@ -4017,9 +4083,11 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+                                         offsetof(ZMMReg, ZMM_W(0)));
+                         break;
+                     case 0x2a:            /* movntqda */
++                        gen_win_sse_alignment(s);
+                         gen_ldo_env_A0(s, op1_offset);
+                         return;
+                     default:
++                        gen_win_sse_alignment(s);
+                         gen_ldo_env_A0(s, op2_offset);
+                     }
+                 }
+@@ -4563,7 +4631,18 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+                 } else {
+                     op2_offset = offsetof(CPUX86State,xmm_t0);
+                     gen_lea_modrm(env, s, modrm);
+-                    gen_ldo_env_A0(s, op2_offset);
++                    if (s->uc->win && b == 0x0a) {
++                        gen_op_ld_v(s, MO_32, s->T0, s->A0);
++                        tcg_gen_st32_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env, op2_offset);
++                    } else if (s->uc->win && b == 0x0b) {
++                        gen_ldq_env_A0(s, op2_offset);
++                    } else {
++                        /* PCMPxSTRx explicitly permits unaligned memory. */
++                        if (b < 0x60 || b > 0x63) {
++                            gen_win_sse_alignment(s);
++                        }
++                        gen_ldo_env_A0(s, op2_offset);
++                    }
+                 }
+             } else {
+                 op1_offset = offsetof(CPUX86State,fpregs[reg].mmx);
+@@ -4695,7 +4774,8 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+                     gen_ldq_env_A0(s, offsetof(CPUX86State, xmm_t0.ZMM_D(0)));
+                     break;
+                 default:
+-                    /* 128 bit access */
++                    /* Legacy packed operands are aligned; VEX operands are not. */
++                    gen_win_sse_alignment(s);
+                     gen_ldo_env_A0(s, op2_offset);
+                     break;
+                 }
+@@ -4785,7 +4865,8 @@ static void sync_eflags(DisasContext *s, TCGContext *tcg_ctx)
+ /* convert one instruction. s->base.is_jmp is set if the translation must
+    be stopped. Return the next pc value */
+ /* Unicorn: CODE hook 的指令长度在译码结束后回填，替换 gen_uc_tracecode 的占位 0xF1F1F1F1。
+- * 正常返回、超长 #GP（sigsetjmp）、illegal_op 与 unknown_op 各返回路径都回填实际已译码长度。
++ * 正常返回路径回填（原行为）；超长 #GP（sigsetjmp）、illegal_op 与 unknown_op 路径原版不回填，
++ * 只对接管实例（uc->win 非 NULL）回填，普通实例保持原行为（docs/runtime.md#emu）。
+  * prev_op 为 gen_uc_tracecode 之前的最后一条 op，其后一条即带长度参数的 op；为 NULL 时取队首。 */
+ static void patch_code_hook_size(DisasContext *s, TCGContext *tcg_ctx, bool insn_hook, TCGOp *prev_op,
+                                  target_ulong pc_start)
+@@ -4805,7 +4886,7 @@ static void patch_code_hook_size(DisasContext *s, TCGContext *tcg_ctx, bool insn
+ 
+ /* Windows 后端：VEX 编码只保留 BMI1 / BMI2 的通用寄存器指令（0F38 F2/F3/F5/F6/F7 与 0F3A F0）。
+  * QEMU 5.0.1 的 TCG 不实现 AVX：VEX.L=0 的 SSE 编码会忽略 vvvv 而静默算错，其余编码一律按非法指令处理，
+- * 与 AVX 未启用的处理器对 VEX 指令产生 #UD 一致（docs/runtime.md#emu）。map 为解码得到的 0x1xx 前缀映射。 */
++ * 与 AVX 未启用的处理器对 VEX 指令产生 #UD 一致（docs/runtime.md#emu）。只对接管实例生效。map 为解码得到的 0x1xx 前缀映射。 */
+ static bool vex_is_bmi(int map, int opcode)
+ {
+     if (map == 0x138) {
+@@ -4877,7 +4958,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+     s->vex_v = 0;
+     if (sigsetjmp(s->jmpbuf, 0) != 0) {
+         gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
+-        patch_code_hook_size(s, tcg_ctx, insn_hook, prev_op, pc_start);
++        if (s->uc->win != NULL) {
++            patch_code_hook_size(s, tcg_ctx, insn_hook, prev_op, pc_start);
++        }
+         return s->pc;
+     }
+ 
+@@ -5019,7 +5102,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+             s->vex_l = (vex3 >> 2) & 1;
+             prefixes |= pp_prefix[vex3 & 3] | PREFIX_VEX;
+             /* 0F38 / 0F3A 映射的操作码字节尚未读取：先窥视，再由正常译码读取。 */
+-            if (!vex_is_bmi(b, (b == 0x138 || b == 0x13a) ? translator_ldub(tcg_ctx, env, s->pc) : 0)) {
++            if (s->uc->win != NULL &&
++                !vex_is_bmi(b, (b == 0x138 || b == 0x13a) ? translator_ldub(tcg_ctx, env, s->pc) : 0)) {
++                win_insn_info_set(s, RUNTIME_INSN_VEX);
+                 goto illegal_op;
+             }
+         }
+@@ -5287,6 +5372,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                     goto illegal_op;
+                 }
+                 tcg_gen_movi_tl(tcg_ctx, s->T0, ~0);
++                s->win_atomic_rmw = true;
+                 tcg_gen_atomic_xor_fetch_tl(tcg_ctx, s->T0, s->A0, s->T0,
+                                             s->mem_index, ot | MO_LE);
+             } else {
+@@ -5318,6 +5404,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                 t2 = tcg_temp_new(tcg_ctx);
+                 tcg_gen_mov_tl(tcg_ctx, t2, t0);
+                 tcg_gen_neg_tl(tcg_ctx, t1, t0);
++                s->win_atomic_rmw = true;
+                 tcg_gen_atomic_cmpxchg_tl(tcg_ctx, t0, a0, t0, t1,
+                                           s->mem_index, ot | MO_LE);
+                 tcg_temp_free(tcg_ctx, t1);
+@@ -5739,6 +5826,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+         } else {
+             gen_lea_modrm(env, s, modrm);
+             if (s->prefix & PREFIX_LOCK) {
++                s->win_atomic_rmw = true;
+                 tcg_gen_atomic_fetch_add_tl(tcg_ctx, s->T1, s->A0, s->T0,
+                                             s->mem_index, ot | MO_LE);
+                 tcg_gen_add_tl(tcg_ctx, s->T0, s->T0, s->T1);
+@@ -5772,6 +5860,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                     goto illegal_op;
+                 }
+                 gen_lea_modrm(env, s, modrm);
++                s->win_atomic_rmw = true;
+                 tcg_gen_atomic_cmpxchg_tl(tcg_ctx, oldv, s->A0, cmpv, newv,
+                                           s->mem_index, ot | MO_LE);
+                 gen_op_mov_reg_v(s, ot, R_EAX, oldv);
+@@ -5825,6 +5914,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                 gen_lea_modrm(env, s, modrm);
+                 if ((s->prefix & PREFIX_LOCK) &&
+                     (tb_cflags(s->base.tb) & CF_PARALLEL)) {
++                    s->win_atomic_rmw = true;
+                     gen_helper_cmpxchg16b(tcg_ctx, tcg_ctx->cpu_env, s->A0);
+                 } else {
+                     gen_helper_cmpxchg16b_unlocked(tcg_ctx, tcg_ctx->cpu_env, s->A0);
+@@ -5839,6 +5929,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+             gen_lea_modrm(env, s, modrm);
+             if ((s->prefix & PREFIX_LOCK) &&
+                 (tb_cflags(s->base.tb) & CF_PARALLEL)) {
++                s->win_atomic_rmw = true;
+                 gen_helper_cmpxchg8b(tcg_ctx, tcg_ctx->cpu_env, s->A0);
+             } else {
+                 gen_helper_cmpxchg8b_unlocked(tcg_ctx, tcg_ctx->cpu_env, s->A0);
+@@ -6231,6 +6322,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+             gen_lea_modrm(env, s, modrm);
+             gen_op_mov_v_reg(s, ot, s->T0, reg);
+             /* for xchg, lock is implicit */
++            s->win_atomic_rmw = true;
+             tcg_gen_atomic_xchg_tl(tcg_ctx, s->T1, s->A0, s->T0,
+                                    s->mem_index, ot | MO_LE);
+             gen_op_mov_reg_v(s, ot, reg, s->T1);
+@@ -6379,6 +6471,15 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+             mod = (modrm >> 6) & 3;
+             rm = modrm & 7;
+             op = ((b & 7) << 3) | ((modrm >> 3) & 7);
++            if (s->uc->win) {
++                bool no_wait = (mod != 3 && (op == 0x0e || op == 0x0f ||
++                                            op == 0x2e || op == 0x2f)) ||
++                               (b == 0xdb && modrm >= 0xe0 && modrm <= 0xe4) ||
++                               (b == 0xdf && modrm == 0xe0);
++                if (!no_wait) {
++                    gen_helper_fwait(tcg_ctx, tcg_ctx->cpu_env);
++                }
++            }
+             if (mod != 3) {
+                 /* memory op */
+                 AddressParts a = gen_lea_modrm_0(env, s, modrm);
+@@ -7542,16 +7643,19 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                 gen_op_ld_v(s, ot, s->T0, s->A0);
+                 break;
+             case 1: /* bts */
++                s->win_atomic_rmw = true;
+                 tcg_gen_atomic_fetch_or_tl(tcg_ctx, s->T0, s->A0, s->tmp0,
+                                            s->mem_index, ot | MO_LE);
+                 break;
+             case 2: /* btr */
+                 tcg_gen_not_tl(tcg_ctx, s->tmp0, s->tmp0);
++                s->win_atomic_rmw = true;
+                 tcg_gen_atomic_fetch_and_tl(tcg_ctx, s->T0, s->A0, s->tmp0,
+                                             s->mem_index, ot | MO_LE);
+                 break;
+             default:
+             case 3: /* btc */
++                s->win_atomic_rmw = true;
+                 tcg_gen_atomic_fetch_xor_tl(tcg_ctx, s->T0, s->A0, s->tmp0,
+                                             s->mem_index, ot | MO_LE);
+                 break;
+@@ -9202,17 +9306,28 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+         goto unknown_op;
+     }
+ 
++    if (s->uc->win != NULL && s->win_atomic_rmw) {
++        /* The helper has committed; finish result/flags before observing stop.
++         * Exit with the next PC, preserving a hook's explicit PC redirect. */
++        gen_update_cc_op(s);
++        gen_helper_win_atomic_retire(tcg_ctx, tcg_ctx->cpu_env,
++            tcg_const_tl(tcg_ctx, s->pc - s->cs_base));
++    }
+     patch_code_hook_size(s, tcg_ctx, insn_hook, prev_op, pc_start);
+     return s->pc;
+ 
+  illegal_op:
+     gen_illegal_opcode(s);
+-    patch_code_hook_size(s, tcg_ctx, insn_hook, prev_op, pc_start);
++    if (s->uc->win != NULL) {
++        patch_code_hook_size(s, tcg_ctx, insn_hook, prev_op, pc_start);
++    }
+     return s->pc;
+ 
+  unknown_op:
+     gen_unknown_opcode(env, s);
+-    patch_code_hook_size(s, tcg_ctx, insn_hook, prev_op, pc_start);
++    if (s->uc->win != NULL) {
++        patch_code_hook_size(s, tcg_ctx, insn_hook, prev_op, pc_start);
++    }
+     return s->pc;
+ }
+ 
+@@ -9378,7 +9493,10 @@ static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
+     TCGContext *tcg_ctx = dc->uc->tcg_ctx;
+ 
+     dc->prev_pc = dc->base.pc_next - dc->cs_base;
+-    tcg_gen_insn_start(tcg_ctx, dc->base.pc_next, dc->cc_op);
++    tcg_gen_insn_start(tcg_ctx, dc->base.pc_next, dc->cc_op, 0);
++    dc->win_insn_start = tcg_last_op(tcg_ctx);
++    dc->win_insn_info = 0;
++    dc->win_atomic_rmw = false;
+ }
+ 
+ static bool i386_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cpu,
+@@ -9430,6 +9548,11 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+         dc->base.is_jmp = DISAS_TOO_MANY;
+     } else if ((pc_next - dc->base.pc_first) >= (TARGET_PAGE_SIZE - 32)) {
+         dc->base.is_jmp = DISAS_TOO_MANY;
++    } else if (dc->uc->win != NULL && dc->base.is_jmp == DISAS_NEXT &&
++               (pc_next & TARGET_PAGE_MASK) != (dc->base.pc_first & TARGET_PAGE_MASK)) {
++        /* 接管实例：下一条指令起于另一页时结束本块，使每页的取指归属与代码一致性在块入口判定
++         * （docs/runtime.md#代码一致性）。跨页的单条指令仍属本块。 */
++        dc->base.is_jmp = DISAS_TOO_MANY;
+     }
+ 
+     dc->base.pc_next = pc_next;
+@@ -9476,6 +9599,7 @@ void restore_state_to_opc(CPUX86State *env, TranslationBlock *tb,
+ {
+     int cc_op = data[1];
+     env->eip = data[0] - tb->cs_base;
++    env->win_insn_info = (uint32_t)data[2];
+     if (cc_op != CC_OP_DYNAMIC) {
+         env->cc_op = cc_op;
+     }
+diff --git a/qemu/target/i386/unicorn.c b/qemu/target/i386/unicorn.c
+index 1e79b94..21b8718 100644
+--- a/qemu/target/i386/unicorn.c
++++ b/qemu/target/i386/unicorn.c
+@@ -2087,3 +2087,122 @@ void uc_init(struct uc_struct *uc)
+ }
+ 
+ /* vim: set ts=4 sts=4 sw=4 et:  */
++
++/* 集成补丁：接管实例的段基址、CPL 与整体 CPU 状态（docs/runtime.md 接管实例上的接口、docs/common.md CONTEXT 访问）。
++ * 32 位模式下原 uc_reg_write 不支持 FS_BASE，故由此直接写段缓存。 */
++#include "backend/runtime/runtime.h"
++
++void uc_win_x86_cpuid(struct uc_struct *uc, unsigned leaf, unsigned sub, unsigned regs[4])
++{
++    cpu_x86_cpuid(uc->cpu->env_ptr, leaf, sub, &regs[0], &regs[1], &regs[2], &regs[3]);
++}
++
++void uc_win_x86_attach(struct uc_struct *uc, uint64_t teb)
++{
++    CPUX86State *env = &((X86CPU *)uc->cpu)->env;
++    if (uc->mode == UC_MODE_64) {
++        env->segs[R_GS].base = teb;
++    } else {
++        env->segs[R_FS].base = teb;
++    }
++    env->hflags = (env->hflags & ~HF_CPL_MASK) | 3;
++    env->cr[0] |= CR0_NE_MASK;
++    env->cr[4] |= CR4_OSXMMEXCPT_MASK;
++    env->sse_status.x86_denormal_operand = true;
++}
++
++/* FXSAVE 映像与 env 的互转，布局同 do_fxsave / do_fxrstor（fpu_helper.c）；包括 FIP/FDP/FOP 与 x86 选择子。 */
++void uc_win_x86_state_get(struct uc_struct *uc, runtime_cpu_state_t *s)
++{
++    CPUX86State *env = &((X86CPU *)uc->cpu)->env;
++    int nregs = uc->mode == UC_MODE_64 ? 16 : 8;
++    int i;
++    memset(s, 0, sizeof(*s));
++    for (i = 0; i < nregs; i++) {
++        s->gpr[i] = env->regs[i];
++    }
++    s->pc = env->eip;
++    s->eflags = (uint32_t)cpu_compute_eflags(env);
++    uint16_t fsw = (env->fpus & ~0x3800) | (env->fpstt & 0x7) << 11;
++    uint8_t ftw = 0;
++    for (i = 0; i < 8; i++) {
++        ftw |= (uint8_t)((env->fptags[i] ^ 1) << i);
++    }
++    memcpy(s->fx + 0, &env->fpuc, 2);
++    memcpy(s->fx + 2, &fsw, 2);
++    s->fx[4] = ftw;
++    memcpy(s->fx + 6, &env->fpop, 2);
++    if (uc->mode == UC_MODE_64) {
++        memcpy(s->fx + 8, &env->fpip, 8);
++        memcpy(s->fx + 16, &env->fpdp, 8);
++    } else {
++        uint32_t ip = env->fpip, dp = env->fpdp;
++        memcpy(s->fx + 8, &ip, 4);
++        memcpy(s->fx + 12, &env->fpcs, 2);
++        memcpy(s->fx + 16, &dp, 4);
++        memcpy(s->fx + 20, &env->fpds, 2);
++    }
++    memcpy(s->fx + 24, &env->mxcsr, 4);
++    uint32_t mask = 0xffff;
++    memcpy(s->fx + 28, &mask, 4);
++    for (i = 0; i < 8; i++) {
++        floatx80 st = env->fpregs[(env->fpstt + i) & 7].d;
++        memcpy(s->fx + 32 + 16 * i, &st.low, 8);
++        memcpy(s->fx + 32 + 16 * i + 8, &st.high, 2);
++    }
++    for (i = 0; i < nregs; i++) {
++        memcpy(s->fx + 160 + 16 * i, &env->xmm_regs[i].ZMM_Q(0), 8);
++        memcpy(s->fx + 160 + 16 * i + 8, &env->xmm_regs[i].ZMM_Q(1), 8);
++        memcpy(s->ymmh + 16 * i, &env->xmm_regs[i].ZMM_Q(2), 8);
++        memcpy(s->ymmh + 16 * i + 8, &env->xmm_regs[i].ZMM_Q(3), 8);
++    }
++}
++
++void uc_win_x86_state_set(struct uc_struct *uc, const runtime_cpu_state_t *s)
++{
++    CPUX86State *env = &((X86CPU *)uc->cpu)->env;
++    int nregs = uc->mode == UC_MODE_64 ? 16 : 8;
++    int i;
++    for (i = 0; i < nregs; i++) {
++        env->regs[i] = uc->mode == UC_MODE_64 ? s->gpr[i] : (uint32_t)s->gpr[i];
++    }
++    env->eip = uc->mode == UC_MODE_64 ? s->pc : (uint32_t)s->pc;
++    cpu_load_eflags(env, s->eflags, -1);
++    uint16_t fcw, fsw;
++    uint32_t mxcsr;
++    memcpy(&fcw, s->fx + 0, 2);
++    memcpy(&fsw, s->fx + 2, 2);
++    memcpy(&mxcsr, s->fx + 24, 4);
++    env->fpstt = (fsw >> 11) & 7;
++    env->fpus = fsw & ~0x3800;
++    memcpy(&env->fpop, s->fx + 6, 2);
++    if (uc->mode == UC_MODE_64) {
++        memcpy(&env->fpip, s->fx + 8, 8);
++        memcpy(&env->fpdp, s->fx + 16, 8);
++    } else {
++        uint32_t ip = 0, dp = 0;
++        memcpy(&ip, s->fx + 8, 4);
++        memcpy(&env->fpcs, s->fx + 12, 2);
++        memcpy(&dp, s->fx + 16, 4);
++        memcpy(&env->fpds, s->fx + 20, 2);
++        env->fpip = ip;
++        env->fpdp = dp;
++    }
++    for (i = 0; i < 8; i++) {
++        env->fptags[i] = ((s->fx[4] >> i) & 1) ^ 1;
++    }
++    for (i = 0; i < 8; i++) {
++        floatx80 st;
++        memcpy(&st.low, s->fx + 32 + 16 * i, 8);
++        memcpy(&st.high, s->fx + 32 + 16 * i + 8, 2);
++        env->fpregs[(env->fpstt + i) & 7].d = st;
++    }
++    cpu_set_fpuc(env, fcw);
++    cpu_set_mxcsr(env, mxcsr);
++    for (i = 0; i < nregs; i++) {
++        memcpy(&env->xmm_regs[i].ZMM_Q(0), s->fx + 160 + 16 * i, 8);
++        memcpy(&env->xmm_regs[i].ZMM_Q(1), s->fx + 160 + 16 * i + 8, 8);
++        memcpy(&env->xmm_regs[i].ZMM_Q(2), s->ymmh + 16 * i, 8);
++        memcpy(&env->xmm_regs[i].ZMM_Q(3), s->ymmh + 16 * i + 8, 8);
++    }
++}
+diff --git a/qemu/tcg/tcg-op.c b/qemu/tcg/tcg-op.c
+index d0223ea..1e3ae14 100644
+--- a/qemu/tcg/tcg-op.c
++++ b/qemu/tcg/tcg-op.c
+@@ -3115,7 +3115,7 @@ typedef void (*gen_atomic_op_i32)(TCGContext *tcg_ctx, TCGv_i32, TCGv_env, TCGv,
+ typedef void (*gen_atomic_op_i64)(TCGContext *tcg_ctx, TCGv_i64, TCGv_env, TCGv,
+                                   TCGv_i64, TCGv_i32);
+ 
+-#ifdef CONFIG_ATOMIC64
++#if defined(CONFIG_ATOMIC64) || defined(CONFIG_WIN32)
+ # define WITH_ATOMIC64(X) X,
+ #else
+ # define WITH_ATOMIC64(X)
+@@ -3194,7 +3194,7 @@ void tcg_gen_atomic_cmpxchg_i64(TCGContext *tcg_ctx, TCGv_i64 retv, TCGv addr, T
+         }
+         tcg_temp_free_i64(tcg_ctx, t1);
+     } else if ((memop & MO_SIZE) == MO_64) {
+-#ifdef CONFIG_ATOMIC64
++#if defined(CONFIG_ATOMIC64) || defined(CONFIG_WIN32)
+         gen_atomic_cx_i64 gen;
+ 
+         gen = table_cmpxchg[memop & (MO_SIZE | MO_BSWAP)];
+@@ -3296,7 +3296,7 @@ static void do_atomic_op_i64(TCGContext *tcg_ctx, TCGv_i64 ret, TCGv addr, TCGv_
+     memop = tcg_canonicalize_memop(memop, 1, 0);
+ 
+     if ((memop & MO_SIZE) == MO_64) {
+-#ifdef CONFIG_ATOMIC64
++#if defined(CONFIG_ATOMIC64) || defined(CONFIG_WIN32)
+         gen_atomic_op_i64 gen;
+ 
+         gen = table[memop & (MO_SIZE | MO_BSWAP)];
+diff --git a/qemu/util/qemu-thread-win32.c b/qemu/util/qemu-thread-win32.c
+index 3a85e6a..c078012 100644
+--- a/qemu/util/qemu-thread-win32.c
++++ b/qemu/util/qemu-thread-win32.c
+@@ -148,7 +148,9 @@ HANDLE qemu_thread_get_handle(QemuThread *thread)
+ 
+     assert(data->mode != QEMU_THREAD_DETACHED);
+     EnterCriticalSection(&data->cs);
+-    if (!data->exited) {
++    /* Managed stop enumerates the process only after the real timer thread ends.
++     * exited marks the routine result before _endthreadex finishes. */
++    if (!data->exited || data->uc->win) {
+         handle = OpenThread(SYNCHRONIZE | THREAD_SUSPEND_RESUME, FALSE,
+                             thread->tid);
+     } else {
+diff --git a/qemu/util/setjmp-wrapper-win32.asm b/qemu/util/setjmp-wrapper-win32.asm
+index 6e6b6ab..68ff651 100644
+--- a/qemu/util/setjmp-wrapper-win32.asm
++++ b/qemu/util/setjmp-wrapper-win32.asm
+@@ -1,26 +1,106 @@
+-EXTERN _setjmp: proc
+-PUBLIC _setjmp_wrapper
++; x64 MSVC / clang-cl: uc_setjmp / uc_longjmp, used by sigsetjmp / siglongjmp
++; (qemu/include/sysemu/os-win32.h). They never go through the CRT.
++;
++; The CRT longjmp cannot be used: vcruntime140 (and ntdll, msvcrt, ucrtbase)
++; longjmp first validates the jump buffer and, when CFG is enforced in the
++; process, fast-fails (FAST_FAIL_INVALID_SET_OF_CONTEXT) on Frame == 0
++; (crt/src/vcruntime/jbcxrval.c). Frame != 0 makes it unwind through JIT frames
++; that carry no unwind info, which fails as well.
++; See the x64 jump buffer section of the Windows backend docs (docs/runtime.md).
++;
++; The buffer keeps the _JUMP_BUFFER layout (jmp_buf, 256 bytes) and the state
++; restored by the CRT non-unwinding path; the Frame slot holds the shadow stack
++; pointer (0 when no shadow stack is active). Both are leaf functions.
+ 
+-_TEXT SEGMENT
+-
+-_setjmp_wrapper PROC
++PUBLIC uc_setjmp
++PUBLIC uc_longjmp
+ 
+-; Why do we need this wrapper?
+-; Short answer: Windows default implementation of setjmp/longjmp is incompatible with generated code.
+-; A longer answer: https://blog.lazym.io/2020/09/21/Unicorn-Devblog-setjmp-longjmp-on-Windows/.
++_TEXT SEGMENT
+ 
+-; From qemu os-win32 comments:
+-; > On w64, setjmp is implemented by _setjmp which needs a second parameter.
+-; > If this parameter is NULL, longjump does no stack unwinding.
+-; > That is what we need for QEMU. Passing the value of register rsp (default)
+-; > lets longjmp try a stack unwinding which will crash with generated code.
+-; It's true indeed, but MSVC doesn't has a setjmp signature which receives two arguements.
+-; Therefore, we add a wrapper to keep the second argument zero.
+-xor rdx, rdx
+-jmp _setjmp
++; int uc_setjmp(jmp_buf env)
++uc_setjmp PROC
++    xor eax, eax
++    rdsspq rax                 ; NOP (rax stays 0) without an active shadow stack
++    mov [rcx+00h], rax
++    mov [rcx+08h], rbx
++    lea r8, [rsp+8]            ; caller rsp after return
++    mov [rcx+10h], r8
++    mov [rcx+18h], rbp
++    mov [rcx+20h], rsi
++    mov [rcx+28h], rdi
++    mov [rcx+30h], r12
++    mov [rcx+38h], r13
++    mov [rcx+40h], r14
++    mov [rcx+48h], r15
++    mov r8, [rsp]              ; return address
++    mov [rcx+50h], r8
++    stmxcsr dword ptr [rcx+58h]
++    fnstcw word ptr [rcx+5Ch]
++    movdqu xmmword ptr [rcx+60h], xmm6
++    movdqu xmmword ptr [rcx+70h], xmm7
++    movdqu xmmword ptr [rcx+80h], xmm8
++    movdqu xmmword ptr [rcx+90h], xmm9
++    movdqu xmmword ptr [rcx+0A0h], xmm10
++    movdqu xmmword ptr [rcx+0B0h], xmm11
++    movdqu xmmword ptr [rcx+0C0h], xmm12
++    movdqu xmmword ptr [rcx+0D0h], xmm13
++    movdqu xmmword ptr [rcx+0E0h], xmm14
++    movdqu xmmword ptr [rcx+0F0h], xmm15
++    xor eax, eax
++    ret
++uc_setjmp ENDP
+ 
+-_setjmp_wrapper ENDP
++; void uc_longjmp(jmp_buf env, int val)
++uc_longjmp PROC
++    mov eax, edx
++    test eax, eax
++    jnz @F
++    inc eax                    ; longjmp(env, 0) returns 1
++@@:
++    ; shadow stack: pop entries until SSP equals the saved one
++    xor r8, r8
++    rdsspq r8
++    test r8, r8
++    jz noss
++    mov r9, [rcx+00h]
++    sub r9, r8                 ; bytes to pop (the saved SSP is higher)
++    shr r9, 3
++sslp:
++    test r9, r9
++    jz noss
++    mov r10, 255               ; incsspq uses the low 8 bits of its operand
++    cmp r9, r10
++    cmovb r10, r9
++    incsspq r10
++    sub r9, r10
++    jmp sslp
++noss:
++    mov rbx, [rcx+08h]
++    mov rbp, [rcx+18h]
++    mov rsi, [rcx+20h]
++    mov rdi, [rcx+28h]
++    mov r12, [rcx+30h]
++    mov r13, [rcx+38h]
++    mov r14, [rcx+40h]
++    mov r15, [rcx+48h]
++    ldmxcsr dword ptr [rcx+58h]
++    fnclex
++    fldcw word ptr [rcx+5Ch]
++    movdqu xmm6, xmmword ptr [rcx+60h]
++    movdqu xmm7, xmmword ptr [rcx+70h]
++    movdqu xmm8, xmmword ptr [rcx+80h]
++    movdqu xmm9, xmmword ptr [rcx+90h]
++    movdqu xmm10, xmmword ptr [rcx+0A0h]
++    movdqu xmm11, xmmword ptr [rcx+0B0h]
++    movdqu xmm12, xmmword ptr [rcx+0C0h]
++    movdqu xmm13, xmmword ptr [rcx+0D0h]
++    movdqu xmm14, xmmword ptr [rcx+0E0h]
++    movdqu xmm15, xmmword ptr [rcx+0F0h]
++    mov rdx, [rcx+50h]
++    mov rsp, [rcx+10h]
++    jmp rdx
++uc_longjmp ENDP
+ 
+ _TEXT ENDS
+ 
+-END
+\ No newline at end of file
++END
+diff --git a/uc.c b/uc.c
+index 75b89a0..68fc849 100644
+--- a/uc.c
++++ b/uc.c
+@@ -13,8 +13,12 @@
+ 
+ #include <time.h> // nanosleep
+ #include <string.h>
++#ifdef _MSC_VER
++#include <intrin.h>
++#endif
+ 
+ #include "uc_priv.h"
++#include "backend/runtime/runtime.h"
+ 
+ // target specific headers
+ #include "qemu/target/m68k/unicorn.h"
+@@ -297,6 +301,10 @@ static uc_err uc_init_engine(uc_engine *uc)
+         uc->reg_reset(uc);
+     }
+ 
++    if (uc->win) {
++        runtime_cpu_init(uc);
++    }
++
+     uc->context_content = UC_CTL_CONTEXT_CPU;
+ 
+     uc->unmapped_regions = g_array_new(false, false, sizeof(MemoryRegion *));
+@@ -499,6 +507,12 @@ uc_err uc_close(uc_engine *uc)
+     int i;
+     MemoryRegion *mr;
+ 
++    // 接管实例：另释放 runtime_instance_t 与 guest 栈
++    if (uc->win) {
++        runtime_instance_free(uc->win);
++        uc->win = NULL;
++    }
++
+     if (!uc->init_done) {
+         free(uc);
+         return UC_ERR_OK;
+@@ -780,6 +794,11 @@ static bool check_mem_area(uc_engine *uc, uint64_t address, size_t size)
+ uc_err uc_vmem_translate(uc_engine *uc, uint64_t address, uc_prot prot,
+                               uint64_t *paddress)
+ {
++    if (uc->win) {
++        /* 接管实例：guest 地址即真实地址，无地址翻译（docs/region.md#定制内存接口） */
++        *paddress = address;
++        return UC_ERR_OK;
++    }
+     UC_INIT(uc);
+ 
+     if (!(UC_PROT_READ == prot || UC_PROT_WRITE == prot ||
+@@ -816,6 +835,9 @@ UNICORN_EXPORT
+ uc_err uc_vmem_read(uc_engine *uc, uint64_t address, uc_prot prot,
+                            void *_bytes, size_t size)
+ {
++    if (uc->win) {
++        return runtime_mem_access(uc, address, prot, _bytes, size, false);
++    }
+     size_t count = 0, len;
+     uint8_t *bytes = _bytes;
+     uint64_t align;
+@@ -862,6 +884,9 @@ UNICORN_EXPORT
+ uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
+                            void *_bytes, size_t size)
+ {
++    if (uc->win) {
++        return runtime_mem_access(uc, address, prot, _bytes, size, true);
++    }
+     size_t count = 0, len;
+     uint8_t *bytes = _bytes;
+     uint64_t align;
+@@ -912,6 +937,9 @@ uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
+ UNICORN_EXPORT
+ uc_err uc_mem_read(uc_engine *uc, uint64_t address, void *_bytes, uint64_t size)
+ {
++    if (uc->win) {
++        return runtime_mem_access(uc, address, 0, _bytes, (size_t)size, false);
++    }
+     uint64_t count = 0, len;
+     uint8_t *bytes = _bytes;
+ 
+@@ -952,6 +980,9 @@ UNICORN_EXPORT
+ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
+                     uint64_t size)
+ {
++    if (uc->win) {
++        return runtime_mem_access(uc, address, 0, (void *)_bytes, (size_t)size, true);
++    }
+     uint64_t count = 0, len;
+     const uint8_t *bytes = _bytes;
+ 
+@@ -1077,6 +1108,7 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+                     uint64_t timeout, size_t count)
+ {
+     uc_err err;
++    bool pause_windows_threads = false;
+ 
+     // reset the counter
+     uc->emu_counter = 0;
+@@ -1221,11 +1253,19 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+         uc->exits[uc->nested_level - 1] = until;
+     }
+ 
++    if (uc->win) {
++        runtime_threads_resume(uc->win);
++    }
++
+     if (timeout) {
+         enable_emu_timer(uc, timeout * 1000); // microseconds -> nanoseconds
+     }
+ 
+-    uc->vm_start(uc);
++    if (uc->win) {
++        pause_windows_threads = runtime_execute(uc);
++    } else {
++        uc->vm_start(uc);
++    }
+ 
+     uc->nested_level--;
+ 
+@@ -1250,6 +1290,9 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+     // once we are done.
+     err = uc->invalid_error;
+     uc->invalid_error = 0;
++    if (pause_windows_threads) {
++        runtime_threads_suspend(uc);
++    }
+     return err;
+ }
+ 
+@@ -1390,6 +1433,9 @@ UNICORN_EXPORT
+ uc_err uc_mem_map(uc_engine *uc, uint64_t address, uint64_t size,
+                   uint32_t perms)
+ {
++    if (uc->win) {
++        return runtime_mem_map(uc, address, size, perms);
++    }
+     uc_err res;
+ 
+     UC_INIT(uc);
+@@ -1409,6 +1455,9 @@ UNICORN_EXPORT
+ uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
+                       uint32_t perms, void *ptr)
+ {
++    if (uc->win) {
++        return UC_ERR_ARG;
++    }
+     uc_err res;
+ 
+     UC_INIT(uc);
+@@ -1434,6 +1483,9 @@ uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
+                    uc_cb_mmio_read_t read_cb, void *user_data_read,
+                    uc_cb_mmio_write_t write_cb, void *user_data_write)
+ {
++    if (uc->win) {
++        return UC_ERR_ARG;
++    }
+     uc_err res;
+ 
+     UC_INIT(uc);
+@@ -1713,6 +1765,9 @@ UNICORN_EXPORT
+ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
+                       uint32_t perms)
+ {
++    if (uc->win) {
++        return runtime_mem_protect(uc, address, size, perms);
++    }
+     MemoryRegion *mr;
+     uint64_t addr = address;
+     uint64_t pc;
+@@ -1835,6 +1890,9 @@ static uc_err uc_mem_unmap_snapshot(struct uc_struct *uc, uint64_t address,
+ UNICORN_EXPORT
+ uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
+ {
++    if (uc->win) {
++        return runtime_mem_unmap(uc, address, size);
++    }
+     MemoryRegion *mr;
+     uint64_t addr;
+     uint64_t count, len;
+@@ -2100,6 +2158,17 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+                          int64_t address)
+ {
+     struct uc_struct *uc = handle;
++    uintptr_t jit_return = 0;
++    unsigned flush_count = 0;
++    bool counted = false;
++    if (uc->win) {
++        flush_count = uc_win_tb_flush_count(uc);
++#ifdef _MSC_VER
++        jit_return = (uintptr_t)_ReturnAddress();
++#else
++        jit_return = (uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0));
++#endif
++    }
+     struct list_item *cur;
+     struct hook *hook;
+     int hook_flags =
+@@ -2146,6 +2215,9 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+         }
+ 
+         if (HOOK_BOUND_CHECK(hook, (uint64_t)address)) {
++            if (uc->win && hook == (struct hook *)(uintptr_t)uc->count_hook) {
++                counted = true;
++            }
+             JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
+                 uc, address, size, hook->user_data));
+         }
+@@ -2162,11 +2234,17 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+             break;
+         }
+     }
++    if (uc->win) {
++        uc_win_hook_return(uc, jit_return, flush_count, counted);
++    }
+ }
+ 
+ UNICORN_EXPORT
+ uc_err uc_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count)
+ {
++    if (uc->win) {
++        return runtime_mem_regions(uc, regions, count);
++    }
+     uint32_t i;
+     uc_mem_region *r = NULL;
+ 
+@@ -2911,6 +2989,11 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+ 
+         if (rw == UC_CTL_IO_WRITE) {
+             uc->tb_flush(uc);
++            if (uc->win && uc->nested_level != 0) {
++                /* Pre-commit callbacks retry the current instruction; an
++                 * atomic post callback exits only after its existing retire. */
++                break_translation_loop(uc);
++            }
+         } else {
+             err = UC_ERR_ARG;
+         }

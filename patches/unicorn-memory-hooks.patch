@@ -1,0 +1,864 @@
+diff --git a/qemu/accel/tcg/atomic_template.h b/qemu/accel/tcg/atomic_template.h
+index 1b70aa4..0981c14 100644
+--- a/qemu/accel/tcg/atomic_template.h
++++ b/qemu/accel/tcg/atomic_template.h
+@@ -57,6 +57,23 @@
+ # define ABI_TYPE  uint32_t
+ #endif
+ 
++/* Managed helpers use one width-correct shared-memory RMW, including its hooks. */
++#if DATA_SIZE == 16
++# define WIN_VALUE(V) ((runtime_atomic_value_t){int128_getlo(V), int128_gethi(V)})
++# define WIN_RESULT(V) int128_make128((V).lo, (V).hi)
++#else
++# define WIN_VALUE(V) ((runtime_atomic_value_t){(DATA_TYPE)(V), 0})
++# define WIN_RESULT(V) ((ABI_TYPE)(V).lo)
++#endif
++#define WIN_ATOMIC_RETURN(OP, CMP, VALUE, NEW) do {                    \
++    if (env->uc->win) {                                                \
++        win_atomic_result_t win_result = win_atomic_memory(env, addr,  \
++            DATA_SIZE, OP, CMP, VALUE, oi, WIN_ATOMIC_RETADDR);         \
++        runtime_atomic_value_t win_value = (NEW) ? win_result.new_value : win_result.old_value; \
++        return WIN_RESULT(win_value);                                 \
++    }                                                                 \
++} while (0)
++
+ /* Define host-endian atomic operations.  Note that END is used within
+    the ATOMIC_NAME macro, and redefined below.  */
+ #if DATA_SIZE == 1
+@@ -70,6 +87,7 @@
+ ABI_TYPE ATOMIC_NAME(cmpxchg)(CPUArchState *env, target_ulong addr,
+                               ABI_TYPE cmpv, ABI_TYPE newv EXTRA_ARGS)
+ {
++    WIN_ATOMIC_RETURN(WIN_ATOMIC_CMPXCHG, WIN_VALUE(cmpv), WIN_VALUE(newv), false);
+     ATOMIC_MMU_DECLS;
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;
+     DATA_TYPE ret;
+@@ -78,7 +96,7 @@ ABI_TYPE ATOMIC_NAME(cmpxchg)(CPUArchState *env, target_ulong addr,
+     ret = atomic16_cmpxchg(haddr, cmpv, newv);
+ #else
+ #ifdef _MSC_VER
+-    ret = atomic_cmpxchg__nocheck((long *)haddr, cmpv, newv);
++    ret = atomic_cmpxchg__nocheck((long *)haddr, (long)cmpv, (long)newv);
+ #else
+     ret = atomic_cmpxchg__nocheck(haddr, cmpv, newv);
+ #endif
+@@ -113,6 +131,7 @@ void ATOMIC_NAME(st)(CPUArchState *env, target_ulong addr,
+ ABI_TYPE ATOMIC_NAME(xchg)(CPUArchState *env, target_ulong addr,
+                            ABI_TYPE val EXTRA_ARGS)
+ {
++    WIN_ATOMIC_RETURN(WIN_ATOMIC_XCHG, ((runtime_atomic_value_t){0}), WIN_VALUE(val), false);
+     ATOMIC_MMU_DECLS;
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;
+     DATA_TYPE ret;
+@@ -125,22 +144,24 @@ ABI_TYPE ATOMIC_NAME(xchg)(CPUArchState *env, target_ulong addr,
+ }
+ 
+ #ifdef _MSC_VER
+-#define GEN_ATOMIC_HELPER(X)                                        \
++#define GEN_ATOMIC_HELPER(X, OP, NEW)                                        \
+ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+                         ABI_TYPE val EXTRA_ARGS)                    \
+ {                                                                   \
++    WIN_ATOMIC_RETURN(OP, ((runtime_atomic_value_t){0}), WIN_VALUE(val), NEW); \
+     ATOMIC_MMU_DECLS;                                               \
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;                           \
+     DATA_TYPE ret;                                                  \
+-    ret = atomic_##X((long *)haddr, val);                           \
++    ret = atomic_##X((long *)haddr, (long)val);                           \
+     ATOMIC_MMU_CLEANUP;                                             \
+     return ret;                                                     \
+ }
+ #else
+-#define GEN_ATOMIC_HELPER(X)                                        \
++#define GEN_ATOMIC_HELPER(X, OP, NEW)                                        \
+ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+                         ABI_TYPE val EXTRA_ARGS)                    \
+ {                                                                   \
++    WIN_ATOMIC_RETURN(OP, ((runtime_atomic_value_t){0}), WIN_VALUE(val), NEW); \
+     ATOMIC_MMU_DECLS;                                               \
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;                           \
+     DATA_TYPE ret;                                                  \
+@@ -150,14 +171,14 @@ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+ }
+ #endif
+ 
+-GEN_ATOMIC_HELPER(fetch_add)
+-GEN_ATOMIC_HELPER(fetch_and)
+-GEN_ATOMIC_HELPER(fetch_or)
+-GEN_ATOMIC_HELPER(fetch_xor)
+-GEN_ATOMIC_HELPER(add_fetch)
+-GEN_ATOMIC_HELPER(and_fetch)
+-GEN_ATOMIC_HELPER(or_fetch)
+-GEN_ATOMIC_HELPER(xor_fetch)
++GEN_ATOMIC_HELPER(fetch_add, WIN_ATOMIC_ADD, false)
++GEN_ATOMIC_HELPER(fetch_and, WIN_ATOMIC_AND, false)
++GEN_ATOMIC_HELPER(fetch_or, WIN_ATOMIC_OR, false)
++GEN_ATOMIC_HELPER(fetch_xor, WIN_ATOMIC_XOR, false)
++GEN_ATOMIC_HELPER(add_fetch, WIN_ATOMIC_ADD, true)
++GEN_ATOMIC_HELPER(and_fetch, WIN_ATOMIC_AND, true)
++GEN_ATOMIC_HELPER(or_fetch, WIN_ATOMIC_OR, true)
++GEN_ATOMIC_HELPER(xor_fetch, WIN_ATOMIC_XOR, true)
+ 
+ #undef GEN_ATOMIC_HELPER
+ 
+@@ -168,10 +189,11 @@ GEN_ATOMIC_HELPER(xor_fetch)
+  * Trace this load + RMW loop as a single RMW op. This way, regardless
+  * of CF_PARALLEL's value, we'll trace just a read and a write.
+  */
+-#define GEN_ATOMIC_HELPER_FN(X, FN, XDATA_TYPE, RET)                \
++#define GEN_ATOMIC_HELPER_FN(X, FN, XDATA_TYPE, RET, OP, NEW)                \
+ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+                         ABI_TYPE xval EXTRA_ARGS)                   \
+ {                                                                   \
++    WIN_ATOMIC_RETURN(OP, ((runtime_atomic_value_t){0}), WIN_VALUE(xval), NEW); \
+     ATOMIC_MMU_DECLS;                                               \
+     XDATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;                          \
+     XDATA_TYPE cmp, old, new, val = xval;                           \
+@@ -186,15 +208,15 @@ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+     return RET;                                                     \
+ }
+ 
+-GEN_ATOMIC_HELPER_FN(fetch_smin, MIN, SDATA_TYPE, old)
+-GEN_ATOMIC_HELPER_FN(fetch_umin, MIN,  DATA_TYPE, old)
+-GEN_ATOMIC_HELPER_FN(fetch_smax, MAX, SDATA_TYPE, old)
+-GEN_ATOMIC_HELPER_FN(fetch_umax, MAX,  DATA_TYPE, old)
++GEN_ATOMIC_HELPER_FN(fetch_smin, MIN, SDATA_TYPE, old, WIN_ATOMIC_SMIN, false)
++GEN_ATOMIC_HELPER_FN(fetch_umin, MIN,  DATA_TYPE, old, WIN_ATOMIC_UMIN, false)
++GEN_ATOMIC_HELPER_FN(fetch_smax, MAX, SDATA_TYPE, old, WIN_ATOMIC_SMAX, false)
++GEN_ATOMIC_HELPER_FN(fetch_umax, MAX,  DATA_TYPE, old, WIN_ATOMIC_UMAX, false)
+ 
+-GEN_ATOMIC_HELPER_FN(smin_fetch, MIN, SDATA_TYPE, new)
+-GEN_ATOMIC_HELPER_FN(umin_fetch, MIN,  DATA_TYPE, new)
+-GEN_ATOMIC_HELPER_FN(smax_fetch, MAX, SDATA_TYPE, new)
+-GEN_ATOMIC_HELPER_FN(umax_fetch, MAX,  DATA_TYPE, new)
++GEN_ATOMIC_HELPER_FN(smin_fetch, MIN, SDATA_TYPE, new, WIN_ATOMIC_SMIN, true)
++GEN_ATOMIC_HELPER_FN(umin_fetch, MIN,  DATA_TYPE, new, WIN_ATOMIC_UMIN, true)
++GEN_ATOMIC_HELPER_FN(smax_fetch, MAX, SDATA_TYPE, new, WIN_ATOMIC_SMAX, true)
++GEN_ATOMIC_HELPER_FN(umax_fetch, MAX,  DATA_TYPE, new, WIN_ATOMIC_UMAX, true)
+ 
+ #undef GEN_ATOMIC_HELPER_FN
+ #endif /* DATA SIZE >= 16 */
+@@ -214,6 +236,7 @@ GEN_ATOMIC_HELPER_FN(umax_fetch, MAX,  DATA_TYPE, new)
+ ABI_TYPE ATOMIC_NAME(cmpxchg)(CPUArchState *env, target_ulong addr,
+                               ABI_TYPE cmpv, ABI_TYPE newv EXTRA_ARGS)
+ {
++    WIN_ATOMIC_RETURN(WIN_ATOMIC_CMPXCHG, WIN_VALUE(cmpv), WIN_VALUE(newv), false);
+     ATOMIC_MMU_DECLS;
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;
+     DATA_TYPE ret;
+@@ -221,7 +244,7 @@ ABI_TYPE ATOMIC_NAME(cmpxchg)(CPUArchState *env, target_ulong addr,
+     ret = atomic16_cmpxchg(haddr, BSWAP(cmpv), BSWAP(newv));
+ #else
+ #ifdef _MSC_VER
+-    ret = atomic_cmpxchg__nocheck((long *)haddr, BSWAP(cmpv), BSWAP(newv));
++    ret = atomic_cmpxchg__nocheck((long *)haddr, (long)BSWAP(cmpv), (long)BSWAP(newv));
+ #else
+     ret = atomic_cmpxchg__nocheck(haddr, BSWAP(cmpv), BSWAP(newv));
+ #endif
+@@ -257,6 +280,7 @@ void ATOMIC_NAME(st)(CPUArchState *env, target_ulong addr,
+ ABI_TYPE ATOMIC_NAME(xchg)(CPUArchState *env, target_ulong addr,
+                            ABI_TYPE val EXTRA_ARGS)
+ {
++    WIN_ATOMIC_RETURN(WIN_ATOMIC_XCHG, ((runtime_atomic_value_t){0}), WIN_VALUE(val), false);
+     ATOMIC_MMU_DECLS;
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;
+     ABI_TYPE ret;
+@@ -267,22 +291,24 @@ ABI_TYPE ATOMIC_NAME(xchg)(CPUArchState *env, target_ulong addr,
+ }
+ 
+ #ifdef _MSC_VER
+-#define GEN_ATOMIC_HELPER(X)                                        \
++#define GEN_ATOMIC_HELPER(X, OP, NEW)                                        \
+ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+                         ABI_TYPE val EXTRA_ARGS)                    \
+ {                                                                   \
++    WIN_ATOMIC_RETURN(OP, ((runtime_atomic_value_t){0}), WIN_VALUE(val), NEW); \
+     ATOMIC_MMU_DECLS;                                               \
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;                           \
+     DATA_TYPE ret;                                                  \
+-    ret = atomic_##X((long *)haddr, BSWAP(val));                    \
++    ret = atomic_##X((long *)haddr, (long)BSWAP(val));                    \
+     ATOMIC_MMU_CLEANUP;                                             \
+     return BSWAP(ret);                                              \
+ }
+ #else
+-#define GEN_ATOMIC_HELPER(X)                                        \
++#define GEN_ATOMIC_HELPER(X, OP, NEW)                                        \
+ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+                         ABI_TYPE val EXTRA_ARGS)                    \
+ {                                                                   \
++    WIN_ATOMIC_RETURN(OP, ((runtime_atomic_value_t){0}), WIN_VALUE(val), NEW); \
+     ATOMIC_MMU_DECLS;                                               \
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;                           \
+     DATA_TYPE ret;                                                  \
+@@ -292,12 +318,12 @@ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+ }
+ #endif
+ 
+-GEN_ATOMIC_HELPER(fetch_and)
+-GEN_ATOMIC_HELPER(fetch_or)
+-GEN_ATOMIC_HELPER(fetch_xor)
+-GEN_ATOMIC_HELPER(and_fetch)
+-GEN_ATOMIC_HELPER(or_fetch)
+-GEN_ATOMIC_HELPER(xor_fetch)
++GEN_ATOMIC_HELPER(fetch_and, WIN_ATOMIC_AND, false)
++GEN_ATOMIC_HELPER(fetch_or, WIN_ATOMIC_OR, false)
++GEN_ATOMIC_HELPER(fetch_xor, WIN_ATOMIC_XOR, false)
++GEN_ATOMIC_HELPER(and_fetch, WIN_ATOMIC_AND, true)
++GEN_ATOMIC_HELPER(or_fetch, WIN_ATOMIC_OR, true)
++GEN_ATOMIC_HELPER(xor_fetch, WIN_ATOMIC_XOR, true)
+ 
+ #undef GEN_ATOMIC_HELPER
+ 
+@@ -308,10 +334,11 @@ GEN_ATOMIC_HELPER(xor_fetch)
+  * Trace this load + RMW loop as a single RMW op. This way, regardless
+  * of CF_PARALLEL's value, we'll trace just a read and a write.
+  */
+-#define GEN_ATOMIC_HELPER_FN(X, FN, XDATA_TYPE, RET)                \
++#define GEN_ATOMIC_HELPER_FN(X, FN, XDATA_TYPE, RET, OP, NEW)                \
+ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+                         ABI_TYPE xval EXTRA_ARGS)                   \
+ {                                                                   \
++    WIN_ATOMIC_RETURN(OP, ((runtime_atomic_value_t){0}), WIN_VALUE(xval), NEW); \
+     ATOMIC_MMU_DECLS;                                               \
+     XDATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;                          \
+     XDATA_TYPE ldo, ldn, old, new, val = xval;                      \
+@@ -326,21 +353,21 @@ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+     return RET;                                                     \
+ }
+ 
+-GEN_ATOMIC_HELPER_FN(fetch_smin, MIN, SDATA_TYPE, old)
+-GEN_ATOMIC_HELPER_FN(fetch_umin, MIN,  DATA_TYPE, old)
+-GEN_ATOMIC_HELPER_FN(fetch_smax, MAX, SDATA_TYPE, old)
+-GEN_ATOMIC_HELPER_FN(fetch_umax, MAX,  DATA_TYPE, old)
++GEN_ATOMIC_HELPER_FN(fetch_smin, MIN, SDATA_TYPE, old, WIN_ATOMIC_SMIN, false)
++GEN_ATOMIC_HELPER_FN(fetch_umin, MIN,  DATA_TYPE, old, WIN_ATOMIC_UMIN, false)
++GEN_ATOMIC_HELPER_FN(fetch_smax, MAX, SDATA_TYPE, old, WIN_ATOMIC_SMAX, false)
++GEN_ATOMIC_HELPER_FN(fetch_umax, MAX,  DATA_TYPE, old, WIN_ATOMIC_UMAX, false)
+ 
+-GEN_ATOMIC_HELPER_FN(smin_fetch, MIN, SDATA_TYPE, new)
+-GEN_ATOMIC_HELPER_FN(umin_fetch, MIN,  DATA_TYPE, new)
+-GEN_ATOMIC_HELPER_FN(smax_fetch, MAX, SDATA_TYPE, new)
+-GEN_ATOMIC_HELPER_FN(umax_fetch, MAX,  DATA_TYPE, new)
++GEN_ATOMIC_HELPER_FN(smin_fetch, MIN, SDATA_TYPE, new, WIN_ATOMIC_SMIN, true)
++GEN_ATOMIC_HELPER_FN(umin_fetch, MIN,  DATA_TYPE, new, WIN_ATOMIC_UMIN, true)
++GEN_ATOMIC_HELPER_FN(smax_fetch, MAX, SDATA_TYPE, new, WIN_ATOMIC_SMAX, true)
++GEN_ATOMIC_HELPER_FN(umax_fetch, MAX,  DATA_TYPE, new, WIN_ATOMIC_UMAX, true)
+ 
+ /* Note that for addition, we need to use a separate cmpxchg loop instead
+    of bswaps for the reverse-host-endian helpers.  */
+ #define ADD(X, Y)   (X + Y)
+-GEN_ATOMIC_HELPER_FN(fetch_add, ADD, DATA_TYPE, old)
+-GEN_ATOMIC_HELPER_FN(add_fetch, ADD, DATA_TYPE, new)
++GEN_ATOMIC_HELPER_FN(fetch_add, ADD, DATA_TYPE, old, WIN_ATOMIC_ADD, false)
++GEN_ATOMIC_HELPER_FN(add_fetch, ADD, DATA_TYPE, new, WIN_ATOMIC_ADD, true)
+ #undef ADD
+ 
+ #undef GEN_ATOMIC_HELPER_FN
+@@ -349,6 +376,10 @@ GEN_ATOMIC_HELPER_FN(add_fetch, ADD, DATA_TYPE, new)
+ #undef END
+ #endif /* DATA_SIZE > 1 */
+ 
++#undef WIN_ATOMIC_RETURN
++#undef WIN_VALUE
++#undef WIN_RESULT
++
+ #undef BSWAP
+ #undef ABI_TYPE
+ #undef DATA_TYPE
+diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
+index 3d0bebd..6086147 100644
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -36,6 +36,7 @@
+ #include <uc_priv.h>
+ 
+ #include <glib_compat.h>
++#include "backend/runtime/runtime.h"
+ 
+ /* DEBUG defines, enable DEBUG_TLB_LOG to log to the CPU_LOG_MMU target */
+ /* #define DEBUG_TLB */
+@@ -614,6 +615,11 @@ void tlb_flush_page_all_cpus_synced(CPUState *src, target_ulong addr)
+    can be detected */
+ void tlb_protect_code(struct uc_struct *uc, ram_addr_t ram_addr)
+ {
++    if (uc->win) {
++        runtime_code_page_add(uc->win, ram_addr);
++        tlb_flush_page(uc->cpu, ram_addr);
++        return;
++    }
+     cpu_physical_memory_test_and_clear_dirty(ram_addr, TARGET_PAGE_SIZE,
+                                              DIRTY_MEMORY_CODE);
+ }
+@@ -622,6 +628,10 @@ void tlb_protect_code(struct uc_struct *uc, ram_addr_t ram_addr)
+    tested for self modifying code */
+ void tlb_unprotect_code(struct uc_struct *uc, ram_addr_t ram_addr)
+ {
++    if (uc->win) {
++        runtime_code_page_remove(uc->win, ram_addr);
++        return;
++    }
+     cpu_physical_memory_set_dirty_flag(ram_addr, DIRTY_MEMORY_CODE);
+ }
+ 
+@@ -811,9 +821,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+                              hwaddr paddr, MemTxAttrs attrs, int prot,
+                              int mmu_idx, target_ulong size)
+ {
+-#ifdef TARGET_ARM
+     struct uc_struct *uc = cpu->uc;
+-#endif
+     CPUArchState *env = cpu->env_ptr;
+     CPUTLB *tlb = env_tlb(env);
+     CPUTLBDesc *desc = &tlb->d[mmu_idx];
+@@ -840,6 +848,23 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+     vaddr_page = vaddr & TARGET_PAGE_MASK;
+     paddr_page = paddr & TARGET_PAGE_MASK;
+ 
++    if (uc->win) {
++        /* 接管实例：guest 地址即真实地址，按 Windows 页状态与 region 建直接项（docs/runtime.md#真实地址访存模型）。 */
++        bool code_page = false, redirect = false;
++        prot = runtime_tlb_page(uc->win, vaddr_page, &code_page, &redirect);
++        address = vaddr_page;
++        if (redirect) {
++            address |= TLB_MMIO; /* 改道项：KUSER_SHARED_DATA 或本线程 TEB 环境字段页 */
++        }
++        write_address = address;
++        if (code_page) {
++            write_address |= TLB_NOTDIRTY;
++        }
++        addend = vaddr_page;
++        iotlb = vaddr_page;
++        goto win_fill;
++    }
++
+     section = address_space_translate_for_iotlb(cpu, asidx, paddr_page,
+                                                 &xlat, &sz, attrs, &prot);
+     assert(sz >= TARGET_PAGE_SIZE);
+@@ -892,6 +917,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+         //}
+     }
+ 
++win_fill:
+     wp_flags = cpu_watchpoint_address_matches(cpu, vaddr_page,
+                                               TARGET_PAGE_SIZE);
+ 
+@@ -1163,6 +1189,13 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
+                 return -1;
+             }
+         }
++        if (uc->win && !tlb_hit(uc, entry->addr_code, addr)) {
++            /* 接管实例：不可取指的页逐条经 load_helper，由取指归属判定处理。 */
++            if (hostp) {
++                *hostp = NULL;
++            }
++            return -1;
++        }
+         assert(tlb_hit(uc, entry->addr_code, addr));
+     }
+ 
+@@ -1178,6 +1211,9 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
+     if (hostp) {
+         *hostp = p;
+     }
++    if (uc->win) {
++        return (tb_page_addr_t)(uintptr_t)p;
++    }
+     return qemu_ram_addr_from_host_nofail(env->uc, p);
+ }
+ 
+@@ -1194,7 +1230,21 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+     struct uc_struct *uc = cpu->uc;
+ #endif
+     ram_addr_t ram_addr = mem_vaddr + iotlbentry->addr;
+-    MemoryRegion *mr = cpu->uc->memory_mapping(cpu->uc, tlbe->paddr | (mem_vaddr & ~TARGET_PAGE_MASK));
++    MemoryRegion *mr;
++
++    if (cpu->uc->win) {
++        /* 接管实例：写入代码页即失效该页翻译块；页已无翻译块时写入口恢复直通（docs/runtime.md#代码一致性）。 */
++        struct page_collection *pages
++            = page_collection_lock(cpu->uc, ram_addr, ram_addr + size);
++        tb_invalidate_phys_page_fast(cpu->uc, pages, ram_addr, size, retaddr);
++        page_collection_unlock(pages);
++        runtime_code_written();
++        if (!runtime_code_page_has(cpu->uc->win, ram_addr & TARGET_PAGE_MASK)) {
++            tlb_set_dirty(cpu, mem_vaddr);
++        }
++        return;
++    }
++    mr = cpu->uc->memory_mapping(cpu->uc, tlbe->paddr | (mem_vaddr & ~TARGET_PAGE_MASK));
+ 
+     if (mr && (mr->perms & UC_PROT_EXEC) != 0) {
+         struct page_collection *pages
+@@ -1507,6 +1557,137 @@ load_memop(const void *haddr, MemOp op)
+     }
+ }
+ 
++
++
++/* Only the current access owns these facts; callbacks may replace every TLB entry. */
++static void win_access_exit(struct uc_struct *uc, uintptr_t retaddr, bool synced)
++{
++    if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
++        cpu_restore_state(uc->cpu, retaddr, false);
++    }
++    cpu_exit(uc->cpu);
++    cpu_loop_exit(uc->cpu);
++}
++
++static bool win_memory_hook(CPUArchState *env, target_ulong address,
++    unsigned size, int hook_index, uc_mem_type event, uint64_t value,
++    uintptr_t retaddr, bool *synced)
++{
++    struct uc_struct *uc = env->uc;
++    struct hook *hook;
++    bool called = false;
++    HOOK_FOREACH_VAR_DECLARE;
++    for (cur = uc->hook[hook_index].head; cur != NULL && ((hook = cur->data)); cur = cur->next) {
++        if (hook->to_delete || !HOOK_BOUND_CHECK(hook, address)) {
++            continue;
++        }
++        if (!*synced && !uc->skip_sync_pc_on_exit && retaddr) {
++            cpu_restore_state(uc->cpu, retaddr, false);
++            *synced = true;
++        }
++        called = true;
++        JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(uc, event,
++            address, size, value, hook->user_data));
++        if (uc->stop_request || uc->quit_request) {
++            break;
++        }
++    }
++    return called;
++}
++
++static bool win_memory_invalid(CPUArchState *env, target_ulong address,
++    unsigned size, uint64_t value, uintptr_t retaddr,
++    const runtime_memory_fault_t *fault, bool *synced)
++{
++    struct uc_struct *uc = env->uc;
++    struct hook *hook;
++    HOOK_FOREACH_VAR_DECLARE;
++    bool handled = false;
++    int hook_index;
++    uc_mem_type event;
++    switch (fault->error) {
++    case UC_ERR_READ_UNMAPPED: hook_index = UC_HOOK_MEM_READ_UNMAPPED_IDX; event = UC_MEM_READ_UNMAPPED; break;
++    case UC_ERR_READ_PROT: hook_index = UC_HOOK_MEM_READ_PROT_IDX; event = UC_MEM_READ_PROT; break;
++    case UC_ERR_WRITE_UNMAPPED: hook_index = UC_HOOK_MEM_WRITE_UNMAPPED_IDX; event = UC_MEM_WRITE_UNMAPPED; break;
++    case UC_ERR_WRITE_PROT: hook_index = UC_HOOK_MEM_WRITE_PROT_IDX; event = UC_MEM_WRITE_PROT; break;
++    case UC_ERR_FETCH_UNMAPPED: hook_index = UC_HOOK_MEM_FETCH_UNMAPPED_IDX; event = UC_MEM_FETCH_UNMAPPED; break;
++    case UC_ERR_FETCH_PROT: hook_index = UC_HOOK_MEM_FETCH_PROT_IDX; event = UC_MEM_FETCH_PROT; break;
++    default: return false;
++    }
++    for (cur = uc->hook[hook_index].head; cur != NULL && ((hook = cur->data)); cur = cur->next) {
++        if (hook->to_delete || !HOOK_BOUND_CHECK(hook, address)) {
++            continue;
++        }
++        if (!*synced && !uc->skip_sync_pc_on_exit && retaddr) {
++            cpu_restore_state(uc->cpu, retaddr, false);
++            *synced = true;
++        }
++        JIT_CALLBACK_GUARD_VAR(handled, ((uc_cb_eventmem_t)hook->callback)(
++            uc, event, address, size, value, hook->user_data));
++        if (handled || uc->stop_request || uc->quit_request) {
++            break;
++        }
++    }
++    return handled;
++}
++
++static void win_memory_failure(CPUArchState *env, target_ulong address,
++    uintptr_t retaddr, const runtime_memory_fault_t *fault, bool synced)
++{
++    struct uc_struct *uc = env->uc;
++    uc_err error = runtime_memory_fault(uc, fault);
++    if (error != UC_ERR_OK) {
++        uc->invalid_addr = address;
++        uc->invalid_error = error;
++    }
++    uc->win_exit = true;
++    win_access_exit(uc, retaddr, synced);
++}
++
++static CPUTLBEntry *win_memory_access(CPUArchState *env, target_ulong address,
++    unsigned size, TCGMemOpIdx oi, MMUAccessType type, uint64_t value,
++    uintptr_t retaddr, bool *synced)
++{
++    struct uc_struct *uc = env->uc;
++    uintptr_t mmu_idx = get_mmuidx(oi);
++    runtime_access_t access = type == MMU_INST_FETCH ? RUNTIME_ACCESS_FETCH :
++        type == MMU_DATA_STORE ? RUNTIME_ACCESS_WRITE : RUNTIME_ACCESS_READ;
++    for (;;) {
++        /* Refill even after a callback invalidated/replaced the previously borrowed entry. */
++        tlb_fill(env_cpu(env), address, size, type, mmu_idx, retaddr);
++        CPUTLBEntry *entry = tlb_entry(env, mmu_idx, address);
++        target_ulong tlb_addr = type == MMU_INST_FETCH ? entry->addr_code :
++            type == MMU_DATA_STORE ? tlb_addr_write(entry) : entry->addr_read;
++        if (tlb_hit(uc, tlb_addr & ~TLB_INVALID_MASK, address)) {
++            return entry;
++        }
++        runtime_memory_fault_t fault = {0};
++        switch (runtime_access_result(uc, address, access, &fault)) {
++        case RUNTIME_ACCESS_RETRY:
++            continue;
++        case RUNTIME_ACCESS_NATIVE:
++            uc->win_exit = true;
++            win_access_exit(uc, retaddr, *synced);
++            break;
++        case RUNTIME_ACCESS_FAULT: {
++            unsigned flush_count = uc->tcg_ctx->tb_ctx.tb_flush_count;
++            bool counted = uc->count_hook != 0;
++            bool handled = win_memory_invalid(env, address, size, value, retaddr, &fault, synced);
++            if (handled && retaddr)
++                uc_win_hook_return(uc, retaddr, flush_count, counted);
++            if (uc->stop_request || uc->quit_request) {
++                win_access_exit(uc, retaddr, *synced);
++            }
++            if (handled) {
++                continue;
++            }
++            win_memory_failure(env, address, retaddr, &fault, *synced);
++            break;
++        }
++        }
++    }
++}
++
+ static inline uint64_t
+ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+             uintptr_t retaddr, MemOp op, bool code_read,
+@@ -1539,6 +1720,25 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+                              mmu_idx, retaddr);
+     }
+ 
++    if (uc->win) {
++        paddr = addr;
++        if (!code_read && !uc->size_recur_mem) {
++            unsigned flush_count = uc->tcg_ctx->tb_ctx.tb_flush_count;
++            bool counted = uc->count_hook != 0;
++            bool called = win_memory_hook(env, addr, size, UC_HOOK_MEM_READ_IDX,
++                UC_MEM_READ, 0, retaddr, &synced);
++            if (called && retaddr)
++                uc_win_hook_return(uc, retaddr, flush_count, counted);
++        }
++        if (uc->stop_request || uc->quit_request) {
++            win_access_exit(uc, retaddr, synced);
++        }
++        entry = win_memory_access(env, addr, size, oi, access_type, 0, retaddr, &synced);
++        index = tlb_index(env, mmu_idx, addr);
++        tlb_addr = (code_read ? entry->addr_code : entry->addr_read) & ~TLB_INVALID_MASK;
++        goto load_access;
++    }
++
+     /* If the TLB entry is for a different page, reload and try again.  */
+     if (!tlb_hit(env->uc, tlb_addr, addr)) {
+         if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
+@@ -1769,6 +1969,7 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+         }
+     }
+ 
++load_access:
+     /* Handle anything that isn't just a straight memory access.  */
+     if (unlikely(tlb_addr & ~TARGET_PAGE_MASK)) {
+         CPUIOTLBEntry *iotlbentry;
+@@ -1792,6 +1993,10 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+ 
+         /* Handle I/O access.  */
+         if (likely(tlb_addr & TLB_MMIO)) {
++            if (uc->win) {
++                res = runtime_redirect_read(addr, size);
++                goto _out;
++            }
+             res = io_readx(env, iotlbentry, mmu_idx, addr, retaddr,
+                             access_type, op ^ (need_swap * MO_BSWAP));
+             goto _out;
+@@ -2178,6 +2383,25 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+                              mmu_idx, retaddr);
+     }
+ 
++    if (uc->win) {
++        paddr = addr;
++        if (!uc->size_recur_mem) {
++            unsigned flush_count = uc->tcg_ctx->tb_ctx.tb_flush_count;
++            bool counted = uc->count_hook != 0;
++            bool called = win_memory_hook(env, addr, size, UC_HOOK_MEM_WRITE_IDX,
++                UC_MEM_WRITE, val, retaddr, &synced);
++            if (called && retaddr)
++                uc_win_hook_return(uc, retaddr, flush_count, counted);
++        }
++        if (uc->stop_request || uc->quit_request) {
++            win_access_exit(uc, retaddr, synced);
++        }
++        entry = win_memory_access(env, addr, size, oi, MMU_DATA_STORE, val, retaddr, &synced);
++        index = tlb_index(env, mmu_idx, addr);
++        tlb_addr = tlb_addr_write(entry) & ~TLB_INVALID_MASK;
++        goto store_access;
++    }
++
+     /* If the TLB entry is for a different page, reload and try again.  */
+     if (!tlb_hit(env->uc, tlb_addr, addr)) {
+         if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
+@@ -2325,6 +2549,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+         tlb_addr = tlb_addr_write(entry);
+     }
+ 
++store_access:
+     /* Handle anything that isn't just a straight memory access.  */
+     if (unlikely(tlb_addr & ~TARGET_PAGE_MASK)) {
+         CPUIOTLBEntry *iotlbentry;
+@@ -2348,6 +2573,10 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+ 
+         /* Handle I/O access.  */
+         if (tlb_addr & TLB_MMIO) {
++            if (uc->win) {
++                runtime_redirect_write(addr, size, val);
++                return;
++            }
+             io_writex(env, iotlbentry, mmu_idx, val, addr, retaddr,
+                       op ^ (need_swap * MO_BSWAP));
+             return;
+@@ -2575,6 +2804,207 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+     cpu_stq_data_ra(env, ptr, val, 0);
+ }
+ 
++/* WinUc shared real-memory RMW. Other Uc instances keep atomic_mmu_lookup. */
++typedef enum win_atomic_op {
++    WIN_ATOMIC_CMPXCHG,
++    WIN_ATOMIC_XCHG,
++    WIN_ATOMIC_ADD,
++    WIN_ATOMIC_AND,
++    WIN_ATOMIC_OR,
++    WIN_ATOMIC_XOR,
++    WIN_ATOMIC_SMIN,
++    WIN_ATOMIC_UMIN,
++    WIN_ATOMIC_SMAX,
++    WIN_ATOMIC_UMAX,
++} win_atomic_op_t;
++
++typedef struct win_atomic_result {
++    runtime_atomic_value_t old_value, new_value;
++} win_atomic_result_t;
++
++static bool win_atomic_equal(runtime_atomic_value_t a, runtime_atomic_value_t b)
++{
++    return a.lo == b.lo && a.hi == b.hi;
++}
++
++static runtime_atomic_value_t win_atomic_endian(runtime_atomic_value_t value,
++                                           unsigned size, MemOp op)
++{
++    if (op & MO_BSWAP) {
++        switch (size) {
++        case 1: break;
++        case 2: value.lo = bswap16(value.lo); break;
++        case 4: value.lo = bswap32(value.lo); break;
++        case 8: value.lo = bswap64(value.lo); break;
++        case 16: {
++            uint64_t low = bswap64(value.hi);
++            value.hi = bswap64(value.lo);
++            value.lo = low;
++            break;
++        }
++        }
++    }
++    return value;
++}
++
++static runtime_atomic_value_t win_atomic_new(win_atomic_op_t operation,
++    runtime_atomic_value_t old, runtime_atomic_value_t compare,
++    runtime_atomic_value_t value, unsigned size)
++{
++    runtime_atomic_value_t result = old;
++    unsigned bits = size * 8;
++    switch (operation) {
++    case WIN_ATOMIC_CMPXCHG:
++        result = win_atomic_equal(old, compare) ? value : old;
++        break;
++    case WIN_ATOMIC_XCHG: result = value; break;
++    case WIN_ATOMIC_ADD: result.lo = old.lo + value.lo; break;
++    case WIN_ATOMIC_AND: result.lo = old.lo & value.lo; break;
++    case WIN_ATOMIC_OR: result.lo = old.lo | value.lo; break;
++    case WIN_ATOMIC_XOR: result.lo = old.lo ^ value.lo; break;
++    case WIN_ATOMIC_SMIN:
++        result = sextract64(old.lo, 0, bits) < sextract64(value.lo, 0, bits) ? old : value;
++        break;
++    case WIN_ATOMIC_UMIN: result = old.lo < value.lo ? old : value; break;
++    case WIN_ATOMIC_SMAX:
++        result = sextract64(old.lo, 0, bits) > sextract64(value.lo, 0, bits) ? old : value;
++        break;
++    case WIN_ATOMIC_UMAX: result = old.lo > value.lo ? old : value; break;
++    }
++    if (size < 8) {
++        result.lo &= MAKE_64BIT_MASK(0, bits);
++    }
++    return result;
++}
++
++static bool win_atomic_failed(CPUArchState *env, target_ulong address,
++    unsigned size, uintptr_t retaddr, const runtime_memory_fault_t *fault)
++{
++    struct uc_struct *uc = env->uc;
++    bool synced = false;
++    unsigned flush_count = uc->tcg_ctx->tb_ctx.tb_flush_count;
++    bool counted = uc->count_hook != 0;
++    bool handled = win_memory_invalid(env, address, size, 0, retaddr, fault, &synced);
++    if (handled)
++        uc_win_hook_return(uc, retaddr + GETPC_ADJ, flush_count, counted);
++    if (uc->stop_request || uc->quit_request) {
++        win_access_exit(uc, retaddr, synced);
++    }
++    if (handled) {
++        return true;
++    }
++    win_memory_failure(env, address, retaddr, fault, synced);
++    return false;
++}
++
++static bool win_atomic_direct_page(CPUArchState *env, target_ulong address,
++                                   unsigned size)
++{
++    bool code = false, redirect = false;
++    uint64_t page = address & TARGET_PAGE_MASK;
++    int prot = runtime_tlb_page(env->uc->win, page, &code, &redirect);
++    return (prot & (PAGE_READ | PAGE_WRITE)) == (PAGE_READ | PAGE_WRITE) &&
++           !redirect && !(address & (size - 1)) &&
++           (address & ~TARGET_PAGE_MASK) + size <= TARGET_PAGE_SIZE;
++}
++
++static bool win_atomic_invalidate(CPUArchState *env, target_ulong address,
++                                  unsigned size, uintptr_t retaddr)
++{
++    struct uc_struct *uc = env->uc;
++    target_ulong page = address & TARGET_PAGE_MASK;
++    target_ulong last = (address + size - 1) & TARGET_PAGE_MASK;
++    bool invalidated = false;
++    for (;;) {
++        if (runtime_code_page_has(uc->win, page)) {
++            invalidated = true;
++            struct page_collection *pages = page_collection_lock(uc, page, page + TARGET_PAGE_SIZE);
++            tb_invalidate_phys_page_fast(uc, pages, page, TARGET_PAGE_SIZE, retaddr);
++            page_collection_unlock(pages);
++        }
++        if (page == last) {
++            break;
++        }
++        page += TARGET_PAGE_SIZE;
++    }
++    return invalidated;
++}
++
++/* One actual shared-memory CAS, preserving the managed fault path. */
++static bool win_atomic_cas(CPUArchState *env, target_ulong address,
++    unsigned size, uintptr_t retaddr, const runtime_atomic_value_t *compare,
++    const runtime_atomic_value_t *value, runtime_atomic_value_t *observed)
++{
++    runtime_memory_fault_t fault = {0};
++    bool loaded = true;
++    if (win_atomic_direct_page(env, address, size)) {
++        runtime_atomic_cmpxchg_direct((uintptr_t)address, size, compare, value, observed);
++    } else {
++        cpu_restore_state(env->uc->cpu, retaddr, false);
++        loaded = runtime_atomic_cmpxchg_probe((uintptr_t)address, size, compare, value, observed, &fault);
++    }
++    if (!loaded) {
++        win_atomic_failed(env, address, size, retaddr, &fault);
++    }
++    return loaded;
++}
++
++static win_atomic_result_t win_atomic_memory(CPUArchState *env,
++    target_ulong address, unsigned size, win_atomic_op_t operation,
++    runtime_atomic_value_t compare, runtime_atomic_value_t value,
++    TCGMemOpIdx oi, uintptr_t retaddr)
++{
++    struct uc_struct *uc = env->uc;
++    MemOp op = get_memop(oi);
++    runtime_atomic_value_t zero = {0}, candidate = {0};
++    win_atomic_result_t result = {0};
++    bool synced = false;
++    retaddr -= GETPC_ADJ;
++    /* Code invalidation may restart the instruction; no user event/commit yet. */
++    bool code_written = win_atomic_invalidate(env, address, size, retaddr);
++    unsigned flush_count = uc->tcg_ctx->tb_ctx.tb_flush_count;
++    bool counted = uc->count_hook != 0;
++    bool called = win_memory_hook(env, address, size, UC_HOOK_MEM_READ_IDX, UC_MEM_READ, 0, retaddr, &synced);
++    if (called)
++        uc_win_hook_return(uc, retaddr + GETPC_ADJ, flush_count, counted);
++    if (uc->stop_request || uc->quit_request) {
++        win_access_exit(uc, retaddr, synced);
++    }
++    for (;;) {
++        if (win_atomic_cas(env, address, size, retaddr, &zero, &zero, &candidate)) {
++            break;
++        }
++    }
++    for (;;) {
++        result.old_value = win_atomic_endian(candidate, size, op);
++        result.new_value = win_atomic_new(operation, result.old_value, compare, value, size);
++        runtime_atomic_value_t physical = win_atomic_endian(result.new_value, size, op);
++        runtime_atomic_value_t observed = {0};
++        bool loaded = win_atomic_cas(env, address, size, retaddr, &candidate, &physical, &observed);
++        if (loaded && win_atomic_equal(observed, candidate)) {
++            /* A successful CAS is the one guest commit, including a failed guest cmpxchg. */
++            break;
++        }
++        if (!loaded) {
++            for (;;) {
++                if (win_atomic_cas(env, address, size, retaddr, &zero, &zero, &candidate)) {
++                    break;
++                }
++            }
++        } else {
++            candidate = observed;
++        }
++    }
++    if (code_written) {
++        runtime_code_written();
++    }
++    win_memory_hook(env, address, size, UC_HOOK_MEM_READ_AFTER_IDX, UC_MEM_READ_AFTER,
++                    result.old_value.lo, retaddr, &synced);
++    win_memory_hook(env, address, size, UC_HOOK_MEM_WRITE_IDX, UC_MEM_WRITE,
++                    result.new_value.lo, retaddr, &synced);
++    return result;
++}
++
+ /* First set of helpers allows passing in of OI and RETADDR.  This makes
+    them callable from other helpers.  */
+ 
+@@ -2585,6 +3015,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+ #define ATOMIC_MMU_LOOKUP atomic_mmu_lookup(env, addr, oi, retaddr)
+ #define ATOMIC_MMU_CLEANUP
+ #define ATOMIC_MMU_IDX   get_mmuidx(oi)
++#define WIN_ATOMIC_RETADDR retaddr
+ 
+ #define DATA_SIZE 1
+ #include "atomic_template.h"
+@@ -2595,7 +3026,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+ #define DATA_SIZE 4
+ #include "atomic_template.h"
+ 
+-#ifdef CONFIG_ATOMIC64
++#if defined(CONFIG_ATOMIC64) || defined(CONFIG_WIN32)
+ #define DATA_SIZE 8
+ #include "atomic_template.h"
+ #endif
+@@ -2610,6 +3041,8 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+ #undef EXTRA_ARGS
+ #undef ATOMIC_NAME
+ #undef ATOMIC_MMU_LOOKUP
++#undef WIN_ATOMIC_RETADDR
++#define WIN_ATOMIC_RETADDR GETPC()
+ #define EXTRA_ARGS         , TCGMemOpIdx oi
+ #define ATOMIC_NAME(X)     HELPER(glue(glue(atomic_ ## X, SUFFIX), END))
+ #define ATOMIC_MMU_LOOKUP  atomic_mmu_lookup(env, addr, oi, GETPC())
+@@ -2623,7 +3056,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+ #define DATA_SIZE 4
+ #include "atomic_template.h"
+ 
+-#ifdef CONFIG_ATOMIC64
++#if defined(CONFIG_ATOMIC64) || defined(CONFIG_WIN32)
+ #define DATA_SIZE 8
+ #include "atomic_template.h"
+ #endif

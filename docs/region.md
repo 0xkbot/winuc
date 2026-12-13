@@ -1,0 +1,232 @@
+# region：guest 归属、执行权限与执行缓存
+
+本文定义 guest 范围、执行权限、[接管内存接口](#接管内存接口)、执行缓存版本及[模块状态](#模块状态)的发布与回收。
+
+## 职责
+
+guest 指样本代码及样本修改过的内存；其余内存统称为**普通模块**，采用原生执行。内存没有 X 权限就不能执行，而 X 相关权限变化及本进程写入均由同原型 HOOK 观察。因此，region 只在下表所列的装载、HOOK 与接管内存接口时点登记范围，取指时不再查询其它归属来源。
+
+| 登记来源 | 时点 | 去 X |
+|---|---|---|
+| 样本映像 | [uc_win_init](loader.md#装载) 装载后调用 [memory_add_mapped](#接口与块结构) | 需我方接管的可执行页去 X |
+| 样本分配或映射的内存 | 分配 HOOK 成功后；映射 HOOK 成功后经 [memory_add_mapped](#接口与块结构)（SEC_IMAGE 与普通视图） | 是，按 [CFG 有效调用目标](handlers/memory.md#cfg-有效调用目标) |
+| 不在 region 内的本进程页被样本改为带 X | Protect HOOK 原调用成功后（[memory_track_code](#接口与块结构)） | 映像页（`MEM_IMAGE`）否，保留宿主 X；其余页是 |
+| 不在 region 内、当前可执行的本进程页被样本写入 | WriteProcessMemory / NtWriteVirtualMemory HOOK 按有效完成前缀（memory_track_code） | 同上 |
+| 脚本经原接口映射的内存 | `uc_mem_map` 成功后（[接管内存接口](#接管内存接口)） | 是，按 [CFG 有效调用目标](handlers/memory.md#cfg-有效调用目标) |
+| 不在 region 内的页被脚本经 `uc_mem_protect` 标为带 X | Protect 成功后（memory_track_code） | 映像页（`MEM_IMAGE`）否，保留宿主 X；其余页是 |
+
+样本修改过的普通模块映像页只登记为 guest，并保留宿主 X：仿真控制流进入这些页时由仿真器执行，原生代码调用时则原生执行。后端不备份这些页的权限或内容。Windows 11 26300 x64 / WoW64 的 `WriteProcessMemory` 支持写入本进程 RX 映像页并保留原保护，因此本进程写入 HOOK 也是登记来源之一。跨进程请求交 Windows 执行，只有作用于本进程的实际效果才改变 region。
+
+下文所说的去 X、建立或维持 NX，都只用于我方执行接管干预。样本自身的 guard、不可访问保护及其异常仍沿 Windows 原请求和原处理路径执行，不因地址已受管而改写或修补。handler 按实际 API 结果更新 region；只有我方干预本身无法建立或收束时，才进入内部致命路径。
+
+## 取指归属判定
+
+```mermaid
+flowchart TD
+    fetch[仿真取指] --> hit{region 命中？}
+    hit -->|是| executable{current_x 为真？}
+    executable -->|是| exec[按页面语义取指并执行当前页指令]
+    executable -->|否| fault[报告 guest 取指 AV，ExceptionInformation 第 0 项为 8<br/>不登记、不执行该页，交 env 投递]
+    hit -->|否：普通模块| native[交 dispatch 按原目标进入原生域<br/>能否执行由 Windows 决定]
+    exec --> cache[执行前按代码一致性核对翻译与当前字节]
+```
+
+判定点在读取指令字节处（原 Unicorn 报告 `UC_ERR_FETCH_UNMAPPED` 的位置）。Unicorn 2.1.4 的 `translator_loop` 与 `disas_insn` 先以 `uc_addr_is_exit` 判断 `until` / exits，命中即停止，不读取指令字节；此前 `tb_gen_code` 取代码页只填 TLB（`accel/tcg/translator.c`、`target/i386/translate.c`、`accel/tcg/cputlb.c`）。因此终点先于归属判定生效。真实返回与展开入口按普通原生目标执行；仿真 store 不触发登记，每次实际访问仍遵循[页面语义](#页面语义)。
+
+## 接口与块结构
+
+region 的块结构与核心接口如下，内部声明位于 `region.h`。当前 `region_table` 的表根私有于 region.c，内部布局由 `region.c` 定义。region 维护唯一的当前表，handler 与执行后端使用同一份当前状态协作。
+
+```c
+typedef struct region_info {
+    gaddr_t base;
+    size_t size;                   // region 发布的当前块范围
+    bool current_x, allocation_x;   // region 发布当前/登记 X；供取指和查询视图读取
+    bool host_x;                    // 样本改过的普通模块映像页：保留宿主 X、不去 X；memory_track_code 写，
+                                    // Protect HOOK 读并以原请求直接调用；其余块为 false
+} region_info_t;
+
+/* 修改 region 当前块时持独占锁，snapshot 复制时持共享锁；锁内只读写元数据。
+ * 分配、guest 访问、系统查询及 Unicorn 操作在锁外。 */
+extern SRWLOCK region_lock;
+/* 全局版本：每次拓扑发布后、或实际 decommit 后以 release 原子加一；emu 以 acquire 读取并与本实例已同步的值比较，
+ * 不等即在继续执行前同步 TLB 与翻译缓存，不需查表即可判断有无变化。 */
+extern _Atomic(uint64_t) region_version;
+void region_init(void);
+// 按值返回；先登记原子读者借用、再加载当前表，复制完结束借用；无锁、不等待、不分配，可在 VEH 调用。
+bool region_lookup(gaddr_t p, region_info_t *out);
+// Windows 已完成实际操作；当前线程、无项目锁/VEH。
+// 只更新既有块的 current_x，保留登记 X；不在 region 内的带 X 缺口由 memory_track_code 登记。
+void region_protect(gaddr_t p, size_t n, bool x);
+// 新范围登记：[p, p+n) 成为 guest，current_x = allocation_x = x，host_x 为 false；覆盖既有交集。
+// 调用方：分配 / 映射 HOOK 成功后、uc_mem_map。
+void region_add(gaddr_t p, size_t n, bool x);
+// 真实 release/解除映射后撤销当前范围，使相应执行缓存失效。
+void region_remove(gaddr_t p, size_t n);
+// 真实 decommit 后只推进全局 region_version；不拆片、不发布表，保留归属及当前/登记 X。
+void region_decommit(void);
+/* 只登记带 X 的缺口；既有块保留。host_x 由 memory 消费 Windows 页面来源后给出。 */
+void region_track(gaddr_t p, size_t n, bool host_x);
+// 列出当前全部块（uc_mem_regions 使用）：*count 为块数，返回私有堆数组，所有权移交调用方，以 common_free 释放。
+region_info_t *region_snapshot(size_t *count);
+```
+
+表项存在即表示该范围属于 guest；提交、R/W 和 guard 状态仍由 Windows 提供。`current_x` 表示当前 guest 执行权限，`allocation_x` 表示登记时的执行权限，两者分别用于 Protect 与 AllocationProtect 查询视图。decommit 保留归属以及当前和登记时的 X，访问会因 Windows 的实际未提交状态而失败；只有 release 或解除映射才撤销范围。实际系统状态统一通过 [common_query_memory](common.md#系统入口与对象身份) 查询，本模块不另设查询接口。
+
+| 操作 | 当前状态与执行缓存 |
+|---|---|
+| 新范围登记 | 建立归属及当前/登记 X |
+| 实际完成写入 | region 不参与；字节变化由 emu 的[代码一致性](runtime.md#代码一致性)在执行前发现并重译 |
+| Protect | 提交实际当前 X 与范围变化，使受影响执行映射失效 |
+| decommit | 不改变拓扑及当前/登记 X，只推进全局版本，使各实例重新取得 Windows 实际页状态 |
+| release / 解除映射 | 撤销实际范围的表项和执行映射 |
+| 同址重新登记 | 按新范围建立当前状态，不复用已撤销的执行映射 |
+
+`region_version` 是 region 唯一的执行缓存版本。各 Uc 保存自身已同步到的版本值，不保存逐块版本。拓扑更新发布新根后，通过 `atomic_fetch_add_explicit(..., 1, memory_order_release)` 推进版本。decommit 使用同样的原子加一，不复制或拆分当前表，因此两类写入不会覆盖彼此的递增。
+
+承载线程在继续执行前消费该版本。字节变化不推进 `region_version`，而由代码一致性的代次核对处理。具体缓存同步见 [emu](runtime.md#emu)。
+
+### 登记范围推进
+
+`memory_track_code` 在 Protect 成功或写入实际完成前缀确定后执行；请求范围允许混有已登记块与未登记页。
+
+```mermaid
+flowchart TD
+    input[请求范围按系统页覆盖] --> query[锁外查询当前页原生区段<br/>本轮末尾取区段末尾与请求末尾的较小值]
+    query --> lookup{当前页已登记？}
+    lookup -->|是| keep[保留三种 X<br/>推进至块末尾或本轮末尾]
+    lookup -->|否| gap[逐页定位连续缺口末尾<br/>不越过下一个已登记页或本轮末尾]
+    gap --> executable{该原生区段已提交且带 X？}
+    executable -->|是| image{MEM_IMAGE？}
+    image -->|是| host[登记 current_x / allocation_x / host_x 为 true<br/>保留宿主 X]
+    image -->|否| nx[锁外撤 X<br/>登记 current_x / allocation_x 为 true、host_x 为 false]
+    executable -->|否| skip[不登记该缺口]
+    host --> advance[推进至缺口末尾]
+    nx --> advance
+    skip --> advance
+    keep --> more{到达本轮末尾？}
+    advance --> more
+    more -->|否| lookup
+    more -->|是，仍有请求页| query
+    more -->|请求完成| done[返回调用方]
+```
+
+[VirtualQuery 的区段规则](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualquery)按连续页的系统状态、同次初始分配及访问保护分组，不采用后端 region 边界。因此，原生区段首地址的登记结果不能代表整个区段。系统查询与撤 X 均在项目锁外执行，实际失败沿既有致命路径处理。`region_lookup` 仍按值返回；调用方不会跨查询、撤 X 或拓扑发布持有表借用。
+
+## 接管内存接口
+
+本节记录 WinUc 所使用的底层真实地址适配及当前实现行为。脚本通过 WinUc 的内存方法访问同一进程地址空间，底层协作见 [runtime](runtime.md#接管实例上的接口)；接口设计遵守[项目定位](README.md#项目定位)，不由与普通 Uc 的差异推导额外能力要求。
+
+[接管实例](runtime.md#定制接口)通过原 Unicorn 接口管理内存，直接作用于真实进程内存，并按请求中的 `UC_PROT_EXEC` 确定 X 权限。脚本经原接口映射或标为可执行的内存即为样本代码，与样本经 HOOK 分配、改权的内存采用同一套登记与去 X 规则。调用方按接口约定传入地址、长度和权限，后端不重复执行 Unicorn 的参数预检；实际分配和改权结果由 Windows 决定。
+
+当前实现中，`uc_mem_map_ptr`、`uc_mmio_map` 返回 `UC_ERR_ARG`（见 [runtime 接管实例上的接口](runtime.md#接管实例上的接口)）；普通实例上的这两个接口保持原语义。调用发生在调用方线程的 HOST 域，可位于用户 hook 内；调用时无项目锁，且不在 VEH 中。region 更新推进全局 `region_version`，各 Uc 在继续执行前按[执行缓存](#执行缓存)同步。
+
+| 接口 | 实际操作 | region | 结果 |
+|---|---|---|---|
+| `uc_mem_map(addr, size, perms)` | 对新范围按系统分配粒度保留地址，只提交请求页；位于同实例已有保留范围内时直接提交。提交时沿 [CFG 有效调用目标](handlers/memory.md#cfg-有效调用目标)的规则先建立 X 系保护，再撤 X | 成功段登记为 guest，`current_x` 与 `allocation_x` 取 `perms & UC_PROT_EXEC` | 分配失败返回 `UC_ERR_MAP`；已完成段保留；撤 X 失败走内部致命路径 |
+| `uc_mem_protect(addr, size, perms)` | 按原请求执行真实 Protect；成功后，与原生 handler 共用覆盖完整范围的 NX／region 结果消费流程，按既有块、host_x 与缺口推进 | 更新既有块 current_x，并登记结果带 X 的缺口 | Protect 失败返回 `UC_ERR_ARG`，不提交 region；我方撤 X 失败走内部致命路径 |
+| `uc_mem_unmap(addr, size)` | 按实际保留边界逐段 `MEM_DECOMMIT`；地址保留到所属实例关闭，期间可由同实例重新提交 | 真实完成段 `region_remove` | 失败返回 `UC_ERR_ARG`，不回滚已完成段 |
+| `uc_mem_regions` | 不改变 Windows 状态；逐块按 Windows 属性区段与 region 取交集 | 每段 X 取 current_x，R/W 取该段实际状态 | 返回分段后的样本视图，不用首页属性代表整块 |
+| `uc_mem_read` / `uc_mem_write`（原接口） | 以 `ReadProcessMemory` / `WriteProcessMemory` 作用于 `GetCurrentProcess()`：原 Unicorn 的这两个接口不受页保护限制，`WriteProcessMemory` 对不可写页由 Windows 临时改权写入并恢复原保护（本机实验见[职责](#职责)对 RX 代码页的写入），去 X 后的只读代码页同样可写；不经 `common_copy_required` 的致命路径；访问结果交 Windows 决定 | `uc_mem_write` 完成后推进进程级代码代次（不按范围筛选），各实例在下次执行前按页内容核对（见[代码一致性](runtime.md#代码一致性)） | 实际未完成返回 `UC_ERR_READ_UNMAPPED` / `UC_ERR_WRITE_UNMAPPED`；内部调用保护两个当前错误值 |
+| `uc_vmem_read` / `uc_vmem_write`（原接口） | 同 `uc_mem_read` / `uc_mem_write`；调用方按约定传入零或单一 READ / WRITE / EXEC，`prot` 按样本视图逐页核对（X 取 region 当前 X，R/W 取 Windows 实际保护，guard 与 `PAGE_NOACCESS` 页不可读） | 同上 | 同上；实际页面权限不满足返回 `UC_ERR_READ_PROT` / `UC_ERR_WRITE_PROT` / `UC_ERR_FETCH_PROT`；不另设 `prot` 参数预检 |
+| `uc_vmem_translate`（原接口） | 无地址翻译 | — | 输出等于输入地址 |
+
+### 脚本分配归属
+
+memory 模块是脚本 reservation 记录的唯一持有者。记录包含实际 `base`、`size`、所属 `runtime_instance *owner` 及链表链接，只回答资源归属。Windows 仍持有提交、保护和内容，region 持有样本登记；后端不另存有效页 bitmap 或实例侧副本。`region_lock` 仅保护记录的查询、发布与移除，系统调用、私有堆分配释放及 region 更新均在锁外执行。
+
+```c
+struct runtime_instance;
+/* 本线程、非 VEH、无后端锁；内部保护两个错误值。每段完成后更新 region。 */
+uc_err memory_script_map(struct runtime_instance *owner, gaddr_t address,
+                         size_t size, uint32_t perms);
+uc_err memory_script_unmap(gaddr_t address, size_t size);
+void memory_script_close(struct runtime_instance *owner);
+/* 真实 MEM_RELEASE 成功后消费，撤销范围内的唯一归属记录。 */
+void memory_script_released(gaddr_t base, size_t size);
+/* Windows 改权成功后共用：按完整范围提交 NX／region，返回是否撤 X。 */
+bool memory_commit_protection(gaddr_t base, size_t size, DWORD protection);
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> 保留: WinUc.mem_map 取得真实 reservation，登记 owner
+    保留 --> 已提交: 提交请求页，撤 X 并登记 region
+    已提交 --> 保留: mem_unmap 撤提交并移除目标 region
+    保留 --> 已提交: 同 owner 同址或邻页重新提交
+    保留 --> [*]: owner 关闭，按实际 base 整块释放
+    已提交 --> [*]: owner 关闭或样本真实 MEM_RELEASE 成功
+```
+
+同一保留范围只属于一个实例，后端不建立跨 owner 的子分配协议；地址冲突由真实 Windows 分配结果处理。`mem_unmap` 后，该保留范围尚未释放，外部分配不能占用，同一 owner 可以重新提交。跨保留范围的脚本请求逐段完成，逐段消费实际结果，不增加事务或回滚。新取得且提交失败的 reservation 在失败出口释放；已经完成的提交段保留。
+
+样本真实调用 `VirtualFree`／`VirtualFreeEx`／`NtFreeVirtualMemory` 并成功完成 `MEM_RELEASE` 时，后端同时撤销对应的脚本归属和 region，之后 owner 关闭不会重复释放。同类 `MEM_DECOMMIT` 不改变 reservation 归属。
+
+实例关闭时，memory 直接释放记录中属于该实例的剩余保留范围，不以事前查询或静默跳过代替资源清理；实际释放失败沿后端内部失败边界处理。依据：[VirtualAlloc 的保留粒度与页提交](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc)、[VirtualFree 的撤提交与整块释放](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualfree)。
+
+## 执行缓存
+
+region 只发布拓扑与权限版本，字节变化由 [runtime 代码一致性](runtime.md#代码一致性)处理；FlushInstructionCache 不需要 HOOK。改权成功时，后端按真实范围更新 X 和块边界；普通返回不推进 `region_version`。
+
+## 页面语义
+
+Windows 的提交、R/W、guard 与 region 的影子 X 共同决定 guest 访问；只有[完整归属条件](runtime.md#nx-交接)成立的我方执行 AV 才由后端认领。样本自身 guard 与不可访问保护不被后端认领，也不因 region 存在或 `current_x` 为 true 而改写或修补。
+
+| 本次实际访问的故障 | 上报与处理 |
+|---|---|
+| guest 取指、读或写不可访问，或所需页状态查询失败 | 由 [GUEST 探测](runtime.md#真实地址访存模型)取得实际访问结果；AV 字段及跨页故障地址见[访问违例](exception.md#访问违例) |
+| 样本一次性 `PAGE_GUARD` 违例 | Windows 先消费 guard，再按 guest 故障现场交接；见[一次性 PAGE_GUARD](exception.md#一次性-page_guard) |
+| 真实线程样本栈的 guard 边界 | GUEST 探测交 Windows 增长；失败按 guest 故障现场交接，见[栈增长与栈溢出](exception.md#栈增长与栈溢出) |
+
+跨页、向量、部分完成与故障上报语义归 [异常交接 访问违例](exception.md#访问违例)，不使用后端必要访存的致命路径。
+
+VirtualQuery(Ex)、NtQueryVirtualMemory 及其它样本内存 API 自身返回失败时保留其原结果；原调用产生的异常由 Windows 与样本处理，不转为上述 AV 或后端 fatal。我方建立或维持 NX 干预实际失败才沿内部致命路径终止。
+
+## 模块状态
+
+```mermaid
+flowchart LR
+    writer[region_lock 串行拓扑写者] --> topology[范围 / X：顺序复制并拆分当前表<br/>追加时合并相邻等价段]
+    topology --> publish[原子发布到 region.c 私有原子根]
+    publish --> cache[原子递增全局 region_version]
+    cache --> retire[old 加入待回收链]
+    retire --> zero{本次发布观察到读者归零？}
+    zero -->|是| detach[锁内取出待回收链]
+    zero -->|否| keep[保留链，供后续写调用回收]
+    detach --> unlock[释放 region_lock]
+    unlock --> reclaim[锁外释放取出的旧表]
+    keep --> done[释放 region_lock 并返回]
+    enter[读者原子加一] --> root[加载当前根并按值读取]
+    root --> leave[完成读取后原子减一]
+    leave -.-> zero
+    decommit[实际 decommit] --> cacheonly[只原子递增全局 region_version]
+```
+
+拓扑更新按实际范围拆分块并补齐缺口；容量分配在锁外完成。锁内不访问 guest、不运行 Unicorn，也不调用可回调的 API。region 不建立第二份当前块表、页内容副本或写事务。
+
+新表中的所有保留段、交集段和新增缺口都经同一追加动作写入。只有相邻段的 `current_x`、`allocation_x`、`host_x` 全部相同时才合并；缺口或任一 X 值不同都会保留边界。`region_snapshot` 返回合并后的当前块。
+
+`region.c` 唯一持有原子活动读者计数。所有锁外表读取都按“原子加一 → 加载根 → 读取并复制 → 原子减一”的顺序借用，计数及根操作采用顺序一致原子序列。`region_lookup` 无论命中与否，都会结束借用。
+
+`region_update` 与 `region_snapshot` 在锁外读取当前块数、估计分配容量时，也遵守该协议，并在借用结束后才分配。snapshot 的实际复制仍在共享锁内完成。读者不会跨 Unicorn 执行、原生调用或等待持有表指针；VEH 不取项目锁、不等待，也不分配。
+
+```c
+/* region.c 私有布局；当前表由 region.c 私有原子根 原子发布，发布后内容不可变。 */
+typedef struct region_table {
+    size_t count;
+    struct region_table *retired_next; /* 待回收链，读者不读取 */
+    region_info_t blocks[];
+} region_table_t;
+/* 所有锁外表读者登记/归还；写调用延后回收，读者不等待；进程期有效，顺序一致原子访问。 */
+static _Atomic(size_t) region_readers;
+```
+
+写调用把被替换的 old 表加入待回收链。如果本次发布观察到读者归零，写调用就取出整条链，在锁外释放，而不等待被分析暂停的读者。顺序一致原子序列保证：仍能加载 old 表的读者先登记；读者归零后，新读者只加载新根。VEH 读取不等待写者。
+
+`region_lock` 与旧表回收由 region 管理；当前表根私有于 region，不复制每块的 X 或缓存版本。文件、section 的资源和映射寿命仍由 Windows 管理。只有解除映射成功后才提交实际范围变化，关闭这些句柄不会撤销仍存在的 region。
+
+### 分析暂停期间的元数据
+
+真实线程可以在 region 读侧停住。region 的待回收链持有旧的不可变表；后续写调用观察到活动读者归零后才释放旧表，不等待暂停的读者。分析暂停前取得 `region_lock`，排除在途写者；真实 SuspendThread 完成后释放锁，分析端仍使用同一发布表。该锁只保护 region 元数据，不替代样本的 Windows 对象同步。
+
+memory_add_mapped / memory_track_code 属于 memory.h：前者消费映射后的实际保护并撤 X，后者消费实际可执行缺口并按 MEM_IMAGE 决定 host_x。region 不查询 Windows、不调用 memory；memory 通过 region_track 保留已有块，仅发布新缺口。

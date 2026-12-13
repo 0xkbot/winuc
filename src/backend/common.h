@@ -1,0 +1,131 @@
+/* common：后端生命周期、CONTEXT/XSTATE 布局、私有资源、错误值保护与致命路径。
+ * 契约见 docs/common.md。 */
+#ifndef UC_WIN_COMMON_H
+#define UC_WIN_COMMON_H
+
+#include <windows.h>
+#include <winternl.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* _WIN32_WINNT=0x0a00 的 SDK 默认 NTDDI 早于该声明的头文件门槛；目标系统提供此 API。 */
+WINBASEAPI BOOL WINAPI InitializeContext2(PVOID buffer, DWORD flags, PCONTEXT *context,
+                                         PDWORD length, ULONG64 compaction_mask);
+
+typedef uintptr_t gaddr_t;       /* 与当前 Windows 后端位数一致的 guest 地址。 */
+
+/* 用户态 SDK（winternl.h）未声明 NtQueryVirtualMemory 的信息类；只声明本后端使用的一项，值取自 ntddk.h。 */
+typedef enum _MEMORY_INFORMATION_CLASS {
+    MemoryBasicInformation = 0,
+} MEMORY_INFORMATION_CLASS;
+
+/* 用户态 SDK 未声明的 NT 栈布局与 ntdll 入口；最后一项为释放时使用的原分配基址。 */
+typedef struct _INITIAL_TEB {
+    struct {
+        PVOID OldStackBase;
+        PVOID OldStackLimit;
+    } OldInitialTeb;
+    PVOID StackBase;
+    PVOID StackLimit;
+    PVOID StackAllocationBase;
+} INITIAL_TEB, *PINITIAL_TEB;
+
+NTSYSAPI NTSTATUS NTAPI RtlCreateUserStack(SIZE_T commit, SIZE_T reserve, ULONG zero_bits,
+                                         SIZE_T commit_alignment, SIZE_T reserve_alignment,
+                                         PINITIAL_TEB stack);
+NTSYSAPI VOID NTAPI RtlFreeUserStack(PVOID allocation_base);
+
+extern size_t g_page_size;      /* 平台初始化从 GetSystemInfo 写入一次。 */
+extern size_t g_allocation_granularity; /* 同次初始化取得；脚本 reservation 的保留边界。 */
+/* common 初始化时按目标位数及支持的系统布局写入，进程期只读；分配处与现场转换、安装处读取。 */
+extern DWORD g_context_size;    /* 系统布局分配大小，含系统对齐所需余量及适用的 CONTEXT_EX / XSTATE。 */
+extern DWORD g_context_flags;   /* 原生安装组：x86 仅 EXTENDED 浮点权威；初始化容量另含 FLOATING_POINT / DEBUG_REGISTERS。 */
+extern DWORD64 g_context_xstate; /* 后端支持范围（legacy + AVX）与系统启用范围的交集。 */
+extern HANDLE g_private_heap;   /* 后端创建并拥有的私有堆。 */
+/* 日志模块初始化后只读；只控制 API 参数打印。定义与写入归 trace_init。 */
+extern bool g_log_calls;
+
+/* 后端自身内部调用的私有 NT 入口：第 1 步从当前 ntdll 复制各函数的系统调用存根到私有可执行页，
+ * 进程期只读；不经 guest 安装的 API hook。 */
+typedef VOID (NTAPI *common_io_apc_t)(PVOID context, PIO_STATUS_BLOCK status, ULONG reserved);
+typedef struct common_nt {
+    NTSTATUS (NTAPI *query_virtual_memory)(HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class,
+                                           PVOID info, SIZE_T length, PSIZE_T returned);
+    NTSTATUS (NTAPI *protect_virtual_memory)(HANDLE process, PVOID *address, PSIZE_T size,
+                                             ULONG protection, PULONG previous); /* 我方撤 X（memory_protect_host） */
+    NTSTATUS (NTAPI *continue_context)(PCONTEXT context, BOOLEAN test_alert);       /* NtContinue */
+    NTSTATUS (NTAPI *raise_exception)(PEXCEPTION_RECORD record, PCONTEXT context,
+                                      BOOLEAN first_chance);                         /* NtRaiseException */
+    NTSTATUS (NTAPI *write_file)(HANDLE file, HANDLE event, common_io_apc_t apc, PVOID context,
+        PIO_STATUS_BLOCK status, PVOID bytes, ULONG size, PLARGE_INTEGER offset, PULONG key);
+    NTSTATUS (NTAPI *compare_objects)(HANDLE first, HANDLE second);
+    NTSTATUS (NTAPI *terminate_process)(HANDLE process, NTSTATUS status);           /* 内部致命路径 */
+} common_nt_t;
+extern common_nt_t g_nt;
+
+/* ---- 生命周期 ---- */
+/* runtime 的唯一 InitOnce 回调调用；common_init 只建立基础资源。
+ * 故障通道打开前的实际失败直接终止；平台策略在 trace_init 之后执行。 */
+void common_init(void);
+void common_platform_init(void);
+
+/* ---- CONTEXT 访问 ---- */
+/* storage提供g_context_size字节；只由系统建立布局及flags，不填寄存器初态。
+ * 返回系统给出的CONTEXT指针；存储寿命归调用方。无分配/后端锁，保护两个错误值。 */
+CONTEXT *common_context_init(void *storage);
+/* ---- 访存 ---- */
+/* 无项目锁，不改保护或消费 guard；保护两个当前错误值。
+ * true 时 destination 是完整内容；false 时调用方不得消费 destination。 */
+bool common_observe_read(void *destination, const void *source, size_t size);
+/* 本进程必要拷贝：现场交接、门帧、代码副本及既定干预收束；非 VEH、无分配/项目锁。
+ * 直接 memcpy；本次实际访存异常记录 memory_copy 与系统异常码后终止。
+ * 不用于日志观察、原 API 普通参数或 UC 公开读写；两个地址只借用至返回。 */
+void common_copy_required(void *destination, const void *source, size_t size);
+
+/* ---- 系统入口与对象身份 ---- */
+/* 初始化后、含 VEH；无分配/项目锁，返回实际系统调用状态。 */
+NTSTATUS common_query_memory(const void *address, MEMORY_BASIC_INFORMATION *info);
+/* 通过 NtCompareObjects 判断实际对象。 */
+bool common_same_object(HANDLE first, HANDLE second);
+
+/* ---- 错误值保护 ----
+ * 内部 Win32/NT 辅助操作在自身边界保存并恢复 TEB.LastErrorValue 与 TEB.LastStatusValue。
+ * 直接读写当前 TEB（WoW64 x86 下为 TEB32），不调用会改写错误值的 API。 */
+typedef struct common_errors {
+    DWORD last_error;
+    NTSTATUS last_status;
+} common_errors_t;
+common_errors_t common_errors_save(void);
+void common_errors_restore(common_errors_t saved);
+
+/* ---- 后端自身失败的诊断（docs/common.md#致命终止）----
+ * 唯一诊断路径：发现处生成固定单行交 trace_runtime_fault。不用 CRT、通用格式化、堆或项目锁；
+ * 可在 VEH、汇编交接与线程登记前调用；保留 LastError 与 TEB.LastStatusValue。 */
+enum {
+    COMMON_FAILURE_PC = 1u << 0,
+    COMMON_FAILURE_SP = 1u << 1,
+    COMMON_FAILURE_ADDRESS = 1u << 2,
+    COMMON_FAILURE_SIZE = 1u << 3,
+    COMMON_FAILURE_TRANSFERRED = 1u << 4,
+};
+/* 一次实际失败的定位字段；调用点栈上局部，只借用至函数返回。 */
+typedef struct common_failure {
+    const char *operation;   /* 发现处实际失败的调用名，静态 ASCII */
+    uint64_t status;         /* NTSTATUS 低 32 位，或系统定义的实际失败码 / 返回值 */
+    const char *reason;      /* 静态原因文本；NULL 不输出 */
+    uint32_t present;        /* COMMON_FAILURE_* 位：选择输出的可选标量 */
+    gaddr_t pc, sp, address;
+    uint64_t size, transferred;
+} common_failure_t;
+/* 写一行后返回：供可经接口返回 uc_err 的失败。 */
+void common_failure_record(const common_failure_t *failure);
+/* 写原始诊断状态，以 STATUS_UNSUCCESSFUL（0xC0000001）终止本进程，不返回。 */
+__declspec(noreturn) void common_failure_fatal(const common_failure_t *failure);
+
+/* ---- 私有堆小工具：直接 HeapAlloc/HeapFree，不保存恢复错误值的调用方须自行处理边界 ---- */
+void *common_alloc(size_t size);   /* HEAP_ZERO_MEMORY；失败经 common_failure_fatal 终止（HeapAlloc 不设置 LastError，status 取 STATUS_NO_MEMORY） */
+void common_free(void *p);
+
+#endif
