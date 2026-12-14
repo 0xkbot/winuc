@@ -83,7 +83,6 @@ struct runtime_frame {
     uc_engine *uc;
     CONTEXT *host_context;
     runtime_fields_t host_env;
-    bool public_call;
     call_scope_t calls;              /* This actual execution frame borrows the dispatch-owned pending range. */
 };
 

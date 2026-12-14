@@ -1,6 +1,6 @@
 # trace：API 参数与干预日志
 
-本文定义日志目录、故障通道、[签名生成器](#签名生成器)、签名查找和线程日志的内部契约。`trace_log` 记录文本，dispatch 的 `call_log_result` 标记结果并写干预；调用方包括 [memory](handlers/memory.md#接管入口)、[time](handlers/time.md#同原型时间-hook) 等同原型 handler。日志接口和 SDK 元数据均在 C 层内部使用，Python 脚本通过 WinUc 使用 UC 与 Windows API 复用能力。
+本文定义日志目录、故障通道、[签名生成器](#签名生成器)、签名查找和线程日志的内部契约。`trace_log` 记录文本，dispatch 的 `call_log_result` 将结果标记为已报告，并写入干预日志；调用方包括 [memory](handlers/memory.md#接管入口)、[time](handlers/time.md#同原型时间-hook) 等同原型 handler。日志接口和 SDK 元数据均在 C 层内部使用，Python 脚本通过 WinUc 使用 UC 与 Windows API 复用能力。
 
 内部声明位于 `trace.h`。`trace.c` 管理目录、`g_log_calls` 与最小故障通道；`trace_log.c` 借用 runtime 按值提供的 tid 与日志句柄，负责线程日志写入和 `sigdb_find` 的实现。
 
@@ -89,7 +89,7 @@ const api_signature_t *sigdb_find(const char *name);
 
 运行时按[签名生成器](#签名生成器)给出的根布局解码；未收录的签名跳过该次 API 日志，原调用和业务 HOOK 照常执行。句柄按声明宽度输出（HANDLE 为指针宽度，HFILE 为 int 宽度）；void 或不完整目标只打印地址，不因数值恰好命中函数而改按函数指针格式化。
 
-参数取值直接使用根布局的 `kind` 和 `size`。x64 的前四个参数中，FLOAT 从对应 XMM 位置读取；SIGNED、UNSIGNED、STATUS 及包括 FUNCTION_POINTER 在内的各指针根类别从对应整数寄存器读取；其余参数从 ABI 栈位置读取。x86 按 `size` 和参数栈布局读取。
+参数取值直接使用根布局的 `kind` 和 `size`。x64 的前四个参数中，FLOAT 从对应 XMM 位置读取；SIGNED、UNSIGNED、STATUS 和各类指针（包括 FUNCTION_POINTER）从对应整数寄存器读取；其余参数从 ABI 栈位置读取。x86 按 `size` 和参数栈布局读取。
 
 该规则同时适用于普通函数原帧和已适配的 syscall 临时帧。复杂结构体指针仍按指针 ABI 取值，随后沿目标布局展开内容。未知内容布局只影响值的格式化，不另设参数分类或宽度副本。
 

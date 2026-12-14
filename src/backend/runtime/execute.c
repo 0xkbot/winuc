@@ -331,24 +331,18 @@ static void execute_loop(uc_engine *uc)
             native_transfer(frame, context, NULL);
             break;
         case RUNTIME_EXIT_FAULT: {
-            if (frame->public_call)
-                return;
-            {
-                const runtime_memory_exception_t *fault = &win->exception;
-                EXCEPTION_RECORD record = {0};
-                record.ExceptionCode = fault->code;
-                record.ExceptionAddress = (PVOID)(uintptr_t)cpu_pc(uc);
-                record.NumberParameters = fault->nparams;
-                for (uint32_t i = 0; i < fault->nparams; i++)
-                    record.ExceptionInformation[i] = (ULONG_PTR)fault->information[i];
-                context_cpu_export(uc, context);
-                deliver_fault(frame, &record, context);
-            }
+            const runtime_memory_exception_t *fault = &win->exception;
+            EXCEPTION_RECORD record = {0};
+            record.ExceptionCode = fault->code;
+            record.ExceptionAddress = (PVOID)(uintptr_t)cpu_pc(uc);
+            record.NumberParameters = fault->nparams;
+            for (uint32_t i = 0; i < fault->nparams; i++)
+                record.ExceptionInformation[i] = (ULONG_PTR)fault->information[i];
+            context_cpu_export(uc, context);
+            deliver_fault(frame, &record, context);
             break;
         }
         case RUNTIME_EXIT_EXCEPTION: {
-            if (frame->public_call)
-                return;
             EXCEPTION_RECORD record = {0};
             context_replay(frame, &win->cpu_fault, &record, context);
             deliver_fault(frame, &record, context);
@@ -368,11 +362,12 @@ bool runtime_execute(uc_engine *uc)
     runtime_frame_t *outer_active = thread->active;
     runtime_frame_t *outer_resume = thread->resume;
     runtime_frame_t *previous = outer_active != NULL ? outer_active : outer_resume;
+    bool pause_threads = outer_active == NULL &&
+        !(thread->root != NULL && previous == thread->root && previous->uc == uc);
     CONTEXT host = {0};
     runtime_fields_t previous_sample = thread->nx_input->sample;
     runtime_frame_t frame = {.thread = thread, .uc = uc,
         .host_context = &host,
-        .public_call = !(thread->root != NULL && previous == thread->root && previous->uc == uc),
         .calls = call_scope_begin(thread->calls, outer_active != NULL)};
     bool own_environment = previous == NULL || previous->uc != uc;
     if (own_environment)
@@ -389,10 +384,10 @@ bool runtime_execute(uc_engine *uc)
     runtime_cpu_leave(&frame);
     if (outer_active != NULL)
         runtime_cpu_enter(outer_active);
-    return outer_active == NULL && frame.public_call;
+    return pause_threads;
 }
 
-bool runtime_cpu_exception(uc_engine *uc, int index, bool is_int, uint64_t start, uint32_t info)
+void runtime_cpu_exception(uc_engine *uc, int index, bool is_int, uint64_t start, uint32_t info)
 {
     runtime_instance_t *win = uc->win;
 #if !defined(_WIN64)
@@ -401,7 +396,7 @@ bool runtime_cpu_exception(uc_engine *uc, int index, bool is_int, uint64_t start
         win->exit = RUNTIME_EXIT_SYSCALL;
         win->syscall_continuation = (gaddr_t)start + 2;
         win->syscall_gate = RUNTIME_GATE_INT2E;
-        return true;
+        return;
     }
 #endif
     runtime_cpu_fault_t *f = &win->cpu_fault;
@@ -441,7 +436,6 @@ bool runtime_cpu_exception(uc_engine *uc, int index, bool is_int, uint64_t start
     if (f->kind == RUNTIME_REPLAY_INSN)
         f->disp_offset = (uint8_t)(info & RUNTIME_INSN_DISP_MASK);
     win->exit = RUNTIME_EXIT_EXCEPTION;
-    return !runtime_current_thread()->active->public_call;
 }
 
 void runtime_syscall_exit(uc_engine *uc, uint64_t next_pc, runtime_syscall_gate_t gate)

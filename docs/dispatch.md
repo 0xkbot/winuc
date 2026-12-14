@@ -144,7 +144,7 @@ flowchart LR
 
 模块定位只使用当前地址在真实映像内存中的归属，不进入 LDR、不取得 loader lock，也不保存模块索引或新增引用。因此，其它线程的真实 TLS 回调持有 loader lock 时仍可执行日志。普通 API 签名查询与参数内函数指针的名称格式化共用这一定位方式。
 
-`common_query_memory` 自身保留两个当前错误值。查询实际失败或该地址不属于 MEM_IMAGE 时，模块定位返回 NULL，沿既有日志忽略边界继续原请求，不写签名缓存，也不投递 guest 异常。
+`common_query_memory` 自身保留两个当前错误值。查询实际失败或该地址不属于 MEM_IMAGE 时，模块定位返回 NULL；普通 API 签名查询此时跳过本次 API 日志，继续执行原请求，不写签名缓存，也不投递 guest 异常。
 
 ```c
 /* dispatch 内部；在本承载线程调用，不持项目锁，也不在 VEH 中。临时 MEMORY_BASIC_INFORMATION 由本次 Nt 查询写入，
@@ -191,7 +191,7 @@ Windows 已经完成的静态导入直接按调用终点取得名称，无需先
 
 参数行之后，dispatch 为本次调用压入待返回记录；调用返回样本时经 NX landing 由 `call_return` 消费并打印结果行。结果行格式、HOOK 已报告时的去重及 landing 时序归 [trace 的调用结果记录](trace.md#调用结果记录)。
 
-`call_return` 同步只读借用 [runtime 返回边界](runtime.md#公开执行与返回)交付的实际返回现场；普通 NX 路径从本次固定 CPU 输入提取这些字段。整数返回值遵守原 ABI。浮点返回值在 x64 上取自 XMM0，在 x86 上取自 `ExtendedRegisters` 中 FXSAVE 的逻辑 ST0，即首个 16 字节寄存器槽中的 80 位值。日志复用现有数值解码，不生成 FNSAVE。线程 API 的表示转换见 [thread](handlers/thread.md#控制流操作时序)。日志会保护两个当前错误值；待返回记录仍按既有规则弹出、去重与失效。
+`call_return` 在同步调用期间，以只读方式借用 [runtime 返回边界](runtime.md#公开执行与返回)交付的实际返回现场；普通 NX 路径从本次固定 CPU 输入提取这些字段。整数返回值遵守原 ABI。浮点返回值在 x64 上取自 XMM0，在 x86 上取自 `ExtendedRegisters` 中 FXSAVE 的逻辑 ST0，即首个 16 字节寄存器槽中的 80 位值。日志复用现有数值解码，不生成 FNSAVE。线程 API 的表示转换见 [thread](handlers/thread.md#控制流操作时序)。日志会保护两个当前错误值；待返回记录仍按既有规则弹出、去重与失效。
 
 loader 的真实 TLS callback 只在普通返回处采集日志所需的返回值，以及 `loader_tls_returned` 的 PC / SP。消费这些字段后，callback 沿原 Windows 帧正常 `ret`。HOST 根保持暂停；callback 返回不会触发完整现场采集、HOST 收尾或第二次现场安装。分析停止时保留 callback 的实际调用帧，Windows 展开沿真实帧处理。
 

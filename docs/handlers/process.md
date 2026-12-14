@@ -24,7 +24,7 @@ SetProcessDEPPolicy、SetProcessMitigationPolicy 和 NtSetInformationProcess 的
 |---|---|
 | 真正结束承载进程 | `uc_emu_start` 及 Python 调用不返回；不执行其后的同进程清理代码 |
 | 脚本调用的样本例程 ret | 进入脚本布置的返回地址，按原执行条件停止 |
-| ExitThread 或 Windows 线程根入口返回 | Windows 结束该真实线程，不转换为公开调用返回线程退出码 |
+| ExitThread 或 Windows 线程根入口返回 | Windows 结束该真实线程，公开调用不会以线程退出码返回 |
 | uc_emu_stop | 沿 [runtime 分析停止](../runtime.md#执行边界) 返回调用方，不伪造进程退出 |
 | 终止其它进程 | 原样调用 Windows，保留返回值及错误值 |
 
@@ -41,8 +41,8 @@ SetProcessDEPPolicy、SetProcessMitigationPolicy 和 NtSetInformationProcess 的
 | `LoadStringA/W(NULL, …)` | 样本字符串 | 同上 |
 | `K32GetModuleBaseNameW(GetCurrentProcess(), NULL, …)` | 样本文件名 | 同上 |
 | `LoadIconW(NULL, …)` | 按 [LoadIconW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-loadiconw)，`hInstance` 为 NULL 时只加载系统预定义图标，不读当前 EXE | 不注册 HOOK |
-| `GetModuleFileNameA/W(NULL, …)` | 仍为宿主 EXE 路径 | HOOK：NULL 视同当前 PEB.ImageBaseAddress 所指模块，为样本模块（即初始化样本期间）时按下文样本模块路径处理 |
-| `GetModuleFileNameA/W(样本模块, …)` | 为 LDR 登记的路径；[指定基址](../loader.md#指定基址)时是重定位副本的路径 | HOOK：返回 `loader_path()` 的原路径，不限于运行期间 |
+| `GetModuleFileNameA/W(NULL, …)` | 仍为宿主 EXE 路径 | HOOK：NULL 视同当前 PEB.ImageBaseAddress 所指模块；该模块为样本模块时，按下文样本模块路径处理 |
+| `GetModuleFileNameA/W(样本模块, …)` | 为 LDR 登记的路径；[指定基址](../loader.md#指定基址)请求使用副本装载时是副本的路径 | HOOK：返回 `loader_path()` 的原路径，不受样本是否正在执行影响 |
 | `K32GetModuleFileNameExA/W(本进程, NULL, …)`（kernelbase 的 `GetModuleFileNameExA/W` 与 `K32GetModuleFileNameExA/W` 同一导出 RVA；psapi 的 `GetModuleFileNameExA/W` 为 psapi 自有直接导出） | 仍为宿主 EXE 路径 | HOOK：进程参数为本进程（`common_same_object`）且模块按上两行的规则为样本模块时同上 |
 
 直接导出登记见 [api](../api.md#内置登记)。
@@ -55,7 +55,7 @@ SetProcessDEPPolicy、SetProcessMitigationPolicy 和 NtSetInformationProcess 的
 | `0 < size <= len` | 截断为 `size - 1` 个字符加 NUL，返回 `size`，LastError 为 `ERROR_INSUFFICIENT_BUFFER` | 截断为 `size - 1` 个字符加 NUL，返回 `size - 1`，LastError 不变 |
 | `size == 0` | 不写，返回 0，LastError 为 `ERROR_INSUFFICIENT_BUFFER` | 同左 |
 
-前者与 [GetModuleFileNameW](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getmodulefilenamew) 的截断说明一致；[GetModuleFileNameExW](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getmodulefilenameexw) 只写“truncated”，本项目按上表的系统行为返回。其余参数与运行期外的 NULL 按原形参调用原目标。
+前者与 [GetModuleFileNameW](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getmodulefilenamew) 的截断说明一致；[GetModuleFileNameExW](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getmodulefilenameexw) 只写“truncated”，本项目按上表的系统行为返回。其余参数情形，以及 module 为 NULL 但当前 PEB.ImageBaseAddress 不指向样本模块的情形，均按原形参调用原目标。
 
 ```c
 /* 调用方为 api.c 的薄包装：本承载线程、样本环境与原调用帧，Unicorn 已停，无项目锁，非 VEH。 */

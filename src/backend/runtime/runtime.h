@@ -29,7 +29,7 @@ typedef struct runtime_memory_exception {
 } runtime_memory_exception_t;
 typedef struct runtime_memory_fault {
     runtime_memory_exception_t exception;
-    uc_err error; /* 实际异常/页状态的公开访存分类；失败时有效。 */
+    uc_err error; /* 实际异常/页状态的无效内存 hook 分类；失败时有效。 */
 } runtime_memory_fault_t;
 void runtime_atomic_cmpxchg_direct(uintptr_t address, unsigned size,
     const runtime_atomic_value_t *compare, const runtime_atomic_value_t *value, runtime_atomic_value_t *observed);
@@ -61,8 +61,8 @@ typedef enum runtime_access_result {
 /* 本承载线程、已有活动层、无锁/VEH；取得本次真实结果，不提交故障。 */
 runtime_access_result_t runtime_access_result(uc_engine *uc, uint64_t address,
     runtime_access_t access, runtime_memory_fault_t *fault);
-/* 仅未被 hook 处理时提交本实例唯一异常并写故障退出；返回公开调用的 uc_err，内部线程根返回 OK。 */
-uc_err runtime_memory_fault(uc_engine *uc, const runtime_memory_fault_t *fault);
+/* 仅未被 hook 处理时提交本实例唯一异常并写故障退出；调用方完全退出内层后交 Windows。 */
+void runtime_memory_fault(uc_engine *uc, const runtime_memory_exception_t *exception);
 /* 架构无关 uc.c 读取执行引擎已有 TCG 区域代次；不保存副本，非导出。 */
 unsigned uc_win_tb_flush_count(uc_engine *uc);
 /* CODE/BLOCK 或提交前 MEM callback 的本次 JIT 返回；flush_count 为调用前 UC 原代次，
@@ -93,10 +93,10 @@ void runtime_syscall_exit(uc_engine *uc, uint64_t next_pc, runtime_syscall_gate_
 
 /* 未被用户 hook 处理的 CPU 异常（cpu_handle_exception 的 INSN_INVALID 与 INTR 两处）。index 为 QEMU 异常号，
  * is_int 为软件中断（int n / int3 / into）；start 为指令起点（TF 单步为已执行指令的下一条）；info 为 RUNTIME_INSN_*。
- * 只写本实例原始信息 runtime_instance_t.cpu_fault 与 RUNTIME_EXIT_EXCEPTION（docs/exception.md#真机重放）：内部线程根返回
- * true，调用方结束内层执行并重放投递；公开层返回 false，调用方沿原 Unicorn 语义写 uc_err 并停止。
- * x86 int 2eh 两种模式均写 RUNTIME_EXIT_SYSCALL 并返回 true。Windows 用户态不会出现的异常号经致命路径终止。 */
-bool runtime_cpu_exception(uc_engine *uc, int index, bool is_int, uint64_t start, uint32_t info);
+ * 只写本实例原始信息 runtime_instance_t.cpu_fault 与 RUNTIME_EXIT_EXCEPTION（docs/exception.md#真机重放）；
+ * 调用方结束内层执行，由 runtime 重放投递 Windows。x86 int 2eh 写 RUNTIME_EXIT_SYSCALL。
+ * 本承载线程、已有活动执行帧、无项目锁、非 VEH。Windows 用户态不会出现的异常号经致命路径终止。 */
+void runtime_cpu_exception(uc_engine *uc, int index, bool is_int, uint64_t start, uint32_t info);
 
 /* 接管实例 CPU 的整体映像，Unicorn 侧 uc_win_x86_state_get / set 读写，env 据此与 CONTEXT 互转（x87/SSE 取自 Uc）。
  * get 定义整个映像；当前架构没有的寄存器槽置零，系统固定大小的 XSTATE 组件不能借用 HOST 栈字节。

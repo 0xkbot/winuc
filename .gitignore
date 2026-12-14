@@ -1,5 +1,6 @@
 src/third_party/
 build/
+/dist/
 trace/
 !src/backend/trace/
 __pycache__/

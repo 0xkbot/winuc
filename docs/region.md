@@ -119,15 +119,15 @@ flowchart TD
 
 [接管实例](runtime.md#定制接口)通过原 Unicorn 接口管理内存，直接作用于真实进程内存，并按请求中的 `UC_PROT_EXEC` 确定 X 权限。脚本经原接口映射或标为可执行的内存即为样本代码，与样本经 HOOK 分配、改权的内存采用同一套登记与去 X 规则。调用方按接口约定传入地址、长度和权限，后端不重复执行 Unicorn 的参数预检；实际分配和改权结果由 Windows 决定。
 
-当前实现中，`uc_mem_map_ptr`、`uc_mmio_map` 返回 `UC_ERR_ARG`（见 [runtime 接管实例上的接口](runtime.md#接管实例上的接口)）；普通实例上的这两个接口保持原语义。调用发生在调用方线程的 HOST 域，可位于用户 hook 内；调用时无项目锁，且不在 VEH 中。region 更新推进全局 `region_version`，各 Uc 在继续执行前按[执行缓存](#执行缓存)同步。
+WinUc 直接使用真实 Windows 地址，不建立独立的 Unicorn 地址映射；`uc_mem_map_ptr`、`uc_mmio_map` 返回 `UC_ERR_ARG`（见 [runtime 接管实例上的接口](runtime.md#接管实例上的接口)）。普通实例上的这两个接口保持原语义。调用发生在调用方线程的 HOST 域，可位于用户 hook 内；调用时无项目锁，且不在 VEH 中。region 更新推进全局 `region_version`，各 Uc 在继续执行前按[执行缓存](#执行缓存)同步。
 
 | 接口 | 实际操作 | region | 结果 |
 |---|---|---|---|
 | `uc_mem_map(addr, size, perms)` | 对新范围按系统分配粒度保留地址，只提交请求页；位于同实例已有保留范围内时直接提交。提交时沿 [CFG 有效调用目标](handlers/memory.md#cfg-有效调用目标)的规则先建立 X 系保护，再撤 X | 成功段登记为 guest，`current_x` 与 `allocation_x` 取 `perms & UC_PROT_EXEC` | 分配失败返回 `UC_ERR_MAP`；已完成段保留；撤 X 失败走内部致命路径 |
-| `uc_mem_protect(addr, size, perms)` | 按原请求执行真实 Protect；成功后，与原生 handler 共用覆盖完整范围的 NX／region 结果消费流程，按既有块、host_x 与缺口推进 | 更新既有块 current_x，并登记结果带 X 的缺口 | Protect 失败返回 `UC_ERR_ARG`，不提交 region；我方撤 X 失败走内部致命路径 |
+| `uc_mem_protect(addr, size, perms)` | 按原请求执行真实 Protect。成功后，与原生 handler 共用 NX／region 处理流程，按既有块、`host_x` 与缺口逐段处理，覆盖完整请求范围 | 更新既有块 current_x，并登记结果带 X 的缺口 | Protect 失败返回 `UC_ERR_ARG`，不提交 region；我方撤 X 失败走内部致命路径 |
 | `uc_mem_unmap(addr, size)` | 按实际保留边界逐段 `MEM_DECOMMIT`；地址保留到所属实例关闭，期间可由同实例重新提交 | 真实完成段 `region_remove` | 失败返回 `UC_ERR_ARG`，不回滚已完成段 |
 | `uc_mem_regions` | 不改变 Windows 状态；逐块按 Windows 属性区段与 region 取交集 | 每段 X 取 current_x，R/W 取该段实际状态 | 返回分段后的样本视图，不用首页属性代表整块 |
-| `uc_mem_read` / `uc_mem_write`（原接口） | 以 `ReadProcessMemory` / `WriteProcessMemory` 作用于 `GetCurrentProcess()`：原 Unicorn 的这两个接口不受页保护限制，`WriteProcessMemory` 对不可写页由 Windows 临时改权写入并恢复原保护（本机实验见[职责](#职责)对 RX 代码页的写入），去 X 后的只读代码页同样可写；不经 `common_copy_required` 的致命路径；访问结果交 Windows 决定 | `uc_mem_write` 完成后推进进程级代码代次（不按范围筛选），各实例在下次执行前按页内容核对（见[代码一致性](runtime.md#代码一致性)） | 实际未完成返回 `UC_ERR_READ_UNMAPPED` / `UC_ERR_WRITE_UNMAPPED`；内部调用保护两个当前错误值 |
+| `uc_mem_read` / `uc_mem_write`（原接口） | 通过 `ReadProcessMemory` / `WriteProcessMemory` 读写当前进程，目标句柄取自 `GetCurrentProcess()`。原 Unicorn 的这两个接口不受页保护限制。对于不可写页，`WriteProcessMemory` 由 Windows 临时改权、写入并恢复原保护；去 X 后的只读代码页同样可写，RX 代码页的本机写入实验见[职责](#职责)。访问结果由 Windows 决定，不经 `common_copy_required` 的致命路径 | `uc_mem_write` 完成后推进进程级代码代次（不按范围筛选），各实例在下次执行前按页内容核对（见[代码一致性](runtime.md#代码一致性)） | 实际未完成返回 `UC_ERR_READ_UNMAPPED` / `UC_ERR_WRITE_UNMAPPED`；内部调用保护两个当前错误值 |
 | `uc_vmem_read` / `uc_vmem_write`（原接口） | 同 `uc_mem_read` / `uc_mem_write`；调用方按约定传入零或单一 READ / WRITE / EXEC，`prot` 按样本视图逐页核对（X 取 region 当前 X，R/W 取 Windows 实际保护，guard 与 `PAGE_NOACCESS` 页不可读） | 同上 | 同上；实际页面权限不满足返回 `UC_ERR_READ_PROT` / `UC_ERR_WRITE_PROT` / `UC_ERR_FETCH_PROT`；不另设 `prot` 参数预检 |
 | `uc_vmem_translate`（原接口） | 无地址翻译 | — | 输出等于输入地址 |
 
@@ -211,7 +211,7 @@ flowchart LR
 `region_update` 与 `region_snapshot` 在锁外读取当前块数、估计分配容量时，也遵守该协议，并在借用结束后才分配。snapshot 的实际复制仍在共享锁内完成。读者不会跨 Unicorn 执行、原生调用或等待持有表指针；VEH 不取项目锁、不等待，也不分配。
 
 ```c
-/* region.c 私有布局；当前表由 region.c 私有原子根 原子发布，发布后内容不可变。 */
+/* region.c 私有布局；当前表以原子操作发布到 region.c 的私有原子根，发布后内容不可变。 */
 typedef struct region_table {
     size_t count;
     struct region_table *retired_next; /* 待回收链，读者不读取 */

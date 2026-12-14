@@ -98,23 +98,19 @@ static void reloc_apply(const reloc_target_t *target, const IMAGE_DATA_DIRECTORY
     }
 }
 
-/* base 为 0 的装载：Windows 未重定位（非 ASLR 映像不在首选基址）时按重定位目录重定位并更新头部 ImageBase。
- * false：需要重定位但无重定位数据。*relocated 为是否改写。 */
-static bool image_relocate(uintptr_t base, bool *relocated)
+/* 原文件装载：保留既有映像重定位及 ImageBase 更新；空目录没有转换项，不拒绝装载。 */
+static void image_relocate(uintptr_t base, bool *relocated)
 {
     IMAGE_NT_HEADERS *nt = image_nt(base);
     uintptr_t preferred = (uintptr_t)nt->OptionalHeader.ImageBase;
     *relocated = false;
     if (preferred == base)
-        return true;
+        return;
     IMAGE_DATA_DIRECTORY *dir = image_dir(base, IMAGE_DIRECTORY_ENTRY_BASERELOC);
-    if (dir->Size == 0)
-        return false;
     reloc_target_t target = {(BYTE *)base, NULL};
     reloc_apply(&target, dir, base - preferred);
     image_write(&nt->OptionalHeader.ImageBase, &base, sizeof(nt->OptionalHeader.ImageBase));
     *relocated = true;
-    return true;
 }
 
 /* 导入绑定：逐描述符 LoadLibraryA 依赖并以 GetProcAddress 填写 IAT。取得的依赖按顺序写入 deps（容量为描述符数），
@@ -310,9 +306,9 @@ static bool image_tls_register(uintptr_t base)
     return true;
 }
 
-/* 指定基址（docs/loader.md#指定基址）：读取样本文件、整体重定位到 base、改写头部，写入 %TEMP%\uc-<pid>\<原文件名>
- * 后交 Windows 装载；实际基址不等于 base 时释放。失败记录一次并返回 NULL。 */
-static HMODULE load_fixed(const wchar_t *path, uintptr_t base, bool *relocated)
+/* 首选地址请求：文件副本交 Windows 装载，成功即接受实际 HMODULE。
+ * 实际 IO / 系统调用失败记录一次并返回 NULL，调用方改用原文件让 Windows 选址。 */
+static HMODULE load_preferred(const wchar_t *path, uintptr_t base, bool *relocated)
 {
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) {
@@ -340,11 +336,6 @@ static HMODULE load_fixed(const wchar_t *path, uintptr_t base, bool *relocated)
     *relocated = preferred != base;
     if (*relocated) {
         const IMAGE_DATA_DIRECTORY *dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
-        if (dir->Size == 0) {
-            common_failure_record(&(common_failure_t){.operation = "loader_image_init", .status = 0, .reason = "no_reloc_data"});
-            common_free(data);
-            return NULL;
-        }
         reloc_target_t target = {data, nt};
         reloc_apply(&target, dir, base - preferred);
     }
@@ -404,13 +395,7 @@ static HMODULE load_fixed(const wchar_t *path, uintptr_t base, bool *relocated)
         common_failure_record(&(common_failure_t){.operation = "LoadLibraryExW", .status = load_error});
         return NULL;
     }
-    if ((uintptr_t)module != base) {
-        common_failure_record(&(common_failure_t){.operation = "LoadLibraryExW", .status = 0, .reason = "base_occupied",
-                                                  .present = COMMON_FAILURE_ADDRESS, .address = (gaddr_t)module});
-        FreeLibrary(module);
-        return NULL;
-    }
-    image_write(&image_nt(base)->OptionalHeader.DllCharacteristics, &characteristics, sizeof(characteristics));
+    image_write(&image_nt((uintptr_t)module)->OptionalHeader.DllCharacteristics, &characteristics, sizeof(characteristics));
     return module;
 }
 
@@ -419,22 +404,15 @@ uc_err loader_image_init(const wchar_t *path, uint64_t base, uc_win_info *info)
     runtime_thread_attach();
     bool relocated = false;
     HMODULE module = NULL;
-    if (base == 0) {
+    if (base != 0)
+        module = load_preferred(path, (uintptr_t)base, &relocated);
+    if (module == NULL) {
         module = LoadLibraryExW(path, NULL, DONT_RESOLVE_DLL_REFERENCES);
         if (module == NULL) {
             common_failure_record(&(common_failure_t){.operation = "LoadLibraryExW", .status = GetLastError()});
             return UC_ERR_MAP;
         }
-        if (!image_relocate((uintptr_t)module, &relocated)) {
-            common_failure_record(&(common_failure_t){.operation = "loader_image_init", .status = 0, .reason = "no_reloc_data",
-                                                      .present = COMMON_FAILURE_ADDRESS, .address = (gaddr_t)module});
-            FreeLibrary(module);
-            return UC_ERR_MAP;
-        }
-    } else {
-        module = load_fixed(path, (uintptr_t)base, &relocated);
-        if (module == NULL)
-            return UC_ERR_MAP;
+        image_relocate((uintptr_t)module, &relocated);
     }
     uintptr_t b = (uintptr_t)module;
     HMODULE *deps = common_alloc((import_count(b) + 1) * sizeof(HMODULE));
@@ -462,7 +440,7 @@ uc_err loader_image_init(const wchar_t *path, uint64_t base, uc_win_info *info)
     IMAGE_DATA_DIRECTORY *directory = image_dir(b, IMAGE_DIRECTORY_ENTRY_TLS);
     if (directory->Size != 0)
         info->tls_callbacks = ((IMAGE_TLS_DIRECTORY *)(b + directory->VirtualAddress))->AddressOfCallBacks;
-    trace_log("样本装载：基址=0x%zx，入口=0x%zx，指定基址=%s，重定位=%s", (size_t)b, (size_t)info->entry,
+    trace_log("样本装载：基址=0x%zx，入口=0x%zx，首选基址请求=%s，重定位=%s", (size_t)b, (size_t)info->entry,
               base != 0 ? "是" : "否", relocated ? "是" : "否");
     return UC_ERR_OK;
 }

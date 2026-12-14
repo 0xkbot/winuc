@@ -4,7 +4,7 @@
 
 ## 固定画像直接应答
 
-对应的通用 handler 使用唯一画像直接生成固定硬件查询结果；反调试事实归 [process](process.md#反调试)。请求命中画像时，handler 不调用原查询，生成结果也不以宿主设备、实例、属性的存在、类型、条数或查询成功为前提。普通对象创建、打开、关闭、真实资源操作及表外查询继续交 Windows。
+对应的通用 handler 使用唯一画像直接生成固定硬件查询结果；反调试事实归 [process](process.md#反调试)。请求命中画像时，handler 不调用原查询。固定结果不依赖宿主是否存在对应设备、实例或属性，也不依赖其类型、数量或宿主查询是否成功。普通对象创建、打开、关闭、真实资源操作及表外查询继续交 Windows。
 
 ### 应答入口与数据来源
 
@@ -85,11 +85,11 @@ WMI 表内十类统一使用固定序列。其中，Win32_PhysicalMemory 的条�
 |---|---|
 | GetObject | 按请求中的类名或固定实例路径直接生成本地对象；半同步形式交付已完成的本地 IWbemCallResult，无后台请求 |
 | GetObjectAsync | 当前调用内向原 sink 交付本地对象并报告终态；表内不存在的实例直接报告 WBEM_E_NOT_FOUND，不查询 provider |
-| ExecQuery / CreateInstanceEnum（含半同步标志） | 本次解析画像请求、建立 query 与 枚举对象，直接交付本地枚举器 |
+| ExecQuery / CreateInstanceEnum（含半同步标志） | 本次解析画像请求、建立 query 与枚举对象，直接交付本地枚举器 |
 | Next / Skip | 在枚举对象的固定索引上筛选并推进；Next 只为实际交付项创建本地结果对象，Skip 不创建对象 |
-| Reset / Clone | 直接复位游标，或复制当前游标到独立 枚举对象；不先调用 provider 方法 |
+| Reset / Clone | 直接复位游标，或复制当前游标到独立枚举对象；不先调用 provider 方法 |
 | ExecQueryAsync / CreateInstanceEnumAsync | 在当前调用中完成筛选，直接调用原 sink 的 Indicate 交付画像，再调用 SetStatus 报告终态，随后返回；不提交真实异步查询 |
-| NextAsync | 在当前调用中消费同一 枚举对象，交付至本次数量或序列结束，回调完成后返回 |
+| NextAsync | 在当前调用中消费同一枚举对象，交付至本次数量或序列结束，回调完成后返回 |
 | CancelAsyncCall | 画像请求在发起调用返回前已经完成，不保存取消记录；没有画像在途操作的取消按原服务接口执行 |
 | Get / GetNames / 属性 Next / GetObjectText | 从本地属性定义、已交付对象值与同一投影生成，不先取得 provider 属性或 MOF 再覆盖 |
 
@@ -108,8 +108,8 @@ query 在发布前完成类、条件和投影的构造，并捕获 ProcessorId�
 | 状态 | 所有者、同步与寿命 |
 |---|---|
 | 固定硬件值及类 / 属性定义 | 现有 hardware / wbem 静态只读定义，进程期有效 |
-| WMI query | 发起调用创建；枚举对象 与结果对象各持实际引用；发布后只读，最后 Release 清理 |
-| WMI枚举对象| 本地 COM 枚举器自身持有；叶锁只保护 cursor 的领取、复位和复制，锁外筛选、创建对象及回调；最后 Release 归还 query |
+| WMI query | 发起调用创建；枚举对象与结果对象各持实际引用；发布后只读，最后 Release 清理 |
+| WMI 枚举对象 | 本地 COM 枚举器自身持有；叶锁只保护 cursor 的领取、复位和复制，锁外筛选、创建对象及回调；最后 Release 归还 query |
 | WMI 结果对象 | 持 query、类/实例种类与已交付本地值；叶锁仅保护 Put / Clone 值及属性枚举位置，最后 Release 释放 |
 | WMI 已完成调用结果 | 发起 GetObject 创建，仅持最终 HRESULT 与结果对象的一份引用；发布后只读，无锁、游标或在途状态，最后 Release 归还对象 |
 | 画像 API 本次输出 | 调用帧临时值，调用方接收输出；handler 返回即结束借用 |
@@ -489,13 +489,13 @@ GetObjectAsync 直接回调 sink。成功时先调用一次 Indicate，再调用
 
 ### 画像 SELECT 计划
 
-发起线程在一次构造调用内完成计划。`wbem_query_create_wql` 根据 SysStringLen 为完整 BSTR 建立本次调用内的副本。原文、长度及类头后的解析位置均为构建期局部状态，原文副本在返回前释放。
+发起线程在一次调用内构造完整的查询计划。`wbem_query_create_wql` 根据 SysStringLen 为完整 BSTR 建立本次调用内的副本。原文、长度及类头后的解析位置均为构建期局部状态，原文副本在返回前释放。
 
 parse_head 负责识别类头：它先使用同一 lexer 找到 FROM 类名，表外类立即返回 NULL，由服务入口使用原语言、原 BSTR 及其它原形参执行原调用；只有画像类才继续完整解析投影及条件。未知语言由服务入口直接交原方法，不进入构造函数。画像类的表达式语义无法执行时，经 common 终止，不转为表外请求继续转发。
 
 `wbem_query_create_class` 直接消费静态类定义，建立无条件、全属性可见的计划。CreateInstanceEnum / CreateInstanceEnumAsync 先以 `wbem_class_find(filter, SysStringLen(filter))` 识别完整原类参数；只有完整匹配的表内类进入构造，尾随文本、内嵌 NUL 或其它表外名称仍按原 BSTR 交原方法，不改为 WQL 解析。GetObject / GetObjectAsync 在既有固定路径识别取得 klass、对象种类及实例 index 后，直接用该 klass 构造；既有路径结果、对象交付及已完成 CallResult 时序不变。
 
-两个构造函数均在原调用线程捕获 CPU 计划的 ProcessorId，完成后交付创建引用。该引用归发起调用，枚举对象 与已交付对象各自持有实际引用。最后一次 Release 释放条件树及其自有字符串、投影和 ProcessorId；静态类定义只借用，不释放。
+两个构造函数均在原调用线程捕获 CPU 计划的 ProcessorId。构造完成后，将新建 query 的初始引用交给发起调用；枚举对象与已交付对象分别持有自己的 query 引用。最后一次 Release 释放条件树及其自有字符串、投影和 ProcessorId；静态类定义只借用，不释放。
 
 ```mermaid
 flowchart TD
@@ -513,8 +513,8 @@ flowchart TD
     route -->|GetObject / Async 已选固定对象| direct
     parse --> capture[原调用线程捕获 ProcessorId]
     direct --> capture
-    capture --> publish[返回完成计划的创建引用]
-    publish --> consumers[枚举对象 / view 各持引用；发起调用释放创建引用]
+    capture --> publish[将查询计划的初始引用交给发起调用]
+    publish --> consumers[枚举对象 / view 各持 query 引用；发起调用释放初始引用]
 ```
 
 SELECT 范围保持单类 FROM、* / 属性投影、括号、AND / OR / NOT、关系比较、LIKE（% / _ / 字符集合与范围）、IS [NOT] NULL、布尔/字符串/整数/浮点常量和属性比较。字符串比较不区分大小写；NULL 使用三值逻辑；未定义属性按 NULL 求值。解析器消费完整 BSTR；无法执行画像表达式语义时经 common 终止，不把查询发送给宿主并等待其接受。
@@ -528,7 +528,7 @@ typedef struct wbem_query wbem_query_t;
  * query_node_t 仍拥有各节点字符串，不借用构建期 BSTR。 */
 struct wbem_query {
     volatile LONG refs;
-    const wbem_class_t *klass; /* 静态定义；完成计划始终命中固定类。 */
+    const wbem_class_t *klass; /* 静态定义；构造完成的查询计划始终命中固定类。 */
     query_node_t *condition, *allocated; /* 条件入口及最终释放的节点链；无条件时为空。 */
     VARIANT processor_id; /* CPU 计划由原调用线程捕获；其它类为空。 */
     CIMTYPE processor_id_type;
@@ -537,14 +537,14 @@ struct wbem_query {
 };
 
 /* wbem_query.h：原承载线程、样本环境、无项目锁、非 VEH。
- * 返回引用 1 的完成计划；私有操作保留两个当前错误值，不持 COM 引用。
+ * 返回构造完成的查询计划，初始引用计数为 1；私有操作保留两个当前错误值，不持 COM 引用。
  * WQL 表外返回 NULL；画像表达式不支持或内部操作失败经 common 终止。 */
 wbem_query_t *wbem_query_create_wql(BSTR text);
-/* caller 已取得静态固定类；直接构造全属性、无条件的完成计划。 */
+/* caller 已取得静态固定类；直接构造全属性、无条件的查询计划。 */
 wbem_query_t *wbem_query_create_class(const wbem_class_t *klass);
 void wbem_query_add_ref(wbem_query_t *query);
 void wbem_query_release(wbem_query_t *query);
-/* 借用完成计划的静态类定义；不触发解析。 */
+/* 借用已构造查询计划的静态类定义；不触发解析。 */
 const wbem_class_t *wbem_query_class(wbem_query_t *query);
 /* 成功输出的 VARIANT 归 caller VariantClear；发布后的读取不依赖 env 当前层。 */
 bool wbem_query_value(wbem_query_t *query, ULONG instance_index, LPCWSTR property, VARIANT *value, CIMTYPE *type);

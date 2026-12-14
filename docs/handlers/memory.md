@@ -22,12 +22,12 @@ flowchart LR
 | API 组 | 实际效果的消费方式 |
 |---|---|
 | VirtualAlloc(Ex) / NtAllocateVirtualMemory(Ex) | 按 [CFG 有效调用目标](#cfg-有效调用目标) 以 X 系保护真实分配后撤 X，成功后登记原 guest X；NT 使用系统回写范围，Win32 使用返回地址、请求及必要查询 |
-| VirtualProtect(Ex) / NtProtectVirtualMemory | 需要我方 NX 干预时先以原请求调用、再撤 X（见 [CFG 有效调用目标](#cfg-有效调用目标)），`host_x` 块及其余请求保留原请求；返回前收束我方旧保护差异，既有块经 region_protect 更新，结果带 X 的不在 region 内的页经 [memory_track_code](../region.md#接口与块结构) 登记 |
+| VirtualProtect(Ex) / NtProtectVirtualMemory | 需要我方 NX 干预时先以原请求调用、再撤 X（见 [CFG 有效调用目标](#cfg-有效调用目标)），`host_x` 块及其余请求保留原请求；返回前收束我方旧保护差异，既有块经 region_protect 更新，不在 region 内且结果带 X 的页经 [memory_track_code](../region.md#接口与块结构) 登记 |
 | VirtualFree(Ex) / NtFreeVirtualMemory | release 成功后按实际范围撤销 region；decommit 成功后只推进全局失效，不计算范围或改写逻辑 X |
 | 堆 API | 不注册 HOOK，不登记堆对象或堆返回范围；堆页只经上列改权或本进程写入（[memory_track_code](../region.md#接口与块结构)）登记。堆内部的 decommit 不经 HOOK，已登记页之后的取指与访问按 Windows 实际页状态处理（未提交即按[页面语义](../region.md#页面语义)投递 AV） |
 | MapViewOfFile* / NtMapViewOfSection(Ex) / 解除映射 | 普通映射按干预边界处理保护实参；SEC_IMAGE 只对需要我方接管的实际映像页去 X，返回前提交 region；解除映射按实际范围清理 |
 | VirtualQuery(Ex) / NtQueryVirtualMemory | 只改基本信息的可见 Protect / AllocationProtect，按这两个最终值及 region 归属截断 RegionSize，见[基本查询](#基本查询) |
-| WriteProcessMemory / NtWriteVirtualMemory | 目标为本进程时，有效完成前缀覆盖的当前可执行且不在 region 内的页经 memory_track_code 登记；其它进程交 Windows。翻译与新字节的一致由[代码一致性](../runtime.md#代码一致性)负责 |
+| WriteProcessMemory / NtWriteVirtualMemory | 目标为本进程时，有效完成前缀覆盖的当前可执行且不在 region 内的页经 memory_track_code 登记；其它进程交 Windows。翻译结果与新字节的一致性由[代码一致性](../runtime.md#代码一致性)负责 |
 
 本次 HOOK 使用真实形参与局部值保存所需的原请求、原 X 和返回值；各组的提交时序见下文。
 
@@ -155,7 +155,7 @@ NTSTATUS memory_nt_write_virtual_memory(const api_binding_t *b, HANDLE process, 
 
 旧保护输出取 Windows 回报的首页旧保护。首页属于 region 内非 `host_x` 块时，HOOK 将其修正为 `memory_guest_protection(旧保护, 调用前 current_x)`；否则保持原样。第一次调用失败时，HOOK 将原返回值交给样本，不提交变更，也不修正输出。
 
-撤 X 或修正旧保护时，在本次提交后经 [call_log_result](../trace.md#干预行为记录) 打印本次请求保护、最终宿主保护、样本可见旧保护与返回值，例如 `VirtualProtect 保护改写：请求=0x40，实际=0x04，可见旧保护=0x20，返回=1`；Nt 入口的返回值为 NTSTATUS。只有我方未改写、未修正的调用不打印干预行，沿参数日志结果行返回。
+撤 X 或修正旧保护时，在本次提交后经 [call_log_result](../trace.md#干预行为记录) 打印本次请求保护、最终宿主保护、样本可见旧保护与返回值，例如 `VirtualProtect 保护改写：请求=0x40，实际=0x04，可见旧保护=0x20，返回=1`；Nt 入口的返回值为 NTSTATUS。本次调用既未撤 X、也未修正旧保护输出时，不打印干预行，结果仍由参数日志的结果行记录。
 
 ### 释放
 
@@ -213,7 +213,7 @@ flowchart LR
 
 目标为本进程时，HOOK 总是把预置为 `SIZE_MAX` 的局部变量作为原调用的完成量输出。原函数写入完成量时（调用成功，或复制部分完成后失败），HOOK 将该值复制到样本的非 NULL 输出位置；原函数在复制前失败且未写入完成量时，样本输出位置保持不变。这与 Windows 一致：本机实验中，向地址 0x10 写入失败时，WriteProcessMemory 不写完成量。复制发生在原函数返回后、本 HOOK 返回前。
 
-原调用返回后，无论成败，HOOK 按实际完成量对 [请求地址所在页起点, 请求地址+完成量 向上取整到页) 调用 [memory_track_code](../region.md#接口与块结构)，它只登记其中当前带 X 且不在 region 内的页（`MEM_IMAGE` 页置 `host_x` 保留宿主 X，其余页撤 X）。完成量为 0 时无提交。翻译与新字节的一致由 [代码一致性](../runtime.md#代码一致性) 负责。写入不改写实参的可见语义，不打印干预行。
+原调用返回后，无论成败，HOOK 按实际完成量对 [请求地址所在页起点, 请求地址+完成量 向上取整到页) 调用 [memory_track_code](../region.md#接口与块结构)，它只登记其中当前带 X 且不在 region 内的页（`MEM_IMAGE` 页置 `host_x` 保留宿主 X，其余页撤 X）。完成量为 0 时无提交。翻译结果与新字节的一致性由 [代码一致性](../runtime.md#代码一致性) 负责。写入不改写实参的可见语义，不打印干预行。
 
 ## 保护转换
 
@@ -254,7 +254,7 @@ sequenceDiagram
     opt 实际成功
         H->>H: NT 读取实际回写基址和长度
         H->>H: 只修正我方隐藏 X 导致的旧保护输出差异
-        H->>R: 既有块提交新逻辑 X；结果带 X 的不在 region 内的页经 memory_track_code 登记
+        H->>R: 既有块提交新逻辑 X；不在 region 内且结果带 X 的页经 memory_track_code 登记
     end
     H-->>H: 按原 ABI 返回样本
 ```

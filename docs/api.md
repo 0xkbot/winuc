@@ -1,6 +1,6 @@
 # api：基础注册、目标绑定与同原型 HOOK 入口
 
-本文定义导出登记、方法绑定、地址匹配与模块装卸失效。以下结构和函数均为引擎内部接口。
+本文定义导出登记、方法绑定、地址匹配，以及模块装卸时绑定的更新与失效规则。以下结构和函数均为引擎内部接口。
 
 跨模块接口声明在 `api.h` 中；`api_int.h` 只供 `api.c` 定义内置导出索引和导出项布局。导出数组是 `api.c` 的私有静态状态，专项模块只借用本次调用所需、类型准确的原函数指针。WMI / DXGI 各自管理方法数组、方法地址的取得步骤与临时引用。
 
@@ -157,7 +157,7 @@ void api_register_methods(api_binding_t *methods, size_t count);
 const api_binding_t *api_match(gaddr_t target);
 ```
 
-`target` 是唯一保存函数地址的状态。初始化、所属专项取得地址以及 DLL 装卸通知均通过该原子字段写入，dispatch 通过原子读取使用它；`name` 与 `hook` 静态只读。DLL 装卸沿用已有的 Windows 通知时序，卸载失效只清除 `target` 落在实际卸载模块范围内的绑定。
+`target` 是唯一保存函数地址的状态。初始化填表、专项模块取得方法地址和 DLL 装卸通知处理都通过该原子字段更新函数地址；dispatch 通过原子读取使用该地址。`name` 与 `hook` 静态只读。DLL 装卸沿用已有的 Windows 通知时序，卸载失效只清除 `target` 落在实际卸载模块范围内的绑定。
 
 ```mermaid
 sequenceDiagram

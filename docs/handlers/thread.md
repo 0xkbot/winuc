@@ -62,7 +62,7 @@ sequenceDiagram
 
 Get 在调用栈上使用临时 CONTEXT，从目标虚拟 CPU 导出 GPR、PC、EFlags、x87/SSE、AVX 和虚拟调试寄存器，再按 guest 请求的寄存器组写出。Set 从同一虚拟 CPU 取得未请求的组，把本次 guest 请求的组复制到临时 CONTEXT，并在本次 handler 返回前直接写回目标。局部寄存器组选择只用于本次复制，不存入线程或实例；后端不在后台发布现场，也不等到未来执行边界再合并。
 
-x86 的浮点权威格式为 FXSAVE：Get 的 FLOATING_POINT 请求转换为 FNSAVE，Set 仅选择 FLOATING_POINT 时将 x87 合入现有 FXSAVE，合选 EXTENDED_REGISTERS 时以后者为准。x64 顶层 MxCsr 与 FP 组一起消费。AVX 组件定位和复制使用系统 CONTEXT/XSTATE 布局，规则归 [common](../common.md#context-访问)。Dr0/1/2/3/6/7 读写目标 Uc 的虚拟寄存器，不安装到硬件、不触发仿真硬件断点。
+x86 的浮点权威格式为 FXSAVE：Get 的 FLOATING_POINT 请求转换为 FNSAVE，Set 仅选择 FLOATING_POINT 时将 x87 合入现有 FXSAVE，同时选择 EXTENDED_REGISTERS 时以后者为准。x64 顶层 MxCsr 随 FP 寄存器组一并处理。AVX 组件定位和复制使用系统 CONTEXT/XSTATE 布局，规则归 [common](../common.md#context-访问)。Dr0/1/2/3/6/7 读写目标 Uc 的虚拟寄存器，不安装到硬件、不触发仿真硬件断点。
 
 读取 ContextFlags 和复制 CONTEXT/AVX 输出均直接访问本进程指针；ContextFlags 的实际 AV / 分页读失败返回访问失败，payload 直接拷贝复用已有 CONTEXT 转换 SEH 边界。系统布局与本次输入消费不再经 NtReadVirtualMemory / NtWriteVirtualMemory；handler 不预查参数、权限或挂起状态。受管 Get/Set 按 NT 状态返回结果，Win32 入口使用 RtlNtStatusToDosError 与 SetLastError 转换，成功时保留当前错误值。未受管入口原样调用 Windows。该结果边界不包围普通原生调用或其它异常。
 

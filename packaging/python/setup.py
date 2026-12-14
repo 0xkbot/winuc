@@ -1,0 +1,15 @@
+"""The ctypes binding has no Python ABI dependency; its DLL targets Windows."""
+from setuptools import setup
+from setuptools.command.bdist_wheel import bdist_wheel
+
+
+class WindowsWheel(bdist_wheel):
+    def finalize_options(self):
+        super().finalize_options()
+        self.root_is_pure = False
+
+    def get_tag(self):
+        return "py3", "none", self.plat_name
+
+
+setup(cmdclass={"bdist_wheel": WindowsWheel})

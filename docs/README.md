@@ -24,7 +24,7 @@ src/backend/
 
 ## 项目定位
 
-**WinUc 是在 Unicorn 基础上增加 Windows API 复用能力的封装，是 Python 分析脚本的统一使用入口。脚本通过 WinUc 使用 UC 的执行控制、寄存器、上下文（context）、内存和钩子（hooks）接口。样本调用 Windows API 时，后端将执行交给真实 Windows；返回样本代码后，再由 UC 继续仿真。** 核心上下文切换、Windows 原生 API 复用和基础 handler 均集成在 Unicorn 内部。
+**WinUc 是对 Unicorn Engine 的封装，增加了 Windows API 复用能力，为 Python 分析脚本提供统一的使用入口。脚本通过 WinUc 使用 UC 的执行控制、寄存器、上下文（context）、内存和钩子（hooks）接口。样本调用 Windows API 时，后端将执行交给真实 Windows；返回样本代码后，再由 UC 继续仿真。** 核心上下文切换、Windows 原生 API 复用和基础 handler 均集成在 Unicorn 内部。
 
 需要适配的接口由 WinUc 以同名 Python 方法接管，调用方式遵循鸭子类型，并复用 UC 已有能力。Python 封装和底层 Windows 适配共同完成一次调用。使用者始终操作同一个 WinUc 对象，反复执行、停止、读取和修改状态，然后继续执行。底层负责衔接 CPU 状态、真实进程内存，以及继续 Windows 调用所需的现场。
 
@@ -32,7 +32,7 @@ src/backend/
 
 本项目供外部 Python 分析项目使用，主要用途是解密算法仿真和数据分析，运行环境为隔离的 Wine。脱壳策略、OEP 识别、导入恢复、内存 dump 和产物处理由仓库外的高层 Python 代码实现。库内不保存这些策略的状态，也不提供专用的采集、分析或恢复接口。
 
-普通 `uc_open` / `Uc` 实例保持 Unicorn 原有执行路径。Windows 扩展只新增 `uc_win_init`，对应 Python 的 `WinUc` 构造方法。该接口可以接收 EXE/DLL 路径和指定基址，完成装载后返回入口地址、TLS 回调数组地址及初始调用帧信息。脚本通过 WinUc 的执行和分析方法安排样本流程，决定初始 TLS 回调、DllMain 和入口的执行顺序。后端继续负责 Windows 原生 API 复用、真实回调、异常分派、画像和参数日志。
+普通 `uc_open` / `Uc` 实例保持 Unicorn 原有执行路径。Windows 扩展只新增 `uc_win_init`，对应 Python 的 `WinUc` 构造方法。该接口可以接收 EXE/DLL 路径和首选基址请求，完成装载后返回入口地址、TLS 回调数组地址及初始调用帧信息；Python 绑定将初始回调提取为函数实际地址元组，脚本直接遍历。脚本通过 WinUc 的执行和分析方法安排样本流程，决定初始 TLS 回调、DllMain 和入口的执行顺序。后端继续负责 Windows 原生 API 复用、真实回调、异常分派、画像和参数日志。
 
 后端职责遵守 [Windows 机制复用](../AGENTS.md#windows-机制复用)；样本调用顺序与对象同步遵守[项目规范](../AGENTS.md#windows-对象同步与-handler-收尾)。
 
@@ -169,14 +169,14 @@ sequenceDiagram
 
 | 文档 | 设计范围 |
 |---|---|
-| [loader](loader.md) | 定制接口：样本 EXE / DLL 装载（可指定基址）、主模块身份与真实 TLS 通知 |
+| [loader](loader.md) | 定制接口：样本 EXE / DLL 装载（可请求首选基址）、主模块身份与真实 TLS 通知 |
 | [common](common.md) | 后端生命周期与初始化顺序、基础平台资源、CONTEXT/XSTATE、错误值、私有资源及致命路径 |
 | [runtime](runtime.md) | 初始化接口（`uc_win_init` / `WinUc`）与原 `uc_emu_start`、可返回的库调用、线程状态、宿主续行、环境切换、NX 交接；emu 执行契约 |
 | [异常交接](exception.md) | 仿真指令故障投递、栈增长、PAGE_GUARD、访问违例、断点与单步、平台约束 |
 | [Windows 异常处理流程](windows-exceptions.md) | Windows 自身的内核交付、调试通知、VEH/VCH、x86/x64 搜索与展开、WoW64、现场恢复及最终终止 |
 | [syscall](syscall.md) | 系统调用门、门返回桩与服务号表 |
 | [region](region.md) | 普通模块与登记来源、取指归属、guest 执行权限、页面语义与执行缓存 |
-| [api](api.md) | 通用导出解析、静态方法数组登记、直接地址匹配及 DLL 装卸失效；专项绑定归 WMI / DXGI |
+| [api](api.md) | 通用导出解析、静态方法数组登记、直接地址匹配，以及 DLL 装卸时绑定的更新与失效规则；专项绑定归 WMI / DXGI |
 | [dispatch](dispatch.md) | 原目标匹配、同原型调用、内存效果完成点、普通 API 日志与签名缓存 |
 | [trace](trace.md) | 格式化 API 参数、复杂结构体与普通干预日志 |
 | [handler 索引](#handler-索引) | 内置同原型 HOOK 与所属模块；文档位于 handlers/ |

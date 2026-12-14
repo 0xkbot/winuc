@@ -1,6 +1,6 @@
 # winuc
 
-**WinUc 是在 [Unicorn Engine](https://github.com/unicorn-engine/unicorn) 基础上增加 Windows API 复用能力的封装，是 Python 分析脚本的统一使用入口。** 脚本通过 WinUc 使用 UC 的执行控制、寄存器、上下文（context）、内存和钩子（hooks）接口。UC 仿真 Windows x86/x64 样本指令，当前 Windows 或 Wine 环境执行普通系统 API；系统回调进入受管样本代码时，后端再将执行交回 UC。
+**WinUc 是对 [Unicorn Engine](https://github.com/unicorn-engine/unicorn) 的封装，增加了 Windows API 复用能力，为 Python 分析脚本提供统一的使用入口。** 脚本通过 WinUc 使用 UC 的执行控制、寄存器、上下文（context）、内存和钩子（hooks）接口。UC 仿真 Windows x86/x64 样本指令，当前 Windows 或 Wine 环境执行普通系统 API；系统回调进入受管样本代码时，后端再将执行交回 UC。
 
 项目只增加一个 Windows 初始化接口 `uc_win_init`，Python 对应的构造方法为 `WinUc(mode, path=None, base=0, cpu=None)`。初始化可以装载样本，但不执行入口、初始 TLS 回调或 DllMain。脚本通过同一个 WinUc 对象安排执行、停止、读取和修改状态，然后继续执行。需要适配的 Python 方法由 WinUc 以同名方法接管，底层负责衔接 UC 与 Windows。项目不以补齐 WinUc 与普通 Uc 的全部差异为目标。完整定位见[项目定位](docs/README.md#项目定位)。
 
@@ -14,12 +14,45 @@
 WinUc 是 UC 的扩展，增加了外部模块复用的能力。仿真算法中的 Windows API 调用自动交给真实 Windows / Wine 执行，返回样本代码后继续仿真。它直接使用 Windows 地址空间，guest 指针即真实指针，已有内存无需另行映射到 UC。
 
 from unicorn import WinUc, UC_MODE_32, UC_MODE_64
-uc = WinUc(UC_MODE_64, path=str(CONTENT_DIR / file_path))
-x86 使用 UC_MODE_32，Windows Python 与目标同位数。path 装载 EXE/DLL，省略时可运行脚本写入内存的代码。构造准备初始栈和返回地址，不执行样本；uc.win_info 提供实际基址 image_base、入口 entry、TLS callback 数组 tls_callbacks、初始栈 sp 和返回地址 return_address。
+uc = WinUc(UC_MODE_64, path="sample.dll")
+info = uc.win_info
+x86 使用 UC_MODE_32，Windows Python 与目标同位数。path 是目标 EXE/DLL 的路径，省略时可运行脚本写入内存的代码。构造完成装载并准备初始栈和返回地址，不执行样本。
+
+win_info 是 WinUc 构造时根据底层 uc_win_init 输出生成的初始化结果对象，脚本通过 uc.win_info 取得，无需自行创建。字段通过 info.entry 这样的属性访问，地址以 Python 整数表示：
+- info.image_base：样本实际装载基址。将 RVA 转成实际地址时使用 info.image_base + rva。
+- info.entry：PE 入口的实际地址，可直接作为 emu_start 的 begin。DLL 的此入口包含 CRT 初始化，不是脚本要分析的任意导出函数。
+- info.tls_callbacks：初始 TLS callback 函数实际地址的元组，无回调时为 ()。直接用 for callback in info.tls_callbacks 遍历，每个 callback 可作为 emu_start 的 begin，无需 mem_read 或再加 image_base。
+- info.sp：构造准备的 guest 栈初始指针。新独立函数调用直接复用这份栈，设置 RSP/ESP 并重写返回地址，无需另用 mem_map 分配调用栈；Windows API 复用与异常处理沿构造准备的栈环境执行。
+- info.return_address：初始调用帧中已写入的返回地址，可作为 emu_start 的 until，使例程返回到这里时停止仿真。
+未传 path 时，image_base 和 entry 为 0，tls_callbacks 为 ()。win_info 保存初始化结果，包括构造时提取的回调地址，不随执行更新；读取当前 PC/SP 等 CPU 状态应使用 reg_read。
 
 按算法需要安排初始 TLS callbacks、DLL 入口及目标例程，按目标 ABI 设置参数。内存接口直接作用于 Windows：mem_map 分配，mem_protect 改权，mem_read/mem_write 读写；mem_map_ptr 和 MMIO 不支持。
 
-用 uc.emu_start(target, uc.win_info.return_address, timeout=timeout_us, count=0) 执行，target 为例程实际地址，其余分析操作沿用 UC。CODE/MEM hooks 和 count 只覆盖仿真执行；原生 API 阻塞期间，停止请求待控制返回后端后处理。未被用户 hook 消费的异常先交 Windows，公开实例最终未处理的异常返回 UC_ERR_EXCEPTION。
+Shellcode / 原始机器码使用 WinUc(UC_MODE_64) 或 WinUc(UC_MODE_32)，不传 path。此时不经 PE 装载，不处理 PE 重定位、导入表，也没有初始 TLS callbacks 或 DLL 入口可调用；代码需要的地址和数据由脚本或代码自身准备。win_info.sp 和 return_address 仍可用，但执行起点由脚本指定，不能使用为 0 的 win_info.entry。
+
+代码区用 mem_map 分配并赋予 UC_PROT_EXEC，或对已有代码区用 mem_protect 设置含 UC_PROT_EXEC 的权限，使后端将其作为样本代码仿真。mem_map 的地址是真实进程地址，需选择本进程可分配的范围，不能将普通 UC 的虚拟地址当作独立地址空间使用。已有数据缓冲区可直接使用真实指针，无需重复映射。
+
+以下是完整的 x64 原始机器码调用示例；约定 0x30000000 是本进程可分配的地址。代码按 Windows x64 ABI 接收两个整数，以 ret 返回，结果为 18：
+from unicorn import WinUc, UC_MODE_64, UC_PROT_READ, UC_PROT_WRITE, UC_PROT_EXEC
+from unicorn.x86_const import UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RSP
+uc = WinUc(UC_MODE_64)
+info = uc.win_info
+code_address = 0x30000000
+uc.mem_map(code_address, 0x1000, UC_PROT_READ | UC_PROT_WRITE)
+uc.mem_write(code_address, bytes.fromhex("48 89 c8 48 01 d0 c3"))  # mov rax,rcx; add rax,rdx; ret
+uc.mem_protect(code_address, 0x1000, UC_PROT_READ | UC_PROT_EXEC)
+uc.reg_write(UC_X86_REG_RSP, info.sp)
+uc.mem_write(info.sp, info.return_address.to_bytes(8, "little"))
+uc.reg_write(UC_X86_REG_RCX, 7)
+uc.reg_write(UC_X86_REG_RDX, 11)
+uc.emu_start(code_address, info.return_address)
+print(uc.reg_read(UC_X86_REG_RAX))
+
+构造提供的 x64 初始栈已满足函数入口对齐并留有 shadow space。x86 的参数和返回值按目标调用约定设置，例如 stdcall 的参数从 info.sp + 4 起写入，返回值读 EAX。上例针对能够按函数 ABI 返回的代码；不以 ret 返回的代码需按其控制流指定 until 或通过 hook/emu_stop 停止。
+
+实例沿 Python 绑定原有的 finalizer 释放底层资源，没有额外的 close() 方法；一次 emu_start 返回不会释放实例。
+
+用 uc.emu_start(target, info.return_address, timeout=0, count=0) 执行，target 为按上述方式取得的入口、callback 或目标函数实际地址；timeout 单位为微秒，0 表示不设置超时，count=0 表示不限制仿真指令数。每次准备新的独立函数调用时，按目标 ABI 设置参数、SP 和栈上的返回地址；info.sp 和 info.return_address 可用于重建初始调用帧。停止后接续同一次调用时，保留当前寄存器和栈，以 reg_read 取得当前 PC 作为 begin，不重置为 info.sp。其余分析操作沿用 UC。CODE/MEM hooks 和 count 只覆盖仿真执行；原生 API 阻塞期间，停止请求待控制返回后端后处理。未被用户 hook 消费的异常先交 Windows，公开实例最终未处理的异常返回 UC_ERR_EXCEPTION。
 
 重复分析时，context_restore 只恢复 CPU，不回滚真实内存、Windows 对象或原生调用帧；mem_unmap 只撤提交，地址保留至实例关闭，同一实例可重新提交；mem_regions 只列出样本受管范围。
 ```

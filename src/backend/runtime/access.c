@@ -48,10 +48,9 @@ runtime_access_result_t runtime_access_result(uc_engine *uc, uint64_t address,
     return RUNTIME_ACCESS_FAULT;
 }
 
-uc_err runtime_memory_fault(uc_engine *uc, const runtime_memory_fault_t *fault)
+void runtime_memory_fault(uc_engine *uc, const runtime_memory_exception_t *exception)
 {
     runtime_instance_t *win = uc->win;
-    win->exception = fault->exception;
+    win->exception = *exception;
     win->exit = RUNTIME_EXIT_FAULT;
-    return runtime_current_thread()->active->public_call ? fault->error : UC_ERR_OK;
 }

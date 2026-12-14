@@ -35,7 +35,7 @@ void common_init(void);
 void common_platform_init(void);
 ```
 
-任一步实际失败时，后端沿[致命终止](#致命终止)路径结束；第 2 步之前没有记录目的地。`uc_win_init` 不因后端初始化而增加返回结果。后端自有资源与线程记录不在进程结束前统一释放；已终止线程的记录只在下次线程登记时回收（见 [runtime](runtime.md#线程登记与回收)）。
+后端初始化的任一步实际失败时，均沿[致命终止](#致命终止)路径结束，不经 `uc_win_init` 返回；第 2 步之前没有记录目的地。后端自有资源与线程记录不在进程结束前统一释放；已终止线程的记录只在下次线程登记时回收（见 [runtime](runtime.md#线程登记与回收)）。
 
 ## 初始化与状态
 
@@ -204,7 +204,7 @@ void common_copy_required(void *destination, const void *source, size_t size);
 
 不得以实际访问代替 guard 页状态判定：guard 是一次性状态，试访问已经将其消费，样本随后看不到本应属于自己的 guard 违例；这是改变样本行为，不是读取失败。
 
-必要拷贝直接访问本进程真实地址，不经 NtReadVirtualMemory / NtWriteVirtualMemory。其失败边界只服务后端已确定的现场交接、门帧构造及已承担干预的收束，不作为原 API 参数或输出的预检。原函数对普通参数、返回槽和输出指针的实际访问由真实 ABI 和 Windows 执行，其返回失败或原生异常不进入该致命分支。仿真指令实际读、写、取指故障（结果由 emu 的 [GUEST 探测](runtime.md#真实地址访存模型)交 Windows 实际访问取得，含页状态查询失败的页）由 emu 作为同一次访问故障上报，env 按 [异常交接 的异常类别与字段](exception.md#仿真指令故障向-windows-投递)在样本环境投递 Windows；guard 与栈增长失败分别投递各自异常，不混为 AV，也不另报查询故障。
+必要拷贝直接访问本进程真实地址，不经 NtReadVirtualMemory / NtWriteVirtualMemory。其失败边界只服务后端已确定的现场交接、门帧构造及已承担干预的收束，不作为原 API 参数或输出的预检。原函数对普通参数、返回槽和输出指针的实际访问由真实 ABI 和 Windows 执行，其返回失败或原生异常不进入该致命分支。仿真指令的实际读、写和取指故障，由 emu 作为同一次访问故障上报。emu 通过 [GUEST 探测](runtime.md#真实地址访存模型)取得 Windows 实际访问的结果；页状态查询失败的页也按此处理。env 按[异常交接的异常类别与字段](exception.md#仿真指令故障向-windows-投递)在样本环境中向 Windows 投递；guard 与栈增长失败分别投递各自异常，不混为 AV，也不另报查询故障。
 
 ## 系统入口与对象身份
 
@@ -278,7 +278,7 @@ runtime_failure operation=memory_copy status=0x00000000c0000005 address=0x000000
 
 这些字段只用于定位本次实际内部失败，不增加失败种类或异常归属判断。样本显式请求的 NtContinue、NtRaiseException 等沿原 Windows 路径执行；它们返回失败或产生原生异常时，不因函数与内部交接入口同名就归入后端交接失败。
 
-`operation`、`reason` 只使用调用点已知的静态 ASCII 字面量，不读取 guest 字符串。地址与 PC/SP 来自 `gaddr_t`，长度与完成量来自 `SIZE_T`；这些值按无符号值零扩展后，输出为 `0x` 加 16 位小写十六进制。NT 调用的 `status` 取 `NTSTATUS` 低 32 位，Win32 调用定义扩展错误时，`status` 取 `GetLastError`；Add/Remove VEH 只定义失败返回值时，记录该实际返回值。二者按同一格式输出。每行以一个 `\n` 结束，不附普通线程日志的 tid/t 前缀。
+`operation`、`reason` 只使用调用点已知的静态 ASCII 字面量，不读取 guest 字符串。地址与 PC/SP 来自 `gaddr_t`，长度与完成量来自 `SIZE_T`；这些值按无符号值零扩展后，输出为 `0x` 加 16 位小写十六进制。NT 调用的 `status` 取 `NTSTATUS` 低 32 位，Win32 调用定义扩展错误时，`status` 取 `GetLastError`；Add/Remove VEH 只定义失败返回值时，记录该实际返回值。上述状态值均按同一格式输出。每行以一个 `\n` 结束，不附普通线程日志的 tid/t 前缀。
 
 初始化时，若 trace 目录或最小通道本身无法建立，则没有记录目的地，后端直接沿内部原生终止路径结束。
 

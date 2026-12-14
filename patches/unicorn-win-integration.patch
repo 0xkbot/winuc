@@ -20,28 +20,28 @@ index e3ef4c3..dc0a99e 100644
 +from .win import *
 diff --git a/bindings/python/unicorn/unicorn_py3/win.py b/bindings/python/unicorn/unicorn_py3/win.py
 new file mode 100644
-index 0000000..83ec463
+index 0000000..8820497
 --- /dev/null
 +++ b/bindings/python/unicorn/unicorn_py3/win.py
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,53 @@
 +"""Windows initialization; all execution and analysis methods are inherited."""
 +from __future__ import annotations
 +import ctypes
 +import os
 +import weakref
++from itertools import takewhile
++from types import SimpleNamespace
 +from unicorn import unicorn_const as uc
-+from .unicorn import Uc, UcError, UcTupledStruct, uclib
++from .unicorn import Uc, UcError, uclib
 +from .arch.intel import UcIntel
 +from .arch.types import uc_engine, uc_err
 +
-+class uc_win_info(UcTupledStruct):
++class uc_win_info(ctypes.Structure):
 +    _fields_ = tuple((name, ctypes.c_uint64) for name in
 +                    ('image_base', 'entry', 'tls_callbacks', 'sp', 'return_address'))
 +
 +class WinUc(UcIntel):
 +    def __new__(cls, mode, path=None, base=0, cpu=None):
-+        if not getattr(Uc, '_Uc__is_compliant')():
-+            raise UcError(uc.UC_ERR_VERSION)
 +        return object.__new__(cls)
 +
 +    def __init__(self, mode, path=None, base=0, cpu=None):
@@ -52,13 +52,20 @@ index 0000000..83ec463
 +        self._arch = uc.UC_ARCH_X86
 +        self._mode = mode
 +        self._uch = uc_engine()
-+        self.win_info = uc_win_info()
++        info = uc_win_info()
 +        status = init(mode, None if path is None else os.fspath(path), base,
-+                      ctypes.byref(self._uch), ctypes.byref(self.win_info))
++                      ctypes.byref(self._uch), ctypes.byref(info))
 +        if status != uc.UC_ERR_OK:
 +            self._uch = None
 +            raise UcError(status)
 +        self._Uc__finalizer = weakref.finalize(self, Uc.release_handle, self._uch)
++        callbacks = ()
++        if info.tls_callbacks:
++            pointers = ctypes.cast(info.tls_callbacks, ctypes.POINTER(ctypes.c_void_p))
++            callbacks = tuple(takewhile(bool, pointers))
++        self.win_info = SimpleNamespace(image_base=info.image_base, entry=info.entry,
++                                       tls_callbacks=callbacks, sp=info.sp,
++                                       return_address=info.return_address)
 +        self._callbacks = {}
 +        self._mmio_callbacks = {}
 +        self._hook_exception = None
@@ -94,10 +101,10 @@ index 0be8bcf..407f8b0 100644
      uc_err errnum; // qemu/cpu-exec.c
      AddressSpace address_space_memory;
 diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
-index b4ffc6b..89db8b2 100644
+index b4ffc6b..9670189 100644
 --- a/include/unicorn/unicorn.h
 +++ b/include/unicorn/unicorn.h
-@@ -1449,6 +1449,17 @@ size_t uc_context_size(uc_engine *uc);
+@@ -1449,6 +1449,18 @@ size_t uc_context_size(uc_engine *uc);
  UNICORN_EXPORT
  uc_err uc_context_free(uc_context *context);
  
@@ -107,7 +114,8 @@ index b4ffc6b..89db8b2 100644
 +    uint64_t sp, return_address;
 +} uc_win_info;
 +/* path 为 NULL 时只初始化；mode 与宿主位数一致。CPU 保持 lazy 初始化，
-+ * 调用方仍可在首次 CPU 操作前设置型号。info 归调用方，uc 以 uc_close 释放。 */
++ * 调用方仍可在首次 CPU 操作前设置型号。base 为首选请求；请求装载失败后由 Windows 选址，
++ * info 始终返回实际映像地址。info 归调用方，uc 以 uc_close 释放。 */
 +UNICORN_EXPORT
 +uc_err uc_win_init(uc_mode mode, const wchar_t *path, uint64_t base,
 +                   uc_engine **uc, uc_win_info *info);
@@ -116,7 +124,7 @@ index b4ffc6b..89db8b2 100644
  }
  #endif
 diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
-index 77168f3..2ca33de 100644
+index 77168f3..6985754 100644
 --- a/qemu/accel/tcg/cpu-exec.c
 +++ b/qemu/accel/tcg/cpu-exec.c
 @@ -27,7 +27,60 @@
@@ -189,28 +197,27 @@ index 77168f3..2ca33de 100644
  
      if (ignore_icount) {
          cflags &= ~CF_USE_ICOUNT;
-@@ -354,6 +407,20 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+@@ -354,6 +407,19 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
                  break;
              }
          }
 +#if defined(TARGET_X86_64)
 +        if (!catched && uc->win) {
-+            /* 接管实例：后端记录原始信息（docs/exception.md#真机重放）；DELIVER 层完全退出由后端投递，STOP 层沿原语义停止 */
++            /* 接管实例：记录原始信息，完全退出内层后由 Windows 分派（docs/exception.md#真机重放）。 */
 +            CPUX86State *xenv = cpu->env_ptr;
 +            uint32_t info = xenv->win_insn_info;
 +            xenv->win_insn_info = 0;
-+            if (runtime_cpu_exception(uc, cpu->exception_index, false, xenv->eip, info)) {
-+                cpu->exception_index = -1;
-+                uc->win_exit = true;
-+                *ret = EXCP_HLT;
-+                return true;
-+            }
++            runtime_cpu_exception(uc, cpu->exception_index, false, xenv->eip, info);
++            cpu->exception_index = -1;
++            uc->win_exit = true;
++            *ret = EXCP_HLT;
++            return true;
 +        }
 +#endif
          if (!catched) {
              uc->invalid_error = UC_ERR_INSN_INVALID;
              // we want to stop emulation
-@@ -380,10 +447,16 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+@@ -380,10 +446,16 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
      } else {
  #if defined(TARGET_X86_64)
          CPUArchState *env = cpu->env_ptr;
@@ -227,27 +234,26 @@ index 77168f3..2ca33de 100644
  #endif
  #if defined(TARGET_MIPS) || defined(TARGET_MIPS64)
          // Unicorn: Imported from https://github.com/unicorn-engine/unicorn/pull/1098
-@@ -412,6 +485,19 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+@@ -412,6 +484,18 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
              JIT_CALLBACK_GUARD(((uc_cb_hookintr_t)hook->callback)(uc, cpu->exception_index, hook->user_data));
              catched = true;
          }
 +#if defined(TARGET_X86_64)
 +        if (!catched && uc->win) {
-+            /* 接管实例：后端记录原始信息，x86 int 2eh 进入 syscall 门；DELIVER 层完全退出由后端投递，STOP 层沿原语义停止 */
++            /* 接管实例：完全退出内层，由 Windows 分派；x86 int 2eh 进入 syscall 门。 */
 +            uint32_t info = env->win_insn_info;
 +            env->win_insn_info = 0;
-+            if (runtime_cpu_exception(uc, cpu->exception_index, env->exception_is_int, win_start, info)) {
-+                cpu->exception_index = -1;
-+                uc->win_exit = true;
-+                *ret = EXCP_HLT;
-+                return true;
-+            }
++            runtime_cpu_exception(uc, cpu->exception_index, env->exception_is_int, win_start, info);
++            cpu->exception_index = -1;
++            uc->win_exit = true;
++            *ret = EXCP_HLT;
++            return true;
 +        }
 +#endif
          // Unicorn: If un-catched interrupt, stop executions.
          if (!catched) {
              // printf("AAAAAAAAAAAA\n"); qq
-@@ -605,7 +691,7 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
+@@ -605,7 +689,7 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
                 have CF_INVALID set, -1 is a convenient invalid value that
                 does not require tcg headers for cpu_common_reset.  */
              if (cflags == -1) {

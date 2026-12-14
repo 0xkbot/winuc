@@ -157,7 +157,7 @@ Windows WoW64 x86 安装并运行：
 
 ### 嵌入式 Python
 
-嵌入式 Python 的安装目录可以通过另一份同位数、带 pip 的 Windows Python 写入。例如，向 x64 嵌入式目录安装：
+使用另一份同位数且带 pip 的 Windows Python，将 wheel 安装到嵌入式 Python 的目录中。例如，向 x64 嵌入式目录安装：
 
 ```powershell
 & 'C:\Python-x64\python.exe' -m pip install `
@@ -235,6 +235,58 @@ cd "$runtime_root"
 
 这会结束该 prefix 的全部进程。需要重建 Windows 环境时，在这些进程结束后删除该 prefix 目录，再运行 `wineboot -u`。
 
+## 可选：Docker 部署环境
+
+Docker 是独立的可选部署环境。镜像和任务编排由部署方维护；仓库提供上文的 Wine 构建、Windows Python 和 wheel 部署入口。
+
+镜像采用 Ubuntu 24.04 `linux/amd64`，安装 Wine 11.0 的 Linux 运行依赖，放入上文构建的修补版 Wine、已安装对应 wheel 的 x64 Windows Python 和 x86 `python-host.exe`。两种位数共用镜像和 win64 prefix；任务启动时选择对应解释器，x86 使用 Wine 11 新 WoW64。构建镜像时以运行账户初始化干净 prefix，不装入样本。
+
+Wine 编译产物按版本固定复用。后续 WinUc 更新只替换对应 wheel 和运行文件，不重复编译 Wine；Wine 本身升级时才重新构建其运行目录。
+
+### 目录与权限
+
+每个样本任务使用独立容器和独立 Docker 命名卷，容器内以固定普通用户 `1000:1000` 运行。
+
+| 容器路径 | 内容与访问方式 |
+|---|---|
+| `/opt/wine` | 修补版 Wine，随只读镜像提供 |
+| `/opt/runtime` | 两种 Windows Python、WinUc 与运行库，随只读镜像提供 |
+| `/input` | 分析脚本、样本及依赖，只读挂载本任务输入目录 |
+| `/work/prefix` | 本任务 Wine prefix，位于本任务命名卷 |
+| `/work/home` | 本任务用户目录，位于同一命名卷 |
+| `/work/run` | Python 工作目录，后端在其下建立 `trace`，位于同一命名卷 |
+| `/work/out` | 外部分析脚本写出的产物，位于同一命名卷 |
+| `/tmp` | 容器独立 tmpfs，容量 256 MiB |
+
+镜像内的 `/work` 预置上述目录、运行账户权限和干净 prefix。每次挂载新建的空卷，由 Docker 将镜像中 `/work` 的内容复制到卷；各任务的卷不复用。该复制行为与卷生命周期见 [Docker volumes](https://docs.docker.com/engine/storage/volumes/)。运行环境设置 `WINEPREFIX=/work/prefix`、`WINEARCH=win64`、`HOME=/work/home`。
+
+### 运行配置
+
+使用普通 Docker Engine，保留默认 seccomp 和 `docker-default` AppArmor。权限、资源及日志参数如下，参数语义见 [Docker container run](https://docs.docker.com/reference/cli/docker/container/run/) 和 [local 日志驱动](https://docs.docker.com/engine/logging/drivers/local/)。
+
+| 配置 | 参数 |
+|---|---|
+| 根文件系统 | `--read-only`，任务卷和临时目录另行挂载 |
+| 权限 | `--user 1000:1000 --cap-drop ALL --security-opt no-new-privileges=true` |
+| 网络 | `--network none` |
+| 子进程回收 | `--init` |
+| CPU | `--cpus=2` |
+| 内存 | `--memory=4g --memory-swap=4g`，内存与 swap 总额为 4 GiB |
+| PID/线程数量 | `--pids-limit=1024` |
+| stdout/stderr | `--log-driver local --log-opt max-size=10m --log-opt max-file=3` |
+
+容器使用自身的进程、网络和 IPC 命名空间，不挂载 Docker socket、宿主设备或宿主用户目录。命名卷默认没有容量配额；内存限制和 stdout/stderr 轮转不限制卷内文件及 `trace` 的总磁盘占用。
+
+### 任务生命周期
+
+部署方创建本任务的卷和容器，在 `/work/run` 中调用 `/opt/wine/bin/wine`，由选定的 Windows Python 执行 `/input` 中的分析脚本。样本执行顺序及产物处理仍由外部 Python 脚本安排。
+
+Python 返回后，入口保存其退出状态，按上文命令结束本 prefix 的 Wine 进程，随后以保存的状态退出。任务默认超时为 180 秒（3 分钟），部署方可按单次任务覆盖。任务时限和人工取消由容器外的调用方执行 `docker stop`；使用有限的停止等待时间，等待结束后由 Docker 强制结束容器。
+
+创建阶段收到人工取消时，调用方等待当前 Docker 资源操作返回，再回收本任务已取得的资源，以取消状态返回；运行阶段的取消先停止容器，再导出文件和回收资源。容器启动前不读取运行日志。
+
+容器停止后，部署方导出 `/work/run/trace`、`/work/out` 和容器日志，再删除本任务容器及命名卷。`docker cp` 支持从已停止容器导出文件，见 [Docker container cp](https://docs.docker.com/reference/cli/docker/container/cp/)。实际导出失败时保留容器和卷，向调用方返回失败。
+
 ## Python 初始化与常用接口
 
 ```python
@@ -252,11 +304,11 @@ u = WinUc(UC_MODE_64)                        # 只建立 Windows 接管实例
 |---|---|
 | `image_base` | 实际映像基址 |
 | `entry` | PE 入口的实际地址。对 DLL 而言，这是包含 CRT 初始化的 PE 入口例程 |
-| `tls_callbacks` | 当前 TLS callback 数组的实际地址。按样本的指针宽度读取，零指针表示数组结束 |
+| `tls_callbacks` | 初始 TLS callback 函数实际地址的元组；直接遍历，无回调时为 `()` |
 | `sp` | 初始调用栈位置 |
 | `return_address` | 初始调用帧中的返回边界，可作为 `emu_start` 的 `until` |
 
-未装载样本时前三项为零。`sp` 和 `return_address` 是初始化结果，运行过程中不随当前 CPU 改变。
+未装载样本时 `image_base`、`entry` 为零，`tls_callbacks` 为 `()`。所有字段均为初始化结果，运行过程中不随当前 CPU 或样本内容改变；回调元组在构造时提取，不跟踪原 PE 数组的后续修改。
 
 | 方法 | 使用方式 |
 |---|---|
@@ -356,14 +408,8 @@ def call_attach(target):
         u.mem_write(info.sp + width, struct.pack("<III", *args))
     u.emu_start(target, info.return_address)
 
-cursor = info.tls_callbacks
-if cursor:
-    while True:
-        callback = int.from_bytes(u.mem_read(cursor, width), "little")
-        if callback == 0:
-            break
-        call_attach(callback)
-        cursor += width
+for callback in info.tls_callbacks:
+    call_attach(callback)
 
 if info.entry:
     call_attach(info.entry)
@@ -376,7 +422,7 @@ Windows x64 在上述环境变量设置后运行：
 & "$runtimeRoot\python-x64\python.exe" app/dll_init.py app/sample.dll
 ```
 
-Wine x64 在对应 x64 DLL 路径设置后运行：
+在前述 Wine 部署环境中，运行 x64 DLL 示例：
 
 ```sh
 "$wine_root/bin/wine" "$runtime_root/python-x64/python.exe" app/dll_init.py app/sample.dll

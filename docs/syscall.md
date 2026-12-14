@@ -1,6 +1,6 @@
 # syscall
 
-本文定义系统调用门、服务号表、门帧适配与返回桩的内部契约。在接管实例上，未由 hook 处理的 SYSCALL / SYSENTER（集成补丁 `seg_helper.c`）与 x86 `int 2eh`（`runtime_cpu_exception`）都会使内层完全退出。两种未处理事件模式均使用 `RUNTIME_EXIT_SYSCALL`，续行 PC 指向下一条指令。原生 APC 和异常沿 Windows 分派及门帧展开，返回 guest 的原调用帧。
+本文定义系统调用门、服务号表、门帧适配与返回桩的内部契约。在接管实例上，未由 hook 处理的 SYSCALL / SYSENTER（集成补丁 `seg_helper.c`）与 x86 `int 2eh`（`runtime_cpu_exception`）都会使内层完全退出。公开实例与内部线程根均使用 `RUNTIME_EXIT_SYSCALL`，续行 PC 指向下一条指令。原生 APC 和异常沿 Windows 分派及门帧展开，返回 guest 的原调用帧。
 
 跨模块声明位于 syscall.h，包括 `syscall_init`、`syscall_adapt` 与门返回桩入口。门种类枚举位于 runtime.h，供集成补丁使用；门返回桩实现在 context_x64.asm / context_x86.asm 中。服务号表的类型、表指针与计数均为 syscall.c 的私有定义。
 
@@ -53,7 +53,7 @@ x64 先将 R10 中的首参数适配至 RCX，再按 NT 函数 ABI 选择具体�
 
 门返回桩读取本次门帧，恢复 syscall 门的原 SP、续行 PC 和 ABI 寄存器；恢复续行后，门帧内容失效。返回桩在 GUEST 域使用样本栈。完成后，受管取指产生实际 NX，触发 env 恢复 `host_env`，再通过 `NtContinue(host_context)` 回到原 HOST 调用帧。门返回桩不保存 HOST 现场，也不承担 HOST/GUEST 切栈。
 
-x64 门返回桩以 `UWOP_ALLOC_SMALL/LARGE(K)` 加 `UWOP_PUSH_MACHFRAME(0)` 描述展开，使 NT HOOK 中的异常沿门帧到达 guest 调用方。依据为 Windows 11 26300 的原生展开行为与 [x64 展开码](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64)。门帧以门返回桩入口时的 SP 记为 S：
+x64 门返回桩以 `UWOP_ALLOC_SMALL/LARGE(K)` 加 `UWOP_PUSH_MACHFRAME(0)` 描述展开，使 NT HOOK 中的异常沿门帧到达 guest 调用方。依据为 Windows 11 26300 的原生展开行为与 [x64 展开码](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64)。将进入门返回桩时的 SP 记为 S，门帧布局如下：
 
 | 位置 | 内容 |
 |---|---|

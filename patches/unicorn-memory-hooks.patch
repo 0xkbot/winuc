@@ -391,7 +391,7 @@ index 3d0bebd..6086147 100644
  
      if (mr && (mr->perms & UC_PROT_EXEC) != 0) {
          struct page_collection *pages
-@@ -1507,6 +1557,137 @@ load_memop(const void *haddr, MemOp op)
+@@ -1507,6 +1557,133 @@ load_memop(const void *haddr, MemOp op)
      }
  }
  
@@ -469,15 +469,11 @@ index 3d0bebd..6086147 100644
 +    return handled;
 +}
 +
-+static void win_memory_failure(CPUArchState *env, target_ulong address,
++static void win_memory_failure(CPUArchState *env,
 +    uintptr_t retaddr, const runtime_memory_fault_t *fault, bool synced)
 +{
 +    struct uc_struct *uc = env->uc;
-+    uc_err error = runtime_memory_fault(uc, fault);
-+    if (error != UC_ERR_OK) {
-+        uc->invalid_addr = address;
-+        uc->invalid_error = error;
-+    }
++    runtime_memory_fault(uc, &fault->exception);
 +    uc->win_exit = true;
 +    win_access_exit(uc, retaddr, synced);
 +}
@@ -519,7 +515,7 @@ index 3d0bebd..6086147 100644
 +            if (handled) {
 +                continue;
 +            }
-+            win_memory_failure(env, address, retaddr, &fault, *synced);
++            win_memory_failure(env, retaddr, &fault, *synced);
 +            break;
 +        }
 +        }
@@ -529,7 +525,7 @@ index 3d0bebd..6086147 100644
  static inline uint64_t
  load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
              uintptr_t retaddr, MemOp op, bool code_read,
-@@ -1539,6 +1720,25 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+@@ -1539,6 +1716,25 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
                               mmu_idx, retaddr);
      }
  
@@ -555,7 +551,7 @@ index 3d0bebd..6086147 100644
      /* If the TLB entry is for a different page, reload and try again.  */
      if (!tlb_hit(env->uc, tlb_addr, addr)) {
          if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
-@@ -1769,6 +1969,7 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+@@ -1769,6 +1965,7 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
          }
      }
  
@@ -563,7 +559,7 @@ index 3d0bebd..6086147 100644
      /* Handle anything that isn't just a straight memory access.  */
      if (unlikely(tlb_addr & ~TARGET_PAGE_MASK)) {
          CPUIOTLBEntry *iotlbentry;
-@@ -1792,6 +1993,10 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+@@ -1792,6 +1989,10 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
  
          /* Handle I/O access.  */
          if (likely(tlb_addr & TLB_MMIO)) {
@@ -574,7 +570,7 @@ index 3d0bebd..6086147 100644
              res = io_readx(env, iotlbentry, mmu_idx, addr, retaddr,
                              access_type, op ^ (need_swap * MO_BSWAP));
              goto _out;
-@@ -2178,6 +2383,25 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+@@ -2178,6 +2379,25 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
                               mmu_idx, retaddr);
      }
  
@@ -600,7 +596,7 @@ index 3d0bebd..6086147 100644
      /* If the TLB entry is for a different page, reload and try again.  */
      if (!tlb_hit(env->uc, tlb_addr, addr)) {
          if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
-@@ -2325,6 +2549,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+@@ -2325,6 +2545,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
          tlb_addr = tlb_addr_write(entry);
      }
  
@@ -608,7 +604,7 @@ index 3d0bebd..6086147 100644
      /* Handle anything that isn't just a straight memory access.  */
      if (unlikely(tlb_addr & ~TARGET_PAGE_MASK)) {
          CPUIOTLBEntry *iotlbentry;
-@@ -2348,6 +2573,10 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+@@ -2348,6 +2569,10 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
  
          /* Handle I/O access.  */
          if (tlb_addr & TLB_MMIO) {
@@ -619,7 +615,7 @@ index 3d0bebd..6086147 100644
              io_writex(env, iotlbentry, mmu_idx, val, addr, retaddr,
                        op ^ (need_swap * MO_BSWAP));
              return;
-@@ -2575,6 +2804,207 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2575,6 +2800,207 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
      cpu_stq_data_ra(env, ptr, val, 0);
  }
  
@@ -712,7 +708,7 @@ index 3d0bebd..6086147 100644
 +    if (handled) {
 +        return true;
 +    }
-+    win_memory_failure(env, address, retaddr, fault, synced);
++    win_memory_failure(env, retaddr, fault, synced);
 +    return false;
 +}
 +
@@ -827,7 +823,7 @@ index 3d0bebd..6086147 100644
  /* First set of helpers allows passing in of OI and RETADDR.  This makes
     them callable from other helpers.  */
  
-@@ -2585,6 +3015,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2585,6 +3011,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define ATOMIC_MMU_LOOKUP atomic_mmu_lookup(env, addr, oi, retaddr)
  #define ATOMIC_MMU_CLEANUP
  #define ATOMIC_MMU_IDX   get_mmuidx(oi)
@@ -835,7 +831,7 @@ index 3d0bebd..6086147 100644
  
  #define DATA_SIZE 1
  #include "atomic_template.h"
-@@ -2595,7 +3026,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2595,7 +3022,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define DATA_SIZE 4
  #include "atomic_template.h"
  
@@ -844,7 +840,7 @@ index 3d0bebd..6086147 100644
  #define DATA_SIZE 8
  #include "atomic_template.h"
  #endif
-@@ -2610,6 +3041,8 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2610,6 +3037,8 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #undef EXTRA_ARGS
  #undef ATOMIC_NAME
  #undef ATOMIC_MMU_LOOKUP
@@ -853,7 +849,7 @@ index 3d0bebd..6086147 100644
  #define EXTRA_ARGS         , TCGMemOpIdx oi
  #define ATOMIC_NAME(X)     HELPER(glue(glue(atomic_ ## X, SUFFIX), END))
  #define ATOMIC_MMU_LOOKUP  atomic_mmu_lookup(env, addr, oi, GETPC())
-@@ -2623,7 +3056,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2623,7 +3052,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define DATA_SIZE 4
  #include "atomic_template.h"
  

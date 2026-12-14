@@ -4,7 +4,7 @@
 
 ## 职责
 
-时间模块提供进程共享的单调时间视图，只缩短非可警告有限纯延时；等待、APC、对象、计时器与回调由 Windows 调度。
+时间模块提供进程共享的单调时间视图，只缩短非可警告、时长有限的纯延时；等待、APC、对象、计时器与回调由 Windows 调度。
 
 ## 接口
 
@@ -118,7 +118,7 @@ timeGetTime（winmm）按[文档](https://learn.microsoft.com/en-us/windows/win3
 
 CRT 入口按以下方式修正时间。`_time32` / `_time64` / `time` 返回墙钟视图换算的 Unix 秒数（墙钟视图减 1601 至 1970 的 `116444736000000000`，除以 10^7），`_time32` 截为 32 位。`clock` 先将超前量（经过时间视图减同一次 QPC 读数的未偏移经过时间）按 `CLOCKS_PER_SEC`（1000）换算为毫秒，再加到原值上。超前量只由纯延时补时与单调下限产生，修正后 `time` 与 `clock` 和 GetSystemTimeAsFileTime、GetTickCount 的视图同步推进。
 
-实际缩短纯延时或改写时间查询输出时，具体 HOOK 在本次原调用和结果处理完成后打印本次局部值表达的实际改写：有返回值的接口用 [call_log_result](../dispatch.md#干预结果标记) 并标记结果已报告，void 接口用 `trace_log`。BOOL、NTSTATUS 等独立结果一同打印；无返回值或已表达的返回值不补空项、不重复。下列为格式示例，不是运行证据：
+实际缩短纯延时或改写时间查询输出时，具体 HOOK 在本次原调用和结果处理完成后，根据本次调用的局部值打印实际改写内容。有返回值的接口用 [call_log_result](../dispatch.md#干预结果标记) 并标记结果已报告，void 接口用 `trace_log`。BOOL、NTSTATUS 等独立结果一同打印；无返回值或已表达的返回值不补空项、不重复。下列为格式示例，不是运行证据：
 
 ```text
 Sleep 延时改写：1000ms 改为 50ms

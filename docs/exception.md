@@ -1,8 +1,8 @@
 # 异常交接
 
-本文定义仿真故障投递、指令真机重放与平台约束。Unicorn 补丁可见声明归 runtime.h，现场与重放内部声明归 runtime_int.h；投递与原生交接共用 [context_enter_guest](runtime.md#转移入口)，公开调用返回与内部线程投递见 [runtime 事件处理](runtime.md#事件处理)。
+本文定义仿真故障投递、指令真机重放与平台约束。Unicorn 补丁可见声明归 runtime.h，现场与重放内部声明归 runtime_int.h；投递与原生交接共用 [context_enter_guest](runtime.md#转移入口)，最终未处理异常的返回与线程终止见 [runtime 事件处理](runtime.md#事件处理)。
 
-真实 Windows 调用中的异常交 Windows 和样本处理：不吸收、不改写异常码、不归入后端致命路径、不在宿主栈上搜索。只有当 Windows 将仍未处理的异常分派到公开实例栈底的[终结帧](runtime.md#终结帧与返回边界)，并完成真实展开、到达异常完成落点后，后端才以 `UC_ERR_EXCEPTION` 将结果带回调用方。仿真指令自身的事件遵循原 Unicorn hook 与错误返回；没有公开错误接收者的内部线程根才投递 Windows。后端仅认领由我方去 X 产生且满足[NX 归属条件](runtime.md#nx-交接)的执行异常，以及精确探测和重放异常。
+真实 Windows 调用中的异常交 Windows 和样本处理：不吸收、不改写异常码、不归入后端致命路径、不在宿主栈上搜索。只有当 Windows 将仍未处理的异常分派到公开实例栈底的[终结帧](runtime.md#终结帧与返回边界)，并完成真实展开、到达异常完成落点后，后端才以 `UC_ERR_EXCEPTION` 将结果带回调用方。WinUc 的仿真指令事件先遵循原 Unicorn hook 消费语义，未消费时同样投递 Windows；公开实例与内部线程根共用此路径。普通 Uc 保持原错误返回。后端仅认领由我方去 X 产生且满足[NX 归属条件](runtime.md#nx-交接)的执行异常，以及精确探测和重放异常。
 
 普通异常搜索、继续、展开和终止由 Windows 完成。原始 VEH/VCH/SEH、过滤器和函数表不替换；guest 处理器取指经我方 NX，再由当前层的 Uc 执行。
 
@@ -18,15 +18,15 @@ RaiseException、NtRaiseException、NtContinue、RtlRestoreContext、RtlUnwind �
 
 ## 仿真指令故障向 Windows 投递
 
-CPU 指令事件先调用原用户 hook。事件得到处理后继续执行；未处理时，公开层返回原 uc_err，内部线程根则按下图投递。普通接管访存先交给无效内存 hook，修复后重试；未处理时沿同一返回或投递边界处理，见[真实地址访存模型](runtime.md#真实地址访存模型)。
+CPU 指令事件先调用原用户 hook。事件得到处理后按原 Unicorn 语义继续；未消费时，公开实例与内部线程根均按下图投递 Windows。普通与原子接管访存先交给无效内存 hook，修复后重试；未处理时沿同一投递边界处理，见[真实地址访存模型](runtime.md#真实地址访存模型)。
 
 ```mermaid
 sequenceDiagram
     participant U as 内层 CPU
     participant E as Windows 后端
     participant W as Windows 异常分派
-    U-->>E: 完全退出，故障描述写入 runtime_instance_t.exception
-    E->>E: runtime_execute 故障出口补故障指令地址，组成宿主栈上的 EXCEPTION_RECORD
+    U-->>E: hook 未消费，写入实际访存异常或 CPU 原始信息，完全退出
+    E->>E: CPU 真机重放取得记录；访存补故障指令地址，组成 EXCEPTION_RECORD
     E->>E: 调用帧 guest_context 保存故障；捕获本层 host_context 并安装 sample
     E->>W: 在来源 SP 上直接调用 NtRaiseException(record, guest_context, TRUE)
     W->>W: 内核读取记录与现场，在样本栈建立分派帧；两者内容失效
@@ -47,7 +47,7 @@ sequenceDiagram
 | 测量 | `runtime_exception_init` 在后端初始化时经汇编桩 `context_trap_raise` 以私有入口 `NtRaiseException` 投递一次 `STATUS_BREAKPOINT`：现场 PC 为桩内续行标号、SP 为桩当前 SP；临时 First=1 VEH 只认领 `ExceptionAddress` 等于该标号的这次投递，记 `raise_breakpoint_delta = ContextRecord PC - 标号`，再把 PC 改回标号并返回 `EXCEPTION_CONTINUE_EXECUTION`，桩返回调用方。本机预期 x64 为 -1、WoW64 x86 为 0；Wine 由同一测量取得 |
 | 状态 | `raise_breakpoint_delta`：execute.c 进程级值，后端初始化时写一次，此后只读；读者为 `deliver_fault` |
 | 补偿 | `deliver_fault` 在异常码为 `STATUS_BREAKPOINT` 时把安装现场的 PC 改为 `提交 PC - raise_breakpoint_delta`，使分派帧中的 PC 等于原生提交 PC；记录本身（`ExceptionAddress`、参数）不变 |
-| 范围 | 只作用于后端投递（仿真产生的 `CC`、`CD 03` 等）；样本自行调用 RaiseException / NtRaiseException 沿通用原生路径，保持 Windows 原语义，不补偿；公开调用返回的仿真错误不经投递，不受影响 |
+| 范围 | 只作用于后端投递（仿真产生的 `CC`、`CD 03` 等）；样本自行调用 RaiseException / NtRaiseException 沿通用原生路径，保持 Windows 原语义，不补偿 |
 
 VEH 不因异常由后端投递就认领它。本次投递按精确记录身份继续 Windows 搜索；VEH 只处理已确认的我方 NX、本线程在途 GUEST 探测访问指令的异常，以及本线程重放槽内的异常。三者之外的异常继续搜索，不得仅凭 PC 所属模块、栈或原生域标记一概吸收。
 
@@ -109,17 +109,20 @@ I/O 指令（`in` / `out` / `ins` / `outs`）同理。原 Unicorn 的 `gen_check
 
 ### 真机重放
 
-仿真与真实环境只差执行上下文：同一条指令在同一 guest 现场由真实处理器执行时，Windows（Wine 为其信号处理）产生的异常记录就是样本应看到的记录。后端不按 QEMU 异常号映射异常码、地址或参数，而是在 guest 现场下把该指令（或下表的代理指令）交真实处理器执行一次，取得 Windows 生成的 `EXCEPTION_RECORD` 与 CONTEXT，平移回 guest 地址后投递或报告。访存故障不经重放，仍由 [GUEST 探测](runtime.md#真实地址访存模型)取得 Windows 实际结果。
+仿真与真实环境只差执行上下文：同一条指令在同一 guest 现场由真实处理器执行时，Windows（Wine 为其信号处理）产生的异常记录就是样本应看到的记录。后端不按 QEMU 异常号映射异常码、地址或参数，而是在 guest 现场下把该指令（或下表的代理指令）交真实处理器执行一次，取得 Windows 生成的 `EXCEPTION_RECORD` 与 CONTEXT，平移回 guest 地址后投递。访存故障不经重放，仍由 [GUEST 探测](runtime.md#真实地址访存模型)取得 Windows 实际结果。
 
 **入口（`runtime_cpu_exception`，execute.c）**：集成补丁在 `cpu_handle_exception` 中原 Unicorn 停止报错的两处调用该函数，且只对接管实例生效。这两处是 `EXCP06_ILLOP` 的无 hook 分支，以及 `UC_HOOK_INTR` 无人注册的分支。传入参数包括 QEMU 异常号、`exception_is_int`、指令起点和 `CPUX86State.win_insn_info`。
 
 `win_insn_info` 使用 runtime.h 中的 `RUNTIME_INSN_*`。集成补丁将它写入 `insn_start` 的第 2 附加字；需要经 `GETPC` 恢复现场的 helper 异常，由 `restore_state_to_opc` 取回该值。`gen_exception` / `gen_interrupt` 不恢复现场，而是直接写入该值；交给后端后将它清零。
 
-`runtime_cpu_exception` 只写本实例的原始异常信息 `runtime_instance_t.cpu_fault`，不构造异常记录，并设置 `exit = RUNTIME_EXIT_EXCEPTION`。在公开层中，它返回 false，由原路径写入原 `uc_err` 并停止：`#UD` 为 `UC_ERR_INSN_INVALID`，其余为 `UC_ERR_EXCEPTION`。在内部线程根中，它返回 true，使内层完全退出。`runtime_execute` 见到 `RUNTIME_EXIT_EXCEPTION` 后，公开层直接返回原 `uc_err`；内部线程根则通过重放取得真实记录并投递。
+`runtime_cpu_exception` 返回 `void`，只写本实例的原始异常信息 `runtime_instance_t.cpu_fault`，不构造异常记录，并设置 `exit = RUNTIME_EXIT_EXCEPTION`。调用方复位当前 CPU 异常号并设置 `win_exit`，使内层完全退出，不提前设置 `invalid_error`。`runtime_execute` 通过重放取得真实记录并投递 Windows；公开实例与内部线程根没有不同的异常消费策略。最终未处理异常到达公开实例终结帧时，由终结处理器设置 `UC_ERR_EXCEPTION` 并沿真实展开返回；普通 Uc 保持 `#UD` 的 `UC_ERR_INSN_INVALID` 等原错误结果。
 
 x86 `int 2eh` 仍写入 `RUNTIME_EXIT_SYSCALL`（[syscall](syscall.md)）。Windows 用户态不产生的异常号（NMI、`#NM`、`#DF`、`#PF`、`#AC`、`#MC`）沿 [common](common.md#致命终止) 终止，原因为 `cpu_exception_outside_user_mode`。QEMU 的 `check_exception` 用 `old_exception` 判断嵌套；原实现只在 Unicorn 不调用的 `do_interrupt` 中清除它，导致同一实例的第二次 `#DE` / `#GP` 被升级为 `#DF`。补丁在接管实例处理异常时将该值复位为 -1。
 
 ```c
+/* runtime.h：未消费的 CPU 事件通知；调用方随后完全退出内层，不返回事件处理策略。 */
+void runtime_cpu_exception(uc_engine *uc, int index, bool is_int, uint64_t start, uint32_t info);
+
 typedef enum runtime_replay_kind {   /* 重放形式；runtime_cpu_exception 写，context_replay 逐项处理 */
     RUNTIME_REPLAY_INSN,             /* 原指令字节：含待处理#MF等待指令的故障类，以及软件中断 */
     RUNTIME_REPLAY_STEP,             /* EFlags.TF 单步：Unicorn 已执行完该指令，不可再执行；代理为带 TF 的 1 字节 nop */
@@ -184,7 +187,7 @@ x87 异常继续采用待处理状态，由等待指令按当前控制字与状�
 
 Windows 的浮点异常与 SEH 依据见 [Microsoft 浮点异常](https://learn.microsoft.com/en-us/windows/win32/debug/floating-point-exceptions)；指令标志、屏蔽及对齐要求见 [Intel SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf) 的 x87 与 SIMD 异常章节。最终异常记录仍由真机重放取得，不新增手写 Windows 异常映射。
 
-内部线程根的投递交 Windows；公开层保留原 `uc_err`，不为取得异常信息重放故障指令。普通 guest 异常不归入后端致命路径。guest 的浮点控制状态随 CONTEXT 安装到硬件，原生调用中未屏蔽浮点异常真实抛出。
+公开实例与内部线程根均通过重放取得真实记录后投递 Windows。普通 guest 异常不归入后端致命路径。guest 的浮点控制状态随 CONTEXT 安装到硬件，原生调用中未屏蔽浮点异常真实抛出。
 
 ## 断点与单步
 
@@ -196,7 +199,7 @@ Windows 的浮点异常与 SEH 依据见 [Microsoft 浮点异常](https://learn.
 
 **Dr0-Dr7**：样本经 SetThreadContext / NtSetContextThread 写入的调试组存于目标 Uc 的虚拟寄存器，Get 从同一处读回；不另存线程视图。后端安装 guest 现场时不含调试组，不把样本值装入硬件，仿真执行也不按 Dr0-Dr3 触发断点；NX 导入不覆盖这些虚拟调试寄存器。具体操作归[线程 handler](handlers/thread.md#控制流操作时序)。
 
-未处理断点与单步按当前执行帧的公开返回或内部投递契约返回或投递，见 [runtime 事件处理](runtime.md#事件处理)。
+未被用户 hook 消费的断点与单步异常，先交 Windows 和样本处理；最终未处理时按公开实例终结帧或 Windows 线程启动帧处理，见 [runtime 事件处理](runtime.md#事件处理)。
 
 ## 平台约束
 

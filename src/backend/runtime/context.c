@@ -344,7 +344,7 @@ __declspec(noreturn) void context_first_landing(void *argument)
     runtime_thread_t *thread = runtime_thread_register(first.nx);
     CONTEXT host_context = {0};
     runtime_frame_t frame = {.thread = thread, .uc = create_root_uc(),
-        .host_context = &host_context, .public_call = false,
+        .host_context = &host_context,
         .calls = call_scope_begin(thread->calls, true)};
     AcquireSRWLockExclusive(&threads_lock);
     thread->root = &frame;
