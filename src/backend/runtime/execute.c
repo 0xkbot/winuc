@@ -202,6 +202,21 @@ static uint64_t cpu_pc(uc_engine *uc)
 #endif
 }
 
+/* CPU is owned by this HOST frame. Windows has already completed the unwind
+ * when its target PC arrives; pauses in earlier guest cleanup retain no error. */
+static bool execution_complete(runtime_frame_t *frame)
+{
+    uc_engine *uc = frame->uc;
+    gaddr_t pc = (gaddr_t)cpu_pc(uc);
+    if (pc == (gaddr_t)context_exception_boundary) {
+        call_scope_discard(&frame->calls);
+        uc->set_pc(uc, (gaddr_t)context_return_boundary);
+        uc->invalid_error = UC_ERR_EXCEPTION;
+        return true;
+    }
+    return pc == (gaddr_t)context_return_boundary;
+}
+
 void runtime_current_cpuid(unsigned leaf, unsigned sub, unsigned regs[4])
 {
     common_errors_t saved = common_errors_save();
@@ -248,20 +263,19 @@ static void native_transfer(runtime_frame_t *frame, const CONTEXT *guest, const 
     uc_win_x86_state_set(uc, returned);
     runtime_code_written();
     uc->tcg_flush_tlb(uc);
-    /* 终结异常展开到公开执行终点时没有 API 返回值；本帧返回时丢弃余下记录。
-     * 展开期间实际完成的普通 API 仍照常记录结果。 */
-    if (uc->invalid_error == UC_ERR_OK || cpu_pc(uc) != (gaddr_t)context_return_boundary)
-    {
-        call_return_t result = {.pc = (gaddr_t)returned->pc, .sp = (gaddr_t)returned->gpr[4]};
+    /* The terminal unwind has no API result; execution_complete consumes its
+     * actual target and discards this scope after the HOST handoff returns. */
+    if (returned->pc == (gaddr_t)context_exception_boundary)
+        return;
+    call_return_t result = {.pc = (gaddr_t)returned->pc, .sp = (gaddr_t)returned->gpr[4]};
 #if defined(_WIN64)
-        result.integer = returned->gpr[0];
-        memcpy(&result.floating, returned->fx + 160, sizeof(result.floating));
+    result.integer = returned->gpr[0];
+    memcpy(&result.floating, returned->fx + 160, sizeof(result.floating));
 #else
-        result.integer = (uint32_t)returned->gpr[0] | ((uint64_t)(uint32_t)returned->gpr[2] << 32);
-        memcpy(result.floating, returned->fx + 32, sizeof(result.floating));
+    result.integer = (uint32_t)returned->gpr[0] | ((uint64_t)(uint32_t)returned->gpr[2] << 32);
+    memcpy(result.floating, returned->fx + 32, sizeof(result.floating));
 #endif
-        call_return(&frame->calls, &result);
-    }
+    call_return(&frame->calls, &result);
 }
 
 static void deliver_fault(runtime_frame_t *frame, const EXCEPTION_RECORD *record, CONTEXT *context)
@@ -283,7 +297,7 @@ static void execute_loop(uc_engine *uc)
     runtime_instance_t *win = uc->win;
     CONTEXT *context = common_context_init(__builtin_alloca(g_context_size));
     for (;;) {
-        if (cpu_pc(uc) == (gaddr_t)context_return_boundary)
+        if (execution_complete(frame))
             return;
         uint64_t version = atomic_load_explicit(&region_version, memory_order_acquire);
         if (version != win->region_version) {
@@ -293,12 +307,12 @@ static void execute_loop(uc_engine *uc)
         win->exit = RUNTIME_EXIT_NONE;
         uc->vm_start(uc);
         uc->win_exit = false;
+        if (execution_complete(frame))
+            return;
         switch (win->exit) {
         case RUNTIME_EXIT_NONE:
             return;
         case RUNTIME_EXIT_NATIVE:
-            if (cpu_pc(uc) == (gaddr_t)context_return_boundary)
-                return;
             context_cpu_export(uc, context);
             call_prepare(&frame->calls, context, (gaddr_t)cpu_pc(uc));
             native_transfer(frame, context, NULL);

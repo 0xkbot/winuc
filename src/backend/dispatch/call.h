@@ -23,6 +23,7 @@ call_state_t *call_state_create(void);
 void call_state_destroy(call_state_t *state);
 /* 实际执行帧：嵌套取当前计数，最外层公开调用取零。只由本承载线程使用。 */
 call_scope_t call_scope_begin(call_state_t *state, bool nested);
+/* Current thread; discard only this scope on nested return or terminal unwind completion. */
 void call_scope_discard(call_scope_t *scope);
 void call_init(void);
 void call_forget(gaddr_t base, size_t size);

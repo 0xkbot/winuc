@@ -2,7 +2,7 @@
 
 本文定义仿真故障投递、指令真机重放与平台约束。Unicorn 补丁可见声明归 runtime.h，现场与重放内部声明归 runtime_int.h；投递与原生交接共用 [context_enter_guest](runtime.md#转移入口)，公开调用返回与内部线程投递见 [runtime 事件处理](runtime.md#事件处理)。
 
-真实 Windows 调用中的异常交 Windows 和样本处理：不吸收、不改写异常码、不归入后端致命路径、不在宿主栈上搜索。只有 Windows 分派到公开实例栈底的[终结帧](runtime.md#终结帧与返回边界)仍无人处理时，才以 `UC_ERR_EXCEPTION` 带回调用方。仿真指令自身的事件遵循原 Unicorn hook 与错误返回；没有公开错误接收者的内部线程根才投递 Windows。后端仅认领由我方去 X 产生且满足[NX 归属条件](runtime.md#nx-交接)的执行异常，以及精确探测和重放异常。
+真实 Windows 调用中的异常交 Windows 和样本处理：不吸收、不改写异常码、不归入后端致命路径、不在宿主栈上搜索。只有当 Windows 将仍未处理的异常分派到公开实例栈底的[终结帧](runtime.md#终结帧与返回边界)，并完成真实展开、到达异常完成落点后，后端才以 `UC_ERR_EXCEPTION` 将结果带回调用方。仿真指令自身的事件遵循原 Unicorn hook 与错误返回；没有公开错误接收者的内部线程根才投递 Windows。后端仅认领由我方去 X 产生且满足[NX 归属条件](runtime.md#nx-交接)的执行异常，以及精确探测和重放异常。
 
 普通异常搜索、继续、展开和终止由 Windows 完成。原始 VEH/VCH/SEH、过滤器和函数表不替换；guest 处理器取指经我方 NX，再由当前层的 Uc 执行。
 
@@ -10,7 +10,7 @@ GUEST 域内产生异常时，Windows 在实际样本栈上搜索与展开，不
 
 | 样本栈 | 栈底 | 结果 |
 |---|---|---|
-| `uc_win_init` 建立的实例栈 | [真实终结帧](runtime.md#终结帧与返回边界) | Windows 分派到终结处理器后执行真实展开，完成边界使本层返回 `UC_ERR_EXCEPTION`；样本 UEF 不被调用 |
+| `uc_win_init` 建立的实例栈 | [真实终结帧](runtime.md#终结帧与返回边界) | Windows 分派到终结处理器后执行真实展开，异常完成落点使本层返回 `UC_ERR_EXCEPTION`；展开期间的分析停止保留现场，按 UC 停止语义返回；样本 UEF 不被调用 |
 | 调用方把 SP 改到自己映射的内存 | 无终结帧 | Windows 按未处理异常结束进程 |
 | Windows 线程栈（独立入口自建内部实例的线程） | Windows 线程启动帧 | 启动帧调用 UEF，未处理时 Windows 结束进程，与原生一致 |
 

@@ -8,7 +8,6 @@ extern context_first_landing:proc
 extern context_capture_finish:proc
 extern context_public_return:proc
 extern context_probe_complete:proc
-extern context_term_exception:proc
 extern common_context_init:proc
 extern g_context_xstate:qword
 extern g_context_size:dword
@@ -69,6 +68,11 @@ context_return_boundary proc
     int 3
 context_return_boundary endp
 
+context_exception_boundary proc
+    call context_capture_public
+    int 3
+context_exception_boundary endp
+
 context_capture_public proc
     pushfd
     push ebp
@@ -125,7 +129,10 @@ public_fx:
     mov [ecx+0C4h], eax
     mov eax, [ebp+4]
     mov [ecx+0C0h], eax
-    mov dword ptr [ecx+0B8h], offset context_return_boundary
+    ; 两个完成入口都以5字节near call进入；保存实际入口，交HOST消费。
+    mov eax, [ebp+8]
+    sub eax, 5
+    mov [ecx+0B8h], eax
     sub esp, 12
     push ecx
     call context_public_return
@@ -213,7 +220,6 @@ context_term_handler@16 proc
     mov eax, [esp+4]
     test dword ptr [eax+4], 6
     jnz term_search
-    call context_term_exception
     mov eax, [esp+4]
     mov ecx, [esp+8]
     push 0
@@ -223,7 +229,7 @@ context_term_handler@16 proc
     call RtlUnwind
 term_unwound:
     mov esp, [esp+8]
-    jmp context_return_boundary
+    jmp context_exception_boundary
 term_search:
     mov eax, 1
     ret 16

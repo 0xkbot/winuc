@@ -206,7 +206,38 @@ callback 的普通返回、异常展开及资源清理由实际 Windows 帧完�
 
 ### 终结帧与返回边界
 
-初始化提供初始 SP 和真实返回边界。脚本可将该边界作为 until，也可自行布置调用栈与停止地址。原生代码直接返回该边界时，既有汇编入口采集实际返回时的 CPU 现场，并回到本次公开执行帧。终结异常处理仍使用 Windows 真实展开元数据；普通分析停止不使用终结异常路径。
+初始化提供初始 SP 和正常返回边界 `context_return_boundary`。脚本可将该边界作为 until，也可自行布置调用栈与停止地址。原生代码直接返回该边界时，汇编入口采集实际返回时的 CPU 现场，并回到本次公开执行帧。
+
+公开终结处理器只发起 Windows 真实展开；展开目标与进度由 Windows 的实际调用帧和工作现场持有。x64 以 `context_exception_boundary` 为 `RtlUnwindEx` 的目标 PC，该落点位于现有真实终结帧内；WoW64 保留 `RtlUnwind` 的调用续行与 SP 恢复，随后跳到同名异常完成落点。两条路径的系统依据见 [Windows 真实展开](windows-exceptions.md#真实展开与清理)。
+
+```c
+/* 承载线程的实际 GUEST 栈入口；采集现场后恢复本次 HOST 续行，不返回 GUEST。 */
+__declspec(noreturn) void context_return_boundary(void);
+__declspec(noreturn) void context_exception_boundary(void);
+/* context 借用汇编采集帧；写入线程 NX 输入后恢复 HOST。 */
+__declspec(noreturn) void context_public_return(CONTEXT *context);
+```
+
+两个完成落点共用现场采集，采集结果保留实际入口 PC。HOST 执行边界在循环入口和内层执行返回后消费该 PC：正常落点完成普通返回；异常落点使本次调用返回 `UC_ERR_EXCEPTION`，将公开 CPU 的 PC 归一到 `context_return_boundary`，并丢弃本执行范围尚未返回的参数日志记录。到达异常落点前不写终结错误、不丢弃该范围记录；普通分析停止保留 Windows 展开现场与当前 CPU，再次执行继续原展开。finally 中实际完成的 API 沿普通返回日志消费。
+
+```mermaid
+sequenceDiagram
+    participant H as 公开终结处理器
+    participant W as Windows 展开
+    participant U as guest finally / 同一 Uc
+    participant P as Python 脚本
+    participant E as HOST 执行边界
+    H->>W: 真实目标帧与异常完成落点
+    W->>U: 调用展开处理器 / finally
+    opt 分析停止
+        U-->>P: 当前现场，UC_ERR_OK
+        P->>U: 从保存现场继续
+    end
+    U-->>W: 返回实际展开帧
+    W->>E: 完成展开，异常落点采集现场并恢复 HOST
+    E->>E: 提交 UC_ERR_EXCEPTION，归一公开 PC，丢弃本范围未返回记录
+    E-->>P: UC_ERR_EXCEPTION
+```
 
 ### 实例状态
 

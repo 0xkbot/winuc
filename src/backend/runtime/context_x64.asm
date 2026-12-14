@@ -14,6 +14,7 @@ public context_probe_read_insn
 public context_probe_write_insn
 public context_trap_raise_resume
 public context_return_boundary
+public context_exception_boundary
 
 .code
 
@@ -57,6 +58,9 @@ context_public_frame proc frame:context_term_handler
     .endprolog
     nop
 context_return_boundary::
+    call context_capture_public
+    int 3
+context_exception_boundary::
     call context_capture_public
     int 3
 context_public_frame endp
@@ -131,7 +135,9 @@ public_fx:
     mov [r10+98h], rax
     mov eax, [rbp+410h]
     mov [r10+44h], eax
-    lea rax, context_return_boundary
+    ; 两个完成入口都以5字节near call进入；从真实返回地址还原本次入口PC。
+    mov rax, [rbp+418h]
+    sub rax, 5
     mov [r10+0F8h], rax
     mov rcx, r10
     call context_public_return

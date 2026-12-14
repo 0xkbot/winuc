@@ -206,7 +206,7 @@ typedef struct call_pending {
 } call_pending_t;
 ```
 
-待返回记录不增加逐项 owner。线程根和嵌套公开调用以线程当前记录计数作为 `call_scope_t.base`，最外层公开调用的基线为零。嵌套调用返回时，记录数退回自身基线；最外层分析暂停时则保留待返回项。线程根及数组在线程真实终止后释放。
+待返回记录不增加逐项 owner。线程根和嵌套公开调用以线程当前记录计数作为 `call_scope_t.base`，最外层公开调用的基线为零。嵌套调用返回时，记录数退回自身基线；最外层分析暂停时则保留待返回项。公开终结异常由 Windows 完成真实展开、到达异常完成落点后，runtime 调用 `call_scope_discard` 丢弃本范围余项；展开期间正常返回的 API 继续消费实际结果，分析暂停不提前丢弃记录。线程根及数组在线程真实终止后释放。
 
 消费循环按实际 HOST 续行帧的基线与 guest SP 判断哪些调用帧已结束，不比较不同 HOST 调用帧的 SP。Windows callback 使用所属实际 HOST 续行的记录范围，在普通返回处立即消费尾调用的结果，因此不依赖未来再次发生 NX。嵌套帧结束时，本层尚未返回的记录失效，不打印结果；最外层暂停后仍使用同一线程 LIFO，供原 Windows 帧实际返回时消费。
 
@@ -231,7 +231,7 @@ typedef struct call_return {
 call_state_t *call_state_create(void); /* 本线程取得；关闭参数日志时不分配 */
 void call_state_destroy(call_state_t *state); /* 线程 signaled 后回收 */
 call_scope_t call_scope_begin(call_state_t *state, bool nested);
-void call_scope_discard(call_scope_t *scope); /* 嵌套帧结束时丢弃本层 */
+void call_scope_discard(call_scope_t *scope); /* 嵌套帧结束或终结展开完成时丢弃本范围 */
 void call_log_result(const char *format, ...);
 ```
 

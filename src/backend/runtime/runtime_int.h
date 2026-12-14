@@ -142,6 +142,8 @@ __declspec(noreturn) void context_first_landing(void *input);
 void context_landing(void);
 __declspec(noreturn) void context_first_entry(void);
 __declspec(noreturn) void context_return_boundary(void);
+/* Windows reaches this PC only after the public terminal unwind completes. */
+__declspec(noreturn) void context_exception_boundary(void);
 __declspec(noreturn) void context_probe_return(void);
 __declspec(noreturn) void context_atomic_probe_return(void);
 void context_probe_routine(void);

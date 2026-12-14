@@ -369,26 +369,14 @@ __declspec(noreturn) void context_first_landing(void *argument)
 
 
 #if defined(_WIN64)
-static
-#endif
-void context_term_exception(void)
-{
-    runtime_frame_t *frame = runtime_current_thread()->resume;
-    runtime_cpu_enter(frame);
-    frame->uc->invalid_error = UC_ERR_EXCEPTION;
-    runtime_cpu_leave(frame);
-}
-
-#if defined(_WIN64)
 EXCEPTION_DISPOSITION NTAPI context_term_handler(EXCEPTION_RECORD *record, void *frame,
     CONTEXT *context, void *dispatcher)
 {
     (void)context;
     if (record->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND))
         return ExceptionContinueSearch;
-    context_term_exception();
     DISPATCHER_CONTEXT *dispatch = dispatcher;
-    RtlUnwindEx(frame, (PVOID)context_return_boundary, record, NULL,
+    RtlUnwindEx(frame, (PVOID)context_exception_boundary, record, NULL,
         dispatch->ContextRecord, dispatch->HistoryTable);
     common_failure_fatal(&(common_failure_t){.operation = "RtlUnwindEx", .status = 0});
 }

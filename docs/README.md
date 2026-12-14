@@ -173,6 +173,7 @@ sequenceDiagram
 | [common](common.md) | 后端生命周期与初始化顺序、基础平台资源、CONTEXT/XSTATE、错误值、私有资源及致命路径 |
 | [runtime](runtime.md) | 初始化接口（`uc_win_init` / `WinUc`）与原 `uc_emu_start`、可返回的库调用、线程状态、宿主续行、环境切换、NX 交接；emu 执行契约 |
 | [异常交接](exception.md) | 仿真指令故障投递、栈增长、PAGE_GUARD、访问违例、断点与单步、平台约束 |
+| [Windows 异常处理流程](windows-exceptions.md) | Windows 自身的内核交付、调试通知、VEH/VCH、x86/x64 搜索与展开、WoW64、现场恢复及最终终止 |
 | [syscall](syscall.md) | 系统调用门、门返回桩与服务号表 |
 | [region](region.md) | 普通模块与登记来源、取指归属、guest 执行权限、页面语义与执行缓存 |
 | [api](api.md) | 通用导出解析、静态方法数组登记、直接地址匹配及 DLL 装卸失效；专项绑定归 WMI / DXGI |
