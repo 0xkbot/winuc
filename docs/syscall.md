@@ -12,6 +12,8 @@
 
 本模块门帧与门返回桩承担实际 syscall ABI 适配，HOST 续行统一由 [runtime](runtime.md#转移入口) 的系统 CONTEXT 恢复。
 
+Wine 11.0 的 AMD64 ntdll 存根还包含经 `call [0x7ffe1000]` 进入 `__wine_syscall_dispatcher` 的路径，其输入与返回依赖 Wine 的实际 `syscall_frame`，见 [Wine 11.0 原生分派实现](https://github.com/wine-mirror/wine/blob/wine-11.0/dlls/ntdll/unix/signal_x86_64.c)。当前门适配未覆盖该间接 CALL；普通系统模块页因 guest 改权或写入而登记为 guest、随后由 UC 仿真该存根时，不能将此路径视为已支持的 SYSCALL 门。普通原生 API 交接仍沿 Wine 自身的调用帧执行。
+
 ## 门种类
 
 进入点按实际指令写入本次门种类，`runtime_execute` 将它原样交给 `call_prepare_syscall`。参数来源与门帧形式由该门种类决定。
@@ -28,13 +30,13 @@ typedef enum runtime_syscall_gate {
 void runtime_syscall_exit(uc_engine *uc, uint64_t next_pc, runtime_syscall_gate_t gate);
 ```
 
-只有本平台的门进入门路径：x64 为 SYSCALL，x86 为 SYSENTER 与 `int 2eh`。非本平台的门由 `runtime_execute` 经 [common](common.md#致命终止) 终止，诊断为 operation `call_prepare_syscall`、status `STATUS_NOT_IMPLEMENTED`、reason `syscall_gate_not_platform`，pc 为续行 PC。
+门由本次实际 guest ABI 解释：64 位执行使用 SYSCALL，32 位执行使用 SYSENTER 与 `int 2eh`。WoW64 接管实例的服务号表分别来自本进程的两种 ntdll；各表的服务号、目标和门返回入口只用于所属 ABI，后端编译位数不参与选择。
 
 ```mermaid
 flowchart LR
     decoded[guest 系统调用指令 / x86 门] --> stop[当前层内层执行完全退出]
     stop --> frame[guest 栈建立本次门帧，保存原 SP / PC / flags]
-    frame --> lookup{g_syscall_table 收录本次服务号？}
+    frame --> lookup{所属 ABI 的服务号表收录本次服务号？}
     lookup -->|是| adapt[按真实 NT 入口与门布局适配本次交接输入和临时帧]
     adapt --> dispatch[统一分派具体 NT 入口，并按适配后输入打印参数]
     dispatch --> hook[context_enter_guest 安装适配后现场<br/>进入 GUEST 的具体 NT HOOK / 原目标]
@@ -49,7 +51,7 @@ flowchart LR
 
 x64 先将 R10 中的首参数适配至 RCX，再按 NT 函数 ABI 选择具体入口并解码参数日志。调用完成时，门返回桩恢复 RCX=续行地址、R11=入口 flags。x86 按实际门形式适配和恢复。签名只读取适配后的调用输入，不参与门帧构造。
 
-**门返回桩**由后端提供，位于后端映像的 `.text` 中。x64 与 x86 后端映像各自以汇编实现对应位数的返回桩。guest 栈只保存本次门帧数据及返回地址，不在栈上合成桩代码。
+**门返回桩**由后端映像中的汇编实现。WoW64 后端同时携带两种位数的返回桩，按实际执行架构选择。guest 栈只保存本次门帧数据及返回地址，不在栈上合成桩代码。
 
 门返回桩读取本次门帧，恢复 syscall 门的原 SP、续行 PC 和 ABI 寄存器；恢复续行后，门帧内容失效。返回桩在 GUEST 域使用样本栈。完成后，受管取指产生实际 NX，触发 env 恢复 `host_env`，再通过 `NtContinue(host_context)` 回到原 HOST 调用帧。门返回桩不保存 HOST 现场，也不承担 HOST/GUEST 切栈。
 
@@ -62,7 +64,7 @@ x64 门返回桩以 `UWOP_ALLOC_SMALL/LARGE(K)` 加 `UWOP_PUSH_MACHFRAME(0)` 描
 | S+0x20 … S+K−1 | 第 5 个起的栈参数，按固定数量（13 个）从原 SP+0x28 复制 |
 | S+K+0x00 / +0x08 / +0x10 / +0x18 / +0x20 | machine frame：RIP=续行 PC（原 RCX，syscall 下一条指令）、CS=guest `SegCs`、RFLAGS=入口 flags（取 Unicorn 当前 EFLAGS，不含 RF）、RSP=原 SP、SS=guest `SegSs` |
 
-K 的计算方式为：0x20 加上 8 乘以栈参数最大个数，再按 16 对齐。所有 x64 门帧使用同一个 K。门返回桩以 MASM `PROC FRAME` / `.ALLOCSTACK K` / `.PUSHFRAME` 声明，无需在运行时登记函数表。
+K 的计算方式为：0x20 加上 8 乘以栈参数最大个数，再按 16 对齐。所有 x64 门帧使用同一个 K。门返回桩以 MASM `PROC FRAME` / `.ALLOCSTACK K` / `.PUSHFRAME` 声明。PE32 内嵌的 AMD64 展开信息随原生交接函数表一起登记，见 [runtime](runtime.md)。
 
 K 取 `0x90`，依据为本机 `C:\Windows\SysWOW64\ntdll.dll`（Win11 26300）中，以 `mov eax, imm32` 开头的 510 个 `Nt*` 导出存根。这些存根的 `ret imm16`（x86 stdcall 参数字节数）最大为 `0x44`，即 17 个 4 字节参数，对应 `NtAccessCheckByTypeResultListAndAuditAlarmByHandle`、`NtCreateTokenEx`。x86 下，64 位按值参数占两个槽，因此 17 是 x64 参数个数的上界。这里使用 SysWOW64 存根的参数字节数推算 x64 参数个数，因为 x64 ntdll 存根不含参数字节数。
 
@@ -89,12 +91,12 @@ x86 分派只遍历 FS:[0] 登记链，不按返回地址展开，因此门返�
 
 ```c
 /* syscall.c。本承载线程、无项目锁；context 为本次交接现场（env 已由 Uc CPU 导出），gate / continuation 来自本次退出。
- * 以 EAX 查服务号表，按门种类在 guest 栈建立门帧（common_copy_required，实际失败经致命路径终止），
+ * 以 EAX 查所属 ABI 的服务号表，按门种类在 guest 栈建立门帧（完整 guest 地址读写，实际失败经致命路径终止），
  * 并把 context 改为门调用帧：收录时 SP 为门调用帧入口、RCX 取 R10（x64），返回 NT 目标地址，PC 由调用方设置；
  * 未收录时 PC 为门返回桩、SP 为门返回桩入口、返回值寄存器为 STATUS_INVALID_SYSTEM_SERVICE，返回 0。 */
-gaddr_t syscall_adapt(CONTEXT *context, gaddr_t continuation, runtime_syscall_gate_t gate);
-/* context_x64.asm / context_x86.asm 的门返回桩入口。 */
-void syscall_gate_return(void);
+gaddr_t syscall_adapt(runtime_cpu_state_t *context, gaddr_t continuation, runtime_syscall_gate_t gate);
+/* runtime 提供所属 ABI 的真实汇编返回桩地址；无锁、不切换执行域。 */
+uint64_t context_syscall_return(bool code64);
 ```
 
 ## 服务号表
@@ -109,11 +111,14 @@ typedef struct syscall_entry {
     gaddr_t target;    /* 该 Nt* 直接导出的地址；dispatch 以它作为原目标，经 api_match 选择 HOOK 并按其名称打印参数 */
     uint32_t stack_bytes; /* 仅 x86：存根 ret imm16 的参数字节数，门帧按它复制参数；x64 为 0（固定复制 13 个栈参数） */
 } syscall_entry_t;
-static const syscall_entry_t *g_syscall_table;   /* 按 number 升序 */
-static size_t g_syscall_count;
+typedef struct syscall_table {
+    const syscall_entry_t *entries; /* 按 number 升序；私有堆持有 */
+    size_t count;
+} syscall_table_t;
+static syscall_table_t syscall_tables[2]; /* 下标 false 为 x86，true 为 AMD64 */
 ```
 
-建表时，后端只读取当前进程已映射的 ntdll，遍历名称以 `Nt` 开头、但不以 `Ntdll` 开头的直接导出。服务号取自入口中的完整 imm32，表项按服务号值排序，并通过二分查找访问，不依赖服务号连续或 Windows 固定编号。当前实现识别下列存根形态：
+建表时，后端只读取当前进程已映射的对应架构 ntdll，遍历名称以 `Nt` 开头、但不以 `Ntdll` 开头的直接导出。服务号取自入口中的完整 imm32，表项按服务号值排序，并通过二分查找访问，不依赖服务号连续或 Windows 固定编号。当前实现识别下列存根形态：
 
 | 位数 | 入口形态 | 提取 |
 |---|---|---|

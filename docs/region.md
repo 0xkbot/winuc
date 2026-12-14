@@ -2,6 +2,8 @@
 
 本文定义 guest 范围、执行权限、[接管内存接口](#接管内存接口)、执行缓存版本及[模块状态](#模块状态)的发布与回收。
 
+guest 地址与范围长度不随后端 PE 位数收窄：地址使用 `gaddr_t`，范围长度使用 `uint64_t`。表容量、记录数量和宿主缓冲区长度仍使用 `size_t`。Windows API 的原型保持所属 ABI；API 返回的地址与长度在消费其实际结果时扩展为内部范围，不能经宿主指针类型截断。
+
 ## 职责
 
 guest 指样本代码及样本修改过的内存；其余内存统称为**普通模块**，采用原生执行。内存没有 X 权限就不能执行，而 X 相关权限变化及本进程写入均由同原型 HOOK 观察。因此，region 只在下表所列的装载、HOOK 与接管内存接口时点登记范围，取指时不再查询其它归属来源。
@@ -40,7 +42,7 @@ region 的块结构与核心接口如下，内部声明位于 `region.h`。当�
 ```c
 typedef struct region_info {
     gaddr_t base;
-    size_t size;                   // region 发布的当前块范围
+    uint64_t size;                 // region 发布的当前块范围，不随 HOST 指针宽度收窄
     bool current_x, allocation_x;   // region 发布当前/登记 X；供取指和查询视图读取
     bool host_x;                    // 样本改过的普通模块映像页：保留宿主 X、不去 X；memory_track_code 写，
                                     // Protect HOOK 读并以原请求直接调用；其余块为 false
@@ -57,21 +59,25 @@ void region_init(void);
 bool region_lookup(gaddr_t p, region_info_t *out);
 // Windows 已完成实际操作；当前线程、无项目锁/VEH。
 // 只更新既有块的 current_x，保留登记 X；不在 region 内的带 X 缺口由 memory_track_code 登记。
-void region_protect(gaddr_t p, size_t n, bool x);
+void region_protect(gaddr_t p, uint64_t n, bool x);
 // 新范围登记：[p, p+n) 成为 guest，current_x = allocation_x = x，host_x 为 false；覆盖既有交集。
 // 调用方：分配 / 映射 HOOK 成功后、uc_mem_map。
-void region_add(gaddr_t p, size_t n, bool x);
+void region_add(gaddr_t p, uint64_t n, bool x);
 // 真实 release/解除映射后撤销当前范围，使相应执行缓存失效。
-void region_remove(gaddr_t p, size_t n);
+void region_remove(gaddr_t p, uint64_t n);
 // 真实 decommit 后只推进全局 region_version；不拆片、不发布表，保留归属及当前/登记 X。
 void region_decommit(void);
 /* 只登记带 X 的缺口；既有块保留。host_x 由 memory 消费 Windows 页面来源后给出。 */
-void region_track(gaddr_t p, size_t n, bool host_x);
+void region_track(gaddr_t p, uint64_t n, bool host_x);
 // 列出当前全部块（uc_mem_regions 使用）：*count 为块数，返回私有堆数组，所有权移交调用方，以 common_free 释放。
 region_info_t *region_snapshot(size_t *count);
+/* 初始化时将同一发布根与读者计数器地址交给本进程原生 AMD64 代码。
+ * 地址进程期有效，不取得表借用、不返回表快照。AMD64 读者使用 PE32 的32位根与计数器；
+ * 进入读区先以系统原子操作增加计数，之后加载根，结束时原子归还。 */
+void region_native_view(uint64_t *table_address, uint64_t *readers_address);
 ```
 
-表项存在即表示该范围属于 guest；提交、R/W 和 guard 状态仍由 Windows 提供。`current_x` 表示当前 guest 执行权限，`allocation_x` 表示登记时的执行权限，两者分别用于 Protect 与 AllocationProtect 查询视图。decommit 保留归属以及当前和登记时的 X，访问会因 Windows 的实际未提交状态而失败；只有 release 或解除映射才撤销范围。实际系统状态统一通过 [common_query_memory](common.md#系统入口与对象身份) 查询，本模块不另设查询接口。
+表项存在即表示该范围属于 guest；提交、R/W 和 guard 状态仍由 Windows 提供。`current_x` 表示当前 guest 执行权限，`allocation_x` 表示登记时的执行权限，两者分别用于 Protect 与 AllocationProtect 查询视图。decommit 保留归属以及当前和登记时的 X，访问会因 Windows 的实际未提交状态而失败；只有 release 或解除映射才撤销范围。实际系统状态统一通过 [common_query_guest](common.md#系统入口与对象身份) 取得固定 64 位 `MEMORY_BASIC_INFORMATION64` 查询结果，本模块不另设查询接口。
 
 | 操作 | 当前状态与执行缓存 |
 |---|---|
@@ -89,6 +95,14 @@ region_info_t *region_snapshot(size_t *count);
 ### 登记范围推进
 
 `memory_track_code` 在 Protect 成功或写入实际完成前缀确定后执行；请求范围允许混有已登记块与未登记页。
+
+```c
+/* memory.h；本线程、无后端锁、非 VEH。系统查询与撤 X 在锁外完成，
+ * 实际失败沿原有致命边界处理；不转移资源所有权。 */
+bool memory_track_code(gaddr_t p, uint64_t n);
+```
+
+返回值只表示本次是否真实执行撤 X。仅登记保留宿主 X 的映像页、跳过已登记块或没有可执行缺口时返回 false；Protect 完成点合并该实际结果决定撤 X 诊断，写入完成点忽略结果。页面分类、保护策略与 region 发布不由该返回值改变。
 
 ```mermaid
 flowchart TD
@@ -139,13 +153,13 @@ memory 模块是脚本 reservation 记录的唯一持有者。记录包含实际
 struct runtime_instance;
 /* 本线程、非 VEH、无后端锁；内部保护两个错误值。每段完成后更新 region。 */
 uc_err memory_script_map(struct runtime_instance *owner, gaddr_t address,
-                         size_t size, uint32_t perms);
-uc_err memory_script_unmap(gaddr_t address, size_t size);
+                         uint64_t size, uint32_t perms);
+uc_err memory_script_unmap(gaddr_t address, uint64_t size);
 void memory_script_close(struct runtime_instance *owner);
 /* 真实 MEM_RELEASE 成功后消费，撤销范围内的唯一归属记录。 */
-void memory_script_released(gaddr_t base, size_t size);
+void memory_script_released(gaddr_t base, uint64_t size);
 /* Windows 改权成功后共用：按完整范围提交 NX／region，返回是否撤 X。 */
-bool memory_commit_protection(gaddr_t base, size_t size, DWORD protection);
+bool memory_commit_protection(gaddr_t base, uint64_t size, DWORD protection);
 ```
 
 ```mermaid

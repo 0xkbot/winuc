@@ -78,15 +78,20 @@ index 0000000..8820497
 +
 +__all__ = ['WinUc']
 diff --git a/include/uc_priv.h b/include/uc_priv.h
-index 0be8bcf..407f8b0 100644
 --- a/include/uc_priv.h
 +++ b/include/uc_priv.h
-@@ -269,8 +269,18 @@ static inline bool _hook_exists_bounded(struct list_item *cur, uint64_t addr)
+@@ -269,8 +269,26 @@
  typedef struct TargetPageBits TargetPageBits;
  typedef struct TCGContext TCGContext;
  
++/* 接管CPU/context的寄存器访问能力，不表示当前执行模式，不进入公开uc_mode。 */
++#define UC_MODE_WIN_X86 (1U << 30)
++#define UC_MODE_WIN_CONTEXT (1U << 29)
++#define UC_MODE_WIN_PRIVATE_GDT (1U << 28)
++
 +/* 集成补丁：后端（src/backend）直接使用的 Unicorn 内部函数。 */
-+void uc_win_x86_attach(struct uc_struct *uc, uint64_t teb); /* 段基址（x64 GS / x86 FS）与 CPL 3 */
++uc_err uc_win_x86_context_restore(struct uc_struct *uc, uc_context *context);
++void uc_win_x86_attach(struct uc_struct *uc, uint64_t teb); /* runtime平台初态、段与CPL3；teb保留调用ABI */
 +struct runtime_cpu_state;
 +/* 接管实例 CPU 状态整体读写：通用寄存器、PC、EFLAGS、x87/SSE（FXSAVE 映像）与 YMM 上半部（env 的 CONTEXT 导出/导入） */
 +void uc_win_x86_cpuid(struct uc_struct *uc, unsigned leaf, unsigned sub, unsigned regs[4]);
@@ -97,9 +102,24 @@ index 0be8bcf..407f8b0 100644
      uc_arch arch;
 +    struct runtime_instance *win; // 接管实例的后端状态（src/backend/runtime/runtime.h）；普通实例为 NULL
 +    bool win_exit;            // 后端请求退出内层执行（tcg_cpu_exec 消费）
++    void *win_gdt;            // x86接管CPU取得的平台段描述符存储，CPU释放时归还
++    size_t win_gdt_size;
      uc_mode mode;
      uc_err errnum; // qemu/cpu-exec.c
      AddressSpace address_space_memory;
+@@ -430,6 +448,12 @@
+     bool skip_sync_pc_on_exit;
+ };
+ 
++/* 接管实例支持完整x86寄存器集合；uc->mode仍是创建模式。 */
++static inline int uc_reg_mode(const uc_engine *uc)
++{
++    return uc->win ? (int)(uc->mode | UC_MODE_WIN_X86) : (int)uc->mode;
++}
++
+ // Metadata stub for the variable-size cpu context used with uc_context_*()
+ struct uc_context {
+     size_t context_size;  // size of the real internal context structure
 diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
 index b4ffc6b..9670189 100644
 --- a/include/unicorn/unicorn.h
@@ -2326,46 +2346,291 @@ index 505fd19..7e6c6fb 100644
          env->cc_op = cc_op;
      }
 diff --git a/qemu/target/i386/unicorn.c b/qemu/target/i386/unicorn.c
-index 1e79b94..21b8718 100644
 --- a/qemu/target/i386/unicorn.c
 +++ b/qemu/target/i386/unicorn.c
-@@ -2087,3 +2087,122 @@ void uc_init(struct uc_struct *uc)
+@@ -8,6 +8,7 @@
+ #include "unicorn_common.h"
+ #include <unicorn/x86.h> /* needed for uc_x86_mmr */
+ #include "unicorn.h"
++#include "backend/runtime/runtime.h"
+ 
+ #define FPST(n) (env->fpregs[(env->fpstt + (n)) & 7].d)
+ 
+@@ -63,6 +64,7 @@
+     }
+ 
+     free(xcc->model);
++    g_free(tcg_ctx->uc->win_gdt);
+ }
+ 
+ static void reg_reset(struct uc_struct *uc)
+@@ -234,12 +236,28 @@
+     return 0;
+ }
+ 
++/* Owned descriptor bytes are relative to the context allocation. Keep no raw
++ * self pointer in serialized CPU data; Python moves these bytes when unpickling. */
++static uc_context *win_register_context(void *env, int mode)
++{
++    return mode & UC_MODE_WIN_CONTEXT ? (uc_context *)((char *)env - offsetof(uc_context, data)) : NULL;
++}
++
++static uint64_t win_context_gdt_base(uc_context *context)
++{
++    return (uintptr_t)(context->data + offsetof(CPUX86State, end_reset_fields));
++}
++
+ DEFAULT_VISIBILITY
+ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
+                 size_t *size)
+ {
+     CPUX86State *env = _env;
++    uc_context *context = win_register_context(_env, mode);
+     uc_err ret = UC_ERR_ARG;
++    if (mode & UC_MODE_WIN_X86) {
++        mode = UC_MODE_64;
++    }
+ 
+     switch (regid) {
+     default:
+@@ -951,7 +969,8 @@
+         case UC_X86_REG_GDTR:
+             CHECK_REG_TYPE(uc_x86_mmr);
+             ((uc_x86_mmr *)value)->limit = (uint16_t)env->gdt.limit;
+-            ((uc_x86_mmr *)value)->base = env->gdt.base;
++            ((uc_x86_mmr *)value)->base = context != NULL && (context->mode & UC_MODE_WIN_PRIVATE_GDT)
++                ? win_context_gdt_base(context) : env->gdt.base;
+             break;
+         case UC_X86_REG_LDTR:
+             CHECK_REG_TYPE(uc_x86_mmr);
+@@ -1101,12 +1120,87 @@
+     return ret;
+ }
+ 
++/* Public register/context writes have no active emulation frame. Read descriptor
++ * bytes through the system observation path rather than the guest probe helpers. */
++static uc_err win_segment_write(CPUX86State *env, int index, uint16_t selector, uc_context *context)
++{
++    uint32_t cpl = env->hflags & HF_CPL_MASK;
++    if ((selector & 0xfffc) == 0) {
++        if (index == R_CS || index == R_SS) {
++            return UC_ERR_EXCEPTION;
++        }
++        cpu_x86_load_seg_cache(env, index, selector, 0, 0, 0);
++        return UC_ERR_OK;
++    }
++    const SegmentCache *table = (selector & 4) ? &env->ldt : &env->gdt;
++    uint32_t offset = selector & ~7u;
++    if (offset + 7 > table->limit) {
++        return UC_ERR_EXCEPTION;
++    }
++    uint64_t table_base = table->base;
++    if ((selector & 4) == 0 && context != NULL && (context->mode & UC_MODE_WIN_PRIVATE_GDT)) {
++        table_base = win_context_gdt_base(context);
++    }
++    uint32_t descriptor[2] = {0};
++    if (!common_observe_read_guest(descriptor, table_base + offset, sizeof(descriptor))) {
++        return UC_ERR_EXCEPTION;
++    }
++    uint32_t high = descriptor[1];
++    uint32_t rpl = selector & 3, dpl = (high >> DESC_DPL_SHIFT) & 3;
++    if (!(high & DESC_S_MASK) || !(high & DESC_P_MASK)) {
++        return UC_ERR_EXCEPTION;
++    }
++    if (index == R_CS) {
++        if (!(high & DESC_CS_MASK) || rpl != cpl ||
++            ((high & DESC_C_MASK) ? dpl > cpl : dpl != cpl) ||
++            ((high & (DESC_L_MASK | DESC_B_MASK)) == (DESC_L_MASK | DESC_B_MASK))) {
++            return UC_ERR_EXCEPTION;
++        }
++    } else if (index == R_SS) {
++        if ((high & DESC_CS_MASK) || !(high & DESC_W_MASK) || rpl != cpl || dpl != cpl) {
++            return UC_ERR_EXCEPTION;
++        }
++    } else if (((high & (DESC_CS_MASK | DESC_R_MASK)) == DESC_CS_MASK) ||
++               ((!(high & DESC_CS_MASK) || !(high & DESC_C_MASK)) && (dpl < cpl || dpl < rpl))) {
++        return UC_ERR_EXCEPTION;
++    }
++    uint32_t limit = (descriptor[0] & 0xffffu) | (high & 0x000f0000u);
++    if (high & DESC_G_MASK) {
++        limit = (limit << 12) | 0xfffu;
++    }
++    uint64_t base = (descriptor[0] >> 16) | ((high & 0xffu) << 16) | (high & 0xff000000u);
++    cpu_x86_load_seg_cache(env, index, selector, base, limit, high);
++    return UC_ERR_OK;
++}
++
+ DEFAULT_VISIBILITY
+ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
+                  size_t *size, int *setpc)
+ {
+     CPUX86State *env = _env;
++    uc_context *context = win_register_context(_env, mode);
+     uc_err ret = UC_ERR_ARG;
++    if (mode & UC_MODE_WIN_X86) {
++        int segment = -1;
++        switch (regid) {
++        case UC_X86_REG_ES: segment = R_ES; break;
++        case UC_X86_REG_CS: segment = R_CS; break;
++        case UC_X86_REG_SS: segment = R_SS; break;
++        case UC_X86_REG_DS: segment = R_DS; break;
++        case UC_X86_REG_FS: segment = R_FS; break;
++        case UC_X86_REG_GS: segment = R_GS; break;
++        default: break;
++        }
++        if (segment >= 0) {
++            CHECK_REG_TYPE(uint16_t);
++            ret = win_segment_write(env, segment, *(const uint16_t *)value, context);
++            if (ret == UC_ERR_OK) {
++                *setpc = 1;
++            }
++            return ret;
++        }
++        mode = UC_MODE_64;
++    }
+ 
+     switch (regid) {
+     default:
+@@ -1862,6 +1956,13 @@
+             CHECK_REG_TYPE(uc_x86_mmr);
+             env->gdt.limit = (uint16_t)((uc_x86_mmr *)value)->limit;
+             env->gdt.base = ((uc_x86_mmr *)value)->base;
++            if (context != NULL) {
++                context->mode &= ~UC_MODE_WIN_PRIVATE_GDT;
++                if (env->gdt.base == win_context_gdt_base(context)) {
++                    context->mode |= UC_MODE_WIN_PRIVATE_GDT;
++                    env->gdt.base = 0;
++                }
++            }
+             break;
+         case UC_X86_REG_LDTR:
+             CHECK_REG_TYPE(uc_x86_mmr);
+@@ -2087,3 +2188,216 @@
  }
  
  /* vim: set ts=4 sts=4 sw=4 et:  */
 +
 +/* 集成补丁：接管实例的段基址、CPL 与整体 CPU 状态（docs/runtime.md 接管实例上的接口、docs/common.md CONTEXT 访问）。
-+ * 32 位模式下原 uc_reg_write 不支持 FS_BASE，故由此直接写段缓存。 */
-+#include "backend/runtime/runtime.h"
++ * 当前模式由段缓存决定，完整映像用于WoW64的混合执行。 */
 +
 +void uc_win_x86_cpuid(struct uc_struct *uc, unsigned leaf, unsigned sub, unsigned regs[4])
 +{
 +    cpu_x86_cpuid(uc->cpu->env_ptr, leaf, sub, &regs[0], &regs[1], &regs[2], &regs[3]);
 +}
 +
++/* 平台描述符在CPU取得时建立；原始Windows GDT保持系统所有，UC只保存可用的用户段。 */
++static uint64_t win_descriptor(const runtime_cpu_segment_t *segment)
++{
++    uint32_t limit = segment->limit;
++    if (segment->flags & DESC_G_MASK) {
++        limit >>= 12;
++    }
++    uint32_t low = (limit & 0xffffu) | ((uint32_t)segment->base << 16);
++    uint32_t high = (segment->flags & 0x00f0ff00u) | (limit & 0x000f0000u) |
++                    ((uint32_t)(segment->base >> 16) & 0xffu) |
++                    ((uint32_t)segment->base & 0xff000000u);
++    return low | ((uint64_t)high << 32);
++}
++
++/* Context owns the backend descriptor bytes it references, independently of
++ * the source Uc lifetime. Guest GDTR/LDT remain ordinary guest memory. */
++static size_t win_context_size(struct uc_struct *uc)
++{
++    return uc->cpu_context_size + uc->win_gdt_size;
++}
++
++static uc_err win_context_save(struct uc_struct *uc, uc_context *context)
++{
++    CPUX86State *env = uc->cpu->env_ptr;
++    CPUX86State *saved = (CPUX86State *)context->data;
++    void *descriptors = context->data + uc->cpu_context_size;
++    memcpy(saved, env, uc->cpu_context_size);
++    memcpy(descriptors, uc->win_gdt, uc->win_gdt_size);
++    context->mode = (uc_mode)(uc_reg_mode(uc) | UC_MODE_WIN_CONTEXT);
++    if (env->gdt.base == (uintptr_t)uc->win_gdt) {
++        context->mode |= UC_MODE_WIN_PRIVATE_GDT;
++        saved->gdt.base = 0;
++    }
++    return UC_ERR_OK;
++}
++
++uc_err uc_win_x86_context_restore(struct uc_struct *uc, uc_context *context)
++{
++    CPUX86State *env = uc->cpu->env_ptr;
++    const CPUX86State *saved = (const CPUX86State *)context->data;
++    const void *descriptors = context->data + uc->cpu_context_size;
++    size_t size = context->context_size - uc->cpu_context_size;
++    if (size != 0 && (uc->win != NULL || (context->mode & UC_MODE_WIN_PRIVATE_GDT))) {
++        uc->win_gdt = g_realloc(uc->win_gdt, size);
++        uc->win_gdt_size = size;
++        memcpy(uc->win_gdt, descriptors, size);
++    }
++    memcpy(env, saved, uc->cpu_context_size);
++    if (context->mode & UC_MODE_WIN_PRIVATE_GDT) {
++        env->gdt.base = (uintptr_t)uc->win_gdt;
++    }
++    return UC_ERR_OK;
++}
++
 +void uc_win_x86_attach(struct uc_struct *uc, uint64_t teb)
 +{
 +    CPUX86State *env = &((X86CPU *)uc->cpu)->env;
-+    if (uc->mode == UC_MODE_64) {
-+        env->segs[R_GS].base = teb;
-+    } else {
-+        env->segs[R_FS].base = teb;
++    runtime_x86_platform_t platform = {0};
++    runtime_x86_platform(&platform);
++    unsigned count = (platform.code64.selector >> 3) + 1;
++    int i;
++    for (i = 0; i < 6; i++) {
++        unsigned end = (platform.segment[i].selector >> 3) + 1;
++        if (end > count) {
++            count = end;
++        }
 +    }
++    uint64_t *descriptors = g_malloc0(count * sizeof(*descriptors));
++    uc->win_gdt = descriptors;
++    uc->win_gdt_size = count * sizeof(*descriptors);
++    uc->context_size = win_context_size;
++    uc->context_save = win_context_save;
++    uc->context_restore = uc_win_x86_context_restore;
++    descriptors[platform.code64.selector >> 3] = win_descriptor(&platform.code64);
++    for (i = 0; i < 6; i++) {
++        const runtime_cpu_segment_t *segment = &platform.segment[i];
++        if (segment->selector != 0) {
++            descriptors[segment->selector >> 3] = win_descriptor(segment);
++        }
++    }
++    env->gdt.base = (uintptr_t)descriptors;
++    env->gdt.limit = count * sizeof(*descriptors) - 1;
++    env->efer |= MSR_EFER_LME | MSR_EFER_LMA;
++    env->hflags |= HF_LMA_MASK;
++    for (i = 0; i < 6; i++) {
++        const runtime_cpu_segment_t *segment = &platform.segment[i];
++        cpu_x86_load_seg_cache(env, i, segment->selector, segment->base,
++                              segment->limit, segment->flags);
++    }
++    env->segs[R_FS].base = platform.teb32;
++    env->segs[R_GS].base = platform.teb64;
 +    env->hflags = (env->hflags & ~HF_CPL_MASK) | 3;
 +    env->cr[0] |= CR0_NE_MASK;
-+    env->cr[4] |= CR4_OSXMMEXCPT_MASK;
++    env->cr[4] |= CR4_OSXMMEXCPT_MASK | CR4_PAE_MASK;
 +    env->sse_status.x86_denormal_operand = true;
++    (void)teb;
 +}
 +
 +/* FXSAVE 映像与 env 的互转，布局同 do_fxsave / do_fxrstor（fpu_helper.c）；包括 FIP/FDP/FOP 与 x86 选择子。 */
 +void uc_win_x86_state_get(struct uc_struct *uc, runtime_cpu_state_t *s)
 +{
 +    CPUX86State *env = &((X86CPU *)uc->cpu)->env;
-+    int nregs = uc->mode == UC_MODE_64 ? 16 : 8;
++    const int nregs = 16;
 +    int i;
 +    memset(s, 0, sizeof(*s));
 +    for (i = 0; i < nregs; i++) {
 +        s->gpr[i] = env->regs[i];
++    }
++    for (i = 0; i < 6; i++) {
++        const SegmentCache *segment = &env->segs[i];
++        s->segment[i] = (runtime_cpu_segment_t){.base = segment->base,
++            .limit = segment->limit, .flags = segment->flags,
++            .selector = segment->selector};
 +    }
 +    s->pc = env->eip;
 +    s->eflags = (uint32_t)cpu_compute_eflags(env);
@@ -2378,7 +2643,7 @@ index 1e79b94..21b8718 100644
 +    memcpy(s->fx + 2, &fsw, 2);
 +    s->fx[4] = ftw;
 +    memcpy(s->fx + 6, &env->fpop, 2);
-+    if (uc->mode == UC_MODE_64) {
++    if (env->hflags & HF_CS64_MASK) {
 +        memcpy(s->fx + 8, &env->fpip, 8);
 +        memcpy(s->fx + 16, &env->fpdp, 8);
 +    } else {
@@ -2407,12 +2672,17 @@ index 1e79b94..21b8718 100644
 +void uc_win_x86_state_set(struct uc_struct *uc, const runtime_cpu_state_t *s)
 +{
 +    CPUX86State *env = &((X86CPU *)uc->cpu)->env;
-+    int nregs = uc->mode == UC_MODE_64 ? 16 : 8;
++    const int nregs = 16;
 +    int i;
 +    for (i = 0; i < nregs; i++) {
-+        env->regs[i] = uc->mode == UC_MODE_64 ? s->gpr[i] : (uint32_t)s->gpr[i];
++        env->regs[i] = s->gpr[i];
 +    }
-+    env->eip = uc->mode == UC_MODE_64 ? s->pc : (uint32_t)s->pc;
++    for (i = 0; i < 6; i++) {
++        const runtime_cpu_segment_t *segment = &s->segment[i];
++        cpu_x86_load_seg_cache(env, i, segment->selector, segment->base,
++                              segment->limit, segment->flags);
++    }
++    env->eip = s->pc;
 +    cpu_load_eflags(env, s->eflags, -1);
 +    uint16_t fcw, fsw;
 +    uint32_t mxcsr;
@@ -2422,7 +2692,7 @@ index 1e79b94..21b8718 100644
 +    env->fpstt = (fsw >> 11) & 7;
 +    env->fpus = fsw & ~0x3800;
 +    memcpy(&env->fpop, s->fx + 6, 2);
-+    if (uc->mode == UC_MODE_64) {
++    if (s->segment[R_CS].flags & DESC_L_MASK) {
 +        memcpy(&env->fpip, s->fx + 8, 8);
 +        memcpy(&env->fpdp, s->fx + 16, 8);
 +    } else {
@@ -2630,7 +2900,6 @@ index 6e6b6ab..68ff651 100644
 \ No newline at end of file
 +END
 diff --git a/uc.c b/uc.c
-index 75b89a0..68fc849 100644
 --- a/uc.c
 +++ b/uc.c
 @@ -13,8 +13,12 @@
@@ -2646,7 +2915,7 @@ index 75b89a0..68fc849 100644
  
  // target specific headers
  #include "qemu/target/m68k/unicorn.h"
-@@ -297,6 +301,10 @@ static uc_err uc_init_engine(uc_engine *uc)
+@@ -297,6 +301,10 @@
          uc->reg_reset(uc);
      }
  
@@ -2657,20 +2926,122 @@ index 75b89a0..68fc849 100644
      uc->context_content = UC_CTL_CONTEXT_CPU;
  
      uc->unmapped_regions = g_array_new(false, false, sizeof(MemoryRegion *));
-@@ -499,6 +507,12 @@ uc_err uc_close(uc_engine *uc)
+@@ -498,6 +506,12 @@
+ {
      int i;
      MemoryRegion *mr;
- 
++
 +    // 接管实例：另释放 runtime_instance_t 与 guest 栈
 +    if (uc->win) {
 +        runtime_instance_free(uc->win);
 +        uc->win = NULL;
 +    }
-+
+ 
      if (!uc->init_done) {
          free(uc);
-         return UC_ERR_OK;
-@@ -780,6 +794,11 @@ static bool check_mem_area(uc_engine *uc, uint64_t address, size_t size)
+@@ -580,7 +594,7 @@
+     UC_INIT(uc);
+     reg_read_t reg_read = uc->reg_read;
+     void *env = uc->cpu->env_ptr;
+-    int mode = uc->mode;
++    int mode = uc_reg_mode(uc);
+     int i;
+ 
+     for (i = 0; i < count; i++) {
+@@ -605,7 +619,7 @@
+     UC_INIT(uc);
+     reg_write_t reg_write = uc->reg_write;
+     void *env = uc->cpu->env_ptr;
+-    int mode = uc->mode;
++    int mode = uc_reg_mode(uc);
+     int setpc = 0;
+     int i;
+ 
+@@ -622,6 +636,9 @@
+     if (setpc) {
+         // force to quit execution and flush TB
+         uc->quit_request = true;
++        if (uc->win) {
++            uc->skip_sync_pc_on_exit = true;
++        }
+         break_translation_loop(uc);
+     }
+ 
+@@ -636,7 +653,7 @@
+     UC_INIT(uc);
+     reg_read_t reg_read = uc->reg_read;
+     void *env = uc->cpu->env_ptr;
+-    int mode = uc->mode;
++    int mode = uc_reg_mode(uc);
+     int i;
+ 
+     for (i = 0; i < count; i++) {
+@@ -660,7 +677,7 @@
+     UC_INIT(uc);
+     reg_write_t reg_write = uc->reg_write;
+     void *env = uc->cpu->env_ptr;
+-    int mode = uc->mode;
++    int mode = uc_reg_mode(uc);
+     int setpc = 0;
+     int i;
+ 
+@@ -676,6 +693,9 @@
+     if (setpc) {
+         // force to quit execution and flush TB
+         uc->quit_request = true;
++        if (uc->win) {
++            uc->skip_sync_pc_on_exit = true;
++        }
+         break_translation_loop(uc);
+     }
+ 
+@@ -688,7 +708,7 @@
+ {
+     UC_INIT(uc);
+     size_t size = (size_t)-1;
+-    uc_err err = uc->reg_read(uc->cpu->env_ptr, uc->mode, regid, value, &size);
++    uc_err err = uc->reg_read(uc->cpu->env_ptr, uc_reg_mode(uc), regid, value, &size);
+     restore_jit_state(uc);
+     return err;
+ }
+@@ -700,7 +720,7 @@
+     int setpc = 0;
+     size_t size = (size_t)-1;
+     uc_err err =
+-        uc->reg_write(uc->cpu->env_ptr, uc->mode, regid, value, &size, &setpc);
++        uc->reg_write(uc->cpu->env_ptr, uc_reg_mode(uc), regid, value, &size, &setpc);
+     if (err) {
+         restore_jit_state(uc);
+         return err;
+@@ -720,7 +740,7 @@
+ uc_err uc_reg_read2(uc_engine *uc, int regid, void *value, size_t *size)
+ {
+     UC_INIT(uc);
+-    uc_err err = uc->reg_read(uc->cpu->env_ptr, uc->mode, regid, value, size);
++    uc_err err = uc->reg_read(uc->cpu->env_ptr, uc_reg_mode(uc), regid, value, size);
+     restore_jit_state(uc);
+     return err;
+ }
+@@ -731,7 +751,7 @@
+     UC_INIT(uc);
+     int setpc = 0;
+     uc_err err =
+-        uc->reg_write(uc->cpu->env_ptr, uc->mode, regid, value, size, &setpc);
++        uc->reg_write(uc->cpu->env_ptr, uc_reg_mode(uc), regid, value, size, &setpc);
+     if (err) {
+         restore_jit_state(uc);
+         return err;
+@@ -739,6 +759,9 @@
+     if (setpc) {
+         // force to quit execution and flush TB
+         uc->quit_request = true;
++        if (uc->win) {
++            uc->skip_sync_pc_on_exit = true;
++        }
+         break_translation_loop(uc);
+     }
+ 
+@@ -780,6 +803,11 @@
  uc_err uc_vmem_translate(uc_engine *uc, uint64_t address, uc_prot prot,
                                uint64_t *paddress)
  {
@@ -2682,7 +3053,7 @@ index 75b89a0..68fc849 100644
      UC_INIT(uc);
  
      if (!(UC_PROT_READ == prot || UC_PROT_WRITE == prot ||
-@@ -816,6 +835,9 @@ UNICORN_EXPORT
+@@ -816,6 +844,9 @@
  uc_err uc_vmem_read(uc_engine *uc, uint64_t address, uc_prot prot,
                             void *_bytes, size_t size)
  {
@@ -2692,7 +3063,7 @@ index 75b89a0..68fc849 100644
      size_t count = 0, len;
      uint8_t *bytes = _bytes;
      uint64_t align;
-@@ -862,6 +884,9 @@ UNICORN_EXPORT
+@@ -862,6 +893,9 @@
  uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
                             void *_bytes, size_t size)
  {
@@ -2702,7 +3073,7 @@ index 75b89a0..68fc849 100644
      size_t count = 0, len;
      uint8_t *bytes = _bytes;
      uint64_t align;
-@@ -912,6 +937,9 @@ uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
+@@ -912,6 +946,9 @@
  UNICORN_EXPORT
  uc_err uc_mem_read(uc_engine *uc, uint64_t address, void *_bytes, uint64_t size)
  {
@@ -2712,7 +3083,7 @@ index 75b89a0..68fc849 100644
      uint64_t count = 0, len;
      uint8_t *bytes = _bytes;
  
-@@ -952,6 +980,9 @@ UNICORN_EXPORT
+@@ -952,6 +989,9 @@
  uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
                      uint64_t size)
  {
@@ -2722,7 +3093,7 @@ index 75b89a0..68fc849 100644
      uint64_t count = 0, len;
      const uint8_t *bytes = _bytes;
  
-@@ -1077,6 +1108,7 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+@@ -1077,6 +1117,7 @@
                      uint64_t timeout, size_t count)
  {
      uc_err err;
@@ -2730,7 +3101,18 @@ index 75b89a0..68fc849 100644
  
      // reset the counter
      uc->emu_counter = 0;
-@@ -1221,11 +1253,19 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+@@ -1110,6 +1151,10 @@
+ #endif
+ #ifdef UNICORN_HAS_X86
+     case UC_ARCH_X86:
++        if (uc->win) {
++            uc->set_pc(uc, begin);
++            break;
++        }
+         switch (uc->mode) {
+         default:
+             break;
+@@ -1221,11 +1266,19 @@
          uc->exits[uc->nested_level - 1] = until;
      }
  
@@ -2751,7 +3133,7 @@ index 75b89a0..68fc849 100644
  
      uc->nested_level--;
  
-@@ -1250,6 +1290,9 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+@@ -1250,6 +1303,9 @@
      // once we are done.
      err = uc->invalid_error;
      uc->invalid_error = 0;
@@ -2761,7 +3143,7 @@ index 75b89a0..68fc849 100644
      return err;
  }
  
-@@ -1390,6 +1433,9 @@ UNICORN_EXPORT
+@@ -1390,6 +1446,9 @@
  uc_err uc_mem_map(uc_engine *uc, uint64_t address, uint64_t size,
                    uint32_t perms)
  {
@@ -2771,7 +3153,7 @@ index 75b89a0..68fc849 100644
      uc_err res;
  
      UC_INIT(uc);
-@@ -1409,6 +1455,9 @@ UNICORN_EXPORT
+@@ -1409,6 +1468,9 @@
  uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
                        uint32_t perms, void *ptr)
  {
@@ -2781,7 +3163,7 @@ index 75b89a0..68fc849 100644
      uc_err res;
  
      UC_INIT(uc);
-@@ -1434,6 +1483,9 @@ uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
+@@ -1434,6 +1496,9 @@
                     uc_cb_mmio_read_t read_cb, void *user_data_read,
                     uc_cb_mmio_write_t write_cb, void *user_data_write)
  {
@@ -2791,7 +3173,7 @@ index 75b89a0..68fc849 100644
      uc_err res;
  
      UC_INIT(uc);
-@@ -1713,6 +1765,9 @@ UNICORN_EXPORT
+@@ -1713,6 +1778,9 @@
  uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
                        uint32_t perms)
  {
@@ -2801,7 +3183,7 @@ index 75b89a0..68fc849 100644
      MemoryRegion *mr;
      uint64_t addr = address;
      uint64_t pc;
-@@ -1835,6 +1890,9 @@ static uc_err uc_mem_unmap_snapshot(struct uc_struct *uc, uint64_t address,
+@@ -1835,6 +1903,9 @@
  UNICORN_EXPORT
  uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
  {
@@ -2811,7 +3193,7 @@ index 75b89a0..68fc849 100644
      MemoryRegion *mr;
      uint64_t addr;
      uint64_t count, len;
-@@ -2100,6 +2158,17 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+@@ -2100,6 +2171,17 @@
                           int64_t address)
  {
      struct uc_struct *uc = handle;
@@ -2829,7 +3211,7 @@ index 75b89a0..68fc849 100644
      struct list_item *cur;
      struct hook *hook;
      int hook_flags =
-@@ -2146,6 +2215,9 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+@@ -2146,6 +2228,9 @@
          }
  
          if (HOOK_BOUND_CHECK(hook, (uint64_t)address)) {
@@ -2839,7 +3221,7 @@ index 75b89a0..68fc849 100644
              JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
                  uc, address, size, hook->user_data));
          }
-@@ -2162,11 +2234,17 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+@@ -2162,11 +2247,17 @@
              break;
          }
      }
@@ -2857,7 +3239,30 @@ index 75b89a0..68fc849 100644
      uint32_t i;
      uc_mem_region *r = NULL;
  
-@@ -2911,6 +2989,11 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+@@ -2242,7 +2333,7 @@
+     if (*_context) {
+         (*_context)->context_size = size - sizeof(uc_context);
+         (*_context)->arch = uc->arch;
+-        (*_context)->mode = uc->mode;
++        (*_context)->mode = (uc_mode)(uc_reg_mode(uc) | (uc->win ? UC_MODE_WIN_CONTEXT : 0));
+         (*_context)->fv = NULL;
+         restore_jit_state(uc);
+         return UC_ERR_OK;
+@@ -2581,6 +2672,13 @@
+     }
+ 
+     if (uc->context_content & UC_CTL_CONTEXT_CPU) {
++#ifdef UNICORN_HAS_X86
++        if (!uc->context_restore && uc->arch == UC_ARCH_X86 &&
++            (context->mode & UC_MODE_WIN_CONTEXT)) {
++            // Explicit architecture import. Ordinary VM memory remains ordinary.
++            uc->context_restore = uc_win_x86_context_restore;
++        }
++#endif
+         if (!uc->context_restore) {
+             memcpy(uc->cpu->env_ptr, context->data, context->context_size);
+             restore_jit_state(uc);
+@@ -2911,6 +3009,11 @@
  
          if (rw == UC_CTL_IO_WRITE) {
              uc->tb_flush(uc);

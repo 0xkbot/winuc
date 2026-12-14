@@ -1,0 +1,83 @@
+/* Fixed-width private ABI between the PE32 runtime and its native AMD64 code.
+ * A frame borrows its actual context_enter_guest_cpu call's storage. */
+#ifndef UC_WIN_CONTEXT_NATIVE_H
+#define UC_WIN_CONTEXT_NATIVE_H
+#include <stdint.h>
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#include "runtime.h"
+#pragma clang diagnostic pop
+typedef struct native_probe {
+    runtime_memory_exception_t exception;
+    uint64_t result[2];
+    uint64_t instruction;
+} native_probe_t;
+typedef struct native_fields64 {
+    uint64_t stack_base, stack_limit, deallocation;
+    uint32_t guaranteed_stack_bytes, last_error;
+    int32_t last_status;
+} native_fields64_t;
+typedef struct native_fields32 {
+    uint32_t exception_list, stack_base, stack_limit, deallocation;
+    uint32_t guaranteed_stack_bytes, last_error;
+    int32_t last_status;
+} native_fields32_t;
+typedef struct native_first_input {
+    uint32_t input, old_stack_base, old_stack_limit, stack_base, stack_limit, allocation;
+    uint64_t host_native_allocation;
+    native_fields64_t host64;
+} native_first_input_t;
+typedef struct runtime_native_frame {
+    uint64_t host_context; /* AMD64 CONTEXT; its RSP is the call32 HOST stack. */
+    uint64_t host_wow64[4]; /* R12..R15 at native entry, before the C prolog. */
+    uint64_t guest_storage;
+    uint64_t exception;    /* runtime_memory_exception_t input, or zero. */
+    uint64_t probe;        /* native_probe_t during one private actual access. */
+    uint64_t replay_start, replay_exception;
+    uint64_t cpu_output;   /* runtime_cpu_state_t, written by native NX. */
+    uint64_t host_env32, sample_env32, sample_env64;
+    native_fields64_t host_env64;
+    uint32_t install_status;
+    uint64_t call_scope, log_file; /* Borrowed from this actual HOST frame/thread. */
+    uint32_t log_tid;
+} runtime_native_frame_t;
+typedef struct runtime_native_config {
+    uint64_t tls_index_address; /* Windows-owned PE32 module static TLS index. */
+    uint32_t frame_pointer_offset; /* uint64_t frame address within the TLS block. */
+    uint32_t compatibility_cs;
+    uint64_t capture_context, continue_context, raise_exception, query_memory;
+    uint64_t locate_xstate, get_xstate_mask, region_table_address, region_readers_address;
+    uint64_t initialize_context, locate_legacy, set_xstate_mask, xstate_mask;
+    uint32_t context_flags;
+    uint32_t page_size;
+    uint64_t add_veh, remove_veh, acquire_srw, release_srw;
+    uint64_t chkstk;
+    uint64_t c_specific_handler;
+    uint32_t input_offset, cpu_offset, sample32_offset, sample64_offset, first_offset;
+    uint32_t compatibility_ss, compatibility_fs;
+    uint64_t create_user_stack, set_wow64_context, get_dll_handle, get_procedure;
+    uint64_t first_entry32, fault_file;
+    uint64_t copy_context;
+    uint32_t context_size;
+    uint64_t unicode_to_multibyte, multibyte_to_unicode; /* fixed-profile ACP conversions */
+    uint64_t query_performance_counter;
+} runtime_native_config_t;
+/* Win64 ABI; synchronously call C32 using the current real frame's HOST stack
+ * and environment, then return to the original native calling frame. */
+uint64_t context_native_call32(uint32_t function, const void *arguments, uint32_t stack_bytes);
+runtime_native_frame_t *context_native_current_frame(void);
+const runtime_native_config_t *context_native_configuration(void);
+uint32_t context_native_configure(const runtime_native_config_t *config);
+/* Native ABI; current actual caller, outside VEH/no caller-held backend lock.
+ * Maintains the sole native VEH registration under its own leaf lock, preserves
+ * both TEB errors, and returns actual Add/Remove success for caller fatal handling. */
+bool context_native_veh_rehead(void);
+struct _CONTEXT;
+/* Current caller owns context_size bytes; failure returns the original NTSTATUS.
+ * Initialized groups cover installation and thread Get/Set; installation narrows them. */
+uint32_t context_native_context_init(void *storage, struct _CONTEXT **context);
+/* Native ABI, caller-owned system layout and CPU; no Uc access or hardware install.
+ * Import merges valid source groups and preserves groups absent from the source. */
+void context_native_state_export(const runtime_cpu_state_t *cpu, struct _CONTEXT *context);
+void context_native_state_import(runtime_cpu_state_t *cpu, const struct _CONTEXT *context);
+#endif

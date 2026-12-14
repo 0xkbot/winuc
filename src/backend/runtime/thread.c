@@ -20,26 +20,44 @@ static __declspec(thread) runtime_nx_input_t nx_input;
 runtime_nx_input_t *runtime_input(void) { return &nx_input; }
 
 
-uint8_t *runtime_replay_pages(gaddr_t target)
+gaddr_t runtime_replay_pages(gaddr_t target)
 {
-    size_t size = 2 * g_page_size;
-    uint8_t *pages = NULL;
+    uint64_t size = 2 * g_page_size;
+    gaddr_t pages = 0;
     if (target == 0) {
-        pages = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        pages = (uintptr_t)VirtualAlloc(NULL, (SIZE_T)size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        if (pages == 0)
+            common_failure_fatal(&(common_failure_t){.operation = "VirtualAlloc", .status = GetLastError(),
+                .reason = "replay_slot"});
     } else {
-        const intptr_t step = 0x10000, limit = 0x7FF00000;
+        const uint64_t step = 0x10000, limit = 0x7FF00000;
         gaddr_t base = target & ~(gaddr_t)(step - 1);
-        for (intptr_t offset = step; pages == NULL && offset < limit; offset += step) {
-            pages = VirtualAlloc((void *)(base - (gaddr_t)offset), size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
-            if (pages == NULL)
-                pages = VirtualAlloc((void *)(base + (gaddr_t)offset), size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        NTSTATUS status = 0;
+        for (uint64_t offset = step; pages == 0 && offset < limit; offset += step) {
+            gaddr_t request = base - offset;
+            uint64_t length = size;
+            status = common_allocate_guest(&request, &length, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+            if (status == 0) {
+                pages = request;
+                break;
+            }
+            request = base + offset;
+            length = size;
+            status = common_allocate_guest(&request, &length, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+            if (status == 0)
+                pages = request;
         }
+        if (pages == 0)
+            common_failure_fatal(&(common_failure_t){.operation = "NtAllocateVirtualMemory",
+                .status = (uint32_t)status, .reason = "replay_slot"});
     }
-    if (pages == NULL)
-        common_failure_fatal(&(common_failure_t){.operation = "VirtualAlloc", .status = GetLastError(), .reason = "replay_slot"});
-    DWORD old = 0;
-    if (!VirtualProtect(pages + g_page_size, g_page_size, PAGE_READWRITE, &old))
-        common_failure_fatal(&(common_failure_t){.operation = "VirtualProtect", .status = GetLastError(), .reason = "replay_slot"});
+    gaddr_t edge = pages + g_page_size;
+    uint64_t length = g_page_size;
+    ULONG old = 0;
+    NTSTATUS status = common_protect_guest(&edge, &length, PAGE_READWRITE, &old);
+    if (status != 0)
+        common_failure_fatal(&(common_failure_t){.operation = "NtProtectVirtualMemory",
+            .status = (uint32_t)status, .reason = "replay_slot"});
     return pages;
 }
 
@@ -108,10 +126,16 @@ static void reclaim_threads(void)
         if (thread->root != NULL) {
             uc_close(thread->root->uc);
             RtlFreeUserStack(thread->host_stack.StackAllocationBase);
+            if (thread->host_native_allocation != 0)
+                context_native_stack_free(thread->host_native_allocation);
         }
         if (thread->nx_input != NULL) {
-            if (!VirtualFree(thread->identity.replay_slot, 0, MEM_RELEASE))
-                common_failure_fatal(&(common_failure_t){.operation = "VirtualFree", .status = GetLastError(), .reason = "replay_slot"});
+            gaddr_t replay = thread->identity.replay_slot;
+            uint64_t length = 0;
+            NTSTATUS status = common_free_guest(&replay, &length, MEM_RELEASE);
+            if (status != 0)
+                common_failure_fatal(&(common_failure_t){.operation = "NtFreeVirtualMemory",
+                    .status = (uint32_t)status, .reason = "replay_slot"});
             call_state_destroy(thread->calls);
             CloseHandle(thread->identity.trace_file);
         }
@@ -136,17 +160,17 @@ static runtime_thread_t *identity_create(HANDLE handle)
 }
 
 /* threads_lock held; registration merges object identity even if it has ended. */
-static runtime_thread_t *find_identity(HANDLE handle)
+static runtime_thread_t *find_identity(uint64_t handle)
 {
     for (runtime_thread_t *thread = resource_threads; thread != NULL; thread = thread->next)
-        if (common_same_object(handle, thread->identity.handle))
+        if (common_same_object64(handle, (uint64_t)(intptr_t)thread->identity.handle))
             return thread;
     return NULL;
 }
 
 static runtime_thread_t *register_identity(runtime_thread_t *created)
 {
-    runtime_thread_t *thread = find_identity(created->identity.handle);
+    runtime_thread_t *thread = find_identity((uint64_t)(intptr_t)created->identity.handle);
     if (thread == NULL) {
         thread = created;
         thread->next = resource_threads;
@@ -168,10 +192,10 @@ static void register_sample(runtime_thread_t *thread)
     }
 }
 
-void runtime_thread_created(HANDLE handle)
+void runtime_thread_created(uint64_t handle)
 {
     common_errors_t saved = common_errors_save();
-    runtime_thread_t *created = identity_create(handle);
+    runtime_thread_t *created = identity_create((HANDLE)(uintptr_t)handle);
     AcquireSRWLockExclusive(&threads_lock);
     runtime_thread_t *thread = register_identity(created);
     register_sample(thread);
@@ -201,6 +225,9 @@ static runtime_thread_t *thread_resources(runtime_nx_input_t *input)
         thread->calls = call_state_create();
         thread->nx_input = runtime_input();
         if (input == NULL) {
+#if !defined(_WIN64)
+            context_native_fields_read(&thread->nx_input->sample64);
+#endif
             context_fields_read(&thread->nx_input->sample);
             thread->nx_input->sample.last_error = saved.last_error;
             thread->nx_input->sample.last_status = saved.last_status;
@@ -291,7 +318,7 @@ void runtime_threads_resume(runtime_instance_t *win)
     common_errors_restore(saved);
 }
 
-uc_engine *runtime_thread_cpu(void *handle)
+uc_engine *runtime_thread_cpu(uint64_t handle)
 {
     common_errors_t saved = common_errors_save();
     AcquireSRWLockExclusive(&threads_lock);

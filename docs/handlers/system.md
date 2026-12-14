@@ -36,3 +36,16 @@ typedef struct system_platform {
 ```
 
 SystemKernelDebuggerInformation 的固定事实见 [process 反调试](process.md#反调试)，输出布局与 NT 返回码由本模块处理。
+
+## WoW64 原生入口
+
+WoW64 native64 查询沿相同画像生成算法，Windows 输出结构按 AMD64 ABI 编译；拓扑算法由两种位数共用的私有实现定义。system_init 同时读取真实 native64 基本系统信息中的地址空间边界，保存在本模块进程期只读元数据；native64 handler 不使用32位承载进程的地址上限。
+
+```c
+typedef struct system_native_metadata {
+    uint64_t minimum_address, maximum_address;
+    uint32_t page_size, allocation_granularity;
+} system_native_metadata_t;
+extern system_native_metadata_t system_native_metadata;
+```
+仅PE32 owner定义，system_init通过真实 native NtQuerySystemInformation 取得地址范围，页大小和分配粒度来自common；C64 handler进程期只读借用。

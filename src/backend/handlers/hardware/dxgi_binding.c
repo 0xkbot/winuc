@@ -2,10 +2,10 @@
 #include "dxgi.h"
 enum { DXGI_GET_DESC, DXGI_GET_DESC1, DXGI_GET_DESC2, DXGI_GET_DESC3, DXGI_BINDING_COUNT };
 static api_binding_t dxgi_bindings[DXGI_BINDING_COUNT] = {
-    {"IDXGIAdapter::GetDesc", (gaddr_t)dxgi_hook_get_desc, 0},
-    {"IDXGIAdapter1::GetDesc1", (gaddr_t)dxgi_hook_get_desc1, 0},
-    {"IDXGIAdapter2::GetDesc2", (gaddr_t)dxgi_hook_get_desc2, 0},
-    {"IDXGIAdapter4::GetDesc3", (gaddr_t)dxgi_hook_get_desc3, 0},
+    {"IDXGIAdapter::GetDesc", (uintptr_t)dxgi_hook_get_desc, 0},
+    {"IDXGIAdapter1::GetDesc1", (uintptr_t)dxgi_hook_get_desc1, 0},
+    {"IDXGIAdapter2::GetDesc2", (uintptr_t)dxgi_hook_get_desc2, 0},
+    {"IDXGIAdapter4::GetDesc3", (uintptr_t)dxgi_hook_get_desc3, 0},
 };
 void dxgi_register_methods(void) { api_register_methods(dxgi_bindings, DXGI_BINDING_COUNT); }
 static bool unbound(void)

@@ -76,6 +76,15 @@ bool hardware_device_instance(const GUID *class_id, hardware_value_t *value);
 /* false 为表外且不写输出；true 包括不足缓冲/部分交付，status/bytes 是实际结果。 */
 bool hardware_device_output(ULONG control, const void *input, void *output, ULONG capacity,
                             NTSTATUS *status, ULONG_PTR *bytes);
+#if defined(_WIN64)
+/* Same source, native AMD64 ABI inside the PE32 image. Directory data is the
+ * same image-lifetime borrow; outputs remain owned by the current real frame. */
+const hardware_registry_directory_t *hardware_registry_find64(const wchar_t *path);
+bool hardware_registry_value64(const hardware_registry_directory_t *directory,
+                              const wchar_t *name, hardware_value_t *value);
+bool hardware_device_output64(ULONG control, const void *input, void *output, ULONG capacity,
+                             NTSTATUS *status, ULONG_PTR *bytes);
+#endif
 /* out 为 NULL 时只返回所需字节数；非 NULL 时调用方已按返回长度提供存储。ex=false 不使用 relation。 */
 size_t hardware_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, BYTE *out);
 bool hardware_relation_known(LOGICAL_PROCESSOR_RELATIONSHIP relation);

@@ -197,7 +197,8 @@ NTSTATUS registry_nt_query_value_key(const api_binding_t *b, HANDLE key, PUNICOD
     ULONG offset = header;
     if (info_class == 1 || info_class == 3)
         offset = (header + name->Length + (info_class == 3 ? 7 : 3)) & ~(info_class == 3 ? 7u : 3u);
-    *returned = offset + value.length;
+    ULONG required = offset + value.length;
+    *returned = required;
     if (length < header)
         return (NTSTATUS)0xC0000023L;
     ULONG *fields = output;
@@ -217,13 +218,14 @@ NTSTATUS registry_nt_query_value_key(const api_binding_t *b, HANDLE key, PUNICOD
         if (length >= header + name->Length)
             memcpy((BYTE *)output + header, name->Buffer, name->Length);
     }
-    NTSTATUS result = length < *returned ? (NTSTATUS)0x80000005L : 0;
+    NTSTATUS result = length < required ? (NTSTATUS)0x80000005L : 0;
     if (!result)
         memcpy((BYTE *)output + offset, value.bytes, value.length);
-    call_log_result("%s 画像注册表：长度=%lu，返回=0x%lx", b->name, *returned, (ULONG)result);
+    call_log_result("%s 画像注册表：长度=%lu，返回=0x%lx", b->name, required, (ULONG)result);
     return result;
 
 original:
     return API_ORIGINAL(b, NTSTATUS(NTAPI *)(HANDLE, PUNICODE_STRING, ULONG, PVOID, ULONG, PULONG))(
         key, name, info_class, output, length, returned);
 }
+

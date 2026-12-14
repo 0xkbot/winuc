@@ -3,18 +3,87 @@
 #include "backend/memory/region.h"
 #include "backend/memory/memory.h"
 #include "backend/handlers/h_time.h"
+#include "syscall.h"
 #include <string.h>
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Weverything"
 #include "uc_priv.h"
 #include "unicorn/x86.h"
 #pragma clang diagnostic pop
+#if defined(_WIN64)
+#define CONTEXT_AMD64_COPY memcpy
+#include "context_amd64_int.h"
+#undef CONTEXT_AMD64_COPY
+#endif
 
 static void state_from_context(runtime_cpu_state_t *state, const CONTEXT *context);
-static void state_to_context(const runtime_cpu_state_t *state, CONTEXT *context);
+void context_state_export(const runtime_cpu_state_t *state, CONTEXT *context);
 
 static PVOID runtime_veh_handle;
 static SRWLOCK runtime_veh_lock = SRWLOCK_INIT;
+
+#if !defined(_WIN64)
+void context_native_syscall_return(void);
+#endif
+
+gaddr_t context_syscall_return(bool code64)
+{
+#if defined(_WIN64)
+    (void)code64;
+    return (gaddr_t)(uintptr_t)syscall_gate_return;
+#else
+    return code64 ? (gaddr_t)(uintptr_t)context_native_syscall_return
+                  : (gaddr_t)(uintptr_t)syscall_gate_return;
+#endif
+}
+
+#if !defined(_WIN64)
+typedef struct native_identity {
+    uint64_t teb;
+    uint16_t cs, ss;
+} native_identity_t;
+void context_native_identity(native_identity_t *identity);
+typedef struct native_hidden_output {
+    uint32_t gpr, xmm, ymmh, avx;
+    uint16_t cs64, cs32;
+} native_hidden_output_t;
+void context_native_hidden(const native_hidden_output_t *output);
+#endif
+
+static runtime_cpu_segment_t platform_segment(uint16_t selector, uint64_t base)
+{
+    uint32_t attributes = 0, limit = 0;
+    if ((selector & ~3u) != 0) {
+        __asm__ volatile("lar %w2,%0\n\tlsl %w2,%1"
+            : "=r"(attributes), "=r"(limit) : "r"(selector) : "cc");
+    }
+    return (runtime_cpu_segment_t){.selector = selector, .base = base,
+        .limit = limit, .flags = attributes};
+}
+
+void runtime_x86_platform(runtime_x86_platform_t *out)
+{
+    uint16_t es = 0, cs = 0, ss = 0, ds = 0, fs = 0, gs = 0;
+    __asm__ volatile("mov %%es,%0\n\tmov %%cs,%1\n\tmov %%ss,%2\n\tmov %%ds,%3\n\tmov %%fs,%4\n\tmov %%gs,%5"
+        : "=m"(es), "=m"(cs), "=m"(ss), "=m"(ds), "=m"(fs), "=m"(gs));
+    *out = (runtime_x86_platform_t){0};
+#if defined(_WIN64)
+    out->teb64 = (uint64_t)(uintptr_t)NtCurrentTeb();
+    out->code64 = platform_segment(cs, 0);
+#else
+    native_identity_t native = {0};
+    context_native_identity(&native);
+    out->teb32 = (uint64_t)(uintptr_t)NtCurrentTeb();
+    out->teb64 = native.teb;
+    out->code64 = platform_segment(native.cs, 0);
+#endif
+    out->segment[0] = platform_segment(es, 0);
+    out->segment[1] = platform_segment(cs, 0);
+    out->segment[2] = platform_segment(ss, 0);
+    out->segment[3] = platform_segment(ds, 0);
+    out->segment[4] = platform_segment(fs, out->teb32);
+    out->segment[5] = platform_segment(gs, out->teb64);
+}
 
 #if defined(_WIN64)
 enum {
@@ -94,8 +163,10 @@ static void stack_cover(runtime_fields_t *view, uintptr_t sp)
     stack_query(sp, &info);
     uintptr_t end = (uintptr_t)info.BaseAddress + info.RegionSize;
     uintptr_t start = (uintptr_t)info.BaseAddress;
+    uintptr_t deallocation = start;
     if (info.State != MEM_FREE) {
-        uintptr_t next = (uintptr_t)info.AllocationBase;
+        deallocation = (uintptr_t)info.AllocationBase;
+        uintptr_t next = deallocation;
         for (;;) {
             stack_query(next, &info);
             next = (uintptr_t)info.BaseAddress + info.RegionSize;
@@ -106,12 +177,13 @@ static void stack_cover(runtime_fields_t *view, uintptr_t sp)
     }
     view->stack_base = end;
     view->stack_limit = start;
-    view->deallocation = start;
+    view->deallocation = deallocation;
 }
 
 void context_enter_guest(runtime_frame_t *frame, const CONTEXT *guest, const EXCEPTION_RECORD *record)
 {
     runtime_thread_t *thread = frame->thread;
+    uc_win_x86_state_get(frame->uc, &thread->nx_input->cpu);
     runtime_fields_t *sample = &thread->nx_input->sample;
     runtime_fields_t installed = *sample;
     uintptr_t stack_base = sample->stack_base;
@@ -175,6 +247,8 @@ static LONG CALLBACK runtime_veh(EXCEPTION_POINTERS *info)
     if (thread != NULL && thread->probe != NULL && record->ExceptionAddress == (PVOID)thread->probe->instruction) {
         runtime_memory_exception_t *out = &thread->probe->exception;
         out->code = record->ExceptionCode;
+        out->flags = record->ExceptionFlags;
+        out->address = (gaddr_t)(uintptr_t)record->ExceptionAddress;
         out->nparams = record->NumberParameters;
         for (DWORD i = 0; i < record->NumberParameters; i++)
             out->information[i] = record->ExceptionInformation[i];
@@ -185,8 +259,8 @@ static LONG CALLBACK runtime_veh(EXCEPTION_POINTERS *info)
 #endif
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    if (thread != NULL && thread->replay_active != NULL) {
-        uintptr_t lo = (uintptr_t)thread->replay_active, hi = lo + 2 * g_page_size;
+    if (thread != NULL && thread->replay_active != 0) {
+        gaddr_t lo = thread->replay_active, hi = lo + 2 * g_page_size;
         uintptr_t address = (uintptr_t)record->ExceptionAddress;
         uintptr_t target = record->NumberParameters > 1 ? (uintptr_t)record->ExceptionInformation[1] : 0;
         if ((address >= lo && address < hi) || (pc >= lo && pc < hi) ||
@@ -216,6 +290,7 @@ void runtime_thread_init(void)
     runtime_veh_handle = AddVectoredExceptionHandler(1, runtime_veh);
     if (runtime_veh_handle == NULL)
         common_failure_fatal(&(common_failure_t){.operation = "AddVectoredExceptionHandler", .status = 0});
+    context_native_init();
 }
 
 void runtime_veh_rehead(void)
@@ -268,6 +343,19 @@ void context_capture_finish(CONTEXT *context, const BYTE *state)
 __declspec(noreturn) void context_public_return(CONTEXT *context)
 {
     runtime_thread_t *thread = runtime_current_thread();
+#if !defined(_WIN64)
+    native_identity_t native = {0};
+    context_native_identity(&native);
+    runtime_cpu_state_t *cpu = &thread->nx_input->cpu;
+    native_hidden_output_t output = {
+        .gpr = (uint32_t)(uintptr_t)(cpu->gpr + 8),
+        .xmm = (uint32_t)(uintptr_t)(cpu->fx + 288),
+        .ymmh = (uint32_t)(uintptr_t)(cpu->ymmh + 128),
+        .avx = (uint32_t)g_context_xstate, .cs64 = native.cs,
+    };
+    __asm__ volatile("mov %%cs,%0" : "=m"(output.cs32));
+    context_native_hidden(&output);
+#endif
     state_from_context(&thread->nx_input->cpu, context);
     context_fields_read(&thread->nx_input->sample);
     restore_host(thread);
@@ -283,10 +371,16 @@ __declspec(noreturn) void context_probe_complete(void)
 typedef struct first_input {
     runtime_nx_input_t *nx;
     INITIAL_TEB stack;
+    gaddr_t host_native_allocation;
+    native_fields64_t host64;
 } first_input_t;
 
 __declspec(noreturn) void context_landing_c(runtime_nx_input_t *input)
 {
+#if !defined(_WIN64)
+    if (input->native_frame != 0)
+        context_native_resume32(input);
+#endif
     runtime_thread_t *thread = runtime_current_thread();
     if (thread == NULL || thread->resume == NULL) {
         first_input_t first = {.nx = input};
@@ -350,20 +444,24 @@ __declspec(noreturn) void context_first_landing(void *argument)
     thread->root = &frame;
     thread->resume = &frame;
     thread->host_stack = first.stack;
+    thread->host_native_allocation = first.host_native_allocation;
     ReleaseSRWLockExclusive(&threads_lock);
     runtime_cpu_enter(&frame);
     uc_engine *uc = frame.uc;
     uc_win_x86_state_set(uc, &first.nx->cpu);
     uint64_t pc = first.nx->cpu.pc;
     uc->win->sample = first.nx->sample;
+#if !defined(_WIN64)
+    uc->win->sample64 = first.nx->sample64;
+#endif
     uc_err error = uc_emu_start(uc, pc, UINT64_MAX, 0, 0);
     call_scope_discard(&frame.calls);
     if (error != UC_ERR_OK)
         common_failure_fatal(&(common_failure_t){.operation = "uc_emu_start", .status = (uint32_t)error, .reason = "thread_root"});
     /* A root normally remains inside Windows calls until its real thread exits. */
-    CONTEXT *guest = common_context_init(__builtin_alloca(g_context_size));
-    context_cpu_export(uc, guest);
-    context_enter_guest(&frame, guest, NULL);
+    runtime_cpu_state_t guest = {0};
+    uc_win_x86_state_get(uc, &guest);
+    context_enter_guest_cpu(&frame, &guest, NULL);
     __builtin_unreachable();
 }
 
@@ -383,31 +481,19 @@ EXCEPTION_DISPOSITION NTAPI context_term_handler(EXCEPTION_RECORD *record, void 
 #endif
 
 /* CPU conversion, synchronous replay and real-address probes. */
-static void host_segments(CONTEXT *c)
-{
-    WORD cs = 0, ss = 0, ds = 0, es = 0, fs = 0, gs = 0;
-    __asm__ volatile("mov %%cs, %0\n\tmov %%ss, %1\n\tmov %%ds, %2\n\tmov %%es, %3\n\tmov %%fs, %4\n\tmov %%gs, %5"
-                     : "=m"(cs), "=m"(ss), "=m"(ds), "=m"(es), "=m"(fs), "=m"(gs));
-    c->SegCs = cs;
-    c->SegSs = ss;
-    c->SegDs = ds;
-    c->SegEs = es;
-    c->SegFs = fs;
-    c->SegGs = gs;
-}
-
-static void state_to_context(const runtime_cpu_state_t *state, CONTEXT *c)
+void context_state_export(const runtime_cpu_state_t *state, CONTEXT *c)
 {
     common_errors_t saved = common_errors_save();
-    host_segments(c);
 #if defined(_WIN64)
     c->ContextFlags = g_context_flags;
-    c->Rip = state->pc;
-    c->EFlags = state->eflags;
-    memcpy(&c->Rax, state->gpr, sizeof(state->gpr)); /* CONTEXT 中 Rax..R15 连续且与 QEMU 寄存器序相同 */
-    memcpy(&c->FltSave, state->fx, sizeof(state->fx));
-    memcpy(&c->MxCsr, state->fx + 24, sizeof(c->MxCsr));
+    context_amd64_export_base(state, c);
 #else
+    c->SegEs = state->segment[0].selector;
+    c->SegCs = state->segment[1].selector;
+    c->SegSs = state->segment[2].selector;
+    c->SegDs = state->segment[3].selector;
+    c->SegFs = state->segment[4].selector;
+    c->SegGs = state->segment[5].selector;
     /* x86 浮点以 FXSAVE 布局为权威，只带 CONTEXT_EXTENDED_REGISTERS 组（docs/common.md#context-访问）。 */
     c->ContextFlags = g_context_flags;
     c->Eip = (DWORD)state->pc;
@@ -436,24 +522,30 @@ static void state_from_context(runtime_cpu_state_t *state, const CONTEXT *c)
 {
     common_errors_t saved = common_errors_save();
     runtime_cpu_state_t s = {0};
+    memcpy(s.segment, state->segment, sizeof(s.segment));
+    runtime_x86_platform_t platform = {0};
+    runtime_x86_platform(&platform);
+    if ((c->ContextFlags & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
+        s.segment[1] = platform_segment(c->SegCs, 0);
+        s.segment[2] = platform_segment(c->SegSs, 0);
+    }
+    if ((c->ContextFlags & CONTEXT_SEGMENTS) == CONTEXT_SEGMENTS) {
+        s.segment[0] = platform_segment(c->SegEs, 0);
+        s.segment[3] = platform_segment(c->SegDs, 0);
+        s.segment[4] = platform_segment(c->SegFs, platform.teb32);
+        s.segment[5] = platform_segment(c->SegGs, platform.teb64);
+    }
+#if !defined(_WIN64)
+    memcpy(s.gpr + 8, state->gpr + 8, 8 * sizeof(s.gpr[0]));
+    memcpy(s.fx + 288, state->fx + 288, 128);
+    memcpy(s.ymmh + 128, state->ymmh + 128, 128);
+#endif
     const uint16_t control = 0x037f;
     const uint32_t mxcsr = 0x1f80;
     memcpy(s.fx, &control, sizeof(control));
     memcpy(s.fx + 24, &mxcsr, sizeof(mxcsr));
 #if defined(_WIN64)
-    if ((c->ContextFlags & CONTEXT_INTEGER) == CONTEXT_INTEGER)
-        memcpy(s.gpr, &c->Rax, sizeof(s.gpr));
-    /* RSP belongs to CONTROL even though it lies inside CONTEXT's contiguous GPR range. */
-    s.gpr[4] = 0;
-    if ((c->ContextFlags & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
-        s.pc = c->Rip;
-        s.eflags = c->EFlags;
-        s.gpr[4] = c->Rsp;
-    }
-    if ((c->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) {
-        memcpy(s.fx, &c->FltSave, sizeof(s.fx));
-        memcpy(s.fx + 24, &c->MxCsr, sizeof(c->MxCsr));
-    }
+    context_amd64_import_base(&s, c);
 #else
     if ((c->ContextFlags & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
         s.gpr[0] = c->Eax;
@@ -470,7 +562,7 @@ static void state_from_context(runtime_cpu_state_t *state, const CONTEXT *c)
         s.gpr[5] = c->Ebp;
     }
     if ((c->ContextFlags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS)
-        memcpy(s.fx, c->ExtendedRegisters, sizeof(s.fx));
+        memcpy(s.fx, c->ExtendedRegisters, 288); /* XMM8-15 are not part of CONTEXT32. */
 #endif
     if ((g_context_xstate & XSTATE_MASK_AVX) != 0 &&
         (c->ContextFlags & CONTEXT_XSTATE) == CONTEXT_XSTATE) {
@@ -480,7 +572,11 @@ static void state_from_context(runtime_cpu_state_t *state, const CONTEXT *c)
         if ((mask & XSTATE_MASK_AVX) != 0) {
             DWORD length = 0;
             BYTE *avx = LocateXStateFeature((CONTEXT *)c, XSTATE_AVX, &length);
+#if defined(_WIN64)
             memcpy(s.ymmh, avx, length);
+#else
+            memcpy(s.ymmh, avx, 128);
+#endif
         }
     }
     *state = s;
@@ -488,132 +584,28 @@ static void state_from_context(runtime_cpu_state_t *state, const CONTEXT *c)
 }
 
 
-static gaddr_t context_pc(const CONTEXT *c)
-{
-#if defined(_WIN64)
-    return (gaddr_t)c->Rip;
-#else
-    return (gaddr_t)c->Eip;
-#endif
-}
-
-static void context_set_pc(CONTEXT *c, gaddr_t pc)
-{
-#if defined(_WIN64)
-    c->Rip = (DWORD64)pc;
-#else
-    c->Eip = (DWORD)pc;
-#endif
-}
-
-void context_replay(runtime_frame_t *frame, const runtime_cpu_fault_t *fault, EXCEPTION_RECORD *record, CONTEXT *context)
-{
-    runtime_thread_t *t = frame->thread;
-    uint8_t *pages = t->identity.replay_slot;
-    bool temporary = false;
-#if defined(_WIN64)
-    int32_t disp = 0;
-    if (fault->disp_offset != 0) {
-        /* RIP 相对操作数：在目标地址 ±2GB 内取临时两页，使改写后的 disp32 仍可表示。 */
-        common_copy_required(&disp, (const void *)(fault->start + fault->disp_offset), sizeof(disp));
-        common_errors_t saved = common_errors_save();
-        pages = runtime_replay_pages(fault->start + (gaddr_t)(intptr_t)disp);
-        common_errors_restore(saved);
-        temporary = true;
-    }
-#endif
-    uint8_t *edge = pages + g_page_size;
-    runtime_replay_kind_t kind = fault->kind;
-    size_t k = 1;
-    const runtime_nx_input_t *in = t->nx_input;
-    CONTEXT *attempt = common_context_init(__builtin_alloca(g_context_size));
-    for (;;) {
-        uint8_t *copy = edge;
-        switch (kind) {
-        case RUNTIME_REPLAY_INSN:
-            copy = edge - k;
-            common_copy_required(copy, (const void *)fault->start, k);
-#if defined(_WIN64)
-            if (temporary && k >= (size_t)fault->disp_offset + sizeof(disp)) {
-                int32_t moved = (int32_t)((intptr_t)disp + (intptr_t)(fault->start - (gaddr_t)copy));
-                memcpy(copy + fault->disp_offset, &moved, sizeof(moved));
-            }
-#endif
-            break;
-        case RUNTIME_REPLAY_STEP:
-            copy = edge - 1;
-            copy[0] = 0x90; /* nop */
-            break;
-        case RUNTIME_REPLAY_ILLEGAL:
-            copy = edge - 2;
-            copy[0] = 0x0F; /* ud2 */
-            copy[1] = 0x0B;
-            break;
-        }
-        context_cpu_export(frame->uc, attempt);
-        context_set_pc(attempt, (gaddr_t)copy);
-        if (kind == RUNTIME_REPLAY_STEP)
-            attempt->EFlags |= 0x100;
-        t->replay_active = pages;
-        context_enter_guest(frame, attempt, NULL);
-        t->replay_active = NULL;
-
-        const EXCEPTION_RECORD *r = &in->record;
-        bool edge_fetch = r->ExceptionCode == STATUS_ACCESS_VIOLATION && r->NumberParameters >= 2 &&
-                          r->ExceptionInformation[0] == 8 && r->ExceptionInformation[1] == (ULONG_PTR)edge;
-        if (edge_fetch && kind == RUNTIME_REPLAY_INSN && r->ExceptionAddress == (PVOID)copy) {
-            k++; /* 取指不完整：指令尚未执行 */
-            continue;
-        }
-        if (edge_fetch && r->ExceptionAddress == (PVOID)edge) {
-            /* 真机完成：#UD 按画像改投非法指令；其余是 Unicorn 报出了真机不产生的异常。 */
-            if (fault->undefined && kind == RUNTIME_REPLAY_INSN) {
-                kind = RUNTIME_REPLAY_ILLEGAL;
-                continue;
-            }
-            common_failure_fatal(&(common_failure_t){.operation = "runtime_replay", .status = (uint32_t)fault->index,
-                                                     .reason = "emulated_fault_completes_natively",
-                                                     .present = COMMON_FAILURE_PC, .pc = fault->start});
-        }
-        /* 真实异常：ExceptionAddress 与 PC 落在两页内时平移回 guest 地址。 */
-        gaddr_t base = kind == RUNTIME_REPLAY_STEP ? (gaddr_t)edge : (gaddr_t)copy;
-        gaddr_t lo = (gaddr_t)pages, hi = lo + 2 * g_page_size;
-        *record = *r;
-        /* 只取布局寄存器组（与 context_cpu_export 相同）：VEH 现场另带调试组与 CONTEXT_EXCEPTION_* 等状态位，
-         * 原样作为投递现场时本机 WoW64 的 NtRaiseException 失败为 STATUS_INVALID_PARAMETER（runtime_test 7 实测）。 */
-        state_to_context(&in->cpu, context);
-        gaddr_t address = (gaddr_t)record->ExceptionAddress, pc = context_pc(context);
-        if (address >= lo && address < hi)
-            record->ExceptionAddress = (PVOID)(address - base + fault->start);
-        if (pc >= lo && pc < hi)
-            context_set_pc(context, pc - base + fault->start);
-        break;
-    }
-    if (temporary) {
-        common_errors_t saved = common_errors_save();
-        if (!VirtualFree(pages, 0, MEM_RELEASE))
-            common_failure_fatal(&(common_failure_t){.operation = "VirtualFree", .status = GetLastError(),
-                                                     .reason = "replay_slot"});
-        common_errors_restore(saved);
-    }
-}
-
-
 bool runtime_probe(gaddr_t address, bool write, runtime_memory_exception_t *out)
 {
     runtime_thread_t *t = runtime_current_thread();
     runtime_frame_t *frame = t->active;
+#if !defined(_WIN64)
+    runtime_cpu_state_t state = {0};
+    uc_win_x86_state_get(frame->uc, &state);
+    if ((state.segment[1].flags & (1u << 21)) != 0)
+        return context_native_permission_probe(&state, address, write, out);
+#endif
     CONTEXT *guest = common_context_init(__builtin_alloca(g_context_size));
     runtime_probe_t probe = {0};
     probe.address = (uintptr_t)address;
     probe.write = write;
     probe.exception.code = STATUS_PENDING;
     probe.instruction = write ? context_probe_write_insn : context_probe_read_insn;
-    context_cpu_export(frame->uc, guest);
 #if defined(_WIN64)
+    context_cpu_export(frame->uc, guest);
     guest->Rip = (DWORD64)context_probe_routine;
     guest->Rcx = (DWORD64)&probe;
 #else
+    context_state_export(&state, guest);
     guest->Eip = (DWORD)context_probe_routine;
     guest->Ecx = (DWORD)&probe;
 #endif
@@ -640,21 +632,25 @@ static const uint8_t *atomic_instruction(unsigned size)
     __builtin_unreachable(); /* 由emu给出本架构实际指令宽度。 */
 }
 
-bool runtime_atomic_cmpxchg_probe(uintptr_t address, unsigned size,
+bool runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
     const runtime_atomic_value_t *compare, const runtime_atomic_value_t *value,
     runtime_atomic_value_t *observed, runtime_memory_fault_t *fault)
 {
     runtime_thread_t *thread = runtime_current_thread();
     runtime_frame_t *frame = thread->active;
+#if !defined(_WIN64)
+    runtime_cpu_state_t state = {0};
+    uc_win_x86_state_get(frame->uc, &state);
+    if ((state.segment[1].flags & (1u << 21)) != 0)
+        return context_native_atomic_probe(&state, address, size, compare, value, observed, fault);
+#endif
     CONTEXT *guest = common_context_init(__builtin_alloca(g_context_size));
     runtime_probe_t probe = {0};
     probe.address = address;
     probe.write = true;
     probe.instruction = atomic_instruction(size);
-    context_cpu_export(frame->uc, guest);
-    /* 本次探测不退休guest指令，不能消费其TF。CPU中的原TF不变。 */
-    guest->EFlags &= ~0x100u;
 #if defined(_WIN64)
+    context_cpu_export(frame->uc, guest);
     guest->Rip = (DWORD64)probe.instruction;
     guest->Rdi = address;
     guest->Rsi = (DWORD64)observed;
@@ -663,6 +659,7 @@ bool runtime_atomic_cmpxchg_probe(uintptr_t address, unsigned size,
     guest->Rbx = value->lo;
     guest->Rcx = size == 16 ? value->hi : 0;
 #else
+    context_state_export(&state, guest);
     guest->Eip = (DWORD)(uintptr_t)probe.instruction;
     guest->Edi = (DWORD)address;
     guest->Esi = (DWORD)(uintptr_t)observed;
@@ -671,6 +668,8 @@ bool runtime_atomic_cmpxchg_probe(uintptr_t address, unsigned size,
     guest->Ebx = (DWORD)value->lo;
     guest->Ecx = (DWORD)(value->lo >> 32);
 #endif
+    /* 本次探测不退休guest指令，不能消费其TF。CPU中的原TF不变。 */
+    guest->EFlags &= ~0x100u;
     thread->probe = &probe;
     context_enter_guest(frame, guest, NULL);
     thread->probe = NULL;
@@ -720,17 +719,35 @@ static const teb_field_t teb_fields[] = {
     {TEB_GUARANTEED, sizeof(ULONG), offsetof(runtime_fields_t, guaranteed_stack_bytes)},
 };
 
-bool runtime_teb_page(uintptr_t page)
+#if !defined(_WIN64)
+static const teb_field_t teb_fields64[] = {
+    {0x8, 8, offsetof(native_fields64_t, stack_base)},
+    {0x10, 8, offsetof(native_fields64_t, stack_limit)},
+    {0x68, 4, offsetof(native_fields64_t, last_error)},
+    {0x1250, 4, offsetof(native_fields64_t, last_status)},
+    {0x1478, 8, offsetof(native_fields64_t, deallocation)},
+    {0x1748, 4, offsetof(native_fields64_t, guaranteed_stack_bytes)},
+};
+#endif
+
+bool runtime_teb_page(gaddr_t page)
 {
     uintptr_t teb = (uintptr_t)NtCurrentTeb();
     for (size_t i = 0; i < sizeof(teb_fields) / sizeof(teb_fields[0]); i++)
         if (((teb + teb_fields[i].offset) & ~(uintptr_t)0xFFF) == page)
             return true;
+#if !defined(_WIN64)
+    runtime_x86_platform_t platform = {0};
+    runtime_x86_platform(&platform);
+    for (size_t i = 0; i < sizeof(teb_fields64) / sizeof(teb_fields64[0]); i++)
+        if (((platform.teb64 + teb_fields64[i].offset) & ~UINT64_C(0xFFF)) == page)
+            return true;
+#endif
     return false;
 }
 
 /* 本线程 TEB 中 address 处的字节：落在环境字段内时返回 sample 中对应字节的地址，否则返回真实地址。 */
-static BYTE *teb_byte(uintptr_t address)
+static BYTE *teb_byte(gaddr_t address, const runtime_x86_platform_t *platform)
 {
     uintptr_t teb = (uintptr_t)NtCurrentTeb();
     runtime_thread_t *t = runtime_current_thread();
@@ -739,34 +756,52 @@ static BYTE *teb_byte(uintptr_t address)
         if (address >= field && address < field + teb_fields[i].size)
             return (BYTE *)&t->nx_input->sample + teb_fields[i].sample_offset + (address - field);
     }
-    return (BYTE *)address;
+#if !defined(_WIN64)
+    for (size_t i = 0; i < sizeof(teb_fields64) / sizeof(teb_fields64[0]); i++) {
+        gaddr_t field = platform->teb64 + teb_fields64[i].offset;
+        if (address >= field && address < field + teb_fields64[i].size)
+            return (BYTE *)&t->nx_input->sample64 + teb_fields64[i].sample_offset + (size_t)(address - field);
+    }
+#else
+    (void)platform;
+#endif
+    return (BYTE *)(uintptr_t)address;
 }
 
 uint64_t runtime_redirect_read(uint64_t address, unsigned size)
 {
     if ((address & ~(uint64_t)0xFFF) == TIME_SHARED_PAGE)
         return time_shared_read(address - TIME_SHARED_PAGE, size); /* guest 读 KUSER_SHARED_DATA 的唯一入口 */
+    runtime_x86_platform_t platform = {0};
+#if !defined(_WIN64)
+    runtime_x86_platform(&platform);
+#endif
     uint64_t value = 0;
     for (unsigned i = 0; i < size; i++)
-        value |= (uint64_t)*teb_byte((uintptr_t)address + i) << (8 * i);
+        value |= (uint64_t)*teb_byte(address + i, &platform) << (8 * i);
     return value;
 }
 
 void runtime_redirect_write(uint64_t address, unsigned size, uint64_t value)
 {
+    runtime_x86_platform_t platform = {0};
+#if !defined(_WIN64)
+    runtime_x86_platform(&platform);
+#endif
     for (unsigned i = 0; i < size; i++)
-        *teb_byte((uintptr_t)address + i) = (BYTE)(value >> (8 * i));
+        *teb_byte(address + i, &platform) = (BYTE)(value >> (8 * i));
 }
 
 void context_cpu_export(uc_engine *uc, CONTEXT *context)
 {
     runtime_cpu_state_t state = {0};
     uc_win_x86_state_get(uc, &state);
-    state_to_context(&state, context);
+    context_state_export(&state, context);
 }
 void context_cpu_import(uc_engine *uc, const CONTEXT *context)
 {
     runtime_cpu_state_t state = {0};
+    uc_win_x86_state_get(uc, &state);
     state_from_context(&state, context);
     uc_win_x86_state_set(uc, &state);
 }

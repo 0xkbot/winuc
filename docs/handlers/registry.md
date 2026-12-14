@@ -39,3 +39,16 @@ LSTATUS registry_enum_value_a(const api_binding_t *b, HKEY key, DWORD index, LPS
 NTSTATUS registry_nt_query_value_key(const api_binding_t *b, HANDLE key, PUNICODE_STRING name, ULONG info_class,
                                      PVOID output, ULONG length, PULONG returned);
 ```
+
+## WoW64 原生入口
+
+WoW64 native64 NtQueryValueKey 在真实 AMD64 帧读取 UNICODE_STRING，调用同源编译的目录和值生成算法，并生成原生输出及干预日志。路径定位使用完整句柄的真实 native NtQueryKey(KeyNameInformation)，只读取请求路径，不读取真实值或分类，不缓存键身份；未命中目录调用准确的原 NT 入口。
+
+```c
+/* AMD64 ABI；目录是唯一只读目录的借用地址，未命中返回 NULL。 */
+const hardware_registry_directory_t *hardware_registry_find64(const wchar_t *path);
+bool hardware_registry_value64(const hardware_registry_directory_t *directory,
+    const wchar_t *name, hardware_value_t *value);
+```
+
+NtQueryKey 的长度协商和实际路径缓冲、按 UNICODE_STRING.Length 复制的值名及零初始化的 hardware_value_t 均归当前原生帧；计数字符串在本帧补终止 NUL，返回或 Windows 展开时结束存储寿命。目录和值生成没有 C32 包或辅助往返。普通参数仍按原执行路径直接访问，不增加预检；内部真实查询失败沿 common 失败边界处理，内部调用保护两个 TEB 的错误值。KEY_NAME_INFORMATION.Name 与 UNICODE_STRING.Length 的计数语义见 [KEY_NAME_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_key_name_information) 和 [UNICODE_STRING](https://learn.microsoft.com/en-us/windows/win32/api/ntdef/ns-ntdef-_unicode_string)。

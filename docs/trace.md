@@ -22,7 +22,7 @@ CreateFileW 使用 `GENERIC_WRITE`、`FILE_SHARE_READ`、`CREATE_ALWAYS`、`FILE
 
 日志参考 [x64dbg 参数视图](https://github.com/x64dbg/x64dbg/blob/development/src/gui/Src/Gui/CPUArgumentWidget.h)和[值格式化](https://help.x64dbg.com/en/latest/introduction/Formatting.html)，直接打印 `函数名(参数内容, ...)`。普通参数不带名称和类型，结构体保留成员名。有已知内容布局的指针只打印展开内容；void 指针、不完整类型目标及函数指针打印 `0x` 十六进制地址。类型和布局只用于内部解码。
 
-Windows SDK 头文件经 Clang 批量生成日志签名及内容布局，覆盖已声明且 ABI 可解码的 API。构建期按目标位数（x64 / x86）各生成一次：CMake 调用[签名生成器](#签名生成器)，以 `UC_WIN_LIBCLANG` 指定的 libclang 解析本机 Windows SDK 头文件，输出对应位数的签名表源文件，并参与后端编译。libclang 默认路径为仓库 `build/llvm/bin/libclang.dll`；`scripts/build.ps1 -LLVMDir` 同时选择编译器与此库。
+Windows SDK 头文件经 Clang 批量生成日志签名及内容布局，覆盖已声明且 ABI 可解码的 API。每个后端构建同时生成并编入 x86 与 x64 两套只读表；运行时按实际调用 ABI 选择，不按后端指针宽度解释样本参数。CMake 调用[签名生成器](#签名生成器)，以 `UC_WIN_LIBCLANG` 指定的 libclang 解析本机 Windows SDK 头文件。libclang 默认路径为仓库 `build/llvm/bin/libclang.dll`；`scripts/build.ps1 -LLVMDir` 同时选择编译器与此库。
 
 生成结果不入库。生成表在进程期内长期只读，参数按声明顺序关联 ABI 宽度和内容布局图；结构体成员名用于内容展示。
 
@@ -60,11 +60,12 @@ typedef struct api_signature {
     unsigned count;
     const api_value_type_t *const *args; // count 个只读根布局指针，按声明顺序借用至进程结束
     const api_value_type_t *ret;         // 返回值根布局；void 返回为 NULL，不打印结果行
+    unsigned pointer_size;              // 生成表所属 ABI 的指针宽度，4 或 8；参数与返回日志读取
 } api_signature_t;
 
 // 返回生成表的只读借用，进程期有效；未收录返回 NULL，不输出该次 API 日志。
 // 生成表按 name 字节序排序，二分查找；无锁、不分配，任意线程可调用。定义在 trace_log.c，表本身在生成源文件中。
-const api_signature_t *sigdb_find(const char *name);
+const api_signature_t *sigdb_find(const char *name, bool code64);
 ```
 
 ### 签名生成器
@@ -213,6 +214,10 @@ sequenceDiagram
 
 干预日志独立于 SDK 签名和 g_log_calls，在动作实际完成时同步写入；g_log_calls 只控制 API 调用参数行与结果行。g_log_calls 关闭时没有待返回记录，`call_log_result` 只调用 trace_vlog 写入。
 
+原生 AMD64 干预日志通过 `call_log_result64` 在本次真实 handler 完成处报告。它与 HOST 日志借用同一线程 tid、日志句柄和唯一结果记录，不另开文件、登记身份或创建队列。原生调用先读取一次真实 QPC 前缀；复用 HOST 的小型 UTF-8 格式化算法，以本地 `va_copy` 分别计长和填充本次帧动态栈缓冲，输出完整行且不截断。格式和 `%s` 名称属于调用方稳定静态数据，标量属于本次帧，计长和填充期间不刷新 QPC。栈缓冲由本次真实 AMD64 帧持有，正常返回或 Windows 展开时失效；普通 HOST 参数日志继续使用既有私有堆。
+
+原生格式化不使用 PE32 私有堆或 NTDLL CRT；`va_list` 不跨架构传递。真实栈探测和展开使用所属原生帧的系统机制，不加长度预检或备用分配器。资源生命周期依据 [栈分配](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/alloca)。
+
 ## 写入接口
 
 以下声明是引擎内部接口，生命周期与 [runtime](runtime.md) 的线程登记、终止回收相接：
@@ -220,7 +225,7 @@ sequenceDiagram
 ```c
 // trace_init 写一次的 <cwd>\trace 绝对路径（私有堆，NUL 结尾），进程期只读；env 线程登记时借用它拼接日志文件路径。
 extern const wchar_t *g_trace_dir;
-// trace_init 预开的最小故障通道 <cwd>\trace\runtime-fault.log 句柄；只由 trace_runtime_fault 写入，进程期有效。
+// trace_init 预开的最小故障通道 <cwd>\trace\runtime-fault.log 句柄；trace 唯一持有，进程期有效。
 static HANDLE trace_fault_file;
 // guest 执行前一次：取得当前工作目录并建立 <cwd>\trace，预开最小故障通道 <cwd>\trace\runtime-fault.log；
 // 失败时没有记录目的地，直接终止（见职责与输出）。
@@ -233,21 +238,29 @@ void trace_init(void);
 void trace_log(const char *format, ...);
 // 与 trace_log 共用格式化及同步写入，借用 args 至返回；结果标记归 dispatch。
 void trace_vlog(const char *format, va_list args);
+// AMD64 ABI；本线程、无项目锁、非 VEH；tid/file 和 args 只借用至返回。
+// 本地栈行缓冲，经 common 的私有 Native NtWriteFile 同步写同一文件。
+void trace_vlog64(uint32_t tid, uint64_t file, const char *format, va_list args);
 // 必要的最小故障路径：预开 NT IO；借用 common 已形成的完整 UTF-8 单行文本字节及实际长度（含结尾 \n）。
 // 同步写入后结束借用，不生成字段、前缀或换行，不读取 guest，不使用 CRT/通用格式化、堆或项目锁。
 void trace_runtime_fault(const void *bytes, size_t size);
+// 初始化后借用进程期句柄，无分配、无锁、无所有权转移；用于首次原生 AMD64
+// 交接在 HOST32 根建立前发生的实际失败，经真实 NtWriteFile 写同一通道后终止。
+HANDLE trace_runtime_fault_handle(void);
 ```
 
-目录建立、线程日志打开、写入和关闭，分别在实际使用处直接调用 CreateDirectoryW、CreateFileW、WriteFile、CloseHandle，不增加打开、关闭或读写封装，也不做句柄预检。WriteFile 按 DWORD 长度分段，逐段消费实际完成字节。
+目录建立、线程日志打开和关闭由资源所有者直接调用 CreateDirectoryW、CreateFileW、CloseHandle；HOST 写入使用 WriteFile，原生干预行使用 common 的私有 Native NtWriteFile，不增加文件生命周期协议，也不做句柄预检。两种写入按 DWORD 长度分段，逐段消费实际完成字节；原生 IO 的 IOSB 与错误处理属于本次真实帧。
 
 `trace_log` 自身的 WriteFile 失败时，不再调用 `trace_log`；common 生成 `operation=WriteFile` 的固定单行文本，将其交给最小通道后终止（见[致命终止](common.md#致命终止)）。env 的初始化与回收操作，以及 `trace_log`，都在各自内部边界保留 LastError 和 TEB.LastStatusValue，避免污染 guest。
 
 后端自身失败的固定行格式、字段来源和返回或终止动作统一归 [common](common.md#致命终止)。trace_runtime_fault 只借用已生成字节并同步写入预开通道；最小通道 IO 失败直接终止，不递归诊断。参数内容的纯观察读取失败只影响该位置的格式化结果。
 
+原生内部失败复用 common 的固定行格式和私有 Native NtWriteFile/NtTerminateProcess；首次原生 AMD64 根建立前也借用同一故障句柄，此时不能直接以 AMD64 ABI 调用 C32 的 `trace_runtime_fault`。句柄的取得与生命周期仍归 trace，不建立另一个日志通道或句柄所有者。
+
 ## 状态与所有权
 
 SDK 生成签名及共享内容布局是只读元数据，dispatch 借用它们完成本次格式化。参数文本、递归展开链和日志行均是单次调用的局部资源，返回前释放；后端不建立通用 pre/post 参数封送或后台日志线程。跨越一次调用的只有[调用结果记录](#调用结果记录)中的待返回记录，即签名指针、返回 PC、入口 SP 和已报告标记，不保存参数副本。具体干预复用 `trace_log` / `call_log_result`，不为各类动作增加专属事件接口。
 
-每线程日志句柄的打开与关闭见[职责与输出](#职责与输出)，句柄存放于 [runtime 的线程状态](runtime.md#线程状态与交接接口)；trace_log 只借用当前线程已有句柄写入。最小故障通道由 trace_init 预开，进程期有效。不进入后端的辅助线程不登记日志身份、不打开日志文件，也不产生 trace 输出。
+每线程日志句柄的打开与关闭见[职责与输出](#职责与输出)，句柄存放于 [runtime 的线程状态](runtime.md#线程状态与交接接口)；HOST 与原生日志都只借用当前线程已有句柄写入，内部辅助保护两种 TEB 的实际错误值。最小故障通道由 trace_init 预开，进程期有效。不进入后端的辅助线程不登记日志身份、不打开日志文件，也不产生 trace 输出。
 
 干预结果标记的接口与范围归 [dispatch](dispatch.md#干预结果标记)。TLS callback 的日志返回采集由 loader 的同原型调用桩完成，只提供 call_return_t，不采完整 CPU 或安装现场。

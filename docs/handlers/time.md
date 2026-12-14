@@ -22,27 +22,27 @@ uint64_t time_shared_read(uint64_t offset, unsigned size);
 uint64_t time_tsc(void);          // uptime 视图（100ns）× g_hardware_profile.cpu_mhz / 10，画像 3GHz；emu 的 RDTSC / RDTSCP 路径调用（见 runtime 的 emu）
 ```
 
-uptime、FILETIME 墙钟、QPC 换算和成功纯延时的补时算法，只供同文件的时间查询 HOOK、TSC 及共享页实现使用，因此均在 time.c 内定义为 static。uptime 和墙钟使用 100ns 单位，QPC 使用宿主计数单位。补时算法根据本次开始时点和原请求时长，以 CAS 补足尚缺的时长。
+uptime、FILETIME 墙钟、QPC 换算和成功纯延时的补时算法在 `time_view_int.h` 共源编译为承载位数和原生 AMD64 两份本地实现。uptime 和墙钟使用 100ns 单位，QPC 使用宿主计数单位。补时算法根据本次开始时点和原请求时长，以 CAS 补足尚缺的时长。
 
 TSC、QPC 与共享页派生自同一个共享经过时间。TSC 按统一画像 cpu_mhz（3GHz）换算，QPC 按初始化时取得的宿主频率换算，因此 `RDTSC` 与 `QueryPerformanceCounter` 的差值互相换算后得到一致结果。
 
 ```c
-/* time.c 内 static，进程期有效。基准组由 time_init（后端初始化第 6 步）写一次，之后只读。 */
-static LARGE_INTEGER time_qpc_base, time_qpc_frequency; /* 宿主 QPC 基准与频率 */
-static uint64_t time_wall_base;    /* 宿主 FILETIME 墙钟基准（GetSystemTimePreciseAsFileTime），100ns */
-static uint64_t time_uptime_base;  /* 宿主 uptime 基准（KUSER_SHARED_DATA.InterruptTime），100ns */
-/* 共享仅增虚拟偏移，100ns；写：纯延时 HOOK 正常完成时以 CAS 补尚缺时长；读：时间视图计算。 */
-static _Atomic uint64_t time_offset;
-/* 已发布视图的单调下限，100ns；每次视图计算取 max(基准经过时间 + 偏移, 下限) 并以 CAS 推进，
- * 保证各线程读到的时间不回退。读写者：所有时间查询 HOOK、TSC、共享页读取。 */
-static _Atomic uint64_t time_floor;
+/* time 唯一拥有，time_init 在初始化第 6 步写基准一次；进程期有效。 */
+typedef struct time_state {
+    uint64_t qpc_base, qpc_frequency, wall_base, uptime_base;
+    _Alignas(8) _Atomic(uint64_t) offset;
+    _Alignas(8) _Atomic(uint64_t) floor;
+} time_state_t;
+extern time_state_t g_time_state;
 ```
 
-视图经过时间 = max(真实 QPC 经过时间换算的 100ns 数 + `time_offset`, `time_floor`)；uptime 视图 = `time_uptime_base` + 经过时间，墙钟视图 = `time_wall_base` + 经过时间，QPC 视图 = `time_qpc_base` + 经过时间按 `time_qpc_frequency` 换算的计数。
+视图经过时间 = max(真实 QPC 经过时间换算的 100ns 数 + `g_time_state.offset`, `g_time_state.floor`)；uptime 视图 = `g_time_state.uptime_base` + 经过时间，墙钟视图 = `g_time_state.wall_base` + 经过时间，QPC 视图 = `g_time_state.qpc_base` + 经过时间按 `g_time_state.qpc_frequency` 换算的计数。
 
 宿主 QPC 频率不需要另行改写：[QueryPerformanceFrequency](https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancefrequency) 文档写明 “The frequency of the performance counter is fixed at system boot and is consistent across all processors”，QPC 视图按同一频率推进，因此 QueryPerformanceFrequency 及 NtQueryPerformanceCounter 的频率输出不注册改写。
 
-内部 QPC 读取直接调用真实 `QueryPerformanceCounter`（后端原生调用，不经 guest HOOK；本机 x64 与 WoW64 x86 的 kernel32 入口是跳转到 ntdll `RtlQueryPerformanceCounter` 的桩，入口字节 x64 `48 FF 25`、x86 `8B FF 55 8B EC 5D FF 25`）。
+两种执行方式借用同一状态；所有查询、TSC 与共享页读取推进同一 floor，成功的缩短延时推进同一 offset。原子字段固定为 64 位并按 8 字节对齐，不新增同步镜像；对齐约束依据 [InterlockedCompareExchange64](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-interlockedcompareexchange64)。
+
+承载位数的内部 QPC 读取直接调用真实 `QueryPerformanceCounter`（后端原生调用，不经 guest HOOK；本机 x64 与 WoW64 x86 的 kernel32 入口是跳转到 ntdll `RtlQueryPerformanceCounter` 的桩，入口字节 x64 `48 FF 25`、x86 `8B FF 55 8B EC 5D FF 25`）。
 
 视图计算及 GetSystemTime / GetLocalTime 的内部转换在自身边界以 `common_errors_save` / `common_errors_restore` 保留 LastError 与 TEB.LastStatusValue。
 
@@ -154,3 +154,18 @@ guest 对 KUSER_SHARED_DATA（固定地址 `0x7FFE0000`，只读）的读取，�
 TickCount 按宿主 `TickCountMultiplier` 编码，粒度由该乘数决定；GetTickCount HOOK 返回视图的精确毫秒值，两者差值小于一个宿主 TickCount 刻度。
 
 上述字段偏移依据 Windows 11 26300 与 Wine 11.0 x64 / 新 WoW64 x86 对应共享页布局。Wine 11.0 两种位数的 `kernelbase.dll!GetTickCount` / `GetTickCount64` 直接读取 `0x7FFE0320` 起的 TickCount；本模块仍按真实页 `0x4` 处的 TickCountMultiplier 编码，不把该发行使用的 `1 << 24` 固定到后端。TickCount 的解码为 `(TickCount × TickCountMultiplier) >> 24`。宿主页保持原样，原生代码读取真实值；系统计时器按 Windows 调度触发。
+
+## WoW64 原生入口
+
+原生 NtDelayExecution、NtQuerySystemTime、NtQueryPerformanceCounter 和 RtlQueryPerformanceCounter 保留真实同原型 AMD64 调用帧。时间算法直接使用唯一 `g_time_state`，不调用 C32 时间辅助函数。原生配置初始化取得 ntdll 的 `RtlQueryPerformanceCounter` 入口地址并在既有原生配置中唯一保存，原生时间计算与日志只读借用；不复制时间基准。该原生入口在 Windows 11 23H2 ntdll 10.0.22621.4745 与 Wine 11.0 有对应导出，实际调用沿对应系统 ABI。
+
+```c
+/* AMD64 ABI；本线程、无项目锁、非 VEH；内部真实 QPC 读取保留双 TEB 错误值。 */
+uint64_t time_counter64(void);
+uint64_t time_elapsed64(void);
+uint64_t time_wall64(void);
+uint64_t time_qpc64(void);
+void time_delay_completed64(int64_t requested, uint64_t start, int32_t status);
+```
+
+原请求、替代 interval、开始时点均属于本次真实调用帧。interval 按观察读取语义取得：先通过私有 Native NtQueryVirtualMemory 查询覆盖其 8 字节的实际区间；查询失败、未提交、PAGE_GUARD 或 PAGE_NOACCESS 时不读取，保持 guard 供原 NtDelayExecution 消费。允许观察时再执行私有 Native NtReadVirtualMemory；实际读取失败同样将原参数交 NtDelayExecution 处理，不提前以普通解引用改变 API 的错误结果。该页面判断属于既有观察访存语义，不增加普通 API 参数拒绝。正常缩短延时完成后本地补时；查询在实际输出写入后，本地 `call_log_result64` 报告结果。原生内部系统调用保护两种 TEB 的 LastError/LastStatus；没有跨位时间 packet 或单独日志事件。

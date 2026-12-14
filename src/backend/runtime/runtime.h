@@ -24,16 +24,22 @@ typedef struct runtime_atomic_value {
 /* 普通与原子探测的真实异常事实；失败返回后有效，由本承载线程的调用栈拥有。
  * VEH写code、真实参数数与全部有效参数；env消费为本实例唯一故障描述。 */
 typedef struct runtime_memory_exception {
-    uint32_t code, nparams;
-    uintptr_t information[15];
+    uint32_t code, flags, nparams;
+    uint64_t address; /* Actual Windows exception address; guest memory delivery substitutes its instruction PC. */
+    uint64_t information[15];
 } runtime_memory_exception_t;
 typedef struct runtime_memory_fault {
     runtime_memory_exception_t exception;
     uc_err error; /* 实际异常/页状态的无效内存 hook 分类；失败时有效。 */
 } runtime_memory_fault_t;
-void runtime_atomic_cmpxchg_direct(uintptr_t address, unsigned size,
+/* 本承载线程当前TCG帧中的真实GUEST访问；失败不消费输出value。 */
+bool runtime_probe_read(uint64_t address, unsigned size, uint64_t *value,
+    runtime_memory_exception_t *exception);
+bool runtime_probe_write(uint64_t address, unsigned size, uint64_t value,
+    runtime_memory_exception_t *exception);
+void runtime_atomic_cmpxchg_direct(uint64_t address, unsigned size,
     const runtime_atomic_value_t *compare, const runtime_atomic_value_t *value, runtime_atomic_value_t *observed);
-bool runtime_atomic_cmpxchg_probe(uintptr_t address, unsigned size,
+bool runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
     const runtime_atomic_value_t *compare, const runtime_atomic_value_t *value,
     runtime_atomic_value_t *observed, runtime_memory_fault_t *fault);
 
@@ -63,6 +69,12 @@ runtime_access_result_t runtime_access_result(uc_engine *uc, uint64_t address,
     runtime_access_t access, runtime_memory_fault_t *fault);
 /* 仅未被 hook 处理时提交本实例唯一异常并写故障退出；调用方完全退出内层后交 Windows。 */
 void runtime_memory_fault(uc_engine *uc, const runtime_memory_exception_t *exception);
+/* 当前承载线程、已有活动层、无项目锁/VEH；实际高地址访问失败只定义fault，交既有invalid hook与重试边界。
+ * read失败时不消费*value；不在此提交实例故障或改变CPU。 */
+bool runtime_memory_read(uint64_t address, unsigned size, bool fetch,
+    uint64_t *value, runtime_memory_fault_t *fault);
+bool runtime_memory_write(uint64_t address, unsigned size,
+    uint64_t value, runtime_memory_fault_t *fault);
 /* 架构无关 uc.c 读取执行引擎已有 TCG 区域代次；不保存副本，非导出。 */
 unsigned uc_win_tb_flush_count(uc_engine *uc);
 /* CODE/BLOCK 或提交前 MEM callback 的本次 JIT 返回；flush_count 为调用前 UC 原代次，
@@ -86,6 +98,8 @@ typedef enum runtime_syscall_gate {
 /* SYSCALL / SYSENTER 在接管实例上无 hook 处理（seg_helper）：写退出原因 RUNTIME_EXIT_SYSCALL、续行 PC（下一条指令）与门种类，
  * 调用方随后退出内层执行；退出发生在 Unicorn 改写 RCX / R11 之前。公开层与内部线程根相同（docs/runtime.md#事件处理）。 */
 void runtime_syscall_exit(uc_engine *uc, uint64_t next_pc, runtime_syscall_gate_t gate);
+/* 本次实际 guest ABI 的原生门返回入口；runtime初始化后可用，非导出。 */
+uint64_t context_syscall_return(bool code64);
 
 /* 集成补丁 insn_start 附加字与 CPUX86State.win_insn_info 的位布局（docs/exception.md#真机重放）。 */
 #define RUNTIME_INSN_DISP_MASK 0xffu /* x64 RIP 相对 disp32 在指令内的偏移；无为 0 */
@@ -98,18 +112,39 @@ void runtime_syscall_exit(uc_engine *uc, uint64_t next_pc, runtime_syscall_gate_
  * 本承载线程、已有活动执行帧、无项目锁、非 VEH。Windows 用户态不会出现的异常号经致命路径终止。 */
 void runtime_cpu_exception(uc_engine *uc, int index, bool is_int, uint64_t start, uint32_t info);
 
-/* 接管实例 CPU 的整体映像，Unicorn 侧 uc_win_x86_state_get / set 读写，env 据此与 CONTEXT 互转（x87/SSE 取自 Uc）。
- * get 定义整个映像；当前架构没有的寄存器槽置零，系统固定大小的 XSTATE 组件不能借用 HOST 栈字节。
- * gpr 按 QEMU 寄存器序（RAX RCX RDX RBX RSP RBP RSI RDI R8-R15），32 位模式只用前 8 项低 32 位；
- * fx为FXSAVE布局（FCW / FSW / 缩写FTW / FOP / FIP / FDP / MXCSR / ST0-7 / XMM），保留实际指令与数据指针及选择子；
- * ymmh 为 YMM0-15 上 128 位（32 位模式只用前 8 项）。 */
+/* ES/CS/SS/DS/FS/GS 顺序；flags 是 x86 描述符高 DWORD 的架构位，base 为展开后的完整基址。
+ * 借用本次传输，Unicorn CPU 持有权威段缓存；Windows 输入按实际 selector 与平台描述符转换。 */
+typedef struct runtime_cpu_segment {
+    uint64_t base;
+    uint32_t limit, flags;
+    uint16_t selector;
+} runtime_cpu_segment_t;
+
+/* 当前承载线程的平台初态；runtime_x86_platform 从实际 WoW64 环境取得，仅供首次CPU初始化。
+ * 无项目锁、非VEH；所有字段由本次调用写入，调用方拥有存储。 */
+typedef struct runtime_x86_platform {
+    uint64_t teb32, teb64;
+    runtime_cpu_segment_t segment[6];
+    runtime_cpu_segment_t code64;
+} runtime_x86_platform_t;
+void runtime_x86_platform(runtime_x86_platform_t *out);
+/* 完整guest地址的观察读，不需要活动执行帧；失败不消费destination。 */
+bool common_observe_read_guest(void *destination, uint64_t source, size_t size);
+
+/* 接管实例 CPU 的整体映像，uc_win_x86_state_get / set 与 Windows 交接转换使用。
+ * get 定义全部内容；compatibility mode 仍保留完整扩展寄存器，原生部分组按实际覆盖范围合入。
+ * gpr 按 QEMU 顺序（RAX RCX RDX RBX RSP RBP RSI RDI R8-R15）；fx 为 FXSAVE 布局，FIP/FDP
+ * 按当前 CS 的实际执行方式表示；ymmh 为 YMM0-15 上 128 位。CPU 模式由 CS 缓存决定。 */
 typedef struct runtime_cpu_state {
     uint64_t gpr[16];
     uint64_t pc;
     uint32_t eflags;
     uint8_t fx[512];
     uint8_t ymmh[256];
+    runtime_cpu_segment_t segment[6];
 } runtime_cpu_state_t;
+void uc_win_x86_state_get(uc_engine *uc, runtime_cpu_state_t *state);
+void uc_win_x86_state_set(uc_engine *uc, const runtime_cpu_state_t *state);
 
 /* emu 指令路径的 CPUID 与 TSC，由 hardware.c / time.c 实现（docs/handlers/hardware.md#cpuid、time.md#接口）；两模块头含 Windows 头，
  * Unicorn 内部经本头取得原型，不引入 Windows 头。
@@ -156,16 +191,16 @@ uc_err runtime_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *cou
 
 /* ---- 后端模块间接口 ---- */
 
-/* Creation handlers borrow a Windows HANDLE (void *); registration owns its identity copy.
+/* Creation handlers borrow the actual successful Windows HANDLE; registration owns its identity copy.
  * No execution resources are initialized for another thread. No backend lock held. */
-void runtime_thread_created(void *handle);
+void runtime_thread_created(uint64_t handle);
 
 /* 后端维护自身 NX VEH 的链首；当前线程、无项目锁/VEH，保留两个错误值。 */
 void runtime_veh_rehead(void);
 struct _CONTEXT;
 struct call_scope;
 /* 无项目锁/VEH；按真实对象定位并借用实际绑定 Uc，样本负责同步与寿命。 */
-uc_engine *runtime_thread_cpu(void *handle);
+uc_engine *runtime_thread_cpu(uint64_t handle);
 /* 当前线程，无项目锁/VEH；建立本线程资源、复用身份记录，借用到真实线程结束。 */
 struct runtime_thread *runtime_thread_attach(void);
 /* 无项目锁/VEH，CPU 的执行/线程同步前提由调用方满足；CONTEXT 存储只借用本次调用。 */

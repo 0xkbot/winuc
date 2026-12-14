@@ -94,6 +94,20 @@ RaiseException、NtRaiseException、NtContinue、RtlRestoreContext、RtlUnwind[E
 
 AddVectoredExceptionHandler 的真实登记和我方 NX 链首维护仍由 runtime 的同原型入口完成，RemoveVectoredExceptionHandler 与 VCH 交 Windows；不改变既定异常认领范围。
 
+## WoW64 原生入口
+
+WoW64 native64 NtCreateThreadEx、NtGetContextThread、NtSetContextThread 使用真实 AMD64 原型。native64 NtSuspendThread/NtResumeThread直接进入Windows，日志使用普通导出识别，不登记空转发HOOK。受管 Get/Set 通过当前帧固定布局 CPU/虚拟调试寄存器临时值同步访问唯一 Uc 状态，不缓存线程 CONTEXT。
+
+原64调用帧以[原生现场接口](../common.md#wow64-原生-amd64-适配契约)建立临时AMD64系统布局，共用runtime的CPU字段映射。Get从Uc导出临时现场，由RtlCopyContext按调用方请求复制基础组；AVX按调用方请求mask定位，保留其布局/压缩mask，并补充顶层MxCsr。Set先从Uc建立完整临时现场，再由RtlCopyContext合入请求组，转换后在本次handler返回前写回同一Uc。原NTSTATUS直接作为线程接口结果；实际参数访问AV/分页失败只在本次复制边界转为STATUS_ACCESS_VIOLATION，原Windows调用、系统布局建立和Uc访问均在该边界之外。依据：[CopyContext](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-copycontext)。
+
+64位 RtlAddVectoredExceptionHandler 在真实注册成功且 First 非零后，由原 AMD64 帧直接调用 context_native_veh_rehead 将后端 native64 VEH 重新置首；内部 Add/Remove 的实际失败在锁外经 common_failure_fatal64 记录并终止，保留原 guest 注册后的两种 TEB 错误值。原注册失败或 First 为零时直接返回原结果；32位链仍由原 runtime_veh_rehead 维护。Windows 对非零 First 及实际返回值的定义见 [AddVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-addvectoredexceptionhandler) 和 [RemoveVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-removevectoredexceptionhandler)。
+
+```c
+void thread_native_cpu_read(uint64_t handle, uint64_t packet);
+void thread_native_cpu_write(uint64_t handle, uint64_t packet, uint32_t flags);
+```
+packet由实际AMD64帧拥有，固定布局为 `runtime_cpu_state_t cpu; uint64_t debug[6];`，debug顺序DR0/1/2/3/6/7。两函数仅在已由runtime_thread_cpu完整句柄匹配为受管线程后同步调用，使用样本既有同步前提；借用至返回、无项目锁/非VEH。write的flags为CONTEXT_AMD64之外的请求组，用于虚拟调试寄存器与PC/段缓存的实际UC写入语义。
+
 ## 范围之外
 
 不模拟系统调度、完整子进程环境或真实远程注入。

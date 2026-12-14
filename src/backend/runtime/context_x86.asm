@@ -20,6 +20,65 @@ public context_trap_raise_resume
 
 .code
 
+; WoW64 native user CS=33h / compatibility user CS=23h:
+; observed Windows 11 22621.2506 wow64cpu and Wine 11 x86_64.
+; The PE32 image owns both instruction streams; no separate PE64 module is loaded.
+context_native_identity proc
+    push ebp
+    mov ebp, esp
+    push 33h
+    push offset native_identity64
+    retf
+native_identity64:
+    ; mov ebp,ebp; mov ecx,[rbp+8]; mov rax,gs:[30h]; mov [rcx],rax
+    db 89h,0EDh,8Bh,4Dh,08h,65h,48h,8Bh,04h,25h,30h,00h,00h,00h,48h,89h,01h
+    ; mov ax,cs; mov [rcx+8],ax; mov ax,ss; mov [rcx+10],ax
+    db 66h,8Ch,0C8h,66h,89h,41h,08h,66h,8Ch,0D0h,66h,89h,41h,0Ah
+    ; lea rax,[rip+native_identity32]; push 23h; push rax; retfq
+    db 48h,8Dh,05h
+    dd native_identity32 - ($ + 4)
+    db 6Ah,23h,50h,48h,0CBh
+native_identity32:
+    pop ebp
+    ret
+context_native_identity endp
+
+; One C32 public-return capture: output pointers gpr/xmm/ymmh@0/4/8,
+; enabled XSTATE@12, actual native/compatibility CS@16/18. No API or TEB change.
+context_native_hidden proc
+    push ebp
+    mov ebp, esp
+    mov ecx, [ebp+8]
+    movzx eax, word ptr [ecx+16]
+    push eax
+    push offset native_hidden64
+    retf
+native_hidden64:
+    ; Read real R8-R15 and XMM8-15. AVX extracts store to memory without
+    ; changing the source registers or clearing any YMM upper halves.
+    db 089h,0EDh,08Bh,04Dh,008h,08Bh,001h,04Ch,089h,000h,04Ch,089h
+    db 048h,008h,04Ch,089h,050h,010h,04Ch,089h,058h,018h,04Ch,089h
+    db 060h,020h,04Ch,089h,068h,028h,04Ch,089h,070h,030h,04Ch,089h
+    db 078h,038h,08Bh,041h,004h,0F3h,044h,00Fh,07Fh,000h,0F3h,044h
+    db 00Fh,07Fh,048h,010h,0F3h,044h,00Fh,07Fh,050h,020h,0F3h,044h
+    db 00Fh,07Fh,058h,030h,0F3h,044h,00Fh,07Fh,060h,040h,0F3h,044h
+    db 00Fh,07Fh,068h,050h,0F3h,044h,00Fh,07Fh,070h,060h,0F3h,044h
+    db 00Fh,07Fh,078h,070h,0F7h,041h,00Ch,004h,000h,000h,000h,074h
+    db 03Ah,08Bh,041h,008h,0C4h,063h,07Dh,019h,000h,001h,0C4h,063h
+    db 07Dh,019h,048h,010h,001h,0C4h,063h,07Dh,019h,050h,020h,001h
+    db 0C4h,063h,07Dh,019h,058h,030h,001h,0C4h,063h,07Dh,019h,060h
+    db 040h,001h,0C4h,063h,07Dh,019h,068h,050h,001h,0C4h,063h,07Dh
+    db 019h,070h,060h,001h,0C4h,063h,07Dh,019h,078h,070h,001h,090h
+    db 090h,090h,090h,090h
+    ; movzx edx,word [rcx+18]; lea rax,[rip+native_hidden32]; push rdx; push rax; retfq
+    db 00Fh,0B7h,051h,012h,048h,08Dh,005h
+    dd native_hidden32 - ($ + 4)
+    db 052h,050h,048h,0CBh
+native_hidden32:
+    pop ebp
+    ret
+context_native_hidden endp
+
 ; 系统Capture不含PE32浮点。HOST仅保存C ABI要求的控制环境，不采整份XSTATE。
 context_capture_host proc
     push ebp

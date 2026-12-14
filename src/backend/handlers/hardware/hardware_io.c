@@ -1,6 +1,7 @@
 /* 固定磁盘画像：命中查询在当前调用内生成并完成，不提交真实 I/O。 */
 #include "hardware.h"
-#include "backend/trace/trace.h"
+#include "hardware_native_int.h"
+#include "hardware_text_int.h"
 #include <winioctl.h>
 
 #define HW_BUFFER_TOO_SMALL ((NTSTATUS)0xC0000023L)
@@ -20,12 +21,7 @@ static void geometry(DISK_GEOMETRY *output)
 /* 字符串来自固定画像，追加到本次局部描述符。 */
 static ULONG descriptor_string(BYTE *bytes, ULONG offset, const wchar_t *text)
 {
-    common_errors_t saved = common_errors_save();
-    int length = WideCharToMultiByte(CP_ACP, 0, text, -1, (char *)bytes + offset, 512 - offset, NULL, NULL);
-    if (!length)
-        common_failure_fatal(&(common_failure_t){.operation = "WideCharToMultiByte", .status = GetLastError()});
-    common_errors_restore(saved);
-    return offset + (ULONG)length;
+    return offset + hardware_profile_ansi((char *)bytes + offset, 512 - offset, text);
 }
 
 /* true 表示已生成最终 status / bytes；false 为表外，不写 guest 输出，由 caller 原样调用。
@@ -37,7 +33,8 @@ bool hardware_device_output(ULONG control, const void *input, void *output, ULON
         BYTE bytes[512];
         DISK_GEOMETRY_EX geometry;
         STORAGE_READ_CAPACITY capacity;
-    } local = {0};
+    } local;
+    hardware_bytes_zero(&local, sizeof(local));
     const hardware_profile_t *p = &g_hardware_profile;
     ULONG length = 0;
     bool descriptor_query = false;
@@ -116,7 +113,7 @@ bool hardware_device_output(ULONG control, const void *input, void *output, ULON
     *bytes = 0;
     if (descriptor_query) {
         ULONG copied = capacity < length ? capacity : length;
-        memcpy(output, local.bytes, copied);
+        hardware_bytes_copy(output, local.bytes, copied);
         *bytes = copied;
         *status = capacity == sizeof(STORAGE_DESCRIPTOR_HEADER) || capacity >= length ? 0 : HW_BUFFER_OVERFLOW;
         return true;
@@ -125,7 +122,7 @@ bool hardware_device_output(ULONG control, const void *input, void *output, ULON
         *status = HW_BUFFER_TOO_SMALL;
         return true;
     }
-    memcpy(output, local.bytes, length);
+    hardware_bytes_copy(output, local.bytes, length);
     *bytes = length;
     *status = 0;
     return true;

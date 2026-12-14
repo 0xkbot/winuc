@@ -29,6 +29,9 @@ typedef struct system_platform {
 } system_platform_t;
 /* system_init 唯一写者；进程期只读。只保存地址空间元数据，固定字段仍从 profile 生成。 */
 static system_platform_t platform;
+#if !defined(_WIN64)
+system_native_metadata_t system_native_metadata;
+#endif
 
 void system_init(void)
 {
@@ -40,6 +43,18 @@ void system_init(void)
                                      .maximum_address = (uintptr_t)current.lpMaximumApplicationAddress,
                                      .architecture = current.wProcessorArchitecture,
                                      .native_architecture = native.wProcessorArchitecture};
+#if !defined(_WIN64)
+    struct { uint32_t fixed[7], padding; uint64_t minimum, maximum, mask; int8_t processors; } basic = {0};
+    gaddr_t query = 0;
+    if (!pe_export_lookup(common_ntdll(true), "NtQuerySystemInformation", &query))
+        common_failure_fatal(&(common_failure_t){.operation = "GetProcAddress", .status = 0, .reason = "NtQuerySystemInformation"});
+    const uint64_t args[17] = {0, (uintptr_t)&basic, sizeof(basic), 0};
+    NTSTATUS status = (NTSTATUS)common_native_call64(query, args);
+    if (status != 0)
+        common_failure_fatal(&(common_failure_t){.operation = "NtQuerySystemInformation", .status = (uint32_t)status});
+    system_native_metadata = (system_native_metadata_t){basic.minimum, basic.maximum,
+        (uint32_t)g_page_size, (uint32_t)g_allocation_granularity};
+#endif
     common_errors_restore(saved);
 }
 

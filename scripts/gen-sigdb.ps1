@@ -357,6 +357,7 @@ public static class SigdbGenerator
 
     static void Emit(string output, string target)
     {
+        string prefix = pointerSize == 8 ? "sigdb_x64" : "sigdb_x86";
         List<string> names = new List<string>(signatures.Keys);
         names.Sort(string.CompareOrdinal);
         StringBuilder b = new StringBuilder();
@@ -382,14 +383,14 @@ public static class SigdbGenerator
         foreach (int a in args)
             b.Append("    " + Type(a) + ",\n");
         b.Append("};\n");
-        b.Append("const api_signature_t sigdb_table[" + names.Count + "] = {\n");
+        b.Append("const api_signature_t " + prefix + "_table[" + names.Count + "] = {\n");
         for (int i = 0; i < names.Count; i++) {
             Signature s = signatures[names[i]];
             b.Append("    {\"" + s.name + "\", " + s.args.Length + ", " + (s.args.Length == 0 ? "NULL" : "&sigdb_args[" + starts[i] + "]") + ", " +
-                     (s.ret < 0 ? "NULL" : Type(s.ret)) + "},\n");
+                     (s.ret < 0 ? "NULL" : Type(s.ret)) + ", " + pointerSize + "},\n");
         }
         b.Append("};\n");
-        b.Append("const size_t sigdb_count = " + names.Count + ";\n");
+        b.Append("const size_t " + prefix + "_count = " + names.Count + ";\n");
         File.WriteAllText(output, b.ToString(), new UTF8Encoding(false));
     }
 }

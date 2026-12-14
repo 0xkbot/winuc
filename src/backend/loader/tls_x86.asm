@@ -19,17 +19,20 @@ loader_tls_call proc
     call dword ptr [ebp+8]
 loader_tls_returned::
     cld
-    mov [esp+28h], eax
-    mov [esp+2Ch], edx
+    mov [esp+30h], eax
+    mov [esp+34h], edx
     fxsave [esp+100h]
     mov eax, [esp+120h]
-    mov [esp+30h], eax
+    mov [esp+40h], eax
     mov eax, [esp+124h]
-    mov [esp+34h], eax
+    mov [esp+44h], eax
     mov ax, [esp+128h]
-    mov [esp+38h], ax
-    mov [esp+24h], esp
+    mov [esp+48h], ax
+    mov byte ptr [esp+4Ah], 0
+    mov [esp+28h], esp
+    mov dword ptr [esp+2Ch], 0
     mov dword ptr [esp+20h], offset loader_tls_returned
+    mov dword ptr [esp+24h], 0
     lea ecx, [esp+20h]
     sub esp, 12
     push ecx

@@ -16,3 +16,7 @@ BOOL volume_get_disk_free_space_a(const api_binding_t *b, LPCSTR root, LPDWORD s
 NTSTATUS volume_nt_query_volume_information_file(const api_binding_t *b, HANDLE file, PIO_STATUS_BLOCK status,
                                                    PVOID output, ULONG length, ULONG info_class);
 ```
+
+## WoW64 原生入口
+
+WoW64 native64 NtQueryVolumeInformationFile 在原 AMD64 帧生成同一只读画像、写原生 IO_STATUS_BLOCK，表外类调用准确原型的 Windows 入口。

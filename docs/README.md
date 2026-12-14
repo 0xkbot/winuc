@@ -174,6 +174,7 @@ sequenceDiagram
 | [runtime](runtime.md) | 初始化接口（`uc_win_init` / `WinUc`）与原 `uc_emu_start`、可返回的库调用、线程状态、宿主续行、环境切换、NX 交接；emu 执行契约 |
 | [异常交接](exception.md) | 仿真指令故障投递、栈增长、PAGE_GUARD、访问违例、断点与单步、平台约束 |
 | [Windows 异常处理流程](windows-exceptions.md) | Windows 自身的内核交付、调试通知、VEH/VCH、x86/x64 搜索与展开、WoW64、现场恢复及最终终止 |
+| [Windows 天堂之门与 WoW64](windows-heavens-gate.md) | Windows x86 / x64 跨模式执行、系统模块职责、服务转换与返回、现场及异常/APC/系统回调边界 |
 | [syscall](syscall.md) | 系统调用门、门返回桩与服务号表 |
 | [region](region.md) | 普通模块与登记来源、取指归属、guest 执行权限、页面语义与执行缓存 |
 | [api](api.md) | 通用导出解析、静态方法数组登记、直接地址匹配，以及 DLL 装卸时绑定的更新与失效规则；专项绑定归 WMI / DXGI |
@@ -203,9 +204,11 @@ sequenceDiagram
 
 ## 平台范围
 
-支持的平台为 Windows 10+ x64、Windows WoW64 x86、Wine x64 和 Wine 11 新 WoW64 x86。后端与承载进程的 PE 位数相同；在 Wine 中也使用同位数的 Windows Python。x86 样本使用 PE32 DLL、32 位 Python 和 `UC_MODE_32`，三者遵循同一 x86 ABI。Wine 是一等平台，四种平台分别评价；x86 接管只面向 WoW64。
+支持的平台为 Windows 10+ x64、Windows WoW64 x86、Wine x64 和 Wine 11 新 WoW64 x86。后端与承载进程的 PE 位数相同；在 Wine 中也使用同位数的 Windows Python。x86 样本使用 PE32 DLL、32 位 Python 和 `UC_MODE_32` 初始化。Wine 是一等平台，四种平台分别评价；x86 接管只面向 WoW64。
 
-宿主执行策略和系统现场要求见 [exception 平台约束](exception.md#平台约束)。后端不提供跨运行恢复。Unicorn 保存的 context 也不是 Windows 栈、对象或进程状态的快照。Heaven's Gate、内核驱动和 guest fiber 不在当前后端范围内。
+WoW64 接管实例支持 Heaven's Gate：同一 Unicorn CPU 按实际 CS 段描述符在 compatibility mode 与 AMD64 模式之间执行远转移，`UC_MODE_32` 仍表示构造时的架构。寄存器、context 与继续执行使用同一对象；原生调用按本次实际 ABI 复用对应 ntdll，Windows/Wine 负责 WoW64 转换和异常分派。完整契约见 [runtime](runtime.md#现场存储)、[原生 AMD64 适配](common.md#wow64-原生-amd64-适配契约)与 [syscall](syscall.md)。
+
+宿主执行策略和系统现场要求见 [exception 平台约束](exception.md#平台约束)。后端不提供跨运行恢复。Unicorn 保存的 context 也不是 Windows 栈、对象或进程状态的快照。内核驱动和 guest fiber 不在当前后端范围内。
 
 ## 协作与规范
 

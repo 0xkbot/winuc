@@ -11,9 +11,15 @@
 #pragma clang diagnostic pop
 
 struct runtime_instance;
+#if !defined(_WIN64)
+/* 后端初始化第9步，在api_init之前登记同进程AMD64 NT内存typed入口；进程期有效。 */
+void memory_native_init(void);
+#endif
 /* 消费已完成映射/代码效果；Windows 查询及撤 X 在锁外，元数据由 region 发布。 */
-bool memory_add_mapped(uintptr_t base, size_t size);
-void memory_track_code(gaddr_t p, size_t n);
+bool memory_add_mapped(gaddr_t base, uint64_t size);
+/* True only when this call actually removed X. Merely registering a host_x
+ * image returns false; write consumers may ignore the result. */
+bool memory_track_code(gaddr_t p, uint64_t n);
 
 /* memory 与 memory_track_code、memory_add_mapped 共用的保护转换；纯函数，任意线程。 */
 /* guest 保护 → 去 X 后的宿主保护，保留其它标志：EXECUTE / EXECUTE_READ → READONLY，
@@ -28,22 +34,22 @@ DWORD memory_uc_protection(uint32_t perms);
 /* 我方撤 X（docs/handlers/memory.md#本进程判定与内部调用）：经 g_nt.protect_virtual_memory 以当前进程伪句柄 (HANDLE)-1
  * 把本进程 [p, p+n) 设为 protection；不经 guest hook、不改变两个当前错误值。失败为我方 NX 干预实际失败，
  * 记录 operation=NtProtectVirtualMemory 与实际状态后终止。memory、region、env 定制内存接口共用。 */
-void memory_protect_host(gaddr_t p, size_t n, DWORD protection);
+void memory_protect_host(gaddr_t p, uint64_t n, DWORD protection);
 
 /* Windows 已按原请求改权成功；按既有块、host_x 与缺口消费完整范围。
  * 本承载线程、无项目锁/VEH，返回是否施加撤 X；实际干预失败不返回。 */
-bool memory_commit_protection(gaddr_t base, size_t size, DWORD protection);
+bool memory_commit_protection(gaddr_t base, uint64_t size, DWORD protection);
 
 /* 脚本真实地址分配；保留范围由 memory 唯一记录，Windows 持有提交和保护。
  * 本调用线程、无项目锁/VEH，保护两个错误值；失败保留此前已完成段。
  * map 复用同 owner 的 reserve；unmap 只撤提交，地址保留到 owner 关闭。 */
-uc_err memory_script_map(struct runtime_instance *owner, gaddr_t address, size_t size, uint32_t perms);
-uc_err memory_script_unmap(gaddr_t address, size_t size);
+uc_err memory_script_map(struct runtime_instance *owner, gaddr_t address, uint64_t size, uint32_t perms);
+uc_err memory_script_unmap(gaddr_t address, uint64_t size);
 /* 关闭时直接释放 owner 的剩余 reserve；不查询或跳过，实际失败终止。 */
 void memory_script_close(struct runtime_instance *owner);
 /* 真实 MEM_RELEASE 已成功，base/size 为系统实际释放范围；撤销唯一脚本归属。
  * 本调用线程、无项目锁/VEH；不执行 Windows 或改变 region。 */
-void memory_script_released(gaddr_t base, size_t size);
+void memory_script_released(gaddr_t base, uint64_t size);
 
 /* 接管入口的共享实现（docs/handlers/memory.md#接管入口），由 api 的薄包装以所属绑定调用；
  * GUEST 域、样本栈、本承载线程、无项目锁。形参与返回值同原函数；规则见所属文档各组小节。 */

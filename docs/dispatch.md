@@ -2,7 +2,7 @@
 
 本文定义调用准备契约；实现文件为 `src/backend/dispatch/call.c` 与 `call.h`。参数格式、SDK 签名和同原型 HOOK 行为由各自所属模块定义，执行域切换见 [runtime](runtime.md)。
 
-调用准备阶段只选择实际目标，按原 ABI 记录参数，并修改本次 GUEST CONTEXT 的入口。该阶段不安装现场、不执行 Windows 调用，也不返回 NX 或完成分类。
+调用准备阶段只选择实际目标，按原 ABI 记录参数，并修改本次 GUEST CPU 现场 的入口。该阶段不安装现场、不执行 Windows 调用，也不返回 NX 或完成分类。
 
 ## 职责
 
@@ -37,17 +37,17 @@ CLSID 和真实工厂来源只用于所属模块的固定绑定步骤；准确�
 
 ## 接口
 
-绑定结构见[注册与填表](api.md#注册与填表)。runtime 在用户 hook 返回、内层执行退出后，把当前 Uc CPU 导出为本次调用帧拥有的 GUEST CONTEXT。call 只修改同一现场的目标和 syscall 门帧，随后正常返回 runtime；context 负责安装该现场并切换执行域。
+绑定结构见[注册与填表](api.md#注册与填表)。runtime 在用户 hook 返回、内层执行退出后，把当前 Uc CPU 导出为本次调用帧拥有的 GUEST CPU 现场。call 只修改同一现场的目标和 syscall 门帧，随后正常返回 runtime；context 负责安装该现场并切换执行域。
 
 初始化时先由 `call_init` 建立日志签名缓存，再由 `api_init` 登记模块通知、填充绑定，之后才允许 guest 执行。内部声明归 `call.h`。
 
 ```c
 /* 本承载线程、CPU 已停、无项目锁/VEH；context 借用本次 HOST 调用帧，
  * target 为实际原目标。选择绑定、记录参数及待返回项后仅修改入口 PC。 */
-void call_prepare(call_scope_t *scope, CONTEXT *context, gaddr_t target);
+void call_prepare(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t target);
 /* 同上；先由 syscall_adapt 以实际门输入建立临时帧并适配 NT ABI，
  * continuation 为门续行 PC。未收录的服务号沿 syscall 给出的返回桩现场执行。 */
-void call_prepare_syscall(call_scope_t *scope, CONTEXT *context,
+void call_prepare_syscall(call_scope_t *scope, runtime_cpu_state_t *context,
                           gaddr_t continuation, runtime_syscall_gate_t gate);
 /* 本承载线程、非 VEH、无项目锁；只读实际现场的 PC/SP 与返回值。
  * runtime 选择实际帧的 call_scope 并传入，只消费本范围的待返回日志，不读取 Uc。
@@ -61,7 +61,7 @@ void call_forget(gaddr_t base, size_t size);
 
 每个绑定的入口都是一个薄包装，保持目标函数的真实原型（x86 含调用约定，自行清栈）。包装以 `&api_exports[i].binding`（`i` 为该绑定的 `api_export_index_t`）作为内部实现的第一个实参，原目标取自 `b->target` 这一全局发布值。
 
-`call_prepare` 命中绑定时，只把交接 CONTEXT 的 PC 改为 `b->hook`，参数与返回地址仍保留在样本原帧中。包装在 GUEST 域的样本栈上执行，返回样本代码时经 NX 与 landing 回到宿主。HOOK 不依赖线程暂存，也没有“入口读一次”的时序约束。原型相同的别名（含同一 HOOK 在不同模块的直接导出）各自使用一个包装，共享内部实现。
+`call_prepare` 命中绑定时，只把交接 CPU 现场 的 PC 改为 `b->hook`，参数与返回地址仍保留在样本原帧中。包装在 GUEST 域的样本栈上执行，返回样本代码时经 NX 与 landing 回到宿主。HOOK 不依赖线程暂存，也没有“入口读一次”的时序约束。原型相同的别名（含同一 HOOK 在不同模块的直接导出）各自使用一个包装，共享内部实现。
 
 syscall 门帧布局、ABI 适配、门续行恢复及未收录服务号的进入方式统一归 [syscall](syscall.md#syscall)；dispatch 在适配完成后才识别具体 NT HOOK 及打印参数。
 
@@ -74,13 +74,13 @@ sequenceDiagram
     participant H as 具体 API 或 COM HOOK
     participant W as 原 Windows 函数
     participant S as 所属模块 / trace
-    E->>E: hook 已返回、内层已停，把当前 CPU 导出为本次交接 CONTEXT
+    E->>E: hook 已返回、内层已停，把当前 CPU 导出为本次交接 CPU 现场
     E->>D: emu 已停，本次确定的原目标及调用输入
     opt syscall 门路径
         D->>D: 保存门续行，先适配本次交接输入与临时帧为 NT 函数 ABI
     end
     D->>D: api_match 取得绑定；按 g_log_calls 打印参数行并压入待返回记录
-    D-->>E: 调用准备结束，同一 CONTEXT 包含实际入口
+    D-->>E: 调用准备结束，同一 CPU 现场包含实际入口
     E->>H: context 安装现场并进入 GUEST 域
     H->>H: 真实形参；取得准确类型原函数指针
     alt 原调用或重定向
@@ -187,7 +187,7 @@ Windows 已经完成的静态导入直接按调用终点取得名称，无需先
 
 日志签名缓存未命中时，dispatch 线性扫描当前目标模块的导出名称，不建立模块副本或导出地址索引。`g_log_calls=0` 时，dispatch 不查缓存、不扫描模块与导出，也不压入待返回记录；业务绑定和实际干预记录仍照常执行。GetProcAddress / LdrGetProcedureAddress 的 guest 请求沿普通原生路径执行，不为日志登记请求名或另设解析 HOOK。内置导出的初始化与装载填表仍由 api / dispatch 负责。
 
-取得名称与签名后，dispatch 在替换目标前，从本次交接 CONTEXT 及对应调用帧读取参数，按声明顺序打印 `函数名(参数内容, ...)`。普通 API 使用原调用帧；syscall 使用已经适配为真实 NT 函数 ABI 的输入和临时帧，不按原始门寄存器直接套用函数签名。复杂结构体沿生成布局展开并保留字段名，普通参数不带名称或类型；各类值的打印形式归 [trace](trace.md#签名与内容类型)。实际参数观察失败的表达归 [trace](trace.md#调用时记录)，不投递 guest 异常或改变本次调用。
+取得名称与签名后，dispatch 在替换目标前，从本次交接 CPU 现场及对应调用帧读取参数，按声明顺序打印 `函数名(参数内容, ...)`。普通 API 使用原调用帧；syscall 使用已经适配为真实 NT 函数 ABI 的输入和临时帧，不按原始门寄存器直接套用函数签名。复杂结构体沿生成布局展开并保留字段名，普通参数不带名称或类型；各类值的打印形式归 [trace](trace.md#签名与内容类型)。实际参数观察失败的表达归 [trace](trace.md#调用时记录)，不投递 guest 异常或改变本次调用。
 
 参数行之后，dispatch 为本次调用压入待返回记录；调用返回样本时经 NX landing 由 `call_return` 消费并打印结果行。结果行格式、HOOK 已报告时的去重及 landing 时序归 [trace 的调用结果记录](trace.md#调用结果记录)。
 
@@ -199,16 +199,17 @@ loader 的真实 TLS callback 只在普通返回处采集日志所需的返回�
 /* dispatch 私有记录：每线程 call_state_t 持有 LIFO；只有 dispatch 改写计数、容量及 reported。
  * 每个实际执行帧持有 call_scope_t；嵌套返回丢弃本层，最外层分析暂停保留记录。 */
 typedef struct call_pending {
-    const api_signature_t *signature; /* 本次签名；HOOK 路径无签名时为 NULL，只供标记 */
+    _Alignas(8) uint64_t signature_address; /* 借用签名地址；零表示无签名，只供标记 */
     gaddr_t return_pc;                /* 普通调用：入口栈顶返回地址；syscall：门续行 */
     gaddr_t entry_sp;                 /* 进入目标时的 SP；landing SP 高于它表示调用帧已弹出 */
-    bool reported;                    /* HOOK 已在干预行中打印返回值 */
+    uint8_t reported;                 /* HOOK 已在干预行中打印返回值 */
+    uint8_t code64;                   /* 本次调用 ABI；只与相同 ABI 的返回现场比较 SP */
 } call_pending_t;
 ```
 
 待返回记录不增加逐项 owner。线程根和嵌套公开调用以线程当前记录计数作为 `call_scope_t.base`，最外层公开调用的基线为零。嵌套调用返回时，记录数退回自身基线；最外层分析暂停时则保留待返回项。公开终结异常由 Windows 完成真实展开、到达异常完成落点后，runtime 调用 `call_scope_discard` 丢弃本范围余项；展开期间正常返回的 API 继续消费实际结果，分析暂停不提前丢弃记录。线程根及数组在线程真实终止后释放。
 
-消费循环按实际 HOST 续行帧的基线与 guest SP 判断哪些调用帧已结束，不比较不同 HOST 调用帧的 SP。Windows callback 使用所属实际 HOST 续行的记录范围，在普通返回处立即消费尾调用的结果，因此不依赖未来再次发生 NX。嵌套帧结束时，本层尚未返回的记录失效，不打印结果；最外层暂停后仍使用同一线程 LIFO，供原 Windows 帧实际返回时消费。
+消费循环按实际 HOST 续行帧的基线与 guest SP 判断哪些调用帧已结束，不比较不同 HOST 调用帧或不同 guest ABI 的 SP。Windows callback 使用所属实际 HOST 续行的记录范围，在普通返回处立即消费尾调用的结果，因此不依赖未来再次发生 NX。嵌套帧结束时，本层尚未返回的记录失效，不打印结果；最外层暂停后仍使用同一线程 LIFO，供原 Windows 帧实际返回时消费。
 
 SDK 头文件批量提供常见 Windows API 的签名和布局。生成阶段排除不支持的 ABI，运行时只消费生成结果。SDK 类型只用于 ABI 解码和内容格式化，生成结果不保留供输出的类型名；参数取值类别直接复用根值布局。
 
@@ -218,21 +219,30 @@ SDK 头文件批量提供常见 Windows API 的签名和布局。生成阶段排
 
 ```c
 typedef struct call_state call_state_t;
-typedef struct call_scope { call_state_t *state; size_t base; } call_scope_t;
+typedef struct call_scope { _Alignas(8) uint64_t state_address; uint64_t base; } call_scope_t;
+struct call_state {
+    _Alignas(8) uint64_t pending_address;
+    uint64_t pending_count, pending_capacity;
+};
 typedef struct call_return {
     gaddr_t pc, sp;
     uint64_t integer;
-#if defined(_WIN64)
     uint64_t floating; /* XMM0 低 64 位 */
-#else
-    BYTE floating[10]; /* FXSAVE 逻辑 ST0 */
-#endif
+    BYTE x87[10];     /* FXSAVE 逻辑 ST0；由本次签名所属 ABI 选择 */
+    bool code64;      /* 本次实际返回现场的执行架构；不跨架构比较栈位置 */
 } call_return_t;
 call_state_t *call_state_create(void); /* 本线程取得；关闭参数日志时不分配 */
 void call_state_destroy(call_state_t *state); /* 线程 signaled 后回收 */
 call_scope_t call_scope_begin(call_state_t *state, bool nested);
 void call_scope_discard(call_scope_t *scope); /* 嵌套帧结束或终结展开完成时丢弃本范围 */
 void call_log_result(const char *format, ...);
+void call_log_result64(const char *format, ...); /* AMD64 ABI，本次真实原生帧 */
 ```
 
+scope、state 及 pending 的共享字段使用固定 64 位地址/计数与单字节标记，保留 x64 原有计数能力；同一线程仍只有一份数组，由 dispatch 写入，真实线程 signaled 后回收。地址只借用当前进程对象，签名图仍由原 HOST 格式化路径消费。
+
+`call_log_result64` 从当前真实原生帧借用稳定 scope 地址，在实际报告时重新读取该 scope 的 state、当前 pending 根和计数，再标记本范围栈顶。原 Windows 调用中的回调或嵌套执行可使数组增长，禁止缓存 pending 元素或 reported 指针。原生参数列表仅在本地 AMD64 ABI 消费，trace 只接收借用的 tid/file 和格式化参数。普通 call_prepare、签名查找、参数展开与返回处理留在原 HOST 阶段。
+
 runtime 只保存不透明 state 与本层 scope，并明确传给 call_prepare / call_return。call_log_result 经 runtime_current_calls 取得当前实际帧范围，只标记本范围栈顶，再调用 trace_vlog 写文本。trace 不包含 dispatch 或 runtime 内部布局。参数日志关闭时仍打印干预行。
+
+普通调用及系统调用准备借用本次 `runtime_cpu_state_t`，按 CS 段缓存的实际执行架构选择 ABI。签名表携带其指针宽度；参数、指针内容、返回地址及函数名称观察均使用完整 guest 地址。返回记录同时带实际 XMM0 与 ST0 字节，由签名所属 ABI 选择消费。Windows CONTEXT 转换和安装仍只归 runtime。

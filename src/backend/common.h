@@ -14,7 +14,7 @@
 WINBASEAPI BOOL WINAPI InitializeContext2(PVOID buffer, DWORD flags, PCONTEXT *context,
                                          PDWORD length, ULONG64 compaction_mask);
 
-typedef uintptr_t gaddr_t;       /* 与当前 Windows 后端位数一致的 guest 地址。 */
+typedef uint64_t gaddr_t;        /* 完整 guest 地址；宿主指针仍使用 uintptr_t。 */
 
 /* 用户态 SDK（winternl.h）未声明 NtQueryVirtualMemory 的信息类；只声明本后端使用的一项，值取自 ntddk.h。 */
 typedef enum _MEMORY_INFORMATION_CLASS {
@@ -65,6 +65,14 @@ typedef struct common_nt {
 } common_nt_t;
 extern common_nt_t g_nt;
 
+/* common initializes the sole AMD64 private NT table before guest execution;
+ * both machine modes borrow these same process-lifetime stub addresses. */
+typedef struct common_native_nt {
+    gaddr_t query, allocate, release, protect, read, write, flush;
+    gaddr_t compare_objects, write_file, terminate_process, query_key;
+} common_native_nt_t;
+extern common_native_nt_t g_native_nt;
+
 /* ---- 生命周期 ---- */
 /* runtime 的唯一 InitOnce 回调调用；common_init 只建立基础资源。
  * 故障通道打开前的实际失败直接终止；平台策略在 trace_init 之后执行。 */
@@ -79,6 +87,19 @@ CONTEXT *common_context_init(void *storage);
 /* 无项目锁，不改保护或消费 guard；保护两个当前错误值。
  * true 时 destination 是完整内容；false 时调用方不得消费 destination。 */
 bool common_observe_read(void *destination, const void *source, size_t size);
+/* 无活动帧依赖、无锁/VEH；完整 guest 地址的观察读取；失败不消费输出，保护当前错误值。 */
+bool common_observe_read_guest(void *destination, uint64_t source, size_t size);
+/* 完整guest地址的真实系统操作；当前线程、无项目锁；各自保存并恢复当前错误值。
+ * 地址/长度按Windows in/out约定改写，读取/写入done为实际完成量。 */
+NTSTATUS common_query_guest(gaddr_t address, MEMORY_BASIC_INFORMATION64 *info);
+NTSTATUS common_allocate_guest(gaddr_t *address, uint64_t *size, ULONG type, ULONG protection);
+NTSTATUS common_free_guest(gaddr_t *address, uint64_t *size, ULONG type);
+NTSTATUS common_protect_guest(gaddr_t *address, uint64_t *size, ULONG protection, ULONG *previous);
+NTSTATUS common_read_guest(gaddr_t address, void *bytes, size_t size, size_t *done);
+NTSTATUS common_write_guest(gaddr_t address, const void *bytes, size_t size, size_t *done);
+/* 本次必要拷贝，实际读失败或部分完成经memory_copy终止；两个地址只借用至返回。 */
+void common_copy_from_guest_required(void *destination, gaddr_t source, size_t size);
+void common_copy_to_guest_required(gaddr_t destination, const void *source, size_t size);
 /* 本进程必要拷贝：现场交接、门帧、代码副本及既定干预收束；非 VEH、无分配/项目锁。
  * 直接 memcpy；本次实际访存异常记录 memory_copy 与系统异常码后终止。
  * 不用于日志观察、原 API 普通参数或 UC 公开读写；两个地址只借用至返回。 */
@@ -87,8 +108,17 @@ void common_copy_required(void *destination, const void *source, size_t size);
 /* ---- 系统入口与对象身份 ---- */
 /* 初始化后、含 VEH；无分配/项目锁，返回实际系统调用状态。 */
 NTSTATUS common_query_memory(const void *address, MEMORY_BASIC_INFORMATION *info);
+/* common初始化写一次；真实系统模块基址，无额外模块生命周期；未装载架构返回0。 */
+gaddr_t common_ntdll(bool code64);
+/* 后端自身NT辅助调用，仅整数/指针参数17槽；当前线程、无项目锁，不执行guest分派。
+ * 原生返回值64位；实际调用帧由本调用方持有，保留WoW64扩展寄存器。
+ * PE32入口在目标C序言前用当前TEB32栈字段安装TEB64视图，返回时反馈增长并恢复原视图。 */
+uint64_t common_native_call64(gaddr_t target, const uint64_t arguments[17]);
 /* 通过 NtCompareObjects 判断实际对象。 */
 bool common_same_object(HANDLE first, HANDLE second);
+/* 完整native句柄；实际私有NtCompareObjects，不截断非法句柄。仅在HOST切机器模式，
+ * 不切env、不分配/访问guest/回调，允许在已有叶锁内做对象身份比较。 */
+bool common_same_object64(uint64_t first, uint64_t second);
 
 /* ---- 错误值保护 ----
  * 内部 Win32/NT 辅助操作在自身边界保存并恢复 TEB.LastErrorValue 与 TEB.LastStatusValue。
@@ -99,6 +129,18 @@ typedef struct common_errors {
 } common_errors_t;
 common_errors_t common_errors_save(void);
 void common_errors_restore(common_errors_t saved);
+
+/* Native AMD64 ABI on WoW64; current thread, no allocation/lock/environment
+ * switch. The actual caller owns these four error fields until restoration. */
+typedef struct common_native_errors {
+    uint32_t last_error32, last_error64;
+    int32_t last_status32, last_status64;
+} common_native_errors_t;
+void common_native_errors_save(common_native_errors_t *out);
+void common_native_errors_restore(const common_native_errors_t *saved);
+/* Native ABI; exact private NT object comparison, preserving both TEB errors.
+ * Full handles reach Windows unchanged; no allocation, lock or Uc access. */
+bool common_same_object_native(uint64_t first, uint64_t second);
 
 /* ---- 后端自身失败的诊断（docs/common.md#致命终止）----
  * 唯一诊断路径：发现处生成固定单行交 trace_runtime_fault。不用 CRT、通用格式化、堆或项目锁；
@@ -123,6 +165,9 @@ typedef struct common_failure {
 void common_failure_record(const common_failure_t *failure);
 /* 写原始诊断状态，以 STATUS_UNSUCCESSFUL（0xC0000001）终止本进程，不返回。 */
 __declspec(noreturn) void common_failure_fatal(const common_failure_t *failure);
+/* WoW64 native ABI; borrowed C64 record, same fixed format/fault file and
+ * private NT termination. No CRT, allocation, project lock or environment switch. */
+__declspec(noreturn) void common_failure_fatal64(const common_failure_t *failure);
 
 /* ---- 私有堆小工具：直接 HeapAlloc/HeapFree，不保存恢复错误值的调用方须自行处理边界 ---- */
 void *common_alloc(size_t size);   /* HEAP_ZERO_MEMORY；失败经 common_failure_fatal 终止（HeapAlloc 不设置 LastError，status 取 STATUS_NO_MEMORY） */

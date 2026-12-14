@@ -99,8 +99,8 @@ enum {
 };
 /* name/hook 静态只读；本地 target 在第 9 步初始化，服务 target 从 ConnectServer 输出发布。 */
 static api_binding_t wbem_bindings[WBEM_BINDING_COUNT] = {
-    [WBEM_CONNECT_SERVER] = {"IWbemLocator::ConnectServer", (gaddr_t)wbem_hook_connect_server, 0},
-#define SERVICE_BINDING(id, member, label, hook) [WBEM_##id] = {label, (gaddr_t)hook, 0},
+    [WBEM_CONNECT_SERVER] = {"IWbemLocator::ConnectServer", (uintptr_t)wbem_hook_connect_server, 0},
+#define SERVICE_BINDING(id, member, label, hook) [WBEM_##id] = {label, (uintptr_t)hook, 0},
     WBEM_SERVICE_METHODS(SERVICE_BINDING)
 #undef SERVICE_BINDING
 #define VIEW_BINDING(id, member, label) [WBEM_NATIVE_BINDING_COUNT + WBEM_OBJECT_##id] = {label, 0, 0},
@@ -118,19 +118,19 @@ void wbem_register_methods(void)
 {
 #define OBJECT_METHOD_INIT(id, member, label) \
     atomic_store_explicit(&wbem_bindings[WBEM_NATIVE_BINDING_COUNT + WBEM_OBJECT_##id].target, \
-        (gaddr_t)wbem_view_vtbl.member, memory_order_relaxed);
+        (uintptr_t)wbem_view_vtbl.member, memory_order_relaxed);
     WBEM_OBJECT_METHODS(OBJECT_METHOD_INIT)
 #undef OBJECT_METHOD_INIT
 #undef WBEM_OBJECT_METHODS
 #define ENUM_METHOD_INIT(id, member, label) \
     atomic_store_explicit(&wbem_bindings[WBEM_ENUM_BINDING_FIRST + WBEM_ENUM_METHOD_##id].target, \
-        (gaddr_t)wbem_enum_vtbl.member, memory_order_relaxed);
+        (uintptr_t)wbem_enum_vtbl.member, memory_order_relaxed);
     WBEM_ENUM_METHODS(ENUM_METHOD_INIT)
 #undef ENUM_METHOD_INIT
 #undef WBEM_ENUM_METHODS
 #define CALL_RESULT_METHOD_INIT(id, member, label) \
     atomic_store_explicit(&wbem_bindings[WBEM_CALL_RESULT_BINDING_FIRST + WBEM_CALL_RESULT_METHOD_##id].target, \
-        (gaddr_t)wbem_call_result_vtbl.member, memory_order_relaxed);
+        (uintptr_t)wbem_call_result_vtbl.member, memory_order_relaxed);
     WBEM_CALL_RESULT_METHODS(CALL_RESULT_METHOD_INIT)
 #undef CALL_RESULT_METHOD_INIT
 #undef WBEM_CALL_RESULT_METHODS

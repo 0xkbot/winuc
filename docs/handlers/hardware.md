@@ -145,7 +145,7 @@ bool hardware_device_output(ULONG control, const void *input, void *output,
     ULONG capacity, NTSTATUS *status, ULONG_PTR *bytes);
 ```
 
-只有 `device_io_control` 与 `device_nt_io_control_file` 调用该生成器。前者使用 status / bytes 填写 returned、OVERLAPPED 与 BOOL；失败时将 BUFFER_OVERFLOW 映射为 ERROR_MORE_DATA，其余缓冲不足结果映射为 ERROR_INSUFFICIENT_BUFFER，成功时不改 LastError。后者填写 IOSB，并直接返回生成器给出的同一 NTSTATUS。生成器内部操作保留两个当前错误值；Win32 的实际错误输出由入口写入。长度协议见[画像入口](#画像入口)，卷信息入口独立按信息类生成。
+`device_io_control` 与 `device_nt_io_control_file` 调用该生成器；原生 AMD64 的 `native_policy_device_io64` 调用同源的 `hardware_device_output64`。Win32 入口使用 status / bytes 填写 returned、OVERLAPPED 与 BOOL；失败时将 BUFFER_OVERFLOW 映射为 ERROR_MORE_DATA，其余缓冲不足结果映射为 ERROR_INSUFFICIENT_BUFFER，成功时不改 LastError。两个 NT 入口填写各自 ABI 的 IOSB，并直接返回生成器给出的同一 NTSTATUS。生成器内部操作按所属架构保留当前错误值；Win32 的实际错误输出由入口写入。长度协议见[画像入口](#画像入口)，卷信息入口独立按信息类生成。
 
 ## 接口
 
@@ -284,24 +284,27 @@ hardware_query 的私有静态只读目录同时用于路径分类、命名查�
 
 目录内未定义的命名值返回 ERROR_FILE_NOT_FOUND / STATUS_OBJECT_NAME_NOT_FOUND，不从真实键补充字段；index 到达目录条数时返回 ERROR_NO_MORE_ITEMS。值名、类型、长度和内容全部由本项固定定义生成，A/W 编码及 NT 信息类 1/2/3/4 仍按对应输出协议交付。
 
-私有目录的数据形状如下，全部定义为 static const。kind 决定生成动作；只有 WIDE / ANSI / NUMBER 种类的 source 借用 profile 字段或静态字符串，其余种类的 source 为 NULL。目录没有运行期写者，也不需要锁或回收动作。
+私有目录及其名称/固定文本区只有一份只读定义，由承载模块持有，两种机器码借用同一地址，进程期有效，无写者、锁或回收动作。目录和字段记录不包含宿主指针；name_offset 相对共享 UTF-16 文本区，source_offset 按 kind 相对唯一 profile 或同一文本区。CPU/GPU/磁盘身份按画像即时生成，不保存结果副本。
 
 ```c
 typedef enum hardware_value_kind {
-    REGISTRY_WIDE, REGISTRY_ANSI, REGISTRY_NUMBER,
+    REGISTRY_WIDE, REGISTRY_LITERAL, REGISTRY_ANSI, REGISTRY_NUMBER,
     REGISTRY_CPU_ID, REGISTRY_GPU_ID, REGISTRY_DISK_ID,
 } hardware_value_kind_t;
 typedef struct registry_field {
-    const wchar_t *name;
+    uint32_t name_offset;
     DWORD type;
     hardware_value_kind_t kind;
-    const void *source; /* 进程期只读借用，生成本项值时读取。 */
+    uint32_t source_offset; /* WIDE / ANSI / NUMBER 相对 profile；LITERAL 相对文本区。 */
 } registry_field_t;
 typedef struct hardware_registry_directory {
-    const registry_field_t *fields;
-    size_t count; /* 命名查找与按 index 枚举共用的条数。 */
+    uint32_t first, count; /* 命名查找与按 index 枚举共用的字段范围。 */
 } hardware_registry_directory_t;
 ```
+
+设备/注册表字段、目录选择与 PCI/磁盘/CPU 固定身份的生成算法同源编译为普通版本及 PE32 承载的 AMD64 版本。公共 opaque 目录接口保持不变；原生接口只消费共享目录和本帧输出，不以 AMD64 指针结构解释 PE32 数据。身份的固定文本、十进制和定宽十六进制拼接不依赖通用 CRT 格式化；路径与固定值名采用 ASCII 大小写规则。拓扑继续使用既有同源算法并按本次 Windows ABI 生成结构。
+
+固定画像的原生 ACP 转换通过 native ntdll 的 RtlMultiByteToUnicodeN / RtlUnicodeToMultiByteN 接受显式源长度和目标容量，包含终止符时显式计入源长度；它不替代普通 A/W API 的通用编码行为。RTL 使用系统启动时的 ACP，且容量截断不以失败状态表达，见 [MultiByteToUnicodeN](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlmultibytetounicoden) 和 [UnicodeToMultiByteN](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlunicodetomultibyten)。
 
 RegGetValue 的 HKLM + subkey 形式直接定位目录，真实子键和值不存在不影响应答。只接收 HKEY 的接口仍使用调用方已有键；NtQueryKey 仅取得该键的路径，不读取设备分类或画像内容。真实键的打开、关闭和表外查询沿 Windows，不维护键句柄寿命状态。
 
@@ -699,3 +702,5 @@ D3D11 创建入口归 [d3d11](d3d11.md)。
 专项定位所用系统接口契约：[CoCreateInstance](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cocreateinstance)、[ConnectServer](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemlocator-connectserver)、[CreateDXGIFactory](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-createdxgifactory)、[D3D11CreateDevice](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-d3d11createdevice) 与 [IDXGIDevice::GetAdapter](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgidevice-getadapter)。
 
 共享画像输出类型归 hardware.h：`typedef struct hardware_value { DWORD type, length; BYTE bytes[1024]; } hardware_value_t;`。hardware_value_ansi 仅转换字符串类型，保留两个错误值；registry / device 各自处理 API 输出协议。
+
+拓扑生成算法的私有定义由 PE32 与 native AMD64 共同编译，读取同一固定宽度只读画像；Windows 结构体和亲和掩码按实际输出架构的 ABI 定义，不在两种位数间直接拷贝拓扑字节。

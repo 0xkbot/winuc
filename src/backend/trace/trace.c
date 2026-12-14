@@ -4,6 +4,7 @@
 const wchar_t *g_trace_dir;
 bool g_log_calls;
 static HANDLE trace_fault_file;
+HANDLE trace_runtime_fault_handle(void) { return trace_fault_file; }
 
 /* trace_init 的失败发生在最小通道可用之前：没有记录目的地，经私有 NT 入口直接终止。 */
 __declspec(noreturn) static void trace_init_failed(DWORD error)

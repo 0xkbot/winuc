@@ -39,11 +39,12 @@ typedef struct api_signature {
     unsigned count;
     const api_value_type_t *const *args; /* count 个只读根布局指针，按声明顺序借用至进程结束 */
     const api_value_type_t *ret;         /* 返回值根布局；void 返回为 NULL，不打印结果行 */
+    unsigned pointer_size;              /* 生成表所属调用 ABI 的指针宽度：4 或 8。 */
 } api_signature_t;
 
 /* 返回生成表的只读借用，进程期有效；未收录返回 NULL，不输出该次 API 日志。
  * 生成表按 name 字节序排序，二分查找；无锁、不分配，任意线程可调用。 */
-const api_signature_t *sigdb_find(const char *name);
+const api_signature_t *sigdb_find(const char *name, bool code64);
 
 /* ---- 写入 ---- */
 
@@ -61,9 +62,14 @@ void trace_init(void);
 void trace_log(const char *format, ...);
 /* 与 trace_log 共用格式化及同步写入；借用 args 至返回。 */
 void trace_vlog(const char *format, va_list args);
+/* AMD64 ABI, actual handler thread, no project locks/VEH. Destination and
+ * native args are borrowed until return; one stack line, same thread file. */
+void trace_vlog64(uint32_t tid, uint64_t file, const char *format, va_list args);
 
 /* 必要的最小故障路径：借用 common 已形成的完整单行（含结尾 \n）同步写入预开通道。
  * 不生成字段、前缀或换行，不读取 guest，不使用 CRT/通用格式化、堆或项目锁；IO 失败不递归诊断。 */
 void trace_runtime_fault(const void *bytes, size_t size);
+/* 借用进程期预开故障通道；仅原生适配的实际失败写入，不取得所有权。 */
+HANDLE trace_runtime_fault_handle(void);
 
 #endif

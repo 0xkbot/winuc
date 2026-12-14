@@ -16,7 +16,7 @@ void syscall_init(void);
  * 以 EAX 查服务号表，按门种类在 guest 栈建立门帧（common_copy_required，实际失败经致命路径终止），
  * 并把 context 改为门调用帧：收录时 SP 为门调用帧入口、RCX 取 R10（x64），返回 NT 目标地址，PC 由调用方设置；
  * 未收录时 PC 为门返回桩、SP 为门返回桩入口、返回值寄存器为 STATUS_INVALID_SYSTEM_SERVICE，返回 0。 */
-gaddr_t syscall_adapt(CONTEXT *context, gaddr_t continuation, runtime_syscall_gate_t gate);
+gaddr_t syscall_adapt(runtime_cpu_state_t *context, gaddr_t continuation, runtime_syscall_gate_t gate);
 
 /* 门返回桩入口（context_x64.asm / context_x86.asm）：在 GUEST 使用样本栈，读取本次门帧恢复原 SP、续行 PC 与 ABI 寄存器。
  * 只作为门帧中的返回地址或未收录服务号的安装 PC，不由 C 调用。 */

@@ -99,3 +99,7 @@ BOOL process_get_process_affinity_mask(const api_binding_t *b, HANDLE process, P
 
 当前进程按真实 Windows 对象身份定位。没有打开再关闭调试对象的步骤；两种位数均直接写上述固定结果。结构长度协商属于输出协议，不增加参数或句柄预检。
 
+
+## WoW64 原生入口
+
+WoW64 native64 NtQueryInformationProcess 使用完整 64 位句柄判断当前进程，按 AMD64 指针宽度生成 DebugPort/DebugObjectHandle 输出。PEB32 与真实 PEB64 的反调试字段均由初始化清除。

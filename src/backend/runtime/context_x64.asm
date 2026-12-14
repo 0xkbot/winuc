@@ -194,6 +194,49 @@ context_atomic_cas_16 proc
     jmp context_atomic_probe_return
 context_atomic_cas_16 endp
 
+; runtime_probe_t.value is at 168; its existing fault/identity prefix is unchanged.
+context_value_read_1 proc
+    movzx eax, byte ptr [rdx]
+    jmp context_value_read_done
+context_value_read_1 endp
+context_value_read_2 proc
+    movzx eax, word ptr [rdx]
+    jmp context_value_read_done
+context_value_read_2 endp
+context_value_read_4 proc
+    mov eax, dword ptr [rdx]
+    jmp context_value_read_done
+context_value_read_4 endp
+context_value_read_8 proc
+    mov rax, qword ptr [rdx]
+    jmp context_value_read_done
+context_value_read_8 endp
+context_value_read_done proc
+    mov [rcx+168], rax
+    mov dword ptr [rcx+16], 0
+    jmp context_probe_return
+context_value_read_done endp
+context_value_write_1 proc
+    mov byte ptr [rdx], r8b
+    jmp context_value_write_done
+context_value_write_1 endp
+context_value_write_2 proc
+    mov word ptr [rdx], r8w
+    jmp context_value_write_done
+context_value_write_2 endp
+context_value_write_4 proc
+    mov dword ptr [rdx], r8d
+    jmp context_value_write_done
+context_value_write_4 endp
+context_value_write_8 proc
+    mov qword ptr [rdx], r8
+    jmp context_value_write_done
+context_value_write_8 endp
+context_value_write_done proc
+    mov dword ptr [rcx+16], 0
+    jmp context_probe_return
+context_value_write_done endp
+
 ; ---------------------------------------------------------------- 投递原语对断点 PC 调整的测量桩（runtime_exception_init）
 ; context_trap_raise(raise, record, context)：以本桩当前现场投递 record（docs/exception.md#仿真指令故障向-windows-投递）。
 ; RtlCaptureContext 取本桩现场，再写 PC = context_trap_raise_resume、SP = 入口 SP（栈顶为返回地址），

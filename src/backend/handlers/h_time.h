@@ -33,4 +33,12 @@ __time32_t time_crt_time32(const api_binding_t *b, __time32_t *out); /* _time32�
 __time64_t time_crt_time64(const api_binding_t *b, __time64_t *out); /* _time64；x64 msvcrt / kernelbase 的 time */
 clock_t time_crt_clock(const api_binding_t *b);
 
+/* Native AMD64 ABI, current real frame; no project locks/VEH. The algorithms
+ * borrow time's unique view. Internal real QPC reads preserve both TEB errors. */
+uint64_t time_counter64(void);
+uint64_t time_elapsed64(void);
+uint64_t time_wall64(void);
+uint64_t time_qpc64(void);
+void time_delay_completed64(int64_t requested, uint64_t start, int32_t status);
+
 #endif

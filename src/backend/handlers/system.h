@@ -37,4 +37,10 @@ BOOL system_get_logical_processor_information_ex(const api_binding_t *b, LOGICAL
 
 BOOL system_is_processor_feature_present(const api_binding_t *b, DWORD feature);
 
+/* Native AMD64 frames call these through context_native_call32; borrowed internal
+ * packet addresses last only until the synchronous call returns. No project locks/VEH. */
+/* Native metadata is system-owned, fixed-width and process-lifetime read-only. */
+typedef struct system_native_metadata { uint64_t minimum_address, maximum_address; uint32_t page_size, allocation_granularity; } system_native_metadata_t;
+extern system_native_metadata_t system_native_metadata;
+
 #endif

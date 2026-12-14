@@ -27,6 +27,12 @@ void region_init(void)
     atomic_store_explicit(&current_table, table_alloc(0), memory_order_seq_cst);
 }
 
+void region_native_view(uint64_t *table_address, uint64_t *readers_address)
+{
+    *table_address = (uintptr_t)&current_table;
+    *readers_address = (uintptr_t)&region_readers;
+}
+
 static region_table_t *table_borrow(void)
 {
     atomic_fetch_add_explicit(&region_readers, 1, memory_order_seq_cst);
@@ -154,7 +160,7 @@ static void table_apply(region_table_t *fresh, const region_table_t *old, gaddr_
 }
 
 /* 容量在锁外分配；锁内发现当前表已增长到超过估计时释放锁、重新分配。 */
-static void region_update(gaddr_t p, size_t size, region_change_t change)
+static void region_update(gaddr_t p, uint64_t size, region_change_t change)
 {
     gaddr_t end = p + size;
     for (;;) {
@@ -190,17 +196,17 @@ static void region_update(gaddr_t p, size_t size, region_change_t change)
     }
 }
 
-void region_add(gaddr_t p, size_t n, bool x)
+void region_add(gaddr_t p, uint64_t n, bool x)
 {
     region_update(p, n, (region_change_t){REGION_EDIT_ADD, x, false});
 }
 
-void region_protect(gaddr_t p, size_t n, bool x)
+void region_protect(gaddr_t p, uint64_t n, bool x)
 {
     region_update(p, n, (region_change_t){REGION_EDIT_PROTECT, x, false});
 }
 
-void region_remove(gaddr_t p, size_t n)
+void region_remove(gaddr_t p, uint64_t n)
 {
     region_update(p, n, (region_change_t){REGION_EDIT_REMOVE, false, false});
 }
@@ -234,7 +240,7 @@ region_info_t *region_snapshot(size_t *count)
     }
 }
 
-void region_track(gaddr_t p, size_t n, bool host_x)
+void region_track(gaddr_t p, uint64_t n, bool host_x)
 {
     region_update(p, n, (region_change_t){REGION_EDIT_TRACK, true, host_x});
 }

@@ -1,5 +1,6 @@
 /* device：通用 API 入口与输出处理，专项画像由 hardware 提供；契约见 docs/handlers/device.md。 */
 #include "device.h"
+#include <winioctl.h>
 #include "backend/handlers/hardware/hardware.h"
 #include "backend/trace/trace.h"
 #include "backend/dispatch/call.h"
@@ -162,3 +163,4 @@ NTSTATUS device_nt_io_control_file(const api_binding_t *b, HANDLE file, HANDLE e
     call_log_result("%s 画像IO：control=0x%lx，bytes=%zu，返回=0x%lx", b->name, control, (size_t)bytes, (ULONG)result);
     return result;
 }
+

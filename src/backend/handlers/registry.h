@@ -23,4 +23,5 @@ LSTATUS registry_enum_value_a(const api_binding_t *b, HKEY key, DWORD index, LPS
 
 NTSTATUS registry_nt_query_value_key(const api_binding_t *b, HANDLE key, PUNICODE_STRING name, ULONG info_class,
                                      PVOID output, ULONG length, PULONG returned);
+
 #endif

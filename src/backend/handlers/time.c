@@ -1,5 +1,6 @@
 /* time：时间视图、TSC、KUSER_SHARED_DATA 读取与同原型时间 HOOK。契约见 docs/handlers/time.md。 */
 #include "h_time.h"
+#include "time_int.h"
 #include "backend/handlers/hardware/hardware.h"
 #include "backend/trace/trace.h"
 #include "backend/dispatch/call.h"
@@ -17,14 +18,7 @@ enum {
 #define TIME_NT_INFINITE INT64_MIN            /* NtDelayExecution 的无限等待（kernelbase 对 INFINITE 传入的值） */
 #define TIME_STATUS_SUCCESS ((NTSTATUS)0x00000000L)
 
-/* 基准组：time_init 写一次（后端初始化第 6 步，单线程），之后只读。 */
-static LARGE_INTEGER time_qpc_base, time_qpc_frequency;
-static uint64_t time_wall_base;   /* GetSystemTimePreciseAsFileTime，100ns */
-static uint64_t time_uptime_base; /* KUSER_SHARED_DATA.InterruptTime，100ns */
-/* 共享仅增虚拟偏移（100ns）：纯延时正常完成时以 CAS 补尚缺时长；视图计算读取。 */
-static _Atomic uint64_t time_offset;
-/* 已发布视图的单调下限（100ns）：每次视图计算以 CAS 推进；所有视图读者读写。 */
-static _Atomic uint64_t time_floor;
+time_state_t g_time_state;
 
 /* KUSER_SHARED_DATA 字段偏移（docs/handlers/time.md#时间与共享页）。 */
 enum {
@@ -55,86 +49,31 @@ static uint64_t ksystem_time(size_t offset)
 void time_init(void)
 {
     common_errors_t saved = common_errors_save();
-    QueryPerformanceFrequency(&time_qpc_frequency);
-    QueryPerformanceCounter(&time_qpc_base);
+    LARGE_INTEGER frequency = {0}, counter = {0};
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&counter);
+    g_time_state.qpc_frequency = (uint64_t)frequency.QuadPart;
+    g_time_state.qpc_base = (uint64_t)counter.QuadPart;
     FILETIME wall;
     ZeroMemory(&wall, sizeof(wall));
     GetSystemTimePreciseAsFileTime(&wall);
-    time_wall_base = ((uint64_t)wall.dwHighDateTime << 32) | wall.dwLowDateTime;
-    time_uptime_base = ksystem_time(KUSER_INTERRUPT_TIME);
+    g_time_state.wall_base = ((uint64_t)wall.dwHighDateTime << 32) | wall.dwLowDateTime;
+    g_time_state.uptime_base = ksystem_time(KUSER_INTERRUPT_TIME);
     common_errors_restore(saved);
 }
 
 /* ---------------------------------------------------------------- 时间视图 */
 
-static uint64_t ticks_to_units(uint64_t ticks)
-{
-    uint64_t f = (uint64_t)time_qpc_frequency.QuadPart;
-    return ticks / f * TIME_UNITS_PER_SECOND + ticks % f * TIME_UNITS_PER_SECOND / f;
-}
-
-static uint64_t units_to_ticks(uint64_t units)
-{
-    uint64_t f = (uint64_t)time_qpc_frequency.QuadPart;
-    return units / TIME_UNITS_PER_SECOND * f + units % TIME_UNITS_PER_SECOND * f / TIME_UNITS_PER_SECOND;
-}
-
-/* 真实经过时间（自 time_init，100ns），不含偏移。 */
-static uint64_t raw_elapsed(void)
+static uint64_t time_counter_local(void)
 {
     common_errors_t saved = common_errors_save();
-    LARGE_INTEGER now;
-    now.QuadPart = 0;
-    QueryPerformanceCounter(&now);
+    LARGE_INTEGER counter = {0};
+    QueryPerformanceCounter(&counter);
     common_errors_restore(saved);
-    return ticks_to_units((uint64_t)(now.QuadPart - time_qpc_base.QuadPart));
+    return (uint64_t)counter.QuadPart;
 }
 
-/* 视图经过时间：max(raw + 偏移, 下限)，并把下限推进到返回值。 */
-static uint64_t view_from_raw(uint64_t raw)
-{
-    uint64_t view = raw + atomic_load_explicit(&time_offset, memory_order_acquire);
-    uint64_t floor = atomic_load_explicit(&time_floor, memory_order_acquire);
-    while (view > floor)
-        if (atomic_compare_exchange_weak_explicit(&time_floor, &floor, view, memory_order_acq_rel,
-                                                  memory_order_acquire))
-            return view;
-    return floor;
-}
-
-static uint64_t view_elapsed(void)
-{
-    return view_from_raw(raw_elapsed());
-}
-
-/* 纯延时正常完成：视图低于 target 时把偏移增加差值；并发重叠的补时只补尚缺部分。 */
-static void advance_to(uint64_t target)
-{
-    uint64_t offset = atomic_load_explicit(&time_offset, memory_order_acquire);
-    for (;;) {
-        uint64_t current = raw_elapsed() + offset;
-        if (current >= target)
-            return;
-        if (atomic_compare_exchange_weak_explicit(&time_offset, &offset, offset + (target - current),
-                                                  memory_order_acq_rel, memory_order_acquire))
-            return;
-    }
-}
-
-static uint64_t uptime_view(void)
-{
-    return time_uptime_base + view_elapsed();
-}
-
-static uint64_t wall_view(void)
-{
-    return time_wall_base + view_elapsed();
-}
-
-static uint64_t qpc_view(void)
-{
-    return (uint64_t)time_qpc_base.QuadPart + units_to_ticks(view_elapsed());
-}
+#include "time_view_int.h"
 
 uint64_t time_tsc(void)
 {
@@ -169,12 +108,12 @@ uint64_t time_shared_read(uint64_t offset, unsigned size)
     for (unsigned i = 0; i < size; i++)
         bytes[i] = kuser[offset + i];
     uint64_t elapsed = view_elapsed();
-    uint64_t uptime = time_uptime_base + elapsed;
+    uint64_t uptime = g_time_state.uptime_base + elapsed;
     ULONG multiplier = *(const volatile ULONG *)(kuser + KUSER_TICK_MULTIPLIER);
     uint64_t ms = uptime / TIME_UNITS_PER_MS;
     const shared_field_t fields[] = {
         ksystem_field(KUSER_INTERRUPT_TIME, uptime),
-        ksystem_field(KUSER_SYSTEM_TIME, time_wall_base + elapsed),
+        ksystem_field(KUSER_SYSTEM_TIME, g_time_state.wall_base + elapsed),
         ksystem_field(KUSER_TICK_COUNT, (ms << 24) / multiplier),
         ulong_field(KUSER_PHYSICAL_PAGES, (ULONG)(g_hardware_profile.memory_bytes / 4096)),
         ulong_field(KUSER_ACTIVE_PROCESSORS, hardware_logical_processors()),
@@ -392,3 +331,4 @@ clock_t time_crt_clock(const api_binding_t *b)
     call_log_result("%s 时间改写：返回=%ld", b->name, (long)result);
     return result;
 }
+

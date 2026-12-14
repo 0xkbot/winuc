@@ -42,6 +42,10 @@ flowchart LR
 
 ## 接管入口
 
+WoW64 的原生 AMD64 NT 内存入口使用同原型 C64 handler。在其真实64位帧中调用原 NT 目标，必要的 NX 保护改写、region 发布、查询视图与写入完成量处理通过 `context_native_call32` 同步调用本模块的共享策略。参数按各自 ABI 解释，不能用 x86 NT 入口代替原生调用。
+
+PE32 memory 模块拥有原生 NT 绑定数组，初始化时登记给 api。C64 只借用固定宽度描述 `{ uint32_t binding_address, target_address; }`：前者供本次 C32 策略定位绑定，后者指向同一绑定的原子64位 target 字段，由 C64 acquire 读取；不复制目标值或按 C64 布局读取 PE32 结构体。绑定与描述均在 guest 执行前建立，进程期有效。调用期间的原地址、长度、旧保护与结果只存于真实 handler 调用栈，不建立跨调用的完成记录。
+
 各入口的同原型 HOOK 是 api 的薄包装（[内置登记](../api.md#内置登记)），按所属绑定调用下列共享实现。共享实现以 `API_ORIGINAL(b, 原型)` 调用本绑定的原函数，形参与返回类型均与原函数相同。这些实现都在本承载线程的 GUEST 域和样本栈上运行，期间不持项目锁。Zw* 与 Nt* 为 ntdll 同一地址，经 [api_match](../api.md#注册与填表) 按地址命中同一绑定；[syscall 门](../syscall.md#门帧与适配)以 NT 目标进入同一 HOOK。
 
 ```c
@@ -123,7 +127,7 @@ NTSTATUS memory_nt_write_virtual_memory(const api_binding_t *b, HANDLE process, 
 
 带进程句柄的入口以 [common_same_object](../common.md#系统入口与对象身份)`(process, GetCurrentProcess())` 判定目标：true 按下列各组规则处理；false 以原实参调用原函数，不提交 region、不打印干预行。不带进程句柄的入口作用于本进程。当前进程伪句柄 `(HANDLE)-1` 作实参时 NtCompareObjects 返回相同对象（本机 Windows 11 26300 x64 与 WoW64 x86：ntdll 与 syscall 门入口以伪句柄调用，宿主侧确认已去 X 并登记）。
 
-我方撤 X 统一使用 `memory_protect_host`（[保护转换](#保护转换)）。它以 当前进程伪句柄 `(HANDLE)-1`，调用 common 的私有 NT 入口 `g_nt.protect_virtual_memory`（[common](../common.md#初始化与状态)）；region 与定制内存接口也使用此函数撤 X。Win32 release 则经 [common_query_memory](../common.md#系统入口与对象身份) 取得原分配范围。这两类内部调用都不经过 guest 安装的 hook、不执行 ntdll 代码，也不改变 LastError 与 TEB.LastStatusValue。
+我方撤 X 统一使用 `memory_protect_host`（[保护转换](#保护转换)）。它经 common 的 `common_protect_guest` 以当前进程伪句柄 `(HANDLE)-1` 执行私有 NT 请求（[common](../common.md#初始化与状态)）；region 与定制内存接口也使用此函数撤 X。Win32 release 则经 [common_query_guest](../common.md#系统入口与对象身份) 取得原分配范围。内部地址与长度保留 64 位，不随调用方 ABI 收窄。这两类内部调用都不经过 guest 安装的 hook，也不改变当前错误值。
 
 撤 X 返回失败状态属于我方 NX 干预实际失败，按[致命终止](../common.md#致命终止)记录 `operation=NtProtectVirtualMemory`、实际状态、地址与长度后终止。Nt 入口在原调用成功后经 `common_copy_required` 读取系统回写的基址与长度（实际读取失败同上终止）。
 
@@ -156,6 +160,8 @@ NTSTATUS memory_nt_write_virtual_memory(const api_binding_t *b, HANDLE process, 
 旧保护输出取 Windows 回报的首页旧保护。首页属于 region 内非 `host_x` 块时，HOOK 将其修正为 `memory_guest_protection(旧保护, 调用前 current_x)`；否则保持原样。第一次调用失败时，HOOK 将原返回值交给样本，不提交变更，也不修正输出。
 
 撤 X 或修正旧保护时，在本次提交后经 [call_log_result](../trace.md#干预行为记录) 打印本次请求保护、最终宿主保护、样本可见旧保护与返回值，例如 `VirtualProtect 保护改写：请求=0x40，实际=0x04，可见旧保护=0x20，返回=1`；Nt 入口的返回值为 NTSTATUS。本次调用既未撤 X、也未修正旧保护输出时，不打印干预行，结果仍由参数日志的结果行记录。
+
+`memory_track_code` 的 bool 结果只表示本次真实撤 X，Protect 完成点按实际结果合并 `removed`。仅登记 `MEM_IMAGE` 并保留宿主 X 时，不按撤 X 打印保护改写；旧保护确有修正时仍沿原规则报告。写入完成点忽略该返回值，保留原登记行为。
 
 ### 释放
 
@@ -224,7 +230,7 @@ DWORD memory_guest_protection(DWORD p, bool x);
 bool memory_has_x(DWORD p);
 /* 我方撤 X：经 g_nt.protect_virtual_memory 以当前进程伪句柄 (HANDLE)-1 把本进程 [p, p+n) 设为 protection；不经 guest hook、
  * 不改变两个当前错误值。失败记录 operation=NtProtectVirtualMemory 与实际状态后终止。memory、region、env 定制内存接口共用。 */
-void memory_protect_host(gaddr_t p, size_t n, DWORD protection);
+void memory_protect_host(gaddr_t p, uint64_t n, DWORD protection);
 ```
 
 | guest 基础保护 | 宿主基础保护 |

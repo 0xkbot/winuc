@@ -16,7 +16,7 @@ api 以 `name`、`hook` 和 `target` 表达持久绑定；dispatch 为本次调�
 /* 持久绑定：name / hook 静态只读；hook 为零时只记录 SDK 参数，按原 target 执行。 */
 typedef struct api_binding {
     const char *name;              // 静态 HOOK/COM 名；只由静态初始化写入
-    gaddr_t hook;                  // 非零为同原型接管入口；零为纯日志绑定
+    uintptr_t hook;                // 后端自有同原型入口；宿主可寻址，零为纯日志绑定
     _Atomic(gaddr_t) target;       // 长期绑定 release 写 / acquire 读；零表示未绑定或已卸载
 } api_binding_t;
 
@@ -49,10 +49,10 @@ flowchart LR
 ```c
 /* 按名字解析已装载映像的导出：导出目录 → 名称表 → 序号 → 地址表 → RVA + 模块基址。
  * 只读映像，不调用 loader 入口；RVA 为 0 表示空槽，RVA 落在导出目录范围内表示 forwarder，两者返回 false。 */
-bool pe_export_lookup(uintptr_t base, const char *name, gaddr_t *out);
+bool pe_export_lookup(gaddr_t base, const char *name, gaddr_t *out);
 ```
 
-导出解析按名字对名称表做二分查找，不跟随转发项。跟随转发项需要按名字定位其它模块的基址，这会要求调用 loader 入口或维护模块副本，两种做法都与既有约束冲突。
+导出解析按实际 PE32/PE32+ 可选头取得导出目录，完整 guest 基址不转换为宿主指针。本次读取实际失败沿内部失败边界处理。名称表使用二分查找，不跟随转发项。跟随转发项需要按名字定位其它模块的基址，这会要求调用 loader 入口或维护模块副本，两种做法都与既有约束冲突。
 
 样本经 IAT 或动态解析取得的是所在模块的导出地址，dispatch 按该地址匹配，因此登记范围按导出形态区分：
 
@@ -176,3 +176,5 @@ sequenceDiagram
 ```
 
 专项绑定的触发点、接口引用和方法槽见 [hardware 的专项方法绑定](handlers/hardware.md#专项方法绑定)。CoCreateInstance / Ex、CoGetClassObject 的同原型组合入口在真实调用成功后，将原 CLSID 与原 CoCreateInstance 函数指针传给 WMI；DXGI / D3D11 创建入口则将本次成功交付的真实对象借给 DXGI。专项模块不包含 `api_int.h`，也不读取内部导出索引。
+
+WoW64 后端的原生 NT 同原型入口由 memory 与 handlers 各自持有静态绑定数组，初始化时与 WMI / DXGI 一起登记。api 借用这四组数组至进程结束；AMD64 后端只登记 WMI / DXGI 两组。原生绑定的目标来自本进程已装载的 ntdll64，实际原调用仍在所属的 C64 帧中执行。

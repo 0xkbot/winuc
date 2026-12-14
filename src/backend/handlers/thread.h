@@ -29,4 +29,10 @@ BOOL thread_set_thread_context(const api_binding_t *b, HANDLE thread, const CONT
 NTSTATUS thread_nt_get_context_thread(const api_binding_t *b, HANDLE thread, CONTEXT *context);
 NTSTATUS thread_nt_set_context_thread(const api_binding_t *b, HANDLE thread, CONTEXT *context);
 
+/* Native AMD64 frames call these through context_native_call32; borrowed internal
+ * packet addresses last only until the synchronous call returns. No project locks/VEH. */
+/* GPR/segments/FX layout is runtime_cpu_state_t, followed by six virtual debug registers. */
+void thread_native_cpu_read(uint64_t handle, uint64_t packet);
+void thread_native_cpu_write(uint64_t handle, uint64_t packet, uint32_t flags);
+
 #endif

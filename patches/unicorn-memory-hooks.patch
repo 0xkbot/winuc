@@ -268,7 +268,7 @@ index 1b70aa4..0981c14 100644
  #undef ABI_TYPE
  #undef DATA_TYPE
 diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
-index 3d0bebd..6086147 100644
+index 3d0bebd..66c49fd 100644
 --- a/qemu/accel/tcg/cputlb.c
 +++ b/qemu/accel/tcg/cputlb.c
 @@ -36,6 +36,7 @@
@@ -358,17 +358,30 @@ index 3d0bebd..6086147 100644
          assert(tlb_hit(uc, entry->addr_code, addr));
      }
  
-@@ -1178,6 +1211,9 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
+@@ -1171,6 +1204,12 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
+         if (hostp) {
+             *hostp = NULL;
+         }
++        if (uc->win) {
++            /* Managed high addresses have no HOST pointer. Their real guest
++             * address still identifies the code page; translation fetches
++             * bytes through the existing load helper. */
++            return (tb_page_addr_t)addr;
++        }
+         return -1;
+     }
+ 
+@@ -1178,6 +1217,9 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
      if (hostp) {
          *hostp = p;
      }
 +    if (uc->win) {
-+        return (tb_page_addr_t)(uintptr_t)p;
++        return (tb_page_addr_t)addr;
 +    }
      return qemu_ram_addr_from_host_nofail(env->uc, p);
  }
  
-@@ -1194,7 +1230,21 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+@@ -1194,7 +1236,21 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
      struct uc_struct *uc = cpu->uc;
  #endif
      ram_addr_t ram_addr = mem_vaddr + iotlbentry->addr;
@@ -391,7 +404,7 @@ index 3d0bebd..6086147 100644
  
      if (mr && (mr->perms & UC_PROT_EXEC) != 0) {
          struct page_collection *pages
-@@ -1507,6 +1557,133 @@ load_memop(const void *haddr, MemOp op)
+@@ -1507,6 +1563,137 @@ load_memop(const void *haddr, MemOp op)
      }
  }
  
@@ -478,6 +491,22 @@ index 3d0bebd..6086147 100644
 +    win_access_exit(uc, retaddr, synced);
 +}
 +
++static void win_memory_fault_retry(CPUArchState *env, target_ulong address,
++    unsigned size, uint64_t value, uintptr_t retaddr,
++    const runtime_memory_fault_t *fault, bool *synced)
++{
++    struct uc_struct *uc = env->uc;
++    unsigned flush_count = uc->tcg_ctx->tb_ctx.tb_flush_count;
++    bool counted = uc->count_hook != 0;
++    bool handled = win_memory_invalid(env, address, size, value, retaddr, fault, synced);
++    if (handled && retaddr)
++        uc_win_hook_return(uc, retaddr, flush_count, counted);
++    if (uc->stop_request || uc->quit_request)
++        win_access_exit(uc, retaddr, *synced);
++    if (!handled)
++        win_memory_failure(env, retaddr, fault, *synced);
++}
++
 +static CPUTLBEntry *win_memory_access(CPUArchState *env, target_ulong address,
 +    unsigned size, TCGMemOpIdx oi, MMUAccessType type, uint64_t value,
 +    uintptr_t retaddr, bool *synced)
@@ -503,21 +532,9 @@ index 3d0bebd..6086147 100644
 +            uc->win_exit = true;
 +            win_access_exit(uc, retaddr, *synced);
 +            break;
-+        case RUNTIME_ACCESS_FAULT: {
-+            unsigned flush_count = uc->tcg_ctx->tb_ctx.tb_flush_count;
-+            bool counted = uc->count_hook != 0;
-+            bool handled = win_memory_invalid(env, address, size, value, retaddr, &fault, synced);
-+            if (handled && retaddr)
-+                uc_win_hook_return(uc, retaddr, flush_count, counted);
-+            if (uc->stop_request || uc->quit_request) {
-+                win_access_exit(uc, retaddr, *synced);
-+            }
-+            if (handled) {
-+                continue;
-+            }
-+            win_memory_failure(env, retaddr, &fault, *synced);
-+            break;
-+        }
++        case RUNTIME_ACCESS_FAULT:
++            win_memory_fault_retry(env, address, size, value, retaddr, &fault, synced);
++            continue;
 +        }
 +    }
 +}
@@ -525,7 +542,7 @@ index 3d0bebd..6086147 100644
  static inline uint64_t
  load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
              uintptr_t retaddr, MemOp op, bool code_read,
-@@ -1539,6 +1716,25 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+@@ -1539,6 +1726,28 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
                               mmu_idx, retaddr);
      }
  
@@ -542,6 +559,9 @@ index 3d0bebd..6086147 100644
 +        if (uc->stop_request || uc->quit_request) {
 +            win_access_exit(uc, retaddr, synced);
 +        }
++#if HOST_LONG_BITS == 32
++    win_load_retry:
++#endif
 +        entry = win_memory_access(env, addr, size, oi, access_type, 0, retaddr, &synced);
 +        index = tlb_index(env, mmu_idx, addr);
 +        tlb_addr = (code_read ? entry->addr_code : entry->addr_read) & ~TLB_INVALID_MASK;
@@ -551,7 +571,7 @@ index 3d0bebd..6086147 100644
      /* If the TLB entry is for a different page, reload and try again.  */
      if (!tlb_hit(env->uc, tlb_addr, addr)) {
          if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
-@@ -1769,6 +1965,7 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+@@ -1769,6 +1978,7 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
          }
      }
  
@@ -559,18 +579,28 @@ index 3d0bebd..6086147 100644
      /* Handle anything that isn't just a straight memory access.  */
      if (unlikely(tlb_addr & ~TARGET_PAGE_MASK)) {
          CPUIOTLBEntry *iotlbentry;
-@@ -1792,6 +1989,10 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+@@ -1792,6 +2002,20 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
  
          /* Handle I/O access.  */
          if (likely(tlb_addr & TLB_MMIO)) {
 +            if (uc->win) {
++#if HOST_LONG_BITS == 32
++                if (addr > UINT32_MAX) {
++                    runtime_memory_fault_t fault = {0};
++                    if (!runtime_memory_read(addr, size, code_read, &res, &fault)) {
++                        win_memory_fault_retry(env, addr, size, 0, retaddr, &fault, &synced);
++                        goto win_load_retry;
++                    }
++                    goto _out;
++                }
++#endif
 +                res = runtime_redirect_read(addr, size);
 +                goto _out;
 +            }
              res = io_readx(env, iotlbentry, mmu_idx, addr, retaddr,
                              access_type, op ^ (need_swap * MO_BSWAP));
              goto _out;
-@@ -2178,6 +2379,25 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+@@ -2178,6 +2402,28 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
                               mmu_idx, retaddr);
      }
  
@@ -587,6 +617,9 @@ index 3d0bebd..6086147 100644
 +        if (uc->stop_request || uc->quit_request) {
 +            win_access_exit(uc, retaddr, synced);
 +        }
++#if HOST_LONG_BITS == 32
++    win_store_retry:
++#endif
 +        entry = win_memory_access(env, addr, size, oi, MMU_DATA_STORE, val, retaddr, &synced);
 +        index = tlb_index(env, mmu_idx, addr);
 +        tlb_addr = tlb_addr_write(entry) & ~TLB_INVALID_MASK;
@@ -596,7 +629,7 @@ index 3d0bebd..6086147 100644
      /* If the TLB entry is for a different page, reload and try again.  */
      if (!tlb_hit(env->uc, tlb_addr, addr)) {
          if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
-@@ -2325,6 +2545,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+@@ -2325,6 +2571,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
          tlb_addr = tlb_addr_write(entry);
      }
  
@@ -604,18 +637,30 @@ index 3d0bebd..6086147 100644
      /* Handle anything that isn't just a straight memory access.  */
      if (unlikely(tlb_addr & ~TARGET_PAGE_MASK)) {
          CPUIOTLBEntry *iotlbentry;
-@@ -2348,6 +2569,10 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+@@ -2348,6 +2595,22 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
  
          /* Handle I/O access.  */
          if (tlb_addr & TLB_MMIO) {
 +            if (uc->win) {
++#if HOST_LONG_BITS == 32
++                if (addr > UINT32_MAX) {
++                    runtime_memory_fault_t fault = {0};
++                    if (tlb_addr & TLB_NOTDIRTY)
++                        notdirty_write(env_cpu(env), addr, size, iotlbentry, retaddr, entry);
++                    if (!runtime_memory_write(addr, size, val, &fault)) {
++                        win_memory_fault_retry(env, addr, size, val, retaddr, &fault, &synced);
++                        goto win_store_retry;
++                    }
++                    return;
++                }
++#endif
 +                runtime_redirect_write(addr, size, val);
 +                return;
 +            }
              io_writex(env, iotlbentry, mmu_idx, val, addr, retaddr,
                        op ^ (need_swap * MO_BSWAP));
              return;
-@@ -2575,6 +2800,207 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2575,6 +2838,222 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
      cpu_stq_data_ra(env, ptr, val, 0);
  }
  
@@ -719,6 +764,9 @@ index 3d0bebd..6086147 100644
 +    uint64_t page = address & TARGET_PAGE_MASK;
 +    int prot = runtime_tlb_page(env->uc->win, page, &code, &redirect);
 +    return (prot & (PAGE_READ | PAGE_WRITE)) == (PAGE_READ | PAGE_WRITE) &&
++#if HOST_LONG_BITS == 32
++           address <= UINT32_MAX && size <= 8 &&
++#endif
 +           !redirect && !(address & (size - 1)) &&
 +           (address & ~TARGET_PAGE_MASK) + size <= TARGET_PAGE_SIZE;
 +}
@@ -753,10 +801,10 @@ index 3d0bebd..6086147 100644
 +    runtime_memory_fault_t fault = {0};
 +    bool loaded = true;
 +    if (win_atomic_direct_page(env, address, size)) {
-+        runtime_atomic_cmpxchg_direct((uintptr_t)address, size, compare, value, observed);
++        runtime_atomic_cmpxchg_direct(address, size, compare, value, observed);
 +    } else {
 +        cpu_restore_state(env->uc->cpu, retaddr, false);
-+        loaded = runtime_atomic_cmpxchg_probe((uintptr_t)address, size, compare, value, observed, &fault);
++        loaded = runtime_atomic_cmpxchg_probe(address, size, compare, value, observed, &fault);
 +    }
 +    if (!loaded) {
 +        win_atomic_failed(env, address, size, retaddr, &fault);
@@ -820,10 +868,22 @@ index 3d0bebd..6086147 100644
 +    return result;
 +}
 +
++#if defined(CONFIG_WIN32)
++Int128 uc_win_atomic_cmpxchg16(CPUArchState *env, target_ulong address,
++                              Int128 compare, Int128 value, uintptr_t retaddr)
++{
++    TCGMemOpIdx oi = make_memop_idx(MO_TEQ | MO_ALIGN_16, cpu_mmu_index(env, false));
++    win_atomic_result_t result = win_atomic_memory(env, address, 16, WIN_ATOMIC_CMPXCHG,
++        (runtime_atomic_value_t){int128_getlo(compare), int128_gethi(compare)},
++        (runtime_atomic_value_t){int128_getlo(value), int128_gethi(value)}, oi, retaddr);
++    return int128_make128(result.old_value.lo, result.old_value.hi);
++}
++#endif
++
  /* First set of helpers allows passing in of OI and RETADDR.  This makes
     them callable from other helpers.  */
  
-@@ -2585,6 +3011,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2585,6 +3064,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define ATOMIC_MMU_LOOKUP atomic_mmu_lookup(env, addr, oi, retaddr)
  #define ATOMIC_MMU_CLEANUP
  #define ATOMIC_MMU_IDX   get_mmuidx(oi)
@@ -831,7 +891,7 @@ index 3d0bebd..6086147 100644
  
  #define DATA_SIZE 1
  #include "atomic_template.h"
-@@ -2595,7 +3022,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2595,7 +3075,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define DATA_SIZE 4
  #include "atomic_template.h"
  
@@ -840,7 +900,7 @@ index 3d0bebd..6086147 100644
  #define DATA_SIZE 8
  #include "atomic_template.h"
  #endif
-@@ -2610,6 +3037,8 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2610,6 +3090,8 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #undef EXTRA_ARGS
  #undef ATOMIC_NAME
  #undef ATOMIC_MMU_LOOKUP
@@ -849,7 +909,7 @@ index 3d0bebd..6086147 100644
  #define EXTRA_ARGS         , TCGMemOpIdx oi
  #define ATOMIC_NAME(X)     HELPER(glue(glue(atomic_ ## X, SUFFIX), END))
  #define ATOMIC_MMU_LOOKUP  atomic_mmu_lookup(env, addr, oi, GETPC())
-@@ -2623,7 +3052,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2623,7 +3105,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define DATA_SIZE 4
  #include "atomic_template.h"
  
@@ -858,3 +918,56 @@ index 3d0bebd..6086147 100644
  #define DATA_SIZE 8
  #include "atomic_template.h"
  #endif
+diff --git a/qemu/include/exec/cpu_ldst.h b/qemu/include/exec/cpu_ldst.h
+index 3f504bd..2cffec2 100644
+--- a/qemu/include/exec/cpu_ldst.h
++++ b/qemu/include/exec/cpu_ldst.h
+@@ -54,6 +54,12 @@
+ 
+ #include "cpu-defs.h"
+ #include "cpu.h"
++#if defined(CONFIG_WIN32)
++#include "qemu/int128.h"
++/* Managed x86 CMPXCHG16B also exists on a PE32 HOST without compiler CAS128. */
++Int128 uc_win_atomic_cmpxchg16(CPUArchState *env, target_ulong address,
++                              Int128 compare, Int128 value, uintptr_t retaddr);
++#endif
+ 
+ typedef target_ulong abi_ptr;
+ #define TARGET_ABI_FMT_ptr TARGET_ABI_FMT_lx
+diff --git a/qemu/include/exec/cpu-common.h b/qemu/include/exec/cpu-common.h
+--- a/qemu/include/exec/cpu-common.h
++++ b/qemu/include/exec/cpu-common.h
+@@ -25,9 +25,18 @@
+ #endif
+ 
+ /* address in the RAM (different from a physical address) */
++#if defined(_WIN32)
++/* WinUc uses real guest addresses as managed translation-page keys, including
++ * the native half of WoW64 in a PE32 HOST. RAM offsets remain integers; host
++ * pointers and TLB addends keep their own uintptr_t representation. */
++typedef uint64_t ram_addr_t;
++#  define RAM_ADDR_MAX UINT64_MAX
++#  define RAM_ADDR_FMT "%" PRIx64
++#else
+ typedef uintptr_t ram_addr_t;
+ #  define RAM_ADDR_MAX UINTPTR_MAX
+ #  define RAM_ADDR_FMT "%" PRIxPTR
++#endif
+ 
+ /* memory API */
+ 
+diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -142,7 +142,9 @@
+ 
+ /* In system mode we want L1_MAP to be based on ram offsets,
+    while in user mode we want it to be based on virtual addresses.  */
+-#if HOST_LONG_BITS < TARGET_PHYS_ADDR_SPACE_BITS
++#if defined(_WIN32)
++# define L1_MAP_ADDR_SPACE_BITS  TARGET_PHYS_ADDR_SPACE_BITS
++#elif HOST_LONG_BITS < TARGET_PHYS_ADDR_SPACE_BITS
+ # define L1_MAP_ADDR_SPACE_BITS  HOST_LONG_BITS
+ #else
+ # define L1_MAP_ADDR_SPACE_BITS  TARGET_PHYS_ADDR_SPACE_BITS

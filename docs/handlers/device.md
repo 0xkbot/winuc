@@ -28,3 +28,16 @@ NTSTATUS device_nt_io_control_file(const api_binding_t *b, HANDLE file, HANDLE e
                                             PVOID context, PIO_STATUS_BLOCK status, ULONG control, PVOID input,
                                             ULONG input_length, PVOID output, ULONG output_length);
 ```
+
+## WoW64 原生入口
+
+WoW64 native64 NtDeviceIoControlFile 在原 AMD64 帧直接调用同源编译的硬件生成器，写实际输出和原生 IO_STATUS_BLOCK，并在同一帧完成干预日志。表外请求按准确原型和原参数调用 Windows，不再借用 C32 生成包或执行辅助跨位调用。
+
+```c
+/* AMD64 ABI；与 hardware_device_output 共用生成、长度和部分输出算法。
+ * 输出及临时结果归当前实际帧，无项目锁、非 VEH，不保留借用。 */
+bool hardware_device_output64(ULONG control, const void *input, void *output,
+    ULONG capacity, NTSTATUS *status, ULONG_PTR *bytes);
+```
+
+该入口保留生成器的输入先消费和同址输入输出语义。原生路径的编码只消费固定画像，使用系统 RTL 的显式长度 ACP 转换，调用前后保护 TEB32/TEB64 的错误值；普通 A/W 接口继续使用所属 Win32 转换，不把原生画像转换作为一般编码接口。

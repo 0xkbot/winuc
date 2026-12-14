@@ -1,5 +1,6 @@
 /* Windows owns Suspend/Resume; Get/Set operate the bound virtual CPU. See docs/handlers/thread.md. */
 #include "thread.h"
+#include "native_thread_int.h"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
 #include "backend/runtime/runtime.h"
@@ -33,7 +34,7 @@ HANDLE thread_create(const api_binding_t *b, LPSECURITY_ATTRIBUTES security, SIZ
     HANDLE handle = API_ORIGINAL(b, HANDLE(WINAPI *)(LPSECURITY_ATTRIBUTES, SIZE_T,
         LPTHREAD_START_ROUTINE, LPVOID, DWORD, LPDWORD))(security, stack_size, start, parameter, flags, id);
     if (handle != NULL)
-        runtime_thread_created(handle);
+        runtime_thread_created((uint64_t)(intptr_t)handle);
     return handle;
 }
 
@@ -43,7 +44,7 @@ HANDLE thread_create_remote(const api_binding_t *b, HANDLE process, LPSECURITY_A
     HANDLE handle = API_ORIGINAL(b, HANDLE(WINAPI *)(HANDLE, LPSECURITY_ATTRIBUTES, SIZE_T,
         LPTHREAD_START_ROUTINE, LPVOID, DWORD, LPDWORD))(process, security, stack_size, start, parameter, flags, id);
     if (handle != NULL && common_same_object(process, GetCurrentProcess()))
-        runtime_thread_created(handle);
+        runtime_thread_created((uint64_t)(intptr_t)handle);
     return handle;
 }
 
@@ -55,7 +56,7 @@ HANDLE thread_create_remote_ex(const api_binding_t *b, HANDLE process, LPSECURIT
         LPTHREAD_START_ROUTINE, LPVOID, DWORD, LPPROC_THREAD_ATTRIBUTE_LIST, LPDWORD))(
             process, security, stack_size, start, parameter, flags, attributes, id);
     if (handle != NULL && common_same_object(process, GetCurrentProcess()))
-        runtime_thread_created(handle);
+        runtime_thread_created((uint64_t)(intptr_t)handle);
     return handle;
 }
 
@@ -69,7 +70,7 @@ NTSTATUS thread_nt_create_ex(const api_binding_t *b, PHANDLE handle, ACCESS_MASK
     if (status >= 0 && common_same_object(process, GetCurrentProcess())) {
         HANDLE created = NULL;
         common_copy_required(&created, handle, sizeof(created));
-        runtime_thread_created(created);
+        runtime_thread_created((uint64_t)(intptr_t)created);
     }
     return status;
 }
@@ -81,7 +82,7 @@ uintptr_t thread_begin_ex(const api_binding_t *b, void *security, unsigned stack
         unsigned (__stdcall *)(void *), void *, unsigned, unsigned *))(
             security, stack_size, start, parameter, flags, id);
     if (handle != 0)
-        runtime_thread_created((HANDLE)handle);
+        runtime_thread_created((uint64_t)(intptr_t)handle);
     return handle;
 }
 
@@ -225,7 +226,7 @@ static void fnsave_to_fx(BYTE *fx, const FLOATING_SAVE_AREA *f)
 
 static bool get_managed(HANDLE handle, CONTEXT *context, NTSTATUS *status)
 {
-    uc_engine *uc = runtime_thread_cpu(handle);
+    uc_engine *uc = runtime_thread_cpu((uint64_t)(intptr_t)handle);
     if (uc == NULL)
         return false;
     common_errors_t saved = common_errors_save();
@@ -257,7 +258,7 @@ static bool get_managed(HANDLE handle, CONTEXT *context, NTSTATUS *status)
 
 static bool set_managed(HANDLE handle, const CONTEXT *context, NTSTATUS *status)
 {
-    uc_engine *uc = runtime_thread_cpu(handle);
+    uc_engine *uc = runtime_thread_cpu((uint64_t)(intptr_t)handle);
     if (uc == NULL)
         return false;
     common_errors_t saved = common_errors_save();
@@ -342,3 +343,49 @@ NTSTATUS thread_nt_set_context_thread(const api_binding_t *b, HANDLE thread, CON
         return API_ORIGINAL(b, nt_context_t)(thread, context);
     return status;
 }
+
+#if !defined(_WIN64)
+static const int native_debug_ids[6] = {UC_X86_REG_DR0, UC_X86_REG_DR1, UC_X86_REG_DR2,
+    UC_X86_REG_DR3, UC_X86_REG_DR6, UC_X86_REG_DR7};
+void thread_native_cpu_read(uint64_t handle, uint64_t output)
+{
+    common_errors_t saved = common_errors_save();
+    uc_engine *uc = runtime_thread_cpu(handle);
+    native_thread_packet_t packet = {0};
+    uc_win_x86_state_get(uc, &packet.cpu);
+    for (unsigned i = 0; i < 6; i++) uc_reg_read(uc, native_debug_ids[i], &packet.debug[i]);
+    common_copy_to_guest_required(output, &packet, sizeof(packet));
+    common_errors_restore(saved);
+}
+void thread_native_cpu_write(uint64_t handle, uint64_t input, uint32_t flags)
+{
+    common_errors_t saved = common_errors_save();
+    uc_engine *uc = runtime_thread_cpu(handle);
+    native_thread_packet_t packet = {0};
+    common_copy_from_guest_required(&packet, input, sizeof(packet));
+    runtime_cpu_state_t before = {0};
+    uc_win_x86_state_get(uc, &before);
+    uc_win_x86_state_set(uc, &packet.cpu);
+    if ((flags & 0x10) != 0)
+        for (unsigned i = 0; i < 6; i++) uc_reg_write(uc, native_debug_ids[i], &packet.debug[i]);
+    if ((flags & 1) != 0) {
+        if (before.segment[1].selector != packet.cpu.segment[1].selector)
+            uc_reg_write(uc, UC_X86_REG_CS, &packet.cpu.segment[1].selector);
+        if (before.segment[2].selector != packet.cpu.segment[2].selector)
+            uc_reg_write(uc, UC_X86_REG_SS, &packet.cpu.segment[2].selector);
+        uc_reg_write(uc, UC_X86_REG_RIP, &packet.cpu.pc);
+    }
+    if ((flags & 4) != 0) {
+        if (before.segment[3].selector != packet.cpu.segment[3].selector)
+            uc_reg_write(uc, UC_X86_REG_DS, &packet.cpu.segment[3].selector);
+        if (before.segment[0].selector != packet.cpu.segment[0].selector)
+            uc_reg_write(uc, UC_X86_REG_ES, &packet.cpu.segment[0].selector);
+        if (before.segment[4].selector != packet.cpu.segment[4].selector)
+            uc_reg_write(uc, UC_X86_REG_FS, &packet.cpu.segment[4].selector);
+        if (before.segment[5].selector != packet.cpu.segment[5].selector)
+            uc_reg_write(uc, UC_X86_REG_GS, &packet.cpu.segment[5].selector);
+    }
+    common_errors_restore(saved);
+}
+
+#endif
