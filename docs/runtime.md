@@ -237,7 +237,7 @@ typedef struct runtime_native_entry {
 } runtime_native_entry_t;
 ```
 
-入场只从交接 CPU 和实例的 TEB 视图取得数据。普通执行、异常投递、暂停和继续均不为关闭读取返回槽、查询函数表或虚拟展开。x86 保留入场 SEH 链头，因为回调会有自己的登记。AMD64 保留可作为帧指针的非易失整数寄存器，关闭时当前回调的寄存器不能代替它们。无须为关闭保存浮点、XSTATE 或整份 CONTEXT。依据见 [x64 调用约定](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention?view=msvc-170#caller-callee-saved-registers)和 [x64 动态栈帧](https://learn.microsoft.com/en-us/cpp/build/stack-usage?view=msvc-170#stack-allocation)。
+入场只从交接 CPU 和实例的 TEB 视图取得数据。普通执行、异常投递、暂停和继续均不为关闭读取返回槽、查询函数表或虚拟展开。`native_owner` 是这份入场数据的有效期边界，不另存展开目标。x86 保留入场 SEH 链头，因为回调会有自己的登记。AMD64 保留可作为帧指针的非易失整数寄存器，关闭时当前回调的寄存器不能代替它们。无须为关闭保存浮点、XSTATE 或整份 CONTEXT。依据见 [x64 调用约定](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention?view=msvc-170#caller-callee-saved-registers)和 [x64 动态栈帧](https://learn.microsoft.com/en-us/cpp/build/stack-usage?view=msvc-170#stack-allocation)。
 
 仅在关闭仍有在途原生调用的实例时，原线程在 GUEST 域计算展开目标。两种 AMD64 承载方式使用相同规则。普通调用从入场 SP 指向的真实返回槽取得调用方 PC，以入场 SP 加 8 为调用方 RSP。异常投递直接使用故障 PC 和入场 SP。关闭入口以此和入场非易失整数寄存器构造临时现场，调用 [RtlLookupFunctionEntry](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtllookupfunctionentry)。有函数表项时取 [RtlVirtualUnwind](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlvirtualunwind) 的 EstablisherFrame，无表项时沿用[叶函数](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64?view=msvc-170#unwind-procedure)的 RSP。目标只用于本次真实展开。x86 直接使用入场链头。
 
@@ -249,6 +249,7 @@ Python `WinUc.close()` 只在 C 关闭成功后撤销 finalizer 和 handle。GC 
 /* 当前调用线程；无项目锁/VEH。成功后 uc_close 才能释放实例。 */
 uc_err runtime_close(uc_engine *uc);
 /* 原线程 HOST，CPU 已停，无项目锁/VEH。只构造清理入口，入场数据由实例持有。
+ * prepare 只布置入口；GUEST 关闭函数借用 entry，局部整数 CONTEXT 仅求展开目标。
  * boundary 给出实际 ABI 的关闭完成 PC。 */
 void context_close_prepare(runtime_cpu_state_t *cpu, const runtime_native_entry_t *entry);
 gaddr_t context_close_boundary(bool code64);

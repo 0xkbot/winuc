@@ -190,7 +190,7 @@ bash scripts/fetch-wine.sh
 bash scripts/build-wine.sh
 ```
 
-输出为 `build/wine-context/install`。脚本从基础发行复制运行文件，再安装本项目修改的 `ntdll.so` 和 `wow64.dll`。修复范围见 [Wine 现场修复](docs/exception.md#wine-11-新-wow64-现场修复)。构建期间不使用该输出目录运行 Wine。
+输出为 `build/wine-context/install`。脚本从基础发行复制运行文件，再安装本项目修改的 `ntdll.so`、`wow64.dll` 和 AMD64 `ntdll.dll`。修复范围见 [Wine 现场修复](docs/exception.md#wine-11-新-wow64-现场修复)和 [AMD64 展开栈槽读取](docs/exception.md#wine-11-amd64-展开栈槽读取)。构建期间不使用该输出目录运行 Wine。
 
 源码目录、工作目录和基础运行目录也可以通过参数显式指定：
 

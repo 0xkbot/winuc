@@ -197,9 +197,8 @@ void context_native_stack_free(gaddr_t allocation)
 
 #if !defined(_WIN64)
 extern const uint8_t context_native_close_frame[];
-void context_native_close_unwind(void *target, void *continuation);
+__declspec(noreturn) void context_native_close_unwind(const runtime_native_entry_t *entry, void *continuation);
 void context_native_close_complete(void);
-uint64_t context_native_close_target(const runtime_cpu_state_t *cpu, bool call);
 __declspec(noreturn) void context_close_unwind(void *target, void *continuation);
 __declspec(noreturn) void context_close_complete(void);
 
@@ -208,16 +207,7 @@ gaddr_t context_close_boundary(bool code64)
     return code64 ? (uintptr_t)context_native_close_complete : (uintptr_t)context_close_complete;
 }
 
-gaddr_t context_close_target(const runtime_cpu_state_t *cpu, bool call)
-{
-    if ((cpu->segment[1].flags & (1u << 21)) != 0) {
-        uint64_t arguments[17] = {(uintptr_t)cpu, call};
-        return common_native_call64((uintptr_t)context_native_close_target, arguments);
-    }
-    return runtime_current_thread()->resume->uc->win->sample.exception_list;
-}
-
-void context_close_prepare(runtime_cpu_state_t *cpu, gaddr_t target)
+void context_close_prepare(runtime_cpu_state_t *cpu, const runtime_native_entry_t *entry)
 {
     bool code64 = (cpu->segment[1].flags & (1u << 21)) != 0;
     if (code64) {
@@ -227,11 +217,11 @@ void context_close_prepare(runtime_cpu_state_t *cpu, gaddr_t target)
         common_copy_to_guest_required(sp - 8, machine, sizeof(machine));
         cpu->pc = (uintptr_t)context_native_close_unwind;
         cpu->gpr[4] = sp - 8;
-        cpu->gpr[1] = target;
+        cpu->gpr[1] = (uintptr_t)entry;
         cpu->gpr[2] = context_close_boundary(true);
     } else {
         uint32_t sp = ((uint32_t)cpu->gpr[4] - 16) & ~UINT32_C(0xf);
-        uint32_t arguments[3] = {(uintptr_t)context_close_complete, (uint32_t)target,
+        uint32_t arguments[3] = {(uintptr_t)context_close_complete, entry->seh,
             (uintptr_t)context_close_complete};
         common_copy_to_guest_required(sp - 4, arguments, sizeof(arguments));
         cpu->pc = (uintptr_t)context_close_unwind;

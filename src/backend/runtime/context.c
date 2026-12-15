@@ -22,31 +22,22 @@ void context_state_export(const runtime_cpu_state_t *state, CONTEXT *context);
 #if defined(_WIN64)
 extern const uint8_t context_close_frame[];
 __declspec(noreturn) void context_close_complete(void);
-static __declspec(noreturn) void context_close_unwind(void *target, void *continuation)
+static __declspec(noreturn) void context_close_unwind(const runtime_native_entry_t *entry, void *continuation)
 {
+    CONTEXT caller = {0};
+    context_amd64_close_context(entry, &caller);
+    DWORD64 base = 0, target = caller.Rsp;
+    PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(caller.Rip, &base, NULL);
+    if (function != NULL) {
+        PVOID data = NULL;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, caller.Rip, function, &caller, &data, &target, NULL);
+    }
     CONTEXT context = {0};
-    RtlUnwindEx(target, continuation, NULL, NULL, &context, NULL);
+    RtlUnwindEx((void *)(uintptr_t)target, continuation, NULL, NULL, &context, NULL);
     __builtin_unreachable();
 }
 
-gaddr_t context_close_target(const runtime_cpu_state_t *cpu, bool call)
-{
-    CONTEXT *caller = common_context_init(__builtin_alloca(g_context_size));
-    context_state_export(cpu, caller);
-    if (call) {
-        common_copy_from_guest_required(&caller->Rip, cpu->gpr[4], sizeof(caller->Rip));
-        caller->Rsp += sizeof(uint64_t);
-    }
-    DWORD64 base = 0, target = caller->Rsp;
-    PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(caller->Rip, &base, NULL);
-    if (function != NULL) {
-        PVOID data = NULL;
-        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, caller->Rip, function, caller, &data, &target, NULL);
-    }
-    return target;
-}
-
-void context_close_prepare(runtime_cpu_state_t *cpu, gaddr_t target)
+void context_close_prepare(runtime_cpu_state_t *cpu, const runtime_native_entry_t *entry)
 {
     uint64_t sp = (cpu->gpr[4] - 0x48) & ~UINT64_C(0xf);
     uint64_t machine[10] = {(uintptr_t)context_close_frame + 1, 0, 0, 0, 0,
@@ -54,7 +45,7 @@ void context_close_prepare(runtime_cpu_state_t *cpu, gaddr_t target)
     common_copy_to_guest_required(sp - 8, machine, sizeof(machine));
     cpu->pc = (uintptr_t)context_close_unwind;
     cpu->gpr[4] = sp - 8;
-    cpu->gpr[1] = target;
+    cpu->gpr[1] = (uintptr_t)entry;
     cpu->gpr[2] = (uintptr_t)context_close_complete;
     cpu->eflags &= ~0x100u;
 }

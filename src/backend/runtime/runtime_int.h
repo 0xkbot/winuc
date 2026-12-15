@@ -39,9 +39,8 @@ typedef struct runtime_instance {
     bool loaded_image; /* This instance acquired loader ownership. */
     call_state_t *calls; /* Instance-owned pending call records, shared by its nested scopes. */
     HANDLE native_owner; /* Held only while the oldest real native call remains on its stack. */
-    gaddr_t native_sp, native_stack, native_target; /* Actual entry SP, reservation, Windows unwind target. */
-    bool native_code64;
-    bool native_call; /* Ordinary ABI call versus Windows exception installation at the current PC. */
+    gaddr_t native_stack; /* Reservation of the oldest native entry SP. */
+    runtime_native_entry_t native_entry; /* Raw entry facts, valid while native_owner is held. */
     HANDLE *paused_threads; /* 本次分析停止实际取得的 SuspendThread 配对。 */
     size_t paused_count;
     runtime_memory_exception_t exception;
@@ -118,10 +117,9 @@ void context_native_init(void);
 #if !defined(_WIN64)
 void context_native_fields_read(native_fields64_t *fields);
 #endif
-/* Stopped CPU, current HOST thread; derive the real caller's unwind target. */
-gaddr_t context_close_target(const runtime_cpu_state_t *cpu, bool call);
-/* Prepare one real Windows unwind using the current CPU; no execution here. */
-void context_close_prepare(runtime_cpu_state_t *cpu, gaddr_t target);
+/* Stopped CPU, original HOST thread, no locks/VEH. Only arrange the close entry;
+ * entry is borrowed from the instance until real GUEST unwind completion. */
+void context_close_prepare(runtime_cpu_state_t *cpu, const runtime_native_entry_t *entry);
 gaddr_t context_close_boundary(bool code64);
 intptr_t context_native_breakpoint_delta(void);
 void context_native_stack_free(gaddr_t allocation);

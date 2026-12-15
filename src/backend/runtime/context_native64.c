@@ -330,37 +330,25 @@ void context_native_state_import(runtime_cpu_state_t *cpu, const CONTEXT *contex
     }
 }
 
-uint64_t context_native_close_target(const runtime_cpu_state_t *cpu, bool call)
+__declspec(noreturn) void context_native_close_unwind(const runtime_native_entry_t *entry, void *continuation)
 {
-    void *storage = __builtin_alloca(native_config.context_size);
-    CONTEXT *caller = NULL;
-    uint32_t status = context_native_context_init(storage, &caller);
-    if (status != 0)
-        common_failure_fatal64(&(common_failure_t){.operation = "RtlInitializeExtendedContext2", .status = status});
-    context_native_state_export(cpu, caller);
-    if (call) {
-        copy_bytes(&caller->Rip, (const void *)(uintptr_t)cpu->gpr[4], sizeof(caller->Rip));
-        caller->Rsp += sizeof(uint64_t);
-    }
+    CONTEXT caller;
+    zero_bytes(&caller, sizeof(caller));
+    context_amd64_close_context(entry, &caller);
     typedef PRUNTIME_FUNCTION (NTAPI *lookup_t)(DWORD64, DWORD64 *, void *);
-    typedef PEXCEPTION_ROUTINE (NTAPI *unwind_t)(DWORD, DWORD64, DWORD64, PRUNTIME_FUNCTION,
+    typedef PEXCEPTION_ROUTINE (NTAPI *virtual_unwind_t)(DWORD, DWORD64, DWORD64, PRUNTIME_FUNCTION,
         CONTEXT *, void **, DWORD64 *, void *);
-    DWORD64 base = 0, target = caller->Rsp;
-    PRUNTIME_FUNCTION function = ((lookup_t)(uintptr_t)native_config.lookup_function)(caller->Rip, &base, NULL);
+    typedef void (NTAPI *unwind_t)(void *, void *, EXCEPTION_RECORD *, void *, CONTEXT *, void *);
+    DWORD64 base = 0, target = caller.Rsp;
+    PRUNTIME_FUNCTION function = ((lookup_t)(uintptr_t)native_config.lookup_function)(caller.Rip, &base, NULL);
     if (function != NULL) {
         void *data = NULL;
-        ((unwind_t)(uintptr_t)native_config.virtual_unwind)(UNW_FLAG_NHANDLER, base, caller->Rip,
-            function, caller, &data, &target, NULL);
+        ((virtual_unwind_t)(uintptr_t)native_config.virtual_unwind)(UNW_FLAG_NHANDLER, base, caller.Rip,
+            function, &caller, &data, &target, NULL);
     }
-    return target;
-}
-
-__declspec(noreturn) void context_native_close_unwind(void *target, void *continuation)
-{
-    typedef void (NTAPI *unwind_t)(void *, void *, EXCEPTION_RECORD *, void *, CONTEXT *, void *);
     CONTEXT context;
     zero_bytes(&context, sizeof(context));
-    ((unwind_t)(uintptr_t)native_config.unwind_ex)(target, continuation, NULL, NULL, &context, NULL);
+    ((unwind_t)(uintptr_t)native_config.unwind_ex)((void *)(uintptr_t)target, continuation, NULL, NULL, &context, NULL);
     __builtin_unreachable();
 }
 

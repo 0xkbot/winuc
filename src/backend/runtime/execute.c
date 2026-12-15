@@ -161,8 +161,8 @@ static void native_owner_release(runtime_instance_t *win)
 static void native_owner_return(runtime_instance_t *win, const runtime_cpu_state_t *cpu)
 {
     if (win->native_owner == NULL ||
-        (win->native_call ? cpu->gpr[4] <= win->native_sp : cpu->gpr[4] < win->native_sp) ||
-        ((cpu->segment[1].flags & (1u << 21)) != 0) != win->native_code64)
+        (win->native_entry.call ? cpu->gpr[4] <= win->native_entry.sp : cpu->gpr[4] < win->native_entry.sp) ||
+        ((cpu->segment[1].flags & (1u << 21)) != 0) != win->native_entry.code64)
         return;
     MEMORY_BASIC_INFORMATION64 memory = {0};
     NTSTATUS status = common_query_guest(cpu->gpr[4] - 1, &memory);
@@ -196,11 +196,11 @@ uc_err runtime_close(uc_engine *uc)
     runtime_cpu_state_t cpu = {0};
     uc_win_x86_state_get(uc, &cpu);
     bool code64 = (cpu.segment[1].flags & (1u << 21)) != 0;
-    if (code64 != win->native_code64) {
+    if (code64 != win->native_entry.code64) {
         common_errors_restore(saved);
         return UC_ERR_RESOURCE;
     }
-    context_close_prepare(&cpu, win->native_target);
+    context_close_prepare(&cpu, &win->native_entry);
     uc_win_x86_state_set(uc, &cpu);
     uc_err error = uc_emu_start(uc, cpu.pc, context_close_boundary(code64), 0, 0);
     bool complete = uc->get_pc(uc) == context_close_boundary(code64);
@@ -292,16 +292,32 @@ static void native_transfer(runtime_frame_t *frame, const runtime_cpu_state_t *g
                              &win->native_owner, 0, FALSE, DUPLICATE_SAME_ACCESS))
             common_failure_fatal(&(common_failure_t){.operation = "DuplicateHandle", .status = GetLastError(),
                 .reason = "native_owner"});
-        win->native_sp = guest->gpr[4];
-        win->native_code64 = (guest->segment[1].flags & (1u << 21)) != 0;
-        win->native_call = record == NULL;
+        runtime_native_entry_t *entry = &win->native_entry;
+        entry->sp = guest->gpr[4];
+        entry->code64 = (guest->segment[1].flags & (1u << 21)) != 0;
+        entry->call = record == NULL;
+        if (entry->code64) {
+            entry->amd64.fault_pc = entry->call ? 0 : guest->pc;
+            entry->amd64.rbx = guest->gpr[3];
+            entry->amd64.rbp = guest->gpr[5];
+            entry->amd64.rsi = guest->gpr[6];
+            entry->amd64.rdi = guest->gpr[7];
+            entry->amd64.r12 = guest->gpr[12];
+            entry->amd64.r13 = guest->gpr[13];
+            entry->amd64.r14 = guest->gpr[14];
+            entry->amd64.r15 = guest->gpr[15];
+        }
+#if !defined(_WIN64)
+        else {
+            entry->seh = (uint32_t)win->sample.exception_list;
+        }
+#endif
         MEMORY_BASIC_INFORMATION64 memory = {0};
-        NTSTATUS status = common_query_guest(win->native_sp, &memory);
+        NTSTATUS status = common_query_guest(entry->sp, &memory);
         if (status != 0)
             common_failure_fatal(&(common_failure_t){.operation = "NtQueryVirtualMemory", .status = (uint32_t)status,
                 .reason = "native_stack"});
         win->native_stack = memory.AllocationBase;
-        win->native_target = context_close_target(guest, win->native_call);
         common_errors_restore(saved);
     }
     runtime_cpu_leave(frame);

@@ -461,7 +461,8 @@ uint64_t context_native_call32(uint32_t function, const void *arguments, uint32_
  * 由PE32调用方消费install_status并沿既有致命边界处理。 */
 bool context_native_execute(runtime_native_frame_t *frame);
 /* Win64 ABI，原线程 GUEST 栈。只在实际关闭时借用实例的入场数据，
- * 求取目标并发起 RtlUnwindEx。continuation 为同位数完成落点。 */
+ * 在局部基础 CONTEXT 中求取目标并发起 RtlUnwindEx，不请求扩展/浮点布局。
+ * 返回槽读取及虚拟展开的实际异常交 GUEST 系统分派；continuation 为同位数完成落点。 */
 __declspec(noreturn) void context_native_close_unwind(const runtime_native_entry_t *entry, void *continuation);
 /* Win64 ABI；Windows完成展开后采集实际CPU/TEB，沿现有native landing恢复HOST。
  * 不回到guest代码，不建立回调取消或待清理请求。 */

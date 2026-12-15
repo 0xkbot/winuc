@@ -18,7 +18,7 @@ PE32 WoW64 的初始终结帧属于 x86 SEH；guest 切入 AMD64 后，异常按
 
 RaiseException、NtRaiseException、NtContinue、RtlRestoreContext、RtlUnwind 和 RtlUnwindEx 沿原调用帧进入 Windows。真实终结帧及 callback 边界保留 x86 SEH 链和 x64 展开信息，让 Windows 执行 finally 并到达实际返回目标；分别见 [runtime 返回边界](runtime.md#终结帧与返回边界)及 [runtime 停止](runtime.md#执行边界)。
 
-[实例关闭](runtime.md#实例关闭)的 AMD64 返回槽访问和虚拟展开发生在原线程的 GUEST 关闭入口。原生交接和异常投递不预先执行该步骤。guest 破坏的现场、栈和展开数据不由后端修复。关闭中实际发生的异常也沿上述 GUEST 分派流程处理。
+[实例关闭](runtime.md#实例关闭)的 AMD64 返回槽访问和虚拟展开发生在原线程的 GUEST 关闭入口。原生交接和异常投递只记录关闭所需的原始入场数据，不预先执行该步骤。关闭入口直接进行系统展开所需的访问，不把这类 guest 数据访问失败转换为 HOST 必需拷贝的后端致命错误。guest 破坏的现场、栈和展开数据不由后端修复。关闭中实际发生的异常也沿上述 GUEST 分派流程处理。
 
 ## 仿真指令故障向 Windows 投递
 
@@ -227,3 +227,9 @@ intptr_t context_native_breakpoint_delta(void);
 两种 ABI 共用 runtime_exception_convert 消费同一故障事实；安装记录仍由各自真实 Windows ABI 完成。转换不读取指令、不取得可执行槽。fast-fail 使用现有 NtRaiseException 的第二次分派输入，不进入用户首轮处理。
 
 Wine 11.0 的实际分派差异由 exception 模块在初始化时识别提供者后处理：非零整数商溢出沿 Wine 的除零码；x87 记录不带额外参数；INT 2C / INT 2D 保存 RF；x86 INTO 的记录地址取下一 PC。数据依据 Windows 11 22631 与 Wine 11.0 两种 ABI 的实际系统模块观察，不用最终 sticky 位或宿主指令重执行推断。
+
+### Wine 11 AMD64 展开栈槽读取
+
+Wine 11.0 的 AMD64 `RtlVirtualUnwind2` 在 `UWOP_PUSH_NONVOL` 恢复寄存器前，用 `NtQueryVirtualMemory(MemoryBasicInformation)` 判定该栈槽的 8 字节是否处于已提交、可读且无 guard 的内存。可读时沿原实现读取并推进工作 RSP。查询失败或地址不可读时返回 `STATUS_ACCESS_VIOLATION`，本次搜索不消费该帧的展开输出。AMD64 搜索入口将这个 PE 虚拟展开结果作为 `STATUS_UNHANDLED_EXCEPTION` 返回，`dispatch_exception` 用原异常记录和分派现场调用 `NtRaiseException(..., FALSE)`。同一读取发生在真实展开时，错误沿 `RtlUnwindEx` 原有失败路径交付。
+
+故障依据为 Wine 11.0 AMD64 `ntdll.dll` 的 RVA `0x38ae4`，对应 `UWOP_PUSH_NONVOL` 从工作 RSP 取值时反复触发的读访问违例。补丁见 [wine-amd64-unwind.patch](../patches/wine-amd64-unwind.patch)。

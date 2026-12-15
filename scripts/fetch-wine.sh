@@ -7,3 +7,4 @@ wine_url=${WINE_SOURCE_URL:-https://dl.winehq.org/wine/source/11.0/wine-11.0.tar
 mkdir -p "$wine_source"
 curl -fL "$wine_url" | tar -xJ --strip-components=1 -C "$wine_source"
 patch -d "$wine_source" -p1 < "$project_root/patches/wine-wow64-context.patch"
+patch -d "$wine_source" -p1 < "$project_root/patches/wine-amd64-unwind.patch"

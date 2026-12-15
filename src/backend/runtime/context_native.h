@@ -7,6 +7,20 @@
 #pragma clang diagnostic ignored "-Wunused-function"
 #include "runtime.h"
 #pragma clang diagnostic pop
+/* Instance-owned oldest native entry; valid while native_owner is held.
+ * Captured from CPU/TEB fields only. Both carriers read it on the GUEST close path. */
+typedef struct runtime_native_entry {
+    uint64_t sp;
+    union {
+        struct {
+            uint64_t fault_pc;
+            uint64_t rbx, rbp, rsi, rdi, r12, r13, r14, r15;
+        } amd64;
+        uint32_t seh;
+    };
+    bool code64, call;
+} runtime_native_entry_t;
+
 typedef struct native_probe {
     runtime_memory_exception_t exception;
     uint64_t result[2];

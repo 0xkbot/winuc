@@ -4,6 +4,27 @@
 #ifndef UC_WIN_CONTEXT_AMD64_INT_H
 #define UC_WIN_CONTEXT_AMD64_INT_H
 
+/* Actual GUEST close frame only: the return slot is a real system-unwind input.
+ * Caller zeroes its local base CONTEXT; no CPU/FP/XSTATE snapshot is needed. */
+static void context_amd64_close_context(const runtime_native_entry_t *entry, CONTEXT *caller)
+{
+    caller->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    caller->Rsp = entry->sp;
+    caller->Rip = entry->amd64.fault_pc;
+    caller->Rbx = entry->amd64.rbx;
+    caller->Rbp = entry->amd64.rbp;
+    caller->Rsi = entry->amd64.rsi;
+    caller->Rdi = entry->amd64.rdi;
+    caller->R12 = entry->amd64.r12;
+    caller->R13 = entry->amd64.r13;
+    caller->R14 = entry->amd64.r14;
+    caller->R15 = entry->amd64.r15;
+    if (entry->call) {
+        caller->Rip = *(const volatile uint64_t *)(uintptr_t)entry->sp;
+        caller->Rsp += sizeof(uint64_t);
+    }
+}
+
 static void context_amd64_export_base(const runtime_cpu_state_t *cpu, CONTEXT *context)
 {
     context->SegEs = cpu->segment[0].selector;

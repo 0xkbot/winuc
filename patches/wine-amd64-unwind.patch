@@ -1,0 +1,58 @@
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -124,9 +124,12 @@
+         if (status != STATUS_UNSUCCESSFUL) return status;
+     }
+ 
+-    return RtlVirtualUnwind2( type, dispatch->ImageBase, context->Rip, dispatch->FunctionEntry,
+-                              context, NULL, &dispatch->HandlerData, &dispatch->EstablisherFrame,
+-                              NULL, NULL, NULL, &dispatch->LanguageHandler, 0 );
++    status = RtlVirtualUnwind2( type, dispatch->ImageBase, context->Rip, dispatch->FunctionEntry,
++                               context, NULL, &dispatch->HandlerData, &dispatch->EstablisherFrame,
++                               NULL, NULL, NULL, &dispatch->LanguageHandler, 0 );
++    if (type == UNW_FLAG_EHANDLER && status == STATUS_ACCESS_VIOLATION)
++        return STATUS_UNHANDLED_EXCEPTION;
++    return status;
+ }
+ 
+ 
+--- a/dlls/ntdll/unwind.c
++++ b/dlls/ntdll/unwind.c
+@@ -1815,6 +1815,29 @@
+ {
+     *(&context->Rax + reg) = *val;
+     if (ctx_ptr) ctx_ptr->IntegerContext[reg] = val;
++}
++
++static BOOL is_unwind_slot_readable( ULONG_PTR addr )
++{
++    const DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
++                           PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
++    SIZE_T remaining = sizeof(ULONG64);
++    MEMORY_BASIC_INFORMATION info = {0};
++    SIZE_T available = 0;
++
++    /* A read fault here would start another exception search. */
++    for (;;)
++    {
++        if (NtQueryVirtualMemory( NtCurrentProcess(), (const void *)addr, MemoryBasicInformation,
++                                   &info, sizeof(info), NULL ) ||
++            info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD) || !(info.Protect & readable))
++            return FALSE;
++
++        available = info.RegionSize - (addr - (ULONG_PTR)info.BaseAddress);
++        if (available >= remaining) return TRUE;
++        remaining -= available;
++        addr += available;
++    }
+ }
+ 
+ static void set_float_reg( CONTEXT *context, KNONVOLATILE_CONTEXT_POINTERS *ctx_ptr, int reg, M128A *val )
+@@ -2120,6 +2143,7 @@
+             switch (info->opcodes[i].code)
+             {
+             case UWOP_PUSH_NONVOL:  /* pushq %reg */
++                if (!is_unwind_slot_readable( context->Rsp )) return STATUS_ACCESS_VIOLATION;
+                 set_int_reg( context, ctx_ptr, info->opcodes[i].info, (ULONG64 *)context->Rsp );
+                 context->Rsp += sizeof(ULONG64);
+                 break;
