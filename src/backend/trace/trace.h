@@ -57,18 +57,15 @@ void trace_init(void);
 
 /* 当前已登记的真实线程、无项目锁、非 VEH；参数只借用至返回。
  * printf 风格 UTF-8 格式串（支持 %s %c %d %u %x 及 l / ll / z 长度修饰、%%），统一添加 tid/t 前缀和换行；
- * WriteFile 同步写当前线程的 trace_file。保留 LastError 与 TEB.LastStatusValue；私有格式化及私有堆，不用 CRT。
+ * 本 ABI 的私有 NtWriteFile 同步写当前线程的 trace_file；本帧计长及栈缓冲，保护当前错误值，不用 CRT。
  * 写入失败经 common_failure_fatal 终止。调用处决定打印时点和开关；此处不查询签名或读取 guest 内容。 */
-void trace_log(const char *format, ...);
+void trace_log(const char *format, ...) UC_ABI(trace_log);
 /* 与 trace_log 共用格式化及同步写入；借用 args 至返回。 */
-void trace_vlog(const char *format, va_list args);
-/* AMD64 ABI, actual handler thread, no project locks/VEH. Destination and
- * native args are borrowed until return; one stack line, same thread file. */
-void trace_vlog64(uint32_t tid, uint64_t file, const char *format, va_list args);
+void trace_vlog(const char *format, va_list args) UC_ABI(trace_vlog);
 
 /* 必要的最小故障路径：借用 common 已形成的完整单行（含结尾 \n）同步写入预开通道。
  * 不生成字段、前缀或换行，不读取 guest，不使用 CRT/通用格式化、堆或项目锁；IO 失败不递归诊断。 */
-void trace_runtime_fault(const void *bytes, size_t size);
+void trace_runtime_fault(const void *bytes, size_t size) UC_ABI(trace_runtime_fault);
 /* 借用进程期预开故障通道；仅原生适配的实际失败写入，不取得所有权。 */
 HANDLE trace_runtime_fault_handle(void);
 

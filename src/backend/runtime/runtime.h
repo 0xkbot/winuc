@@ -204,6 +204,8 @@ void runtime_thread_created(uint64_t handle);
 
 /* 后端维护自身 NX VEH 的链首；当前线程、无项目锁/VEH，保留两个错误值。 */
 void runtime_veh_rehead(void);
+/* HOST初始化登记原生NT同原型入口；guest执行前单线程。 */
+void context_register_native(void);
 struct _CONTEXT;
 struct call_scope;
 /* 无项目锁/VEH；按真实对象定位并借用实际绑定 Uc，样本负责同步与寿命。 */

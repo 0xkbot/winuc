@@ -1,11 +1,14 @@
 /* device：通用 API 入口与输出处理，专项画像由 hardware 提供；契约见 docs/handlers/device.md。 */
 #include "device.h"
+#include "device_int.h"
 #include <winioctl.h>
 #include "backend/handlers/hardware/hardware.h"
 #include "backend/trace/trace.h"
 #include "backend/dispatch/call.h"
+#include "backend/common_abi_int.h"
 #define DEVICE_STATUS_BUFFER_OVERFLOW ((NTSTATUS)0x80000005L)
 
+#if !defined(UC_WIN_NATIVE64)
 static BOOL setup_output(const api_binding_t *b, hardware_value_t *value, PDWORD type, PBYTE output, DWORD length,
                          PDWORD returned)
 {
@@ -19,7 +22,7 @@ static BOOL setup_output(const api_binding_t *b, hardware_value_t *value, PDWORD
     else {
         SetLastError(ERROR_INSUFFICIENT_BUFFER);
     }
-    call_log_result("%s 画像设备属性：长度=%lu，返回=%d", b->name, value->length, result);
+    call_log_result("%s 画像设备属性：长度=%lu，返回=%d", api_binding_name(b), value->length, result);
     return result;
 }
 
@@ -144,9 +147,11 @@ BOOL device_io_control(const api_binding_t *b, HANDLE file, DWORD control, PVOID
     }
     if (status < 0)
         SetLastError(status == DEVICE_STATUS_BUFFER_OVERFLOW ? ERROR_MORE_DATA : ERROR_INSUFFICIENT_BUFFER);
-    call_log_result("%s 画像IO：control=0x%lx，bytes=%zu，返回=%d", b->name, control, (size_t)bytes, status >= 0);
+    call_log_result("%s 画像IO：control=0x%lx，bytes=%zu，返回=%d", api_binding_name(b), control, (size_t)bytes, status >= 0);
     return status >= 0;
 }
+
+#endif
 
 NTSTATUS device_nt_io_control_file(const api_binding_t *b, HANDLE file, HANDLE event, device_io_apc_t apc,
                                             PVOID context, PIO_STATUS_BLOCK status, ULONG control, PVOID input,
@@ -160,7 +165,30 @@ NTSTATUS device_nt_io_control_file(const api_binding_t *b, HANDLE file, HANDLE e
             file, event, apc, context, status, control, input, input_length, output, output_length);
     status->Information = bytes;
     status->Status = result;
-    call_log_result("%s 画像IO：control=0x%lx，bytes=%zu，返回=0x%lx", b->name, control, (size_t)bytes, (ULONG)result);
+    call_log_result("%s 画像IO：control=0x%lx，bytes=%zu，返回=0x%lx", api_binding_name(b), control, (size_t)bytes, (ULONG)result);
     return result;
 }
 
+
+/* Only the original ABI entry is distinct; policy runs in the shared function above. */
+#if defined(UC_WIN_NATIVE64)
+NTSTATUS NTAPI device_io_control_entry(HANDLE file, HANDLE event, device_io_apc_t apc, PVOID context, PIO_STATUS_BLOCK status, ULONG control, PVOID input, ULONG input_length, PVOID output, ULONG output_length)
+{
+    return device_nt_io_control_file(&device_native_bindings[0], file, event, apc, context, status, control, input, input_length, output, output_length);
+}
+#elif !defined(_WIN64)
+/* 共享指针和入口在注册时写入，静态存储只做零初始化。 */
+#define DEVICE_NATIVE_METHODS(X) \
+    X(0, "NtDeviceIoControlFile", device_io_control_entry)
+api_binding_t device_native_bindings[1] = {0};
+void device_register_native(void)
+{
+#define METHOD_BINDING(index, symbol, entry) \
+    device_native_bindings[index].name = symbol; \
+    device_native_bindings[index].hook = (uintptr_t)entry##_abi64;
+    DEVICE_NATIVE_METHODS(METHOD_BINDING)
+#undef METHOD_BINDING
+    api_register_native(device_native_bindings, sizeof(device_native_bindings) / sizeof(device_native_bindings[0]));
+}
+#undef DEVICE_NATIVE_METHODS
+#endif

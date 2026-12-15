@@ -92,20 +92,7 @@ enum {
     WBEM_BINDING_COUNT = WBEM_CALL_RESULT_BINDING_FIRST + WBEM_CALL_RESULT_METHOD_COUNT,
 };
 /* 所有 target 在第 9 步主动创建对象后取得；对象实例不参与绑定生命周期。 */
-static api_binding_t wbem_bindings[WBEM_BINDING_COUNT] = {
-#define SERVICE_BINDING(id, member, label, hook) [WBEM_##id] = {label, NULL, (uintptr_t)hook, 0},
-    WBEM_SERVICE_METHODS(SERVICE_BINDING)
-#undef SERVICE_BINDING
-#define VIEW_BINDING(id, member, label) [WBEM_NATIVE_BINDING_COUNT + WBEM_OBJECT_##id] = {label, NULL, 0, 0},
-    WBEM_OBJECT_METHODS(VIEW_BINDING)
-#undef VIEW_BINDING
-#define ENUM_BINDING(id, member, label) [WBEM_ENUM_BINDING_FIRST + WBEM_ENUM_METHOD_##id] = {label, NULL, 0, 0},
-    WBEM_ENUM_METHODS(ENUM_BINDING)
-#undef ENUM_BINDING
-#define CALL_RESULT_BINDING(id, member, label) [WBEM_CALL_RESULT_BINDING_FIRST + WBEM_CALL_RESULT_METHOD_##id] = {label, NULL, 0, 0},
-    WBEM_CALL_RESULT_METHODS(CALL_RESULT_BINDING)
-#undef CALL_RESULT_BINDING
-};
+static api_binding_t wbem_bindings[WBEM_BINDING_COUNT];
 
 static void check(HRESULT status, const char *operation)
 {
@@ -115,19 +102,27 @@ static void check(HRESULT status, const char *operation)
 
 void wbem_init(void)
 {
+#define SERVICE_HOOK(id, member, label, entry) \
+    wbem_bindings[WBEM_##id].name = label; \
+    wbem_bindings[WBEM_##id].hook = (uintptr_t)entry;
+    WBEM_SERVICE_METHODS(SERVICE_HOOK)
+#undef SERVICE_HOOK
 #define OBJECT_METHOD_INIT(id, member, label) \
+    wbem_bindings[WBEM_NATIVE_BINDING_COUNT + WBEM_OBJECT_##id].name = label; \
     atomic_store_explicit(&wbem_bindings[WBEM_NATIVE_BINDING_COUNT + WBEM_OBJECT_##id].target, \
         (uintptr_t)wbem_view_vtbl.member, memory_order_relaxed);
     WBEM_OBJECT_METHODS(OBJECT_METHOD_INIT)
 #undef OBJECT_METHOD_INIT
 #undef WBEM_OBJECT_METHODS
 #define ENUM_METHOD_INIT(id, member, label) \
+    wbem_bindings[WBEM_ENUM_BINDING_FIRST + WBEM_ENUM_METHOD_##id].name = label; \
     atomic_store_explicit(&wbem_bindings[WBEM_ENUM_BINDING_FIRST + WBEM_ENUM_METHOD_##id].target, \
         (uintptr_t)wbem_enum_vtbl.member, memory_order_relaxed);
     WBEM_ENUM_METHODS(ENUM_METHOD_INIT)
 #undef ENUM_METHOD_INIT
 #undef WBEM_ENUM_METHODS
 #define CALL_RESULT_METHOD_INIT(id, member, label) \
+    wbem_bindings[WBEM_CALL_RESULT_BINDING_FIRST + WBEM_CALL_RESULT_METHOD_##id].name = label; \
     atomic_store_explicit(&wbem_bindings[WBEM_CALL_RESULT_BINDING_FIRST + WBEM_CALL_RESULT_METHOD_##id].target, \
         (uintptr_t)wbem_call_result_vtbl.member, memory_order_relaxed);
     WBEM_CALL_RESULT_METHODS(CALL_RESULT_METHOD_INIT)

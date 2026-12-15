@@ -1,6 +1,6 @@
 # dispatch：调用准备与 API 日志
 
-本文定义调用准备契约；实现文件为 `src/backend/dispatch/call.c` 与 `call.h`。参数格式、SDK 签名和同原型 HOOK 行为由各自所属模块定义，执行域切换见 [runtime](runtime.md)。
+本文定义调用准备契约；实现文件为 `src/backend/dispatch/call.c`、`call_log.c` 与 `call.h`。参数格式、SDK 签名和同原型 HOOK 行为由各自所属模块定义，执行域切换见 [runtime](runtime.md)。
 
 调用准备阶段只选择实际目标，按原 ABI 记录参数，并修改本次 GUEST CPU 现场 的入口。该阶段不安装现场、不执行 Windows 调用，也不返回 NX 或完成分类。
 
@@ -158,12 +158,11 @@ void call_scope_discard(call_scope_t *scope); /* 到达异常或关闭完成落�
  * 调用方打印后用 common_free 释放，分配失败沿 common 致命路径处理。 */
 char *call_format_wide(const wchar_t *text, size_t count);
 void call_log_result(const char *format, ...);
-void call_log_result64(const char *format, ...); /* AMD64 ABI，本次真实原生帧 */
 ```
 
 scope、state 及 pending 的共享字段使用固定 64 位地址/计数与单字节标记，保留 x64 原有计数能力；每实例只有一份数组，由 dispatch 写入，实例关闭时回收。同一实例的执行同步遵循 UC 接口前提，不增加共享锁。地址只借用当前进程对象，签名图仍由原 HOST 格式化路径消费。
 
-`call_log_result64` 从当前真实原生帧借用稳定 scope 地址，在实际报告时重新读取该 scope 的 state、当前 pending 根和计数，再标记本范围栈顶。原 Windows 调用中的回调或嵌套执行可使数组增长，禁止缓存 pending 元素或 reported 指针。原生参数列表仅在本地 AMD64 ABI 消费，trace 只接收借用的 tid/file 和格式化参数。普通 call_prepare、已登记签名的消费、参数展开与返回处理留在原 HOST 阶段。
+`call_log_result` 在 call_log.c 中共源编译。HOST 调用从 runtime_current_calls 借用当前 scope，PE32 中 AMD64 调用从当前原生帧借用同一 scope 地址。两者都在实际报告时重新读取 state、当前 pending 根和计数，再标记本范围栈顶；不缓存 pending 元素或 reported 指针。地址槽按同一固定 64 位布局访问，x86 取回原指针不增加来源判断或窄化校验。两种编译版本都将本地 va_list 交给同 ABI 的 trace_vlog，不增加同步切回 C32 的日志协议。
 
 runtime 只保存不透明 state 与本层 scope，并明确传给 call_prepare / call_return。call_log_result 经 runtime_current_calls 取得当前实际帧范围，只标记本范围栈顶，再调用 trace_vlog 写文本。trace 不包含 dispatch 或 runtime 内部布局。参数日志关闭时仍打印干预行。
 

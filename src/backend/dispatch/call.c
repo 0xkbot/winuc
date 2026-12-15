@@ -305,7 +305,7 @@ static void put_function(text_t *o, gaddr_t address)
     const api_binding_t *b = api_match(address);
     if (b != NULL) {
         put(o, "(", 1);
-        put_str(o, b->name);
+        put_str(o, api_binding_name(b));
         put(o, ")", 1);
     }
 }
@@ -612,7 +612,7 @@ static void log_call(call_scope_t *scope, const api_binding_t *b, const runtime_
 {
     call_state_t *t = call_scope_state(scope);
     common_errors_t saved = common_errors_save();
-    const api_signature_t *s = b != NULL ? b->signature : NULL;
+    const api_signature_t *s = b != NULL ? api_binding_signature(b) : NULL;
     if (s != NULL) {
         text_t line = {0};
         put_str(&line, s->name);
@@ -708,12 +708,3 @@ void call_return(call_scope_t *scope, const call_return_t *result)
     }
 }
 
-void call_log_result(const char *format, ...)
-{
-    call_scope_t *scope = runtime_current_calls();
-    call_mark_reported(scope);
-    va_list args;
-    va_start(args, format);
-    trace_vlog(format, args);
-    va_end(args);
-}

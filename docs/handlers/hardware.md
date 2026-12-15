@@ -145,7 +145,7 @@ bool hardware_device_output(ULONG control, const void *input, void *output,
     ULONG capacity, NTSTATUS *status, ULONG_PTR *bytes);
 ```
 
-`device_io_control` 与 `device_nt_io_control_file` 调用该生成器；原生 AMD64 的 `native_policy_device_io64` 调用同源的 `hardware_device_output64`。Win32 入口使用 status / bytes 填写 returned、OVERLAPPED 与 BOOL；失败时将 BUFFER_OVERFLOW 映射为 ERROR_MORE_DATA，其余缓冲不足结果映射为 ERROR_INSUFFICIENT_BUFFER，成功时不改 LastError。两个 NT 入口填写各自 ABI 的 IOSB，并直接返回生成器给出的同一 NTSTATUS。生成器内部操作按所属架构保留当前错误值；Win32 的实际错误输出由入口写入。长度协议见[画像入口](#画像入口)，卷信息入口独立按信息类生成。
+`device_io_control` 与共源编译的 `device_nt_io_control_file` 调用同一 `hardware_device_output` 生成器；生成器声明按本次编译 ABI 绑定内部链接符号。Win32 入口使用 status / bytes 填写 returned、OVERLAPPED 与 BOOL；失败时将 BUFFER_OVERFLOW 映射为 ERROR_MORE_DATA，其余缓冲不足结果映射为 ERROR_INSUFFICIENT_BUFFER，成功时不改 LastError。两个 NT 入口填写各自 ABI 的 IOSB，并直接返回生成器给出的同一 NTSTATUS。生成器内部操作按所属架构保留当前错误值；Win32 的实际错误输出由入口写入。长度协议见[画像入口](#画像入口)，卷信息入口独立按信息类生成。
 
 ## 接口
 
@@ -309,6 +309,8 @@ typedef struct hardware_registry_directory {
 RegGetValue 的 HKLM + subkey 形式直接定位目录，真实子键和值不存在不影响应答。只接收 HKEY 的接口仍使用调用方已有键；NtQueryKey 仅取得该键的路径，不读取设备分类或画像内容。真实键的打开、关闭和表外查询沿 Windows，不维护键句柄寿命状态。
 
 ### 拓扑记录
+
+缓存归属的 L2 定位由 hardware_topology.c 的 hardware_scope_l2 唯一实现，CPUID 与拓扑生成共用该只读结果；返回值借用进程期固定画像，内部声明归 hardware_int.h。
 
 拓扑入口共用一套由画像生成的记录。逻辑处理器按以下规则编号：P 核 i（0–7）的两个线程为 2i、2i+1，E 核 j（0–7）为 16+j。所有逻辑处理器均位于处理器组 0，活动掩码为 0xFFFFFF。共享关系由 `caches` 的归属与 `sharing_cores` 决定：P 核缓存各核独占，E 核 L2 每 4 个 E 核共享一份，L3 由全部 16 核共享。模块（`RelationProcessorModule`）按共享 L2 的核心划分：每个 P 核一个模块，每 4 个 E 核一个模块。
 

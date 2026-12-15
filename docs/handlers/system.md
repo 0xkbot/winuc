@@ -1,5 +1,12 @@
 # system
 
+system 的 NT 策略由本模块源码分别编译为承载 ABI 与 PE32 内 AMD64 ABI；策略判定、输出生成和日志使用同一函数体。系统参数及 Windows 输出布局由本次编译 ABI 确定，声明用 UC_ABI 标记内部链接名，不在每个函数检查 CS。原生直接入口只将所属静态 api_binding_t 交给同源策略，不保存 target_address 引用表或另设 native_policy 枚举。
+
+```c
+/* HOST32 初始化阶段登记本模块的原生 NT 入口；模板和 target 存储由本模块唯一持有。 */
+void system_register_native(void);
+```
+
 本模块提供系统信息、内存容量、处理器数量、拓扑、特性及 CPU 集合的通用入口。初始化时保存真实地址空间元数据，查询中的硬件字段使用[唯一画像](hardware.md#应答入口与数据来源)生成；表外查询交 Windows。
 
 共享实现在 `system.c`，声明位于 `system.h`，由 api.c 的同原型入口调用。线程、栈、错误值与日志边界见 [dispatch](../dispatch.md#同原型-hook-完成一次调用)。
@@ -49,3 +56,5 @@ typedef struct system_native_metadata {
 extern system_native_metadata_t system_native_metadata;
 ```
 仅PE32 owner定义，system_init通过真实 native NtQuerySystemInformation 取得地址范围，页大小和分配粒度来自common；C64 handler进程期只读借用。
+
+地址空间元数据由 system_init 保存到本模块唯一固定布局，包含承载接口及原生接口各自的最小/最大地址；两组是 Windows 不同 ABI 的实际返回值，查询按当前 ABI 选取。页面大小和分配粒度仍借用 common 的唯一固定宽度字段，不复制到原生元数据。

@@ -1,5 +1,12 @@
 # thread：Windows 线程控制与虚拟 CPU 现场
 
+thread 的 NT 策略由本模块源码分别编译为承载 ABI 与 PE32 内 AMD64 ABI；策略判定、输出生成和日志使用同一函数体。系统参数及 Windows 输出布局由本次编译 ABI 确定，声明用 UC_ABI 标记内部链接名，不在每个函数检查 CS。原生直接入口只将所属静态 api_binding_t 交给同源策略，不保存 target_address 引用表或另设 native_policy 枚举。
+
+```c
+/* HOST32 初始化阶段登记本模块的原生 NT 入口；模板和 target 存储由本模块唯一持有。 */
+void thread_register_native(void);
+```
+
 线程创建 API 成功后，handler 登记真实线程对象；Suspend/Resume 则直接调用 Windows。对于受管线程，本模块的 Get/Set 直接操作实际绑定 Uc 的虚拟 CPU。系统 CONTEXT 仅作为本次调用栈上的输入输出格式，后端不保存线程期镜像。
 
 ## 职责
@@ -100,14 +107,16 @@ WoW64 native64 NtCreateThreadEx、NtGetContextThread、NtSetContextThread 使用
 
 原64调用帧以[原生现场接口](../common.md#wow64-原生-amd64-适配契约)建立临时AMD64系统布局，共用runtime的CPU字段映射。Get从Uc导出临时现场，由RtlCopyContext按调用方请求复制基础组；AVX按调用方请求mask定位，保留其布局/压缩mask，并补充顶层MxCsr。Set先从Uc建立完整临时现场，再由RtlCopyContext合入请求组，转换后在本次handler返回前写回同一Uc。原NTSTATUS直接作为线程接口结果；实际参数访问AV/分页失败只在本次复制边界转为STATUS_ACCESS_VIOLATION，原Windows调用、系统布局建立和Uc访问均在该边界之外。依据：[CopyContext](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-copycontext)。
 
-64位 RtlAddVectoredExceptionHandler 在真实注册成功且 First 非零后，由原 AMD64 帧直接调用 context_native_veh_rehead 将后端 native64 VEH 重新置首；内部 Add/Remove 的实际失败在锁外经 common_failure_fatal64 记录并终止，保留原 guest 注册后的两种 TEB 错误值。原注册失败或 First 为零时直接返回原结果；32位链仍由原 runtime_veh_rehead 维护。Windows 对非零 First 及实际返回值的定义见 [AddVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-addvectoredexceptionhandler) 和 [RemoveVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-removevectoredexceptionhandler)。
+64位 RtlAddVectoredExceptionHandler 在真实注册成功且 First 非零后，由原 AMD64 帧直接调用 context_native_veh_rehead 将后端 native64 VEH 重新置首；内部 Add/Remove 的实际失败在锁外经 common_failure_fatal 记录并终止，保留原 guest 注册后的两种 TEB 错误值。原注册失败或 First 为零时直接返回原结果；32位链仍由原 runtime_veh_rehead 维护。Windows 对非零 First 及实际返回值的定义见 [AddVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-addvectoredexceptionhandler) 和 [RemoveVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-removevectoredexceptionhandler)。
 
 ```c
-void thread_native_cpu_read(uint64_t handle, uint64_t packet);
-void thread_native_cpu_write(uint64_t handle, uint64_t packet, uint32_t flags);
+bool thread_cpu_read_owner(uint64_t handle, uint64_t packet);
+void thread_cpu_write_owner(uint64_t handle, uint64_t packet, uint32_t flags);
 ```
-packet由实际AMD64帧拥有，固定布局为 `runtime_cpu_state_t cpu; uint64_t debug[6];`，debug顺序DR0/1/2/3/6/7。两函数仅在已由runtime_thread_cpu完整句柄匹配为受管线程后同步调用，使用样本既有同步前提；借用至返回、无项目锁/非VEH。write的flags为CONTEXT_AMD64之外的请求组，用于虚拟调试寄存器与PC/段缓存的实际UC写入语义。
+packet由实际AMD64帧拥有，固定布局为 `runtime_cpu_state_t cpu; uint64_t debug[6];`，debug顺序DR0/1/2/3/6/7。read 在实际 Uc 未登记时返回 false，由调用方使用原 Windows 接口；write 只在同一调用帧的 read 成功后提交实际请求组。两函数沿 runtime_thread_cpu 的完整句柄匹配，使用样本既有同步前提；借用至返回、无项目锁/非VEH。write 的 flags 为当前架构标记之外的请求组，用于虚拟调试寄存器与PC/段缓存的实际UC写入语义。
 
 ## 范围之外
 
 不模拟系统调度、完整子进程环境或真实远程注入。
+
+原生 AMD64 的 Get/Set 与承载 ABI 共用请求组、实际 guest 访存和结果处理算法。调用实际 C32 Unicorn 的 CPU 获取、提交及线程登记仍通过同步实际 ABI 桥完成；局部 CONTEXT 和 XSTATE 操作使用当前真实调用帧的 Windows 布局。CPU/debug packet 是本次借用的固定布局，不建立第二份 CPU 或延迟应用状态。

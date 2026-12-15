@@ -33,8 +33,5 @@ void call_return(call_scope_t *scope, const call_return_t *result);
  * 调用方用 common_free 释放，分配失败沿 common 致命路径处理。 */
 char *call_format_wide(const wchar_t *text, size_t count);
 /* 标记当前实际帧栈顶结果已报告，随后经 trace_vlog 写干预行。 */
-void call_log_result(const char *format, ...);
-/* AMD64 ABI, current real native frame; reads the current shared pending root
- * at report time. No locks/VEH; format and arguments are borrowed until return. */
-void call_log_result64(const char *format, ...);
+void call_log_result(const char *format, ...) UC_ABI(call_log_result);
 #endif

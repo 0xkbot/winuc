@@ -11,7 +11,7 @@
 #if !defined(_WIN64)
 extern DWORD _tls_index;
 extern const BYTE __ImageBase;
-bool context_native_veh_register(void);
+bool context_veh_register_abi64(void);
 intptr_t context_native_measure_breakpoint(void);
 void context_native_resume_callback(void);
 bool context_native_execute(runtime_native_frame_t *frame);
@@ -95,7 +95,7 @@ void context_native_init(void)
     native_status("context_native_configure",configure,(uintptr_t)context_native_configure);
     common_bootstrap_read_close();
     uint64_t veh[17]={0};
-    if (!(uint8_t)common_native_call64((uintptr_t)context_native_veh_register,veh))
+    if (!(uint8_t)common_native_call64((uintptr_t)context_veh_register_abi64,veh))
         common_failure_fatal(&(common_failure_t){.operation="RtlAddVectoredExceptionHandler",.status=0});
     native_delta64=(intptr_t)common_native_call64((uintptr_t)context_native_measure_breakpoint,veh);
 }
@@ -109,8 +109,6 @@ void context_native_fields_read(native_fields64_t *fields)
     common_copy_from_guest_required(&fields->last_error,platform.teb64+0x68,4);
     common_copy_from_guest_required(&fields->last_status,platform.teb64+0x1250,4);
 }
-#else
-void context_native_init(void) {}
 #endif
 #if !defined(_WIN64)
 /* The current actual call owns both native continuation and environment storage. */
@@ -197,7 +195,7 @@ void context_native_stack_free(gaddr_t allocation)
 
 #if !defined(_WIN64)
 extern const uint8_t context_native_close_frame[];
-__declspec(noreturn) void context_native_close_unwind(const runtime_native_entry_t *entry, void *continuation);
+void context_unwind_abi64(void);
 void context_native_close_complete(void);
 __declspec(noreturn) void context_close_unwind(void *target, void *continuation);
 __declspec(noreturn) void context_close_complete(void);
@@ -215,7 +213,7 @@ void context_close_prepare(runtime_cpu_state_t *cpu, const runtime_native_entry_
         uint64_t machine[10] = {(uintptr_t)context_native_close_frame + 1, 0, 0, 0, 0,
             cpu->pc, cpu->segment[1].selector, cpu->eflags, cpu->gpr[4], cpu->segment[2].selector};
         common_copy_to_guest_required(sp - 8, machine, sizeof(machine));
-        cpu->pc = (uintptr_t)context_native_close_unwind;
+        cpu->pc = (uintptr_t)context_unwind_abi64;
         cpu->gpr[4] = sp - 8;
         cpu->gpr[1] = (uintptr_t)entry;
         cpu->gpr[2] = context_close_boundary(true);

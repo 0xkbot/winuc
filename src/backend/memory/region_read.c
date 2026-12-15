@@ -1,11 +1,7 @@
 /* 唯一表查找实现，分别编译为 HOST 与 PE32 内嵌 AMD64 的真实 ABI 入口。 */
 #include "region_int.h"
 
-#if defined(UC_WIN_NATIVE64)
-bool region_lookup64(gaddr_t p, region_info_t *out)
-#else
 bool region_lookup(gaddr_t p, region_info_t *out)
-#endif
 {
     region_table_t *table = region_table_borrow();
     region_owner_word_t low = 0, high = table->count;

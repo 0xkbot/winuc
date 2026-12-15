@@ -8,57 +8,13 @@
 #include "backend/dispatch/api.h"
 #include "common_int.h"
 
-size_t g_page_size;
-size_t g_allocation_granularity;
+DWORD g_page_size;
+DWORD g_allocation_granularity;
 DWORD g_context_size;
 DWORD g_context_flags;
 DWORD64 g_context_xstate;
 HANDLE g_private_heap;
 common_nt_t g_nt;
-
-/* ---------------------------------------------------------------- 错误值 */
-
-/* 当前 TEB（WoW64 x86 为 TEB32）中两个错误值的偏移，与 runtime.md 真实地址访存模型的偏移表一致。 */
-#if defined(_WIN64)
-enum { TEB_LAST_ERROR = 0x68, TEB_LAST_STATUS = 0x1250 };
-#else
-enum { TEB_LAST_ERROR = 0x34, TEB_LAST_STATUS = 0xBF4 };
-#endif
-
-common_errors_t common_errors_save(void)
-{
-    BYTE *teb = (BYTE *)NtCurrentTeb();
-    common_errors_t saved = {
-        .last_error = *(volatile DWORD *)(teb + TEB_LAST_ERROR),
-        .last_status = *(volatile NTSTATUS *)(teb + TEB_LAST_STATUS),
-    };
-    return saved;
-}
-
-void common_errors_restore(common_errors_t saved)
-{
-    BYTE *teb = (BYTE *)NtCurrentTeb();
-    *(volatile DWORD *)(teb + TEB_LAST_ERROR) = saved.last_error;
-    *(volatile NTSTATUS *)(teb + TEB_LAST_STATUS) = saved.last_status;
-}
-
-/* ---------------------------------------------------------------- 致命终止 */
-
-void common_failure_record(const common_failure_t *failure)
-{
-    common_errors_t saved = common_errors_save();
-    common_fault_line_t line = {0};
-    common_failure_format(&line, failure);
-    trace_runtime_fault(line.text, line.length);
-    common_errors_restore(saved);
-}
-
-__declspec(noreturn) void common_failure_fatal(const common_failure_t *failure)
-{
-    common_failure_record(failure);
-    g_nt.terminate_process((HANDLE)-1, (NTSTATUS)0xC0000001L); /* 诊断状态不作为进程退出状态。 */
-    __fastfail(FAST_FAIL_FATAL_APP_EXIT); /* NtTerminateProcess(-1) 不返回；此行只为满足 noreturn。 */
-}
 
 /* ---------------------------------------------------------------- 私有堆 */
 
@@ -125,31 +81,8 @@ typedef NTSTATUS (NTAPI *read_memory64_t)(HANDLE, uint64_t, void *, uint64_t, ui
 typedef NTSTATUS (NTAPI *query_process64_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
 static read_memory64_t read_memory64;
 static HANDLE bootstrap_process;
-static uint16_t native_code_selector;
-typedef struct native_call {
-    uint64_t target, arguments[17];
-    uint16_t selector;
-} native_call_t;
-uint64_t common_native_call64_asm(const native_call_t *call);
+uint16_t common_native_code_selector;
 #endif
-
-uint64_t common_native_call64(gaddr_t target, const uint64_t arguments[17])
-{
-#if defined(_WIN64)
-    typedef uint64_t (*native_call_t)(uint64_t, uint64_t, uint64_t, uint64_t,
-        uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
-        uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-    native_call_t call = (native_call_t)(uintptr_t)target;
-    return call(arguments[0], arguments[1], arguments[2], arguments[3], arguments[4],
-        arguments[5], arguments[6], arguments[7], arguments[8], arguments[9],
-        arguments[10], arguments[11], arguments[12], arguments[13], arguments[14],
-        arguments[15], arguments[16]);
-#else
-    native_call_t call = {.target = target, .selector = native_code_selector};
-    memcpy(call.arguments, arguments, sizeof(call.arguments));
-    return common_native_call64_asm(&call);
-#endif
-}
 
 gaddr_t common_ntdll(bool code64)
 {
@@ -244,7 +177,7 @@ static void native_nt_init(void)
     }
     runtime_x86_platform_t platform = {0};
     runtime_x86_platform(&platform);
-    native_code_selector = platform.code64.selector;
+    common_native_code_selector = platform.code64.selector;
     ntdll64_base = native_ntdll_base(ntdll);
 #endif
     BYTE *page = VirtualAlloc(NULL, g_page_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -270,107 +203,6 @@ static void native_nt_init(void)
         __fastfail(FAST_FAIL_FATAL_APP_EXIT);
 }
 
-NTSTATUS common_query_guest(gaddr_t address, MEMORY_BASIC_INFORMATION64 *info)
-{
-    common_errors_t saved = common_errors_save();
-    uint64_t returned = 0;
-    const uint64_t arguments[17] = {UINT64_MAX, address, MemoryBasicInformation,
-        (uintptr_t)info, sizeof(*info), (uintptr_t)&returned};
-    NTSTATUS status = (NTSTATUS)common_native_call64(g_native_nt.query, arguments);
-    common_errors_restore(saved);
-    return status;
-}
-
-NTSTATUS common_allocate_guest(gaddr_t *address, uint64_t *size, ULONG type, ULONG protection)
-{
-    common_errors_t saved = common_errors_save();
-    const uint64_t arguments[17] = {UINT64_MAX, (uintptr_t)address, 0, (uintptr_t)size, type, protection};
-    NTSTATUS status = (NTSTATUS)common_native_call64(g_native_nt.allocate, arguments);
-    common_errors_restore(saved);
-    return status;
-}
-
-NTSTATUS common_free_guest(gaddr_t *address, uint64_t *size, ULONG type)
-{
-    common_errors_t saved = common_errors_save();
-    const uint64_t arguments[17] = {UINT64_MAX, (uintptr_t)address, (uintptr_t)size, type};
-    NTSTATUS status = (NTSTATUS)common_native_call64(g_native_nt.release, arguments);
-    common_errors_restore(saved);
-    return status;
-}
-
-NTSTATUS common_protect_guest(gaddr_t *address, uint64_t *size, ULONG protection, ULONG *previous)
-{
-    common_errors_t saved = common_errors_save();
-    const uint64_t arguments[17] = {UINT64_MAX, (uintptr_t)address, (uintptr_t)size,
-        protection, (uintptr_t)previous};
-    NTSTATUS status = (NTSTATUS)common_native_call64(g_native_nt.protect, arguments);
-    common_errors_restore(saved);
-    return status;
-}
-
-bool common_copy_guest(gaddr_t destination, gaddr_t source, size_t size, common_copy_fault_t *fault)
-{
-#if !defined(_WIN64)
-    if (destination > UINT32_MAX || source > UINT32_MAX ||
-        size > UINT32_MAX - destination + 1 || size > UINT32_MAX - source + 1) {
-        const uint64_t arguments[17] = {destination, source, size, (uintptr_t)fault};
-        return (uint8_t)common_native_call64((uintptr_t)common_copy_guest_native, arguments) != 0;
-    }
-#endif
-    common_errors_t saved = common_errors_save();
-    bool success = true;
-    __try {
-        memcpy((void *)(uintptr_t)destination, (const void *)(uintptr_t)source, size);
-    } __except (common_copy_filter(GetExceptionInformation(), fault)) {
-        success = false;
-    }
-    common_errors_restore(saved);
-    return success;
-}
-
-bool common_observe_read_guest(void *destination, uint64_t source, size_t size)
-{
-    common_errors_t saved = common_errors_save();
-    gaddr_t current = source;
-    uint64_t remaining = size;
-    while (remaining != 0) {
-        MEMORY_BASIC_INFORMATION64 info = {0};
-        if (common_query_guest(current, &info) != 0 || info.State != MEM_COMMIT ||
-            (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
-            common_errors_restore(saved);
-            return false;
-        }
-        uint64_t available = info.BaseAddress + info.RegionSize - current;
-        uint64_t step = remaining < available ? remaining : available;
-        current += step;
-        remaining -= step;
-    }
-    common_copy_fault_t fault = {0};
-    bool success = common_copy_guest((uintptr_t)destination, source, size, &fault);
-    common_errors_restore(saved);
-    return success;
-}
-
-static void copy_guest_required(gaddr_t destination, gaddr_t source, size_t size)
-{
-    common_copy_fault_t fault = {0};
-    if (!common_copy_guest(destination, source, size, &fault))
-        common_failure_fatal(&(common_failure_t){.operation = "memory_copy", .status = (uint32_t)fault.status,
-            .present = COMMON_FAILURE_ADDRESS | COMMON_FAILURE_SIZE,
-            .address = fault.address, .size = size});
-}
-
-void common_copy_from_guest_required(void *destination, gaddr_t source, size_t size)
-{
-    copy_guest_required((uintptr_t)destination, source, size);
-}
-
-void common_copy_to_guest_required(gaddr_t destination, const void *source, size_t size)
-{
-    copy_guest_required(destination, (uintptr_t)source, size);
-}
-
 /* ---------------------------------------------------------------- CONTEXT 布局 */
 
 /* 只记录系统 API 给出的完整容量；不解释 CONTEXT_EX 或压缩 XSTATE 的内部布局。 */
@@ -392,98 +224,6 @@ static void context_layout_init(void)
     }
     g_context_size = length;
     common_errors_restore(saved);
-}
-
-CONTEXT *common_context_init(void *storage)
-{
-    common_errors_t saved = common_errors_save();
-    DWORD length = g_context_size;
-    CONTEXT *context = NULL;
-    if (!InitializeContext2(storage, g_context_flags | CONTEXT_FLOATING_POINT | CONTEXT_DEBUG_REGISTERS,
-                            &context, &length, g_context_xstate))
-        common_failure_fatal(&(common_failure_t){.operation = "InitializeContext2", .status = GetLastError()});
-    common_errors_restore(saved);
-    return context;
-}
-
-/* ---------------------------------------------------------------- 访存与对象 */
-
-NTSTATUS common_query_memory(const void *address, MEMORY_BASIC_INFORMATION *info)
-{
-    SIZE_T returned = 0;
-    return g_nt.query_virtual_memory((HANDLE)-1, (PVOID)address, MemoryBasicInformation, info,
-                                     sizeof(*info), &returned);
-}
-
-static bool page_readable(const MEMORY_BASIC_INFORMATION *info)
-{
-    if (info->State != MEM_COMMIT || (info->Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
-        return false;
-    DWORD access = info->Protect & 0xFF;
-    return access == PAGE_READONLY || access == PAGE_READWRITE || access == PAGE_WRITECOPY ||
-           access == PAGE_EXECUTE_READ || access == PAGE_EXECUTE_READWRITE || access == PAGE_EXECUTE_WRITECOPY;
-}
-
-bool common_observe_read(void *destination, const void *source, size_t size)
-{
-    common_errors_t saved = common_errors_save();
-    /* 页面查询只用于不消费 guard 的观察语义；实际读取是本进程拷贝。 */
-    uintptr_t page = (uintptr_t)source & ~(uintptr_t)(g_page_size - 1);
-    uintptr_t end = (uintptr_t)source + size;
-    while (page < end) {
-        MEMORY_BASIC_INFORMATION info;
-        if (common_query_memory((const void *)page, &info) != 0 || !page_readable(&info)) {
-            common_errors_restore(saved);
-            return false;
-        }
-        uintptr_t region_end = (uintptr_t)info.BaseAddress + info.RegionSize;
-        page = region_end;
-    }
-    __try {
-        memcpy(destination, source, size);
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
-                    ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        common_errors_restore(saved);
-        return false;
-    }
-    common_errors_restore(saved);
-    return true;
-}
-
-/* Only a failed copy needed for our own handoff/effect reaches this filter. */
-static LONG required_memory_fault(EXCEPTION_POINTERS *exception, size_t size)
-{
-    const EXCEPTION_RECORD *record = exception->ExceptionRecord;
-    if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION &&
-        record->ExceptionCode != EXCEPTION_IN_PAGE_ERROR &&
-        record->ExceptionCode != STATUS_GUARD_PAGE_VIOLATION)
-        return EXCEPTION_CONTINUE_SEARCH;
-    common_failure_fatal(&(common_failure_t){.operation = "memory_copy", .status = record->ExceptionCode,
-        .present = COMMON_FAILURE_ADDRESS | COMMON_FAILURE_SIZE,
-        .address = (gaddr_t)record->ExceptionInformation[1], .size = size});
-}
-
-void common_copy_required(void *destination, const void *source, size_t size)
-{
-    __try {
-        memcpy(destination, source, size);
-    } __except (required_memory_fault(GetExceptionInformation(), size)) {
-        __builtin_unreachable(); /* The recognized memory fault terminates in the filter. */
-    }
-}
-
-bool common_same_object(HANDLE first, HANDLE second)
-{
-    return g_nt.compare_objects(first, second) == 0;
-}
-
-bool common_same_object64(uint64_t first, uint64_t second)
-{
-    common_errors_t saved = common_errors_save();
-    const uint64_t args[17] = {first, second};
-    bool same = (NTSTATUS)common_native_call64(g_native_nt.compare_objects, args) == 0;
-    common_errors_restore(saved);
-    return same;
 }
 
 /* ---------------------------------------------------------------- 平台策略（第 3 步） */

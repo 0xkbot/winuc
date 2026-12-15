@@ -56,9 +56,6 @@ extern _Atomic(uint64_t) region_version;
 void region_init(void);
 // 按值返回；先登记原子读者借用、再加载当前表，复制完结束借用；无锁、不等待、不分配，可在 VEH 调用。
 bool region_lookup(gaddr_t p, region_info_t *out);
-/* AMD64 ABI，仅 PE32 内嵌原生代码使用；与 region_lookup 同源编译，按值返回。
- * 无锁、不等待、不分配，可在 VEH 调用；未命中时不定义 out。 */
-bool region_lookup64(gaddr_t p, region_info_t *out);
 // Windows 已完成实际操作；当前线程、无项目锁/VEH。
 // 只更新既有块的 current_x，保留登记 X；不在 region 内的带 X 缺口由 memory_track_code 登记。
 void region_protect(gaddr_t p, uint64_t n, bool x);
@@ -230,19 +227,13 @@ flowchart LR
 
 新表中的所有保留段、交集段和新增缺口都经同一追加动作写入。只有相邻段的 `current_x`、`allocation_x`、`host_x` 全部相同时才合并；缺口或任一 X 值不同都会保留边界。`region_snapshot` 返回合并后的当前块。
 
-`region.c` 唯一定义发布根与原子活动读者计数。所有锁外表读取都按“原子加一 → 加载根 → 读取并复制 → 原子减一”的顺序借用，计数及根操作采用顺序一致原子序列。`region_read.c` 同源编译为 HOST 的 `region_lookup` 和 PE32 内嵌 AMD64 的 `region_lookup64`，直接引用本模块的同一发布根和计数器；两种入口无论命中与否都会结束借用。`region_init` 在 VEH 登记前发布初表，不通过 runtime 配置传递根或计数器地址。
+`region.c` 唯一定义发布根与原子活动读者计数。所有锁外表读取都按“原子加一 → 加载根 → 读取并复制 → 原子减一”的顺序借用，计数及根操作采用顺序一致原子序列。`region_read.c` 共源编译为两种 ABI 的 `region_lookup`，直接引用本模块的同一发布根和计数器；两种入口无论命中与否都会结束借用。`region_init` 在 VEH 登记前发布初表，不通过 runtime 配置传递根或计数器地址。
 
 `region_update` 与 `region_snapshot` 在锁外读取当前块数、估计分配容量时，也遵守该协议，并在借用结束后才分配。snapshot 的实际复制仍在共享锁内完成。读者不会跨 Unicorn 执行、原生调用或等待持有表指针；VEH 不取项目锁、不等待，也不分配。
 
 ```c
-/* region_int.h：owner 字宽在 PE32 及其内嵌 AMD64 中为 uint32_t，PE64 中为 uint64_t。
- * count、根和回收链接均采用此字宽；回收链接存实际 owner 表地址，仅写者读写。
- * 表发布后块内容不可变，完整 guest base/size 仍为 64 位。 */
-#if !defined(_WIN64) || defined(UC_WIN_NATIVE64)
-typedef uint32_t region_owner_word_t;
-#else
+/* region_int.h：两种 ABI 共享固定 64 位根地址、计数及回收链地址。 */
 typedef uint64_t region_owner_word_t;
-#endif
 typedef struct region_table {
     region_owner_word_t count;
     region_owner_word_t retired_next;
@@ -253,7 +244,7 @@ extern _Atomic(region_owner_word_t) region_current_table;
 extern _Atomic(region_owner_word_t) region_readers;
 ```
 
-PE32 的 AMD64 读者按同一 32 位 owner 字宽访问元数据，不将 PE32 的指针或 `size_t` 解释为 AMD64 类型；它不建立另一份根、计数器、表或地址配置。PE64 使用本机 64 位 owner 字宽。锁外返回的只有 `region_info_t` 值，表指针不越过本次借用。
+两种 ABI 的读者都按同一固定 64 位布局访问根、计数和表块，指针按实际 ABI 取回，不增加窄化校验。权威存储只在 HOST 编译版本定义，原生编译版本的 region_add / protect / remove / decommit / track 只将本次固定宽度实参同步交给相应 HOST 函数，执行真实表发布和回收；不把策略、锁或表复制到另一份实现。锁外返回的只有 region_info_t 值，表指针不越过本次借用。
 
 写调用把被替换的 old 表加入待回收链。如果本次发布观察到读者归零，写调用就取出整条链，在锁外释放，而不等待被分析暂停的读者。顺序一致原子序列保证：仍能加载 old 表的读者先登记；读者归零后，新读者只加载新根。VEH 读取不等待写者。
 
@@ -264,3 +255,7 @@ PE32 的 AMD64 读者按同一 32 位 owner 字宽访问元数据，不将 PE32 
 真实线程可以在 region 读侧停住。region 的待回收链持有旧的不可变表；后续写调用观察到活动读者归零后才释放旧表，不等待暂停的读者。分析暂停前取得 `region_lock`，排除在途写者；真实 SuspendThread 完成后释放锁，分析端仍使用同一发布表。该锁只保护 region 元数据，不替代样本的 Windows 对象同步。
 
 memory_add_mapped / memory_track_code 属于 memory.h：前者消费映射后的实际保护并撤 X，后者消费实际可执行缺口并按 MEM_IMAGE 决定 host_x。region 不查询 Windows、不调用 memory；memory 通过 region_track 保留已有块，仅发布新缺口。
+
+## 两种 ABI 的表访问
+
+region 的根地址、借用计数及表内 owner 地址与计数使用固定 64 位布局，由 region.c 的 HOST 实现唯一持有并发布。region_read.c 共源编译，跨 ABI 使用同一 region_lookup 接口与链接目标；不另存原生查找表。原生写者仅通过真实 ABI 桥调用 HOST 的元数据修改函数，表分配、回收、叶锁和版本更新均由同一所有者完成，不因共源编译再定义一份状态。

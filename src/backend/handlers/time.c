@@ -1,6 +1,9 @@
 /* time：时间视图、TSC、KUSER_SHARED_DATA 读取与同原型时间 HOOK。契约见 docs/handlers/time.md。 */
 #include "h_time.h"
 #include "time_int.h"
+#if defined(UC_WIN_NATIVE64)
+#include "backend/runtime/context_native.h"
+#endif
 #include "backend/handlers/hardware/hardware.h"
 #include "backend/trace/trace.h"
 #include "backend/dispatch/call.h"
@@ -8,6 +11,7 @@
 #pragma clang diagnostic ignored "-Wunused-function"
 #include "backend/runtime/runtime.h"
 #pragma clang diagnostic pop
+#include "backend/common_abi_int.h"
 
 enum {
     TIME_UNITS_PER_SECOND = 10000000, /* 100ns 单位 */
@@ -18,6 +22,9 @@ enum {
 #define TIME_NT_INFINITE INT64_MIN            /* NtDelayExecution 的无限等待（kernelbase 对 INFINITE 传入的值） */
 #define TIME_STATUS_SUCCESS ((NTSTATUS)0x00000000L)
 
+typedef NTSTATUS(NTAPI *nt_delay_t)(BOOLEAN, PLARGE_INTEGER);
+
+#if !defined(UC_WIN_NATIVE64)
 time_state_t g_time_state;
 
 /* KUSER_SHARED_DATA 字段偏移（docs/handlers/time.md#时间与共享页）。 */
@@ -62,19 +69,30 @@ void time_init(void)
     common_errors_restore(saved);
 }
 
+#endif
+
 /* ---------------------------------------------------------------- 时间视图 */
 
-static uint64_t time_counter_local(void)
+uint64_t time_counter(void)
 {
     common_errors_t saved = common_errors_save();
     LARGE_INTEGER counter = {0};
+#if defined(UC_WIN_NATIVE64)
+    typedef BOOL (NTAPI *counter_t)(LARGE_INTEGER *);
+    const runtime_native_config_t *config = context_native_configuration();
+    ((counter_t)(uintptr_t)config->query_performance_counter)(&counter);
+#else
     QueryPerformanceCounter(&counter);
+#endif
     common_errors_restore(saved);
     return (uint64_t)counter.QuadPart;
 }
 
+static uint64_t time_counter_local(void) { return time_counter(); }
+
 #include "time_view_int.h"
 
+#if !defined(UC_WIN_NATIVE64)
 uint64_t time_tsc(void)
 {
     return uptime_view() * (g_hardware_profile.cpu_mhz / 10);
@@ -134,7 +152,6 @@ uint64_t time_shared_read(uint64_t offset, unsigned size)
 
 typedef VOID(WINAPI *sleep_t)(DWORD);
 typedef DWORD(WINAPI *sleep_ex_t)(DWORD, BOOL);
-typedef NTSTATUS(NTAPI *nt_delay_t)(BOOLEAN, PLARGE_INTEGER);
 
 static bool shortened(DWORD milliseconds)
 {
@@ -150,7 +167,7 @@ VOID time_sleep(const api_binding_t *b, DWORD milliseconds)
     uint64_t start = view_elapsed();
     API_ORIGINAL(b, sleep_t)(TIME_DELAY_MS);
     advance_to(start + (uint64_t)milliseconds * TIME_UNITS_PER_MS);
-    trace_log("%s 延时改写：%lums 改为 %ums", b->name, (unsigned long)milliseconds, (unsigned)TIME_DELAY_MS);
+    trace_log("%s 延时改写：%lums 改为 %ums", api_binding_name(b), (unsigned long)milliseconds, (unsigned)TIME_DELAY_MS);
 }
 
 DWORD time_sleep_ex(const api_binding_t *b, DWORD milliseconds, BOOL alertable)
@@ -161,10 +178,12 @@ DWORD time_sleep_ex(const api_binding_t *b, DWORD milliseconds, BOOL alertable)
     DWORD result = API_ORIGINAL(b, sleep_ex_t)(TIME_DELAY_MS, FALSE);
     if (result == 0)
         advance_to(start + (uint64_t)milliseconds * TIME_UNITS_PER_MS);
-    call_log_result("%s 延时改写：%lums 改为 %ums，返回=%lu", b->name, (unsigned long)milliseconds,
+    call_log_result("%s 延时改写：%lums 改为 %ums，返回=%lu", api_binding_name(b), (unsigned long)milliseconds,
                      (unsigned)TIME_DELAY_MS, (unsigned long)result);
     return result;
 }
+
+#endif
 
 NTSTATUS time_nt_delay_execution(const api_binding_t *b, BOOLEAN alertable, PLARGE_INTEGER interval)
 {
@@ -181,7 +200,7 @@ NTSTATUS time_nt_delay_execution(const api_binding_t *b, BOOLEAN alertable, PLAR
     NTSTATUS status = API_ORIGINAL(b, nt_delay_t)(FALSE, &local);
     if (status == TIME_STATUS_SUCCESS)
         advance_to(start + (uint64_t)(-requested.QuadPart));
-    call_log_result("%s 延时改写：%lld 改为 %lld，返回=0x%x", b->name, (long long)requested.QuadPart,
+    call_log_result("%s 延时改写：%lld 改为 %lld，返回=0x%x", api_binding_name(b), (long long)requested.QuadPart,
                      (long long)local.QuadPart, (unsigned)status);
     return status;
 }
@@ -195,44 +214,48 @@ typedef __time32_t(__cdecl *crt_time32_t)(__time32_t *);
 typedef __time64_t(__cdecl *crt_time64_t)(__time64_t *);
 typedef clock_t(__cdecl *crt_clock_t)(void);
 
+#if !defined(UC_WIN_NATIVE64)
 DWORD time_get_tick_count(const api_binding_t *b)
 {
     DWORD result = (DWORD)(uptime_view() / TIME_UNITS_PER_MS);
-    call_log_result("%s 时间改写：返回=%lu", b->name, (unsigned long)result);
+    call_log_result("%s 时间改写：返回=%lu", api_binding_name(b), (unsigned long)result);
     return result;
 }
 
 ULONGLONG time_get_tick_count64(const api_binding_t *b)
 {
     ULONGLONG result = uptime_view() / TIME_UNITS_PER_MS;
-    call_log_result("%s 时间改写：返回=%llu", b->name, (unsigned long long)result);
+    call_log_result("%s 时间改写：返回=%llu", api_binding_name(b), (unsigned long long)result);
     return result;
 }
 
 /* QueryPerformanceCounter 与 RtlQueryPerformanceCounter：原调用以真实原型取得 BOOL / BOOLEAN，成功（非零）时改写输出。 */
+#endif
+
 BOOL time_query_performance_counter(const api_binding_t *b, LARGE_INTEGER *counter)
 {
     BOOL result = API_ORIGINAL(b, query_performance_counter_t)(counter);
     if (!result)
         return result;
     counter->QuadPart = (LONGLONG)qpc_view();
-    call_log_result("%s 时间改写：counter=%lld，返回=%d", b->name, (long long)counter->QuadPart, (int)result);
+    call_log_result("%s 时间改写：counter=%lld，返回=%d", api_binding_name(b), (long long)counter->QuadPart, (int)result);
     return result;
 }
 
+#if !defined(UC_WIN_NATIVE64)
 VOID time_get_system_time_as_file_time(const api_binding_t *b, LPFILETIME file_time)
 {
     uint64_t wall = wall_view();
     file_time->dwLowDateTime = (DWORD)wall;
     file_time->dwHighDateTime = (DWORD)(wall >> 32);
-    trace_log("%s 时间改写：time=%llu", b->name, (unsigned long long)wall);
+    trace_log("%s 时间改写：time=%llu", api_binding_name(b), (unsigned long long)wall);
 }
 
 static void log_system_time(const api_binding_t *b, const SYSTEMTIME *t)
 {
     trace_log("%s 时间改写：time={wYear=%u, wMonth=%u, wDayOfWeek=%u, wDay=%u, wHour=%u, wMinute=%u, wSecond=%u, "
               "wMilliseconds=%u}",
-              b->name, (unsigned)t->wYear, (unsigned)t->wMonth, (unsigned)t->wDayOfWeek, (unsigned)t->wDay,
+              api_binding_name(b), (unsigned)t->wYear, (unsigned)t->wMonth, (unsigned)t->wDayOfWeek, (unsigned)t->wDay,
               (unsigned)t->wHour, (unsigned)t->wMinute, (unsigned)t->wSecond, (unsigned)t->wMilliseconds);
 }
 
@@ -269,13 +292,15 @@ VOID time_get_local_time(const api_binding_t *b, LPSYSTEMTIME system_time)
     log_system_time(b, system_time);
 }
 
+#endif
+
 NTSTATUS time_nt_query_system_time(const api_binding_t *b, PLARGE_INTEGER system_time)
 {
     NTSTATUS status = API_ORIGINAL(b, nt_query_system_time_t)(system_time);
     if (status != TIME_STATUS_SUCCESS)
         return status;
     system_time->QuadPart = (LONGLONG)wall_view();
-    call_log_result("%s 时间改写：time=%lld，返回=0x%x", b->name, (long long)system_time->QuadPart, (unsigned)status);
+    call_log_result("%s 时间改写：time=%lld，返回=0x%x", api_binding_name(b), (long long)system_time->QuadPart, (unsigned)status);
     return status;
 }
 
@@ -285,10 +310,11 @@ NTSTATUS time_nt_query_performance_counter(const api_binding_t *b, PLARGE_INTEGE
     if (status != TIME_STATUS_SUCCESS)
         return status;
     counter->QuadPart = (LONGLONG)qpc_view();
-    call_log_result("%s 时间改写：counter=%lld，返回=0x%x", b->name, (long long)counter->QuadPart, (unsigned)status);
+    call_log_result("%s 时间改写：counter=%lld，返回=0x%x", api_binding_name(b), (long long)counter->QuadPart, (unsigned)status);
     return status;
 }
 
+#if !defined(UC_WIN_NATIVE64)
 /* ---------------------------------------------------------------- CRT 时间 HOOK */
 
 static int64_t unix_seconds_view(void)
@@ -304,7 +330,7 @@ __time32_t time_crt_time32(const api_binding_t *b, __time32_t *out)
     result = (__time32_t)unix_seconds_view();
     if (out != NULL) /* 原接口语义：NULL 表示不写输出 */
         *out = result;
-    call_log_result("%s 时间改写：返回=%ld", b->name, (long)result);
+    call_log_result("%s 时间改写：返回=%ld", api_binding_name(b), (long)result);
     return result;
 }
 
@@ -316,7 +342,7 @@ __time64_t time_crt_time64(const api_binding_t *b, __time64_t *out)
     result = (__time64_t)unix_seconds_view();
     if (out != NULL) /* 原接口语义：NULL 表示不写输出 */
         *out = result;
-    call_log_result("%s 时间改写：返回=%lld", b->name, (long long)result);
+    call_log_result("%s 时间改写：返回=%lld", api_binding_name(b), (long long)result);
     return result;
 }
 
@@ -328,7 +354,47 @@ clock_t time_crt_clock(const api_binding_t *b)
     uint64_t raw = raw_elapsed();
     uint64_t lead = view_from_raw(raw) - raw; /* 超前量：视图减同一次读数的未偏移经过时间 */
     result += (clock_t)(lead / (TIME_UNITS_PER_SECOND / CLOCKS_PER_SEC));
-    call_log_result("%s 时间改写：返回=%ld", b->name, (long)result);
+    call_log_result("%s 时间改写：返回=%ld", api_binding_name(b), (long)result);
     return result;
 }
 
+
+#endif
+
+/* Only the original ABI entry is distinct; policy runs in the shared function above. */
+#if defined(UC_WIN_NATIVE64)
+NTSTATUS NTAPI time_delay_entry(BOOLEAN alertable, PLARGE_INTEGER interval)
+{
+    return time_nt_delay_execution(&time_native_bindings[0], alertable, interval);
+}
+NTSTATUS NTAPI time_system_time_entry(PLARGE_INTEGER time)
+{
+    return time_nt_query_system_time(&time_native_bindings[1], time);
+}
+NTSTATUS NTAPI time_qpc_entry(PLARGE_INTEGER counter, PLARGE_INTEGER frequency)
+{
+    return time_nt_query_performance_counter(&time_native_bindings[2], counter, frequency);
+}
+BOOL NTAPI time_rtl_qpc_entry(LARGE_INTEGER *counter)
+{
+    return time_query_performance_counter(&time_native_bindings[3], counter);
+}
+#elif !defined(_WIN64)
+/* 共享指针和入口在注册时写入，静态存储只做零初始化。 */
+#define TIME_NATIVE_METHODS(X) \
+    X(0, "NtDelayExecution", time_delay_entry) \
+    X(1, "NtQuerySystemTime", time_system_time_entry) \
+    X(2, "NtQueryPerformanceCounter", time_qpc_entry) \
+    X(3, "RtlQueryPerformanceCounter", time_rtl_qpc_entry)
+api_binding_t time_native_bindings[4] = {0};
+void time_register_native(void)
+{
+#define METHOD_BINDING(index, symbol, entry) \
+    time_native_bindings[index].name = symbol; \
+    time_native_bindings[index].hook = (uintptr_t)entry##_abi64;
+    TIME_NATIVE_METHODS(METHOD_BINDING)
+#undef METHOD_BINDING
+    api_register_native(time_native_bindings, sizeof(time_native_bindings) / sizeof(time_native_bindings[0]));
+}
+#undef TIME_NATIVE_METHODS
+#endif

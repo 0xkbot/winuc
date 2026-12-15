@@ -2,8 +2,8 @@
 #define UC_WIN_CALL_INT_H
 #include "call.h"
 
-/* One thread-owned array for both machine modes. Addresses borrow the same
- * objects; 64-bit code only updates reported and never decodes the signature. */
+/* One instance-owned array for both compiled ABIs. Address slots keep the
+ * same objects; result reporting only updates reported, not signature data. */
 typedef struct call_pending {
     _Alignas(8) uint64_t signature_address;
     gaddr_t return_pc, entry_sp;

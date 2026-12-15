@@ -1,10 +1,13 @@
 /* registry：通用 API 入口与输出处理，专项画像由 hardware 提供；契约见 docs/handlers/registry.md。 */
 #include "registry.h"
+#include "registry_int.h"
 #include "backend/handlers/hardware/hardware.h"
 #include "backend/trace/trace.h"
 #include "backend/dispatch/call.h"
+#include "backend/common_abi_int.h"
 
 
+#if !defined(UC_WIN_NATIVE64)
 static wchar_t *key_path(HKEY key, const wchar_t *subkey)
 {
     typedef NTSTATUS(NTAPI * query_key_t)(HANDLE, ULONG, PVOID, ULONG, PULONG);
@@ -65,7 +68,7 @@ static LSTATUS registry_output(const api_binding_t *b, hardware_value_t *value, 
         else
             memcpy(output, value->bytes, value->length);
     }
-    call_log_result("%s 画像注册表：长度=%lu，返回=%ld", b->name, value->length, result);
+    call_log_result("%s 画像注册表：长度=%lu，返回=%ld", api_binding_name(b), value->length, result);
     return result;
 }
 
@@ -171,7 +174,7 @@ static LSTATUS get_value_output(const api_binding_t *b, const hardware_value_t *
     if (result != ERROR_SUCCESS && output != NULL && (flags & RRF_ZEROONFAILURE))
         memset(output, 0, capacity);
     if (matched)
-        call_log_result("%s 画像注册表：长度=%lu，返回=%ld", b->name, value->length, result);
+        call_log_result("%s 画像注册表：长度=%lu，返回=%ld", api_binding_name(b), value->length, result);
     return result;
 }
 
@@ -260,20 +263,56 @@ LSTATUS registry_enum_value_a(const api_binding_t *b, HKEY key, DWORD index, LPS
     return registry_output(b, &value, type, output, length, name_capacity <= required ? ERROR_MORE_DATA : ERROR_SUCCESS);
 }
 
+#endif
+
+static NTSTATUS key_query_name(HANDLE key, void *output, ULONG length, ULONG *returned)
+{
+#if defined(UC_WIN_NATIVE64)
+    typedef NTSTATUS (NTAPI *query_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
+    return ((query_t)(uintptr_t)g_native_nt.query_key)(key, 3, output, length, returned);
+#else
+    const uint64_t args[17] = {(uint64_t)(intptr_t)key, 3, (uintptr_t)output, length, (uintptr_t)returned};
+    return (NTSTATUS)common_native_call64(g_native_nt.query_key, args);
+#endif
+}
+
+static const hardware_registry_directory_t *nt_directory(HANDLE key)
+{
+    common_errors_t saved = common_errors_save();
+    ULONG length = 0;
+    NTSTATUS status = key_query_name(key, NULL, 0, &length);
+    if (status != (NTSTATUS)0xc0000023L && status != (NTSTATUS)0x80000005L) {
+        common_errors_restore(saved);
+        return NULL;
+    }
+    BYTE *record = __builtin_alloca((size_t)length + sizeof(wchar_t));
+    status = key_query_name(key, record, length, &length);
+    const hardware_registry_directory_t *directory = NULL;
+    if (status >= 0) {
+        ULONG bytes = *(ULONG *)record;
+        record[sizeof(ULONG) + bytes] = 0;
+        record[sizeof(ULONG) + bytes + 1] = 0;
+        directory = hardware_registry_find((const wchar_t *)(record + sizeof(ULONG)));
+    }
+    common_errors_restore(saved);
+    return directory;
+}
+
 NTSTATUS registry_nt_query_value_key(const api_binding_t *b, HANDLE key, PUNICODE_STRING name, ULONG info_class,
                                      PVOID output, ULONG length, PULONG returned)
 {
     if (info_class != 1 && info_class != 2 && info_class != 3 && info_class != 4)
         goto original;
-    const hardware_registry_directory_t *directory = registry_directory((HKEY)key, NULL);
+    const hardware_registry_directory_t *directory = nt_directory(key);
     if (!directory)
         goto original;
     common_errors_t saved = common_errors_save();
-    wchar_t *value_name = common_alloc(name->Length + sizeof(wchar_t));
+    wchar_t *value_name = __builtin_alloca(name->Length + sizeof(wchar_t));
+    memset(value_name, 0, name->Length + sizeof(wchar_t));
     memcpy(value_name, name->Buffer, name->Length);
-    hardware_value_t value = {0};
+    hardware_value_t value;
+    memset(&value, 0, sizeof(value));
     bool matched = hardware_registry_value(directory, value_name, &value);
-    common_free(value_name);
     common_errors_restore(saved);
     if (!matched)
         return (NTSTATUS)0xC0000034L;
@@ -305,7 +344,7 @@ NTSTATUS registry_nt_query_value_key(const api_binding_t *b, HANDLE key, PUNICOD
     NTSTATUS result = length < required ? (NTSTATUS)0x80000005L : 0;
     if (!result)
         memcpy((BYTE *)output + offset, value.bytes, value.length);
-    call_log_result("%s 画像注册表：长度=%lu，返回=0x%lx", b->name, required, (ULONG)result);
+    call_log_result("%s 画像注册表：长度=%lu，返回=0x%lx", api_binding_name(b), required, (ULONG)result);
     return result;
 
 original:
@@ -313,3 +352,26 @@ original:
         key, name, info_class, output, length, returned);
 }
 
+
+/* Only the original ABI entry is distinct; policy runs in the shared function above. */
+#if defined(UC_WIN_NATIVE64)
+NTSTATUS NTAPI registry_query_value_entry(HANDLE key, PUNICODE_STRING name, ULONG info_class, PVOID output, ULONG length, PULONG returned)
+{
+    return registry_nt_query_value_key(&registry_native_bindings[0], key, name, info_class, output, length, returned);
+}
+#elif !defined(_WIN64)
+/* 共享指针和入口在注册时写入，静态存储只做零初始化。 */
+#define REGISTRY_NATIVE_METHODS(X) \
+    X(0, "NtQueryValueKey", registry_query_value_entry)
+api_binding_t registry_native_bindings[1] = {0};
+void registry_register_native(void)
+{
+#define METHOD_BINDING(index, symbol, entry) \
+    registry_native_bindings[index].name = symbol; \
+    registry_native_bindings[index].hook = (uintptr_t)entry##_abi64;
+    REGISTRY_NATIVE_METHODS(METHOD_BINDING)
+#undef METHOD_BINDING
+    api_register_native(registry_native_bindings, sizeof(registry_native_bindings) / sizeof(registry_native_bindings[0]));
+}
+#undef REGISTRY_NATIVE_METHODS
+#endif

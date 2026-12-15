@@ -1,5 +1,12 @@
 # time
 
+time 的 NT 策略由本模块源码分别编译为承载 ABI 与 PE32 内 AMD64 ABI；策略判定、输出生成和日志使用同一函数体。系统参数及 Windows 输出布局由本次编译 ABI 确定，声明用 UC_ABI 标记内部链接名，不在每个函数检查 CS。原生直接入口只将所属静态 api_binding_t 交给同源策略，不保存 target_address 引用表或另设 native_policy 枚举。
+
+```c
+/* HOST32 初始化阶段登记本模块的原生 NT 入口；模板和 target 存储由本模块唯一持有。 */
+void time_register_native(void);
+```
+
 本文定义时间视图、TSC 换算、KUSER_SHARED_DATA 读取改道及[同原型时间 HOOK](#同原型时间-hook)的内部契约。实现在 `time.c`，内部声明归 `h_time.h`（`time_tsc` 在 runtime.h，见[接口](#接口)），登记见 [api 内置登记](../api.md#内置登记)。
 
 ## 职责
@@ -22,7 +29,7 @@ uint64_t time_shared_read(uint64_t offset, unsigned size);
 uint64_t time_tsc(void);          // uptime 视图（100ns）× g_hardware_profile.cpu_mhz / 10，画像 3GHz；emu 的 RDTSC / RDTSCP 路径调用（见 runtime 的 emu）
 ```
 
-uptime、FILETIME 墙钟、QPC 换算和成功纯延时的补时算法在 `time_view_int.h` 共源编译为承载位数和原生 AMD64 两份本地实现。uptime 和墙钟使用 100ns 单位，QPC 使用宿主计数单位。补时算法根据本次开始时点和原请求时长，以 CAS 补足尚缺的时长。
+uptime、FILETIME 墙钟、QPC 换算和成功纯延时的补时算法在 `time.c` 中共用 `time_view_int.h`，分别编译为承载位数和原生 AMD64 本地实现。uptime 和墙钟使用 100ns 单位，QPC 使用宿主计数单位。补时算法根据本次开始时点和原请求时长，以 CAS 补足尚缺的时长。
 
 TSC、QPC 与共享页派生自同一个共享经过时间。TSC 按统一画像 cpu_mhz（3GHz）换算，QPC 按初始化时取得的宿主频率换算，因此 `RDTSC` 与 `QueryPerformanceCounter` 的差值互相换算后得到一致结果。
 
@@ -160,12 +167,10 @@ TickCount 按宿主 `TickCountMultiplier` 编码，粒度由该乘数决定；Ge
 原生 NtDelayExecution、NtQuerySystemTime、NtQueryPerformanceCounter 和 RtlQueryPerformanceCounter 保留真实同原型 AMD64 调用帧。时间算法直接使用唯一 `g_time_state`，不调用 C32 时间辅助函数。原生配置初始化取得 ntdll 的 `RtlQueryPerformanceCounter` 入口地址并在既有原生配置中唯一保存，原生时间计算与日志只读借用；不复制时间基准。该原生入口在 Windows 11 23H2 ntdll 10.0.22621.4745 与 Wine 11.0 有对应导出，实际调用沿对应系统 ABI。
 
 ```c
-/* AMD64 ABI；本线程、无项目锁、非 VEH；内部真实 QPC 读取保留双 TEB 错误值。 */
-uint64_t time_counter64(void);
-uint64_t time_elapsed64(void);
-uint64_t time_wall64(void);
-uint64_t time_qpc64(void);
-void time_delay_completed64(int64_t requested, uint64_t start, int32_t status);
+/* 本次编译 ABI；本线程、无项目锁、非 VEH；保护当前错误值。 */
+uint64_t time_counter(void) UC_ABI(time_counter);
 ```
 
-原请求、替代 interval、开始时点均属于本次真实调用帧。interval 按观察读取语义取得：先通过私有 Native NtQueryVirtualMemory 查询覆盖其 8 字节的实际区间；查询失败、未提交、PAGE_GUARD 或 PAGE_NOACCESS 时不读取，保持 guard 供原 NtDelayExecution 消费。允许观察时在原生 AMD64 调用帧中直接复制这 8 字节；局部 SEH 捕获本次实际访存失败，随后将原参数交 NtDelayExecution 处理。该页面判断属于既有观察访存语义，不增加普通 API 参数拒绝。正常缩短延时完成后本地补时；查询在实际输出写入后，本地 `call_log_result64` 报告结果。原生观察读取保护两种 TEB 的 LastError/LastStatus；没有跨位时间 packet 或单独日志事件。
+原请求、替代 interval、开始时点均属于本次真实调用帧。interval 按观察读取语义取得：先通过私有 Native NtQueryVirtualMemory 查询覆盖其 8 字节的实际区间；查询失败、未提交、PAGE_GUARD 或 PAGE_NOACCESS 时不读取，保持 guard 供原 NtDelayExecution 消费。允许观察时在原生 AMD64 调用帧中直接复制这 8 字节；局部 SEH 捕获本次实际访存失败，随后将原参数交 NtDelayExecution 处理。该页面判断属于既有观察访存语义，不增加普通 API 参数拒绝。正常缩短延时完成后本地补时；查询在实际输出写入后，本地 `call_log_result` 报告结果。原生观察读取保护两种 TEB 的 LastError/LastStatus；没有跨位时间 packet 或单独日志事件。
+
+时间查询、纯延时和真实计数器读取在 time.c 内共源编译；基准和单调视图只有一份权威存储。原生入口不另设 elapsed/wall/qpc 包装或完成回调协议。

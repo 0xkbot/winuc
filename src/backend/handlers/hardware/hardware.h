@@ -58,37 +58,28 @@ static inline unsigned hardware_logical_processors(void)
 
 /* 后端初始化第 7 步，只写 PEB.NumberOfProcessors。 */
 void hardware_init(void);
-void hardware_gpu_id(wchar_t id[128]);
-void hardware_disk_instance_id(wchar_t id[128]);
+void hardware_gpu_id(wchar_t id[128]) UC_ABI(hardware_gpu_id);
+void hardware_disk_instance_id(wchar_t id[128]) UC_ABI(hardware_disk_instance_id);
 BOOL hardware_processor_feature(DWORD feature);
 char *hardware_utf8(const wchar_t *text); /* 私有堆，调用方 common_free；保留错误值 */
 
 /* 专项生成器；调用方拥有临时输出，目录为进程期只读借用；均无项目锁、非 VEH。 */
 typedef struct hardware_registry_directory hardware_registry_directory_t;
-const hardware_registry_directory_t *hardware_registry_find(const wchar_t *path);
+const hardware_registry_directory_t *hardware_registry_find(const wchar_t *path) UC_ABI(hardware_registry_find);
 size_t hardware_registry_count(const hardware_registry_directory_t *directory);
 bool hardware_registry_value(const hardware_registry_directory_t *directory, const wchar_t *name,
-                             hardware_value_t *value);
+                             hardware_value_t *value) UC_ABI(hardware_registry_value);
 void hardware_registry_at(const hardware_registry_directory_t *directory, size_t index,
                           const wchar_t **name, hardware_value_t *value);
 bool hardware_device_value(const GUID *class_id, DWORD property, hardware_value_t *value);
-bool hardware_device_instance(const GUID *class_id, hardware_value_t *value);
+bool hardware_device_instance(const GUID *class_id, hardware_value_t *value) UC_ABI(hardware_device_instance);
 /* false 为表外且不写输出；true 包括不足缓冲/部分交付，status/bytes 是实际结果。 */
 bool hardware_device_output(ULONG control, const void *input, void *output, ULONG capacity,
-                            NTSTATUS *status, ULONG_PTR *bytes);
-#if defined(_WIN64)
-/* Same source, native AMD64 ABI inside the PE32 image. Directory data is the
- * same image-lifetime borrow; outputs remain owned by the current real frame. */
-const hardware_registry_directory_t *hardware_registry_find64(const wchar_t *path);
-bool hardware_registry_value64(const hardware_registry_directory_t *directory,
-                              const wchar_t *name, hardware_value_t *value);
-bool hardware_device_output64(ULONG control, const void *input, void *output, ULONG capacity,
-                             NTSTATUS *status, ULONG_PTR *bytes);
-#endif
+                            NTSTATUS *status, ULONG_PTR *bytes) UC_ABI(hardware_device_output);
 /* out 为 NULL 时只返回所需字节数；非 NULL 时调用方已按返回长度提供存储。ex=false 不使用 relation。 */
-size_t hardware_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, BYTE *out);
-bool hardware_relation_known(LOGICAL_PROCESSOR_RELATIONSHIP relation);
+size_t hardware_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, BYTE *out) UC_ABI(hardware_topology_write);
+bool hardware_relation_known(LOGICAL_PROCESSOR_RELATIONSHIP relation) UC_ABI(hardware_relation_known);
 unsigned hardware_signature_family(void);
 unsigned hardware_signature_model(void);
-KAFFINITY hardware_processor_mask(void);
+KAFFINITY hardware_processor_mask(void) UC_ABI(hardware_processor_mask);
 #endif

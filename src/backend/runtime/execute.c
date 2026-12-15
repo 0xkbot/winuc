@@ -1,8 +1,9 @@
 #include "backend/handlers/system.h"
 #include "backend/handlers/process.h"
-#if !defined(_WIN64)
-#include "backend/handlers/native_policy.h"
-#endif
+#include "backend/handlers/thread.h"
+#include "backend/handlers/registry.h"
+#include "backend/handlers/device.h"
+#include "backend/handlers/volume.h"
 #include "backend/handlers/hardware/wbem.h"
 #include "backend/handlers/hardware/dxgi.h"
 /* 真实 CPU 执行循环、接管实例与真实地址访存；见 docs/runtime.md。 */
@@ -43,8 +44,15 @@ static BOOL CALLBACK runtime_backend_init(PINIT_ONCE once, PVOID parameter, PVOI
     wbem_init();
     dxgi_init(); /* 第 9 步：各专项登记静态数组，先于 api 初始化 */
 #if !defined(_WIN64)
-    memory_native_init();
-    native_policy_init();
+    context_register_native();
+    memory_register_native();
+    process_register_native();
+    system_register_native();
+    time_register_native();
+    thread_register_native();
+    registry_register_native();
+    device_register_native();
+    volume_register_native();
 #endif
     api_init(); /* 第 9 步：登记通知与填表后才允许 guest 执行 */
     return TRUE;
@@ -190,7 +198,7 @@ uc_err runtime_close(uc_engine *uc)
         common_errors_restore(saved);
         return UC_ERR_OK;
     }
-    if (!common_same_object64((uint64_t)(intptr_t)win->native_owner,
+    if (!common_same_object64((uint64_t)win->native_owner,
                              (uint64_t)(intptr_t)GetCurrentThread())) {
         common_errors_restore(saved);
         return UC_ERR_RESOURCE;
@@ -290,10 +298,12 @@ static void native_transfer(runtime_frame_t *frame, const runtime_cpu_state_t *g
     runtime_instance_t *win = frame->uc->win;
     if (win->native_owner == NULL) {
         common_errors_t saved = common_errors_save();
+        HANDLE owner = NULL;
         if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
-                             &win->native_owner, 0, FALSE, DUPLICATE_SAME_ACCESS))
+                             &owner, 0, FALSE, DUPLICATE_SAME_ACCESS))
             common_failure_fatal(&(common_failure_t){.operation = "DuplicateHandle", .status = GetLastError(),
                 .reason = "native_owner"});
+        win->native_owner = owner;
         runtime_native_entry_t *entry = &win->native_entry;
         entry->sp = guest->gpr[4];
         entry->code64 = (guest->segment[1].flags & (1u << 21)) != 0;

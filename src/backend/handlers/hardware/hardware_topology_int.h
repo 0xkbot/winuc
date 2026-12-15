@@ -1,6 +1,6 @@
 /* Shared algorithm compiled against the actual Windows output ABI. */
 /* 某归属的 L2（模块划分依据）。 */
-static const hardware_cache_profile_t *scope_l2(hardware_cache_scope_t scope)
+const hardware_cache_profile_t *hardware_scope_l2(hardware_cache_scope_t scope)
 {
     const hardware_cache_profile_t *found = NULL;
     for (size_t i = 0; i < CACHE_COUNT; i++)
@@ -65,7 +65,7 @@ static size_t topo_build(bool ex, topo_record_t *out)
         unsigned threads = performance ? g_hardware_profile.performance_threads : g_hardware_profile.efficiency_threads;
         out[n++] = (topo_record_t){RelationProcessorCore, core_mask(c), threads > 1 ? LTP_PC_SMT : 0,
                                    performance ? 1 : 0, NULL};
-        unsigned module = scope_l2(scope)->sharing_cores;
+        unsigned module = hardware_scope_l2(scope)->sharing_cores;
         if (ex && local % module == 0)
             out[n++] = (topo_record_t){RelationProcessorModule, cores_mask(c, module), 0, 0, NULL};
         for (size_t i = 0; i < CACHE_COUNT; i++) {

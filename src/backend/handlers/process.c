@@ -1,10 +1,12 @@
 /* process：主模块身份与进程查询（docs/handlers/process.md）。 */
 #include "process.h"
+#include "process_int.h"
 #include "backend/trace/trace.h"
 #include "backend/dispatch/call.h"
 #include "backend/handlers/hardware/hardware.h"
 #include <intrin.h>
 #include "backend/loader/loader.h"
+#include "backend/common_abi_int.h"
 
 /* ---------------------------------------------------------------- 主模块身份（docs/handlers/process.md#定制运行的主模块身份） */
 
@@ -15,6 +17,7 @@
 #endif
 
 /* 模块参数是否指样本模块：NULL 视同当前 PEB.ImageBaseAddress（EXE 初始化后为样本基址）。 */
+#if !defined(UC_WIN_NATIVE64)
 static bool sample_module(HMODULE module)
 {
     HMODULE sample = loader_module();
@@ -95,6 +98,8 @@ DWORD process_get_module_file_name_ex_a(const api_binding_t *b, HANDLE process, 
     return API_ORIGINAL(b, DWORD(WINAPI *)(HANDLE, HMODULE, LPSTR, DWORD))(process, module, name, size);
 }
 
+#endif
+
 #define PROCESS_STATUS_PORT_NOT_SET ((NTSTATUS)0xC0000353L)
 enum { PROCESS_INFO_DEBUG_PORT = 7, PROCESS_INFO_DEBUG_OBJECT_HANDLE = 0x1E, PROCESS_INFO_DEBUG_FLAGS = 0x1F };
 
@@ -108,13 +113,17 @@ void process_init(void)
     *(ULONG *)(peb + 0x68) = 0;
 #endif
     peb[2] = 0;
+#if defined(UC_WIN_NATIVE64)
+    *(ULONG *)(peb + 0xb8) = hardware_logical_processors();
+#endif
 }
 
-static bool is_self(HANDLE process) { return common_same_object(process, GetCurrentProcess()); }
+static bool is_self(HANDLE process) { return common_same_object64((uint64_t)(intptr_t)process, UINT64_MAX); }
 
+#if !defined(UC_WIN_NATIVE64)
 BOOL process_is_debugger_present(const api_binding_t *b)
 {
-    call_log_result("%s 模拟返回：0", b->name);
+    call_log_result("%s 模拟返回：0", api_binding_name(b));
     return FALSE;
 }
 
@@ -123,9 +132,11 @@ BOOL process_check_remote_debugger_present(const api_binding_t *b, HANDLE proces
     if (!is_self(process))
         return API_ORIGINAL(b, BOOL(WINAPI *)(HANDLE, PBOOL))(process, present);
     *present = FALSE;
-    call_log_result("%s 模拟返回：present=0，返回=1", b->name);
+    call_log_result("%s 模拟返回：present=0，返回=1", api_binding_name(b));
     return TRUE;
 }
+
+#endif
 
 NTSTATUS process_nt_query_information_process(const api_binding_t *b, HANDLE process, PROCESSINFOCLASS info_class,
                                                PVOID info, ULONG length, PULONG returned)
@@ -154,16 +165,44 @@ NTSTATUS process_nt_query_information_process(const api_binding_t *b, HANDLE pro
     }
     if (returned)
         *returned = size;
-    call_log_result("%s 反调试画像：class=0x%x，返回=0x%lx", b->name, (unsigned)info_class, (ULONG)result);
+    call_log_result("%s 反调试画像：class=0x%x，返回=0x%lx", api_binding_name(b), (unsigned)info_class, (ULONG)result);
     return result;
 }
 
+#if !defined(UC_WIN_NATIVE64)
 BOOL process_get_process_affinity_mask(const api_binding_t *b, HANDLE process, PDWORD_PTR process_mask,
                                         PDWORD_PTR system_mask)
 {
     BOOL result = API_ORIGINAL(b, BOOL(WINAPI *)(HANDLE, PDWORD_PTR, PDWORD_PTR))(process, process_mask, system_mask);
     if (is_self(process))
         *system_mask = hardware_processor_mask();
-    call_log_result("%s 系统画像：mask=0x%zx，返回=%d", b->name, (size_t)hardware_processor_mask(), result);
+    call_log_result("%s 系统画像：mask=0x%zx，返回=%d", api_binding_name(b), (size_t)hardware_processor_mask(), result);
     return result;
 }
+
+#endif
+
+/* Only the original ABI entry is distinct; policy runs in the shared function above. */
+#if defined(UC_WIN_NATIVE64)
+NTSTATUS NTAPI process_query_information_entry(HANDLE process, PROCESSINFOCLASS info_class, PVOID info, ULONG length, PULONG returned)
+{
+    return process_nt_query_information_process(&process_native_bindings[0], process, info_class, info, length, returned);
+}
+#elif !defined(_WIN64)
+/* 共享指针和入口在注册时写入，静态存储只做零初始化。 */
+#define PROCESS_NATIVE_METHODS(X) \
+    X(0, "NtQueryInformationProcess", process_query_information_entry)
+api_binding_t process_native_bindings[1] = {0};
+void process_register_native(void)
+{
+    const uint64_t args[17] = {0};
+    common_native_call64((uintptr_t)process_init_abi64, args);
+#define METHOD_BINDING(index, symbol, entry) \
+    process_native_bindings[index].name = symbol; \
+    process_native_bindings[index].hook = (uintptr_t)entry##_abi64;
+    PROCESS_NATIVE_METHODS(METHOD_BINDING)
+#undef METHOD_BINDING
+    api_register_native(process_native_bindings, sizeof(process_native_bindings) / sizeof(process_native_bindings[0]));
+}
+#undef PROCESS_NATIVE_METHODS
+#endif

@@ -1,16 +1,15 @@
-/* trace：线程日志写入与 SDK 签名查找（docs/trace.md）。通过 runtime 的窄接口借用日志目的地；
- * trace.c 的目录与最小故障通道不依赖线程记录和生成签名表。 */
+/* trace：同一份日志格式化与同步写入实现，按实际调用 ABI 编译。契约见 docs/trace.md。 */
 #include "trace.h"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
 #include "backend/runtime/runtime.h"
 #pragma clang diagnostic pop
-#include <stdarg.h>
+#include "backend/runtime/context_native.h"
+#include "backend/handlers/h_time.h"
 #include "trace_format_int.h"
 
-/* ---------------------------------------------------------------- SDK 生成签名 */
-
-/* 生成源文件 sigdb_<arch>.c（scripts/gen-sigdb.ps1）定义；按 name 字节序排序。 */
+#if !defined(UC_WIN_NATIVE64)
+/* 生成签名图由承载后端唯一持有；参数展开不在原生 handler 中执行。 */
 extern const api_signature_t sigdb_x86_table[], sigdb_x64_table[];
 extern const size_t sigdb_x86_count, sigdb_x64_count;
 
@@ -30,61 +29,100 @@ const api_signature_t *sigdb_find(const char *name, bool code64)
     }
     return NULL;
 }
+#endif
 
-/* ---------------------------------------------------------------- 行为日志 */
-
-/* 私有堆上按需增长的行缓冲；只活在一次 trace_log 内。 */
+/* bytes 为 NULL 时只计长；缓冲只属于本次真实 ABI 调用帧。 */
 typedef struct line {
-    char *data;
-    size_t length, capacity;
+    char *bytes;
+    size_t length;
 } line_t;
 
-static void line_put(void *output, const char *s, size_t n)
+static void line_put(void *output, const char *bytes, size_t size)
 {
-    line_t *l = output;
-    if (l->length + n > l->capacity) {
-        size_t capacity = l->capacity == 0 ? 256 : l->capacity * 2;
-        while (capacity < l->length + n)
-            capacity *= 2;
-        char *data = common_alloc(capacity);
-        if (l->data != NULL) {
-            memcpy(data, l->data, l->length);
-            common_free(l->data);
-        }
-        l->data = data;
-        l->capacity = capacity;
+    line_t *line = output;
+    if (line->bytes != NULL) {
+        volatile char *destination = line->bytes + line->length;
+        for (size_t i = 0; i < size; i++)
+            destination[i] = bytes[i];
     }
-    memcpy(l->data + l->length, s, n);
-    l->length += n;
+    line->length += size;
 }
 
-void trace_vlog(const char *format, va_list ap)
+void trace_vlog(const char *format, va_list args)
 {
     common_errors_t saved = common_errors_save();
+#if defined(UC_WIN_NATIVE64)
+    const runtime_native_frame_t *frame = context_native_current_frame();
+    runtime_log_target_t target = {.tid = frame->log_tid, .file = (HANDLE)(uintptr_t)frame->log_file};
+#else
     runtime_log_target_t target = runtime_log_target();
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    line_t l = {0};
-    trace_format_prefix(&l, line_put, target.tid, (uint64_t)now.QuadPart);
-    trace_format_body(&l, line_put, format, ap);
-    line_put(&l, "\n", 1);
-    for (size_t done = 0; done < l.length;) {
-        size_t rest = l.length - done;
-        DWORD chunk = rest > 0x40000000 ? 0x40000000 : (DWORD)rest;
-        DWORD written = 0;
-        if (!WriteFile(target.file, l.data + done, chunk, &written, NULL))
-            common_failure_fatal(&(common_failure_t){.operation = "WriteFile", .status = GetLastError(),
-                .present = COMMON_FAILURE_SIZE | COMMON_FAILURE_TRANSFERRED, .size = chunk, .transferred = written});
-        done += written;
+#endif
+    uint64_t counter = time_counter();
+    line_t line = {0};
+    trace_format_prefix(&line, line_put, target.tid, counter);
+    va_list count_args;
+    va_copy(count_args, args);
+    trace_format_body(&line, line_put, format, count_args);
+    va_end(count_args);
+    line_put(&line, "\n", 1);
+    line.bytes = __builtin_alloca(line.length);
+    line.length = 0;
+    trace_format_prefix(&line, line_put, target.tid, counter);
+    va_list write_args;
+    va_copy(write_args, args);
+    trace_format_body(&line, line_put, format, write_args);
+    va_end(write_args);
+    line_put(&line, "\n", 1);
+
+    typedef NTSTATUS (NTAPI *write_t)(HANDLE, HANDLE, common_io_apc_t, PVOID,
+        PIO_STATUS_BLOCK, PVOID, ULONG, PLARGE_INTEGER, PULONG);
+#if defined(UC_WIN_NATIVE64)
+    write_t write = (write_t)(uintptr_t)g_native_nt.write_file;
+#else
+    write_t write = g_nt.write_file;
+#endif
+    for (size_t done = 0; done < line.length;) {
+        size_t remaining = line.length - done;
+        ULONG chunk = remaining > 0x40000000 ? 0x40000000 : (ULONG)remaining;
+        IO_STATUS_BLOCK io = {0};
+        NTSTATUS status = write(target.file, NULL, NULL, NULL, &io,
+            line.bytes + done, chunk, NULL, NULL);
+        if (status != 0)
+            common_failure_fatal(&(common_failure_t){.operation = "NtWriteFile", .status = (uint32_t)status,
+                .present = COMMON_FAILURE_SIZE | COMMON_FAILURE_TRANSFERRED,
+                .size = chunk, .transferred = io.Information});
+        done += io.Information;
     }
-    common_free(l.data);
     common_errors_restore(saved);
 }
 
 void trace_log(const char *format, ...)
 {
-    va_list ap;
-    va_start(ap, format);
-    trace_vlog(format, ap);
-    va_end(ap);
+    va_list args;
+    va_start(args, format);
+    trace_vlog(format, args);
+    va_end(args);
+}
+
+/* 最小故障通道只借用既有完整行，不使用普通格式化、堆、锁或递归诊断。 */
+void trace_runtime_fault(const void *bytes, size_t size)
+{
+    typedef NTSTATUS (NTAPI *write_t)(HANDLE, HANDLE, common_io_apc_t, PVOID,
+        PIO_STATUS_BLOCK, PVOID, ULONG, PLARGE_INTEGER, PULONG);
+    typedef NTSTATUS (NTAPI *terminate_t)(HANDLE, NTSTATUS);
+#if defined(UC_WIN_NATIVE64)
+    HANDLE file = (HANDLE)(uintptr_t)context_native_configuration()->fault_file;
+    write_t write = (write_t)(uintptr_t)g_native_nt.write_file;
+    terminate_t terminate = (terminate_t)(uintptr_t)g_native_nt.terminate_process;
+#else
+    HANDLE file = trace_runtime_fault_handle();
+    write_t write = g_nt.write_file;
+    terminate_t terminate = g_nt.terminate_process;
+#endif
+    IO_STATUS_BLOCK io = {0};
+    NTSTATUS status = write(file, NULL, NULL, NULL, &io, (void *)bytes, (ULONG)size, NULL, NULL);
+    if (status != 0 || io.Information != size) {
+        terminate((HANDLE)-1, (NTSTATUS)0xC0000001L);
+        __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+    }
 }

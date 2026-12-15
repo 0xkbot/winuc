@@ -19,7 +19,7 @@ BOOL display_enum_display_devices_w(const api_binding_t *b, LPCWSTR device, DWOR
     local.StateFlags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE;
     size_t bytes = local.cb < sizeof(local) ? local.cb : sizeof(local);
     memcpy(output, &local, bytes);
-    call_log_result("%s 显卡画像：index=0，返回=1", b->name);
+    call_log_result("%s 显卡画像：index=0，返回=1", api_binding_name(b));
     return TRUE;
 }
 
@@ -43,6 +43,6 @@ BOOL display_enum_display_devices_a(const api_binding_t *b, LPCSTR device, DWORD
     local.StateFlags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE;
     size_t bytes = local.cb < sizeof(local) ? local.cb : sizeof(local);
     memcpy(output, &local, bytes);
-    call_log_result("%s 显卡画像：index=0，返回=1", b->name);
+    call_log_result("%s 显卡画像：index=0，返回=1", api_binding_name(b));
     return TRUE;
 }

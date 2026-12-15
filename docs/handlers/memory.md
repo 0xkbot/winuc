@@ -41,9 +41,9 @@ flowchart LR
 
 ## 接管入口
 
-WoW64 的原生 AMD64 NT 内存入口使用同原型 C64 handler。在其真实64位帧中调用原 NT 目标，必要的 NX 保护改写、region 发布与查询视图通过 `context_native_call32` 同步调用本模块的共享策略。参数按各自 ABI 解释，不能用 x86 NT 入口代替原生调用。
+WoW64 的原生 AMD64 NT 内存入口在真实原型的薄入口中将本模块共享 binding 交给 memory_hook.c 的共源策略，就地执行原 NT 调用、NX 保护和查询视图。region 元数据及脚本 reservation 的唯一 HOST 所有者仍通过实际 ABI 桥写入；不再把整个策略拆成 prepare / committed 回传步骤。参数按实际 ABI 解释，不能用 x86 NT 入口代替原生调用。
 
-PE32 memory 模块拥有原生 NT 绑定数组，初始化时登记给 api。C64 只借用固定宽度描述 `{ uint32_t binding_address, target_address; }`：前者供本次 C32 策略定位绑定，后者指向同一绑定的原子64位 target 字段，由 C64 acquire 读取；不复制目标值或按 C64 布局读取 PE32 结构体。绑定与描述均在 guest 执行前建立，进程期有效。调用期间的原地址、长度、旧保护与结果只存于真实 handler 调用栈，不建立跨调用的完成记录。
+PE32 memory 模块唯一持有九项原生 NT binding，启动时通过 memory_register_native / api_register_native 登记。绑定使用两种 ABI 一致的共享布局；原生薄入口把对应 binding 交给同源策略，经 API_ORIGINAL 就地取得原函数。不存在 binding_address / target_address 描述或 prepare / committed 收尾协议。原地址、长度、旧保护与结果只保存在真实调用栈，真实系统参数结构按当前 ABI 解释；元数据写入只跨到拥有 region / reservation 的 HOST 实现。
 
 各入口的同原型 HOOK 是 api 的薄包装（[内置登记](../api.md#内置登记)），按所属绑定调用下列共享实现。共享实现以 `API_ORIGINAL(b, 原型)` 调用本绑定的原函数，形参与返回类型均与原函数相同。这些实现都在本承载线程的 GUEST 域和样本栈上运行，期间不持项目锁。Zw* 与 Nt* 为 ntdll 同一地址，经 [api_match](../api.md#注册与填表) 按地址命中同一绑定；[syscall 门](../syscall.md#门帧与适配)以 NT 目标进入同一 HOOK。
 
@@ -166,13 +166,12 @@ NTSTATUS memory_nt_unmap_view_of_section_ex(const api_binding_t *b, HANDLE proce
 | Nt，FreeType 含 `MEM_RELEASE` | 系统回写范围 | `region_remove` |
 | Nt，FreeType 含 `MEM_DECOMMIT` | 后端不读取回写范围 | `region_decommit()`，仅全局失效 |
 
-原生 AMD64 `NtFreeVirtualMemory` 同样消费成功后的系统回写范围，不在调用前查询整个 reservation。原 NT 调用在真实 AMD64 帧中返回 `STATUS_SUCCESS` 后，以下 C32 策略入口同步消费本次输出槽；两槽分别按 AMD64 指针和 `SIZE_T` 的 8 字节宽度读取，不按承载程序位数收窄：
+原生 AMD64 `NtFreeVirtualMemory` 同样消费成功后的系统回写范围，不在调用前查询整个 reservation。原 NT 调用在真实 AMD64 帧中返回 STATUS_SUCCESS 后，共源策略在本帧按 AMD64 指针和 SIZE_T 宽度读取两个输出槽，再将实际范围交给唯一 HOST 元数据所有者；不传递原参数槽，不按承载位数收窄实际 guest 范围：
 
 ```c
-/* memory_int.h：C32 ABI，仅原 NT 成功后调用；无项目锁、非 VEH。
- * 槽地址仅借用至返回；MEM_RELEASE 经 common_copy_from_guest_required 读取实际基址和大小，
- * 必需读取实际失败沿 common 的 memory_copy 致命边界处理；MEM_DECOMMIT 不读取输出槽。 */
-void memory_native_free_committed(uint64_t address_slot, uint64_t size_slot, uint32_t type);
+/* 真实 release 后撤销脚本归属；原生编译版本仅桥接到唯一 HOST 列表所有者。
+ * NT 槽已由本次 ABI 的 nt_range 在原调用成功后读取，不跨接口传递参数槽。 */
+void memory_script_released(gaddr_t base, uint64_t size);
 ```
 
 成功 release 将实际回写范围交给脚本归属清理与 region；decommit 仅推进版本。原调用失败或异常时不读取输出、不提交元数据，原结果或异常沿 Windows 调用帧处理，不回滚或补造完成范围。两个 in/out 参数返回实际释放基址和大小的系统语义见 [NtFreeVirtualMemory](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntfreevirtualmemory)。
@@ -301,3 +300,11 @@ sequenceDiagram
 撤 X 使用不含执行阶段 CFG 高位的非 X 保护，不再次标记有效目标。原请求的 INVALID、NO_UPDATE 及显式有效目标由 Windows 决定；后端不保存或重建 CFG 位图。第一次真实调用失败按原结果返回；成功后的我方撤 X 失败沿 common 致命路径处理。两次调用之间的 X 窗口属于本次操作，跨线程访问由样本按 Windows 对象前提同步。
 
 x64 CFG 宿主中的 Unicorn 执行循环使用不经 CRT 的跳转实现，机制见 [x64 跳转缓冲区](../runtime.md#x64-跳转缓冲区)。
+
+## 两种 ABI 共用内存策略
+
+memory_hook.c 中的真实原型与分配、改权、查询、映射、释放及解除映射策略共源编译。NT 参数槽按当前编译 ABI 读取，内部实际地址与范围使用 gaddr_t / uint64_t；普通共享绑定使用同一明确布局，不保存 binding_address / target_address 转发记录，不另建 native prepare / committed 收尾协议。memory_register_native 通过 api_register_native 一次登记九个共享 binding，薄入口仅提供正确原型和对应 binding，不保存另一套业务状态。
+
+memory.c 的保护转换、真实范围查询及我方 NX 策略同样共源。region 的表发布和脚本 reservation 仍由取得私有堆与关联 Uc 的 HOST 实现唯一写入；原生读者直接访问同一固定宽度表，原生写入只在这些所有权边界同步调用实际 HOST 函数。桥只传本次调用所需的固定宽度参数，不复制 region 表、锁、脚本归属或实例。loader 临时映射链及 UC 脚本接口只编译 HOST 版本。
+
+原生同原型入口只将本模块静态绑定交给共源 NT 策略，成功、部分完成、Windows 错误及异常时序保持本章既定契约；日志在真实调用帧中报告，不把策略或结果标记搬入另一套通用返回协议。

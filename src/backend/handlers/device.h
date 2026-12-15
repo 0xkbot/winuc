@@ -29,6 +29,10 @@ BOOL device_io_control(const api_binding_t *b, HANDLE file, DWORD control, PVOID
 
 NTSTATUS device_nt_io_control_file(const api_binding_t *b, HANDLE file, HANDLE event, device_io_apc_t apc,
                                             PVOID context, PIO_STATUS_BLOCK status, ULONG control, PVOID input,
-                                            ULONG input_length, PVOID output, ULONG output_length);
+                                            ULONG input_length, PVOID output, ULONG output_length) UC_ABI(device_nt_io_control_file);
+
+#if !defined(_WIN64)
+void device_register_native(void);
+#endif
 
 #endif

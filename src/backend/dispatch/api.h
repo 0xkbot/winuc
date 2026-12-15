@@ -8,11 +8,21 @@ typedef struct api_signature api_signature_t;
 
 /* 发布后 name/signature/hook 只读；target 由 api 绑定与装卸登记原子写入。 */
 typedef struct api_binding {
-    const char *name;         /* 静态模板名或 api 持有的导出名；发布后只读 */
-    const api_signature_t *signature; /* 登记时关联所属 ABI 的只读生成签名；无签名为 NULL。 */
-    uintptr_t hook;           /* 宿主可寻址的后端自有同原型入口；零为纯SDK日志。 */
+    const char * __ptr64 name;         /* 静态模板名或 api 持有的导出名；发布后只读 */
+    const api_signature_t * __ptr64 signature; /* 登记时关联所属 ABI 的只读生成签名；无签名为 NULL。 */
+    uint64_t hook;           /* 宿主可寻址的后端自有同原型入口；零为纯SDK日志。 */
     _Atomic(gaddr_t) target;  /* release 写 / acquire 读；零表示未绑定或已卸载 */
 } api_binding_t;
+
+/* 共享槽中的 x86 地址按原宽度取回；本 ABI 消费指针，不增加校验。 */
+static inline const char *api_binding_name(const api_binding_t *binding)
+{
+    return (const char *)(uintptr_t)(uint64_t)binding->name;
+}
+static inline const api_signature_t *api_binding_signature(const api_binding_t *binding)
+{
+    return (const api_signature_t *)(uintptr_t)(uint64_t)binding->signature;
+}
 
 /* HOOK 内取得本次准确类型的原函数指针。 */
 #define API_ORIGINAL(b, type) ((type)(uintptr_t)atomic_load_explicit(&(b)->target, memory_order_acquire))
@@ -27,6 +37,8 @@ void api_init(void);
 /* guest 执行前单线程登记并关联指定 ABI 签名；借用静态数组至进程结束。
  * 实际 target 随所属模块登记进入索引，固定位置供模块重载恢复。 */
 void api_register_methods(api_binding_t *methods, size_t count, bool code64);
+/* HOST32 初始化期，解析 AMD64 ntdll 直接导出并登记同一静态数组。 */
+void api_register_native(api_binding_t *bindings, size_t count);
 /* 内部共享叶锁：先二分模块范围，再二分精确符号地址。
  * 返回进程期稳定记录的只读借用，未登记返回 NULL；不访问 guest、不解析签名。 */
 const api_binding_t *api_match(gaddr_t target);

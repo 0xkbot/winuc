@@ -70,16 +70,16 @@ C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`
 
 | 范围 | 选项 | 作用 |
 |---|---|---|
-| `src/backend/common.c`、`src/backend/handlers/thread.c` | `/clang:-fno-builtin-memcpy` | 保留标准 `memcpy` 的实际调用，让必要拷贝、观察读取和 CONTEXT 访问中的实际访存异常沿被调函数帧进入各自的局部 SEH |
+| `src/backend/common_access.c`、`src/backend/handlers/thread.c` | `/clang:-fno-builtin-memcpy` | 保留标准 `memcpy` 的实际调用，让必要拷贝、观察读取和 CONTEXT 访问中的实际访存异常沿被调函数帧进入各自的局部 SEH |
 | `src/backend/runtime/execute.c` | `/clang:-fno-builtin-memcmp` | 保留标准 `memcmp` 的实际调用，让代码页比较的实际访存异常进入所属局部 SEH |
 | PE32 内嵌的 AMD64 C 源文件 | `/clang:-fno-builtin` | 由根目录的自定义命令单独编译，生成 AMD64 对象 |
-| 上述文件中的 `common_native64.c`、`native_policy64.c`、`hardware_query.c`、`hardware_io.c`、`hardware_identity.c` | `/EHa` | 启用异步异常处理。后三个共享源文件编译为 AMD64 对象时还定义 `UC_WIN_NATIVE64` |
+| 上述共源编译及真实 WoW64 适配的 AMD64 C 源文件 | `/EHa` | 启用异步异常处理；嵌入 AMD64 编译统一定义 `UC_WIN_NATIVE64`，同源接口以对应 ABI 的内部链接名调用 |
 | 链接 | `/INCREMENTAL:NO` | 禁用增量链接，汇编导出的陷阱桩与探测指令标号必须指向真实指令，不能由 ILT 跳板替代 |
 | x86 的 `common_native_x86.asm`、`runtime/context_x86.asm`、`loader/tls_x86.asm` | `/safeseh` | 生成与 x86 SafeSEH 兼容的汇编对象 |
 
 `-fno-builtin-memcpy` / `-fno-builtin-memcmp` 只用于表内文件，不关闭整个后端的优化；访存结果的处理边界见 [common](docs/common.md#访存与参数)。选项定义见 [Clang 内建函数选项](https://clang.llvm.org/docs/ClangCommandLineReference.html#cmdoption-clang-fno-builtin)、[MSVC 增量链接](https://learn.microsoft.com/en-us/cpp/build/reference/incremental-link-incrementally?view=msvc-170)与 [SafeSEH](https://learn.microsoft.com/en-us/cpp/build/reference/safeseh-image-has-safe-exception-handlers?view=msvc-170)。
 
-表内的 `common.c` 由根目录的 `ucwin_backend` 编译，`handlers/thread.c` 和 `runtime/execute.c` 由 Unicorn 子目录的 `unicorn` 与 `unicorn_static` 目标编译。构建 PE32 时，根目录的自定义命令先编译内嵌的 AMD64 源文件，再用 `scripts/pack-native-object.ps1` 将每个 `.amd64.obj` 打包成 `.native.obj`。`ucwin_native64` 汇集这些外部对象，两个 Unicorn 目标将它们纳入构建。
+表内的 `common_access.c` 由根目录的 `ucwin_backend` 编译，`handlers/thread.c` 和 `runtime/execute.c` 由 Unicorn 子目录的 `unicorn` 与 `unicorn_static` 目标编译。构建 PE32 时，根目录的自定义命令先编译内嵌的 AMD64 源文件，再用 `scripts/pack-native-object.ps1` 将每个 `.amd64.obj` 打包成 `.native.obj`。`ucwin_native64` 汇集这些外部对象，两个 Unicorn 目标将它们纳入构建。
 
 ### 构建 Python wheel
 

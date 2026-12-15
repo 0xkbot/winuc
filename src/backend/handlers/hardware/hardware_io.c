@@ -1,6 +1,6 @@
 /* 固定磁盘画像：命中查询在当前调用内生成并完成，不提交真实 I/O。 */
 #include "hardware.h"
-#include "hardware_native_int.h"
+#include "hardware_identity_int.h"
 #include "hardware_text_int.h"
 #include <winioctl.h>
 

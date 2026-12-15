@@ -49,7 +49,7 @@ sequenceDiagram
 | 项 | 契约 |
 |---|---|
 | 测量 | `runtime_exception_init` 在后端初始化的实际 HOST 调用帧上建立 SEH scope，经汇编桩 `context_trap_raise` 以私有入口 `NtRaiseException` 投递一次 `STATUS_BREAKPOINT`：现场 PC 为续行标号、SP 为桩入口 SP；帧过滤器只认领异常码为断点且 `ExceptionAddress` 等于该标号的这次投递，记 `raise_breakpoint_delta = ContextRecord PC - 标号`，再把 PC 改回标号、返回寄存器置 0，返回 `EXCEPTION_CONTINUE_EXECUTION`，桩正常返回调用方。本机预期 x64 为 -1、WoW64 x86 为 0；Wine 由同一测量取得 |
-| 状态 | `raise_breakpoint_delta`：exception.c 持有宿主 ABI 实测值；PE32的native64实测值由context_native_init通过原生测量桩取得并在context_native32.c持有。均为初始化写一次、进程期只读；读者为runtime_exception_convert，按实际CS选择getter |
+| 状态 | `raise_breakpoint_delta`：exception.c 持有宿主 ABI 实测值；PE32的native64实测值由context_native_init通过原生测量桩取得并在context_carrier.c持有。均为初始化写一次、进程期只读；读者为runtime_exception_convert，按实际CS选择getter |
 | 补偿 | `runtime_exception_convert` 在异常码为 `STATUS_BREAKPOINT` 时把安装现场的 PC 改为 `提交 PC - raise_breakpoint_delta`，使分派帧中的 PC 等于原生提交 PC；记录本身（`ExceptionAddress`、参数）不变 |
 | 范围 | 只作用于后端投递（仿真产生的 `CC`、`CD 03` 等）；样本自行调用 RaiseException / NtRaiseException 沿通用原生路径，保持 Windows 原语义，不补偿 |
 

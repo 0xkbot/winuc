@@ -6,7 +6,7 @@
 
 /* Actual GUEST close frame only: the return slot is a real system-unwind input.
  * Caller zeroes its local base CONTEXT; no CPU/FP/XSTATE snapshot is needed. */
-static void context_amd64_close_context(const runtime_native_entry_t *entry, CONTEXT *caller)
+static inline void context_amd64_close_context(const runtime_native_entry_t *entry, CONTEXT *caller)
 {
     caller->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
     caller->Rsp = entry->sp;
@@ -25,7 +25,7 @@ static void context_amd64_close_context(const runtime_native_entry_t *entry, CON
     }
 }
 
-static void context_amd64_export_base(const runtime_cpu_state_t *cpu, CONTEXT *context)
+static inline void context_amd64_export_base(const runtime_cpu_state_t *cpu, CONTEXT *context)
 {
     context->SegEs = cpu->segment[0].selector;
     context->SegCs = cpu->segment[1].selector;
@@ -41,7 +41,7 @@ static void context_amd64_export_base(const runtime_cpu_state_t *cpu, CONTEXT *c
 }
 
 /* Merge only valid source groups. RSP belongs to CONTROL, not INTEGER. */
-static void context_amd64_import_base(runtime_cpu_state_t *cpu, const CONTEXT *context)
+static inline void context_amd64_import_base(runtime_cpu_state_t *cpu, const CONTEXT *context)
 {
     if ((context->ContextFlags & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
         CONTEXT_AMD64_COPY(cpu->gpr, &context->Rax, 4 * sizeof(uint64_t));

@@ -1,10 +1,13 @@
 /* volume：通用 API 入口与输出处理，专项画像由 hardware 提供；契约见 docs/handlers/volume.md。 */
 #include "volume.h"
+#include "volume_int.h"
 #include "backend/handlers/hardware/hardware.h"
 #include "backend/trace/trace.h"
 #include "backend/dispatch/call.h"
+#include "backend/common_abi_int.h"
 #define VOLUME_STATUS_BUFFER_TOO_SMALL ((NTSTATUS)0xC0000023L)
 
+#if !defined(UC_WIN_NATIVE64)
 static void disk_ex(const api_binding_t *b, PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free)
 {
     if (available)
@@ -13,7 +16,7 @@ static void disk_ex(const api_binding_t *b, PULARGE_INTEGER available, PULARGE_I
         total->QuadPart = g_hardware_profile.disk_bytes;
     if (free)
         free->QuadPart = g_hardware_profile.free_disk_bytes;
-    call_log_result("%s 磁盘画像：total=%llu，free=%llu，返回=1", b->name,
+    call_log_result("%s 磁盘画像：total=%llu，free=%llu，返回=1", api_binding_name(b),
                      (unsigned long long)g_hardware_profile.disk_bytes,
                      (unsigned long long)g_hardware_profile.free_disk_bytes);
 }
@@ -31,7 +34,7 @@ static void disk_clusters(const api_binding_t *b, LPDWORD sectors_per_cluster, L
         *free_clusters = free > MAXDWORD ? MAXDWORD : (DWORD)free;
     if (total_clusters)
         *total_clusters = total > MAXDWORD ? MAXDWORD : (DWORD)total;
-    call_log_result("%s 磁盘画像：total_clusters=%llu，free_clusters=%llu，返回=1", b->name, (unsigned long long)total,
+    call_log_result("%s 磁盘画像：total_clusters=%llu，free_clusters=%llu，返回=1", api_binding_name(b), (unsigned long long)total,
                      (unsigned long long)free);
 }
 
@@ -62,6 +65,8 @@ BOOL volume_get_disk_free_space_a(const api_binding_t *b, LPCSTR root, LPDWORD s
     disk_clusters(b, sectors_per_cluster, bytes_per_sector, free_clusters, total_clusters);
     return TRUE;
 }
+
+#endif
 
 NTSTATUS volume_nt_query_volume_information_file(const api_binding_t *b, HANDLE file, PIO_STATUS_BLOCK status,
                                                    PVOID output, ULONG length, ULONG info_class)
@@ -108,7 +113,30 @@ NTSTATUS volume_nt_query_volume_information_file(const api_binding_t *b, HANDLE 
     status->Status = result;
     if (result == 0)
         memcpy(output, &local, needed);
-    call_log_result("%s 画像卷：class=%lu，bytes=%zu，返回=0x%lx", b->name, info_class, (size_t)status->Information,
+    call_log_result("%s 画像卷：class=%lu，bytes=%zu，返回=0x%lx", api_binding_name(b), info_class, (size_t)status->Information,
                      (ULONG)result);
     return result;
 }
+
+/* Only the original ABI entry is distinct; policy runs in the shared function above. */
+#if defined(UC_WIN_NATIVE64)
+NTSTATUS NTAPI volume_query_information_entry(HANDLE file, PIO_STATUS_BLOCK status, PVOID output, ULONG length, ULONG info_class)
+{
+    return volume_nt_query_volume_information_file(&volume_native_bindings[0], file, status, output, length, info_class);
+}
+#elif !defined(_WIN64)
+/* 共享指针和入口在注册时写入，静态存储只做零初始化。 */
+#define VOLUME_NATIVE_METHODS(X) \
+    X(0, "NtQueryVolumeInformationFile", volume_query_information_entry)
+api_binding_t volume_native_bindings[1] = {0};
+void volume_register_native(void)
+{
+#define METHOD_BINDING(index, symbol, entry) \
+    volume_native_bindings[index].name = symbol; \
+    volume_native_bindings[index].hook = (uintptr_t)entry##_abi64;
+    VOLUME_NATIVE_METHODS(METHOD_BINDING)
+#undef METHOD_BINDING
+    api_register_native(volume_native_bindings, sizeof(volume_native_bindings) / sizeof(volume_native_bindings[0]));
+}
+#undef VOLUME_NATIVE_METHODS
+#endif

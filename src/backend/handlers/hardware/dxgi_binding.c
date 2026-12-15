@@ -1,12 +1,7 @@
 /* 后端初始化主动创建真实 Factory / Adapter，取得固定方法地址后释放临时接口。 */
 #include "dxgi.h"
 enum { DXGI_GET_DESC, DXGI_GET_DESC1, DXGI_GET_DESC2, DXGI_GET_DESC3, DXGI_BINDING_COUNT };
-static api_binding_t dxgi_bindings[DXGI_BINDING_COUNT] = {
-    {"IDXGIAdapter::GetDesc", NULL, (uintptr_t)dxgi_hook_get_desc, 0},
-    {"IDXGIAdapter1::GetDesc1", NULL, (uintptr_t)dxgi_hook_get_desc1, 0},
-    {"IDXGIAdapter2::GetDesc2", NULL, (uintptr_t)dxgi_hook_get_desc2, 0},
-    {"IDXGIAdapter4::GetDesc3", NULL, (uintptr_t)dxgi_hook_get_desc3, 0},
-};
+static api_binding_t dxgi_bindings[DXGI_BINDING_COUNT];
 static void check(HRESULT status, const char *operation)
 {
     if (FAILED(status))
@@ -14,6 +9,14 @@ static void check(HRESULT status, const char *operation)
 }
 void dxgi_init(void)
 {
+    dxgi_bindings[DXGI_GET_DESC].name = "IDXGIAdapter::GetDesc";
+    dxgi_bindings[DXGI_GET_DESC1].name = "IDXGIAdapter1::GetDesc1";
+    dxgi_bindings[DXGI_GET_DESC2].name = "IDXGIAdapter2::GetDesc2";
+    dxgi_bindings[DXGI_GET_DESC3].name = "IDXGIAdapter4::GetDesc3";
+    dxgi_bindings[DXGI_GET_DESC].hook = (uintptr_t)dxgi_hook_get_desc;
+    dxgi_bindings[DXGI_GET_DESC1].hook = (uintptr_t)dxgi_hook_get_desc1;
+    dxgi_bindings[DXGI_GET_DESC2].hook = (uintptr_t)dxgi_hook_get_desc2;
+    dxgi_bindings[DXGI_GET_DESC3].hook = (uintptr_t)dxgi_hook_get_desc3;
     common_errors_t saved = common_errors_save();
     IDXGIFactory1 *factory = NULL;
     check(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory), "CreateDXGIFactory1");

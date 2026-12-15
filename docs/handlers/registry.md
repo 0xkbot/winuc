@@ -1,5 +1,12 @@
 # registry
 
+registry 的 NT 策略由本模块源码分别编译为承载 ABI 与 PE32 内 AMD64 ABI；策略判定、输出生成和日志使用同一函数体。系统参数及 Windows 输出布局由本次编译 ABI 确定，声明用 UC_ABI 标记内部链接名，不在每个函数检查 CS。原生直接入口只将所属静态 api_binding_t 交给同源策略，不保存 target_address 引用表或另设 native_policy 枚举。
+
+```c
+/* HOST32 初始化阶段登记本模块的原生 NT 入口；模板和 target 存储由本模块唯一持有。 */
+void registry_register_native(void);
+```
+
 本模块负责注册表路径定位、A/W 编码、Win32/NT 输出布局与原 API 分派。请求命中[画像目录](hardware.md#固定注册表目录)后，未知值返回不存在，枚举到目录末尾时返回结束；目录未命中或辅助 NtQueryKey 无法取得路径时执行原查询。辅助查询失败释放本次存储并恢复辅助调用前的错误值，原 API 消费原参数并决定普通句柄、权限和参数错误。路径所需的临时存储由本次调用释放，不缓存 HKEY 身份。
 
 ```mermaid

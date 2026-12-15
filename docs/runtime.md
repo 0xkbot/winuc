@@ -2,6 +2,16 @@
 
 WinUc 封装 UC 并增加 Windows API 复用能力；Python 脚本通过 WinUc 使用 UC 的执行及分析能力，见[项目定位](README.md#项目定位)。底层 Windows 扩展仅新增公开初始化函数 `uc_win_init`；Python 方法的封装契约与当前实现见[Python 绑定](#python-绑定)。原子操作、取指与代码缓存的既有实现契约见下文 [emu](#emu)。
 
+## 共源状态与 Windows 布局访问
+
+后端自有的 runtime_fields_t / native_fields32_t 使用同一固定记录：exception_list、stack_base、stack_limit、deallocation 均为 uint64_t，guaranteed_stack_bytes、last_error、last_status 为原32位标量。该记录是 Windows TEB 字段的本次视图，不是 TEB 的原始二进制结构；读写真实 TEB 时按实际 x86/x64 字宽访问。runtime_instance_t 的宿主地址槽固定为64位指针，两个编译版本使用一致布局，Windows32字段按原宽度读写，不增加来源或窄化检查。
+
+纯 CPU 与 Windows CONTEXT 的导入、导出、实际捕获由 context_state.c 共源生成两种 ABI。context_state_export / context_state_import 只读写调用方给出的 CPU 与系统布局；import 仅合入 ContextFlags 指定的有效组。context_state_capture 用于实际交接捕获，保留既有默认浮点初态及兼容模式隐藏寄存器语义。CONTEXT 存储由 common_context_storage_size / common_context_init 按本次 ABI 提供。CPU 访问器仍只在所属 HOST 读取、写回 Uc，不另建 CPU 状态。
+
+Windows WoW64 所必需的首次 NX、HOST 续行、TEB 安装、callback 返回和异常桥保留在 context_wow64.c；HOST 取得的配置与入口接线归 context_carrier.c。两者只承担真实 ABI 交接，不再含另写一份的 CPU/CONTEXT 转换算法；实际 AMD64 关闭展开的算法由 context_unwind.c 在正常 x64 与 PE32 内 AMD64 构建间共用。
+
+实际机器模式与环境切换只保留在 common_native_call64、context_native_call32、context_enter_guest_cpu / 原生执行与callback返回这些真实边界：前者是HOST内部调用，第二类访问C32所有者，第三类安装和恢复实际Windows续行。各业务函数直接使用所属ABI的共源编译结果，不各自检测CS、保存通用现场或维护另一套切换状态机。
+
 ## 执行入口与宿主续行
 
 `uc_emu_start` 负责 begin/until/count/timeout、嵌套层、hook 异常及 uc_err 返回。接管实例只在该函数的实际执行段进入 runtime；原生交接沿同一个内部循环进行，不重新初始化执行限制。在 hook 内发起嵌套调用时，后端建立实际 C 帧；嵌套调用返回时不恢复 CPU 的入场快照。
@@ -40,15 +50,12 @@ sequenceDiagram
 ```c
 typedef struct runtime_thread runtime_thread_t;
 typedef struct runtime_frame runtime_frame_t;
-typedef struct runtime_fields {
-#if !defined(_WIN64)
-    uintptr_t exception_list;
-#endif
-    uintptr_t stack_base, stack_limit, deallocation;
-    ULONG guaranteed_stack_bytes;
-    DWORD last_error;
-    NTSTATUS last_status;
-} runtime_fields_t;
+typedef struct native_fields32 {
+    uint64_t exception_list, stack_base, stack_limit, deallocation;
+    uint32_t guaranteed_stack_bytes, last_error;
+    int32_t last_status;
+} native_fields32_t;
+typedef native_fields32_t runtime_fields_t;
 struct runtime_frame {
     runtime_thread_t *thread;
     uc_engine *uc;
@@ -66,22 +73,25 @@ struct runtime_frame {
 
 ```c
 /* 设计摘录；完整内部布局归 runtime_int.h，CPU 故障事实归 exception 文档。 */
-struct runtime_instance {
-    void *guest_allocation;        /* 公开实例拥有的 GUEST 栈分配基址；uc_close 释放 */
-    runtime_fields_t sample;        /* 本实例离开执行时的 guest TEB 与错误值 */
-#if !defined(_WIN64)
-    native_fields64_t sample64;     /* 同一实例对应的真实TEB64字段 */
-#endif
-    gaddr_t initial_sp;             /* 仅 lazy CPU 初态安装消费；公开初始化结果单独返回 */
-    bool loaded_image;              /* 本实例是否成功取得 loader 装载归属 */
-    call_state_t *calls;            /* 本实例的在途参数日志；close 释放 */
-    HANDLE native_owner;           /* 仅最外层真实原生调用在途时持有线程身份 */
-    gaddr_t native_stack;           /* 最外层原生入场 SP 所属 reservation */
-    runtime_native_entry_t native_entry; /* 由入场写入，归还线程身份时失效 */
-    HANDLE *paused_threads;         /* 本实例实际取得的分析挂起配对句柄 */
-    size_t paused_count;            /* 配对集合长度；不替代 Windows 挂起计数 */
-    /* exception / cpu_fault / syscall 续行与 region 版本；TB 源字节归 TCG */
-};
+typedef struct runtime_instance {
+    void * __ptr64 guest_allocation; /* Owned GUEST stack reservation, released by uc_close. */
+    runtime_fields_t sample; /* 当前实例离开实际执行帧后保存的 guest 环境。 */
+    native_fields64_t sample64; /* 同一实例的真实 TEB64 样本字段视图。 */
+    gaddr_t initial_sp; /* Installed once by lazy CPU initialization. */
+    bool loaded_image; /* This instance acquired loader ownership. */
+    call_state_t * __ptr64 calls; /* Instance-owned pending call records, shared by its nested scopes. */
+    void * __ptr64 native_owner; /* Held only while the oldest real native call remains on its stack. */
+    gaddr_t native_stack; /* Reservation of the oldest native entry SP. */
+    runtime_native_entry_t native_entry; /* Raw entry facts, valid while native_owner is held. */
+    HANDLE * __ptr64 paused_threads; /* 本次分析停止实际取得的 SuspendThread 配对。 */
+    uint64_t paused_count;
+    runtime_memory_exception_t exception;
+    runtime_exception_facts_t cpu_fault;
+    runtime_exit_t exit;
+    gaddr_t syscall_continuation;
+    runtime_syscall_gate_t syscall_gate;
+    uint64_t region_version;
+} runtime_instance_t;
 struct runtime_thread {
     runtime_frame_t *resume;        /* 本线程当前真实 HOST 续行 */
     runtime_frame_t *active;        /* 当前 HOST CPU 访问，threads_lock 下发布 */
@@ -160,9 +170,7 @@ typedef struct runtime_nx_input {
     runtime_cpu_state_t cpu;         /* VEH / 公开原生返回写；landing 消费本次交接现场 */
     runtime_fields_t sample;         /* 仅首次 NX 的引导 TEB 与错误值 */
     native_fields64_t sample64;      /* 仅首次 NX 的引导 TEB64 字段 */
-#if !defined(_WIN64)
     uint64_t sample64_target;        /* 当前 resume 实例的 sample64 借用地址；无实例时为零 */
-#endif
     uint64_t native_frame;           /* 当前实际原生帧，嵌套返回恢复外层 */
     native_first_input_t first;      /* 首次AMD64 NX的静态TLS交接资源 */
 } runtime_nx_input_t;
@@ -207,7 +215,7 @@ uc_engine *runtime_thread_cpu(uint64_t handle);
 struct call_scope *runtime_current_calls(void);
 typedef struct runtime_log_target { uint32_t tid; void *file; } runtime_log_target_t;
 runtime_log_target_t runtime_log_target(void); /* trace 只读取本线程 tid 与日志句柄 */
-void runtime_veh_rehead(void); /* 当前线程，无项目锁/VEH，保留错误值 */
+void runtime_veh_rehead(void) UC_ABI(runtime_veh_rehead); /* 当前实际ABI、无项目锁/VEH，保留错误值 */
 ```
 
 

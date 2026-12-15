@@ -2,7 +2,7 @@
 
 本文定义日志目录、故障通道、[签名生成器](#签名生成器)、签名查找和线程日志的内部契约。`trace_log` 记录文本，dispatch 的 `call_log_result` 将结果标记为已报告，并写入干预日志；调用方包括 [memory](handlers/memory.md#接管入口)、[time](handlers/time.md#同原型时间-hook) 等同原型 handler。日志接口和 SDK 元数据均在 C 层内部使用，Python 脚本通过 WinUc 使用 UC 与 Windows API 复用能力。
 
-内部声明位于 `trace.h`。`trace.c` 管理目录、`g_log_calls` 与最小故障通道；`trace_log.c` 借用 runtime 按值提供的 tid 与日志句柄，负责线程日志写入和 `sigdb_find` 的实现。
+内部声明位于 `trace.h`。`trace.c` 管理目录、`g_log_calls` 与最小故障通道；`trace_log.c` 按两种 ABI 共源编译，借用本次 runtime 帧提供的 tid 与日志句柄，负责线程日志写入；`sigdb_find` 只编译承载版本，查询同一份生成签名表。
 
 ## 职责与输出
 
@@ -216,9 +216,11 @@ sequenceDiagram
 
 干预日志独立于 SDK 签名和 g_log_calls，在动作实际完成时同步写入；g_log_calls 只控制 API 调用参数行与结果行。g_log_calls 关闭时没有待返回记录，`call_log_result` 只调用 trace_vlog 写入。
 
-原生 AMD64 干预日志通过 `call_log_result64` 在本次真实 handler 完成处报告。它与 HOST 日志借用同一线程 tid、日志句柄和唯一结果记录，不另开文件、登记身份或创建队列。原生调用先读取一次真实 QPC 前缀；复用 HOST 的小型 UTF-8 格式化算法，以本地 `va_copy` 分别计长和填充本次帧动态栈缓冲，输出完整行且不截断。格式和 `%s` 名称属于调用方稳定静态数据，标量属于本次帧，计长和填充期间不刷新 QPC。栈缓冲由本次真实 AMD64 帧持有，正常返回或 Windows 展开时失效；普通 HOST 参数日志继续使用既有私有堆。
+日志和结果标记各使用一份源码编译为实际调用 ABI 的入口。HOST 与原生 AMD64 handler 都调用 `call_log_result`，在本次真实报告点重新读取同一 scope 的 pending 根并标记，再交 `trace_vlog`；不保留独立的 native64 日志或结果记录实现，不把 va_list 跨 ABI 传递，也不增加逐函数模式判断。
 
-原生格式化不使用 PE32 私有堆或 NTDLL CRT；`va_list` 不跨架构传递。真实栈探测和展开使用所属原生帧的系统机制，不加长度预检或备用分配器。资源生命周期依据 [栈分配](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/alloca)。
+`trace_vlog` 从当前实际帧借用线程 tid 与日志句柄，调用 time_counter 读取一次真实 QPC。用本次 ABI 的 va_copy 先计算完整行长度，再填充本次帧的动态栈缓冲；前缀时间不因两次格式化刷新。两种编译版本共用同一 UTF-8 格式化与 NtWriteFile 同步写入循环，IO_STATUS_BLOCK 为本次 ABI 的局部结构。格式和 %s 名称在本次同步调用期间保持有效，参数标量来自本帧，不保存参数副本或另开日志通道。
+
+栈缓冲随真实调用帧正常返回或 Windows 展开失效，不使用私有堆、PE32 CRT、长度预检或备用分配器；真实栈探测和展开交所属 ABI 的系统机制。资源生命周期依据 [栈分配](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/alloca)。
 
 ## 写入接口
 
@@ -234,15 +236,12 @@ static HANDLE trace_fault_file;
 void trace_init(void);
 // 当前已登记的真实线程、无项目锁、非 VEH；参数只借用至返回。
 // printf 风格 UTF-8 格式串，统一添加 tid/t 前缀和换行；
-// WriteFile 同步写当前线程的 trace_file，不重复打开文件。
-// 保留 LastError 与 TEB.LastStatusValue；使用私有格式化及私有堆，避开 CRT 共享锁。
+// 本 ABI 的私有 NtWriteFile 同步写当前线程的 trace_file，不重复打开文件。
+// 共源的完整行计长与栈缓冲；本 ABI 的错误值保护，va_list 不跨 ABI。
 // 调用处决定打印时点和开关；此处不查询签名或读取 guest 内容。
 void trace_log(const char *format, ...);
 // 与 trace_log 共用格式化及同步写入，借用 args 至返回；结果标记归 dispatch。
 void trace_vlog(const char *format, va_list args);
-// AMD64 ABI；本线程、无项目锁、非 VEH；tid/file 和 args 只借用至返回。
-// 本地栈行缓冲，经 common 的私有 Native NtWriteFile 同步写同一文件。
-void trace_vlog64(uint32_t tid, uint64_t file, const char *format, va_list args);
 // 必要的最小故障路径：预开 NT IO；借用 common 已形成的完整 UTF-8 单行文本字节及实际长度（含结尾 \n）。
 // 同步写入后结束借用，不生成字段、前缀或换行，不读取 guest，不使用 CRT/通用格式化、堆或项目锁。
 void trace_runtime_fault(const void *bytes, size_t size);
@@ -251,13 +250,13 @@ void trace_runtime_fault(const void *bytes, size_t size);
 HANDLE trace_runtime_fault_handle(void);
 ```
 
-目录建立、线程日志打开和关闭由资源所有者直接调用 CreateDirectoryW、CreateFileW、CloseHandle；HOST 写入使用 WriteFile，原生干预行使用 common 的私有 Native NtWriteFile，不增加文件生命周期协议，也不做句柄预检。两种写入按 DWORD 长度分段，逐段消费实际完成字节；原生 IO 的 IOSB 与错误处理属于本次真实帧。
+目录建立、线程日志打开和关闭由资源所有者直接调用 CreateDirectoryW、CreateFileW、CloseHandle；HOST 与原生干预行都使用本 ABI 的私有 NtWriteFile，不增加文件生命周期协议，也不做句柄预检。写入按 ULONG 长度分段，逐段消费实际完成字节；IOSB 与错误处理属于本次真实帧。
 
-`trace_log` 自身的 WriteFile 失败时，不再调用 `trace_log`；common 生成 `operation=WriteFile` 的固定单行文本，将其交给最小通道后终止（见[致命终止](common.md#致命终止)）。env 的初始化与回收操作，以及 `trace_log`，都在各自内部边界保留 LastError 和 TEB.LastStatusValue，避免污染 guest。
+`trace_log` 自身的 NtWriteFile 失败时，不再调用 `trace_log`；common 生成 `operation=NtWriteFile` 的固定单行文本，将其交给最小通道后终止（见[致命终止](common.md#致命终止)）。env 的初始化与回收操作，以及 `trace_log`，都在各自内部边界保留 LastError 和 TEB.LastStatusValue，避免污染 guest。
 
 后端自身失败的固定行格式、字段来源和返回或终止动作统一归 [common](common.md#致命终止)。trace_runtime_fault 只借用已生成字节并同步写入预开通道；最小通道 IO 失败直接终止，不递归诊断。参数内容的纯观察读取失败只影响该位置的格式化结果。
 
-原生内部失败复用 common 的固定行格式和私有 Native NtWriteFile/NtTerminateProcess；首次原生 AMD64 根建立前也借用同一故障句柄，此时不能直接以 AMD64 ABI 调用 C32 的 `trace_runtime_fault`。句柄的取得与生命周期仍归 trace，不建立另一个日志通道或句柄所有者。
+内部失败复用 common 的固定行格式和共源 trace_runtime_fault。HOST 从 trace_runtime_fault_handle 借用唯一句柄，原生编译版本从只读配置的 fault_file 借用同一句柄；首次原生 AMD64 根建立前也可写入。写入和实际失败终止使用各自 ABI 的私有 NtWriteFile/NtTerminateProcess，IO 循环不在 common 重复实现。句柄的取得与生命周期仍归 trace，不建立另一个日志通道或句柄所有者。
 
 ## 状态与所有权
 

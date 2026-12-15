@@ -1,6 +1,6 @@
 /* Fixed hardware identities shared by both code ABIs, with no CRT formatting. */
 #include "hardware.h"
-#include "hardware_native_int.h"
+#include "hardware_identity_int.h"
 #include "hardware_text_int.h"
 
 static wchar_t *identity_hex(wchar_t *out, unsigned value, unsigned width)

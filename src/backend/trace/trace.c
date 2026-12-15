@@ -44,14 +44,3 @@ void trace_init(void)
     DWORD value_length = GetEnvironmentVariableW(L"UNICORN_WIN_LOG_CALLS", value, 2);
     g_log_calls = !(value_length == 1 && value[0] == L'0');
 }
-
-void trace_runtime_fault(const void *bytes, size_t size)
-{
-    IO_STATUS_BLOCK io = {0};
-    NTSTATUS status = g_nt.write_file(trace_fault_file, NULL, NULL, NULL, &io,
-        (void *)bytes, (ULONG)size, NULL, NULL);
-    if (status != 0 || io.Information != size) {
-        g_nt.terminate_process((HANDLE)-1, (NTSTATUS)0xC0000001L);
-        __fastfail(FAST_FAIL_FATAL_APP_EXIT);
-    }
-}

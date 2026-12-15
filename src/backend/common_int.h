@@ -2,7 +2,7 @@
 #ifndef UC_WIN_COMMON_INT_H
 #define UC_WIN_COMMON_INT_H
 
-static LONG common_copy_filter(EXCEPTION_POINTERS *exception, common_copy_fault_t *fault)
+static inline LONG common_copy_filter(EXCEPTION_POINTERS *exception, common_copy_fault_t *fault)
 {
     const EXCEPTION_RECORD *record = exception->ExceptionRecord;
     if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION &&
@@ -19,13 +19,13 @@ typedef struct common_fault_line {
     size_t length;
 } common_fault_line_t;
 
-static void common_fault_text(common_fault_line_t *line, const char *text)
+static inline void common_fault_text(common_fault_line_t *line, const char *text)
 {
     for (size_t i = 0; text[i] != '\0' && i < 96; i++)
         line->text[line->length++] = text[i];
 }
 
-static void common_fault_hex(common_fault_line_t *line, uint64_t value)
+static inline void common_fault_hex(common_fault_line_t *line, uint64_t value)
 {
     static const char digits[] = "0123456789abcdef";
     line->text[line->length++] = '0';
@@ -34,13 +34,13 @@ static void common_fault_hex(common_fault_line_t *line, uint64_t value)
         line->text[line->length++] = digits[(value >> shift) & 0xF];
 }
 
-static void common_fault_field(common_fault_line_t *line, const char *name, uint64_t value)
+static inline void common_fault_field(common_fault_line_t *line, const char *name, uint64_t value)
 {
     common_fault_text(line, name);
     common_fault_hex(line, value);
 }
 
-static void common_failure_format(common_fault_line_t *line, const common_failure_t *failure)
+static inline void common_failure_format(common_fault_line_t *line, const common_failure_t *failure)
 {
     line->length = 0;
     common_fault_text(line, "runtime_failure operation=");

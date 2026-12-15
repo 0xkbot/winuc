@@ -21,21 +21,18 @@ extern _Atomic(uint64_t) region_version;
 
 void region_init(void);
 /* 按值返回；先原子登记借用再加载表，完成读取后归还。无锁、不等待、不分配，可在 VEH 调用。 */
-bool region_lookup(gaddr_t p, region_info_t *out);
-/* AMD64 ABI，仅 PE32 内嵌原生代码使用；同源读实现，按值复制，未命中时不定义 out。
- * 无锁、不等待、不分配，可在 VEH 调用；表借用不越过返回。 */
-bool region_lookup64(gaddr_t p, region_info_t *out);
+bool region_lookup(gaddr_t p, region_info_t *out) UC_ABI(region_lookup);
 /* 新范围登记：[p, p+n) 成为 guest，current_x = allocation_x = x，host_x 为 false；覆盖既有交集。
  * 调用方：分配 / 映射 HOOK 成功后与 runtime_mem_map。 */
-void region_add(gaddr_t p, uint64_t n, bool x);
+void region_add(gaddr_t p, uint64_t n, bool x) UC_ABI(region_add);
 /* Windows 已完成实际操作；当前线程、无项目锁/VEH。只更新既有块的 current_x，保留登记 X。 */
-void region_protect(gaddr_t p, uint64_t n, bool x);
+void region_protect(gaddr_t p, uint64_t n, bool x) UC_ABI(region_protect);
 /* 真实 release / 解除映射后撤销当前范围，使相应执行缓存失效。 */
-void region_remove(gaddr_t p, uint64_t n);
+void region_remove(gaddr_t p, uint64_t n) UC_ABI(region_remove);
 /* 真实 decommit 后只推进全局版本，不拆片、不发布表，保留归属及当前/登记 X。 */
-void region_decommit(void);
+void region_decommit(void) UC_ABI(region_decommit);
 /* 只登记带 X 缺口，保留既有块；host_x 由 memory 的实际页面来源决定。 */
-void region_track(gaddr_t p, uint64_t n, bool host_x);
+void region_track(gaddr_t p, uint64_t n, bool host_x) UC_ABI(region_track);
 
 /* 列出当前全部块（定制接口 runtime_mem_regions 使用）：*count 为块数，返回私有堆数组，调用方 common_free。 */
 region_info_t *region_snapshot(size_t *count);

@@ -1,14 +1,54 @@
 /* region：见 region.h 与 docs/region.md。
  * 当前表为按 base 升序、互不重叠的块数组；写者在 region_lock 下复制、拆分并合并相邻等价块、原子发布新表，
  * 锁外读者先登记借用再读取；旧表进入待回收链，写者在借用归零后于锁外释放。 */
+#include "region.h"
+#if defined(UC_WIN_NATIVE64)
+#include "backend/runtime/context_native.h"
+
+/* 当前表及私有堆只有 HOST 写者；这里仅排列相应真实 cdecl32 调用的实参。 */
+extern void region_add_host(gaddr_t p, uint64_t n, bool x) __asm__("region_add");
+extern void region_protect_host(gaddr_t p, uint64_t n, bool x) __asm__("region_protect");
+extern void region_remove_host(gaddr_t p, uint64_t n) __asm__("region_remove");
+extern void region_decommit_host(void) __asm__("region_decommit");
+extern void region_track_host(gaddr_t p, uint64_t n, bool host_x) __asm__("region_track");
+
+void region_add(gaddr_t p, uint64_t n, bool x)
+{
+    const uint32_t arguments[] = {(uint32_t)p, (uint32_t)(p >> 32), (uint32_t)n, (uint32_t)(n >> 32), x};
+    context_native_call32((uint32_t)(uintptr_t)region_add_host, arguments, sizeof(arguments));
+}
+
+void region_protect(gaddr_t p, uint64_t n, bool x)
+{
+    const uint32_t arguments[] = {(uint32_t)p, (uint32_t)(p >> 32), (uint32_t)n, (uint32_t)(n >> 32), x};
+    context_native_call32((uint32_t)(uintptr_t)region_protect_host, arguments, sizeof(arguments));
+}
+
+void region_remove(gaddr_t p, uint64_t n)
+{
+    const uint32_t arguments[] = {(uint32_t)p, (uint32_t)(p >> 32), (uint32_t)n, (uint32_t)(n >> 32)};
+    context_native_call32((uint32_t)(uintptr_t)region_remove_host, arguments, sizeof(arguments));
+}
+
+void region_decommit(void)
+{
+    context_native_call32((uint32_t)(uintptr_t)region_decommit_host, NULL, 0);
+}
+
+void region_track(gaddr_t p, uint64_t n, bool host_x)
+{
+    const uint32_t arguments[] = {(uint32_t)p, (uint32_t)(p >> 32), (uint32_t)n, (uint32_t)(n >> 32), host_x};
+    context_native_call32((uint32_t)(uintptr_t)region_track_host, arguments, sizeof(arguments));
+}
+#else
 #include "region_int.h"
 
 SRWLOCK region_lock = SRWLOCK_INIT;
 static region_table_t *retired_tables;
-_Atomic(region_owner_word_t) region_current_table;
+_Alignas(8) _Atomic(region_owner_word_t) region_current_table;
 _Atomic(uint64_t) region_version;
 /* 借用登记、根发布及回收观测采用同一顺序一致原子序列；VEH 不等待写者。 */
-_Atomic(region_owner_word_t) region_readers;
+_Alignas(8) _Atomic(region_owner_word_t) region_readers;
 
 static region_table_t *table_alloc(size_t capacity)
 {
@@ -121,7 +161,7 @@ static void region_update(gaddr_t p, uint64_t size, region_change_t change)
     for (;;) {
         region_table_t *current = region_table_borrow();
         /* 每个旧块最多产生“缺口 + 自身三段”，末尾再加一个缺口。 */
-        size_t capacity = current->count * 4 + 1;
+        size_t capacity = (size_t)current->count * 4 + 1;
         region_table_release();
         region_table_t *fresh = table_alloc(capacity);
         AcquireSRWLockExclusive(&region_lock);
@@ -177,7 +217,7 @@ region_info_t *region_snapshot(size_t *count)
     /* 写者锁内复制，保证与当前表一致；分配在锁外按估计容量，不足时重试。 */
     for (;;) {
         region_table_t *current = region_table_borrow();
-        size_t capacity = current->count + 1;
+        size_t capacity = (size_t)current->count + 1;
         region_table_release();
         region_info_t *out = common_alloc(capacity * sizeof(region_info_t));
         AcquireSRWLockShared(&region_lock);
@@ -189,7 +229,7 @@ region_info_t *region_snapshot(size_t *count)
         }
         for (size_t i = 0; i < table->count; i++)
             out[i] = table->blocks[i];
-        *count = table->count;
+        *count = (size_t)table->count;
         ReleaseSRWLockShared(&region_lock);
         return out;
     }
@@ -199,3 +239,5 @@ void region_track(gaddr_t p, uint64_t n, bool host_x)
 {
     region_update(p, n, (region_change_t){REGION_EDIT_TRACK, true, host_x});
 }
+
+#endif

@@ -1,6 +1,6 @@
 /* Windows owns objects; both code ABIs generate from one fixed catalogue. */
 #include "hardware.h"
-#include "hardware_native_int.h"
+#include "hardware_identity_int.h"
 #include "hardware_data_int.h"
 #include "hardware_text_int.h"
 #include <setupapi.h>

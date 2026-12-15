@@ -20,25 +20,24 @@ uint64_t time_shared_read(uint64_t offset, unsigned size);
  * b 为本次登记项的绑定，原函数经 API_ORIGINAL(b, …) 按准确类型取得，干预行入口名取 b->name。 */
 VOID time_sleep(const api_binding_t *b, DWORD milliseconds);
 DWORD time_sleep_ex(const api_binding_t *b, DWORD milliseconds, BOOL alertable);
-NTSTATUS time_nt_delay_execution(const api_binding_t *b, BOOLEAN alertable, PLARGE_INTEGER interval);
+NTSTATUS time_nt_delay_execution(const api_binding_t *b, BOOLEAN alertable, PLARGE_INTEGER interval) UC_ABI(time_nt_delay_execution);
 DWORD time_get_tick_count(const api_binding_t *b); /* GetTickCount 与 timeGetTime */
 ULONGLONG time_get_tick_count64(const api_binding_t *b);
-BOOL time_query_performance_counter(const api_binding_t *b, LARGE_INTEGER *counter); /* 含 RtlQueryPerformanceCounter */
+BOOL time_query_performance_counter(const api_binding_t *b, LARGE_INTEGER *counter) UC_ABI(time_query_performance_counter); /* 含 RtlQueryPerformanceCounter */
 VOID time_get_system_time_as_file_time(const api_binding_t *b, LPFILETIME file_time); /* 含 GetSystemTimePreciseAsFileTime */
 VOID time_get_system_time(const api_binding_t *b, LPSYSTEMTIME system_time);
 VOID time_get_local_time(const api_binding_t *b, LPSYSTEMTIME system_time);
-NTSTATUS time_nt_query_system_time(const api_binding_t *b, PLARGE_INTEGER system_time);
-NTSTATUS time_nt_query_performance_counter(const api_binding_t *b, PLARGE_INTEGER counter, PLARGE_INTEGER frequency);
+NTSTATUS time_nt_query_system_time(const api_binding_t *b, PLARGE_INTEGER system_time) UC_ABI(time_nt_query_system_time);
+NTSTATUS time_nt_query_performance_counter(const api_binding_t *b, PLARGE_INTEGER counter, PLARGE_INTEGER frequency) UC_ABI(time_nt_query_performance_counter);
 __time32_t time_crt_time32(const api_binding_t *b, __time32_t *out); /* _time32；x86 msvcrt / kernelbase 的 time */
 __time64_t time_crt_time64(const api_binding_t *b, __time64_t *out); /* _time64；x64 msvcrt / kernelbase 的 time */
 clock_t time_crt_clock(const api_binding_t *b);
 
-/* Native AMD64 ABI, current real frame; no project locks/VEH. The algorithms
- * borrow time's unique view. Internal real QPC reads preserve both TEB errors. */
-uint64_t time_counter64(void);
-uint64_t time_elapsed64(void);
-uint64_t time_wall64(void);
-uint64_t time_qpc64(void);
-void time_delay_completed64(int64_t requested, uint64_t start, int32_t status);
+/* 本次 ABI 的真实 QPC；保留当前错误值，不读取虚拟时间视图。 */
+uint64_t time_counter(void) UC_ABI(time_counter);
+
+#if !defined(_WIN64)
+void time_register_native(void);
+#endif
 
 #endif

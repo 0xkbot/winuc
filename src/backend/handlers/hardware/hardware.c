@@ -1,6 +1,7 @@
 /* hardware：唯一硬件画像、专项数据生成与 CPUID 合成（docs/handlers/hardware.md）。
  * WMI / DXGI 方法与传感器在 wbem.c、dxgi.c，绑定分别在 wbem_binding.c、dxgi_binding.c。 */
 #include "hardware.h"
+#include "hardware_int.h"
 #include "backend/trace/trace.h"
 #include <intrin.h>
 #pragma clang diagnostic push
@@ -67,7 +68,6 @@ const hardware_profile_t g_hardware_profile = {
 /* ---------------------------------------------------------------- 画像派生值 */
 
 /* 生成画像全部逻辑处理器对应的位掩码，供亲和性与拓扑输出共用。 */
-KAFFINITY hardware_processor_mask(void) { return ((KAFFINITY)1 << hardware_logical_processors()) - 1; }
 
 /* 签名的 family / model / stepping（Intel SDM Vol. 2A CPUID 叶 1 EAX 的显示规则）。 */
 unsigned hardware_signature_family(void)
@@ -106,7 +106,7 @@ static unsigned core_bits(void)
     return id_bits(g_hardware_profile.performance_cores + g_hardware_profile.efficiency_cores);
 }
 
-#include "hardware_topology_int.h"
+
 
 /* WMI 干预行的名称和标量文本转 UTF-8，调用方释放私有堆结果。保留两个当前错误值。 */
 char *hardware_utf8(const wchar_t *text)
@@ -239,7 +239,7 @@ void hardware_cpuid(unsigned leaf, unsigned sub, unsigned regs[4])
         memcpy(out, g_hardware_profile.cpu_brand + 16 * (leaf - 0x80000002u), 16);
         break;
     case 0x80000006u: {
-        const hardware_cache_profile_t *l2 = scope_l2(HW_CACHE_PERFORMANCE);
+        const hardware_cache_profile_t *l2 = hardware_scope_l2(HW_CACHE_PERFORMANCE);
         out[2] = (l2->bytes >> 10) << 16 | 0x7u << 12 | g_hardware_profile.cache_line_bytes;
         break;
     }

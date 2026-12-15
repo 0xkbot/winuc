@@ -1,5 +1,5 @@
-/* memory：内存 API 同原型 HOOK 的共享实现。见 memory.h 与 docs/handlers/memory.md。
- * 与 memory.c 分开：本文件依赖 trace_log（env 源），memory.c 的保护转换与撤 X 编入后端单元测试链接的 OBJECT 库。 */
+/* memory：内存 API 的唯一策略与同原型入口，按两种 ABI 共源编译。
+ * 真实 NT 参数、返回及 NX 处理留在当前调用帧，元数据写入归唯一 HOST 所有者。见 docs/handlers/memory.md。 */
 #include "memory.h"
 #include "region.h"
 #include "backend/trace/trace.h"
@@ -22,7 +22,7 @@ static gaddr_t page_end(gaddr_t p)
 
 static bool is_self(HANDLE process)
 {
-    return common_same_object(process, GetCurrentProcess());
+    return common_same_object(process, (HANDLE)-1);
 }
 
 /* 从 p 起不在 region 内的连续页的结束地址（不超过 end）。 */
@@ -92,7 +92,7 @@ static PVOID win32_alloc_done(const api_binding_t *b, PVOID address, SIZE_T size
     gaddr_t base = (gaddr_t)(uintptr_t)result;
     gaddr_t end = page_end((address != NULL ? (gaddr_t)(uintptr_t)address : base) + size);
     if (alloc_commit(type, protect, base, end - base))
-        call_log_result("%s 保护改写：请求=0x%x，实际=0x%x，返回=0x%zx", b->name, (unsigned)protect,
+        call_log_result("%s 保护改写：请求=0x%x，实际=0x%x，返回=0x%zx", api_binding_name(b), (unsigned)protect,
                          (unsigned)memory_host_protection(protect), (size_t)(uintptr_t)result);
     return result;
 }
@@ -106,7 +106,7 @@ static NTSTATUS nt_alloc_done(const api_binding_t *b, PVOID *address, PSIZE_T si
     uint64_t n = 0;
     nt_range(address, size, &base, &n);
     if (alloc_commit(type, protect, base, n))
-        call_log_result("%s 保护改写：请求=0x%x，实际=0x%x，返回=0x%x", b->name, (unsigned)protect,
+        call_log_result("%s 保护改写：请求=0x%x，实际=0x%x，返回=0x%x", api_binding_name(b), (unsigned)protect,
                          (unsigned)memory_host_protection(protect), (unsigned)status);
     return status;
 }
@@ -205,10 +205,10 @@ static void protect_finish(const api_binding_t *b, protect_first_t first, bool r
         return;
     unsigned actual = (unsigned)(removed ? memory_host_protection(protect) : protect);
     if (nt)
-        call_log_result("%s 保护改写：请求=0x%x，实际=0x%x，可见旧保护=0x%x，返回=0x%x", b->name, (unsigned)protect,
+        call_log_result("%s 保护改写：请求=0x%x，实际=0x%x，可见旧保护=0x%x，返回=0x%x", api_binding_name(b), (unsigned)protect,
                          actual, (unsigned)visible, (unsigned)result);
     else
-        call_log_result("%s 保护改写：请求=0x%x，实际=0x%x，可见旧保护=0x%x，返回=%u", b->name, (unsigned)protect,
+        call_log_result("%s 保护改写：请求=0x%x，实际=0x%x，可见旧保护=0x%x，返回=%u", api_binding_name(b), (unsigned)protect,
                          actual, (unsigned)visible, (unsigned)result);
 }
 
@@ -461,9 +461,9 @@ static void map_commit(const api_binding_t *b, gaddr_t base, uint64_t n, bool nt
     if (!memory_add_mapped(base, n))
         return;
     if (nt)
-        call_log_result("%s 映射去 X：基址=0x%llx，长度=0x%llx，返回=0x%x", b->name, (unsigned long long)base, (unsigned long long)n, (unsigned)result);
+        call_log_result("%s 映射去 X：基址=0x%llx，长度=0x%llx，返回=0x%x", api_binding_name(b), (unsigned long long)base, (unsigned long long)n, (unsigned)result);
     else
-        call_log_result("%s 映射去 X：基址=0x%llx，长度=0x%llx，返回=0x%zx", b->name, (unsigned long long)base, (unsigned long long)n, (size_t)result);
+        call_log_result("%s 映射去 X：基址=0x%llx，长度=0x%llx，返回=0x%zx", api_binding_name(b), (unsigned long long)base, (unsigned long long)n, (size_t)result);
 }
 
 static PVOID win32_map_done(const api_binding_t *b, PVOID view)
@@ -630,95 +630,28 @@ NTSTATUS memory_nt_unmap_view_of_section_ex(const api_binding_t *b, HANDLE proce
     return status;
 }
 
-#if !defined(_WIN64)
-/* C32 owns both the actual bindings and the shared policy. C64 borrows addresses. */
-static api_binding_t native_bindings[MEMORY_NATIVE_COUNT] = {
-    [MEMORY_NATIVE_ALLOCATE] = {"NtAllocateVirtualMemory", NULL, (uintptr_t)memory_native_allocate64, 0},
-    [MEMORY_NATIVE_ALLOCATE_EX] = {"NtAllocateVirtualMemoryEx", NULL, (uintptr_t)memory_native_allocate_ex64, 0},
-    [MEMORY_NATIVE_PROTECT] = {"NtProtectVirtualMemory", NULL, (uintptr_t)memory_native_protect64, 0},
-    [MEMORY_NATIVE_FREE] = {"NtFreeVirtualMemory", NULL, (uintptr_t)memory_native_free64, 0},
-    [MEMORY_NATIVE_QUERY] = {"NtQueryVirtualMemory", NULL, (uintptr_t)memory_native_query64, 0},
-    [MEMORY_NATIVE_MAP] = {"NtMapViewOfSection", NULL, (uintptr_t)memory_native_map64, 0},
-    [MEMORY_NATIVE_MAP_EX] = {"NtMapViewOfSectionEx", NULL, (uintptr_t)memory_native_map_ex64, 0},
-    [MEMORY_NATIVE_UNMAP] = {"NtUnmapViewOfSection", NULL, (uintptr_t)memory_native_unmap64, 0},
-    [MEMORY_NATIVE_UNMAP_EX] = {"NtUnmapViewOfSectionEx", NULL, (uintptr_t)memory_native_unmap_ex64, 0},
-};
-memory_native_binding_ref_t memory_native_bindings[MEMORY_NATIVE_COUNT];
-
-void memory_native_init(void)
-{
-    for (unsigned i = 0; i < MEMORY_NATIVE_COUNT; i++) {
-        api_binding_t *binding = &native_bindings[i];
-        gaddr_t target = 0;
-        if (pe_export_lookup(common_ntdll(true), binding->name, &target))
-            atomic_store_explicit(&binding->target, target, memory_order_release);
-        memory_native_bindings[i] = (memory_native_binding_ref_t){
-            .binding_address = (uintptr_t)binding, .target_address = (uintptr_t)&binding->target};
+#if defined(UC_WIN_NATIVE64)
+/* 原型选择在真实原生入口完成，全部策略仍在上面的共源函数。 */
+#define MEMORY_ARGUMENTS(...) __VA_ARGS__
+#define MEMORY_ENTRY(id, symbol, name, implementation, parameters, arguments) \
+    NTSTATUS NTAPI memory_entry_##symbol parameters \
+    { \
+        return implementation(&memory_nt_bindings[MEMORY_BINDING_##id], MEMORY_ARGUMENTS arguments); \
     }
-    api_register_methods(native_bindings, MEMORY_NATIVE_COUNT, true);
-}
+MEMORY_NT_BINDINGS(MEMORY_ENTRY)
+#undef MEMORY_ENTRY
+#undef MEMORY_ARGUMENTS
+#elif !defined(_WIN64)
+/* HOST32 唯一定义；原生入口读取同一固定布局，不保存地址引用转发表。 */
+api_binding_t memory_nt_bindings[MEMORY_BINDING_COUNT];
 
-void memory_native_allocate_committed(uint32_t binding, uint32_t type, uint32_t protection,
-    uint64_t base, uint64_t size)
+void memory_register_native(void)
 {
-    const api_binding_t *b = (const api_binding_t *)(uintptr_t)binding;
-    if (alloc_commit(type, protection, base, size))
-        call_log_result("%s 保护改写：请求=0x%x，实际=0x%x，返回=0x0", b->name,
-            protection, memory_host_protection(protection));
+#define MEMORY_HOOK(id, symbol, export_name, implementation, parameters, arguments) \
+    memory_nt_bindings[MEMORY_BINDING_##id].name = export_name; \
+    memory_nt_bindings[MEMORY_BINDING_##id].hook = (uintptr_t)memory_entry_##symbol##_abi64;
+    MEMORY_NT_BINDINGS(MEMORY_HOOK)
+#undef MEMORY_HOOK
+    api_register_native(memory_nt_bindings, MEMORY_BINDING_COUNT);
 }
-
-uint32_t memory_native_protect_prepare(uint64_t address_slot)
-{
-    gaddr_t address = 0;
-    protect_first_t first = {0};
-    if (common_observe_read_guest(&address, address_slot, sizeof(address)))
-        first = protect_prepare(address);
-    return (first.fix ? 1u : 0u) | (first.current_x ? 2u : 0u);
-}
-
-uint32_t memory_native_protect_committed(uint32_t binding, uint32_t first, uint64_t base,
-    uint64_t size, uint32_t protection, uint32_t previous)
-{
-    const api_binding_t *b = (const api_binding_t *)(uintptr_t)binding;
-    protect_first_t input = {.fix = (first & 1u) != 0, .current_x = (first & 2u) != 0};
-    bool removed = memory_commit_protection(base, size, protection);
-    DWORD visible = previous;
-    protect_finish(b, input, removed, protection, &visible, true, 0);
-    return visible;
-}
-
-void memory_native_allocation_range(uint64_t address, uint64_t output)
-{
-    uint64_t range[2] = {0};
-    allocation_range(address, &range[0], &range[1]);
-    common_copy_to_guest_required(output, range, sizeof(range));
-}
-
-void memory_native_free_committed(uint64_t address_slot, uint64_t size_slot, uint32_t type)
-{
-    if ((type & MEM_RELEASE) != 0) {
-        gaddr_t base = 0;
-        uint64_t size = 0;
-        common_copy_from_guest_required(&base, address_slot, sizeof(base));
-        common_copy_from_guest_required(&size, size_slot, sizeof(size));
-        memory_script_released(base, size);
-        region_remove(base, size);
-    } else if ((type & MEM_DECOMMIT) != 0)
-        region_decommit();
-}
-
-void memory_native_map_committed(uint32_t binding, uint64_t base, uint64_t size, int32_t status)
-{
-    map_commit((const api_binding_t *)(uintptr_t)binding, base, size, true, (uint32_t)status);
-}
-
-void memory_native_query_committed(uint64_t local_info)
-{
-    MEMORY_BASIC_INFORMATION64 info = {0};
-    common_copy_from_guest_required(&info, local_info, sizeof(info));
-    query_native_view(&info);
-    common_copy_to_guest_required(local_info, &info, sizeof(info));
-}
-
-
 #endif

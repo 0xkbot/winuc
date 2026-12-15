@@ -11,11 +11,9 @@
 #include "runtime.h"
 #pragma clang diagnostic pop
 
-static void copy_bytes(void *destination, const void *source, size_t size);
-static void zero_bytes(void *destination, size_t size);
-#define CONTEXT_AMD64_COPY copy_bytes
-#include "context_amd64_int.h"
-#undef CONTEXT_AMD64_COPY
+#include "backend/common_abi_int.h"
+#define copy_bytes memcpy
+#define zero_bytes(destination, size) memset(destination, 0, size)
 static runtime_native_config_t native_config;
 const runtime_native_config_t *context_native_configuration(void) { return &native_config; }
 uint64_t context_native_chkstk;
@@ -74,20 +72,6 @@ runtime_native_frame_t *context_native_current_frame(void)
     return *(runtime_native_frame_t **)(void *)(native_tls_block() + native_config.frame_pointer_offset);
 }
 
-static void copy_bytes(void *destination, const void *source, size_t size)
-{
-    volatile BYTE *out = destination;
-    const volatile BYTE *in = source;
-    for (size_t i = 0; i < size; i++)
-        out[i] = in[i];
-}
-
-static void zero_bytes(void *destination, size_t size)
-{
-    volatile BYTE *out = destination;
-    for (size_t i = 0; i < size; i++) out[i] = 0;
-}
-
 static void fields64_read(native_fields64_t *out)
 {
     BYTE *teb = (BYTE *)NtCurrentTeb();
@@ -125,45 +109,13 @@ static void fields32_read(native_fields32_t *out)
 static void fields32_write(const native_fields32_t *in)
 {
     BYTE *teb = teb32_current();
-    *(uint32_t *)(teb + 0x0) = in->exception_list;
-    *(uint32_t *)(teb + 0x4) = in->stack_base;
-    *(uint32_t *)(teb + 0x8) = in->stack_limit;
-    *(uint32_t *)(teb + 0xe0c) = in->deallocation;
+    *(uint32_t *)(teb + 0x0) = (uint32_t)in->exception_list;
+    *(uint32_t *)(teb + 0x4) = (uint32_t)in->stack_base;
+    *(uint32_t *)(teb + 0x8) = (uint32_t)in->stack_limit;
+    *(uint32_t *)(teb + 0xe0c) = (uint32_t)in->deallocation;
     *(uint32_t *)(teb + 0xf78) = in->guaranteed_stack_bytes;
     *(uint32_t *)(teb + 0x34) = in->last_error;
     *(int32_t *)(teb + 0xbf4) = in->last_status;
-}
-
-static runtime_cpu_segment_t native_segment(WORD selector, uint64_t base)
-{
-    uint32_t flags = 0, limit = 0;
-    if ((selector & ~3u) != 0)
-        __asm__ volatile("lar %w2,%0\n\tlsl %w2,%1" : "=r"(flags), "=r"(limit) : "r"(selector) : "cc");
-    return (runtime_cpu_segment_t){.base = base, .limit = limit, .flags = flags, .selector = selector};
-}
-
-static void native_cpu_capture(runtime_cpu_state_t *out, const CONTEXT *context)
-{
-    runtime_cpu_state_t captured;
-    /* Aggregate zero-init can emit a call to the PE32 CRT memset. */
-    zero_bytes(&captured, sizeof(captured));
-    copy_bytes(captured.segment, out->segment, sizeof(captured.segment));
-    const uint16_t control = 0x037f;
-    const uint32_t mxcsr = 0x1f80;
-    copy_bytes(captured.fx, &control, sizeof(control));
-    copy_bytes(captured.fx + 24, &mxcsr, sizeof(mxcsr));
-    context_native_state_import(&captured, context);
-    if ((context->ContextFlags & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
-        captured.segment[1] = native_segment(context->SegCs, 0);
-        captured.segment[2] = native_segment(context->SegSs, 0);
-    }
-    if ((context->ContextFlags & CONTEXT_SEGMENTS) == CONTEXT_SEGMENTS) {
-        captured.segment[0] = native_segment(context->SegEs, 0);
-        captured.segment[3] = native_segment(context->SegDs, 0);
-        captured.segment[4] = native_segment(context->SegFs, (uintptr_t)teb32_current());
-        captured.segment[5] = native_segment(context->SegGs, (uintptr_t)NtCurrentTeb());
-    }
-    copy_bytes(out, &captured, sizeof(captured));
 }
 
 static void native_hidden_capture(runtime_cpu_state_t *out,const CONTEXT *context)
@@ -184,7 +136,7 @@ static void native_hidden_capture(runtime_cpu_state_t *out,const CONTEXT *contex
     }
 }
 
-LONG NTAPI context_native_veh(EXCEPTION_POINTERS *exception)
+LONG NTAPI context_veh(EXCEPTION_POINTERS *exception)
 {
     runtime_native_frame_t *frame = context_native_current_frame();
     EXCEPTION_RECORD *record = exception->ExceptionRecord;
@@ -207,10 +159,11 @@ LONG NTAPI context_native_veh(EXCEPTION_POINTERS *exception)
             return EXCEPTION_CONTINUE_EXECUTION;
         }
     }
-    region_info_t region = {0};
+    region_info_t region;
+    zero_bytes(&region, sizeof(region));
     if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
         record->NumberParameters < 2 || record->ExceptionInformation[0] != 8 ||
-        (!region_lookup64(record->ExceptionInformation[1], &region) || !region.current_x))
+        (!region_lookup(record->ExceptionInformation[1], &region) || !region.current_x))
         return EXCEPTION_CONTINUE_SEARCH;
     if (record->ExceptionInformation[1]!=context->Rip) {
         if ((uintptr_t)record->ExceptionAddress==record->ExceptionInformation[1]) {
@@ -224,7 +177,8 @@ LONG NTAPI context_native_veh(EXCEPTION_POINTERS *exception)
         return EXCEPTION_CONTINUE_SEARCH;
     }
     typedef NTSTATUS (NTAPI *query_t)(HANDLE, void *, ULONG, void *, SIZE_T, SIZE_T *);
-    MEMORY_BASIC_INFORMATION info = {0};
+    MEMORY_BASIC_INFORMATION info;
+    zero_bytes(&info, sizeof(info));
     SIZE_T returned = 0;
     NTSTATUS status = ((query_t)(uintptr_t)native_config.query_memory)((HANDLE)-1,
         (void *)(uintptr_t)context->Rip, 0, &info, sizeof(info), &returned);
@@ -235,7 +189,7 @@ LONG NTAPI context_native_veh(EXCEPTION_POINTERS *exception)
         return EXCEPTION_CONTINUE_SEARCH;
     if (frame == NULL) {
         BYTE *tls = native_tls_block();
-        native_cpu_capture((runtime_cpu_state_t *)(void *)(tls + native_config.cpu_offset), context);
+        context_state_capture((runtime_cpu_state_t *)(void *)(tls + native_config.cpu_offset), context);
         fields32_read((native_fields32_t *)(void *)(tls + native_config.sample32_offset));
         fields64_read((native_fields64_t *)(void *)(tls + native_config.sample64_offset));
         native_first_input_t *first = (native_first_input_t *)(void *)(tls + native_config.first_offset);
@@ -246,7 +200,7 @@ LONG NTAPI context_native_veh(EXCEPTION_POINTERS *exception)
         context->ContextFlags &= ~0x10u;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    native_cpu_capture((runtime_cpu_state_t *)(uintptr_t)frame->cpu_output, context);
+    context_state_capture((runtime_cpu_state_t *)(uintptr_t)frame->cpu_output, context);
     fields32_read((native_fields32_t *)(uintptr_t)frame->sample_env32);
     fields64_read((native_fields64_t *)(uintptr_t)frame->sample_env64);
     context->Rip = (uintptr_t)context_native_landing;
@@ -261,8 +215,8 @@ __declspec(noreturn) void context_native_landing_c(runtime_native_frame_t *frame
     typedef NTSTATUS (NTAPI *continue_t)(CONTEXT *, BOOLEAN);
     CONTEXT *host = (CONTEXT *)(uintptr_t)frame->host_context;
     host->Rax = 1;
-    native_fields32_t source32 = {0};
-    native_fields64_t source64 = {0};
+    native_fields32_t source32;
+    native_fields64_t source64;
     fields32_read(&source32);
     fields64_read(&source64);
     fields32_write((const native_fields32_t *)(uintptr_t)frame->host_env32);
@@ -271,7 +225,7 @@ __declspec(noreturn) void context_native_landing_c(runtime_native_frame_t *frame
     fields32_write(&source32);
     fields64_write(&source64);
     frame->install_status = (uint32_t)status;
-    common_failure_fatal64(&(common_failure_t){.operation = "context_install", .status = (uint32_t)status});
+    common_failure_fatal(&(common_failure_t){.operation = "context_install", .status = (uint32_t)status});
 }
 
 /* A real Windows x86 callback reached its x86 landing while this same native
@@ -296,60 +250,6 @@ uint32_t context_native_context_init(void *storage, CONTEXT **context)
     ULONG length = 0;
     *context = ((legacy_t)(uintptr_t)native_config.locate_legacy)(extended, &length);
     return 0;
-}
-
-void context_native_state_export(const runtime_cpu_state_t *cpu, CONTEXT *context)
-{
-    context_amd64_export_base(cpu, context);
-    if ((native_config.xstate_mask & 4) != 0) {
-        typedef void *(NTAPI *locate_t)(void *, DWORD, DWORD *);
-        typedef void (NTAPI *mask_t)(void *, DWORD64);
-        void *extended = context + 1;
-        DWORD avx_length = 0;
-        void *avx = ((locate_t)(uintptr_t)native_config.locate_xstate)(extended, 2, &avx_length);
-        copy_bytes(avx, cpu->ymmh, sizeof(cpu->ymmh));
-        ((mask_t)(uintptr_t)native_config.set_xstate_mask)(extended, native_config.xstate_mask);
-    }
-}
-
-void context_native_state_import(runtime_cpu_state_t *cpu, const CONTEXT *context)
-{
-    context_amd64_import_base(cpu, context);
-    if ((context->ContextFlags & CONTEXT_XSTATE) == CONTEXT_XSTATE) {
-        typedef DWORD64 (NTAPI *mask_t)(void *);
-        typedef void *(NTAPI *locate_t)(void *, DWORD, DWORD *);
-        void *extended = (void *)(context + 1);
-        DWORD64 mask = ((mask_t)(uintptr_t)native_config.get_xstate_mask)(extended);
-        if ((mask & 4) != 0) {
-            DWORD length = 0;
-            void *avx = ((locate_t)(uintptr_t)native_config.locate_xstate)(extended, 2, &length);
-            copy_bytes(cpu->ymmh, avx, sizeof(cpu->ymmh));
-        } else {
-            zero_bytes(cpu->ymmh, sizeof(cpu->ymmh));
-        }
-    }
-}
-
-__declspec(noreturn) void context_native_close_unwind(const runtime_native_entry_t *entry, void *continuation)
-{
-    CONTEXT caller;
-    zero_bytes(&caller, sizeof(caller));
-    context_amd64_close_context(entry, &caller);
-    typedef PRUNTIME_FUNCTION (NTAPI *lookup_t)(DWORD64, DWORD64 *, void *);
-    typedef PEXCEPTION_ROUTINE (NTAPI *virtual_unwind_t)(DWORD, DWORD64, DWORD64, PRUNTIME_FUNCTION,
-        CONTEXT *, void **, DWORD64 *, void *);
-    typedef void (NTAPI *unwind_t)(void *, void *, EXCEPTION_RECORD *, void *, CONTEXT *, void *);
-    DWORD64 base = 0, target = caller.Rsp;
-    PRUNTIME_FUNCTION function = ((lookup_t)(uintptr_t)native_config.lookup_function)(caller.Rip, &base, NULL);
-    if (function != NULL) {
-        void *data = NULL;
-        ((virtual_unwind_t)(uintptr_t)native_config.virtual_unwind)(UNW_FLAG_NHANDLER, base, caller.Rip,
-            function, &caller, &data, &target, NULL);
-    }
-    CONTEXT context;
-    zero_bytes(&context, sizeof(context));
-    ((unwind_t)(uintptr_t)native_config.unwind_ex)((void *)(uintptr_t)target, continuation, NULL, NULL, &context, NULL);
-    __builtin_unreachable();
 }
 
 __declspec(noreturn) void context_native_close_complete(void)
@@ -395,7 +295,7 @@ bool context_native_execute_c(runtime_native_frame_t *frame)
         frame->install_status = context_native_context_init((void *)(uintptr_t)frame->guest_storage, &guest);
         if (frame->install_status != 0)
             return false;
-        context_native_state_export((const runtime_cpu_state_t *)(uintptr_t)frame->cpu_output, guest);
+        context_state_export((const runtime_cpu_state_t *)(uintptr_t)frame->cpu_output, guest);
         guest->ContextFlags = native_config.context_flags;
     }
     if (frame->exception != 0) {
@@ -420,7 +320,8 @@ bool context_native_execute_c(runtime_native_frame_t *frame)
             installed.deallocation = sample32->deallocation;
         } else {
             typedef NTSTATUS (NTAPI *query_t)(HANDLE, void *, ULONG, void *, SIZE_T, SIZE_T *);
-            MEMORY_BASIC_INFORMATION info = {0};
+            MEMORY_BASIC_INFORMATION info;
+            zero_bytes(&info, sizeof(info));
             SIZE_T returned = 0;
             NTSTATUS queried = ((query_t)(uintptr_t)native_config.query_memory)((HANDLE)-1,
                 (void *)(uintptr_t)guest->Rsp, 0, &info, sizeof(info), &returned);
@@ -482,8 +383,8 @@ uint64_t context_native_call32_entry(uint32_t function, const void *arguments,
 uint64_t context_native_call32(uint32_t function, const void *arguments, uint32_t stack_bytes)
 {
     runtime_native_frame_t *frame = context_native_current_frame();
-    native_fields32_t guest32 = {0};
-    native_fields64_t guest64 = {0};
+    native_fields32_t guest32;
+    native_fields64_t guest64;
     fields32_read(&guest32);
     fields64_read(&guest64);
     fields32_write((const native_fields32_t *)(uintptr_t)frame->host_env32);
@@ -497,35 +398,6 @@ uint64_t context_native_call32(uint32_t function, const void *arguments, uint32_
     return result;
 }
 
-static SRWLOCK native_veh_lock = SRWLOCK_INIT;
-static void *native_veh_handle;
-
-bool context_native_veh_register(void)
-{
-    typedef void *(NTAPI *add_t)(ULONG, PVECTORED_EXCEPTION_HANDLER);
-    native_veh_handle = ((add_t)(uintptr_t)native_config.add_veh)(1, context_native_veh);
-    return native_veh_handle != NULL;
-}
-
-bool context_native_veh_rehead(void)
-{
-    common_native_errors_t saved = {0};
-    common_native_errors_save(&saved);
-    typedef void (NTAPI *lock_t)(SRWLOCK *);
-    typedef void *(NTAPI *add_t)(ULONG, PVECTORED_EXCEPTION_HANDLER);
-    typedef ULONG (NTAPI *remove_t)(void *);
-    ((lock_t)(uintptr_t)native_config.acquire_srw)(&native_veh_lock);
-    void *fresh = ((add_t)(uintptr_t)native_config.add_veh)(1, context_native_veh);
-    bool ok = fresh != NULL;
-    if (ok) {
-        ok = ((remove_t)(uintptr_t)native_config.remove_veh)(native_veh_handle) != 0;
-        native_veh_handle = fresh;
-    }
-    ((lock_t)(uintptr_t)native_config.release_srw)(&native_veh_lock);
-    common_native_errors_restore(&saved);
-    return ok;
-}
-
 typedef struct native_initial_teb { void *old_base, *old_limit, *base, *limit, *allocation; } native_initial_teb_t;
 static void native_create_stack(native_initial_teb_t *stack, ULONG zero_bits)
 {
@@ -533,7 +405,7 @@ static void native_create_stack(native_initial_teb_t *stack, ULONG zero_bits)
     NTSTATUS status = ((create_t)(uintptr_t)native_config.create_user_stack)(
         0x10000, 0x100000, zero_bits, 0x1000, 0x10000, stack);
     if (status != 0)
-        common_failure_fatal64(&(common_failure_t){.operation = "RtlCreateUserStack", .status = (uint32_t)status});
+        common_failure_fatal(&(common_failure_t){.operation = "RtlCreateUserStack", .status = (uint32_t)status});
 }
 static __declspec(noreturn) void context_native_first_host64(native_first_input_t *first)
 {
@@ -557,7 +429,7 @@ static __declspec(noreturn) void context_native_first_host64(native_first_input_
     typedef NTSTATUS (NTAPI *set_t)(HANDLE, WOW64_CONTEXT *);
     NTSTATUS status = ((set_t)(uintptr_t)native_config.set_wow64_context)((HANDLE)-2, &context);
     if (status != 0)
-        common_failure_fatal64(&(common_failure_t){.operation = "RtlWow64SetThreadContext", .status = (uint32_t)status});
+        common_failure_fatal(&(common_failure_t){.operation = "RtlWow64SetThreadContext", .status = (uint32_t)status});
     for (;;) {
         __try {
             native_simulate();
@@ -570,7 +442,9 @@ static __declspec(noreturn) void context_native_first_host64(native_first_input_
 
 __declspec(noreturn) void context_native_first_landing_c(native_first_input_t *first)
 {
-    native_initial_teb_t host32 = {0}, host64 = {0};
+    native_initial_teb_t host32, host64;
+    zero_bytes(&host32, sizeof(host32));
+    zero_bytes(&host64, sizeof(host64));
     native_create_stack(&host32, 1);
     native_create_stack(&host64, 0);
     first->old_stack_base = 0;
@@ -584,7 +458,7 @@ __declspec(noreturn) void context_native_first_landing_c(native_first_input_t *f
     first->host64.stack_limit = (uintptr_t)host64.limit;
     first->host64.deallocation = (uintptr_t)host64.allocation;
     first->host64.guaranteed_stack_bytes = 0;
-    native_fields32_t host_fields32 = {0};
+    native_fields32_t host_fields32;
     fields32_read(&host_fields32);
     host_fields32.exception_list = UINT32_MAX;
     host_fields32.stack_base = first->stack_base;
@@ -599,8 +473,8 @@ __declspec(noreturn) void context_native_first_landing_c(native_first_input_t *f
     entry.Rip = (uintptr_t)context_native_first_host64;
     entry.Rsp = (uintptr_t)host64.base - 8;
     entry.Rcx = (uintptr_t)first;
-    native_fields32_t source32 = {0};
-    native_fields64_t source64 = {0};
+    native_fields32_t source32;
+    native_fields64_t source64;
     fields32_read(&source32);
     fields64_read(&source64);
     fields32_write(&host_fields32);
@@ -609,7 +483,7 @@ __declspec(noreturn) void context_native_first_landing_c(native_first_input_t *f
     NTSTATUS status = ((continue_t)(uintptr_t)native_config.continue_context)(&entry, FALSE);
     fields32_write(&source32);
     fields64_write(&source64);
-    common_failure_fatal64(&(common_failure_t){.operation = "context_install", .status = (uint32_t)status});
+    common_failure_fatal(&(common_failure_t){.operation = "context_install", .status = (uint32_t)status});
 }
 __declspec(noreturn) void context_native_probe_complete(native_probe_t *probe, uint64_t low, uint64_t high)
 {
@@ -649,6 +523,6 @@ intptr_t context_native_measure_breakpoint(void)
         __builtin_unreachable();
     }
     if (status != 0)
-        common_failure_fatal64(&(common_failure_t){.operation = "NtRaiseException", .status = (uint32_t)status});
+        common_failure_fatal(&(common_failure_t){.operation = "NtRaiseException", .status = (uint32_t)status});
     return native_breakpoint_delta;
 }

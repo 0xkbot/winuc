@@ -4,12 +4,8 @@
 
 #include "region.h"
 
-/* 元数据始终使用取得表存储的 owner 字宽；PE32 内嵌 AMD64 不扩大其指针和计数。 */
-#if !defined(_WIN64) || defined(UC_WIN_NATIVE64)
-typedef uint32_t region_owner_word_t;
-#else
+/* 根地址、借用计数及表布局由两种 ABI 共用，HOST 唯一持有存储。 */
 typedef uint64_t region_owner_word_t;
-#endif
 
 typedef struct region_table {
     region_owner_word_t count;
@@ -18,8 +14,8 @@ typedef struct region_table {
 } region_table_t;
 
 /* region.c 唯一定义，初始化后进程期有效；只由本模块读写。 */
-extern _Atomic(region_owner_word_t) region_current_table;
-extern _Atomic(region_owner_word_t) region_readers;
+extern _Alignas(8) _Atomic(region_owner_word_t) region_current_table;
+extern _Alignas(8) _Atomic(region_owner_word_t) region_readers;
 
 /* 无锁、无分配，可在 VEH 使用；只借用至 region_table_release，不跨切域或等待。 */
 static inline region_table_t *region_table_borrow(void)

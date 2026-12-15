@@ -1,5 +1,5 @@
-/* Same UTF-8 formatting algorithm for HOST and native AMD64 logs. The sink
- * owns only this call's storage; native code counts then fills its stack line. */
+/* Same UTF-8 formatter for both compiled ABIs. The sink borrows only this
+ * call's storage; logging counts then fills its complete stack line. */
 #ifndef UC_WIN_TRACE_FORMAT_INT_H
 #define UC_WIN_TRACE_FORMAT_INT_H
 #include <stdint.h>

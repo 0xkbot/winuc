@@ -1,43 +1,54 @@
+/* memory 私有：固定 NT 薄入口与 HOST 所有的唯一绑定数组。 */
 #ifndef UC_WIN_MEMORY_INT_H
 #define UC_WIN_MEMORY_INT_H
-#include <stdint.h>
-typedef enum memory_native_api {
-    MEMORY_NATIVE_ALLOCATE,
-    MEMORY_NATIVE_ALLOCATE_EX,
-    MEMORY_NATIVE_PROTECT,
-    MEMORY_NATIVE_FREE,
-    MEMORY_NATIVE_QUERY,
-    MEMORY_NATIVE_MAP,
-    MEMORY_NATIVE_MAP_EX,
-    MEMORY_NATIVE_UNMAP,
-    MEMORY_NATIVE_UNMAP_EX,
-    MEMORY_NATIVE_COUNT,
-} memory_native_api_t;
-typedef struct memory_native_binding_ref {
-    uint32_t binding_address, target_address;
-} memory_native_binding_ref_t;
-extern memory_native_binding_ref_t memory_native_bindings[MEMORY_NATIVE_COUNT];
-/* C32 ABI: C64 takes these addresses and calls through context_native_call32. */
-void memory_native_allocate_committed(uint32_t binding, uint32_t type, uint32_t protection,
-    uint64_t base, uint64_t size);
-uint32_t memory_native_protect_prepare(uint64_t address_slot);
-uint32_t memory_native_protect_committed(uint32_t binding, uint32_t first, uint64_t base,
-    uint64_t size, uint32_t protection, uint32_t previous);
-void memory_native_allocation_range(uint64_t address, uint64_t output);
-/* C32 ABI，原 AMD64 NT 调用成功后、无锁/非 VEH；槽地址仅借用至返回。
- * RELEASE 按8字节读取真实回写范围，必需读取失败沿 common memory_copy 致命边界；DECOMMIT 不读槽。 */
-void memory_native_free_committed(uint64_t address_slot, uint64_t size_slot, uint32_t type);
-void memory_native_map_committed(uint32_t binding, uint64_t base, uint64_t size, int32_t status);
-void memory_native_query_committed(uint64_t local_info);
-#if !defined(_WIN64)
-void memory_native_allocate64(void);
-void memory_native_allocate_ex64(void);
-void memory_native_protect64(void);
-void memory_native_free64(void);
-void memory_native_query64(void);
-void memory_native_map64(void);
-void memory_native_map_ex64(void);
-void memory_native_unmap64(void);
-void memory_native_unmap_ex64(void);
+#include "memory.h"
+
+#define MEMORY_NT_BINDINGS(X) \
+    X(ALLOCATE, allocate, "NtAllocateVirtualMemory", memory_nt_allocate_virtual_memory, \
+      (HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect), \
+      (process, address, zero_bits, size, type, protect)) \
+    X(ALLOCATE_EX, allocate_ex, "NtAllocateVirtualMemoryEx", memory_nt_allocate_virtual_memory_ex, \
+      (HANDLE process, PVOID *address, PSIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count), \
+      (process, address, size, type, protect, parameters, count)) \
+    X(PROTECT, protect, "NtProtectVirtualMemory", memory_nt_protect_virtual_memory, \
+      (HANDLE process, PVOID *address, PSIZE_T size, ULONG protect, PULONG previous), \
+      (process, address, size, protect, previous)) \
+    X(FREE, free, "NtFreeVirtualMemory", memory_nt_free_virtual_memory, \
+      (HANDLE process, PVOID *address, PSIZE_T size, ULONG type), \
+      (process, address, size, type)) \
+    X(QUERY, query, "NtQueryVirtualMemory", memory_nt_query_virtual_memory, \
+      (HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length, PSIZE_T returned), \
+      (process, address, info_class, info, length, returned)) \
+    X(MAP, map, "NtMapViewOfSection", memory_nt_map_view_of_section, \
+      (HANDLE section, HANDLE process, PVOID *address, ULONG_PTR zero_bits, SIZE_T commit_size, PLARGE_INTEGER offset, \
+       PSIZE_T view_size, ULONG inherit, ULONG type, ULONG protect), \
+      (section, process, address, zero_bits, commit_size, offset, view_size, inherit, type, protect)) \
+    X(MAP_EX, map_ex, "NtMapViewOfSectionEx", memory_nt_map_view_of_section_ex, \
+      (HANDLE section, HANDLE process, PVOID *address, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG type, ULONG protect, \
+       MEM_EXTENDED_PARAMETER *parameters, ULONG count), \
+      (section, process, address, offset, view_size, type, protect, parameters, count)) \
+    X(UNMAP, unmap, "NtUnmapViewOfSection", memory_nt_unmap_view_of_section, \
+      (HANDLE process, PVOID address), (process, address)) \
+    X(UNMAP_EX, unmap_ex, "NtUnmapViewOfSectionEx", memory_nt_unmap_view_of_section_ex, \
+      (HANDLE process, PVOID address, ULONG flags), (process, address, flags))
+
+typedef enum memory_binding_index {
+#define MEMORY_INDEX(id, symbol, name, implementation, parameters, arguments) MEMORY_BINDING_##id,
+    MEMORY_NT_BINDINGS(MEMORY_INDEX)
+#undef MEMORY_INDEX
+    MEMORY_BINDING_COUNT
+} memory_binding_index_t;
+
+#if defined(UC_WIN_NATIVE64)
+extern api_binding_t memory_nt_bindings[MEMORY_BINDING_COUNT];
+#define MEMORY_ENTRY(id, symbol, name, implementation, parameters, arguments) \
+    NTSTATUS NTAPI memory_entry_##symbol parameters UC_ABI(memory_entry_##symbol);
+    MEMORY_NT_BINDINGS(MEMORY_ENTRY)
+#undef MEMORY_ENTRY
+#elif !defined(_WIN64)
+#define MEMORY_ENTRY(id, symbol, name, implementation, parameters, arguments) \
+    void memory_entry_##symbol##_abi64(void);
+    MEMORY_NT_BINDINGS(MEMORY_ENTRY)
+#undef MEMORY_ENTRY
 #endif
 #endif

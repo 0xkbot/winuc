@@ -19,30 +19,20 @@ typedef enum runtime_exit {
     RUNTIME_EXIT_REQUEST,
 } runtime_exit_t;
 
-typedef struct runtime_fields {
-#if !defined(_WIN64)
-    uintptr_t exception_list;        /* x86 Windows SEH chain only. */
-#endif
-    uintptr_t stack_base, stack_limit, deallocation;
-    ULONG guaranteed_stack_bytes;
-    DWORD last_error;
-    NTSTATUS last_status;
-} runtime_fields_t;
+typedef native_fields32_t runtime_fields_t;
 
 typedef struct runtime_instance {
-    void *guest_allocation; /* Owned GUEST stack reservation, released by uc_close. */
+    void * __ptr64 guest_allocation; /* Owned GUEST stack reservation, released by uc_close. */
     runtime_fields_t sample; /* 当前实例离开实际执行帧后保存的 guest 环境。 */
-#if !defined(_WIN64)
     native_fields64_t sample64; /* 同一实例的真实 TEB64 样本字段视图。 */
-#endif
     gaddr_t initial_sp; /* Installed once by lazy CPU initialization. */
     bool loaded_image; /* This instance acquired loader ownership. */
-    call_state_t *calls; /* Instance-owned pending call records, shared by its nested scopes. */
-    HANDLE native_owner; /* Held only while the oldest real native call remains on its stack. */
+    call_state_t * __ptr64 calls; /* Instance-owned pending call records, shared by its nested scopes. */
+    void * __ptr64 native_owner; /* Held only while the oldest real native call remains on its stack. */
     gaddr_t native_stack; /* Reservation of the oldest native entry SP. */
     runtime_native_entry_t native_entry; /* Raw entry facts, valid while native_owner is held. */
-    HANDLE *paused_threads; /* 本次分析停止实际取得的 SuspendThread 配对。 */
-    size_t paused_count;
+    HANDLE * __ptr64 paused_threads; /* 本次分析停止实际取得的 SuspendThread 配对。 */
+    uint64_t paused_count;
     runtime_memory_exception_t exception;
     runtime_exception_facts_t cpu_fault;
     runtime_exit_t exit;
@@ -58,9 +48,7 @@ typedef struct runtime_nx_input {
     runtime_cpu_state_t cpu;         /* VEH / public native return writes; landing consumes this handoff. */
     runtime_fields_t sample;         /* First NX bootstrap only, before an instance exists. */
     native_fields64_t sample64;      /* First NX bootstrap TEB64 fields. */
-#if !defined(_WIN64)
     uint64_t sample64_target;        /* Borrowed current resume instance's sample64 address, or zero. */
-#endif
     uint64_t native_frame;           /* Current actual native C frame; restored on nested return. */
     native_first_input_t first;
 } runtime_nx_input_t;
@@ -113,8 +101,8 @@ runtime_nx_input_t *runtime_input(void); /* Windows-owned static thread storage.
 void context_fields_read(runtime_fields_t *fields);
 void context_fields_write(const runtime_fields_t *fields);
 void context_state_export(const runtime_cpu_state_t *state, CONTEXT *context);
-void context_native_init(void);
 #if !defined(_WIN64)
+void context_native_init(void);
 void context_native_fields_read(native_fields64_t *fields);
 #endif
 /* Stopped CPU, original HOST thread, no locks/VEH. Only arrange the close entry;

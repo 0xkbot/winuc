@@ -17,5 +17,9 @@ BOOL volume_get_disk_free_space_a(const api_binding_t *b, LPCSTR root, LPDWORD s
                                     LPDWORD bytes_per_sector, LPDWORD free_clusters, LPDWORD total_clusters);
 
 NTSTATUS volume_nt_query_volume_information_file(const api_binding_t *b, HANDLE file, PIO_STATUS_BLOCK status,
-                                                   PVOID output, ULONG length, ULONG info_class);
+                                                   PVOID output, ULONG length, ULONG info_class) UC_ABI(volume_nt_query_volume_information_file);
+#if !defined(_WIN64)
+void volume_register_native(void);
+#endif
+
 #endif

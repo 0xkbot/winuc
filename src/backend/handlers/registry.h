@@ -22,6 +22,10 @@ LSTATUS registry_enum_value_a(const api_binding_t *b, HKEY key, DWORD index, LPS
                                   LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length);
 
 NTSTATUS registry_nt_query_value_key(const api_binding_t *b, HANDLE key, PUNICODE_STRING name, ULONG info_class,
-                                     PVOID output, ULONG length, PULONG returned);
+                                     PVOID output, ULONG length, PULONG returned) UC_ABI(registry_nt_query_value_key);
+
+#if !defined(_WIN64)
+void registry_register_native(void);
+#endif
 
 #endif

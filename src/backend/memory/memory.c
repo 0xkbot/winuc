@@ -2,6 +2,9 @@
  * 契约见 memory.h、docs/region.md 与 docs/handlers/memory.md；同原型 HOOK 在 memory_hook.c。 */
 #include "memory.h"
 #include "region.h"
+#if defined(UC_WIN_NATIVE64)
+#include "backend/runtime/context_native.h"
+#endif
 
 enum { BASE_MASK = 0xFF };
 
@@ -87,6 +90,7 @@ bool memory_commit_protection(gaddr_t base, uint64_t size, DWORD protection)
     return removed;
 }
 
+#if !defined(UC_WIN_NATIVE64)
 typedef struct script_reservation {
     gaddr_t base;                   /* 实际保留基址；map 写，close/release 消费。 */
     uint64_t size;                  /* 实际保留范围，不复制页提交或保护状态。 */
@@ -270,6 +274,17 @@ void memory_script_close(struct runtime_instance *owner)
     common_errors_restore(saved);
 }
 
+#else
+/* reservation 记录由 HOST 私有堆取得；原生路径只通知同一所有者撤销记录。 */
+extern void memory_script_released_host(gaddr_t base, uint64_t size) __asm__("memory_script_released");
+
+void memory_script_released(gaddr_t base, uint64_t size)
+{
+    const uint32_t arguments[] = {(uint32_t)base, (uint32_t)(base >> 32),
+        (uint32_t)size, (uint32_t)(size >> 32)};
+    context_native_call32((uint32_t)(uintptr_t)memory_script_released_host, arguments, sizeof(arguments));
+}
+#endif
 
 bool memory_track_code(gaddr_t p, uint64_t n)
 {
@@ -339,6 +354,7 @@ bool memory_add_mapped(gaddr_t base, uint64_t size)
     return removed;
 }
 
+#if !defined(UC_WIN_NATIVE64)
 /* 仅 loader 的本次构造拥有；实际原保护用于成功发布 X 或失败释放我方 NX。 */
 struct memory_mapping {
     gaddr_t base;
@@ -382,3 +398,5 @@ void memory_mapping_discard(memory_mapping_t *mapping)
         mapping = next;
     }
 }
+
+#endif

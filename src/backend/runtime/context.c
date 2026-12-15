@@ -15,34 +15,17 @@
 #undef CONTEXT_AMD64_COPY
 #endif
 
-static void state_from_context(runtime_cpu_state_t *state, const CONTEXT *context);
-void context_state_export(const runtime_cpu_state_t *state, CONTEXT *context);
 
 #if defined(_WIN64)
 extern const uint8_t context_close_frame[];
 __declspec(noreturn) void context_close_complete(void);
-static __declspec(noreturn) void context_close_unwind(const runtime_native_entry_t *entry, void *continuation)
-{
-    CONTEXT caller = {0};
-    context_amd64_close_context(entry, &caller);
-    DWORD64 base = 0, target = caller.Rsp;
-    PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(caller.Rip, &base, NULL);
-    if (function != NULL) {
-        PVOID data = NULL;
-        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, caller.Rip, function, &caller, &data, &target, NULL);
-    }
-    CONTEXT context = {0};
-    RtlUnwindEx((void *)(uintptr_t)target, continuation, NULL, NULL, &context, NULL);
-    __builtin_unreachable();
-}
-
 void context_close_prepare(runtime_cpu_state_t *cpu, const runtime_native_entry_t *entry)
 {
     uint64_t sp = (cpu->gpr[4] - 0x48) & ~UINT64_C(0xf);
     uint64_t machine[10] = {(uintptr_t)context_close_frame + 1, 0, 0, 0, 0,
         cpu->pc, cpu->segment[1].selector, cpu->eflags, cpu->gpr[4], cpu->segment[2].selector};
     common_copy_to_guest_required(sp - 8, machine, sizeof(machine));
-    cpu->pc = (uintptr_t)context_close_unwind;
+    cpu->pc = (uintptr_t)context_unwind;
     cpu->gpr[4] = sp - 8;
     cpu->gpr[1] = (uintptr_t)entry;
     cpu->gpr[2] = (uintptr_t)context_close_complete;
@@ -56,8 +39,6 @@ gaddr_t context_close_boundary(bool code64)
 }
 #endif
 
-static PVOID runtime_veh_handle;
-static SRWLOCK runtime_veh_lock = SRWLOCK_INIT;
 
 #if !defined(_WIN64)
 typedef struct native_identity {
@@ -72,17 +53,6 @@ typedef struct native_hidden_output {
 void context_native_hidden(const native_hidden_output_t *output);
 #endif
 
-static runtime_cpu_segment_t platform_segment(uint16_t selector, uint64_t base)
-{
-    uint32_t attributes = 0, limit = 0;
-    if ((selector & ~3u) != 0) {
-        __asm__ volatile("lar %w2,%0\n\tlsl %w2,%1"
-            : "=r"(attributes), "=r"(limit) : "r"(selector) : "cc");
-    }
-    return (runtime_cpu_segment_t){.selector = selector, .base = base,
-        .limit = limit, .flags = attributes};
-}
-
 void runtime_x86_platform(runtime_x86_platform_t *out)
 {
     uint16_t es = 0, cs = 0, ss = 0, ds = 0, fs = 0, gs = 0;
@@ -91,20 +61,20 @@ void runtime_x86_platform(runtime_x86_platform_t *out)
     *out = (runtime_x86_platform_t){0};
 #if defined(_WIN64)
     out->teb64 = (uint64_t)(uintptr_t)NtCurrentTeb();
-    out->code64 = platform_segment(cs, 0);
+    out->code64 = context_segment(cs, 0);
 #else
     native_identity_t native = {0};
     context_native_identity(&native);
     out->teb32 = (uint64_t)(uintptr_t)NtCurrentTeb();
     out->teb64 = native.teb;
-    out->code64 = platform_segment(native.cs, 0);
+    out->code64 = context_segment(native.cs, 0);
 #endif
-    out->segment[0] = platform_segment(es, 0);
-    out->segment[1] = platform_segment(cs, 0);
-    out->segment[2] = platform_segment(ss, 0);
-    out->segment[3] = platform_segment(ds, 0);
-    out->segment[4] = platform_segment(fs, out->teb32);
-    out->segment[5] = platform_segment(gs, out->teb64);
+    out->segment[0] = context_segment(es, 0);
+    out->segment[1] = context_segment(cs, 0);
+    out->segment[2] = context_segment(ss, 0);
+    out->segment[3] = context_segment(ds, 0);
+    out->segment[4] = context_segment(fs, out->teb32);
+    out->segment[5] = context_segment(gs, out->teb64);
 }
 
 #if defined(_WIN64)
@@ -241,7 +211,7 @@ void context_enter_guest(runtime_frame_t *frame, const CONTEXT *guest, const EXC
 static LONG handoff(CONTEXT *context)
 {
     runtime_nx_input_t *input = runtime_input();
-    state_from_context(&input->cpu, context);
+    context_state_capture(&input->cpu, context);
     runtime_thread_t *thread = runtime_current_thread();
     runtime_fields_t *sample = thread != NULL && thread->resume != NULL
         ? &thread->resume->uc->win->sample : &input->sample;
@@ -258,7 +228,7 @@ static LONG handoff(CONTEXT *context)
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
-static LONG CALLBACK runtime_veh(EXCEPTION_POINTERS *info)
+LONG NTAPI context_veh(EXCEPTION_POINTERS *info)
 {
     EXCEPTION_RECORD *record = info->ExceptionRecord;
     CONTEXT *context = info->ContextRecord;
@@ -301,27 +271,12 @@ void runtime_thread_init(void)
     runtime_thread_tls = TlsAlloc();
     if (runtime_thread_tls == TLS_OUT_OF_INDEXES)
         common_failure_fatal(&(common_failure_t){.operation = "TlsAlloc", .status = GetLastError()});
-    runtime_veh_handle = AddVectoredExceptionHandler(1, runtime_veh);
-    if (runtime_veh_handle == NULL)
+    if (!context_veh_register())
         common_failure_fatal(&(common_failure_t){.operation = "AddVectoredExceptionHandler", .status = 0});
+#if !defined(_WIN64)
     context_native_init();
+#endif
 }
-
-void runtime_veh_rehead(void)
-{
-    common_errors_t saved = common_errors_save();
-    AcquireSRWLockExclusive(&runtime_veh_lock);
-    PVOID fresh = AddVectoredExceptionHandler(1, runtime_veh);
-    if (fresh == NULL)
-        common_failure_fatal(&(common_failure_t){.operation = "AddVectoredExceptionHandler", .status = 0});
-    ULONG removed = RemoveVectoredExceptionHandler(runtime_veh_handle);
-    if (removed == 0)
-        common_failure_fatal(&(common_failure_t){.operation = "RemoveVectoredExceptionHandler", .status = removed});
-    runtime_veh_handle = fresh;
-    ReleaseSRWLockExclusive(&runtime_veh_lock);
-    common_errors_restore(saved);
-}
-
 
 void context_capture_finish(CONTEXT *context, const BYTE *state)
 {
@@ -370,7 +325,7 @@ __declspec(noreturn) void context_public_return(CONTEXT *context)
     __asm__ volatile("mov %%cs,%0" : "=m"(output.cs32));
     context_native_hidden(&output);
 #endif
-    state_from_context(&thread->nx_input->cpu, context);
+    context_state_capture(&thread->nx_input->cpu, context);
     context_fields_read(&thread->resume->uc->win->sample);
     restore_host(thread);
 }
@@ -503,110 +458,6 @@ EXCEPTION_DISPOSITION NTAPI context_term_handler(EXCEPTION_RECORD *record, void 
     common_failure_fatal(&(common_failure_t){.operation = "RtlUnwindEx", .status = 0});
 }
 #endif
-
-/* CPU conversion and real-address probes. */
-void context_state_export(const runtime_cpu_state_t *state, CONTEXT *c)
-{
-    common_errors_t saved = common_errors_save();
-#if defined(_WIN64)
-    c->ContextFlags = g_context_flags;
-    context_amd64_export_base(state, c);
-#else
-    c->SegEs = state->segment[0].selector;
-    c->SegCs = state->segment[1].selector;
-    c->SegSs = state->segment[2].selector;
-    c->SegDs = state->segment[3].selector;
-    c->SegFs = state->segment[4].selector;
-    c->SegGs = state->segment[5].selector;
-    /* x86 浮点以 FXSAVE 布局为权威，只带 CONTEXT_EXTENDED_REGISTERS 组（docs/common.md#context-访问）。 */
-    c->ContextFlags = g_context_flags;
-    c->Eip = (DWORD)state->pc;
-    c->EFlags = state->eflags;
-    c->Eax = (DWORD)state->gpr[0];
-    c->Ecx = (DWORD)state->gpr[1];
-    c->Edx = (DWORD)state->gpr[2];
-    c->Ebx = (DWORD)state->gpr[3];
-    c->Esp = (DWORD)state->gpr[4];
-    c->Ebp = (DWORD)state->gpr[5];
-    c->Esi = (DWORD)state->gpr[6];
-    c->Edi = (DWORD)state->gpr[7];
-    memcpy(c->ExtendedRegisters, state->fx, sizeof(state->fx));
-#endif
-    if ((g_context_xstate & XSTATE_MASK_AVX) != 0) {
-        DWORD length = 0;
-        BYTE *avx = LocateXStateFeature(c, XSTATE_AVX, &length);
-        memcpy(avx, state->ymmh, length);
-        if (!SetXStateFeaturesMask(c, g_context_xstate))
-            common_failure_fatal(&(common_failure_t){.operation = "SetXStateFeaturesMask", .status = GetLastError()});
-    }
-    common_errors_restore(saved);
-}
-
-static void state_from_context(runtime_cpu_state_t *state, const CONTEXT *c)
-{
-    common_errors_t saved = common_errors_save();
-    runtime_cpu_state_t s = {0};
-    memcpy(s.segment, state->segment, sizeof(s.segment));
-    runtime_x86_platform_t platform = {0};
-    runtime_x86_platform(&platform);
-    if ((c->ContextFlags & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
-        s.segment[1] = platform_segment(c->SegCs, 0);
-        s.segment[2] = platform_segment(c->SegSs, 0);
-    }
-    if ((c->ContextFlags & CONTEXT_SEGMENTS) == CONTEXT_SEGMENTS) {
-        s.segment[0] = platform_segment(c->SegEs, 0);
-        s.segment[3] = platform_segment(c->SegDs, 0);
-        s.segment[4] = platform_segment(c->SegFs, platform.teb32);
-        s.segment[5] = platform_segment(c->SegGs, platform.teb64);
-    }
-#if !defined(_WIN64)
-    memcpy(s.gpr + 8, state->gpr + 8, 8 * sizeof(s.gpr[0]));
-    memcpy(s.fx + 288, state->fx + 288, 128);
-    memcpy(s.ymmh + 128, state->ymmh + 128, 128);
-#endif
-    const uint16_t control = 0x037f;
-    const uint32_t mxcsr = 0x1f80;
-    memcpy(s.fx, &control, sizeof(control));
-    memcpy(s.fx + 24, &mxcsr, sizeof(mxcsr));
-#if defined(_WIN64)
-    context_amd64_import_base(&s, c);
-#else
-    if ((c->ContextFlags & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
-        s.gpr[0] = c->Eax;
-        s.gpr[1] = c->Ecx;
-        s.gpr[2] = c->Edx;
-        s.gpr[3] = c->Ebx;
-        s.gpr[6] = c->Esi;
-        s.gpr[7] = c->Edi;
-    }
-    if ((c->ContextFlags & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
-        s.pc = c->Eip;
-        s.eflags = c->EFlags;
-        s.gpr[4] = c->Esp;
-        s.gpr[5] = c->Ebp;
-    }
-    if ((c->ContextFlags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS)
-        memcpy(s.fx, c->ExtendedRegisters, 288); /* XMM8-15 are not part of CONTEXT32. */
-#endif
-    if ((g_context_xstate & XSTATE_MASK_AVX) != 0 &&
-        (c->ContextFlags & CONTEXT_XSTATE) == CONTEXT_XSTATE) {
-        DWORD64 mask = 0;
-        if (!GetXStateFeaturesMask((CONTEXT *)c, &mask))
-            common_failure_fatal(&(common_failure_t){.operation = "GetXStateFeaturesMask", .status = GetLastError()});
-        if ((mask & XSTATE_MASK_AVX) != 0) {
-            DWORD length = 0;
-            BYTE *avx = LocateXStateFeature((CONTEXT *)c, XSTATE_AVX, &length);
-#if defined(_WIN64)
-            memcpy(s.ymmh, avx, length);
-#else
-            memcpy(s.ymmh, avx, 128);
-#endif
-        }
-    }
-    *state = s;
-    common_errors_restore(saved);
-}
-
 
 /* Only the helper's integer operands, execution ABI, SP and flags are installed.
  * The requested address is already linear; real platform selectors address it once. */
@@ -846,6 +697,6 @@ void context_cpu_import(uc_engine *uc, const CONTEXT *context)
 {
     runtime_cpu_state_t state = {0};
     uc_win_x86_state_get(uc, &state);
-    state_from_context(&state, context);
+    context_state_capture(&state, context);
     uc_win_x86_state_set(uc, &state);
 }

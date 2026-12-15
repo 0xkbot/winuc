@@ -3,6 +3,7 @@
 #ifndef UC_WIN_CONTEXT_NATIVE_H
 #define UC_WIN_CONTEXT_NATIVE_H
 #include <stdint.h>
+#include "backend/common.h"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
 #include "runtime.h"
@@ -34,7 +35,7 @@ typedef struct native_fields64 {
     int32_t last_status;
 } native_fields64_t;
 typedef struct native_fields32 {
-    uint32_t exception_list, stack_base, stack_limit, deallocation;
+    uint64_t exception_list, stack_base, stack_limit, deallocation;
     uint32_t guaranteed_stack_bytes, last_error;
     int32_t last_status;
 } native_fields32_t;
@@ -86,14 +87,21 @@ const runtime_native_config_t *context_native_configuration(void);
 uint32_t context_native_configure(const runtime_native_config_t *config);
 /* Native ABI; current actual caller, outside VEH/no caller-held backend lock.
  * Maintains the sole native VEH registration under its own leaf lock, preserves
- * both TEB errors, and returns actual Add/Remove success for caller fatal handling. */
-bool context_native_veh_rehead(void);
+ * both TEB errors; rehead terminates on an actual Add/Remove failure after unlocking. */
+bool context_veh_register(void) UC_ABI(context_veh_register);
+LONG NTAPI context_veh(EXCEPTION_POINTERS *exception) UC_ABI(context_veh);
+void runtime_veh_rehead(void) UC_ABI(runtime_veh_rehead);
+#if defined(_WIN64)
+__declspec(noreturn) void context_unwind(const runtime_native_entry_t *entry, void *continuation) UC_ABI(context_unwind);
+#endif
 struct _CONTEXT;
 /* Current caller owns context_size bytes; failure returns the original NTSTATUS.
  * Initialized groups cover installation and thread Get/Set; installation narrows them. */
 uint32_t context_native_context_init(void *storage, struct _CONTEXT **context);
 /* Native ABI, caller-owned system layout and CPU; no Uc access or hardware install.
  * Import merges valid source groups and preserves groups absent from the source. */
-void context_native_state_export(const runtime_cpu_state_t *cpu, struct _CONTEXT *context);
-void context_native_state_import(runtime_cpu_state_t *cpu, const struct _CONTEXT *context);
+void context_state_export(const runtime_cpu_state_t *cpu, struct _CONTEXT *context) UC_ABI(context_state_export);
+void context_state_import(runtime_cpu_state_t *cpu, const struct _CONTEXT *context) UC_ABI(context_state_import);
+void context_state_capture(runtime_cpu_state_t *cpu, const struct _CONTEXT *context) UC_ABI(context_state_capture);
+runtime_cpu_segment_t context_segment(uint16_t selector, uint64_t base) UC_ABI(context_segment);
 #endif

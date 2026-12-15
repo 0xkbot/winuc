@@ -8,11 +8,11 @@
 void system_init(void);
 
 NTSTATUS system_nt_query_system_information(const api_binding_t *b, SYSTEM_INFORMATION_CLASS info_class, PVOID info,
-                                              ULONG length, PULONG returned);
+                                              ULONG length, PULONG returned) UC_ABI(system_nt_query_system_information);
 
 NTSTATUS system_nt_query_system_information_ex(const api_binding_t *b, SYSTEM_INFORMATION_CLASS info_class,
                                                  PVOID input, ULONG input_length, PVOID info, ULONG length,
-                                                 PULONG returned);
+                                                 PULONG returned) UC_ABI(system_nt_query_system_information_ex);
 
 VOID system_get_system_info(const api_binding_t *b, LPSYSTEM_INFO info);
 
@@ -37,10 +37,8 @@ BOOL system_get_logical_processor_information_ex(const api_binding_t *b, LOGICAL
 
 BOOL system_is_processor_feature_present(const api_binding_t *b, DWORD feature);
 
-/* Native AMD64 frames call these through context_native_call32; borrowed internal
- * packet addresses last only until the synchronous call returns. No project locks/VEH. */
-/* Native metadata is system-owned, fixed-width and process-lifetime read-only. */
-typedef struct system_native_metadata { uint64_t minimum_address, maximum_address; uint32_t page_size, allocation_granularity; } system_native_metadata_t;
-extern system_native_metadata_t system_native_metadata;
+#if !defined(_WIN64)
+void system_register_native(void);
+#endif
 
 #endif
