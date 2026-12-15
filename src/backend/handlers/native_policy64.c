@@ -354,14 +354,16 @@ NTSTATUS NTAPI native_policy_query_value64(HANDLE key, PUNICODE_STRING name, ULO
     query_key_t query = (query_key_t)(uintptr_t)g_native_nt.query_key;
     ULONG path_length = 0;
     NTSTATUS status = query(key, 3, NULL, 0, &path_length);
-    if (status != STATUS_TOO_SMALL && status != STATUS_OVERFLOW)
-        common_failure_fatal64(&(common_failure_t){.operation = "NtQueryKey(KeyNameInformation)",
-            .status = (uint32_t)status});
+    if (status != STATUS_TOO_SMALL && status != STATUS_OVERFLOW) {
+        common_native_errors_restore(&saved);
+        return target(key, name, info_class, output, length, returned);
+    }
     BYTE *record = __builtin_alloca((size_t)path_length + sizeof(wchar_t));
     status = query(key, 3, record, path_length, &path_length);
-    if (status < 0)
-        common_failure_fatal64(&(common_failure_t){.operation = "NtQueryKey(KeyNameInformation)",
-            .status = (uint32_t)status});
+    if (status < 0) {
+        common_native_errors_restore(&saved);
+        return target(key, name, info_class, output, length, returned);
+    }
     ULONG path_bytes = *(ULONG *)record;
     record[sizeof(ULONG) + path_bytes] = 0;
     record[sizeof(ULONG) + path_bytes + 1] = 0;

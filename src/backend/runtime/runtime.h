@@ -25,6 +25,7 @@ typedef struct runtime_atomic_value {
  * VEH写code、真实参数数与全部有效参数；env消费为本实例唯一故障描述。 */
 typedef struct runtime_memory_exception {
     uint32_t code, flags, nparams;
+    bool second_chance; /* Fast-fail bypasses first-chance dispatch; ordinary faults leave false. */
     uint64_t address; /* Actual Windows exception address; guest memory delivery substitutes its instruction PC. */
     uint64_t information[15];
 } runtime_memory_exception_t;
@@ -32,11 +33,14 @@ typedef struct runtime_memory_fault {
     runtime_memory_exception_t exception;
     uc_err error; /* 实际异常/页状态的无效内存 hook 分类；失败时有效。 */
 } runtime_memory_fault_t;
-/* 本承载线程当前TCG帧中的真实GUEST访问；失败不消费输出value。 */
-bool runtime_probe_read(uint64_t address, unsigned size, uint64_t *value,
-    runtime_memory_exception_t *exception);
-bool runtime_probe_write(uint64_t address, unsigned size, uint64_t value,
-    runtime_memory_exception_t *exception);
+/* 辅助访问只借本次SP、flags及实际执行ABI；不读写guest FP或NX输入。 */
+typedef struct runtime_probe_cpu {
+    uint64_t sp;
+    uint32_t eflags;
+    bool code64;
+} runtime_probe_cpu_t;
+/* 当前实际helper边界、无项目锁/非VEH；out仅本次调用借用。 */
+void uc_win_x86_probe_cpu(uc_engine *uc, runtime_probe_cpu_t *out);
 void runtime_atomic_cmpxchg_direct(uint64_t address, unsigned size,
     const runtime_atomic_value_t *compare, const runtime_atomic_value_t *value, runtime_atomic_value_t *observed);
 bool runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
@@ -46,10 +50,10 @@ bool runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
 /* ---- emu（Unicorn 内部）调用的 env 入口；后端直接编入 Unicorn，调用方为集成与访存补丁 ---- */
 
 /* 填 TLB：返回页的 QEMU 保护位（PAGE_READ=1 / PAGE_WRITE=2 / PAGE_EXEC=4），0 表示不缓存；
- * *code_page 为该页是否在本实例代码页集合（docs/runtime.md#代码一致性）；*redirect 为该页是否为改道项（KUSER_SHARED_DATA 或本线程 TEB 环境字段页）。 */
-int runtime_tlb_page(struct runtime_instance *win, uint64_t page, bool *code_page, bool *redirect);
+ * *redirect 为该页是否为改道项（KUSER_SHARED_DATA 或本线程 TEB 环境字段页）。 */
+int runtime_tlb_page(uint64_t page, bool *redirect);
 /* 改道项访问：KUSER_SHARED_DATA 页的读取交 time_shared_read（该页只读，写入不经改道项）；本承载线程真实 TEB 的环境字段页中
- * 与 runtime_fields_t 重叠的字节读写 runtime_thread.nx_input->sample，其余读写真实页。 */
+ * 与 runtime_fields_t 重叠的字节读写当前实例的 sample，其余读写真实页。 */
 uint64_t runtime_redirect_read(uint64_t address, unsigned size);
 void runtime_redirect_write(uint64_t address, unsigned size, uint64_t value);
 
@@ -71,22 +75,18 @@ runtime_access_result_t runtime_access_result(uc_engine *uc, uint64_t address,
 void runtime_memory_fault(uc_engine *uc, const runtime_memory_exception_t *exception);
 /* 当前承载线程、已有活动层、无项目锁/VEH；实际高地址访问失败只定义fault，交既有invalid hook与重试边界。
  * read失败时不消费*value；不在此提交实例故障或改变CPU。 */
+#if !defined(_WIN64)
 bool runtime_memory_read(uint64_t address, unsigned size, bool fetch,
     uint64_t *value, runtime_memory_fault_t *fault);
 bool runtime_memory_write(uint64_t address, unsigned size,
     uint64_t value, runtime_memory_fault_t *fault);
+#endif
 /* 架构无关 uc.c 读取执行引擎已有 TCG 区域代次；不保存副本，非导出。 */
 unsigned uc_win_tb_flush_count(uc_engine *uc);
 /* CODE/BLOCK 或提交前 MEM callback 的本次 JIT 返回；flush_count 为调用前 UC 原代次，
  * counted 表达当前未完成指令是否已经经过 count hook。整体 flush 不再查询旧 TB；非导出。 */
 void uc_win_hook_return(uc_engine *uc, uintptr_t jit_return,
                         unsigned flush_count, bool counted);
-
-/* 代码页集合：tlb_protect_code / tlb_unprotect_code 与 notdirty_write 在接管实例上的替代。
- * add 在该页得到第一个翻译块时取整页副本并记当前代次（已在集合内时刷新副本）；remove 在该页翻译块全部失效后释放副本。 */
-void runtime_code_page_add(struct runtime_instance *win, uint64_t page);
-void runtime_code_page_remove(struct runtime_instance *win, uint64_t page);
-bool runtime_code_page_has(struct runtime_instance *win, uint64_t page);
 
 /* 门种类（docs/syscall.md#门种类）：emu 退出点按实际指令写入 runtime_instance_t.syscall_gate，runtime_execute 交 call_prepare_syscall。闭集。 */
 typedef enum runtime_syscall_gate {
@@ -101,16 +101,23 @@ void runtime_syscall_exit(uc_engine *uc, uint64_t next_pc, runtime_syscall_gate_
 /* 本次实际 guest ABI 的原生门返回入口；runtime初始化后可用，非导出。 */
 uint64_t context_syscall_return(bool code64);
 
-/* 集成补丁 insn_start 附加字与 CPUX86State.win_insn_info 的位布局（docs/exception.md#真机重放）。 */
-#define RUNTIME_INSN_DISP_MASK 0xffu /* x64 RIP 相对 disp32 在指令内的偏移；无为 0 */
-#define RUNTIME_INSN_VEX 0x100u      /* 被 VEX 闸门拒绝 */
-
-/* 未被用户 hook 处理的 CPU 异常（cpu_handle_exception 的 INSN_INVALID 与 INTR 两处）。index 为 QEMU 异常号，
- * is_int 为软件中断（int n / int3 / into）；start 为指令起点（TF 单步为已执行指令的下一条）；info 为 RUNTIME_INSN_*。
- * 只写本实例原始信息 runtime_instance_t.cpu_fault 与 RUNTIME_EXIT_EXCEPTION（docs/exception.md#真机重放）；
- * 调用方结束内层执行，由 runtime 重放投递 Windows。x86 int 2eh 写 RUNTIME_EXIT_SYSCALL。
- * 本承载线程、已有活动执行帧、无项目锁、非 VEH。Windows 用户态不会出现的异常号经致命路径终止。 */
-void runtime_cpu_exception(uc_engine *uc, int index, bool is_int, uint64_t start, uint32_t info);
+typedef enum runtime_exception_cause {
+    RUNTIME_EXCEPTION_ARCHITECTURAL,
+    RUNTIME_EXCEPTION_DIVIDE_OVERFLOW,
+    RUNTIME_EXCEPTION_PRIVILEGED,
+    RUNTIME_EXCEPTION_MEMORY,
+} runtime_exception_cause_t;
+typedef struct runtime_exception_facts {
+    uint64_t pc, next_pc;
+    int vector, error_code;
+    bool software_interrupt;
+    runtime_exception_cause_t cause;
+    uint32_t simd_cause;
+} runtime_exception_facts_t;
+/* Hook 未消费的本次 CPU 故障事实；只复制至实例并请求退出，不重执行 guest 指令。
+ * pc 为 fault 起点或已提交 trap PC，next_pc 为软件中断续行。
+ * 当前活动 Uc、无项目锁、非 VEH；x86 INT 2Eh 保留现有平台服务路由。 */
+void runtime_cpu_exception(uc_engine *uc, const runtime_exception_facts_t *facts);
 
 /* ES/CS/SS/DS/FS/GS 顺序；flags 是 x86 描述符高 DWORD 的架构位，base 为展开后的完整基址。
  * 借用本次传输，Unicorn CPU 持有权威段缓存；Windows 输入按实际 selector 与平台描述符转换。 */
@@ -154,15 +161,14 @@ void hardware_cpuid(unsigned leaf, unsigned sub, unsigned regs[4]);
 void runtime_current_cpuid(unsigned leaf, unsigned sub, unsigned regs[4]);
 uint64_t time_tsc(void);
 
-/* 代码一致性（docs/runtime.md#代码一致性）。runtime_code_written：推进进程级代次（本实例仿真写入代码页并失效后、
- * uc_mem_write 完成后）。runtime_code_changed：翻译块查找命中页 page 时调用；该页副本的已核对代次落后于当前代次时
- * 先核对实际页状态及逻辑 X，再与真实页比较；资格和内容相同则更新代次并返回 false，否则返回 true，调用方失效该页全部翻译块。
- * page 在本实例代码页集合内（该页有翻译块）。只由使用该实例的承载线程调用。 */
-void runtime_code_written(void);
-bool runtime_code_changed(struct runtime_instance *win, uint64_t page);
+/* TB 的实际译码字节与每页执行资格；调用方保有该 TB，source 借用其 JIT 存储。
+ * 当前承载线程、无项目锁、非 VEH。不触碰范围外页面；false 交正常重取指路径消费。 */
+bool runtime_code_matches(uint64_t pc,
+    const uint8_t *source, size_t size);
 
-/* 接管实例上原 uc_mem_read / uc_mem_write / uc_vmem_read / uc_vmem_write（docs/region.md#定制内存接口）：
- * 以 ReadProcessMemory / WriteProcessMemory 作用于本进程真实内存，写入完成后推进代码代次。
+/* 接管实例上原 uc_mem_read / uc_mem_write / uc_vmem_read / uc_vmem_write（docs/region.md#接管内存接口）：
+ * 按实际 Windows 区段读写本进程；必要的临时改权由本次复制帧 finally 撤销，只读映射使用系统 COW。
+ * 恢复可执行保护时保持 CFG 目标；普通 API 参数访问不使用本接口，不发布字节代次通知。
  * prot 为 0 表示 uc_mem_*；否则为 uc_vmem_* 的 prot，按样本视图核对（X 取 region，R / W 取 Windows 当前保护），
  * 不满足返回原接口的权限错误。实际未完成返回 UC_ERR_READ_UNMAPPED / UC_ERR_WRITE_UNMAPPED。保护两个当前错误值。 */
 uc_err runtime_mem_access(uc_engine *uc, uint64_t address, uint32_t prot, void *bytes, size_t size, bool write);
@@ -182,6 +188,8 @@ void runtime_threads_suspend(uc_engine *uc);
 void runtime_threads_resume(struct runtime_instance *win);
 /* 原引擎 reset 后初始化接管 CPU 一次，不调用公开寄存器入口。 */
 void runtime_cpu_init(uc_engine *uc);
+/* Current caller, no backend lock/VEH. Non-OK retains the instance and its live frames. */
+uc_err runtime_close(uc_engine *uc);
 void runtime_instance_free(struct runtime_instance *win);
 /* 原内存接口的真实地址实现；内部函数，不额外导出。 */
 uc_err runtime_mem_map(uc_engine *uc, uint64_t address, uint64_t size, uint32_t perms);

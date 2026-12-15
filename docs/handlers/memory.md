@@ -21,13 +21,12 @@ flowchart LR
 
 | API 组 | 实际效果的消费方式 |
 |---|---|
-| VirtualAlloc(Ex) / NtAllocateVirtualMemory(Ex) | 按 [CFG 有效调用目标](#cfg-有效调用目标) 以 X 系保护真实分配后撤 X，成功后登记原 guest X；NT 使用系统回写范围，Win32 使用返回地址、请求及必要查询 |
+| VirtualAlloc(Ex) / NtAllocateVirtualMemory(Ex) | 按原保护真实分配，仅原请求含 X 的提交成功后撤 X，成功后登记原 guest X；NT 使用系统回写范围，Win32 使用返回地址、请求及必要查询 |
 | VirtualProtect(Ex) / NtProtectVirtualMemory | 需要我方 NX 干预时先以原请求调用、再撤 X（见 [CFG 有效调用目标](#cfg-有效调用目标)），`host_x` 块及其余请求保留原请求；返回前收束我方旧保护差异，既有块经 region_protect 更新，不在 region 内且结果带 X 的页经 [memory_track_code](../region.md#接口与块结构) 登记 |
 | VirtualFree(Ex) / NtFreeVirtualMemory | release 成功后按实际范围撤销 region；decommit 成功后只推进全局失效，不计算范围或改写逻辑 X |
-| 堆 API | 不注册 HOOK，不登记堆对象或堆返回范围；堆页只经上列改权或本进程写入（[memory_track_code](../region.md#接口与块结构)）登记。堆内部的 decommit 不经 HOOK，已登记页之后的取指与访问按 Windows 实际页状态处理（未提交即按[页面语义](../region.md#页面语义)投递 AV） |
+| 堆 API | 不注册 HOOK，不登记堆对象或堆返回范围；堆页只经上列改权（[memory_track_code](../region.md#接口与块结构)）登记。堆内部的 decommit 不经 HOOK，已登记页之后的取指与访问按 Windows 实际页状态处理（未提交即按[页面语义](../region.md#页面语义)投递 AV） |
 | MapViewOfFile* / NtMapViewOfSection(Ex) / 解除映射 | 普通映射按干预边界处理保护实参；SEC_IMAGE 只对需要我方接管的实际映像页去 X，返回前提交 region；解除映射按实际范围清理 |
 | VirtualQuery(Ex) / NtQueryVirtualMemory | 只改基本信息的可见 Protect / AllocationProtect，按这两个最终值及 region 归属截断 RegionSize，见[基本查询](#基本查询) |
-| WriteProcessMemory / NtWriteVirtualMemory | 目标为本进程时，有效完成前缀覆盖的当前可执行且不在 region 内的页经 memory_track_code 登记；其它进程交 Windows。翻译结果与新字节的一致性由[代码一致性](../runtime.md#代码一致性)负责 |
 
 本次 HOOK 使用真实形参与局部值保存所需的原请求、原 X 和返回值；各组的提交时序见下文。
 
@@ -42,7 +41,7 @@ flowchart LR
 
 ## 接管入口
 
-WoW64 的原生 AMD64 NT 内存入口使用同原型 C64 handler。在其真实64位帧中调用原 NT 目标，必要的 NX 保护改写、region 发布、查询视图与写入完成量处理通过 `context_native_call32` 同步调用本模块的共享策略。参数按各自 ABI 解释，不能用 x86 NT 入口代替原生调用。
+WoW64 的原生 AMD64 NT 内存入口使用同原型 C64 handler。在其真实64位帧中调用原 NT 目标，必要的 NX 保护改写、region 发布与查询视图通过 `context_native_call32` 同步调用本模块的共享策略。参数按各自 ABI 解释，不能用 x86 NT 入口代替原生调用。
 
 PE32 memory 模块拥有原生 NT 绑定数组，初始化时登记给 api。C64 只借用固定宽度描述 `{ uint32_t binding_address, target_address; }`：前者供本次 C32 策略定位绑定，后者指向同一绑定的原子64位 target 字段，由 C64 acquire 读取；不复制目标值或按 C64 布局读取 PE32 结构体。绑定与描述均在 guest 执行前建立，进程期有效。调用期间的原地址、长度、旧保护与结果只存于真实 handler 调用栈，不建立跨调用的完成记录。
 
@@ -117,10 +116,6 @@ BOOL memory_unmap_view_of_file2(const api_binding_t *b, HANDLE process, PVOID ad
 NTSTATUS memory_nt_unmap_view_of_section(const api_binding_t *b, HANDLE process, PVOID address);
 NTSTATUS memory_nt_unmap_view_of_section_ex(const api_binding_t *b, HANDLE process, PVOID address, ULONG flags);
 /* 写入 */
-BOOL memory_write_process_memory(const api_binding_t *b, HANDLE process, LPVOID address, LPCVOID buffer,
-                                 SIZE_T size, SIZE_T *transferred);
-NTSTATUS memory_nt_write_virtual_memory(const api_binding_t *b, HANDLE process, PVOID address, PVOID buffer,
-                                        SIZE_T size, PSIZE_T transferred);
 ```
 
 ### 本进程判定与内部调用
@@ -138,15 +133,13 @@ NTSTATUS memory_nt_write_virtual_memory(const api_binding_t *b, HANDLE process, 
 | 条件 | 原调用的保护实参 | 成功后 |
 |---|---|---|
 | type 不含 `MEM_COMMIT` 与 `MEM_RESERVE`（`MEM_RESET` 等） | 原请求 | 无提交 |
-| 基础保护为 `PAGE_NOACCESS` 或带 `PAGE_GUARD` | 原请求 | 实际范围按下行规则登记 region，不撤 X |
-| 只含 `MEM_RESERVE` | 原请求 | 同上 |
-| 含 `MEM_COMMIT`，其余保护 | `memory_guest_protection(protect, true)`（X 系，保留 `PAGE_TARGETS_*` 等其它标志） | 对实际范围以 `memory_host_protection` 结果撤 X，再登记 region |
+| 只含 `MEM_RESERVE` | 原请求 | 登记实际范围与原 X，不撤 X |
+| 含 `MEM_COMMIT`，原保护不含 X | 原请求 | 登记实际范围，不改保护或 CFG |
+| 含 `MEM_COMMIT`，原保护含 X | 原请求，包括 CFG 标志 | 成功后仅撤 X，再登记实际范围 |
 
 登记 region 时，实际范围中尚未登记的页调用 `region_add(范围, memory_has_x(protect))`；已在 region 内的页（此前保留后提交）调用 `region_protect(范围, memory_has_x(protect))`，只更新当前 X。原调用失败时，将原返回值交给样本，不提交变更。
 
-保留时按原请求、提交时再以 X 系保护建立的页，是 CFG 有效调用目标。本机 x64 与 WoW64 x86 `/guard:cf` 宿主上，“RW 保留、RW 提交、改 RX”后经 EnumSystemCodePagesW 回调进入该页产生执行 AV 并由我方 NX 接管；对照的宿主自行 RW 分配、从未带 X 的页以同一方式进入时进程以 `0xC0000409` fast-fail。
-
-分配撤 X 时，在本次提交后经 [call_log_result](../trace.md#干预行为记录) 打印请求保护、实际建立的 X 系保护、撤 X 后的保护与返回值，例如 `VirtualAlloc 保护改写：请求=0x4，建立=0x40，实际=0x4，返回=0x1c9c06d0000`；Nt 入口的返回值为 NTSTATUS。
+分配撤 X 时，在本次提交后经 [call_log_result](../trace.md#干预行为记录) 打印原请求保护、撤 X 后的实际保护与返回值，例如 `VirtualAlloc 保护改写：请求=0x40，实际=0x4，返回=0x1c9c06d0000`；Nt 入口的返回值为 NTSTATUS。
 
 ### 改权
 
@@ -161,7 +154,7 @@ NTSTATUS memory_nt_write_virtual_memory(const api_binding_t *b, HANDLE process, 
 
 撤 X 或修正旧保护时，在本次提交后经 [call_log_result](../trace.md#干预行为记录) 打印本次请求保护、最终宿主保护、样本可见旧保护与返回值，例如 `VirtualProtect 保护改写：请求=0x40，实际=0x04，可见旧保护=0x20，返回=1`；Nt 入口的返回值为 NTSTATUS。本次调用既未撤 X、也未修正旧保护输出时，不打印干预行，结果仍由参数日志的结果行记录。
 
-`memory_track_code` 的 bool 结果只表示本次真实撤 X，Protect 完成点按实际结果合并 `removed`。仅登记 `MEM_IMAGE` 并保留宿主 X 时，不按撤 X 打印保护改写；旧保护确有修正时仍沿原规则报告。写入完成点忽略该返回值，保留原登记行为。
+`memory_track_code` 的 bool 结果只表示本次真实撤 X，Protect 完成点按实际结果合并 `removed`。仅登记 `MEM_IMAGE` 并保留宿主 X 时，不按撤 X 打印保护改写；旧保护确有修正时仍沿原规则报告。
 
 ### 释放
 
@@ -172,6 +165,17 @@ NTSTATUS memory_nt_write_virtual_memory(const api_binding_t *b, HANDLE process, 
 | Win32 `MEM_DECOMMIT` | 后端不计算；Windows 按原请求处理 | `region_decommit()`，仅全局失效 |
 | Nt，FreeType 含 `MEM_RELEASE` | 系统回写范围 | `region_remove` |
 | Nt，FreeType 含 `MEM_DECOMMIT` | 后端不读取回写范围 | `region_decommit()`，仅全局失效 |
+
+原生 AMD64 `NtFreeVirtualMemory` 同样消费成功后的系统回写范围，不在调用前查询整个 reservation。原 NT 调用在真实 AMD64 帧中返回 `STATUS_SUCCESS` 后，以下 C32 策略入口同步消费本次输出槽；两槽分别按 AMD64 指针和 `SIZE_T` 的 8 字节宽度读取，不按承载程序位数收窄：
+
+```c
+/* memory_int.h：C32 ABI，仅原 NT 成功后调用；无项目锁、非 VEH。
+ * 槽地址仅借用至返回；MEM_RELEASE 经 common_copy_from_guest_required 读取实际基址和大小，
+ * 必需读取实际失败沿 common 的 memory_copy 致命边界处理；MEM_DECOMMIT 不读取输出槽。 */
+void memory_native_free_committed(uint64_t address_slot, uint64_t size_slot, uint32_t type);
+```
+
+成功 release 将实际回写范围交给脚本归属清理与 region；decommit 仅推进版本。原调用失败或异常时不读取输出、不提交元数据，原结果或异常沿 Windows 调用帧处理，不回滚或补造完成范围。两个 in/out 参数返回实际释放基址和大小的系统语义见 [NtFreeVirtualMemory](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntfreevirtualmemory)。
 
 调用失败时，HOOK 不补造完成范围，也不提交变更。真实 `MEM_RELEASE` 成功时，同时移除被释放范围的[脚本 reservation 归属](../region.md#脚本分配归属)，防止所属实例关闭时重复释放；decommit 保留该归属。Windows 原调用及其结果不变。
 
@@ -184,7 +188,7 @@ VirtualQuery(Ex) 返回非零，或 NtQueryVirtualMemory 以 `MemoryBasicInforma
 | region 内 | `memory_guest_protection(原始 Protect, current_x)` | `memory_guest_protection(memory_host_protection(原始 AllocationProtect), allocation_x)` |
 | region 外 | 原始 Protect | 原始 AllocationProtect |
 
-本次输出以首页的归属和可见保护值为准。遇到 region 归属或上述任一最终可见值不同的首个页时，HOOK 把 RegionSize 截断至该页起点。非页对齐的 region 边界推进至下一采样页，不作字节截断。AllocationProtect 在 CFG 两步时先去掉我方分配保护的 X，再按登记 X 还原。其它信息类原样返回，查询修正不打印干预行。
+本次输出以首页的归属和可见保护值为准。遇到 region 归属或上述任一最终可见值不同的首个页时，HOOK 把 RegionSize 截断至该页起点。非页对齐的 region 边界推进至下一采样页，不作字节截断。AllocationProtect 按登记 X 收束我方撤 X 的查询视图，不改写非 X 原请求的系统结果。其它信息类原样返回，查询修正不打印干预行。
 
 分区依据来自当前状态契约：`memory_add_mapped` 按映像各原生保护区段登记，因此相邻段的 `allocation_x` 可以不同；之后跨段 Protect 只统一 `current_x`、保留 `allocation_x`。当同一个原生查询输出覆盖这些段时，仅比较 `current_x` 无法保证最终 AllocationProtect 相同。Wine 11.0 x64 / 新 WoW64 x86 的 `version.dll` SEC_IMAGE 视图中，头部与首个代码页的原始 Protect 分别为 `0x2` / `0x20`，原生 AllocationProtect 均为 `0x80`；对前 `0x2000` 字节请求 PAGE_READWRITE 后，原生首页查询合并为 `0x2000`，Protect 为 `0x8`。按本模块登记的 `allocation_x` 还原后，两段可见 AllocationProtect 分别为 `0x8` / `0x80`，因此首页查询须在 `0x1000` 边界截断；当前 Protect 保留本次 Windows 返回值。
 
@@ -215,11 +219,11 @@ flowchart LR
 
 目标为本进程时，HOOK 在调用前以与 Win32 release 相同的方式（`common_query_memory` 累加 AllocationBase 相同的连续区段）取得视图范围，并保存在局部变量中；地址不在任何分配内时，范围为空。原调用成功后，HOOK 对该范围调用 `region_remove`。`MEM_PRESERVE_PLACEHOLDER` 使视图变回占位符时，也撤销对应 region。调用失败时不提交变更。
 
-### 写入
+### 写入与行为日志
 
-目标为本进程时，HOOK 总是把预置为 `SIZE_MAX` 的局部变量作为原调用的完成量输出。原函数写入完成量时（调用成功，或复制部分完成后失败），HOOK 将该值复制到样本的非 NULL 输出位置；原函数在复制前失败且未写入完成量时，样本输出位置保持不变。这与 Windows 一致：本机实验中，向地址 0x10 写入失败时，WriteProcessMemory 不写完成量。复制发生在原函数返回后、本 HOOK 返回前。
+样本显式调用 WriteProcessMemory / NtWriteVirtualMemory 按真实入口、原参数交 Windows，包括原非 NULL 完成量指针与 NULL。普通 API 参数与返回日志沿 dispatch 的实际导出名、SDK 签名和真实返回记录保留；NtWriteVirtualMemory 的准确 NT 原型由签名输入声明。后端不替换完成量输出，不补写样本输出，不为跟踪而读取完成量，也不补救 Windows 自身的错误、异常或保护变化。
 
-原调用返回后，无论成败，HOOK 按实际完成量对 [请求地址所在页起点, 请求地址+完成量 向上取整到页) 调用 [memory_track_code](../region.md#接口与块结构)，它只登记其中当前带 X 且不在 region 内的页（`MEM_IMAGE` 页置 `host_x` 保留宿主 X，其余页撤 X）。完成量为 0 时无提交。翻译结果与新字节的一致性由 [代码一致性](../runtime.md#代码一致性) 负责。写入不改写实参的可见语义，不打印干预行。
+写入行为不改变执行归属。归属由样本装载、分配/映射、改为 X 及 UC 对应接口决定；已受管代码的修改由 [代码一致性](../runtime.md#代码一致性)消费实际字节，不需要写 API 通知。不在 region 的普通模块或宿主 X 页，不因样本发起写请求而自动变成 guest；需要按 guest 执行时由脚本的 UC 改权接口或样本实际 Protect(X) 明确登记。Windows 内部写入不据此解释为样本显式 API 行为。
 
 ## 保护转换
 
@@ -228,7 +232,7 @@ flowchart LR
 DWORD memory_host_protection(DWORD p);
 DWORD memory_guest_protection(DWORD p, bool x);
 bool memory_has_x(DWORD p);
-/* 我方撤 X：经 g_nt.protect_virtual_memory 以当前进程伪句柄 (HANDLE)-1 把本进程 [p, p+n) 设为 protection；不经 guest hook、
+/* 我方撤 X：经 common_protect_guest 使用唯一 g_native_nt.protect 及当前进程伪句柄把本进程 [p, p+n) 设为 protection；不经 guest hook、
  * 不改变两个当前错误值。失败记录 operation=NtProtectVirtualMemory 与实际状态后终止。memory、region、env 定制内存接口共用。 */
 void memory_protect_host(gaddr_t p, uint64_t n, DWORD protection);
 ```
@@ -240,7 +244,7 @@ void memory_protect_host(gaddr_t p, uint64_t n, DWORD protection);
 | EXECUTE_READWRITE | READWRITE |
 | EXECUTE_WRITECOPY | WRITECOPY |
 
-`memory_host_protection` 保留其它标志，`memory_guest_protection` 按影子 X 还原查询视图。CFG 两步的第一步所用 X 系保护为 `memory_guest_protection(p, true)`，不另设转换函数。PAGE_* 基础保护互斥。guest `EXECUTE` 映射为宿主 `PAGE_READONLY`：x64/x86 没有 execute-only 位，Windows 的 `PAGE_EXECUTE` 实际可读不可写；READONLY 既撤 X 供我方 NX 接管，又保持翻译器取指和原生读取可用。`PAGE_NOACCESS` 会让载体自身无法读取该页，不采用。此处只描述我方 NX 干预；样本自身设置的 guard、不可访问保护及其异常属于 Windows 行为，不因 region 存在或 X 为 true 就认领为我方 NX，也不为接管而改写或修补这些行为。
+`memory_host_protection` 撤 X 时清除仅适用于可执行阶段的 `PAGE_TARGETS_INVALID` / `PAGE_TARGETS_NO_UPDATE` 位，保留其余修饰标志；`memory_guest_protection` 只按影子 X 还原查询视图，不用于提前升级非 X 请求。PAGE_* 基础保护互斥。guest `EXECUTE` 映射为宿主 `PAGE_READONLY`：x64/x86 没有 execute-only 位，Windows 的 `PAGE_EXECUTE` 实际可读不可写；READONLY 既撤 X 供我方 NX 接管，又保持翻译器取指和原生读取可用。`PAGE_NOACCESS` 会让载体自身无法读取该页，不采用。此处只描述我方 NX 干预；样本自身设置的 guard、不可访问保护及其异常属于 Windows 行为，不因 region 存在或 X 为 true 就认领为我方 NX，也不为接管而改写或修补这些行为。
 
 ## 我方权限干预的收束
 
@@ -286,18 +290,14 @@ sequenceDiagram
 
 ### CFG 有效调用目标
 
-Windows 11 26300 x64 / WoW64 的 CFG 页面行为约束：间接调用进入从未以可执行保护建立的页时，Windows 按 CFG 位图 fast-fail，不产生执行 AV；页面先按可执行保护建立再撤 X 时，间接调用能够到达执行 AV，由我方 NX 接管。`PAGE_TARGETS_INVALID` 请求继续保留无效目标语义。
-
-因此，我方不会直接使用去 X 的实参完成原调用，而是先让 Windows 按带 X 的保护建立该页，再撤 X：
+只有原请求为 X 时，后端先让 Windows 按原参数建立或更新执行权限及 CFG，再撤掉我方 X。非 X 请求保持原实参和原返回结果，不为未来可能执行提前建立有效目标。[Windows 保护常量](https://learn.microsoft.com/en-us/windows/win32/memory/memory-protection-constants)规定普通 VirtualProtect 转为 X 默认将目标设为有效，`PAGE_TARGETS_NO_UPDATE` 保留既有 CFG 信息；`PAGE_TARGETS_INVALID` 与 `PAGE_TARGETS_NO_UPDATE` 只适用于各自的可执行阶段。
 
 | 入口 | 动作 |
 |---|---|
-| 分配（VirtualAlloc(Ex) / NtAllocateVirtualMemory(Ex)） | 请求保护为 R/RW 系或 X 系时，以对应 X 系保护（保留样本的 `PAGE_TARGETS_*` 标志）真实分配，成功后在返回样本前对实际范围以去 X 保护调用 Protect；样本只请求 RW 也如此，其后改为可执行时有效调用目标已经建立。guard、不可访问保护保持原请求 |
-| 改保护（VirtualProtect(Ex) / NtProtectVirtualMemory） | 样本请求 X 时，以原请求保护真实调用，再以去 X 保护调用；样本可见的旧保护取第一次调用的输出并按既有规则修正 |
-| 普通映射 | 请求保护含 X 时同上，先按原请求映射再撤 X |
+| 分配（VirtualAlloc(Ex) / NtAllocateVirtualMemory(Ex)） | 原保护完整交 Windows；仅原请求含 X 且提交成功后撤 X。非 X 请求不额外改变保护或 CFG |
+| 改保护（VirtualProtect(Ex) / NtProtectVirtualMemory） | 原请求完整交 Windows；原请求含 X 且需要接管时成功后撤 X，保留系统已建立的 CFG；旧保护取第一次调用输出并按既有规则修正 |
+| 普通映射、脚本 map | 原请求含 X 时按原请求建立后撤 X；非 X 保持原请求 |
 
-两次真实调用之间页面带 X 的窗口只出现在本次 HOOK 之内：样本对新分配或改保护的页总在该调用返回后才执行，窗口期内不存在样本代码的原生执行，不漏接管，不挂起其它线程。第一次调用失败按原返回值交样本；第一次成功、撤 X 失败属于我方 NX 干预实际失败，按[致命终止](../common.md#致命终止)处理。
-
-样本经 VirtualQuery 等查询入口只看到 guest 视图，带 X 的中间状态不可见；CFG 位图中经 HOOK 分配的 R/W 页为有效调用目标，与真实 Windows 不同。
+撤 X 使用不含执行阶段 CFG 高位的非 X 保护，不再次标记有效目标。原请求的 INVALID、NO_UPDATE 及显式有效目标由 Windows 决定；后端不保存或重建 CFG 位图。第一次真实调用失败按原结果返回；成功后的我方撤 X 失败沿 common 致命路径处理。两次调用之间的 X 窗口属于本次操作，跨线程访问由样本按 Windows 对象前提同步。
 
 x64 CFG 宿主中的 Unicorn 执行循环使用不经 CRT 的跳转实现，机制见 [x64 跳转缓冲区](../runtime.md#x64-跳转缓冲区)。

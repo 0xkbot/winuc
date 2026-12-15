@@ -110,8 +110,7 @@ static void nt_init(void)
     g_nt.continue_context = nt_stub(page, 2, ntdll, "NtContinue");
     g_nt.raise_exception = nt_stub(page, 3, ntdll, "NtRaiseException");
     g_nt.compare_objects = nt_stub(page, 4, ntdll, "NtCompareObjects");
-    g_nt.protect_virtual_memory = nt_stub(page, 5, ntdll, "NtProtectVirtualMemory");
-    g_nt.write_file = nt_stub(page, 6, ntdll, "NtWriteFile");
+    g_nt.write_file = nt_stub(page, 5, ntdll, "NtWriteFile");
     DWORD old = 0;
     if (!VirtualProtect(page, g_page_size, PAGE_EXECUTE_READ, &old))
         __fastfail(FAST_FAIL_FATAL_APP_EXIT);
@@ -236,10 +235,10 @@ static void native_nt_init(void)
     if (page == NULL)
         __fastfail(FAST_FAIL_FATAL_APP_EXIT);
     static const char *const names[] = {"NtQueryVirtualMemory", "NtAllocateVirtualMemory",
-        "NtFreeVirtualMemory", "NtProtectVirtualMemory", "NtReadVirtualMemory", "NtWriteVirtualMemory",
+        "NtFreeVirtualMemory", "NtProtectVirtualMemory", "NtReadVirtualMemory",
         "NtFlushInstructionCache", "NtCompareObjects", "NtWriteFile", "NtTerminateProcess", "NtQueryKey"};
     gaddr_t *slots[] = {&g_native_nt.query, &g_native_nt.allocate, &g_native_nt.release,
-        &g_native_nt.protect, &g_native_nt.read, &g_native_nt.write, &g_native_nt.flush,
+        &g_native_nt.protect, &g_native_nt.read, &g_native_nt.flush,
         &g_native_nt.compare_objects, &g_native_nt.write_file, &g_native_nt.terminate_process,
         &g_native_nt.query_key};
     for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -321,77 +320,23 @@ NTSTATUS common_read_guest(gaddr_t address, void *bytes, size_t size, size_t *do
     return status;
 }
 
+bool common_write_guest(gaddr_t address, const void *bytes, size_t size, common_write_fault_t *fault)
+{
 #if !defined(_WIN64)
-/* Wine11 kernelbase!WriteProcessMemory使用的NtProtectVirtualMemory修饰位，SDK未公开该名称。 */
-enum { NATIVE_PAGE_ENCLAVE_NO_CHANGE = 0x20000000u };
-
-/* 完整地址的WPM转换。查询决定执行页所需的权限转换，不先尝试失败再改变行为。 */
-static NTSTATUS native_write_guest(gaddr_t address, const void *bytes, size_t size, uint64_t *done)
-{
-    MEMORY_BASIC_INFORMATION64 info = {0};
-    NTSTATUS status = common_query_guest(address, &info);
-    if (status != 0)
-        return status;
-    DWORD protection = info.Protect & ~(PAGE_GUARD | PAGE_NOCACHE);
-    bool temporary = protection == PAGE_EXECUTE || protection == PAGE_EXECUTE_READ;
-    gaddr_t base = address & ~(gaddr_t)(g_page_size - 1);
-    uint64_t length = (address - base + size + g_page_size - 1) & ~(uint64_t)(g_page_size - 1);
-    ULONG previous = 0;
-    if (temporary) {
-        uint64_t available = info.BaseAddress + info.RegionSize - base;
-        if (length > available)
-            length = available;
-        ULONG writable = (info.Type == MEM_PRIVATE ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_WRITECOPY) |
-            PAGE_TARGETS_NO_UPDATE | NATIVE_PAGE_ENCLAVE_NO_CHANGE;
-        status = common_protect_guest(&base, &length, writable, &previous);
-        if (status != 0)
-            return status;
+    if (address > UINT32_MAX || size > UINT32_MAX - address + 1) {
+        const uint64_t arguments[17] = {address, (uintptr_t)bytes, size, (uintptr_t)fault};
+        return (uint8_t)common_native_call64((uintptr_t)common_write_guest_native, arguments) != 0;
     }
-    const uint64_t arguments[17] = {UINT64_MAX, address, (uintptr_t)bytes, size, (uintptr_t)done};
-    status = (NTSTATUS)common_native_call64(g_native_nt.write, arguments);
-    if (status == 0) {
-        const uint64_t flush[17] = {UINT64_MAX, address, size};
-        common_native_call64(g_native_nt.flush, flush);
-    }
-    if (temporary) {
-        ULONG ignored = 0;
-        NTSTATUS restored = common_protect_guest(&base, &length,
-            previous | PAGE_TARGETS_NO_UPDATE | NATIVE_PAGE_ENCLAVE_NO_CHANGE, &ignored);
-        if (restored != 0)
-            common_failure_fatal(&(common_failure_t){.operation = "NtProtectVirtualMemory",
-                .status = (uint32_t)restored, .reason = "write_process_memory_restore",
-                .present = COMMON_FAILURE_ADDRESS | COMMON_FAILURE_SIZE,
-                .address = base, .size = length});
-    }
-    return status;
-}
 #endif
-
-NTSTATUS common_write_guest(gaddr_t address, const void *bytes, size_t size, size_t *done)
-{
     common_errors_t saved = common_errors_save();
-    uint64_t completed = 0;
-    NTSTATUS status = 0;
-#if defined(_WIN64)
-    {
-        SIZE_T copied = 0;
-        BOOL success = WriteProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)address, bytes, size, &copied);
-        completed = copied;
-        status = success ? 0 : common_errors_save().last_status;
+    bool success = true;
+    __try {
+        memcpy((void *)(uintptr_t)address, bytes, size);
+    } __except (common_write_filter(GetExceptionInformation(), fault)) {
+        success = false;
     }
-#else
-    if (address <= UINT32_MAX && size <= UINT32_MAX - address + 1) {
-        SIZE_T copied = 0;
-        BOOL success = WriteProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)address, bytes, size, &copied);
-        completed = copied;
-        status = success ? 0 : common_errors_save().last_status;
-    } else {
-        status = native_write_guest(address, bytes, size, &completed);
-    }
-#endif
-    *done = (size_t)completed;
     common_errors_restore(saved);
-    return status;
+    return success;
 }
 
 bool common_observe_read_guest(void *destination, uint64_t source, size_t size)
@@ -429,12 +374,11 @@ void common_copy_from_guest_required(void *destination, gaddr_t source, size_t s
 
 void common_copy_to_guest_required(gaddr_t destination, const void *source, size_t size)
 {
-    size_t done = 0;
-    NTSTATUS status = common_write_guest(destination, source, size, &done);
-    if (status != 0 || done != size)
-        common_failure_fatal(&(common_failure_t){.operation = "memory_copy", .status = (uint32_t)status,
-            .present = COMMON_FAILURE_ADDRESS | COMMON_FAILURE_SIZE | COMMON_FAILURE_TRANSFERRED,
-            .address = destination, .size = size, .transferred = done});
+    common_write_fault_t fault = {0};
+    if (!common_write_guest(destination, source, size, &fault))
+        common_failure_fatal(&(common_failure_t){.operation = "memory_copy", .status = (uint32_t)fault.status,
+            .present = COMMON_FAILURE_ADDRESS | COMMON_FAILURE_SIZE,
+            .address = fault.address, .size = size});
 }
 
 /* ---------------------------------------------------------------- CONTEXT 布局 */

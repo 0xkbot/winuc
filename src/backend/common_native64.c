@@ -2,6 +2,27 @@
 #include "common.h"
 #include "common_int.h"
 #include "backend/runtime/context_native.h"
+#include <intrin.h>
+
+/* 独立调用保留真实拷贝帧，SEH在调用方处理实际访存异常，不依赖PE32 CRT。 */
+__declspec(noinline) static void native_copy(void *destination, const void *source, size_t size)
+{
+    __movsb(destination, source, size);
+}
+
+bool common_write_guest_native(gaddr_t address, gaddr_t source, uint64_t size, common_write_fault_t *fault)
+{
+    common_native_errors_t saved = {0};
+    common_native_errors_save(&saved);
+    bool success = true;
+    __try {
+        native_copy((void *)(uintptr_t)address, (const void *)(uintptr_t)source, (size_t)size);
+    } __except (common_write_filter(GetExceptionInformation(), fault)) {
+        success = false;
+    }
+    common_native_errors_restore(&saved);
+    return success;
+}
 
 static BYTE *native_teb32(BYTE *teb64)
 {

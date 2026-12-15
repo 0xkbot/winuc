@@ -27,16 +27,6 @@ static void syscall_read(void *destination, gaddr_t address, size_t size)
             .address = address, .size = size, .transferred = done});
 }
 
-static void syscall_write(gaddr_t address, const void *source, size_t size)
-{
-    size_t done = 0;
-    NTSTATUS status = common_write_guest(address, source, size, &done);
-    if (status != 0 || done != size)
-        common_failure_fatal(&(common_failure_t){.operation = "syscall_write", .status = (uint32_t)status,
-            .present = COMMON_FAILURE_ADDRESS | COMMON_FAILURE_SIZE | COMMON_FAILURE_TRANSFERRED,
-            .address = address, .size = size, .transferred = done});
-}
-
 static void syscall_table_init(bool code64)
 {
     gaddr_t base = common_ntdll(code64);
@@ -143,7 +133,7 @@ gaddr_t syscall_adapt(runtime_cpu_state_t *context, gaddr_t continuation, runtim
         machine[2] = context->eflags & ~(uint64_t)EFLAGS_RF;
         machine[3] = sp;
         machine[4] = context->segment[2].selector;
-        syscall_write(s - 8, frame, sizeof(frame));
+        common_copy_to_guest_required(s - 8, frame, sizeof(frame));
         if (entry == NULL) {
             context->pc = return_address;
             context->gpr[4] = s;
@@ -162,7 +152,7 @@ gaddr_t syscall_adapt(runtime_cpu_state_t *context, gaddr_t continuation, runtim
     case RUNTIME_GATE_SYSCALL: __builtin_unreachable();
     }
     uint32_t tail[2] = {context->eflags & ~EFLAGS_RF, (uint32_t)continuation};
-    syscall_write(f, tail, sizeof(tail));
+    common_copy_to_guest_required(f, tail, sizeof(tail));
     if (entry == NULL) {
         context->pc = return_address;
         context->gpr[4] = f;
@@ -176,7 +166,7 @@ gaddr_t syscall_adapt(runtime_cpu_state_t *context, gaddr_t continuation, runtim
     if (n != 0)
         syscall_read(call + 4, source, n);
     context->gpr[4] = (uint32_t)(f - n - 4);
-    syscall_write(context->gpr[4], call, 4 + n);
+    common_copy_to_guest_required(context->gpr[4], call, 4 + n);
     common_free(call);
     return entry->target;
 }

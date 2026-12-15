@@ -13,7 +13,7 @@
 void syscall_init(void);
 
 /* 本承载线程、无项目锁；context 为本次交接现场（env 已由 Uc CPU 导出），gate / continuation 来自本次退出。
- * 以 EAX 查服务号表，按门种类在 guest 栈建立门帧（common_copy_required，实际失败经致命路径终止），
+ * 以 EAX 查服务号表，按门种类在 guest 栈建立门帧（common_copy_to_guest_required直接写入、不改权，实际失败经致命路径终止），
  * 并把 context 改为门调用帧：收录时 SP 为门调用帧入口、RCX 取 R10（x64），返回 NT 目标地址，PC 由调用方设置；
  * 未收录时 PC 为门返回桩、SP 为门返回桩入口、返回值寄存器为 STATUS_INVALID_SYSTEM_SERVICE，返回 0。 */
 gaddr_t syscall_adapt(runtime_cpu_state_t *context, gaddr_t continuation, runtime_syscall_gate_t gate);

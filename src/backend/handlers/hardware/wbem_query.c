@@ -59,7 +59,6 @@ struct wbem_query {
     const wbem_class_t *klass; /* caller 选择或 lexer 匹配的静态类定义，发布后只读 */
     query_node_t *condition, *allocated;
     VARIANT processor_id; /* CPU计划在原caller捕获一次；所有投影视图只读共享，最后release清理 */
-    CIMTYPE processor_id_type;
     wchar_t **projection;
     size_t projection_count;
 };
@@ -550,8 +549,10 @@ static wbem_query_t *query_create(const wbem_class_t *klass)
 /* 两条构建路径在发布前从原 caller 当前层捕获一次。 */
 static void capture_processor_id(wbem_query_t *q)
 {
-    if (equal(q->klass->name, L"Win32_Processor"))
-        wbem_profile_value(q->klass, 0, L"ProcessorId", &q->processor_id, &q->processor_id_type);
+    if (equal(q->klass->name, L"Win32_Processor")) {
+        CIMTYPE type = 0;
+        wbem_profile_value(q->klass, 0, L"ProcessorId", &q->processor_id, &type);
+    }
 }
 /* 先沿原类头规则分派；仅画像类完整解析。原文副本只活到本次构造返回。 */
 wbem_query_t *wbem_query_create_wql(BSTR text)
@@ -666,56 +667,23 @@ static query_value_t boolean_value(int value)
 }
 /* 从内部值取得真、假或 NULL 对应的未知逻辑结果。 */
 static int truth(query_value_t value) { return value.kind == VALUE_NULL ? -1 : value.boolean ? 1 : 0; }
-/* 按 CIMTYPE 把已持有的 VARIANT 转为内部比较值；字符串借用原 VARIANT。 */
+/* 固定画像只生成 VT_BOOL、VT_BSTR 和 VT_I4；字符串借用原 VARIANT，数值解释取静态 CIMTYPE。 */
 static void value_from_variant(query_value_t *v, CIMTYPE type)
 {
-    switch (V_VT(&v->owned)) {
-    case VT_NULL:
-    case VT_EMPTY:
-        break;
-    case VT_BOOL:
+    if (V_VT(&v->owned) == VT_BOOL) {
         v->kind = VALUE_BOOLEAN;
         v->boolean = V_BOOL(&v->owned) != VARIANT_FALSE;
-        break;
-    case VT_BSTR:
-        if (type == CIM_UINT64 || type == CIM_SINT64) {
+    } else if (V_VT(&v->owned) == VT_BSTR) {
+        if (type == CIM_UINT64) {
             v->kind = VALUE_NUMBER;
             v->number = number(V_BSTR(&v->owned), NULL);
         } else {
             v->kind = VALUE_STRING;
             v->string = V_BSTR(&v->owned);
         }
-        break;
-    case VT_I4:
+    } else {
         v->kind = VALUE_NUMBER;
         v->number = type == CIM_UINT32 ? (long double)(ULONG)V_I4(&v->owned) : (long double)V_I4(&v->owned);
-        break;
-    case VT_UI4:
-        v->kind = VALUE_NUMBER;
-        v->number = V_UI4(&v->owned);
-        break;
-    case VT_I2:
-        v->kind = VALUE_NUMBER;
-        v->number = V_I2(&v->owned);
-        break;
-    case VT_UI2:
-        v->kind = VALUE_NUMBER;
-        v->number = V_UI2(&v->owned);
-        break;
-    case VT_UI1:
-        v->kind = VALUE_NUMBER;
-        v->number = V_UI1(&v->owned);
-        break;
-    case VT_R4:
-        v->kind = VALUE_NUMBER;
-        v->number = V_R4(&v->owned);
-        break;
-    case VT_R8:
-        v->kind = VALUE_NUMBER;
-        v->number = V_R8(&v->owned);
-        break;
-    default:
-        unsupported();
     }
 }
 /* 按固定实例索引读取画像属性并转换为求值类型，不创建 COM 结果对象。 */
@@ -844,7 +812,7 @@ bool wbem_query_value(wbem_query_t *q, ULONG instance_index, LPCWSTR property, V
         if (FAILED(status))
             common_failure_fatal(&(common_failure_t){
                 .operation = "VariantCopy", .status = (uint32_t)status, .reason = "WQL plan ProcessorId"});
-        *type = q->processor_id_type;
+        *type = wbem_property_find(q->klass, property)->type;
         found = true;
     } else {
         found = wbem_profile_value(q->klass, instance_index, property, value, type);

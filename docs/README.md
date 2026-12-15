@@ -142,7 +142,7 @@ sequenceDiagram
 | 线程 Get/Set 的临时转换 | [thread](handlers/thread.md#控制流操作时序)；权威状态为目标 Uc CPU |
 | CONTEXT/XSTATE 布局、私有分配器、内部辅助调用的错误值保护 | [common](common.md) |
 | 受管范围、guest 当前/分配执行权限与拓扑版本 | [region](region.md#模块状态) |
-| 代码页副本与进程代码代次 | [runtime 代码一致性](runtime.md#代码一致性) |
+| 实际译码字节、页内 TB 成员及失效链 | Unicorn 的 TB / TCG arena 与 PageDesc；见 [runtime 代码一致性](runtime.md#代码一致性) |
 | 长期导出绑定与专项方法数组 | [api](api.md#注册与填表) / [WMI 与 DXGI](handlers/hardware.md#专项方法绑定) |
 | WMI 计划、枚举对象、本地对象与已完成调用结果 | [hardware 状态与接口](handlers/hardware.md#状态与接口) |
 | 日志签名缓存与待返回记录 | [dispatch](dispatch.md#日志签名缓存)及[日志记录](dispatch.md#日志解析与签名) |
@@ -188,7 +188,7 @@ sequenceDiagram
 
 | 模块 | 入口 | 定义 |
 |---|---|---|
-| memory | 分配、改权、查询、映射与写入 | [handler 处理](handlers/memory.md#handler-处理)、[CFG](handlers/memory.md#cfg-有效调用目标) |
+| memory | 分配、改权、查询与映射；普通写 API 行为日志 | [handler 处理](handlers/memory.md#handler-处理)、[CFG](handlers/memory.md#cfg-有效调用目标) |
 | thread | 创建成功登记、Suspend/Resume、Get/SetThreadContext | [接口与时序](handlers/thread.md#接口) |
 | process | 主模块身份、进程查询、反调试及退出边界 | [process](handlers/process.md) |
 | system | 系统信息、内存容量、处理器数量、拓扑与特性 | [system](handlers/system.md) |

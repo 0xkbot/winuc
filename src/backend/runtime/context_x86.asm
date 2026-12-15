@@ -132,6 +132,11 @@ context_exception_boundary proc
     int 3
 context_exception_boundary endp
 
+context_close_complete proc
+    call context_capture_public
+    int 3
+context_close_complete endp
+
 context_capture_public proc
     pushfd
     push ebp
@@ -246,6 +251,7 @@ context_atomic_cas_8 endp
 ; ---------------------------------------------------------------- 投递原语对断点 PC 调整的测量桩（runtime_exception_init）
 ; context_trap_raise(raise, record, context)：语义同 context_x64.asm。RtlCaptureContext 取本桩现场后，
 ; 写 Eip = context_trap_raise_resume、Esp = 入口 SP、Ebp = 调用方 EBP，以 raise(record, context, TRUE) 发起（NTAPI）。
+; 不改FS异常链；真实初始化C帧的SEH filter消费测量异常。
 context_trap_raise proc
     push ebp
     mov ebp, esp
@@ -294,5 +300,19 @@ term_search:
     ret 16
 context_term_handler@16 endp
 .safeseh context_term_handler@16
+
+; The explicit continuation also follows the call for systems that restore its
+; captured caller context. Install the target SEH frame's SP before final capture.
+context_close_unwind proc
+    mov eax, [esp+4]
+    push 0
+    push 0
+    push offset close_unwound
+    push eax
+    call RtlUnwind
+close_unwound:
+    mov esp, [esp+4]
+    jmp context_close_complete
+context_close_unwind endp
 
 end

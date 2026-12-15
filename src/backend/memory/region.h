@@ -22,6 +22,9 @@ extern _Atomic(uint64_t) region_version;
 void region_init(void);
 /* 按值返回；先原子登记借用再加载表，完成读取后归还。无锁、不等待、不分配，可在 VEH 调用。 */
 bool region_lookup(gaddr_t p, region_info_t *out);
+/* AMD64 ABI，仅 PE32 内嵌原生代码使用；同源读实现，按值复制，未命中时不定义 out。
+ * 无锁、不等待、不分配，可在 VEH 调用；表借用不越过返回。 */
+bool region_lookup64(gaddr_t p, region_info_t *out);
 /* 新范围登记：[p, p+n) 成为 guest，current_x = allocation_x = x，host_x 为 false；覆盖既有交集。
  * 调用方：分配 / 映射 HOOK 成功后与 runtime_mem_map。 */
 void region_add(gaddr_t p, uint64_t n, bool x);
@@ -36,8 +39,4 @@ void region_track(gaddr_t p, uint64_t n, bool host_x);
 
 /* 列出当前全部块（定制接口 runtime_mem_regions 使用）：*count 为块数，返回私有堆数组，调用方 common_free。 */
 region_info_t *region_snapshot(size_t *count);
-/* 初始化将唯一发布根及读者计数器的地址借给本进程 native AMD64 代码，进程期有效。
- * 不取得表借用、不复制表；native reader按同一计数器登记/归还，PE32根和计数均为32位。 */
-void region_native_view(uint64_t *table_address, uint64_t *readers_address);
-
 #endif

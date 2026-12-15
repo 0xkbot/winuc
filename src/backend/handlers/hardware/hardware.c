@@ -108,7 +108,7 @@ static unsigned core_bits(void)
 
 #include "hardware_topology_int.h"
 
-/* UTF-16 转 UTF-8（私有堆，调用方释放）；干预行用，在自身边界保留两个当前错误值。消费者：本模块、wbem、dxgi。 */
+/* WMI 干预行的名称和标量文本转 UTF-8，调用方释放私有堆结果。保留两个当前错误值。 */
 char *hardware_utf8(const wchar_t *text)
 {
     common_errors_t saved = common_errors_save();

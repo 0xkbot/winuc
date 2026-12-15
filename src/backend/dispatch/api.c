@@ -244,10 +244,6 @@ static BOOL WINAPI hook_kernel32_unmap_view_of_file(LPCVOID address)
     return memory_unmap_view_of_file(&api_exports[API_KERNEL32_UNMAP_VIEW_OF_FILE].binding, address);
 }
 
-static BOOL WINAPI hook_kernel32_write_process_memory(HANDLE process, LPVOID address, LPCVOID buffer, SIZE_T size, SIZE_T *transferred)
-{
-    return memory_write_process_memory(&api_exports[API_KERNEL32_WRITE_PROCESS_MEMORY].binding, process, address, buffer, size, transferred);
-}
 
 static LPVOID WINAPI hook_kernelbase_map_view_of_file(HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size)
 {
@@ -269,10 +265,6 @@ static BOOL WINAPI hook_kernelbase_unmap_view_of_file(LPCVOID address)
     return memory_unmap_view_of_file(&api_exports[API_KERNELBASE_UNMAP_VIEW_OF_FILE].binding, address);
 }
 
-static BOOL WINAPI hook_kernelbase_write_process_memory(HANDLE process, LPVOID address, LPCVOID buffer, SIZE_T size, SIZE_T *transferred)
-{
-    return memory_write_process_memory(&api_exports[API_KERNELBASE_WRITE_PROCESS_MEMORY].binding, process, address, buffer, size, transferred);
-}
 
 static PVOID WINAPI hook_kernelbase_map_view_of_file3(HANDLE mapping, HANDLE process, PVOID address, ULONG64 offset, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count)
 {
@@ -324,10 +316,6 @@ static NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section_ex(HANDLE process, PVO
     return memory_nt_unmap_view_of_section_ex(&api_exports[API_NTDLL_NT_UNMAP_VIEW_OF_SECTION_EX].binding, process, address, flags);
 }
 
-static NTSTATUS NTAPI hook_ntdll_nt_write_virtual_memory(HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T transferred)
-{
-    return memory_nt_write_virtual_memory(&api_exports[API_NTDLL_NT_WRITE_VIRTUAL_MEMORY].binding, process, address, buffer, size, transferred);
-}
 
 static PVOID NTAPI hook_ntdll_rtl_add_veh(ULONG first, PVECTORED_EXCEPTION_HANDLER handler)
 {
@@ -872,8 +860,8 @@ static BOOL WINAPI hook_user32_enum_display_devices_a(LPCSTR device, DWORD index
 static HRESULT WINAPI hook_combase_co_create_instance(REFCLSID clsid, LPUNKNOWN outer, DWORD context, REFIID iid, LPVOID *out)
 {
     HRESULT result = API_ORIGINAL(&api_exports[API_COMBASE_CO_CREATE_INSTANCE].binding, HRESULT(WINAPI *)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID *))(clsid, outer, context, iid, out);
-    if (SUCCEEDED(result))
-        wbem_class_created(clsid, API_ORIGINAL(&api_exports[API_COMBASE_CO_CREATE_INSTANCE].binding, wbem_create_instance_t));
+    if (SUCCEEDED(result) && IsEqualCLSID(clsid, &CLSID_WbemLocator))
+        wbem_bind_created(iid, (IUnknown *)*out);
     return result;
 }
 
@@ -881,8 +869,11 @@ static HRESULT WINAPI hook_combase_co_create_instance(REFCLSID clsid, LPUNKNOWN 
 static HRESULT WINAPI hook_combase_co_create_instance_ex(REFCLSID clsid, LPUNKNOWN outer, DWORD context, COSERVERINFO *server, DWORD count, MULTI_QI *results)
 {
     HRESULT result = API_ORIGINAL(&api_exports[API_COMBASE_CO_CREATE_INSTANCE_EX].binding, HRESULT(WINAPI *)(REFCLSID, LPUNKNOWN, DWORD, COSERVERINFO *, DWORD, MULTI_QI *))(clsid, outer, context, server, count, results);
-    if (SUCCEEDED(result))
-        wbem_class_created(clsid, API_ORIGINAL(&api_exports[API_COMBASE_CO_CREATE_INSTANCE].binding, wbem_create_instance_t));
+    if (SUCCEEDED(result) && IsEqualCLSID(clsid, &CLSID_WbemLocator)) {
+        for (DWORD i = 0; i < count; i++)
+            if (SUCCEEDED(results[i].hr))
+                wbem_bind_created(results[i].pIID, results[i].pItf);
+    }
     return result;
 }
 
@@ -1152,8 +1143,8 @@ static NTSTATUS NTAPI hook_ntdll_nt_query_volume_information_file(HANDLE file,
 static HRESULT WINAPI hook_ole32_co_get_class_object(REFCLSID clsid, DWORD context, LPVOID reserved, REFIID iid, LPVOID *out)
 {
     HRESULT result = API_ORIGINAL(&api_exports[API_OLE32_CO_GET_CLASS_OBJECT].binding, HRESULT(WINAPI *)(REFCLSID, DWORD, LPVOID, REFIID, LPVOID *))(clsid, context, reserved, iid, out);
-    if (SUCCEEDED(result))
-        wbem_class_created(clsid, API_ORIGINAL(&api_exports[API_COMBASE_CO_CREATE_INSTANCE].binding, wbem_create_instance_t));
+    if (SUCCEEDED(result) && IsEqualCLSID(clsid, &CLSID_WbemLocator))
+        wbem_bind_factory(iid, (IUnknown *)*out);
     return result;
 }
 
@@ -1161,8 +1152,8 @@ static HRESULT WINAPI hook_ole32_co_get_class_object(REFCLSID clsid, DWORD conte
 static HRESULT WINAPI hook_combase_co_get_class_object(REFCLSID clsid, DWORD context, LPVOID reserved, REFIID iid, LPVOID *out)
 {
     HRESULT result = API_ORIGINAL(&api_exports[API_COMBASE_CO_GET_CLASS_OBJECT].binding, HRESULT(WINAPI *)(REFCLSID, DWORD, LPVOID, REFIID, LPVOID *))(clsid, context, reserved, iid, out);
-    if (SUCCEEDED(result))
-        wbem_class_created(clsid, API_ORIGINAL(&api_exports[API_COMBASE_CO_CREATE_INSTANCE].binding, wbem_create_instance_t));
+    if (SUCCEEDED(result) && IsEqualCLSID(clsid, &CLSID_WbemLocator))
+        wbem_bind_factory(iid, (IUnknown *)*out);
     return result;
 }
 
@@ -1251,12 +1242,10 @@ static api_export_t api_exports[API_EXPORT_COUNT] = {
     [API_KERNEL32_MAP_VIEW_OF_FILE_EX] = {"kernel32.dll", {"MapViewOfFileEx", (uintptr_t)hook_kernel32_map_view_of_file_ex, 0}},
     [API_KERNEL32_MAP_VIEW_OF_FILE_EX_NUMA] = {"kernel32.dll", {"MapViewOfFileExNuma", (uintptr_t)hook_kernel32_map_view_of_file_ex_numa, 0}},
     [API_KERNEL32_UNMAP_VIEW_OF_FILE] = {"kernel32.dll", {"UnmapViewOfFile", (uintptr_t)hook_kernel32_unmap_view_of_file, 0}},
-    [API_KERNEL32_WRITE_PROCESS_MEMORY] = {"kernel32.dll", {"WriteProcessMemory", (uintptr_t)hook_kernel32_write_process_memory, 0}},
     [API_KERNELBASE_MAP_VIEW_OF_FILE] = {"kernelbase.dll", {"MapViewOfFile", (uintptr_t)hook_kernelbase_map_view_of_file, 0}},
     [API_KERNELBASE_MAP_VIEW_OF_FILE_EX] = {"kernelbase.dll", {"MapViewOfFileEx", (uintptr_t)hook_kernelbase_map_view_of_file_ex, 0}},
     [API_KERNELBASE_MAP_VIEW_OF_FILE_EX_NUMA] = {"kernelbase.dll", {"MapViewOfFileExNuma", (uintptr_t)hook_kernelbase_map_view_of_file_ex_numa, 0}},
     [API_KERNELBASE_UNMAP_VIEW_OF_FILE] = {"kernelbase.dll", {"UnmapViewOfFile", (uintptr_t)hook_kernelbase_unmap_view_of_file, 0}},
-    [API_KERNELBASE_WRITE_PROCESS_MEMORY] = {"kernelbase.dll", {"WriteProcessMemory", (uintptr_t)hook_kernelbase_write_process_memory, 0}},
     [API_KERNELBASE_MAP_VIEW_OF_FILE3] = {"kernelbase.dll", {"MapViewOfFile3", (uintptr_t)hook_kernelbase_map_view_of_file3, 0}},
     [API_KERNELBASE_MAP_VIEW_OF_FILE3_FROM_APP] = {"kernelbase.dll", {"MapViewOfFile3FromApp", (uintptr_t)hook_kernelbase_map_view_of_file3_from_app, 0}},
     [API_KERNELBASE_MAP_VIEW_OF_FILE_FROM_APP] = {"kernelbase.dll", {"MapViewOfFileFromApp", (uintptr_t)hook_kernelbase_map_view_of_file_from_app, 0}},
@@ -1267,7 +1256,6 @@ static api_export_t api_exports[API_EXPORT_COUNT] = {
     [API_NTDLL_NT_MAP_VIEW_OF_SECTION_EX] = {"ntdll.dll", {"NtMapViewOfSectionEx", (uintptr_t)hook_ntdll_nt_map_view_of_section_ex, 0}},
     [API_NTDLL_NT_UNMAP_VIEW_OF_SECTION] = {"ntdll.dll", {"NtUnmapViewOfSection", (uintptr_t)hook_ntdll_nt_unmap_view_of_section, 0}},
     [API_NTDLL_NT_UNMAP_VIEW_OF_SECTION_EX] = {"ntdll.dll", {"NtUnmapViewOfSectionEx", (uintptr_t)hook_ntdll_nt_unmap_view_of_section_ex, 0}},
-    [API_NTDLL_NT_WRITE_VIRTUAL_MEMORY] = {"ntdll.dll", {"NtWriteVirtualMemory", (uintptr_t)hook_ntdll_nt_write_virtual_memory, 0}},
     [API_NTDLL_RTL_ADD_VEH] = {"ntdll.dll", {"RtlAddVectoredExceptionHandler", (uintptr_t)hook_ntdll_rtl_add_veh, 0}},
     [API_KERNEL32_CREATE_THREAD] = {"kernel32.dll", {"CreateThread", (uintptr_t)hook_kernel32_create_thread, 0}},
     [API_KERNEL32_CREATE_REMOTE_THREAD] = {"kernel32.dll", {"CreateRemoteThread", (uintptr_t)hook_kernel32_create_remote_thread, 0}},
@@ -1383,6 +1371,67 @@ void api_register_methods(api_binding_t *methods, size_t count)
     api_method_set_count++;
 }
 
+typedef struct api_method_alias {
+    api_binding_t binding;
+    struct api_method_alias *next; /* 发布后不变；存储进程期有效。 */
+} api_method_alias_t;
+static _Atomic(api_method_alias_t *) api_method_aliases;
+
+/* 只串行化方法元数据写者；锁内没有系统调用、分配或 guest 访问。 */
+static atomic_flag api_method_write_lock = ATOMIC_FLAG_INIT;
+static void method_write_acquire(void)
+{
+    while (atomic_flag_test_and_set_explicit(&api_method_write_lock, memory_order_acquire))
+        YieldProcessor();
+}
+static void method_write_release(void)
+{
+    atomic_flag_clear_explicit(&api_method_write_lock, memory_order_release);
+}
+
+void api_bind_method(api_binding_t *method, gaddr_t target)
+{
+    api_method_alias_t *created = NULL;
+    for (;;) {
+        method_write_acquire();
+        gaddr_t bound = atomic_load_explicit(&method->target, memory_order_relaxed);
+        api_method_alias_t *head = atomic_load_explicit(&api_method_aliases, memory_order_relaxed);
+        api_method_alias_t *available = NULL;
+        bool found = bound == target;
+        for (api_method_alias_t *item = head; item != NULL; item = item->next) {
+            if (item->binding.hook != method->hook || item->binding.name != method->name)
+                continue;
+            gaddr_t address = atomic_load_explicit(&item->binding.target, memory_order_relaxed);
+            found |= address == target;
+            if (address == 0)
+                available = item;
+        }
+        if (!found && bound == 0) {
+            atomic_store_explicit(&method->target, target, memory_order_release);
+            found = true;
+        }
+        if (!found && available != NULL) {
+            atomic_store_explicit(&available->binding.target, target, memory_order_release);
+            found = true;
+        }
+        if (found) {
+            method_write_release();
+            if (created != NULL)
+                common_free(created);
+            return;
+        }
+        if (created != NULL) {
+            created->next = head;
+            atomic_store_explicit(&api_method_aliases, created, memory_order_release);
+            method_write_release();
+            return;
+        }
+        method_write_release();
+        created = common_alloc(sizeof(*created));
+        created->binding = (api_binding_t){method->name, method->hook, target};
+    }
+}
+
 const api_binding_t *api_match(gaddr_t target)
 {
     for (size_t i = 0; i < API_EXPORT_COUNT; i++) {
@@ -1396,6 +1445,12 @@ const api_binding_t *api_match(gaddr_t target)
             if (bound != 0 && bound == target)
                 return &api_method_sets[s].methods[i];
         }
+    for (api_method_alias_t *item = atomic_load_explicit(&api_method_aliases, memory_order_acquire);
+         item != NULL; item = item->next) {
+        gaddr_t bound = atomic_load_explicit(&item->binding.target, memory_order_acquire);
+        if (bound != 0 && bound == target)
+            return &item->binding;
+    }
     return NULL;
 }
 
@@ -1464,9 +1519,14 @@ static VOID CALLBACK api_dll_notification(ULONG reason, const api_dll_notificati
     case API_DLL_UNLOADED:
         for (size_t i = 0; i < API_EXPORT_COUNT; i++)
             unbind_range(&api_exports[i].binding, (gaddr_t)data->base, data->size);
+        method_write_acquire();
         for (size_t s = 0; s < api_method_set_count; s++)
             for (size_t i = 0; i < api_method_sets[s].count; i++)
                 unbind_range(&api_method_sets[s].methods[i], (gaddr_t)data->base, data->size);
+        for (api_method_alias_t *item = atomic_load_explicit(&api_method_aliases, memory_order_acquire);
+             item != NULL; item = item->next)
+            unbind_range(&item->binding, (gaddr_t)data->base, data->size);
+        method_write_release();
         call_forget((gaddr_t)data->base, data->size);
         return;
     }

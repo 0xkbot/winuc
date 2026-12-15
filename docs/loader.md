@@ -4,7 +4,7 @@
 
 ## 职责
 
-loader 保留 EXE / DLL 装载与首选基址请求；Windows 负责依赖 DLL 及 TLS 数据的生命周期。EXE 初始化时建立样本主模块身份，DLL 初始化不替换 PEB 中的主模块。普通进程与线程退出沿 Windows 原流程执行。
+loader 保留 EXE / DLL 分析装载与首选基址请求；Windows 负责真实依赖、TLS 载体的数据与通知生命周期。样本保持 DONT 分析映像状态；脚本手动调用 DllMain 不会使 Windows 将其登记为已初始化 DLL，也不产生样本后续 DllMain 通知。EXE 初始化时建立样本主模块身份，DLL 初始化不替换 PEB 中的主模块。普通线程、FLS 与进程退出沿 Windows 原流程执行。
 
 ## 接口
 
@@ -24,11 +24,13 @@ const wchar_t *loader_path(void);
 |---|---|
 | 映射为 MEM_IMAGE，按节设保护；ASLR 映像由内核完成重定位；登记 LDR 条目（x64 异常表随之登记，LDR Flags 0x200）；`GetProcAddress`、`FindResource(hmod)` 可用 | 以 `LoadLibraryExW(映射文件, NULL, DONT_RESOLVE_DLL_REFERENCES)` 映射样本，复用上述全部结果；映射文件在 `base` 为 0 时为 `path`，否则先用[指定基址](#指定基址)副本请求首选地址，实际装载失败后改用原文件 |
 | 非 ASLR 映像不在首选基址时返回成功但不重定位，内存中 ImageBase 仍为首选值 | 保留原文件装载路径的既有重定位：按实际基址与内存头部 ImageBase 的差值应用重定位并更新 ImageBase；空目录没有转换项，不据此拒绝。`info`、主模块身份及受管范围均使用实际 `HMODULE` |
-| 不解析导入表，也不加载依赖 DLL | loader 按导入描述符逐项调用 `LoadLibraryW` 装载依赖，再以 `GetProcAddress`（名称或序号）填写 IAT。Windows 负责依赖的初始化、转发与 API set 解析。依赖模块不是样本代码，按 [region 的取指归属判定](region.md#取指归属判定)属于普通模块，采用原生执行，与样本自身调用 LoadLibrary 时相同 |
+| 不解析导入表，也不加载依赖 DLL | loader 按导入描述符逐项调用 `LoadLibraryA` 装载依赖，再以 `GetProcAddress`（名称或序号）填写 IAT。Windows 负责依赖的初始化、转发与 API set 解析。依赖模块不是样本代码，按 [region 的取指归属判定](region.md#取指归属判定)属于普通模块，采用原生执行，与样本自身调用 LoadLibrary 时相同 |
 | 不调用 TLS 回调，不分配隐式 TLS | 样本带 TLS directory 时正常装载一个真实 DLL 载体，由 Windows 注册同一 TLS 模板与索引，见[静态 TLS 与真实线程通知](#静态-tls-与真实线程通知) |
 | 不调用入口（DLL 不调用 DllMain），LDR EntryPoint 为 0 | EXE 入口、TLS callback 与 DLL 入口均由脚本自行调用，见[运行](#运行) |
 
-写入 IAT 与映像重定位前，loader 通过 `VirtualProtect` 取得写权限，写完后恢复原节保护。随后调用 [memory_add_mapped](region.md#接口与块结构)，对样本映像页去 X 并提交 region。装载期间不执行样本代码。
+映像重定位完成后、装载依赖前，loader 通过 memory 的构造准备接口按 Windows 实际保护撤 X，暂不发布 region；本次准备记录只持有实际段范围与原保护。依赖初始化若实际反调目标，目标取指产生的原生 NX 不属于尚未发布的接管范围，异常及依赖装载结果交 Windows，实际失败沿 `UC_ERR_MAP` 回收。依赖与 TLS 载体均成功后才发布目标 region，并释放本次准备记录。装载期间不执行样本代码，不提前仿真依赖反调。
+
+写入 IAT 与映像重定位前，loader 通过 `VirtualProtect` 取得写权限，写完恢复本次写入前的实际保护；IAT 写入不恢复准备阶段已撤掉的 X。失败或异常展开时，本帧先释放已取得的依赖，再按准备记录恢复我方撤 X 前的实际保护，最后释放我方目标映像引用；已有外部引用不受我方残留 NX 影响。恢复 X 使用 PAGE_TARGETS_NO_UPDATE 保留原 CFG，不恢复任何字节。准备记录与依赖数组由本帧释放；收尾保留实际失败处的两个错误值。
 
 ### 静态 TLS 与真实线程通知
 

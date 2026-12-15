@@ -19,12 +19,16 @@ static uc_err memory_error(uint64_t address, runtime_access_t access)
     __builtin_unreachable();
 }
 
-static void memory_fault_classify(runtime_memory_fault_t *fault, runtime_access_t access)
+static void memory_fault_classify(runtime_memory_fault_t *fault, runtime_access_t access, uint64_t address)
 {
     const runtime_memory_exception_t *exception = &fault->exception;
     bool memory_fault = exception->code == STATUS_ACCESS_VIOLATION ||
         exception->code == STATUS_GUARD_PAGE_VIOLATION || exception->code == STATUS_STACK_OVERFLOW;
-    fault->error = memory_fault ? memory_error(exception->information[1], access) : UC_ERR_EXCEPTION;
+    fault->error = UC_ERR_EXCEPTION;
+    if (memory_fault) {
+        uint64_t failed = exception->code == STATUS_STACK_OVERFLOW ? address : exception->information[1];
+        fault->error = memory_error(failed, access);
+    }
 }
 
 runtime_access_result_t runtime_access_result(uc_engine *uc, uint64_t address,
@@ -46,7 +50,7 @@ runtime_access_result_t runtime_access_result(uc_engine *uc, uint64_t address,
     }
     if (runtime_probe((gaddr_t)address, access == RUNTIME_ACCESS_WRITE, &fault->exception))
         return RUNTIME_ACCESS_RETRY;
-    memory_fault_classify(fault, access);
+    memory_fault_classify(fault, access, address);
     /* fetch 使用读探测取得 Windows 页面结果，样本消费的访问类型仍为取指。 */
     if (access == RUNTIME_ACCESS_FETCH &&
         (fault->error == UC_ERR_FETCH_PROT || fault->error == UC_ERR_FETCH_UNMAPPED))
@@ -61,12 +65,13 @@ void runtime_memory_fault(uc_engine *uc, const runtime_memory_exception_t *excep
     win->exit = RUNTIME_EXIT_FAULT;
 }
 
+#if !defined(_WIN64)
 bool runtime_memory_read(uint64_t address, unsigned size, bool fetch,
     uint64_t *value, runtime_memory_fault_t *fault)
 {
     if (runtime_probe_read(address, size, value, &fault->exception))
         return true;
-    memory_fault_classify(fault, fetch ? RUNTIME_ACCESS_FETCH : RUNTIME_ACCESS_READ);
+    memory_fault_classify(fault, fetch ? RUNTIME_ACCESS_FETCH : RUNTIME_ACCESS_READ, address);
     if (fetch && (fault->error == UC_ERR_FETCH_PROT || fault->error == UC_ERR_FETCH_UNMAPPED))
         fault->exception.information[0] = 8;
     return false;
@@ -77,6 +82,8 @@ bool runtime_memory_write(uint64_t address, unsigned size,
 {
     if (runtime_probe_write(address, size, value, &fault->exception))
         return true;
-    memory_fault_classify(fault, RUNTIME_ACCESS_WRITE);
+    memory_fault_classify(fault, RUNTIME_ACCESS_WRITE, address);
     return false;
 }
+
+#endif

@@ -19,13 +19,13 @@ static wchar_t *key_path(HKEY key, const wchar_t *subkey)
         ULONG length = 0;
         NTSTATUS status = query(key, 3, NULL, 0, &length);
         if (status != (NTSTATUS)0xC0000023L && status != (NTSTATUS)0x80000005L)
-            common_failure_fatal(
-                &(common_failure_t){.operation = "NtQueryKey(KeyNameInformation)", .status = (uint32_t)status});
+            return NULL;
         BYTE *record = common_alloc(length);
         status = query(key, 3, record, length, &length);
-        if (status < 0)
-            common_failure_fatal(
-                &(common_failure_t){.operation = "NtQueryKey(KeyNameInformation)", .status = (uint32_t)status});
+        if (status < 0) {
+            common_free(record);
+            return NULL;
+        }
         ULONG bytes = *(ULONG *)record;
         path = common_alloc(bytes + (subkey ? wcslen(subkey) * sizeof(wchar_t) : 0) + 2 * sizeof(wchar_t));
         memcpy(path, record + sizeof(ULONG), bytes);
@@ -42,20 +42,23 @@ static const hardware_registry_directory_t *registry_directory(HKEY key, const w
 {
     common_errors_t saved = common_errors_save();
     wchar_t *path = key_path(key, subkey);
-    const hardware_registry_directory_t *directory = hardware_registry_find(path);
-    common_free(path);
+    const hardware_registry_directory_t *directory = NULL;
+    if (path != NULL) {
+        directory = hardware_registry_find(path);
+        common_free(path);
+    }
     common_errors_restore(saved);
     return directory;
 }
 
 static LSTATUS registry_output(const api_binding_t *b, hardware_value_t *value, LPDWORD type, PVOID output,
-                               LPDWORD length, DWORD capacity)
+                               LPDWORD length, LSTATUS result)
 {
+    DWORD capacity = output ? *length : 0;
     if (type)
         *type = value->type;
     if (length)
         *length = value->length;
-    LSTATUS result = ERROR_SUCCESS;
     if (output) {
         if (capacity < value->length)
             result = ERROR_MORE_DATA;
@@ -76,7 +79,7 @@ LSTATUS registry_query_value_ex_w(const api_binding_t *b, HKEY key, LPCWSTR name
     hardware_value_t value = {0};
     if (!hardware_registry_value(directory, name, &value))
         return ERROR_FILE_NOT_FOUND;
-    return registry_output(b, &value, type, output, length, output ? *length : 0);
+    return registry_output(b, &value, type, output, length, ERROR_SUCCESS);
 }
 
 LSTATUS registry_query_value_ex_a(const api_binding_t *b, HKEY key, LPCSTR name, LPDWORD reserved, LPDWORD type,
@@ -95,7 +98,7 @@ LSTATUS registry_query_value_ex_a(const api_binding_t *b, HKEY key, LPCSTR name,
     if (matched)
         hardware_value_ansi(&value);
     common_errors_restore(saved);
-    return matched ? registry_output(b, &value, type, output, length, output ? *length : 0) : ERROR_FILE_NOT_FOUND;
+    return matched ? registry_output(b, &value, type, output, length, ERROR_SUCCESS) : ERROR_FILE_NOT_FOUND;
 }
 
 LSTATUS registry_get_value_w(const api_binding_t *b, HKEY key, LPCWSTR subkey, LPCWSTR name, DWORD flags,
@@ -108,7 +111,7 @@ LSTATUS registry_get_value_w(const api_binding_t *b, HKEY key, LPCWSTR subkey, L
     hardware_value_t value = {0};
     if (!hardware_registry_value(directory, name, &value))
         return ERROR_FILE_NOT_FOUND;
-    return registry_output(b, &value, type, output, length, output ? *length : 0);
+    return registry_output(b, &value, type, output, length, ERROR_SUCCESS);
 }
 
 LSTATUS registry_get_value_a(const api_binding_t *b, HKEY key, LPCSTR subkey, LPCSTR name, DWORD flags,
@@ -129,7 +132,7 @@ LSTATUS registry_get_value_a(const api_binding_t *b, HKEY key, LPCSTR subkey, LP
     if (!directory)
         return API_ORIGINAL(b, LSTATUS(WINAPI *)(HKEY, LPCSTR, LPCSTR, DWORD, LPDWORD, PVOID, LPDWORD))(
             key, subkey, name, flags, type, output, length);
-    return matched ? registry_output(b, &value, type, output, length, output ? *length : 0) : ERROR_FILE_NOT_FOUND;
+    return matched ? registry_output(b, &value, type, output, length, ERROR_SUCCESS) : ERROR_FILE_NOT_FOUND;
 }
 
 LSTATUS registry_enum_value_w(const api_binding_t *b, HKEY key, DWORD index, LPWSTR name, LPDWORD name_length,
@@ -148,8 +151,7 @@ LSTATUS registry_enum_value_w(const api_binding_t *b, HKEY key, DWORD index, LPW
     *name_length = required;
     if (name_capacity > required)
         memcpy(name, field_name, (required + 1) * sizeof(wchar_t));
-    LSTATUS result = registry_output(b, &value, type, output, length, output ? *length : 0);
-    return name_capacity <= required ? ERROR_MORE_DATA : result;
+    return registry_output(b, &value, type, output, length, name_capacity <= required ? ERROR_MORE_DATA : ERROR_SUCCESS);
 }
 
 LSTATUS registry_enum_value_a(const api_binding_t *b, HKEY key, DWORD index, LPSTR name, LPDWORD name_length,
@@ -172,8 +174,7 @@ LSTATUS registry_enum_value_a(const api_binding_t *b, HKEY key, DWORD index, LPS
         WideCharToMultiByte(CP_ACP, 0, field_name, -1, name, (int)name_capacity, NULL, NULL);
     hardware_value_ansi(&value);
     common_errors_restore(saved);
-    LSTATUS result = registry_output(b, &value, type, output, length, output ? *length : 0);
-    return name_capacity <= required ? ERROR_MORE_DATA : result;
+    return registry_output(b, &value, type, output, length, name_capacity <= required ? ERROR_MORE_DATA : ERROR_SUCCESS);
 }
 
 NTSTATUS registry_nt_query_value_key(const api_binding_t *b, HANDLE key, PUNICODE_STRING name, ULONG info_class,

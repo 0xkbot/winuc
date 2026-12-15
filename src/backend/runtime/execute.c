@@ -66,6 +66,7 @@ UNICORN_EXPORT uc_err uc_win_init(uc_mode mode, const wchar_t *path, uint64_t ba
     INITIAL_TEB guest_stack = {0};
     NTSTATUS status = RtlCreateUserStack(0, 0, 0, g_page_size, 0x10000, &guest_stack);
     if (status != 0) {
+        common_failure_record(&(common_failure_t){.operation = "RtlCreateUserStack", .status = (uint32_t)status});
         common_errors_restore(saved);
         common_free(win);
         uc_close(*uc);
@@ -94,6 +95,7 @@ UNICORN_EXPORT uc_err uc_win_init(uc_mode mode, const wchar_t *path, uint64_t ba
     *(uint32_t *)sp = (uint32_t)(gaddr_t)context_return_boundary;
 #endif
     (*uc)->win = win;
+    win->calls = call_state_create();
     context_fields_read(&win->sample);
 #if !defined(_WIN64)
     context_native_fields_read(&win->sample64);
@@ -136,73 +138,82 @@ void runtime_cpu_init(uc_engine *uc)
 
 void runtime_instance_free(struct runtime_instance *win)
 {
+    call_state_destroy(win->calls);
     memory_script_close(win);
     if (win->loaded_image)
         loader_image_detach();
     if (win->guest_allocation != NULL)
         RtlFreeUserStack(win->guest_allocation);
-    for (size_t i = 0; i < win->code_pages.count; i++)
-        common_free(win->code_pages.pages[i].copy);
-    common_free(win->code_pages.pages);
     runtime_threads_resume(win);
     common_free(win);
 }
 
-/* ---------------------------------------------------------------- 非访存 CPU 异常（docs/exception.md#真机重放） */
+static void native_owner_release(runtime_instance_t *win)
+{
+    if (win->native_owner != NULL) {
+        common_errors_t saved = common_errors_save();
+        CloseHandle(win->native_owner);
+        win->native_owner = NULL;
+        common_errors_restore(saved);
+    }
+}
 
-/* QEMU x86 异常号（target/i386/cpu.h 的 EXCP*）；后端不包含 QEMU 目标头。 */
-enum {
-    X86_EXCP_DIVZ = 0x00, X86_EXCP_DB = 0x01, X86_EXCP_BOUND = 0x05, X86_EXCP_ILLOP = 0x06, X86_EXCP_TSS = 0x0A,
-    X86_EXCP_NOSEG = 0x0B, X86_EXCP_STACK = 0x0C, X86_EXCP_GPF = 0x0D, X86_EXCP_COPR = 0x10, X86_EXCP_XM = 0x13,
-};
+static void native_owner_return(runtime_instance_t *win, const runtime_cpu_state_t *cpu)
+{
+    if (win->native_owner == NULL ||
+        (win->native_call ? cpu->gpr[4] <= win->native_sp : cpu->gpr[4] < win->native_sp) ||
+        ((cpu->segment[1].flags & (1u << 21)) != 0) != win->native_code64)
+        return;
+    MEMORY_BASIC_INFORMATION64 memory = {0};
+    NTSTATUS status = common_query_guest(cpu->gpr[4] - 1, &memory);
+    if (status != 0)
+        common_failure_fatal(&(common_failure_t){.operation = "NtQueryVirtualMemory", .status = (uint32_t)status,
+            .reason = "native_return_stack"});
+    if (memory.AllocationBase == win->native_stack)
+        native_owner_release(win);
+}
+
+uc_err runtime_close(uc_engine *uc)
+{
+    runtime_instance_t *win = uc->win;
+    if (win->native_owner == NULL)
+        return UC_ERR_OK;
+    common_errors_t saved = common_errors_save();
+    DWORD ended = WaitForSingleObject(win->native_owner, 0);
+    if (ended == WAIT_FAILED)
+        common_failure_fatal(&(common_failure_t){.operation = "WaitForSingleObject", .status = GetLastError(),
+            .reason = "close_owner"});
+    if (ended == WAIT_OBJECT_0) {
+        native_owner_release(win);
+        common_errors_restore(saved);
+        return UC_ERR_OK;
+    }
+    if (!common_same_object64((uint64_t)(intptr_t)win->native_owner,
+                             (uint64_t)(intptr_t)GetCurrentThread())) {
+        common_errors_restore(saved);
+        return UC_ERR_RESOURCE;
+    }
+    runtime_cpu_state_t cpu = {0};
+    uc_win_x86_state_get(uc, &cpu);
+    bool code64 = (cpu.segment[1].flags & (1u << 21)) != 0;
+    if (code64 != win->native_code64) {
+        common_errors_restore(saved);
+        return UC_ERR_RESOURCE;
+    }
+    context_close_prepare(&cpu, win->native_target);
+    uc_win_x86_state_set(uc, &cpu);
+    uc_err error = uc_emu_start(uc, cpu.pc, context_close_boundary(code64), 0, 0);
+    bool complete = uc->get_pc(uc) == context_close_boundary(code64);
+    if (complete)
+        native_owner_release(win);
+    common_errors_restore(saved);
+    return complete ? UC_ERR_OK : error != UC_ERR_OK ? error : UC_ERR_RESOURCE;
+}
+
+/* ---------------------------------------------------------------- CPU 故障事实（docs/exception.md#cpu-故障事实与记录转换） */
 
 /* ntstatus.h 的值；winnt.h 未声明。 */
 #define RUNTIME_STATUS_NOT_IMPLEMENTED ((NTSTATUS)0xC0000002L)
-
-static intptr_t raise_breakpoint_delta;
-
-intptr_t runtime_raise_breakpoint_delta(void)
-{
-    return raise_breakpoint_delta;
-}
-
-/* 只认领 context_trap_raise 的这次投递：异常码为断点且 ExceptionAddress 为续行标号。 */
-static LONG CALLBACK raise_veh(EXCEPTION_POINTERS *info)
-{
-    EXCEPTION_RECORD *r = info->ExceptionRecord;
-    CONTEXT *c = info->ContextRecord;
-    if (r->ExceptionCode != STATUS_BREAKPOINT || r->ExceptionAddress != (PVOID)context_trap_raise_resume)
-        return EXCEPTION_CONTINUE_SEARCH;
-#if defined(_WIN64)
-    raise_breakpoint_delta = (intptr_t)(c->Rip - (DWORD64)context_trap_raise_resume);
-    c->Rip = (DWORD64)context_trap_raise_resume;
-    c->Rax = 0;
-#else
-    raise_breakpoint_delta = (intptr_t)(c->Eip - (DWORD)context_trap_raise_resume);
-    c->Eip = (DWORD)context_trap_raise_resume;
-    c->Eax = 0;
-#endif
-    return EXCEPTION_CONTINUE_EXECUTION;
-}
-
-void runtime_exception_init(void)
-{
-    common_errors_t saved = common_errors_save();
-    EXCEPTION_RECORD record;
-    ZeroMemory(&record, sizeof(record));
-    record.ExceptionCode = (DWORD)STATUS_BREAKPOINT;
-    record.ExceptionAddress = (PVOID)context_trap_raise_resume;
-    record.NumberParameters = 1;
-    CONTEXT context;
-    ZeroMemory(&context, sizeof(context));
-    PVOID veh = AddVectoredExceptionHandler(1, raise_veh);
-    NTSTATUS status = context_trap_raise((void *)g_nt.raise_exception, &record, &context);
-    RemoveVectoredExceptionHandler(veh);
-    if (status != 0)
-        common_failure_fatal(&(common_failure_t){.operation = "NtRaiseException", .status = (uint32_t)status,
-                                                 .reason = "raise_breakpoint_measure"});
-    common_errors_restore(saved);
-}
 
 static uint64_t cpu_pc(uc_engine *uc)
 {
@@ -216,12 +227,24 @@ static bool execution_complete(runtime_frame_t *frame)
     uc_engine *uc = frame->uc;
     gaddr_t pc = (gaddr_t)cpu_pc(uc);
     if (pc == (gaddr_t)context_exception_boundary) {
+        runtime_cpu_state_t cpu = {0};
+        uc_win_x86_state_get(uc, &cpu);
+        native_owner_return(uc->win, &cpu);
         call_scope_discard(&frame->calls);
         uc->set_pc(uc, (gaddr_t)context_return_boundary);
         uc->invalid_error = UC_ERR_EXCEPTION;
         return true;
     }
-    return pc == (gaddr_t)context_return_boundary;
+    bool closing = pc == context_close_boundary(false) || pc == context_close_boundary(true);
+    bool complete = pc == (gaddr_t)context_return_boundary || closing;
+    if (closing)
+        call_scope_discard(&frame->calls);
+    if (complete && uc->win->native_owner != NULL) {
+        runtime_cpu_state_t cpu = {0};
+        uc_win_x86_state_get(uc, &cpu);
+        native_owner_return(uc->win, &cpu);
+    }
+    return complete;
 }
 
 void runtime_current_cpuid(unsigned leaf, unsigned sub, unsigned regs[4])
@@ -262,6 +285,25 @@ void runtime_exit_request(uc_engine *uc)
 static void native_transfer(runtime_frame_t *frame, const runtime_cpu_state_t *guest,
     const runtime_memory_exception_t *record)
 {
+    runtime_instance_t *win = frame->uc->win;
+    if (win->native_owner == NULL) {
+        common_errors_t saved = common_errors_save();
+        if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                             &win->native_owner, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            common_failure_fatal(&(common_failure_t){.operation = "DuplicateHandle", .status = GetLastError(),
+                .reason = "native_owner"});
+        win->native_sp = guest->gpr[4];
+        win->native_code64 = (guest->segment[1].flags & (1u << 21)) != 0;
+        win->native_call = record == NULL;
+        MEMORY_BASIC_INFORMATION64 memory = {0};
+        NTSTATUS status = common_query_guest(win->native_sp, &memory);
+        if (status != 0)
+            common_failure_fatal(&(common_failure_t){.operation = "NtQueryVirtualMemory", .status = (uint32_t)status,
+                .reason = "native_stack"});
+        win->native_stack = memory.AllocationBase;
+        win->native_target = context_close_target(guest, win->native_call);
+        common_errors_restore(saved);
+    }
     runtime_cpu_leave(frame);
     context_enter_guest_cpu(frame, guest, record);
     runtime_cpu_enter(frame);
@@ -269,11 +311,12 @@ static void native_transfer(runtime_frame_t *frame, const runtime_cpu_state_t *g
     runtime_thread_t *thread = frame->thread;
     const runtime_cpu_state_t *returned = &thread->nx_input->cpu;
     uc_win_x86_state_set(uc, returned);
-    runtime_code_written();
+    native_owner_return(win, returned);
     uc->tcg_flush_tlb(uc);
     /* The terminal unwind has no API result; execution_complete consumes its
      * actual target and discards this scope after the HOST handoff returns. */
-    if (returned->pc == (gaddr_t)context_exception_boundary)
+    if (returned->pc == (gaddr_t)context_exception_boundary ||
+        returned->pc == context_close_boundary(false) || returned->pc == context_close_boundary(true))
         return;
     call_return_t result = {.pc = returned->pc, .sp = returned->gpr[4],
         .code64 = (returned->segment[1].flags & (1u << 21)) != 0};
@@ -310,7 +353,6 @@ static void execute_loop(uc_engine *uc)
             runtime_cpu_state_t input = {0};
             uc_win_x86_state_get(uc, &input);
             call_prepare(&frame->calls, &input, cpu_pc(uc));
-            uc_win_x86_state_set(uc, &input);
             native_transfer(frame, &input, NULL);
             break;
         }
@@ -324,7 +366,6 @@ static void execute_loop(uc_engine *uc)
                     .status = (uint32_t)RUNTIME_STATUS_NOT_IMPLEMENTED, .reason = "syscall_gate_not_execution_mode",
                     .present = COMMON_FAILURE_PC, .pc = win->syscall_continuation});
             call_prepare_syscall(&frame->calls, &input, win->syscall_continuation, win->syscall_gate);
-            uc_win_x86_state_set(uc, &input);
             native_transfer(frame, &input, NULL);
             break;
         }
@@ -339,8 +380,10 @@ static void execute_loop(uc_engine *uc)
         case RUNTIME_EXIT_EXCEPTION: {
             runtime_memory_exception_t exception = {0};
             runtime_cpu_state_t cpu = {0};
-            context_replay_cpu(frame, &win->cpu_fault, &exception, &cpu);
-            native_transfer(frame, &cpu, &exception);
+            if (runtime_exception_convert(frame, &win->cpu_fault, &exception, &cpu))
+                native_transfer(frame, &cpu, &exception);
+            else
+                uc_win_x86_state_set(uc, &cpu);
             break;
         }
         case RUNTIME_EXIT_REQUEST:
@@ -360,94 +403,42 @@ bool runtime_execute(uc_engine *uc)
     bool pause_threads = outer_active == NULL &&
         !(thread->root != NULL && previous == thread->root && previous->uc == uc);
     CONTEXT host = {0};
-    runtime_fields_t previous_sample = thread->nx_input->sample;
-#if !defined(_WIN64)
-    native_fields64_t previous_sample64 = thread->nx_input->sample64;
-#endif
     runtime_frame_t frame = {.thread = thread, .uc = uc,
         .host_context = &host,
-        .calls = call_scope_begin(thread->calls, outer_active != NULL)};
-    bool own_environment = previous == NULL || previous->uc != uc;
-    if (own_environment) {
-        thread->nx_input->sample = uc->win->sample;
-#if !defined(_WIN64)
-        thread->nx_input->sample64 = uc->win->sample64;
-#endif
-    }
+        .calls = call_scope_begin(uc->win->calls, previous != NULL && previous->uc == uc)};
     thread->resume = &frame;
+#if !defined(_WIN64)
+    thread->nx_input->sample64_target = (uintptr_t)&uc->win->sample64;
+#endif
     runtime_cpu_enter(&frame);
     execute_loop(uc);
-    uc->win->sample = thread->nx_input->sample;
-#if !defined(_WIN64)
-    uc->win->sample64 = thread->nx_input->sample64;
-#endif
-    if (own_environment) {
-        thread->nx_input->sample = previous_sample;
-#if !defined(_WIN64)
-        thread->nx_input->sample64 = previous_sample64;
-#endif
-    }
-    if (outer_active != NULL)
-        call_scope_discard(&frame.calls);
     thread->resume = outer_resume;
+#if !defined(_WIN64)
+    thread->nx_input->sample64_target = outer_resume != NULL
+        ? (uintptr_t)&outer_resume->uc->win->sample64 : 0;
+#endif
     runtime_cpu_leave(&frame);
     if (outer_active != NULL)
         runtime_cpu_enter(outer_active);
     return pause_threads;
 }
 
-void runtime_cpu_exception(uc_engine *uc, int index, bool is_int, uint64_t start, uint32_t info)
+void runtime_cpu_exception(uc_engine *uc, const runtime_exception_facts_t *facts)
 {
     runtime_instance_t *win = uc->win;
 #if !defined(_WIN64)
-    if (is_int && index == 0x2E) {
+    if (facts->software_interrupt && facts->vector == 0x2E) {
         runtime_cpu_state_t state = {0};
         uc_win_x86_state_get(uc, &state);
         if ((state.segment[1].flags & (1u << 21)) == 0) {
-            /* CD 2E 的 x86 门帧只用于实际 compatibility mode。 */
             win->exit = RUNTIME_EXIT_SYSCALL;
-            win->syscall_continuation = (gaddr_t)start + 2;
+            win->syscall_continuation = facts->next_pc;
             win->syscall_gate = RUNTIME_GATE_INT2E;
             return;
         }
     }
 #endif
-    runtime_cpu_fault_t *f = &win->cpu_fault;
-    f->start = (gaddr_t)start;
-    f->kind = RUNTIME_REPLAY_INSN;
-    f->disp_offset = 0;
-    f->undefined = false;
-    f->index = index;
-    if (!is_int) {
-        switch (index) {
-        case X86_EXCP_DB:
-            f->kind = RUNTIME_REPLAY_STEP; /* TF 单步：start 为已执行指令的下一条 */
-            break;
-        case X86_EXCP_ILLOP:
-            f->undefined = true;
-            if (info & RUNTIME_INSN_VEX)
-                f->kind = RUNTIME_REPLAY_ILLEGAL;
-            break;
-        case X86_EXCP_DIVZ:
-        case X86_EXCP_BOUND:
-        case X86_EXCP_TSS:
-        case X86_EXCP_NOSEG:
-        case X86_EXCP_STACK:
-        case X86_EXCP_GPF:
-            break;
-        case X86_EXCP_COPR:
-        case X86_EXCP_XM:
-            break;
-        default:
-            /* NMI、#NM、#DF、#PF、#AC、#MC 等：Unicorn 平坦实模型下的 Windows 用户态执行不会产生。 */
-            common_failure_fatal(&(common_failure_t){.operation = "runtime_cpu_exception", .status = (uint32_t)index,
-                                                     .reason = "cpu_exception_outside_user_mode",
-                                                     .present = COMMON_FAILURE_PC, .pc = (gaddr_t)start});
-        }
-    }
-    /* disp 偏移只属于原指令重放；#DB 单步由不恢复现场的 helper 抛出，info 可能为此前恢复留下的值。 */
-    if (f->kind == RUNTIME_REPLAY_INSN)
-        f->disp_offset = (uint8_t)(info & RUNTIME_INSN_DISP_MASK);
+    win->cpu_fault = *facts;
     win->exit = RUNTIME_EXIT_EXCEPTION;
 }
 
@@ -460,7 +451,7 @@ void runtime_syscall_exit(uc_engine *uc, uint64_t next_pc, runtime_syscall_gate_
 
 /* ---------------------------------------------------------------- 真实地址访存 */
 
-int runtime_tlb_page(struct runtime_instance *win, uint64_t page, bool *code_page, bool *redirect)
+int runtime_tlb_page(uint64_t page, bool *redirect)
 {
     *redirect = page == TIME_SHARED_PAGE || runtime_teb_page(page);
 #if !defined(_WIN64)
@@ -480,113 +471,41 @@ int runtime_tlb_page(struct runtime_instance *win, uint64_t page, bool *code_pag
     region_info_t region;
     if (region_lookup((gaddr_t)page, &region) && region.current_x)
         prot |= 4; /* PAGE_EXEC */
-    *code_page = runtime_code_page_has(win, page);
     return prot;
 }
 
 /* ---------------------------------------------------------------- 代码一致性（docs/runtime.md#代码一致性） */
 
-/* 进程级代次的递增部分：任一实例的 SMC 失效、任一线程的 NX 返回、原接口 uc_mem_write 完成后递增。
- * 当前代次为它与 region_version 之和（两者均单调递增），region 发布版本变化因此同样推进代次。 */
-static _Atomic(uint64_t) code_generation;
-
-static uint64_t code_generation_now(void)
+bool runtime_code_matches(uint64_t pc,
+    const uint8_t *source, size_t size)
 {
-    return atomic_load_explicit(&code_generation, memory_order_acquire) +
-           atomic_load_explicit(&region_version, memory_order_acquire);
-}
-
-void runtime_code_written(void)
-{
-    atomic_fetch_add_explicit(&code_generation, 1, memory_order_acq_rel);
-}
-
-static size_t code_page_index(const runtime_code_pages_t *set, gaddr_t page)
-{
-    size_t lo = 0, hi = set->count;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (set->pages[mid].page < page)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    return lo;
-}
-
-void runtime_code_page_add(struct runtime_instance *win, uint64_t page)
-{
-    runtime_code_pages_t *set = &win->code_pages;
-    size_t i = code_page_index(set, (gaddr_t)page);
-    if (i == set->count || set->pages[i].page != (gaddr_t)page) {
-        if (set->count == set->capacity) {
-            size_t capacity = set->capacity ? set->capacity * 2 : 64;
-            runtime_code_page_t *pages = common_alloc(capacity * sizeof(runtime_code_page_t));
-            memcpy(pages, set->pages, set->count * sizeof(runtime_code_page_t));
-            common_free(set->pages);
-            set->pages = pages;
-            set->capacity = capacity;
-        }
-        memmove(set->pages + i + 1, set->pages + i, (set->count - i) * sizeof(runtime_code_page_t));
-        set->pages[i].page = (gaddr_t)page;
-        set->pages[i].copy = common_alloc(g_page_size);
-        set->count++;
-    }
-    /* 页得到第一个翻译块：副本取此刻真实内容（tb_flush 后重新翻译时已在集合内，同样刷新）。 */
-    set->pages[i].checked = code_generation_now();
-    common_copy_from_guest_required(set->pages[i].copy, page, g_page_size);
-}
-
-void runtime_code_page_remove(struct runtime_instance *win, uint64_t page)
-{
-    runtime_code_pages_t *set = &win->code_pages;
-    size_t i = code_page_index(set, (gaddr_t)page);
-    if (i == set->count || set->pages[i].page != (gaddr_t)page)
-        return;
-    common_free(set->pages[i].copy);
-    memmove(set->pages + i, set->pages + i + 1, (set->count - i - 1) * sizeof(runtime_code_page_t));
-    set->count--;
-}
-
-bool runtime_code_page_has(struct runtime_instance *win, uint64_t page)
-{
-    const runtime_code_pages_t *set = &win->code_pages;
-    size_t i = code_page_index(set, (gaddr_t)page);
-    return i < set->count && set->pages[i].page == (gaddr_t)page;
-}
-
-bool runtime_code_changed(struct runtime_instance *win, uint64_t page)
-{
-    runtime_code_page_t *entry = &win->code_pages.pages[code_page_index(&win->code_pages, (gaddr_t)page)];
-    uint64_t now = code_generation_now();
-    if (entry->checked == now)
-        return false;
-    bool code_page = false, redirect = false;
-    if (!(runtime_tlb_page(win, page, &code_page, &redirect) & UC_PROT_EXEC))
+    if (size == 0)
         return true;
+    uint64_t page = pc & ~(uint64_t)(g_page_size - 1);
+    uint64_t last = (pc + size - 1) & ~(uint64_t)(g_page_size - 1);
+    for (;;) {
+        bool redirect = false;
+        if (!(runtime_tlb_page(page, &redirect) & UC_PROT_EXEC))
+            return false;
+        if (page == last)
+            break;
+        page += g_page_size;
+    }
 #if !defined(_WIN64)
-    if (page > UINTPTR_MAX) {
-        void *current = __builtin_alloca(g_page_size);
-        if (!common_observe_read_guest(current, page, g_page_size) ||
-            memcmp(current, entry->copy, g_page_size) != 0)
-            return true;
-        entry->checked = now;
-        return false;
+    if (pc + size - 1 > UINTPTR_MAX) {
+        void *current = __builtin_alloca(size);
+        return common_observe_read_guest(current, pc, size) && memcmp(current, source, size) == 0;
     }
 #endif
-    /* Existing page/X semantics were consumed above; compare the actual in-process bytes. */
     __try {
-        if (memcmp((const void *)(uintptr_t)page, entry->copy, g_page_size) != 0)
-            return true;
+        return memcmp((const void *)(uintptr_t)pc, source, size) == 0;
     } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
                     ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        return true; /* Re-translation consumes the actual fetch result. */
+        return false;
     }
-    entry->checked = now;
-    return false;
 }
 
-/* ---------------------------------------------------------------- 原接口访存（docs/region.md#定制内存接口） */
+/* ---------------------------------------------------------------- 原接口访存（docs/region.md#接管内存接口） */
 
 /* uc_vmem_* 的样本视图核对：[address, address+size) 的每页都满足 prot。 */
 static uc_err view_check(uint64_t address, size_t size, uint32_t prot)
@@ -627,17 +546,69 @@ uc_err runtime_mem_access(uc_engine *uc, uint64_t address, uint32_t prot, void *
     }
     common_errors_t saved = common_errors_save();
     size_t done = 0;
-    NTSTATUS status = write ? common_write_guest(address, bytes, size, &done)
-                            : common_read_guest(address, bytes, size, &done);
+    NTSTATUS status = 0;
+    while (done < size) {
+        MEMORY_BASIC_INFORMATION64 info = {0};
+        status = common_query_guest(address + done, &info);
+        if (status != 0)
+            break;
+        uint64_t available = info.BaseAddress + info.RegionSize - (address + done);
+        size_t part = available < size - done ? (size_t)available : size - done;
+        DWORD base = info.Protect & 0xFF;
+        bool writable = base == PAGE_READWRITE || base == PAGE_WRITECOPY ||
+            base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;
+        bool readable = base != PAGE_NOACCESS && base != PAGE_EXECUTE;
+        bool changed = (info.Protect & PAGE_GUARD) != 0 || !(write ? writable : readable);
+        gaddr_t changed_address = address + done;
+        uint64_t changed_size = part;
+        ULONG previous = 0;
+        if (changed) {
+            DWORD allocation = info.AllocationProtect & 0xFF;
+            bool copy_on_write = info.Type == MEM_MAPPED && allocation != PAGE_READWRITE &&
+                allocation != PAGE_EXECUTE_READWRITE;
+            DWORD access = write ? (copy_on_write ? PAGE_WRITECOPY : PAGE_READWRITE) : PAGE_READONLY;
+            status = common_protect_guest(&changed_address, &changed_size, access, &previous);
+            if (status != 0)
+                break;
+        }
+        size_t transferred = 0;
+        __try {
+            if (write) {
+                common_write_fault_t fault = {0};
+                bool success = common_write_guest(address + done, (uint8_t *)bytes + done, part, &fault);
+                status = success ? 0 : fault.status;
+                transferred = success ? part : 0;
+            } else {
+                status = common_read_guest(address + done, (uint8_t *)bytes + done, part, &transferred);
+            }
+        } __finally {
+            if (changed) {
+                ULONG discarded = 0;
+                ULONG restore = previous;
+                if (memory_has_x(restore))
+                    restore |= PAGE_TARGETS_NO_UPDATE;
+                NTSTATUS restored = common_protect_guest(&changed_address, &changed_size, restore, &discarded);
+                if (restored != 0)
+                    common_failure_fatal(&(common_failure_t){.operation = "script_restore_protection",
+                        .status = (uint32_t)restored, .present = COMMON_FAILURE_ADDRESS | COMMON_FAILURE_SIZE,
+                        .address = changed_address, .size = changed_size});
+            }
+        }
+        if (write && status == 0) {
+            const uint64_t flush[17] = {UINT64_MAX, address + done, part};
+            status = (NTSTATUS)common_native_call64(g_native_nt.flush, flush);
+        }
+        done += transferred;
+        if (status != 0 || transferred != part)
+            break;
+    }
     common_errors_restore(saved);
-    if (write)
-        runtime_code_written();
     if (status != 0 || done != size)
         return write ? UC_ERR_WRITE_UNMAPPED : UC_ERR_READ_UNMAPPED;
     return UC_ERR_OK;
 }
 
-/* ---------------------------------------------------------------- 定制内存接口（docs/region.md#定制内存接口） */
+/* ---------------------------------------------------------------- 定制内存接口（docs/region.md#接管内存接口） */
 
 /* A lazy instance has no TLB yet; active instances consume the actual mutation now. */
 static void memory_sync(uc_engine *uc)

@@ -102,4 +102,11 @@ context_native_trap_resume::
     ret
 context_native_trap_leaf endp
 
+context_native_close_frame proc frame
+    .pushframe
+    .allocstack 20h
+    .endprolog
+    ud2
+context_native_close_frame endp
+
 end

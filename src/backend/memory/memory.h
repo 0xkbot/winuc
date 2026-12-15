@@ -17,21 +17,29 @@ void memory_native_init(void);
 #endif
 /* 消费已完成映射/代码效果；Windows 查询及撤 X 在锁外，元数据由 region 发布。 */
 bool memory_add_mapped(gaddr_t base, uint64_t size);
+/* loader 构造局部：按实际段撤 X，但尚不发布接管范围。返回记录所有权归调用方，
+ * publish 发布并释放，discard 恢复本次原保护后释放（恢复 X 带 NO_UPDATE，不恢复字节）。
+ * 本线程、无项目锁/VEH；系统查询及我方撤 X 失败沿 common 致命边界。 */
+typedef struct memory_mapping memory_mapping_t;
+memory_mapping_t *memory_mapping_prepare(gaddr_t base, uint64_t size);
+void memory_mapping_publish(memory_mapping_t *mapping);
+void memory_mapping_discard(memory_mapping_t *mapping);
 /* True only when this call actually removed X. Merely registering a host_x
- * image returns false; write consumers may ignore the result. */
+ * image returns false. */
 bool memory_track_code(gaddr_t p, uint64_t n);
 
 /* memory 与 memory_track_code、memory_add_mapped 共用的保护转换；纯函数，任意线程。 */
 /* guest 保护 → 去 X 后的宿主保护，保留其它标志：EXECUTE / EXECUTE_READ → READONLY，
- * EXECUTE_READWRITE → READWRITE，EXECUTE_WRITECOPY → WRITECOPY；不含 X 的原样返回。 */
+ * EXECUTE_READWRITE → READWRITE，EXECUTE_WRITECOPY → WRITECOPY；撤 X 时清执行阶段 CFG 高位，
+ * 不含 X 的原样返回。 */
 DWORD memory_host_protection(DWORD p);
-/* 宿主保护 + 影子 X → guest 查询视图保护（逆转换）；x 为 true 时也是 CFG 两步第一步所用的 X 系保护。 */
+/* 宿主保护 + 影子 X → guest 查询视图保护（逆转换）。 */
 DWORD memory_guest_protection(DWORD p, bool x);
 bool memory_has_x(DWORD p);
 /* UC 权限位到 Windows 原请求保护；脚本 map/protect 共用，纯函数。 */
 DWORD memory_uc_protection(uint32_t perms);
 
-/* 我方撤 X（docs/handlers/memory.md#本进程判定与内部调用）：经 g_nt.protect_virtual_memory 以当前进程伪句柄 (HANDLE)-1
+/* 我方撤 X（docs/handlers/memory.md#本进程判定与内部调用）：经 common_protect_guest 的私有原生 NT 入口，以当前进程伪句柄
  * 把本进程 [p, p+n) 设为 protection；不经 guest hook、不改变两个当前错误值。失败为我方 NX 干预实际失败，
  * 记录 operation=NtProtectVirtualMemory 与实际状态后终止。memory、region、env 定制内存接口共用。 */
 void memory_protect_host(gaddr_t p, uint64_t n, DWORD protection);
@@ -85,7 +93,7 @@ NTSTATUS memory_nt_query_virtual_memory(const api_binding_t *b, HANDLE process, 
                                         MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length,
                                         PSIZE_T returned);
 
-/* 第二批：映射、解除映射与写入（docs/handlers/memory.md#映射 等）。 */
+/* 映射与解除映射（docs/handlers/memory.md#映射 等）。 */
 /* 映射 */
 LPVOID memory_map_view_of_file(const api_binding_t *b, HANDLE mapping, DWORD access, DWORD offset_high,
                                DWORD offset_low, SIZE_T size);
@@ -113,10 +121,5 @@ BOOL memory_unmap_view_of_file_ex(const api_binding_t *b, PVOID address, ULONG f
 BOOL memory_unmap_view_of_file2(const api_binding_t *b, HANDLE process, PVOID address, ULONG flags);
 NTSTATUS memory_nt_unmap_view_of_section(const api_binding_t *b, HANDLE process, PVOID address);
 NTSTATUS memory_nt_unmap_view_of_section_ex(const api_binding_t *b, HANDLE process, PVOID address, ULONG flags);
-/* 写入 */
-BOOL memory_write_process_memory(const api_binding_t *b, HANDLE process, LPVOID address, LPCVOID buffer,
-                                 SIZE_T size, SIZE_T *transferred);
-NTSTATUS memory_nt_write_virtual_memory(const api_binding_t *b, HANDLE process, PVOID address, PVOID buffer,
-                                        SIZE_T size, PSIZE_T transferred);
 
 #endif

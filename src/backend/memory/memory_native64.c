@@ -39,11 +39,10 @@ NTSTATUS NTAPI memory_native_allocate64(HANDLE process, PVOID *address, ULONG_PT
     function_t target = (function_t)(uintptr_t)original(MEMORY_NATIVE_ALLOCATE);
     if (!self(process))
         return target(process, address, zero_bits, size, type, protect);
-    ULONG call = (ULONG)CALL32(memory_native_allocate_protection, type, protect);
-    NTSTATUS status = target(process, address, zero_bits, size, type, call);
+    NTSTATUS status = target(process, address, zero_bits, size, type, protect);
     if (status == 0)
         CALL32(memory_native_allocate_committed, binding(MEMORY_NATIVE_ALLOCATE), type,
-            protect, call, WIDE(*address), WIDE(*size));
+            protect, WIDE(*address), WIDE(*size));
     return status;
 }
 
@@ -54,11 +53,10 @@ NTSTATUS NTAPI memory_native_allocate_ex64(HANDLE process, PVOID *address, PSIZE
     function_t target = (function_t)(uintptr_t)original(MEMORY_NATIVE_ALLOCATE_EX);
     if (!self(process))
         return target(process, address, size, type, protect, parameters, count);
-    ULONG call = (ULONG)CALL32(memory_native_allocate_protection, type, protect);
-    NTSTATUS status = target(process, address, size, type, call, parameters, count);
+    NTSTATUS status = target(process, address, size, type, protect, parameters, count);
     if (status == 0)
         CALL32(memory_native_allocate_committed, binding(MEMORY_NATIVE_ALLOCATE_EX), type,
-            protect, call, WIDE(*address), WIDE(*size));
+            protect, WIDE(*address), WIDE(*size));
     return status;
 }
 
@@ -83,12 +81,9 @@ NTSTATUS NTAPI memory_native_free64(HANDLE process, PVOID *address, PSIZE_T size
     function_t target = (function_t)(uintptr_t)original(MEMORY_NATIVE_FREE);
     if (!self(process))
         return target(process, address, size, type);
-    uint64_t range[2] = {0};
-    if ((type & MEM_RELEASE) != 0)
-        CALL32(memory_native_free_range, WIDE(address), WIDE(range));
     NTSTATUS status = target(process, address, size, type);
     if (status == 0)
-        CALL32(memory_native_release_committed, WIDE(range[0]), WIDE(range[1]), type);
+        CALL32(memory_native_free_committed, WIDE(address), WIDE(size), type);
     return status;
 }
 
@@ -161,19 +156,3 @@ NTSTATUS NTAPI memory_native_unmap_ex64(HANDLE process, PVOID address, ULONG fla
     return status;
 }
 
-NTSTATUS NTAPI memory_native_write64(HANDLE process, PVOID address, PVOID buffer,
-    SIZE_T size, PSIZE_T transferred)
-{
-    typedef NTSTATUS (NTAPI *function_t)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
-    function_t target = (function_t)(uintptr_t)original(MEMORY_NATIVE_WRITE);
-    if (!self(process))
-        return target(process, address, buffer, size, transferred);
-    SIZE_T done = UINT64_MAX;
-    NTSTATUS status = target(process, address, buffer, size, &done);
-    if (done != UINT64_MAX) {
-        if (transferred != NULL)
-            *transferred = done;
-        CALL32(memory_native_written, WIDE(address), WIDE(done));
-    }
-    return status;
-}

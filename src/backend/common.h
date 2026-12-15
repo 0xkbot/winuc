@@ -53,8 +53,6 @@ typedef VOID (NTAPI *common_io_apc_t)(PVOID context, PIO_STATUS_BLOCK status, UL
 typedef struct common_nt {
     NTSTATUS (NTAPI *query_virtual_memory)(HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class,
                                            PVOID info, SIZE_T length, PSIZE_T returned);
-    NTSTATUS (NTAPI *protect_virtual_memory)(HANDLE process, PVOID *address, PSIZE_T size,
-                                             ULONG protection, PULONG previous); /* 我方撤 X（memory_protect_host） */
     NTSTATUS (NTAPI *continue_context)(PCONTEXT context, BOOLEAN test_alert);       /* NtContinue */
     NTSTATUS (NTAPI *raise_exception)(PEXCEPTION_RECORD record, PCONTEXT context,
                                       BOOLEAN first_chance);                         /* NtRaiseException */
@@ -68,7 +66,7 @@ extern common_nt_t g_nt;
 /* common initializes the sole AMD64 private NT table before guest execution;
  * both machine modes borrow these same process-lifetime stub addresses. */
 typedef struct common_native_nt {
-    gaddr_t query, allocate, release, protect, read, write, flush;
+    gaddr_t query, allocate, release, protect, read, flush;
     gaddr_t compare_objects, write_file, terminate_process, query_key;
 } common_native_nt_t;
 extern common_native_nt_t g_native_nt;
@@ -90,14 +88,22 @@ bool common_observe_read(void *destination, const void *source, size_t size);
 /* 无活动帧依赖、无锁/VEH；完整 guest 地址的观察读取；失败不消费输出，保护当前错误值。 */
 bool common_observe_read_guest(void *destination, uint64_t source, size_t size);
 /* 完整guest地址的真实系统操作；当前线程、无项目锁；各自保存并恢复当前错误值。
- * 地址/长度按Windows in/out约定改写，读取/写入done为实际完成量。 */
+ * 地址/长度按Windows in/out约定改写，读取done为实际完成量。 */
 NTSTATUS common_query_guest(gaddr_t address, MEMORY_BASIC_INFORMATION64 *info);
 NTSTATUS common_allocate_guest(gaddr_t *address, uint64_t *size, ULONG type, ULONG protection);
 NTSTATUS common_free_guest(gaddr_t *address, uint64_t *size, ULONG type);
 NTSTATUS common_protect_guest(gaddr_t *address, uint64_t *size, ULONG protection, ULONG *previous);
 NTSTATUS common_read_guest(gaddr_t address, void *bytes, size_t size, size_t *done);
-NTSTATUS common_write_guest(gaddr_t address, const void *bytes, size_t size, size_t *done);
-/* 本次必要拷贝，实际读失败或部分完成经memory_copy终止；两个地址只借用至返回。 */
+typedef struct common_write_fault {
+    NTSTATUS status;
+    gaddr_t address;
+} common_write_fault_t;
+/* 初始化完成后、HOST调用帧、非VEH、无项目锁；直接复制，不查询/改权/刷新缓存。
+ * true为完整写入，false定义本次实际异常码及故障地址；不报告部分完成量或回滚。
+ * 两个地址及fault借用至返回；无活动Uc依赖，保护当前错误值，高地址保护两种TEB。 */
+bool common_write_guest(gaddr_t address, const void *bytes, size_t size, common_write_fault_t *fault);
+/* 本次必要拷贝：读失败或部分完成、写入实际访存异常经memory_copy终止。
+ * 写入不改权，诊断使用本次实际异常及故障地址；两个地址只借用至返回。 */
 void common_copy_from_guest_required(void *destination, gaddr_t source, size_t size);
 void common_copy_to_guest_required(gaddr_t destination, const void *source, size_t size);
 /* 本进程必要拷贝：现场交接、门帧、代码副本及既定干预收束；非 VEH、无分配/项目锁。

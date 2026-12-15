@@ -73,8 +73,8 @@ sequenceDiagram
 
 ```text
 DeviceIoControl 画像IO：control=0x2d1400，bytes=8，返回=1
-IWbemClassObject::Get 画像生成：Win32_Processor.NumberOfCores=16，返回=0x0
-IDXGIAdapter::GetDesc 显卡画像：Description=L"NVIDIA GeForce RTX 4090"，VendorId=0x10de，DeviceId=0x2684，SubSysId=0x16e110de，Revision=0xa1，DedicatedVideoMemory=25769803776，DedicatedSystemMemory=0，SharedSystemMemory=17179869184，返回=0x0
+IWbemClassObject::Get 画像生成：Win32_Processor.NumberOfCores=16，返回=0x00000000
+IDXGIAdapter::GetDesc 显卡画像：Description=L"NVIDIA GeForce RTX 4090"，VendorId=0x10de，DeviceId=0x2684，SubSysId=0x16e110de，Revision=0xa1，DedicatedVideoMemory=25769803776，DedicatedSystemMemory=0，SharedSystemMemory=17179869184，返回=0x00000000
 ```
 
 ### WMI 的固定序列与回调
@@ -522,7 +522,9 @@ flowchart TD
 
 SELECT 范围保持单类 FROM、* / 属性投影、括号、AND / OR / NOT、关系比较、LIKE（% / _ / 字符集合与范围）、IS [NOT] NULL、布尔/字符串/整数/浮点常量和属性比较。字符串比较不区分大小写；NULL 使用三值逻辑；未定义属性按 NULL 求值。解析器消费完整 BSTR；无法执行画像表达式语义时经 common 终止，不把查询发送给宿主并等待其接受。
 
-条件求值直接读取完整固定实例，投影只决定已交付对象的可见字段。因此，__PROPERTY_COUNT 在筛选时表示完整属性数，交付后表示投影属性数。Skip 不创建对象。ProcessorId 只从原调用方的当前 Uc 捕获一次，其后跨线程使用时只复制该值。
+条件求值直接读取完整固定实例，投影只决定已交付对象的可见字段。因此，__PROPERTY_COUNT 在筛选时表示完整属性数，交付后表示投影属性数。Skip 不创建对象。ProcessorId 只从原调用方的当前 Uc 捕获一次，其后跨线程使用时只复制该值；其 CIMTYPE 始终读取静态属性定义，不随查询计划另存。
+
+属性求值只消费固定画像生成的三种 VARIANT 表示：字符串和 uint64 使用 VT_BSTR，布尔使用 VT_BOOL，其余画像整数使用 VT_I4；uint64 的数值解码及 VT_I4 的有无符号解释由同一属性定义的 CIMTYPE 决定。数字常量直接形成内部数值，NULL 常量及未定义属性直接形成内部 NULL，不经属性 VARIANT 解码。
 
 ```c
 typedef struct wbem_class wbem_class_t;
@@ -534,7 +536,6 @@ struct wbem_query {
     const wbem_class_t *klass; /* 静态定义；构造完成的查询计划始终命中固定类。 */
     query_node_t *condition, *allocated; /* 条件入口及最终释放的节点链；无条件时为空。 */
     VARIANT processor_id; /* CPU 计划由原调用线程捕获；其它类为空。 */
-    CIMTYPE processor_id_type;
     wchar_t **projection; /* 构造者拥有各字段名；全属性计划为空。 */
     size_t projection_count;
 };
@@ -657,9 +658,9 @@ WMI 绑定实现在 wbem_binding.c，DXGI 绑定实现在 dxgi_binding.c。各�
 /* guest 执行前单线程登记静态数组；借用给 api 至进程结束。 */
 void wbem_register_methods(void);
 void dxgi_register_methods(void);
-typedef HRESULT (WINAPI *wbem_create_instance_t)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID *);
-/* 原创建成功后调用；clsid 为原请求，create 为原 CoCreateInstance，均只借用本次调用。 */
-void wbem_class_created(REFCLSID clsid, wbem_create_instance_t create);
+/* 成功返回的实际对象/工厂只在本帧借用，临时 QI 引用由本帧释放；无锁、非 VEH。 */
+void wbem_bind_created(REFIID iid, IUnknown *object);
+void wbem_bind_factory(REFIID iid, IUnknown *factory);
 typedef HRESULT (WINAPI *dxgi_create_factory_t)(REFIID, void **);
 typedef HRESULT (WINAPI *dxgi_create_factory2_t)(UINT, REFIID, void **);
 /* 借用本次真实成功结果；临时 QI / GetAdapter 引用在返回前释放。 */
@@ -668,13 +669,13 @@ void dxgi_bind_factory(IUnknown *factory);
 void dxgi_bind_device(IUnknown *device);
 ```
 
-WMI 在成功创建 WbemLocator 或取得其类工厂后，使用传入的原函数建立本次自有 Locator，只读取 ConnectServer 方法，随后 Release，不主动连接 namespace。样本自己的 ConnectServer 成功后，绑定过程借用其 IWbemServices 输出读取服务 SDK 槽，不增加引用，也不取得硬件类或实例。本地结果对象、枚举器和已完成调用结果的纯日志方法，在初始化时根据各自只读 vtable 登记。
+WMI 绑定只观察真实成功输出。CoCreateInstance(Ex) 对实际交付的接口调用 wbem_bind_created；批量创建按各 MULTI_QI 的结果处理。CoGetClassObject 将实际工厂交 wbem_bind_factory，其真实 CreateInstance 成功返回后再观察实际对象；不额外创建 Locator。所需接口从本次对象的真实 QueryInterface 取得，E_NOINTERFACE 表示该对象不交付专项接口，其余绑定系统失败归 common。临时 QI 引用由取得帧的 finally 释放，保留原调用的错误值；原输出及原引用所有权保持 Windows COM 契约。ConnectServer 成功后借用其实际 IWbemServices 输出读取 SDK 槽，不增加引用，也不查询硬件实例。本地结果、枚举器与已完成调用结果的纯日志方法在初始化时根据只读 vtable 登记。
 
 Factory 创建成功后，DXGI 借用本次 Factory 并枚举 Adapter；D3D11 优先借用原 Adapter，或从本次 Device / Context / SwapChain 取得 Device，再经 IDXGIDevice::GetAdapter 取得 Adapter。从同一 Adapter 的实际 QI 取得 GetDesc / 1 / 2 / 3 方法，返回前释放临时引用。没有 Adapter 输入及资源输出时，本次没有交付待绑定对象；EnumAdapters 返回 DXGI_ERROR_NOT_FOUND 时按实际枚举结束处理。只观察方法地址，不读取描述字段，也不另建工厂。
 
 绑定所需的实际系统调用失败时，在发现处沿现有 common 致命路径处理。样本自己的 Factory、Device、Adapter 和 SwapChain 保持原输出与引用所有权。
 
-每个已装载实现的函数地址直接保存在所属静态绑定的原子 target 中，后续对象复用该地址，不建立逐对象协议。模块卸载时，api 通知清除该地址；下一次实际创建或连接时重新取得。额外取得接口的操作保留两个当前 Windows 错误值，通用创建入口不对整层调用保存和恢复错误值。
+各专项将实际方法代码地址交 api_bind_method，以静态 name/hook 模板登记。新对象交付不同实现时保留旧地址的匹配，不覆盖仍存活旧对象的方法；相同地址复用记录，不建立逐对象协议。模块卸载时，api 通知按实际范围清除静态与追加记录的地址；下一次实际创建或连接时重新取得。额外取得接口的操作保留两个当前 Windows 错误值，通用创建入口不对整层调用保存和恢复错误值。
 
 ```mermaid
 sequenceDiagram
@@ -683,7 +684,7 @@ sequenceDiagram
     participant S as WMI / DXGI 专项绑定
     H->>W: 原请求、真实原型
     W-->>H: 原结果及输出
-    H->>S: 成功时传递专项请求与准确原函数
+    H->>S: 成功时借用实际返回对象/工厂
     S->>S: 定位所需方法，原子写所属 target
     S->>S: 释放本次自有接口，保留样本错误值
     S-->>H: 正常返回
@@ -703,4 +704,8 @@ D3D11 创建入口归 [d3d11](d3d11.md)。
 
 共享画像输出类型归 hardware.h：`typedef struct hardware_value { DWORD type, length; BYTE bytes[1024]; } hardware_value_t;`。hardware_value_ansi 仅转换字符串类型，保留两个错误值；registry / device 各自处理 API 输出协议。
 
+硬件目录定位、命名值生成、身份生成和设备 IO 生成由承载位数与 native AMD64 共源编译。SetupAPI 属性生成、注册表目录条数与按序号取值、ANSI 值转换只由 HOST handler 消费，仅编译承载位数版本；native 注册表目录定位仍使用同源设备实例身份生成。
+
 拓扑生成算法的私有定义由 PE32 与 native AMD64 共同编译，读取同一固定宽度只读画像；Windows 结构体和亲和掩码按实际输出架构的 ABI 定义，不在两种位数间直接拷贝拓扑字节。
+
+WMI 画像的同步回调沿真实调用帧执行。临时 self、sink、object、enumerator 与 query 引用由取得它的帧在 finally 中释放，覆盖正常返回及 Windows 异常展开；释放保留回调错误值，不捕获或替换样本异常，不建立通用 callback leave/post/abandon 协议。

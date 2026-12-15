@@ -1,6 +1,6 @@
 # registry
 
-本模块负责注册表路径定位、A/W 编码、Win32/NT 输出布局与原 API 分派。请求命中[画像目录](hardware.md#固定注册表目录)后，未知值返回不存在，枚举到目录末尾时返回结束；只有目录未命中时才执行原查询。路径所需的临时存储由本次调用释放，不缓存 HKEY 身份。
+本模块负责注册表路径定位、A/W 编码、Win32/NT 输出布局与原 API 分派。请求命中[画像目录](hardware.md#固定注册表目录)后，未知值返回不存在，枚举到目录末尾时返回结束；目录未命中或辅助 NtQueryKey 无法取得路径时执行原查询。辅助查询失败释放本次存储并恢复辅助调用前的错误值，原 API 消费原参数并决定普通句柄、权限和参数错误。路径所需的临时存储由本次调用释放，不缓存 HKEY 身份。
 
 ```mermaid
 flowchart TD
@@ -18,6 +18,8 @@ flowchart TD
 ```
 
 共享实现在 `registry.c`，声明位于 `registry.h`，由 api.c 的同原型入口调用。线程、栈、错误值与日志边界见 [dispatch](../dispatch.md#同原型-hook-完成一次调用)。
+
+`RegEnumValueA/W` 命中目录内的值时，按各自容量交付名称和数据。名称或请求的数据缓冲区不足时返回 `ERROR_MORE_DATA`，两者均满足时返回 `ERROR_SUCCESS`。完成输出后只记录一次最终返回码及数据长度。
 
 ```c
 /* 共享画像值与 ANSI 转换归 hardware.h，registry 只消费并处理本次输出。 */
@@ -51,4 +53,4 @@ bool hardware_registry_value64(const hardware_registry_directory_t *directory,
     const wchar_t *name, hardware_value_t *value);
 ```
 
-NtQueryKey 的长度协商和实际路径缓冲、按 UNICODE_STRING.Length 复制的值名及零初始化的 hardware_value_t 均归当前原生帧；计数字符串在本帧补终止 NUL，返回或 Windows 展开时结束存储寿命。目录和值生成没有 C32 包或辅助往返。普通参数仍按原执行路径直接访问，不增加预检；内部真实查询失败沿 common 失败边界处理，内部调用保护两个 TEB 的错误值。KEY_NAME_INFORMATION.Name 与 UNICODE_STRING.Length 的计数语义见 [KEY_NAME_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_key_name_information) 和 [UNICODE_STRING](https://learn.microsoft.com/en-us/windows/win32/api/ntdef/ns-ntdef-_unicode_string)。
+NtQueryKey 的长度协商和实际路径缓冲、按 UNICODE_STRING.Length 复制的值名及零初始化的 hardware_value_t 均归当前原生帧；计数字符串在本帧补终止 NUL，返回或 Windows 展开时结束存储寿命。目录和值生成没有 C32 包或辅助往返。普通参数仍按原执行路径直接访问，不增加预检；辅助路径查询失败恢复两个 TEB 的错误值并调用原 NtQueryValueKey，内部自有资源失败仍沿 common 失败边界处理。KEY_NAME_INFORMATION.Name 与 UNICODE_STRING.Length 的计数语义见 [KEY_NAME_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_key_name_information) 和 [UNICODE_STRING](https://learn.microsoft.com/en-us/windows/win32/api/ntdef/ns-ntdef-_unicode_string)。

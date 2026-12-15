@@ -1,20 +1,14 @@
 /* region：见 region.h 与 docs/region.md。
  * 当前表为按 base 升序、互不重叠的块数组；写者在 region_lock 下复制、拆分并合并相邻等价块、原子发布新表，
  * 锁外读者先登记借用再读取；旧表进入待回收链，写者在借用归零后于锁外释放。 */
-#include "region.h"
-
-typedef struct region_table {
-    size_t count;
-    struct region_table *retired_next; /* 仅待回收链使用，读者不读取。 */
-    region_info_t blocks[];
-} region_table_t;
+#include "region_int.h"
 
 SRWLOCK region_lock = SRWLOCK_INIT;
 static region_table_t *retired_tables;
-static _Atomic(region_table_t *) current_table;
+_Atomic(region_owner_word_t) region_current_table;
 _Atomic(uint64_t) region_version;
 /* 借用登记、根发布及回收观测采用同一顺序一致原子序列；VEH 不等待写者。 */
-static _Atomic(size_t) region_readers;
+_Atomic(region_owner_word_t) region_readers;
 
 static region_table_t *table_alloc(size_t capacity)
 {
@@ -24,46 +18,7 @@ static region_table_t *table_alloc(size_t capacity)
 
 void region_init(void)
 {
-    atomic_store_explicit(&current_table, table_alloc(0), memory_order_seq_cst);
-}
-
-void region_native_view(uint64_t *table_address, uint64_t *readers_address)
-{
-    *table_address = (uintptr_t)&current_table;
-    *readers_address = (uintptr_t)&region_readers;
-}
-
-static region_table_t *table_borrow(void)
-{
-    atomic_fetch_add_explicit(&region_readers, 1, memory_order_seq_cst);
-    return atomic_load_explicit(&current_table, memory_order_seq_cst);
-}
-
-static void table_release(void)
-{
-    atomic_fetch_sub_explicit(&region_readers, 1, memory_order_seq_cst);
-}
-
-bool region_lookup(gaddr_t p, region_info_t *out)
-{
-    region_table_t *table = table_borrow();
-    size_t low = 0, high = table->count;
-    bool found = false;
-    while (low < high) {
-        size_t mid = low + (high - low) / 2;
-        const region_info_t *block = &table->blocks[mid];
-        if (p < block->base) {
-            high = mid;
-        } else if (p - block->base >= block->size) {
-            low = mid + 1;
-        } else {
-            *out = *block;
-            found = true;
-            break;
-        }
-    }
-    table_release();
-    return found;
+    atomic_store_explicit(&region_current_table, (region_owner_word_t)(uintptr_t)table_alloc(0), memory_order_seq_cst);
 }
 
 /* 一次拓扑更新的种类；闭集，按种类决定交集块的新状态。 */
@@ -164,22 +119,22 @@ static void region_update(gaddr_t p, uint64_t size, region_change_t change)
 {
     gaddr_t end = p + size;
     for (;;) {
-        region_table_t *current = table_borrow();
+        region_table_t *current = region_table_borrow();
         /* 每个旧块最多产生“缺口 + 自身三段”，末尾再加一个缺口。 */
         size_t capacity = current->count * 4 + 1;
-        table_release();
+        region_table_release();
         region_table_t *fresh = table_alloc(capacity);
         AcquireSRWLockExclusive(&region_lock);
-        region_table_t *old = atomic_load_explicit(&current_table, memory_order_relaxed);
+        region_table_t *old = (region_table_t *)(uintptr_t)atomic_load_explicit(&region_current_table, memory_order_relaxed);
         if (old->count * 4 + 1 > capacity) {
             ReleaseSRWLockExclusive(&region_lock);
             common_free(fresh);
             continue;
         }
         table_apply(fresh, old, p, end, change);
-        atomic_store_explicit(&current_table, fresh, memory_order_seq_cst);
+        atomic_store_explicit(&region_current_table, (region_owner_word_t)(uintptr_t)fresh, memory_order_seq_cst);
         atomic_fetch_add_explicit(&region_version, 1, memory_order_release);
-        old->retired_next = retired_tables;
+        old->retired_next = (region_owner_word_t)(uintptr_t)retired_tables;
         retired_tables = old;
         region_table_t *released = NULL;
         if (atomic_load_explicit(&region_readers, memory_order_seq_cst) == 0) {
@@ -188,7 +143,7 @@ static void region_update(gaddr_t p, uint64_t size, region_change_t change)
         }
         ReleaseSRWLockExclusive(&region_lock);
         while (released != NULL) {
-            region_table_t *next = released->retired_next;
+            region_table_t *next = (region_table_t *)(uintptr_t)released->retired_next;
             common_free(released);
             released = next;
         }
@@ -221,12 +176,12 @@ region_info_t *region_snapshot(size_t *count)
 {
     /* 写者锁内复制，保证与当前表一致；分配在锁外按估计容量，不足时重试。 */
     for (;;) {
-        region_table_t *current = table_borrow();
+        region_table_t *current = region_table_borrow();
         size_t capacity = current->count + 1;
-        table_release();
+        region_table_release();
         region_info_t *out = common_alloc(capacity * sizeof(region_info_t));
         AcquireSRWLockShared(&region_lock);
-        region_table_t *table = atomic_load_explicit(&current_table, memory_order_relaxed);
+        region_table_t *table = (region_table_t *)(uintptr_t)atomic_load_explicit(&region_current_table, memory_order_relaxed);
         if (table->count > capacity) {
             ReleaseSRWLockShared(&region_lock);
             common_free(out);

@@ -19,31 +19,6 @@ typedef enum runtime_exit {
     RUNTIME_EXIT_REQUEST,
 } runtime_exit_t;
 
-typedef struct runtime_code_page {
-    gaddr_t page;
-    uint8_t *copy;
-    uint64_t checked;
-} runtime_code_page_t;
-
-typedef struct runtime_code_pages {
-    runtime_code_page_t *pages;
-    size_t count, capacity;
-} runtime_code_pages_t;
-
-typedef enum runtime_replay_kind {
-    RUNTIME_REPLAY_INSN,
-    RUNTIME_REPLAY_STEP,
-    RUNTIME_REPLAY_ILLEGAL,
-} runtime_replay_kind_t;
-
-typedef struct runtime_cpu_fault {
-    gaddr_t start;
-    runtime_replay_kind_t kind;
-    uint8_t disp_offset;
-    bool undefined;
-    int index;
-} runtime_cpu_fault_t;
-
 typedef struct runtime_fields {
 #if !defined(_WIN64)
     uintptr_t exception_list;        /* x86 Windows SEH chain only. */
@@ -62,25 +37,31 @@ typedef struct runtime_instance {
 #endif
     gaddr_t initial_sp; /* Installed once by lazy CPU initialization. */
     bool loaded_image; /* This instance acquired loader ownership. */
+    call_state_t *calls; /* Instance-owned pending call records, shared by its nested scopes. */
+    HANDLE native_owner; /* Held only while the oldest real native call remains on its stack. */
+    gaddr_t native_sp, native_stack, native_target; /* Actual entry SP, reservation, Windows unwind target. */
+    bool native_code64;
+    bool native_call; /* Ordinary ABI call versus Windows exception installation at the current PC. */
     HANDLE *paused_threads; /* 本次分析停止实际取得的 SuspendThread 配对。 */
     size_t paused_count;
     runtime_memory_exception_t exception;
-    runtime_cpu_fault_t cpu_fault;
+    runtime_exception_facts_t cpu_fault;
     runtime_exit_t exit;
     gaddr_t syscall_continuation;
     runtime_syscall_gate_t syscall_gate;
     uint64_t region_version;
-    runtime_code_pages_t code_pages;
 } runtime_instance_t;
 
 typedef struct runtime_thread runtime_thread_t;
 typedef struct runtime_frame runtime_frame_t;
 
 typedef struct runtime_nx_input {
-    runtime_cpu_state_t cpu;         /* VEH / public native return writes; landing and replay consume this handoff. */
-    EXCEPTION_RECORD record;         /* VEH writes only for an active replay; context_replay_cpu consumes before the next attempt. */
-    runtime_fields_t sample;         /* Bound execution view; the Uc owns its saved environment between public calls. */
-    native_fields64_t sample64;      /* The distinct real TEB64 view on WoW64. */
+    runtime_cpu_state_t cpu;         /* VEH / public native return writes; landing consumes this handoff. */
+    runtime_fields_t sample;         /* First NX bootstrap only, before an instance exists. */
+    native_fields64_t sample64;      /* First NX bootstrap TEB64 fields. */
+#if !defined(_WIN64)
+    uint64_t sample64_target;        /* Borrowed current resume instance's sample64 address, or zero. */
+#endif
     uint64_t native_frame;           /* Current actual native C frame; restored on nested return. */
     native_first_input_t first;
 } runtime_nx_input_t;
@@ -102,7 +83,6 @@ struct runtime_frame {
 typedef struct runtime_identity {
     DWORD tid;
     HANDLE handle;
-    gaddr_t replay_slot;
     HANDLE trace_file;
 } runtime_identity_t;
 
@@ -112,11 +92,9 @@ struct runtime_thread {
     runtime_frame_t *root;            /* Lives on the thread-owned HOST stack until real termination. */
     INITIAL_TEB host_stack;
     gaddr_t host_native_allocation;   /* Actual first native HOST stack, reclaimed after thread termination. */
-    runtime_nx_input_t *nx_input;      /* NULL before this thread initializes runtime resources; then borrows static sample/input. */
+    runtime_nx_input_t *nx_input;      /* NULL before runtime resources; then borrows static handoff storage. */
     runtime_identity_t identity;
-    call_state_t *calls;
     struct runtime_probe *probe;
-    gaddr_t replay_active;
 
     runtime_thread_t *next; /* Private resource index, protected by threads_lock. */
     runtime_thread_t *sample_next; /* Private sample index, same record. */
@@ -129,8 +107,7 @@ void runtime_cpu_enter(runtime_frame_t *frame);
 void runtime_cpu_leave(runtime_frame_t *frame);
 void runtime_thread_init(void);
 /* First sample NX joins the sample index and acquires this thread's resources once. */
-runtime_thread_t *runtime_thread_register(runtime_nx_input_t *input);
-gaddr_t runtime_replay_pages(gaddr_t target);
+runtime_thread_t *runtime_thread_register(void);
 runtime_nx_input_t *runtime_input(void); /* Windows-owned static thread storage. */
 
 
@@ -138,19 +115,21 @@ void context_fields_read(runtime_fields_t *fields);
 void context_fields_write(const runtime_fields_t *fields);
 void context_state_export(const runtime_cpu_state_t *state, CONTEXT *context);
 void context_native_init(void);
+#if !defined(_WIN64)
 void context_native_fields_read(native_fields64_t *fields);
-void context_native_enter_replay(runtime_frame_t *frame, const runtime_cpu_state_t *guest,
-    uint64_t pages, runtime_memory_exception_t *exception);
+#endif
+/* Stopped CPU, current HOST thread; derive the real caller's unwind target. */
+gaddr_t context_close_target(const runtime_cpu_state_t *cpu, bool call);
+/* Prepare one real Windows unwind using the current CPU; no execution here. */
+void context_close_prepare(runtime_cpu_state_t *cpu, gaddr_t target);
+gaddr_t context_close_boundary(bool code64);
 intptr_t context_native_breakpoint_delta(void);
-/* 实际PE32 HOST帧的GUEST64探测；异常与结果写probe，不改变UC本体。 */
-void context_native_enter_probe(runtime_frame_t *frame, const runtime_cpu_state_t *guest,
-    native_probe_t *probe);
 void context_native_stack_free(gaddr_t allocation);
 __declspec(noreturn) void context_native_resume32(runtime_nx_input_t *input);
 void context_enter_guest_cpu(runtime_frame_t *frame, const runtime_cpu_state_t *guest,
     const runtime_memory_exception_t *exception);
 /* This thread, no project locks. Does not touch Uc; caller owns acquisition before and after. */
-void context_enter_guest(runtime_frame_t *frame, const CONTEXT *guest, const EXCEPTION_RECORD *record);
+void context_enter_guest(runtime_frame_t *frame, const CONTEXT *guest, const EXCEPTION_RECORD *record, bool second_chance);
 bool context_capture_host(CONTEXT *context) __attribute__((returns_twice));
 void context_capture_finish(CONTEXT *context, const BYTE *state);
 __declspec(noreturn) void context_public_return(CONTEXT *context);
@@ -182,21 +161,26 @@ typedef struct runtime_probe {
     uint32_t write;
     runtime_memory_exception_t exception;
     const uint8_t *instruction;
-    uint64_t value; /* Win64 value access input/result; failure leaves it unconsumed. */
 } runtime_probe_t;
 
 #if !defined(_WIN64)
-void context_native_enter_probe(runtime_frame_t *frame, const runtime_cpu_state_t *guest, native_probe_t *probe);
-/* source 借用调用层从当前 Uc CPU 取得的现场；原生探测只修改其本地副本。 */
-bool context_native_permission_probe(const runtime_cpu_state_t *source, uint64_t address,
+/* 本次实际PE32 HOST帧借用probe；C64局部基础CONTEXT只安装整数辅助输入。
+ * 结果/异常写回本次probe，不修改Uc或NX CPU输入；无项目锁、非VEH。 */
+void context_native_enter_probe(runtime_frame_t *frame, native_probe_t *probe);
+bool runtime_probe_read(uint64_t address, unsigned size, uint64_t *value,
+    runtime_memory_exception_t *exception);
+bool runtime_probe_write(uint64_t address, unsigned size, uint64_t value,
+    runtime_memory_exception_t *exception);
+/* source仅本次SP/flags/ABI；不导出或修改Uc其余现场。 */
+bool context_native_permission_probe(const runtime_probe_cpu_t *source, uint64_t address,
     bool write, runtime_memory_exception_t *out);
-bool context_native_atomic_probe(const runtime_cpu_state_t *source, uint64_t address, unsigned size,
+bool context_native_atomic_probe(const runtime_probe_cpu_t *source, uint64_t address, unsigned size,
     const runtime_atomic_value_t *compare, const runtime_atomic_value_t *value,
     runtime_atomic_value_t *observed, runtime_memory_fault_t *fault);
 #endif
 
 bool runtime_probe(gaddr_t address, bool write, runtime_memory_exception_t *out);
-void context_replay_cpu(runtime_frame_t *frame, const runtime_cpu_fault_t *fault,
+bool runtime_exception_convert(runtime_frame_t *frame, const runtime_exception_facts_t *fault,
     runtime_memory_exception_t *exception, runtime_cpu_state_t *cpu);
 bool runtime_teb_page(gaddr_t page);
 void runtime_exception_init(void);

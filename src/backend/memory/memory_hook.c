@@ -54,21 +54,14 @@ static void nt_range(PVOID *address, PSIZE_T size, gaddr_t *base, uint64_t *n)
 
 /* ---------------------------------------------------------------- 分配（docs/handlers/memory.md#分配） */
 
-static DWORD alloc_call_protection(DWORD type, DWORD protect)
-{
-    if ((type & MEM_COMMIT) == 0 || (protect & BASE_MASK) == PAGE_NOACCESS || (protect & PAGE_GUARD) != 0)
-        return protect;
-    return memory_guest_protection(protect, true);
-}
-
 /* 原调用成功后：需要时撤 X，并登记 region。返回是否撤 X（调用方据此打印干预行）。 */
-static bool alloc_commit(DWORD type, DWORD protect, DWORD call, gaddr_t base, uint64_t n)
+static bool alloc_commit(DWORD type, DWORD protect, gaddr_t base, uint64_t n)
 {
     if ((type & (MEM_COMMIT | MEM_RESERVE)) == 0)
         return false;
-    bool removed = (type & MEM_COMMIT) != 0 && memory_has_x(call);
+    bool removed = (type & MEM_COMMIT) != 0 && memory_has_x(protect);
     if (removed)
-        memory_protect_host(base, n, memory_host_protection(call));
+        memory_protect_host(base, n, memory_host_protection(protect));
     bool x = memory_has_x(protect);
     if ((type & MEM_RESERVE) != 0) {
         region_add(base, n, x);
@@ -92,29 +85,29 @@ static bool alloc_commit(DWORD type, DWORD protect, DWORD call, gaddr_t base, ui
 
 /* Win32 分配的实际范围：[返回地址, (请求地址或返回地址) + 长度 向上取整到页)。 */
 static PVOID win32_alloc_done(const api_binding_t *b, PVOID address, SIZE_T size, DWORD type, DWORD protect,
-                              DWORD call, PVOID result)
+                              PVOID result)
 {
     if (result == NULL)
         return result;
     gaddr_t base = (gaddr_t)(uintptr_t)result;
     gaddr_t end = page_end((address != NULL ? (gaddr_t)(uintptr_t)address : base) + size);
-    if (alloc_commit(type, protect, call, base, end - base))
-        call_log_result("%s 保护改写：请求=0x%x，建立=0x%x，实际=0x%x，返回=0x%zx", b->name, (unsigned)protect,
-                         (unsigned)call, (unsigned)memory_host_protection(call), (size_t)(uintptr_t)result);
+    if (alloc_commit(type, protect, base, end - base))
+        call_log_result("%s 保护改写：请求=0x%x，实际=0x%x，返回=0x%zx", b->name, (unsigned)protect,
+                         (unsigned)memory_host_protection(protect), (size_t)(uintptr_t)result);
     return result;
 }
 
 static NTSTATUS nt_alloc_done(const api_binding_t *b, PVOID *address, PSIZE_T size, ULONG type, ULONG protect,
-                              ULONG call, NTSTATUS status)
+                              NTSTATUS status)
 {
     if (status != 0)
         return status;
     gaddr_t base = 0;
     uint64_t n = 0;
     nt_range(address, size, &base, &n);
-    if (alloc_commit(type, protect, call, base, n))
-        call_log_result("%s 保护改写：请求=0x%x，建立=0x%x，实际=0x%x，返回=0x%x", b->name, (unsigned)protect,
-                         (unsigned)call, (unsigned)memory_host_protection(call), (unsigned)status);
+    if (alloc_commit(type, protect, base, n))
+        call_log_result("%s 保护改写：请求=0x%x，实际=0x%x，返回=0x%x", b->name, (unsigned)protect,
+                         (unsigned)memory_host_protection(protect), (unsigned)status);
     return status;
 }
 
@@ -128,9 +121,8 @@ typedef NTSTATUS(NTAPI *nt_allocate_ex_t)(HANDLE, PVOID *, PSIZE_T, ULONG, ULONG
 
 LPVOID memory_virtual_alloc(const api_binding_t *b, LPVOID address, SIZE_T size, DWORD type, DWORD protect)
 {
-    DWORD call = alloc_call_protection(type, protect);
-    LPVOID p = API_ORIGINAL(b, virtual_alloc_t)(address, size, type, call);
-    return win32_alloc_done(b, address, size, type, protect, call, p);
+    LPVOID p = API_ORIGINAL(b, virtual_alloc_t)(address, size, type, protect);
+    return win32_alloc_done(b, address, size, type, protect, p);
 }
 
 LPVOID memory_virtual_alloc_ex(const api_binding_t *b, HANDLE process, LPVOID address, SIZE_T size, DWORD type,
@@ -138,9 +130,8 @@ LPVOID memory_virtual_alloc_ex(const api_binding_t *b, HANDLE process, LPVOID ad
 {
     if (!is_self(process))
         return API_ORIGINAL(b, virtual_alloc_ex_t)(process, address, size, type, protect);
-    DWORD call = alloc_call_protection(type, protect);
-    LPVOID p = API_ORIGINAL(b, virtual_alloc_ex_t)(process, address, size, type, call);
-    return win32_alloc_done(b, address, size, type, protect, call, p);
+    LPVOID p = API_ORIGINAL(b, virtual_alloc_ex_t)(process, address, size, type, protect);
+    return win32_alloc_done(b, address, size, type, protect, p);
 }
 
 LPVOID memory_virtual_alloc_ex_numa(const api_binding_t *b, HANDLE process, LPVOID address, SIZE_T size,
@@ -148,16 +139,14 @@ LPVOID memory_virtual_alloc_ex_numa(const api_binding_t *b, HANDLE process, LPVO
 {
     if (!is_self(process))
         return API_ORIGINAL(b, virtual_alloc_ex_numa_t)(process, address, size, type, protect, node);
-    DWORD call = alloc_call_protection(type, protect);
-    LPVOID p = API_ORIGINAL(b, virtual_alloc_ex_numa_t)(process, address, size, type, call, node);
-    return win32_alloc_done(b, address, size, type, protect, call, p);
+    LPVOID p = API_ORIGINAL(b, virtual_alloc_ex_numa_t)(process, address, size, type, protect, node);
+    return win32_alloc_done(b, address, size, type, protect, p);
 }
 
 PVOID memory_virtual_alloc_from_app(const api_binding_t *b, PVOID address, SIZE_T size, ULONG type, ULONG protect)
 {
-    ULONG call = alloc_call_protection(type, protect);
-    PVOID p = API_ORIGINAL(b, virtual_alloc_from_app_t)(address, size, type, call);
-    return win32_alloc_done(b, address, size, type, protect, call, p);
+    PVOID p = API_ORIGINAL(b, virtual_alloc_from_app_t)(address, size, type, protect);
+    return win32_alloc_done(b, address, size, type, protect, p);
 }
 
 PVOID memory_virtual_alloc2(const api_binding_t *b, HANDLE process, PVOID address, SIZE_T size, ULONG type,
@@ -166,9 +155,8 @@ PVOID memory_virtual_alloc2(const api_binding_t *b, HANDLE process, PVOID addres
     /* VirtualAlloc2 的 process 可为 NULL，表示当前进程。 */
     if (process != NULL && !is_self(process))
         return API_ORIGINAL(b, virtual_alloc2_t)(process, address, size, type, protect, parameters, count);
-    ULONG call = alloc_call_protection(type, protect);
-    PVOID p = API_ORIGINAL(b, virtual_alloc2_t)(process, address, size, type, call, parameters, count);
-    return win32_alloc_done(b, address, size, type, protect, call, p);
+    PVOID p = API_ORIGINAL(b, virtual_alloc2_t)(process, address, size, type, protect, parameters, count);
+    return win32_alloc_done(b, address, size, type, protect, p);
 }
 
 NTSTATUS memory_nt_allocate_virtual_memory(const api_binding_t *b, HANDLE process, PVOID *address,
@@ -176,9 +164,8 @@ NTSTATUS memory_nt_allocate_virtual_memory(const api_binding_t *b, HANDLE proces
 {
     if (!is_self(process))
         return API_ORIGINAL(b, nt_allocate_t)(process, address, zero_bits, size, type, protect);
-    ULONG call = alloc_call_protection(type, protect);
-    NTSTATUS status = API_ORIGINAL(b, nt_allocate_t)(process, address, zero_bits, size, type, call);
-    return nt_alloc_done(b, address, size, type, protect, call, status);
+    NTSTATUS status = API_ORIGINAL(b, nt_allocate_t)(process, address, zero_bits, size, type, protect);
+    return nt_alloc_done(b, address, size, type, protect, status);
 }
 
 NTSTATUS memory_nt_allocate_virtual_memory_ex(const api_binding_t *b, HANDLE process, PVOID *address, PSIZE_T size,
@@ -187,9 +174,8 @@ NTSTATUS memory_nt_allocate_virtual_memory_ex(const api_binding_t *b, HANDLE pro
 {
     if (!is_self(process))
         return API_ORIGINAL(b, nt_allocate_ex_t)(process, address, size, type, protect, parameters, count);
-    ULONG call = alloc_call_protection(type, protect);
-    NTSTATUS status = API_ORIGINAL(b, nt_allocate_ex_t)(process, address, size, type, call, parameters, count);
-    return nt_alloc_done(b, address, size, type, protect, call, status);
+    NTSTATUS status = API_ORIGINAL(b, nt_allocate_ex_t)(process, address, size, type, protect, parameters, count);
+    return nt_alloc_done(b, address, size, type, protect, status);
 }
 
 /* ---------------------------------------------------------------- 改权（docs/handlers/memory.md#改权） */
@@ -394,7 +380,7 @@ static void query_native_view(MEMORY_BASIC_INFORMATION64 *info)
     bool in = region_lookup(base, &r);
     if (in) {
         info->Protect = memory_guest_protection(protect, r.current_x);
-        /* AllocationProtect 为分配时实际建立的保护（CFG 两步时是我方 X 系保护）：先去 X 再按登记 X 还原。 */
+        /* AllocationProtect 取 Windows 原请求实际建立的保护；按登记 X 收束我方撤 X 的查询视图。 */
         info->AllocationProtect = memory_guest_protection(memory_host_protection(allocation_protect), r.allocation_x);
     }
     /* 按系统页采样；块内各页相同，直接前进到块结束后的首个采样页。 */
@@ -644,48 +630,6 @@ NTSTATUS memory_nt_unmap_view_of_section_ex(const api_binding_t *b, HANDLE proce
     return status;
 }
 
-/* ---------------------------------------------------------------- 写入（docs/handlers/memory.md#写入） */
-
-/* 完成量：原调用总以 HOOK 局部变量接收，预置 SIZE_MAX 区分“原函数未写完成量”（早期失败）与实际完成量；
- * 原函数写了完成量时再复制到样本的输出位置（非 NULL）。返回实际完成量（未写为 0）。 */
-static SIZE_T write_done(LPVOID address, SIZE_T done, SIZE_T *transferred)
-{
-    if (done == SIZE_MAX)
-        return 0;
-    if (transferred != NULL)
-        *transferred = done;
-    if (done != 0) {
-        gaddr_t start = page_start((gaddr_t)(uintptr_t)address);
-        memory_track_code(start, page_end((gaddr_t)(uintptr_t)address + done) - start);
-    }
-    return done;
-}
-
-typedef BOOL(WINAPI *write_process_memory_t)(HANDLE, LPVOID, LPCVOID, SIZE_T, SIZE_T *);
-typedef NTSTATUS(NTAPI *nt_write_t)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
-
-BOOL memory_write_process_memory(const api_binding_t *b, HANDLE process, LPVOID address, LPCVOID buffer,
-                                 SIZE_T size, SIZE_T *transferred)
-{
-    if (!is_self(process))
-        return API_ORIGINAL(b, write_process_memory_t)(process, address, buffer, size, transferred);
-    SIZE_T done = SIZE_MAX;
-    BOOL ok = API_ORIGINAL(b, write_process_memory_t)(process, address, buffer, size, &done);
-    write_done(address, done, transferred);
-    return ok;
-}
-
-NTSTATUS memory_nt_write_virtual_memory(const api_binding_t *b, HANDLE process, PVOID address, PVOID buffer,
-                                        SIZE_T size, PSIZE_T transferred)
-{
-    if (!is_self(process))
-        return API_ORIGINAL(b, nt_write_t)(process, address, buffer, size, transferred);
-    SIZE_T done = SIZE_MAX;
-    NTSTATUS status = API_ORIGINAL(b, nt_write_t)(process, address, buffer, size, &done);
-    write_done(address, done, transferred);
-    return status;
-}
-
 #if !defined(_WIN64)
 /* C32 owns both the actual bindings and the shared policy. C64 borrows addresses. */
 static api_binding_t native_bindings[MEMORY_NATIVE_COUNT] = {
@@ -698,7 +642,6 @@ static api_binding_t native_bindings[MEMORY_NATIVE_COUNT] = {
     [MEMORY_NATIVE_MAP_EX] = {"NtMapViewOfSectionEx", (uintptr_t)memory_native_map_ex64, 0},
     [MEMORY_NATIVE_UNMAP] = {"NtUnmapViewOfSection", (uintptr_t)memory_native_unmap64, 0},
     [MEMORY_NATIVE_UNMAP_EX] = {"NtUnmapViewOfSectionEx", (uintptr_t)memory_native_unmap_ex64, 0},
-    [MEMORY_NATIVE_WRITE] = {"NtWriteVirtualMemory", (uintptr_t)memory_native_write64, 0},
 };
 memory_native_binding_ref_t memory_native_bindings[MEMORY_NATIVE_COUNT];
 
@@ -715,18 +658,13 @@ void memory_native_init(void)
     api_register_methods(native_bindings, MEMORY_NATIVE_COUNT);
 }
 
-uint32_t memory_native_allocate_protection(uint32_t type, uint32_t protection)
-{
-    return alloc_call_protection(type, protection);
-}
-
 void memory_native_allocate_committed(uint32_t binding, uint32_t type, uint32_t protection,
-    uint32_t call_protection, uint64_t base, uint64_t size)
+    uint64_t base, uint64_t size)
 {
     const api_binding_t *b = (const api_binding_t *)(uintptr_t)binding;
-    if (alloc_commit(type, protection, call_protection, base, size))
-        call_log_result("%s 保护改写：请求=0x%x，建立=0x%x，实际=0x%x，返回=0x0", b->name,
-            protection, call_protection, memory_host_protection(call_protection));
+    if (alloc_commit(type, protection, base, size))
+        call_log_result("%s 保护改写：请求=0x%x，实际=0x%x，返回=0x0", b->name,
+            protection, memory_host_protection(protection));
 }
 
 uint32_t memory_native_protect_prepare(uint64_t address_slot)
@@ -756,18 +694,13 @@ void memory_native_allocation_range(uint64_t address, uint64_t output)
     common_copy_to_guest_required(output, range, sizeof(range));
 }
 
-void memory_native_free_range(uint64_t address_slot, uint64_t output)
-{
-    gaddr_t address = 0;
-    uint64_t range[2] = {0};
-    if (common_observe_read_guest(&address, address_slot, sizeof(address)))
-        allocation_range(address, &range[0], &range[1]);
-    common_copy_to_guest_required(output, range, sizeof(range));
-}
-
-void memory_native_release_committed(uint64_t base, uint64_t size, uint32_t type)
+void memory_native_free_committed(uint64_t address_slot, uint64_t size_slot, uint32_t type)
 {
     if ((type & MEM_RELEASE) != 0) {
+        gaddr_t base = 0;
+        uint64_t size = 0;
+        common_copy_from_guest_required(&base, address_slot, sizeof(base));
+        common_copy_from_guest_required(&size, size_slot, sizeof(size));
         memory_script_released(base, size);
         region_remove(base, size);
     } else if ((type & MEM_DECOMMIT) != 0)
@@ -787,11 +720,5 @@ void memory_native_query_committed(uint64_t local_info)
     common_copy_to_guest_required(local_info, &info, sizeof(info));
 }
 
-void memory_native_written(uint64_t address, uint64_t done)
-{
-    if (done != 0) {
-        gaddr_t start = page_start(address);
-        memory_track_code(start, page_end(address + done) - start);
-    }
-}
+
 #endif

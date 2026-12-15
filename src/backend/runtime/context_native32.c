@@ -4,6 +4,10 @@
 #include "backend/memory/region.h"
 #include "backend/trace/trace.h"
 #include <string.h>
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Weverything"
+#include "uc_priv.h"
+#pragma clang diagnostic pop
 #if !defined(_WIN64)
 extern DWORD _tls_index;
 extern const BYTE __ImageBase;
@@ -15,9 +19,8 @@ bool context_native_execute(runtime_native_frame_t *frame);
 #pragma section(".hgpda$Z", read)
 __declspec(allocate(".hgpda$A")) const DWORD context_native_functions_begin = 0;
 __declspec(allocate(".hgpda$Z")) const DWORD context_native_functions_end = 0;
-static DWORD native_context_size, native_context_flags;
+static DWORD native_context_size;
 static intptr_t native_delta64;
-static gaddr_t native_context_length;
 static gaddr_t native_export(const char *name)
 {
     gaddr_t address = 0;
@@ -33,9 +36,9 @@ static void native_status(const char *operation, const uint64_t arguments[17], g
 }
 void context_native_init(void)
 {
-    native_context_flags = 0x10000fu;
+    DWORD native_context_flags = 0x10000fu;
     if ((g_context_xstate & XSTATE_MASK_AVX) != 0) native_context_flags |= 0x40;
-    native_context_length = native_export("RtlGetExtendedContextLength2");
+    gaddr_t native_context_length = native_export("RtlGetExtendedContextLength2");
     uint64_t length_args[17] = {native_context_flags | 0x10u,(uintptr_t)&native_context_size,g_context_xstate};
     native_status("RtlGetExtendedContextLength2",length_args,native_context_length);
     runtime_nx_input_t *input = runtime_input();
@@ -52,7 +55,7 @@ void context_native_init(void)
         .initialize_context=native_export("RtlInitializeExtendedContext2"),
         .locate_legacy=native_export("RtlLocateLegacyContext"),
         .set_xstate_mask=native_export("RtlSetExtendedFeaturesMask"),
-        .xstate_mask=g_context_xstate, .context_flags=native_context_flags, .page_size=(DWORD)g_page_size,
+        .xstate_mask=g_context_xstate, .context_flags=native_context_flags,
         .add_veh=native_export("RtlAddVectoredExceptionHandler"),
         .remove_veh=native_export("RtlRemoveVectoredExceptionHandler"),
         .acquire_srw=native_export("RtlAcquireSRWLockExclusive"),
@@ -63,6 +66,7 @@ void context_native_init(void)
         .cpu_offset=(uint32_t)((BYTE *)&input->cpu-tls[_tls_index]),
         .sample32_offset=(uint32_t)((BYTE *)&input->sample-tls[_tls_index]),
         .sample64_offset=(uint32_t)((BYTE *)&input->sample64-tls[_tls_index]),
+        .sample64_target_offset=(uint32_t)((BYTE *)&input->sample64_target-tls[_tls_index]),
         .first_offset=(uint32_t)((BYTE *)&input->first-tls[_tls_index]),
         .create_user_stack=native_export("RtlCreateUserStack"),
         .set_wow64_context=native_export("RtlWow64SetThreadContext"),
@@ -75,11 +79,13 @@ void context_native_init(void)
         .unicode_to_multibyte=native_export("RtlUnicodeToMultiByteN"),
         .multibyte_to_unicode=native_export("RtlMultiByteToUnicodeN"),
         .query_performance_counter=native_export("RtlQueryPerformanceCounter"),
+        .lookup_function=native_export("RtlLookupFunctionEntry"),
+        .virtual_unwind=native_export("RtlVirtualUnwind"),
+        .unwind_ex=native_export("RtlUnwindEx"),
     };
     __asm__ volatile("mov %%cs,%0" : "=m"(config.compatibility_cs));
     __asm__ volatile("mov %%ss,%0" : "=m"(config.compatibility_ss));
     __asm__ volatile("mov %%fs,%0" : "=m"(config.compatibility_fs));
-    region_native_view(&config.region_table_address,&config.region_readers_address);
     uintptr_t begin=(uintptr_t)&context_native_functions_begin+4;
     uintptr_t end=(uintptr_t)&context_native_functions_end;
     uint64_t functions[17]={begin,(end-begin)/12,(uintptr_t)&__ImageBase};
@@ -104,42 +110,45 @@ void context_native_fields_read(native_fields64_t *fields)
 }
 #else
 void context_native_init(void) {}
-void context_native_fields_read(native_fields64_t *fields) {(void)fields;}
 #endif
 #if !defined(_WIN64)
-static void native_enter_cpu(runtime_frame_t *frame,const runtime_cpu_state_t *guest,
-    const runtime_memory_exception_t *exception,native_probe_t *probe,
-    uint64_t replay_start,runtime_memory_exception_t *replay_exception)
+/* The current actual call owns both native continuation and environment storage. */
+static void native_execute(runtime_frame_t *frame, runtime_native_frame_t *native)
 {
-        runtime_nx_input_t *input=frame->thread->nx_input;
-        void *storage=__builtin_alloca(native_context_size);
-        context_fields_read(&frame->host_env);input->cpu=*guest;
-        runtime_native_frame_t native={.guest_storage=(uintptr_t)storage,
-            .exception=exception!=NULL?(uintptr_t)exception:0,.probe=(uintptr_t)probe,
-            .replay_start=replay_start,.replay_exception=(uintptr_t)replay_exception,.cpu_output=(uintptr_t)&input->cpu,
-            .host_env32=(uintptr_t)&frame->host_env,.sample_env32=(uintptr_t)&input->sample,
-            .sample_env64=(uintptr_t)&input->sample64,
-            .call_scope=(uintptr_t)&frame->calls,
-            .log_file=(uint64_t)(intptr_t)frame->thread->identity.trace_file,
-            .log_tid=frame->thread->identity.tid};
-        runtime_frame_t *outer_resume=frame->thread->resume;
-        frame->thread->resume=frame;
-        uint64_t outer=input->native_frame;input->native_frame=(uintptr_t)&native;
-        uint64_t arguments[17]={(uintptr_t)&native};
-        bool restored=(uint8_t)common_native_call64((uintptr_t)context_native_execute,arguments)!=0;
-        input->native_frame=outer;
-        frame->thread->resume=outer_resume;
-        if (!restored) common_failure_fatal(&(common_failure_t){.operation="context_install",.status=native.install_status});
-    
+    runtime_nx_input_t *input = frame->thread->nx_input;
+    context_fields_read(&frame->host_env);
+    uint64_t outer = input->native_frame;
+    input->native_frame = (uintptr_t)native;
+    uint64_t arguments[17] = {(uintptr_t)native};
+    bool restored = (uint8_t)common_native_call64((uintptr_t)context_native_execute, arguments) != 0;
+    input->native_frame = outer;
+    if (!restored)
+        common_failure_fatal(&(common_failure_t){.operation = "context_install", .status = native->install_status});
 }
-void context_native_enter_probe(runtime_frame_t *frame,const runtime_cpu_state_t *guest,native_probe_t *probe)
+
+static void native_enter_cpu(runtime_frame_t *frame, const runtime_cpu_state_t *guest,
+    const runtime_memory_exception_t *exception)
 {
-    native_enter_cpu(frame,guest,NULL,probe,0,NULL);
+    runtime_nx_input_t *input = frame->thread->nx_input;
+    void *storage = __builtin_alloca(native_context_size);
+    input->cpu = *guest;
+    runtime_native_frame_t native = {.guest_storage = (uintptr_t)storage,
+        .exception = exception != NULL ? (uintptr_t)exception : 0,
+        .cpu_output = (uintptr_t)&input->cpu,
+        .host_env32 = (uintptr_t)&frame->host_env, .sample_env32 = (uintptr_t)&frame->uc->win->sample,
+        .sample_env64 = (uintptr_t)&frame->uc->win->sample64,
+        .call_scope = (uintptr_t)&frame->calls,
+        .log_file = (uint64_t)(intptr_t)frame->thread->identity.trace_file,
+        .log_tid = frame->thread->identity.tid};
+    native_execute(frame, &native);
 }
-void context_native_enter_replay(runtime_frame_t *frame,const runtime_cpu_state_t *guest,
-    uint64_t pages,runtime_memory_exception_t *exception)
+
+void context_native_enter_probe(runtime_frame_t *frame, native_probe_t *probe)
 {
-    native_enter_cpu(frame,guest,NULL,NULL,pages,exception);
+    runtime_native_frame_t native = {.probe = (uintptr_t)probe,
+        .host_env32 = (uintptr_t)&frame->host_env, .sample_env32 = (uintptr_t)&frame->uc->win->sample,
+        .sample_env64 = (uintptr_t)&frame->uc->win->sample64};
+    native_execute(frame, &native);
 }
 
 #endif
@@ -148,11 +157,12 @@ void context_enter_guest_cpu(runtime_frame_t *frame,const runtime_cpu_state_t *g
 {
 #if !defined(_WIN64)
     if ((guest->segment[1].flags & (1u<<21))!=0) {
-        native_enter_cpu(frame,guest,exception,NULL,0,NULL);
+        native_enter_cpu(frame,guest,exception);
         return;
     }
 #endif
     CONTEXT *context=common_context_init(__builtin_alloca(g_context_size));
+    frame->thread->nx_input->cpu=*guest;
     context_state_export(guest,context);
     EXCEPTION_RECORD record={0};
     if (exception!=NULL) {
@@ -161,7 +171,7 @@ void context_enter_guest_cpu(runtime_frame_t *frame,const runtime_cpu_state_t *g
         record.NumberParameters=exception->nparams;
         for (uint32_t i=0;i<exception->nparams;i++) record.ExceptionInformation[i]=(ULONG_PTR)exception->information[i];
     }
-    context_enter_guest(frame,context,exception!=NULL?&record:NULL);
+    context_enter_guest(frame,context,exception!=NULL?&record:NULL, exception != NULL && exception->second_chance);
 }
 #if !defined(_WIN64)
 __declspec(noreturn) void context_native_resume32(runtime_nx_input_t *input)
@@ -180,6 +190,52 @@ void context_native_stack_free(gaddr_t allocation)
     RtlFreeUserStack((void *)(uintptr_t)allocation);
 #endif
 }
+
+#if !defined(_WIN64)
+extern const uint8_t context_native_close_frame[];
+void context_native_close_unwind(void *target, void *continuation);
+void context_native_close_complete(void);
+uint64_t context_native_close_target(const runtime_cpu_state_t *cpu, bool call);
+__declspec(noreturn) void context_close_unwind(void *target, void *continuation);
+__declspec(noreturn) void context_close_complete(void);
+
+gaddr_t context_close_boundary(bool code64)
+{
+    return code64 ? (uintptr_t)context_native_close_complete : (uintptr_t)context_close_complete;
+}
+
+gaddr_t context_close_target(const runtime_cpu_state_t *cpu, bool call)
+{
+    if ((cpu->segment[1].flags & (1u << 21)) != 0) {
+        uint64_t arguments[17] = {(uintptr_t)cpu, call};
+        return common_native_call64((uintptr_t)context_native_close_target, arguments);
+    }
+    return runtime_current_thread()->resume->uc->win->sample.exception_list;
+}
+
+void context_close_prepare(runtime_cpu_state_t *cpu, gaddr_t target)
+{
+    bool code64 = (cpu->segment[1].flags & (1u << 21)) != 0;
+    if (code64) {
+        uint64_t sp = (cpu->gpr[4] - 0x48) & ~UINT64_C(0xf);
+        uint64_t machine[10] = {(uintptr_t)context_native_close_frame + 1, 0, 0, 0, 0,
+            cpu->pc, cpu->segment[1].selector, cpu->eflags, cpu->gpr[4], cpu->segment[2].selector};
+        common_copy_to_guest_required(sp - 8, machine, sizeof(machine));
+        cpu->pc = (uintptr_t)context_native_close_unwind;
+        cpu->gpr[4] = sp - 8;
+        cpu->gpr[1] = target;
+        cpu->gpr[2] = context_close_boundary(true);
+    } else {
+        uint32_t sp = ((uint32_t)cpu->gpr[4] - 16) & ~UINT32_C(0xf);
+        uint32_t arguments[3] = {(uintptr_t)context_close_complete, (uint32_t)target,
+            (uintptr_t)context_close_complete};
+        common_copy_to_guest_required(sp - 4, arguments, sizeof(arguments));
+        cpu->pc = (uintptr_t)context_close_unwind;
+        cpu->gpr[4] = sp - 4;
+    }
+    cpu->eflags &= ~0x100u;
+}
+#endif
 
 intptr_t context_native_breakpoint_delta(void)
 {

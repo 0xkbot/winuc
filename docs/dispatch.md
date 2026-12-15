@@ -100,7 +100,7 @@ sequenceDiagram
     E->>E: 继续仿真；门帧已恢复执行续行
 ```
 
-HOOK 的 C 帧保留在样本栈上；原 API、回调前后的执行以及结果处理均使用样本环境。真实形参、必要的原请求和局部返回值共同表达本次业务。完整环境交接见 [runtime](runtime.md#环境切换)。
+HOOK 的 C 帧保留在样本栈上；原 API、回调前后的执行以及结果处理均使用样本环境。真实形参、必要的原请求和局部返回值共同表达本次业务。嵌套公开执行返回只结束本次 HOST 执行帧，不撤销仍在 Windows 栈上的待返回日志；记录由真实返回消费，到达异常或关闭完成落点时丢弃本范围余项。完整环境交接见 [runtime](runtime.md#环境切换)。
 
 对于创建模拟、进程目标重定向，以及我方参数或画像输出改写，具体 HOOK 在消费完本次输出和状态后，直接调用 [trace_log / call_log_result](trace.md#干预行为记录)，打印动作、必要的前后值和实际结果。干预行包含返回值时使用 `call_log_result`，使该调用不再另行输出结果行。日志值来自准确原型的形参及局部返回值；没有取得的原值直接省略，不为日志额外执行原 API。干预日志独立于 SDK 签名和 `g_log_calls`。
 
@@ -123,7 +123,7 @@ flowchart LR
     target[本次实际目标地址] --> cache{日志签名缓存命中？}
     cache -->|是，签名非 NULL| decode
     cache -->|是，签名为 NULL| skip
-    cache -->|否| module[common_query_memory：NtQueryVirtualMemory / MemoryBasicInformation]
+    cache -->|否| module[common_query_guest：NtQueryVirtualMemory / MemoryBasicInformation]
     module --> image{Type 为 MEM_IMAGE？}
     image -->|是| exports[以 AllocationBase 读取当前映像现有导出表]
     image -->|否| skip
@@ -134,25 +134,27 @@ flowchart LR
     sdk -->|是| local[写入缓存；dispatch 持有 const api_signature_t *，名称取 signature.name]
     local --> decode[从本次实际输入解码，按 SDK 布局展开内容]
     decode --> print[trace_log 同步打印]
-    module -->|实际查询失败| skip[跳过本次 API 日志，原调用继续；不写缓存]
-    exports -->|没有可用直接名称| none[以 NULL 签名写入缓存]
+    module -->|实际查询失败| skip[跳过本次 API 日志，原调用继续]
+    exports -->|扫描完成且没有可用签名| none[以 NULL 签名写入缓存]
     none --> skip
-    exports -->|导出读取未完成| skip
+    exports -->|导出读取未完成，不写缓存| skip
 ```
 
 导出地址表中落在导出目录范围的 RVA 表达 forwarder 字符串，不是当前模块代码地址。查询仅选择 RVA 与实际目标对应的直接导出，按名称表顺序使用首个命中 sigdb_find 的名称；不为打印调用 GetProcAddress、不追转发链，也不触发额外装载。映像归属由 [MEMORY_BASIC_INFORMATION](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-memory_basic_information) 的 MEM_IMAGE 与 AllocationBase 表达；[NtQueryVirtualMemory / ZwQueryVirtualMemory](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwqueryvirtualmemory) 的 MemoryBasicInformation 返回该结构。直接导出依据 [PE 导出表](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#export-address-table)。
 
 模块定位只使用当前地址在真实映像内存中的归属，不进入 LDR、不取得 loader lock，也不保存模块索引或新增引用。因此，其它线程的真实 TLS 回调持有 loader lock 时仍可执行日志。普通 API 签名查询与参数内函数指针的名称格式化共用这一定位方式。
 
-`common_query_memory` 自身保留两个当前错误值。查询实际失败或该地址不属于 MEM_IMAGE 时，模块定位返回 NULL；普通 API 签名查询此时跳过本次 API 日志，继续执行原请求，不写签名缓存，也不投递 guest 异常。
+[common_query_guest](common.md#完整-guest-地址与原生-nt-辅助调用) 保留两个当前错误值。查询失败或地址不属于 MEM_IMAGE 时，`module_of` 返回 `0`。普通 API 签名查询此时跳过本次 API 日志，继续执行原请求，不写签名缓存，也不投递 guest 异常。
+
+导出扫描的完成状态与结果分开传递。普通 API 日志只在扫描完成后写入签名或空结果。函数指针名称只在本次打印使用，读取中断时仍打印地址。
 
 ```c
-/* dispatch 内部；在本承载线程调用，不持项目锁，也不在 VEH 中。临时 MEMORY_BASIC_INFORMATION 由本次 Nt 查询写入，
+/* dispatch 内部；在本承载线程调用，不持项目锁，也不在 VEH 中。临时 MEMORY_BASIC_INFORMATION64 由本次 Nt 查询写入，
  * MEM_IMAGE 的 AllocationBase 仅借用为本次导出读取基址，不保活，也不取得 LDR 锁。 */
-static HMODULE module_of(gaddr_t address);
+static gaddr_t module_of(gaddr_t address);
 ```
 
-dispatch 持有的本次结果是 `const api_signature_t *`：命中绑定时由 `sigdb_find(binding->name)` 取得，未命中时由日志签名缓存或上述导出查询取得。名称借用生成表中 `signature.name` 的静态字符串；映像导出名只用于本次签名查询，不保存其指针。参数文本同步写入后释放。后端不保存 GetProcAddress / LdrGetProcedureAddress 请求名、动态名称副本或长期无 HOOK 绑定；跨越调用的只有日志签名缓存与下文的待返回记录。
+dispatch 通过 `sigdb_find(const char *name, bool code64)` 取得 `const api_signature_t *`。命中绑定时使用绑定的静态名称和当前 CPU 的执行架构。普通 API 先查日志签名缓存，未命中时按映像可选头确定架构，用直接导出名查询签名。名称借用生成表中 `signature.name` 的静态字符串；映像导出名只用于本次签名查询，不保存其指针。参数文本同步写入后释放。后端不保存 GetProcAddress / LdrGetProcedureAddress 请求名、动态名称副本或长期无 HOOK 绑定；跨越调用的只有日志签名缓存与下文的待返回记录。
 
 ### 日志签名缓存
 
@@ -196,8 +198,8 @@ Windows 已经完成的静态导入直接按调用终点取得名称，无需先
 loader 的真实 TLS callback 只在普通返回处采集日志所需的返回值，以及 `loader_tls_returned` 的 PC / SP。消费这些字段后，callback 沿原 Windows 帧正常 `ret`。HOST 根保持暂停；callback 返回不会触发完整现场采集、HOST 收尾或第二次现场安装。分析停止时保留 callback 的实际调用帧，Windows 展开沿真实帧处理。
 
 ```c
-/* dispatch 私有记录：每线程 call_state_t 持有 LIFO；只有 dispatch 改写计数、容量及 reported。
- * 每个实际执行帧持有 call_scope_t；嵌套返回丢弃本层，最外层分析暂停保留记录。 */
+/* dispatch 私有记录：每实例 call_state_t 持有 LIFO；只有 dispatch 改写计数、容量及 reported。
+ * 每个实际执行帧持有 call_scope_t；分析返回保留仍在途记录，到达异常或关闭完成落点时丢弃本范围余项。 */
 typedef struct call_pending {
     _Alignas(8) uint64_t signature_address; /* 借用签名地址；零表示无签名，只供标记 */
     gaddr_t return_pc;                /* 普通调用：入口栈顶返回地址；syscall：门续行 */
@@ -207,9 +209,9 @@ typedef struct call_pending {
 } call_pending_t;
 ```
 
-待返回记录不增加逐项 owner。线程根和嵌套公开调用以线程当前记录计数作为 `call_scope_t.base`，最外层公开调用的基线为零。嵌套调用返回时，记录数退回自身基线；最外层分析暂停时则保留待返回项。公开终结异常由 Windows 完成真实展开、到达异常完成落点后，runtime 调用 `call_scope_discard` 丢弃本范围余项；展开期间正常返回的 API 继续消费实际结果，分析暂停不提前丢弃记录。线程根及数组在线程真实终止后释放。
+待返回记录不增加逐项 owner。每个 Uc 实例拥有自己的 call_state，同实例嵌套以当前记录计数作为 `call_scope_t.base`，新进入或恢复另一实例时基线为零。公开执行返回不按嵌套深度撤销记录；仍在途的调用保存在所属实例数组中，不与其它实例的 SP 或返回地址比较。展开期间正常返回的 API 继续消费实际结果，分析暂停保留在途记录。到达公开异常完成落点或[实例关闭](runtime.md#实例关闭)完成落点时，runtime 调用 `call_scope_discard` 将记录数退回本范围基线。实例关闭时释放数组；真实线程的日志文件仍由线程资源所有者管理。
 
-消费循环按实际 HOST 续行帧的基线与 guest SP 判断哪些调用帧已结束，不比较不同 HOST 调用帧或不同 guest ABI 的 SP。Windows callback 使用所属实际 HOST 续行的记录范围，在普通返回处立即消费尾调用的结果，因此不依赖未来再次发生 NX。嵌套帧结束时，本层尚未返回的记录失效，不打印结果；最外层暂停后仍使用同一线程 LIFO，供原 Windows 帧实际返回时消费。
+消费循环按实际 HOST 续行帧的基线与 guest SP 判断哪些调用帧已结束，不比较不同实例或不同 guest ABI 的 SP。Windows callback 使用所属实例的实际 HOST 续行范围，在普通返回处立即消费尾调用的结果，因此不依赖未来再次发生 NX。分析暂停后仍使用同一实例 LIFO，供原 Windows 帧实际返回时消费；结束 HOST 嵌套帧本身不表示 Windows 调用已经结束。
 
 SDK 头文件批量提供常见 Windows API 的签名和布局。生成阶段排除不支持的 ABI，运行时只消费生成结果。SDK 类型只用于 ABI 解码和内容格式化，生成结果不保留供输出的类型名；参数取值类别直接复用根值布局。
 
@@ -231,15 +233,18 @@ typedef struct call_return {
     BYTE x87[10];     /* FXSAVE 逻辑 ST0；由本次签名所属 ABI 选择 */
     bool code64;      /* 本次实际返回现场的执行架构；不跨架构比较栈位置 */
 } call_return_t;
-call_state_t *call_state_create(void); /* 本线程取得；关闭参数日志时不分配 */
-void call_state_destroy(call_state_t *state); /* 线程 signaled 后回收 */
+call_state_t *call_state_create(void); /* 实例取得；关闭参数日志时不分配 */
+void call_state_destroy(call_state_t *state); /* 实例关闭时回收 */
 call_scope_t call_scope_begin(call_state_t *state, bool nested);
-void call_scope_discard(call_scope_t *scope); /* 嵌套帧结束或终结展开完成时丢弃本范围 */
+void call_scope_discard(call_scope_t *scope); /* 到达异常或关闭完成落点时丢弃本范围余项 */
+/* 本线程、无项目锁、非 VEH。按 UTF-16 代码单元数读取借用的文本，返回带 L 前缀和引号的 UTF-8 文本。
+ * 调用方打印后用 common_free 释放，分配失败沿 common 致命路径处理。 */
+char *call_format_wide(const wchar_t *text, size_t count);
 void call_log_result(const char *format, ...);
 void call_log_result64(const char *format, ...); /* AMD64 ABI，本次真实原生帧 */
 ```
 
-scope、state 及 pending 的共享字段使用固定 64 位地址/计数与单字节标记，保留 x64 原有计数能力；同一线程仍只有一份数组，由 dispatch 写入，真实线程 signaled 后回收。地址只借用当前进程对象，签名图仍由原 HOST 格式化路径消费。
+scope、state 及 pending 的共享字段使用固定 64 位地址/计数与单字节标记，保留 x64 原有计数能力；每实例只有一份数组，由 dispatch 写入，实例关闭时回收。同一实例的执行同步遵循 UC 接口前提，不增加共享锁。地址只借用当前进程对象，签名图仍由原 HOST 格式化路径消费。
 
 `call_log_result64` 从当前真实原生帧借用稳定 scope 地址，在实际报告时重新读取该 scope 的 state、当前 pending 根和计数，再标记本范围栈顶。原 Windows 调用中的回调或嵌套执行可使数组增长，禁止缓存 pending 元素或 reported 指针。原生参数列表仅在本地 AMD64 ABI 消费，trace 只接收借用的 tid/file 和格式化参数。普通 call_prepare、签名查找、参数展开与返回处理留在原 HOST 阶段。
 

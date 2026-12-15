@@ -72,12 +72,14 @@ C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`
 |---|---|---|
 | `src/backend/common.c`、`src/backend/handlers/thread.c` | `/clang:-fno-builtin-memcpy` | 保留标准 `memcpy` 的实际调用，让必要拷贝、观察读取和 CONTEXT 访问中的实际访存异常沿被调函数帧进入各自的局部 SEH |
 | `src/backend/runtime/execute.c` | `/clang:-fno-builtin-memcmp` | 保留标准 `memcmp` 的实际调用，让代码页比较的实际访存异常进入所属局部 SEH |
+| PE32 内嵌的 AMD64 C 源文件 | `/clang:-fno-builtin` | 由根目录的自定义命令单独编译，生成 AMD64 对象 |
+| 上述文件中的 `common_native64.c`、`native_policy64.c`、`hardware_query.c`、`hardware_io.c`、`hardware_identity.c` | `/EHa` | 启用异步异常处理。后三个共享源文件编译为 AMD64 对象时还定义 `UC_WIN_NATIVE64` |
 | 链接 | `/INCREMENTAL:NO` | 禁用增量链接，汇编导出的陷阱桩与探测指令标号必须指向真实指令，不能由 ILT 跳板替代 |
-| x86 的 `runtime/context_x86.asm`、`loader/tls_x86.asm` | `/safeseh` | 生成与 x86 SafeSEH 兼容的汇编对象 |
+| x86 的 `common_native_x86.asm`、`runtime/context_x86.asm`、`loader/tls_x86.asm` | `/safeseh` | 生成与 x86 SafeSEH 兼容的汇编对象 |
 
 `-fno-builtin-memcpy` / `-fno-builtin-memcmp` 只用于表内文件，不关闭整个后端的优化；访存结果的处理边界见 [common](docs/common.md#访存与参数)。选项定义见 [Clang 内建函数选项](https://clang.llvm.org/docs/ClangCommandLineReference.html#cmdoption-clang-fno-builtin)、[MSVC 增量链接](https://learn.microsoft.com/en-us/cpp/build/reference/incremental-link-incrementally?view=msvc-170)与 [SafeSEH](https://learn.microsoft.com/en-us/cpp/build/reference/safeseh-image-has-safe-exception-handlers?view=msvc-170)。
 
-`common.c` 由根目录的 `ucwin_backend` 目标编译，其余表内 C 文件由 Unicorn 子目录的目标编译；CMake 的源文件选项分别设置在对应目标所在目录。
+表内的 `common.c` 由根目录的 `ucwin_backend` 编译，`handlers/thread.c` 和 `runtime/execute.c` 由 Unicorn 子目录的 `unicorn` 与 `unicorn_static` 目标编译。构建 PE32 时，根目录的自定义命令先编译内嵌的 AMD64 源文件，再用 `scripts/pack-native-object.ps1` 将每个 `.amd64.obj` 打包成 `.native.obj`。`ucwin_native64` 汇集这些外部对象，两个 Unicorn 目标将它们纳入构建。
 
 ### 构建 Python wheel
 
@@ -322,14 +324,17 @@ u = WinUc(UC_MODE_64)                        # 只建立 Windows 接管实例
 | `mem_protect` / `mem_unmap` / `mem_regions` | 修改内存保护、撤销页面提交或枚举样本内存。真实地址适配见[接管内存接口](docs/region.md#接管内存接口) |
 | `hook_add` / `hook_del` | 添加和删除用户 hook，CODE/MEM hook 观察样本的仿真执行 |
 | `ctl_remove_cache` / `ctl_flush_tb` | 使用同一实例的翻译缓存控制能力 |
+| `close()` | 关闭实例并释放实例资源。仍有未返回的原生调用且承载线程尚未结束时，须在原线程显式关闭 |
 
 `mem_map` 示例中的地址必须位于本进程可分配的范围内，实际地址冲突以 `UcError` 返回。`mem_unmap` 撤销页面提交，但保留地址范围（reservation）直到所属实例关闭；同一实例可以在该范围内重新提交页面。WinUc 的真实地址模型不使用 `mem_map_ptr` 或 MMIO，这些入口当前返回 `UC_ERR_ARG`。
 
 `count` 不计入原生 Windows 指令。`timeout` 从本次公开执行调用开始计时。原生 API 阻塞期间，后端保留停止请求，待控制返回后端后再处理。
 
-公开执行返回前，后端暂停样本线程集合中的目标线程，并保存本次真实挂起操作对应的句柄；继续执行时，再按保存的集合恢复线程。Python 调用线程不会仅因调用过 WinUc 就被加入样本暂停集合。具体边界见 [runtime](docs/runtime.md#执行入口与宿主续行)。
+最外层公开执行返回前，后端暂停样本线程集合中的目标线程，并保存本次真实挂起操作对应的句柄；继续执行时，再按保存的集合恢复线程。嵌套执行返回时不另行暂停线程。Python 调用线程不会仅因调用过 WinUc 就被加入样本暂停集合。具体边界见 [runtime](docs/runtime.md#执行入口与宿主续行)。
 
-公开仿真调用发生错误时，Python 抛出 `UcError`，其 `errno` 对应相应的 `UC_ERR_*`。Python hook 抛出的异常也会经原绑定返回脚本。绑定使用原有的 finalizer 释放实例的底层句柄，没有新增 `close()` 方法。一次停止不会释放实例；完整任务的资源生命周期以所属 Python 进程结束为边界。
+公开仿真调用发生错误时，Python 抛出 `UcError`，其 `errno` 对应相应的 `UC_ERR_*`。Python hook 抛出的异常也会经原绑定返回脚本。
+
+停止执行会保留实例。`WinUc.close()` 在底层 `uc_close` 成功后撤销 finalizer 并清空句柄。关闭失败时抛出 `UcError`，实例和 finalizer 仍然保留。存在在途原生调用时，按[实例关闭](docs/runtime.md#实例关闭)的要求在原线程关闭成功后再丢弃最后一个引用。关闭实例不会结束进程级后端，完整任务的资源生命周期以所属 Python 进程结束为边界。
 
 ## 示例：停止、修改与继续
 

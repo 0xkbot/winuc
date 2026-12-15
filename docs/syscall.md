@@ -12,7 +12,7 @@
 
 本模块门帧与门返回桩承担实际 syscall ABI 适配，HOST 续行统一由 [runtime](runtime.md#转移入口) 的系统 CONTEXT 恢复。
 
-Wine 11.0 的 AMD64 ntdll 存根还包含经 `call [0x7ffe1000]` 进入 `__wine_syscall_dispatcher` 的路径，其输入与返回依赖 Wine 的实际 `syscall_frame`，见 [Wine 11.0 原生分派实现](https://github.com/wine-mirror/wine/blob/wine-11.0/dlls/ntdll/unix/signal_x86_64.c)。当前门适配未覆盖该间接 CALL；普通系统模块页因 guest 改权或写入而登记为 guest、随后由 UC 仿真该存根时，不能将此路径视为已支持的 SYSCALL 门。普通原生 API 交接仍沿 Wine 自身的调用帧执行。
+Wine 11.0 的 AMD64 ntdll 存根还包含经 `call [0x7ffe1000]` 进入 `__wine_syscall_dispatcher` 的路径，其输入与返回依赖 Wine 的实际 `syscall_frame`，见 [Wine 11.0 原生分派实现](https://github.com/wine-mirror/wine/blob/wine-11.0/dlls/ntdll/unix/signal_x86_64.c)。当前门适配未覆盖该间接 CALL；普通系统模块页因 guest 改权而登记为 guest、随后由 UC 仿真该存根时，不能将此路径视为已支持的 SYSCALL 门。普通原生 API 交接仍沿 Wine 自身的调用帧执行。
 
 ## 门种类
 
@@ -91,7 +91,7 @@ x86 分派只遍历 FS:[0] 登记链，不按返回地址展开，因此门返�
 
 ```c
 /* syscall.c。本承载线程、无项目锁；context 为本次交接现场（env 已由 Uc CPU 导出），gate / continuation 来自本次退出。
- * 以 EAX 查所属 ABI 的服务号表，按门种类在 guest 栈建立门帧（完整 guest 地址读写，实际失败经致命路径终止），
+ * 以 EAX 查所属 ABI 的服务号表，按门种类在 guest 栈建立门帧（完整 guest 地址读取及直接写入，写入不改权，实际失败经memory_copy致命路径终止），
  * 并把 context 改为门调用帧：收录时 SP 为门调用帧入口、RCX 取 R10（x64），返回 NT 目标地址，PC 由调用方设置；
  * 未收录时 PC 为门返回桩、SP 为门返回桩入口、返回值寄存器为 STATUS_INVALID_SYSTEM_SERVICE，返回 0。 */
 gaddr_t syscall_adapt(runtime_cpu_state_t *context, gaddr_t continuation, runtime_syscall_gate_t gate);

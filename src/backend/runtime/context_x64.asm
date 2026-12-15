@@ -15,6 +15,7 @@ public context_probe_write_insn
 public context_trap_raise_resume
 public context_return_boundary
 public context_exception_boundary
+public context_close_complete
 
 .code
 
@@ -61,6 +62,9 @@ context_return_boundary::
     call context_capture_public
     int 3
 context_exception_boundary::
+    call context_capture_public
+    int 3
+context_close_complete::
     call context_capture_public
     int 3
 context_public_frame endp
@@ -194,73 +198,43 @@ context_atomic_cas_16 proc
     jmp context_atomic_probe_return
 context_atomic_cas_16 endp
 
-; runtime_probe_t.value is at 168; its existing fault/identity prefix is unchanged.
-context_value_read_1 proc
-    movzx eax, byte ptr [rdx]
-    jmp context_value_read_done
-context_value_read_1 endp
-context_value_read_2 proc
-    movzx eax, word ptr [rdx]
-    jmp context_value_read_done
-context_value_read_2 endp
-context_value_read_4 proc
-    mov eax, dword ptr [rdx]
-    jmp context_value_read_done
-context_value_read_4 endp
-context_value_read_8 proc
-    mov rax, qword ptr [rdx]
-    jmp context_value_read_done
-context_value_read_8 endp
-context_value_read_done proc
-    mov [rcx+168], rax
-    mov dword ptr [rcx+16], 0
-    jmp context_probe_return
-context_value_read_done endp
-context_value_write_1 proc
-    mov byte ptr [rdx], r8b
-    jmp context_value_write_done
-context_value_write_1 endp
-context_value_write_2 proc
-    mov word ptr [rdx], r8w
-    jmp context_value_write_done
-context_value_write_2 endp
-context_value_write_4 proc
-    mov dword ptr [rdx], r8d
-    jmp context_value_write_done
-context_value_write_4 endp
-context_value_write_8 proc
-    mov qword ptr [rdx], r8
-    jmp context_value_write_done
-context_value_write_8 endp
-context_value_write_done proc
-    mov dword ptr [rcx+16], 0
-    jmp context_probe_return
-context_value_write_done endp
-
 ; ---------------------------------------------------------------- 投递原语对断点 PC 调整的测量桩（runtime_exception_init）
 ; context_trap_raise(raise, record, context)：以本桩当前现场投递 record（docs/exception.md#仿真指令故障向-windows-投递）。
 ; RtlCaptureContext 取本桩现场，再写 PC = context_trap_raise_resume、SP = 入口 SP（栈顶为返回地址），
-; 以 raise(record, context, TRUE) 发起。测量 VEH 记录后把 PC 改回续行标号、RAX 置 0，续行 ret 返回调用方；
+; 以 raise(record, context, TRUE) 发起。初始化帧的 SEH filter 记录后把 PC 改回续行标号、RAX 置 0，续行 ret 返回调用方；
 ; 系统调用返回时 RAX 为其状态，原样返回。
-context_trap_raise proc
-    mov [rsp+8], rcx            ; raise
-    mov [rsp+10h], rdx          ; record
-    mov [rsp+18h], r8           ; context
-    sub rsp, 28h                ; 影子空间并对齐
+context_trap_raise proc frame
+    push rbp
+    .pushreg rbp
+    sub rsp, 40h
+    .allocstack 40h
+    .endprolog
+    mov [rsp+20h], rcx
+    mov [rsp+28h], rdx
+    mov [rsp+30h], r8
     mov rcx, r8
     call RtlCaptureContext
-    mov rdx, [rsp+28h+18h]
+    mov rdx, [rsp+30h]
     lea rax, context_trap_raise_resume
-    mov [rdx+0F8h], rax         ; CONTEXT.Rip
-    lea rax, [rsp+28h]
-    mov [rdx+98h], rax          ; CONTEXT.Rsp = 入口 SP
-    mov rcx, [rsp+28h+10h]
+    mov [rdx+0F8h], rax
+    lea rax, [rsp+48h]
+    mov [rdx+98h], rax
+    mov rax, [rsp+40h]
+    mov [rdx+0A0h], rax
+    mov rcx, [rsp+28h]
     mov r8d, 1
-    call qword ptr [rsp+28h+8]
-    add rsp, 28h
+    call qword ptr [rsp+20h]
+    add rsp, 40h
+    pop rbp
+    jmp context_trap_raise_resume
+context_trap_raise endp
+; Submitted PC and Windows PC-1 are separate leaf returns with the entry SP.
+; Neither may inherit the allocating call function's unwind recipe.
+context_trap_leaf proc
+    ret
 context_trap_raise_resume::
     ret
-context_trap_raise endp
+context_trap_leaf endp
 
 ; ---------------------------------------------------------------- syscall 门返回桩（docs/syscall.md#syscall）
 ; 入口 SP 为门帧 S：S+0x90 起为 machine frame（RIP=续行 PC、CS、RFLAGS=入口 flags、RSP=原 SP、SS）。
@@ -276,5 +250,13 @@ syscall_gate_return proc frame
     iretq
 syscall_gate_return endp
 
+
+; Windows unwind links the ordinary close function back to the stopped guest PC/SP.
+context_close_frame proc frame
+    .pushframe
+    .allocstack 20h
+    .endprolog
+    ud2
+context_close_frame endp
 
 end

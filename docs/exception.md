@@ -1,8 +1,8 @@
 # 异常交接
 
-本文定义仿真故障投递、指令真机重放与平台约束。Unicorn 补丁可见声明归 runtime.h，现场与重放内部声明归 runtime_int.h；投递与原生交接共用 [context_enter_guest_cpu](runtime.md#转移入口)，最终未处理异常的返回与线程终止见 [runtime 事件处理](runtime.md#事件处理)。
+本文定义仿真故障事实、Windows 记录转换与平台约束。Unicorn 补丁可见事实及接口归 runtime.h，现场安装内部声明归 runtime_int.h；投递与原生交接共用 [context_enter_guest_cpu](runtime.md#转移入口)，最终未处理异常的返回与线程终止见 [runtime 事件处理](runtime.md#事件处理)。
 
-真实 Windows 调用中的异常交 Windows 和样本处理：不吸收、不改写异常码、不归入后端致命路径、不在宿主栈上搜索。只有当 Windows 将仍未处理的异常分派到公开实例栈底的[终结帧](runtime.md#终结帧与返回边界)，并完成真实展开、到达异常完成落点后，后端才以 `UC_ERR_EXCEPTION` 将结果带回调用方。WinUc 的仿真指令事件先遵循原 Unicorn hook 消费语义，未消费时同样投递 Windows；公开实例与内部线程根共用此路径。普通 Uc 保持原错误返回。后端仅认领由我方去 X 产生且满足[NX 归属条件](runtime.md#nx-交接)的执行异常，以及精确探测和重放异常。
+真实 Windows 调用中的异常交 Windows 和样本处理：不吸收、不改写异常码、不归入后端致命路径、不在宿主栈上搜索。只有当 Windows 将仍未处理的异常分派到公开实例栈底的[终结帧](runtime.md#终结帧与返回边界)，并完成真实展开、到达异常完成落点后，后端才以 `UC_ERR_EXCEPTION` 将结果带回调用方。WinUc 的仿真指令事件先遵循原 Unicorn hook 消费语义，未消费时同样投递 Windows；公开实例与内部线程根共用此路径。普通 Uc 保持原错误返回。后端仅认领由我方去 X 产生且满足[NX 归属条件](runtime.md#nx-交接)的执行异常，以及精确探测异常。
 
 普通异常搜索、继续、展开和终止由 Windows 完成。原始 VEH/VCH/SEH、过滤器和函数表不替换；guest 处理器取指经我方 NX，再由当前层的 Uc 执行。
 
@@ -18,6 +18,8 @@ PE32 WoW64 的初始终结帧属于 x86 SEH；guest 切入 AMD64 后，异常按
 
 RaiseException、NtRaiseException、NtContinue、RtlRestoreContext、RtlUnwind 和 RtlUnwindEx 沿原调用帧进入 Windows。真实终结帧及 callback 边界保留 x86 SEH 链和 x64 展开信息，让 Windows 执行 finally 并到达实际返回目标；分别见 [runtime 返回边界](runtime.md#终结帧与返回边界)及 [runtime 停止](runtime.md#执行边界)。
 
+[实例关闭](runtime.md#实例关闭)的 AMD64 返回槽访问和虚拟展开发生在原线程的 GUEST 关闭入口。原生交接和异常投递不预先执行该步骤。guest 破坏的现场、栈和展开数据不由后端修复。关闭中实际发生的异常也沿上述 GUEST 分派流程处理。
+
 ## 仿真指令故障向 Windows 投递
 
 CPU 指令事件先调用原用户 hook。事件得到处理后按原 Unicorn 语义继续；未消费时，公开实例与内部线程根均按下图投递 Windows。普通与原子接管访存先交给无效内存 hook，修复后重试；未处理时沿同一投递边界处理，见[真实地址访存模型](runtime.md#真实地址访存模型)。
@@ -28,7 +30,7 @@ sequenceDiagram
     participant E as Windows 后端
     participant W as Windows 异常分派
     U-->>E: hook 未消费，写入实际访存异常或 CPU 原始信息，完全退出
-    E->>E: CPU 真机重放取得记录；访存补故障指令地址，组成 EXCEPTION_RECORD
+    E->>E: CPU 故障事实转换记录；访存补故障指令地址，组成 EXCEPTION_RECORD
     E->>E: 调用帧 guest_context 保存故障；捕获本层 host_context 并安装 sample
     E->>W: 在来源 SP 上直接调用 NtRaiseException(record, guest_context, TRUE)
     W->>W: 内核读取记录与现场，在样本栈建立分派帧；两者内容失效
@@ -42,16 +44,20 @@ sequenceDiagram
 
 `runtime_execute` 从实例故障描述组成当前HOST帧的完整地址异常事实和固定CPU输入；PC为故障指令，SP为实际样本栈。实际安装入口按CPU的CS选择Windows ABI，在真实调用帧上组成对应EXCEPTION_RECORD与系统CONTEXT。调用方拥有本次存储，安装窗口按[common](common.md#现场安装与续行原语)执行。Windows 11 26300 x64 / WoW64 与 Wine 11 新 WoW64 在目标 guest 栈建立分派副本，后续处理器与续行消费系统副本，原调用帧缓冲可复用。Wine 的浮点现场修复见[下文](#wine-11-新-wow64-现场修复)。
 
-**投递原语对 `STATUS_BREAKPOINT` 的 PC 调整**：Windows 11 26300 x64 的 `NtRaiseException` 对 `STATUS_BREAKPOINT` 将分派 PC 减 1，WoW64 x86 保留输入 PC，`ExceptionAddress` 均不变。后端在初始化时测出当前承载环境的调整量，投递时补偿，使样本处理器取得真机重放给出的原生提交 PC；Wine 使用同一测量，不按位数硬编码：
+**投递原语对 `STATUS_BREAKPOINT` 的 PC 调整**：Windows 11 26300 x64 的 `NtRaiseException` 对 `STATUS_BREAKPOINT` 将分派 PC 减 1，WoW64 x86 保留输入 PC，`ExceptionAddress` 均不变。后端在初始化时测出当前承载环境的调整量，投递时补偿，使样本处理器取得故障事实定义的原生提交 PC；Wine 使用同一测量，不按位数硬编码：
 
 | 项 | 契约 |
 |---|---|
-| 测量 | `runtime_exception_init` 在后端初始化时经汇编桩 `context_trap_raise` 以私有入口 `NtRaiseException` 投递一次 `STATUS_BREAKPOINT`：现场 PC 为桩内续行标号、SP 为桩当前 SP；临时 First=1 VEH 只认领 `ExceptionAddress` 等于该标号的这次投递，记 `raise_breakpoint_delta = ContextRecord PC - 标号`，再把 PC 改回标号并返回 `EXCEPTION_CONTINUE_EXECUTION`，桩返回调用方。本机预期 x64 为 -1、WoW64 x86 为 0；Wine 由同一测量取得 |
-| 状态 | `raise_breakpoint_delta`：execute.c持有宿主ABI实测值；PE32的native64实测值由context_native_init通过原生测量桩取得并在context_native32.c持有。均为初始化写一次、进程期只读；读者为context_replay_cpu，按实际CS选择getter |
-| 补偿 | `context_replay_cpu` 在异常码为 `STATUS_BREAKPOINT` 时把安装现场的 PC 改为 `提交 PC - raise_breakpoint_delta`，使分派帧中的 PC 等于原生提交 PC；记录本身（`ExceptionAddress`、参数）不变 |
+| 测量 | `runtime_exception_init` 在后端初始化的实际 HOST 调用帧上建立 SEH scope，经汇编桩 `context_trap_raise` 以私有入口 `NtRaiseException` 投递一次 `STATUS_BREAKPOINT`：现场 PC 为续行标号、SP 为桩入口 SP；帧过滤器只认领异常码为断点且 `ExceptionAddress` 等于该标号的这次投递，记 `raise_breakpoint_delta = ContextRecord PC - 标号`，再把 PC 改回标号、返回寄存器置 0，返回 `EXCEPTION_CONTINUE_EXECUTION`，桩正常返回调用方。本机预期 x64 为 -1、WoW64 x86 为 0；Wine 由同一测量取得 |
+| 状态 | `raise_breakpoint_delta`：exception.c 持有宿主 ABI 实测值；PE32的native64实测值由context_native_init通过原生测量桩取得并在context_native32.c持有。均为初始化写一次、进程期只读；读者为runtime_exception_convert，按实际CS选择getter |
+| 补偿 | `runtime_exception_convert` 在异常码为 `STATUS_BREAKPOINT` 时把安装现场的 PC 改为 `提交 PC - raise_breakpoint_delta`，使分派帧中的 PC 等于原生提交 PC；记录本身（`ExceptionAddress`、参数）不变 |
 | 范围 | 只作用于后端投递（仿真产生的 `CC`、`CD 03` 等）；样本自行调用 RaiseException / NtRaiseException 沿通用原生路径，保持 Windows 原语义，不补偿 |
 
-VEH 不因异常由后端投递就认领它。本次投递按精确记录身份继续 Windows 搜索；VEH 只处理已确认的我方 NX、本线程在途 GUEST 探测访问指令的异常，以及本线程重放槽内的异常。三者之外的异常继续搜索，不得仅凭 PC 所属模块、栈或原生域标记一概吸收。
+测量不注册临时 VEH，也不改变已有宿主处理器顺序。初始化此时尚未运行样本；调试器和已有进程 VEH 仍先于帧 SEH 执行，后端不建立优先级维护或抢先消费后的补救协议。顺序依据 [Vectored Exception Handling](https://learn.microsoft.com/en-us/windows/win32/debug/vectored-exception-handling)，帧过滤与继续执行依据 [try-except](https://learn.microsoft.com/en-us/cpp/cpp/try-except-statement)。
+
+x64 测量调用函数保留真实展开信息，提交 PC 与系统调整后的 PC−1 分别位于两个独立的 `ret` 叶落点，均使用捕获的入口 SP；不把调用函数的栈分配展开规则应用到叶落点。x86 使用初始化 HOST 帧的真实 FS 异常链。叶函数按栈顶返回地址继续搜索的依据见 [x64 异常处理](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64)。`NtRaiseException` 实际返回非零时，在已建立的 `runtime-fault.log` 记录一次原始状态后终止；最小通道失败沿 [common](common.md#致命终止) 直接终止。
+
+VEH 不因异常由后端投递就认领它。本次投递按精确记录身份继续 Windows 搜索；VEH 只处理已确认的我方 NX、本线程在途 GUEST 探测访问指令的异常。这两类之外的异常继续搜索，不得仅凭 PC 所属模块、栈或原生域标记一概吸收。
 
 样本在投递前以 First=1 注册的 VEH 会排在我方 NX VEH 之前。AddVectoredExceptionHandler HOOK 在原调用后把我方 VEH 重新置首（见 [NX 交接](runtime.md#nx-交接)）；否则，样本 VEH 返回后的取指不再经过我方 NX。
 
@@ -66,6 +72,12 @@ VEH 不因异常由后端投递就认领它。本次投递按精确记录身份�
 当 guest SP 不在样本栈视图内时，例如指向调用方映射的内存或样本自建的栈，GUEST 期间的栈界限按[栈视图](runtime.md#栈视图)取 SP 所在的同属性区间。该区间下方的 guard 页不构成栈增长，触碰时按[一次性 PAGE_GUARD](#一次性-page_guard)投递，与原生切栈后的行为一致。
 
 栈增长失败时，按**本次 guest 故障指令的现场**构造并投递样本可见的 `STATUS_STACK_OVERFLOW`（`0xC00000FD`），`ExceptionAddress` 为该故障指令，提交的 CONTEXT 保留本次故障 PC 与样本栈现场；不得使用后端访存辅助代码的 PC/SP。投递在样本环境与样本栈上交 Windows 分派，不进入宿主栈搜索，也不被后端当作内部失败。原生路径的同类异常保留 Windows 原记录与现场。
+
+`STATUS_STACK_OVERFLOW` 不借用 AV 的参数布局。无效内存 hook 的访问分类使用本次实际请求地址，记录仍保留 Windows 提供的参数数与内容；不从不存在的第二项读取地址，也不补造 AV 参数。
+
+Wine 11.0 的 `RtlCreateUserStack` 在分配基址上方一页设置 guard，并提交其上整个栈区；不能据此承诺 Windows 式的逐步提交增长。`SetThreadStackGuarantee` 更新 `GuaranteedStackBytes`，但不移动该 guard。机制依据见 [Wine 栈建立](https://github.com/wine-mirror/wine/blob/wine-11.0/dlls/ntdll/thread.c#L310)及 [Wine 栈保证](https://github.com/wine-mirror/wine/blob/wine-11.0/dlls/kernelbase/thread.c#L585)。
+
+Wine 11.0 x64 在溢出后的真实展开中调用受管处理器时，NX 交接仍需要系统建立异常帧；剩余栈不足时，Wine 的 `virtual_setup_exception` 输出其栈溢出错误并直接 `abort_thread(1)`，后端无法保证返回 `UC_ERR_EXCEPTION` 或写入自身致命日志。后端不移动系统 guard、不另分配异常栈，也不替代系统展开。此失败边界依据 [Wine 异常帧建立](https://github.com/wine-mirror/wine/blob/wine-11.0/dlls/ntdll/unix/virtual.c#L4251)。
 
 ## 一次性 PAGE_GUARD
 
@@ -107,96 +119,45 @@ Unicorn 没有设置 CPL 的公开接口。x64 模式下，写 `UC_X86_REG_CS` /
 
 CPL 3 下，翻译器对 `HLT` 及 IOPL 不足的 `CLI` / `STI` 等生成 `EXCP0D_GPF`（`target/i386/translate.c`），按上表以 `STATUS_PRIVILEGED_INSTRUCTION` 投递。访存的 `cpu_mmu_index` 随之取用户索引；Unicorn 未开启分页时，这不改变访存权限判定。
 
-I/O 指令（`in` / `out` / `ins` / `outs`）同理。原 Unicorn 的 `gen_check_io`（`target/i386/translate.c`）直接返回，因此在任何 CPL 下都会执行指令并回调 `UC_HOOK_INSN`；集成补丁只在接管实例上恢复 QEMU 原有检查，原实例不变。CPL 3 且 IOPL 小于 3 时，检查会读取 TSS 的 I/O 位图。由于 Unicorn 的 TR 无效，`helper_check_io` 按 `GETPC` 恢复现场并抛出 `EXCP0D_GPF`，再经[真机重放](#真机重放)由 Windows 给出记录。该检查先于 IN/OUT hook，与真机先判权限、后访问端口的次序一致。
+I/O 指令（`in` / `out` / `ins` / `outs`）同理。原 Unicorn 的 `gen_check_io`（`target/i386/translate.c`）直接返回，因此在任何 CPL 下都会执行指令并回调 `UC_HOOK_INSN`；集成补丁只在接管实例上恢复 QEMU 原有检查，原实例不变。CPL 3 且 IOPL 小于 3 时，检查会读取 TSS 的 I/O 位图。由于 Unicorn 的 TR 无效，`helper_check_io` 按 `GETPC` 恢复现场并抛出 `EXCP0D_GPF`，故障事实注明特权原因，再经[记录转换](#cpu-故障事实与记录转换)投递 Windows。该检查先于 IN/OUT hook，与真机先判权限、后访问端口的次序一致。
 
-### 真机重放
+### CPU 故障事实与记录转换
 
-仿真与真实环境只差执行上下文：同一条指令在同一 guest 现场由真实处理器执行时，Windows（Wine 为其信号处理）产生的异常记录就是样本应看到的记录。后端不按 QEMU 异常号映射异常码、地址或参数，而是在 guest 现场下把该指令（或下表的代理指令）交真实处理器执行一次，取得 Windows 生成的 `EXCEPTION_RECORD` 与 CONTEXT，平移回 guest 地址后投递。访存故障不经重放，仍由 [GUEST 探测](runtime.md#真实地址访存模型)取得 Windows 实际结果。
-
-**入口（`runtime_cpu_exception`，execute.c）**：集成补丁在 `cpu_handle_exception` 中原 Unicorn 停止报错的两处调用该函数，且只对接管实例生效。这两处是 `EXCP06_ILLOP` 的无 hook 分支，以及 `UC_HOOK_INTR` 无人注册的分支。传入参数包括 QEMU 异常号、`exception_is_int`、指令起点和 `CPUX86State.win_insn_info`。
-
-`win_insn_info` 使用 runtime.h 中的 `RUNTIME_INSN_*`。集成补丁将它写入 `insn_start` 的第 2 附加字；需要经 `GETPC` 恢复现场的 helper 异常，由 `restore_state_to_opc` 取回该值。`gen_exception` / `gen_interrupt` 不恢复现场，而是直接写入该值；交给后端后将它清零。
-
-`runtime_cpu_exception` 返回 `void`，只写本实例的原始异常信息 `runtime_instance_t.cpu_fault`，不构造异常记录，并设置 `exit = RUNTIME_EXIT_EXCEPTION`。调用方复位当前 CPU 异常号并设置 `win_exit`，使内层完全退出，不提前设置 `invalid_error`。`runtime_execute` 通过重放取得真实记录并投递 Windows；公开实例与内部线程根没有不同的异常消费策略。最终未处理异常到达公开实例终结帧时，由终结处理器设置 `UC_ERR_EXCEPTION` 并沿真实展开返回；普通 Uc 保持 `#UD` 的 `UC_ERR_INSN_INVALID` 等原错误结果。
-
-x86 `int 2eh` 仍写入 `RUNTIME_EXIT_SYSCALL`（[syscall](syscall.md)）。Windows 用户态不产生的异常号（NMI、`#NM`、`#DF`、`#PF`、`#AC`、`#MC`）沿 [common](common.md#致命终止) 终止，原因为 `cpu_exception_outside_user_mode`。QEMU 的 `check_exception` 用 `old_exception` 判断嵌套；原实现只在 Unicorn 不调用的 `do_interrupt` 中清除它，导致同一实例的第二次 `#DE` / `#GP` 被升级为 `#DF`。补丁在接管实例处理异常时将该值复位为 -1。
+后端不复制或原生重执行 guest 指令。Unicorn 在真实故障生产处记录必要原因；hook 未消费时，将同一份事实交给 runtime，完全退出内层后转换并投递。事实只在该实例本次异常退出期间有效，由下一次异常覆盖，不建立线程期 CONTEXT 镜像或临时可执行槽。
 
 ```c
-/* runtime.h：未消费的 CPU 事件通知；调用方随后完全退出内层，不返回事件处理策略。 */
-void runtime_cpu_exception(uc_engine *uc, int index, bool is_int, uint64_t start, uint32_t info);
-
-typedef enum runtime_replay_kind {   /* 重放形式；runtime_cpu_exception 写，context_replay_cpu 逐项处理 */
-    RUNTIME_REPLAY_INSN,             /* 原指令字节：含待处理#MF等待指令的故障类，以及软件中断 */
-    RUNTIME_REPLAY_STEP,             /* EFlags.TF 单步：Unicorn 已执行完该指令，不可再执行；代理为带 TF 的 1 字节 nop */
-    RUNTIME_REPLAY_ILLEGAL,          /* 被集成补丁 VEX 闸门拒绝的指令：画像 CPU 不支持（hardware CPUID 交集），代理为 ud2，原指令不执行 */
-} runtime_replay_kind_t;
-
-typedef struct runtime_cpu_fault {   /* runtime_instance_t.cpu_fault；写：runtime_cpu_exception；读：context_replay_cpu；有效期为内层退出至本次重放完成 */
-    gaddr_t           start;     /* INSN / ILLEGAL：指令起点；STEP：已执行指令的下一条。集成补丁按 QEMU 恢复的指令现场提供 */
-    runtime_replay_kind_t kind;
-    uint8_t           disp_offset; /* x64 RIP 相对 disp32 在指令内的偏移，无则 0；集成补丁经 insn_start 附加字提供。只对 INSN 取用：
-                                    * #DB 单步由不恢复现场的 helper 抛出，附加字可能为此前非异常恢复留下的值 */
-    bool              undefined;   /* QEMU 异常号为 EXCP06_ILLOP（决定“真机完成”时的处理） */
-    int               index;       /* QEMU 异常号，只用于致命诊断 */
-} runtime_cpu_fault_t;
-
-/* 本线程重放；Unicorn 已停、无项目锁、非 VEH，经 context_enter_guest 交接。成功时 *exception 与 *cpu 为按实际执行 ABI 平移回 guest 地址后的
- * Windows 记录与现场；“真机完成”且非 #UD 时沿致命路径终止，不返回。 */
-void context_replay_cpu(runtime_frame_t *layer, const runtime_cpu_fault_t *fault,
-    runtime_memory_exception_t *exception, runtime_cpu_state_t *cpu);
+typedef enum runtime_exception_cause {
+    RUNTIME_EXCEPTION_ARCHITECTURAL,
+    RUNTIME_EXCEPTION_DIVIDE_OVERFLOW,
+    RUNTIME_EXCEPTION_PRIVILEGED,
+    RUNTIME_EXCEPTION_MEMORY,
+} runtime_exception_cause_t;
+typedef struct runtime_exception_facts {
+    uint64_t pc, next_pc;
+    int vector, error_code;
+    bool software_interrupt;
+    runtime_exception_cause_t cause;
+    uint32_t simd_cause;
+} runtime_exception_facts_t;
+/* 当前活动 Uc、无项目锁、非 VEH；复制本次事实并请求退出。
+ * pc 为故障指令，next_pc 为软件中断续行；TF trap 的 pc 已是提交后的下一指令。
+ * x86 INT 2Eh 保留现有平台服务路由。 */
+void runtime_cpu_exception(uc_engine *uc, const runtime_exception_facts_t *facts);
 ```
 
-**重放槽**：每个已登记线程在登记处取得两页，由 `runtime_identity_t.replay_slot` 以完整 `gaddr_t` 持有。默认槽使用宿主可寻址的系统分配；RIP 相对重放的临时槽按完整 guest 地址请求真实 NtAllocateVirtualMemory。第一页使用 `PAGE_EXECUTE_READWRITE`，作为槽页；第二页使用不可执行的 `PAGE_READWRITE`。线程回收时通过完整地址的 NtFreeVirtualMemory 释放这两页（见[线程登记与回收](runtime.md#线程登记与回收)）。槽页按 [CFG 有效调用目标](handlers/memory.md#cfg-有效调用目标)以带 X 的保护建立。
+`raise_interrupt2` 的每次出口完整写入原因和 SIMD 信息；普通出口显式写 ARCHITECTURAL / 0，不借用上次异常的状态。除法 helper 的非零商溢出分支写 DIVIDE_OVERFLOW；CPL/IOPL 拒绝点写 PRIVILEGED；对齐与地址故障写 MEMORY。SIMD 的 `simd_cause` 为本次操作未屏蔽的异常原因，不能从含历史 sticky 位的最终 MXCSR 猜测；MXCSR 同时保留本次计算产生的 sticky 位，不因溢出或下溢未屏蔽而删除 precision 位。依据为 Windows 11 22631 与 Wine 11.0 两 ABI 的实际 SSE 溢出观察。x87 延迟异常消费 CPU 已保存的控制字、状态字与错误指令位置。
 
-指令副本放在槽页末端，末字节紧邻页边界，越过页边界取指会产生执行 AV。x64 且 `disp_offset` 非 0 时，本次重放改用在 `start` 的 ±2GB 内临时分配的同形两页。副本中的 disp32 改写为 `原 disp + (start - 副本起点)`，使有效地址不变；重放完成后立即释放本次临时两页。
+记录转换保留 fault、trap 与软件中断的 PC 区别。普通故障设置 Windows 用户现场所需 RF；TF trap 清 TF。x64 与 WoW64 的 flags 及断点投递补偿分别按所属 ABI 处理。断点、断言、整数除零/溢出、特权、段/对齐、x87 与 SIMD 使用本次生产事实；不读 guest 指令重新译码，不重放写入、原子或其它副作用。
 
-| 形式 | 槽内内容 | 现场 | 平移基准 |
-|---|---|---|---|
-| `INSN` | guest 指令前 k 字节（k 从 1 起） | guest 现场，PC = 副本起点 | 副本起点 ↔ `start` |
-| `STEP` | 页末 1 字节 `90` | guest 现场（已执行后），EFlags.TF 置位，PC = 页边界 - 1 | 页边界 ↔ `start` |
-| `ILLEGAL` | 页末 `0F 0B` | guest 现场，PC = 副本起点 | 副本起点 ↔ `start` |
-
-**一次尝试**：`context_replay_cpu` 按CPU实际CS选择安装ABI。宿主同ABI路径把本次两页基址写入 `runtime_thread.replay_active`（尝试结束置0），经 `context_enter_guest_cpu` 进入；PE32的AMD64路径经 `context_native_enter_replay`，本次真实C64帧持有重放槽与输出异常地址，native64 VEH保存完整记录与CPU。处理器在槽内产生的异常由 [NX 交接](runtime.md#nx-交接)的重放认领分支按“先保存、后改写”写入本线程 `nx_input` 并经 landing 返回。每次尝试的结果按下表判定：
-
-| 结果 | 特征 | 动作 |
-|---|---|---|
-| 取指不完整 | 执行 AV，`ExceptionInformation[1]` = 页边界，`ExceptionAddress` = 副本起点 | k + 1 再试（仅 `INSN`）；指令在取指完成前不执行，无副作用 |
-| 真实异常 | 槽内其余任何异常 | 采用该记录与现场 |
-| 真机完成 | 执行 AV，`ExceptionAddress` = `ExceptionInformation[1]` = 页边界 | `undefined` 为真：改以 `ILLEGAL` 形式重放；否则 Unicorn 报出了真机不产生的异常，属仿真缺陷，沿 [common](common.md#致命终止) 终止（reason `emulated_fault_completes_natively`，带 PC 与 QEMU 异常号） |
-
-x86 自左向右译码，一条指令的严格前缀不构成完整指令，k 逐字节增长即得到准确长度，最多 15 次（处理器对超过 15 字节的指令产生 #GP，属“真实异常”）。
-
-**x87 待处理状态**：`#MF` 使用 `RUNTIME_REPLAY_INSN`。当前 CPU 的 x87/SSE/XSTATE 经系统 CONTEXT 安装后，槽内直接执行原等待指令，原指令地址为平移基准；Wine 的安装语义由[现场修复](#wine-11-新-wow64-现场修复)提供。
-
-**平移与投递**：若 `ExceptionAddress` 或 CONTEXT 的 PC 落在本次槽的两页内，后端对该字段加上平移量（`start` - 基准）；其余记录参数保持原样，例如 `int 2Dh` 的 EAX、`#GP` 的全 1 参数。
-
-重放输入从固定CPU传输格式按实际ABI构造安装现场，只取该ABI的系统布局寄存器组；宿主ABI使用g_context_flags，native64使用唯一native配置中的context_flags。VEH 现场还带有调试组与 `CONTEXT_EXCEPTION_*` 状态位；若原样用作投递现场，本机 WoW64 的 `NtRaiseException` 会返回 `STATUS_INVALID_PARAMETER`，这是 Windows 11 26300 WoW64 系统原语的行为。
-
-投递使用重放取得的现场，其中已包含内核对PC、EFlags.TF的调整；context_replay_cpu在地址平移后按实际输出CS选择宿主ABI或native64的初始化实测断点delta，补偿本次后端NtRaiseException投递，记录字段不变。重放期间，Windows 在 guest SP 下方建立分派帧，与原生执行该指令相同；Windows x64 没有红区。宿主进程附加调试器时，调试器会收到重放异常的首次机会通知，与 GUEST 探测相同。
-
-**边界**：
-
-| 情形 | 结果 |
-|---|---|
-| `int 29h`（`__fastfail`） | 真机语义为本进程立即以 `0xC0000409` 终止，重放照此发生 |
-| 非 VEX 的 `#UD` 指令在真机完成（画像未报告的特性，如 `movdiri` / `movdir64b`） | 改投 `ILLEGAL`；真机执行已发生的内存写不撤销 |
-| x87 待处理异常、SSE 浮点异常与对齐故障 | 接管实例设置 CR0.NE 与 CR4.OSXMMEXCPT，分别产生 `#MF` / `#XM`；有对齐要求的 SSE 内存操作在访存前产生 `#GP`。普通实例保持上游语义 |
-
-**浮点与对齐（已实现）**：接管实例的 SSE 浮点 helper 在每条指令开始时清空 softfloat 的本次异常标志，运算后将它们合入 MXCSR 的粘滞标志，掩码取当前 MXCSR。`float_status.x86_denormal_operand` 只由 managed attach 对本实例的 SSE 状态置位；softfloat 据此报告非 DAZ 输入的非正规数，实例销毁时该状态随 CPU 回收。
-
-未屏蔽异常在目的寄存器提交前抛出 `#XM`。目的 XMM/MMX 与整数结果保持故障前的值，比较指令不提交 EFlags；ROUND 的立即数抑制精度异常。尚未提交的结果只保存在 helper 内的局部临时值中，不新增持久 CPU 快照。已有 MXCSR 标志不会使后续无异常的指令再次抛错。
-
-x87 异常继续采用待处理状态，由等待指令按当前控制字与状态字中的未屏蔽异常触发 `#MF`，包括 FLDCW 后解除已有粘滞异常屏蔽的情况。LDMXCSR 的保留位按指令语义产生 `#GP`。未屏蔽除法不提交目的值，也不弹栈；FIP/FDP 随现场互转，不用零值覆盖。
-
-Windows 的浮点异常与 SEH 依据见 [Microsoft 浮点异常](https://learn.microsoft.com/en-us/windows/win32/debug/floating-point-exceptions)；指令标志、屏蔽及对齐要求见 [Intel SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf) 的 x87 与 SIMD 异常章节。最终异常记录仍由真机重放取得，不新增手写 Windows 异常映射。
-
-公开实例与内部线程根均通过重放取得真实记录后投递 Windows。普通 guest 异常不归入后端致命路径。guest 的浮点控制状态随 CONTEXT 安装到硬件，原生调用中未屏蔽浮点异常真实抛出。
+Windows 记录形式的依据为 Windows 11 22631 原生 x64 / WoW64 的实际异常分派观察，以及 Wine 11.0 的 `dlls/ntdll/unix/signal_x86_64.c`、`signal_i386.c` 对异常向量的转换。记录参数和现场格式见 [EXCEPTION_RECORD](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-exception_record)。
 
 ## 断点与单步
 
-断点、软件中断与单步同属[真机重放](#真机重放)：`CC`、`CD 03`、`int n`（平台系统调用门除外）、`into`、icebp 以原指令重放，TF 单步以带 TF 的 `nop` 代理重放，样本看到的记录与现场即真机结果。
+断点、软件中断与单步由[CPU 故障事实](#cpu-故障事实与记录转换)转换。`CC` / `CD 03` 的提交 PC 取下一 PC 减一；TF trap 消费已提交的下一 PC。软件中断保留中断号与续行，区分断言、debug service、fast-fail 及现有平台服务，不统一伪造成可继续的异常。
 
-本平台既有系统调用门（x86 `int 2eh`）不重放，走 [syscall](syscall.md#syscall) 门路径。投递原语对 `STATUS_BREAKPOINT` 的 PC 调整另行测量并在投递时补偿，见[投递原语对 STATUS_BREAKPOINT 的 PC 调整](#仿真指令故障向-windows-投递)。故障类异常带 TF 时，处理器看到的 EFlags.TF 由真机决定（本机 x64 保留、WoW64 清除），重放现场原样投递。
+接管实例的 `F1`（ICEBP）独立产生非软件 `#DB`，提交 PC 为下一字节；`CD 01` 保留软件中断事实，按保护故障生成 AV。依据为 Windows 11 22631 原生 x64 与 WoW64 的实际观察：前者为零参数 `STATUS_SINGLE_STEP`，后者为读 AV、地址参数全一，PC 停在 `CD`。普通 Uc 保留原 `WANT_ICEBP` 与内部 debug 退出语义。
+
+本平台既有系统调用门（x86 `int 2eh`），走 [syscall](syscall.md#syscall) 门路径。投递原语对 `STATUS_BREAKPOINT` 的 PC 调整另行测量并在投递时补偿，见[投递原语对 STATUS_BREAKPOINT 的 PC 调整](#仿真指令故障向-windows-投递)。故障类异常带 TF 时，处理器看到的 EFlags.TF 由真机决定（本机 x64 保留、WoW64 清除），转换后的现场按所属 ABI 投递。
 
 **TF**：进入 GUEST 前由承载线程从本次确定的 guest 现场写入 EFlags.TF，随 `NtContinue` 安装。配对关系为 **VEH 清除 / 转移入口安装**：NX VEH 先把完整原始 CONTEXT 保存到后端自有交接记录，再在改写 `ContextRecord` 时清除 EFlags.TF（见 [NX 交接](runtime.md#nx-交接)）；首次 NX 同样执行。样本原值保留在交接记录的固定 CPU 输入中，随 landing 导入，再次进入 GUEST 时按本次实际 NX 输入及已接受的样本现场修改安装。宿主域不使用单步。
 
@@ -234,6 +195,7 @@ Wine 11.0 原发行版的新 WoW64 现场处理存在两项机制缺口：WoW64 
 
 | Wine 修改点 | 输入、写入与消费者 |
 |---|---|
+| `dlls/ntdll/unix/signal_x86_64.c` 的 `call_user_exception_dispatcher` | 给用户处理器的异常栈保留原 CONTEXT（含 TF）；重定向至 KiUserExceptionDispatcher 后，仅清实际分派执行现场的 TF、DF、AC，与同文件硬件异常运输路径一致，避免调试 ntdll 自身的分派指令 |
 | `dlls/ntdll/unix/signal_x86_64.c` 的 `set_thread_wow64_context` | EXTENDED_REGISTERS 写入 FXSAVE 后，将 syscall frame 的 `xstate.Mask` 置入 legacy x87/SSE 有效位；FLOATING_POINT 随后只覆盖 x87 数据并置 x87 位。两组同时请求时，x87 取 FLOAT、SSE 取 EXTENDED。有效位随该系统调用帧由 XRSTOR 消费，不增加后端状态；未请求组件保持原值 |
 | `dlls/wow64/syscall.c` 的 `call_user_exception_dispatcher` | 有 `ctx32_ptr` 时，分派帧的请求 legacy 浮点组取原始输入；组复制复用 RtlCopyContext，FLOAT/EXTENDED 两种表示保持一致，同时请求时按相同的 FLOAT x87 / EXTENDED SSE 规则合并。扩展 XSTATE 继续沿原系统布局复制；没有 `ctx32_ptr` 的硬件异常继续使用系统取得的现场 |
 
@@ -260,8 +222,8 @@ FLOAT/EXTENDED 同时请求时，采用 Windows 11 22631 WoW64 系统原语的�
 
 ```c
 /* PE32/CODE64；借用当前真实帧、CPU与输出，返回前均有效；无项目锁/非VEH。 */
-void context_native_enter_replay(runtime_frame_t *frame, const runtime_cpu_state_t *cpu,
-    uint64_t pages, runtime_memory_exception_t *exception);
 intptr_t context_native_breakpoint_delta(void);
 ```
-两种ABI的重放算法共用context_replay_cpu；该函数使用完整guest地址读指令、写槽和释放临时页，不把native64槽转换为HOST32指针。
+两种 ABI 共用 runtime_exception_convert 消费同一故障事实；安装记录仍由各自真实 Windows ABI 完成。转换不读取指令、不取得可执行槽。fast-fail 使用现有 NtRaiseException 的第二次分派输入，不进入用户首轮处理。
+
+Wine 11.0 的实际分派差异由 exception 模块在初始化时识别提供者后处理：非零整数商溢出沿 Wine 的除零码；x87 记录不带额外参数；INT 2C / INT 2D 保存 RF；x86 INTO 的记录地址取下一 PC。数据依据 Windows 11 22631 与 Wine 11.0 两种 ABI 的实际系统模块观察，不用最终 sticky 位或宿主指令重执行推断。

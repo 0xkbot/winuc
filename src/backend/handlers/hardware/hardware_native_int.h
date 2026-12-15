@@ -7,12 +7,9 @@
 #define hardware_disk_id hardware_disk_id64
 #define hardware_cpu_id hardware_cpu_id64
 #define hardware_disk_instance_id hardware_disk_instance_id64
-#define hardware_device_value hardware_device_value64
 #define hardware_device_instance hardware_device_instance64
 #define hardware_registry_find hardware_registry_find64
 #define hardware_registry_value hardware_registry_value64
-#define hardware_registry_count hardware_registry_count64
-#define hardware_registry_at hardware_registry_at64
 #define hardware_device_output hardware_device_output64
 #endif
 

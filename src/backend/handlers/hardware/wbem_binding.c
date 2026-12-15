@@ -3,6 +3,7 @@
 #include "wbem_view.h"
 #include "backend/dispatch/api.h"
 
+static HRESULT STDMETHODCALLTYPE wbem_hook_factory_create(IClassFactory *self, IUnknown *outer, REFIID iid, void **object);
 static HRESULT STDMETHODCALLTYPE wbem_hook_connect_server(IWbemLocator *self, const BSTR network_resource,
                                                          const BSTR user, const BSTR password, const BSTR locale,
                                                          long security_flags, const BSTR authority,
@@ -88,6 +89,7 @@ enum {
     WBEM_CALL_RESULT_METHOD_COUNT,
 };
 enum {
+    WBEM_FACTORY_CREATE,
     WBEM_CONNECT_SERVER,
 #define SERVICE_METHOD_INDEX(id, member, label, hook) WBEM_##id,
     WBEM_SERVICE_METHODS(SERVICE_METHOD_INDEX)
@@ -99,6 +101,7 @@ enum {
 };
 /* name/hook 静态只读；本地 target 在第 9 步初始化，服务 target 从 ConnectServer 输出发布。 */
 static api_binding_t wbem_bindings[WBEM_BINDING_COUNT] = {
+    [WBEM_FACTORY_CREATE] = {"IClassFactory::CreateInstance", (uintptr_t)wbem_hook_factory_create, 0},
     [WBEM_CONNECT_SERVER] = {"IWbemLocator::ConnectServer", (uintptr_t)wbem_hook_connect_server, 0},
 #define SERVICE_BINDING(id, member, label, hook) [WBEM_##id] = {label, (uintptr_t)hook, 0},
     WBEM_SERVICE_METHODS(SERVICE_BINDING)
@@ -143,42 +146,69 @@ static void check(HRESULT status, const char *operation, const char *reason)
         common_failure_fatal(&(common_failure_t){.operation = operation, .status = (uint32_t)status, .reason = reason});
 }
 
-typedef HRESULT(STDMETHODCALLTYPE *connect_server_t)(IWbemLocator *, const BSTR, const BSTR, const BSTR, const BSTR, long, const BSTR, IWbemContext *, IWbemServices **);
-
-static IWbemLocator *own_locator(wbem_create_instance_t create)
-{
-    IWbemLocator *locator = NULL;
-    check(create(&CLSID_WbemLocator, NULL, CLSCTX_INPROC_SERVER, &IID_IWbemLocator, (LPVOID *)&locator),
-          "CoCreateInstance", "CLSID_WbemLocator");
-    return locator;
-}
-
-static void wbem_bind_connect_server(wbem_create_instance_t create)
+void wbem_bind_created(REFIID iid, IUnknown *object)
 {
     common_errors_t saved = common_errors_save();
-    IWbemLocator *locator = own_locator(create);
-    api_binding_t *binding = &wbem_bindings[WBEM_CONNECT_SERVER];
-    gaddr_t target = (gaddr_t)locator->lpVtbl->ConnectServer;
-    atomic_store_explicit(&binding->target, target, memory_order_release);
-    locator->lpVtbl->Release(locator);
-    common_errors_restore(saved);
+    IWbemLocator *locator = NULL;
+    bool owned = !IsEqualIID(iid, &IID_IWbemLocator);
+    if (!owned)
+        locator = (IWbemLocator *)object;
+    else {
+        HRESULT status = object->lpVtbl->QueryInterface(object, &IID_IWbemLocator, (void **)&locator);
+        if (status == E_NOINTERFACE) {
+            common_errors_restore(saved);
+            return;
+        }
+        check(status, "QueryInterface", "IWbemLocator");
+    }
+    __try {
+        api_bind_method(&wbem_bindings[WBEM_CONNECT_SERVER], (gaddr_t)locator->lpVtbl->ConnectServer);
+    } __finally {
+        if (owned)
+            locator->lpVtbl->Release(locator);
+        common_errors_restore(saved);
+    }
+}
+
+void wbem_bind_factory(REFIID iid, IUnknown *object)
+{
+    common_errors_t saved = common_errors_save();
+    IClassFactory *factory = NULL;
+    bool owned = !IsEqualIID(iid, &IID_IClassFactory);
+    if (!owned)
+        factory = (IClassFactory *)object;
+    else {
+        HRESULT status = object->lpVtbl->QueryInterface(object, &IID_IClassFactory, (void **)&factory);
+        if (status == E_NOINTERFACE) {
+            common_errors_restore(saved);
+            return;
+        }
+        check(status, "QueryInterface", "IClassFactory");
+    }
+    __try {
+        api_bind_method(&wbem_bindings[WBEM_FACTORY_CREATE], (gaddr_t)factory->lpVtbl->CreateInstance);
+    } __finally {
+        if (owned)
+            factory->lpVtbl->Release(factory);
+        common_errors_restore(saved);
+    }
+}
+
+static HRESULT STDMETHODCALLTYPE wbem_hook_factory_create(IClassFactory *self, IUnknown *outer, REFIID iid, void **object)
+{
+    HRESULT result = self->lpVtbl->CreateInstance(self, outer, iid, object);
+    if (SUCCEEDED(result))
+        wbem_bind_created(iid, (IUnknown *)*object);
+    return result;
 }
 
 static void wbem_bind_methods(IWbemServices *services)
 {
 #define SERVICE_BIND(id, member, label, hook) \
-    atomic_store_explicit(&wbem_bindings[WBEM_##id].target, \
-                          (gaddr_t)services->lpVtbl->member, memory_order_release);
+    api_bind_method(&wbem_bindings[WBEM_##id], (gaddr_t)services->lpVtbl->member);
     WBEM_SERVICE_METHODS(SERVICE_BIND)
 #undef SERVICE_BIND
 #undef WBEM_SERVICE_METHODS
-}
-
-void wbem_class_created(REFCLSID clsid, wbem_create_instance_t create)
-{
-    if (IsEqualCLSID(clsid, &CLSID_WbemLocator) &&
-        atomic_load_explicit(&wbem_bindings[WBEM_CONNECT_SERVER].target, memory_order_acquire) == 0)
-        wbem_bind_connect_server(create);
 }
 
 static HRESULT STDMETHODCALLTYPE wbem_hook_connect_server(IWbemLocator *self, const BSTR network_resource,
@@ -186,7 +216,7 @@ static HRESULT STDMETHODCALLTYPE wbem_hook_connect_server(IWbemLocator *self, co
                                                          long security_flags, const BSTR authority,
                                                          IWbemContext *context, IWbemServices **services)
 {
-    HRESULT result = API_ORIGINAL(&wbem_bindings[WBEM_CONNECT_SERVER], connect_server_t)(
+    HRESULT result = self->lpVtbl->ConnectServer(
         self, network_resource, user, password, locale, security_flags, authority, context, services);
     if (SUCCEEDED(result))
         wbem_bind_methods(*services);

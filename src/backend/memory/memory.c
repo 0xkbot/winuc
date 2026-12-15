@@ -14,7 +14,7 @@ bool memory_has_x(DWORD p)
 
 DWORD memory_host_protection(DWORD p)
 {
-    DWORD flags = p & ~(DWORD)BASE_MASK;
+    DWORD flags = p & ~((DWORD)BASE_MASK | PAGE_TARGETS_NO_UPDATE);
     switch (p & BASE_MASK) {
     case PAGE_EXECUTE:
     case PAGE_EXECUTE_READ:
@@ -160,7 +160,6 @@ uc_err memory_script_map(struct runtime_instance *owner, gaddr_t address, uint64
     uc_err result = UC_ERR_OK;
     gaddr_t end = address + size;
     DWORD guest = memory_uc_protection(perms);
-    DWORD xseries = guest == PAGE_NOACCESS ? PAGE_EXECUTE_READ : memory_guest_protection(guest, true);
     for (gaddr_t p = address; p < end;) {
         gaddr_t next = end, reserved_base = 0;
         uint64_t reserved_size = 0;
@@ -189,7 +188,7 @@ uc_err memory_script_map(struct runtime_instance *owner, gaddr_t address, uint64
         }
         gaddr_t committed = p;
         uint64_t commit = next - p;
-        NTSTATUS status = common_allocate_guest(&committed, &commit, MEM_COMMIT, xseries);
+        NTSTATUS status = common_allocate_guest(&committed, &commit, MEM_COMMIT, guest);
         if (status != 0) {
             if (!existing) {
                 gaddr_t released = reserved_base;
@@ -204,7 +203,8 @@ uc_err memory_script_map(struct runtime_instance *owner, gaddr_t address, uint64
             result = UC_ERR_MAP;
             break;
         }
-        memory_protect_host(p, next - p, memory_host_protection(guest));
+        if (memory_has_x(guest))
+            memory_protect_host(p, next - p, memory_host_protection(guest));
         region_add(p, next - p, (perms & UC_PROT_EXEC) != 0);
         p = next;
     }
@@ -308,27 +308,77 @@ bool memory_track_code(gaddr_t p, uint64_t n)
     }
     return removed;
 }
+/* 查询实际区段并仅撤该段的 X；调用者决定本次是否发布 region。 */
+static uint64_t mapped_segment(gaddr_t page, gaddr_t end, DWORD *protection)
+{
+    MEMORY_BASIC_INFORMATION64 info = {0};
+    NTSTATUS status = common_query_guest(page, &info);
+    if (status != 0)
+        common_failure_fatal(&(common_failure_t){.operation = "NtQueryVirtualMemory", .status = (uint32_t)status,
+            .present = COMMON_FAILURE_ADDRESS | COMMON_FAILURE_SIZE, .address = page, .size = g_page_size});
+    gaddr_t run_end = info.BaseAddress + info.RegionSize;
+    if (run_end > end)
+        run_end = end;
+    *protection = info.State == MEM_COMMIT ? info.Protect : 0;
+    if (memory_has_x(*protection))
+        memory_protect_host(page, run_end - page, memory_host_protection(info.Protect));
+    return run_end - page;
+}
+
 bool memory_add_mapped(gaddr_t base, uint64_t size)
 {
-    /* 视图各段按系统页实际保护登记：带 X 的页撤 X 后登记 current_x，其余页登记为不可执行 guest。 */
     bool removed = false;
-    gaddr_t page = base;
-    gaddr_t end = base + size;
-    while (page < end) {
-        MEMORY_BASIC_INFORMATION64 info;
-        NTSTATUS status = common_query_guest(page, &info);
-        if (status != 0)
-            common_failure_fatal(&(common_failure_t){.operation = "NtQueryVirtualMemory", .status = (uint32_t)status, .present = COMMON_FAILURE_ADDRESS | COMMON_FAILURE_SIZE | COMMON_FAILURE_TRANSFERRED, .address = page, .size = g_page_size, .transferred = 0});
-        gaddr_t run_end = info.BaseAddress + info.RegionSize;
-        if (run_end > end)
-            run_end = end;
-        bool x = info.State == MEM_COMMIT && memory_has_x(info.Protect);
-        if (x) {
-            memory_protect_host(page, run_end - page, memory_host_protection(info.Protect));
-            removed = true;
-        }
-        region_add(page, run_end - page, x);
-        page = run_end;
+    for (gaddr_t page = base; page < base + size;) {
+        DWORD protection = 0;
+        uint64_t length = mapped_segment(page, base + size, &protection);
+        bool x = memory_has_x(protection);
+        region_add(page, length, x);
+        removed |= x;
+        page += length;
     }
     return removed;
+}
+
+/* 仅 loader 的本次构造拥有；实际原保护用于成功发布 X 或失败释放我方 NX。 */
+struct memory_mapping {
+    gaddr_t base;
+    uint64_t size;
+    DWORD protection;
+    memory_mapping_t *next;
+};
+
+memory_mapping_t *memory_mapping_prepare(gaddr_t base, uint64_t size)
+{
+    memory_mapping_t *head = NULL;
+    memory_mapping_t **tail = &head;
+    for (gaddr_t page = base; page < base + size;) {
+        memory_mapping_t *item = common_alloc(sizeof(*item));
+        item->base = page;
+        item->size = mapped_segment(page, base + size, &item->protection);
+        *tail = item;
+        tail = &item->next;
+        page += item->size;
+    }
+    return head;
+}
+
+void memory_mapping_publish(memory_mapping_t *mapping)
+{
+    while (mapping != NULL) {
+        memory_mapping_t *next = mapping->next;
+        region_add(mapping->base, mapping->size, memory_has_x(mapping->protection));
+        common_free(mapping);
+        mapping = next;
+    }
+}
+
+void memory_mapping_discard(memory_mapping_t *mapping)
+{
+    while (mapping != NULL) {
+        memory_mapping_t *next = mapping->next;
+        if (memory_has_x(mapping->protection))
+            memory_protect_host(mapping->base, mapping->size, mapping->protection | PAGE_TARGETS_NO_UPDATE);
+        common_free(mapping);
+        mapping = next;
+    }
 }

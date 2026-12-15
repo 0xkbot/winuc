@@ -20,47 +20,6 @@ static __declspec(thread) runtime_nx_input_t nx_input;
 runtime_nx_input_t *runtime_input(void) { return &nx_input; }
 
 
-gaddr_t runtime_replay_pages(gaddr_t target)
-{
-    uint64_t size = 2 * g_page_size;
-    gaddr_t pages = 0;
-    if (target == 0) {
-        pages = (uintptr_t)VirtualAlloc(NULL, (SIZE_T)size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
-        if (pages == 0)
-            common_failure_fatal(&(common_failure_t){.operation = "VirtualAlloc", .status = GetLastError(),
-                .reason = "replay_slot"});
-    } else {
-        const uint64_t step = 0x10000, limit = 0x7FF00000;
-        gaddr_t base = target & ~(gaddr_t)(step - 1);
-        NTSTATUS status = 0;
-        for (uint64_t offset = step; pages == 0 && offset < limit; offset += step) {
-            gaddr_t request = base - offset;
-            uint64_t length = size;
-            status = common_allocate_guest(&request, &length, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
-            if (status == 0) {
-                pages = request;
-                break;
-            }
-            request = base + offset;
-            length = size;
-            status = common_allocate_guest(&request, &length, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
-            if (status == 0)
-                pages = request;
-        }
-        if (pages == 0)
-            common_failure_fatal(&(common_failure_t){.operation = "NtAllocateVirtualMemory",
-                .status = (uint32_t)status, .reason = "replay_slot"});
-    }
-    gaddr_t edge = pages + g_page_size;
-    uint64_t length = g_page_size;
-    ULONG old = 0;
-    NTSTATUS status = common_protect_guest(&edge, &length, PAGE_READWRITE, &old);
-    if (status != 0)
-        common_failure_fatal(&(common_failure_t){.operation = "NtProtectVirtualMemory",
-            .status = (uint32_t)status, .reason = "replay_slot"});
-    return pages;
-}
-
 static size_t decimal(wchar_t *out, DWORD value)
 {
     wchar_t digits[10] = {0};
@@ -130,13 +89,6 @@ static void reclaim_threads(void)
                 context_native_stack_free(thread->host_native_allocation);
         }
         if (thread->nx_input != NULL) {
-            gaddr_t replay = thread->identity.replay_slot;
-            uint64_t length = 0;
-            NTSTATUS status = common_free_guest(&replay, &length, MEM_RELEASE);
-            if (status != 0)
-                common_failure_fatal(&(common_failure_t){.operation = "NtFreeVirtualMemory",
-                    .status = (uint32_t)status, .reason = "replay_slot"});
-            call_state_destroy(thread->calls);
             CloseHandle(thread->identity.trace_file);
         }
         CloseHandle(thread->identity.handle);
@@ -207,7 +159,7 @@ void runtime_thread_created(uint64_t handle)
     common_errors_restore(saved);
 }
 
-static runtime_thread_t *thread_resources(runtime_nx_input_t *input)
+static runtime_thread_t *thread_resources(void)
 {
     common_errors_t saved = common_errors_save();
     runtime_thread_t *thread = runtime_current_thread();
@@ -220,18 +172,8 @@ static runtime_thread_t *thread_resources(runtime_nx_input_t *input)
             CloseHandle(created->identity.handle);
             common_free(created);
         }
-        thread->identity.replay_slot = runtime_replay_pages(0);
         thread->identity.trace_file = thread_log(thread->identity.tid);
-        thread->calls = call_state_create();
         thread->nx_input = runtime_input();
-        if (input == NULL) {
-#if !defined(_WIN64)
-            context_native_fields_read(&thread->nx_input->sample64);
-#endif
-            context_fields_read(&thread->nx_input->sample);
-            thread->nx_input->sample.last_error = saved.last_error;
-            thread->nx_input->sample.last_status = saved.last_status;
-        }
         if (!TlsSetValue(runtime_thread_tls, thread))
             common_failure_fatal(&(common_failure_t){.operation = "TlsSetValue", .status = GetLastError()});
     }
@@ -239,10 +181,10 @@ static runtime_thread_t *thread_resources(runtime_nx_input_t *input)
     return thread;
 }
 
-runtime_thread_t *runtime_thread_register(runtime_nx_input_t *input)
+runtime_thread_t *runtime_thread_register(void)
 {
     common_errors_t saved = common_errors_save();
-    runtime_thread_t *thread = thread_resources(input);
+    runtime_thread_t *thread = thread_resources();
     AcquireSRWLockExclusive(&threads_lock);
     register_sample(thread);
     ReleaseSRWLockExclusive(&threads_lock);
@@ -252,7 +194,7 @@ runtime_thread_t *runtime_thread_register(runtime_nx_input_t *input)
 
 runtime_thread_t *runtime_thread_attach(void)
 {
-    return thread_resources(NULL);
+    return thread_resources();
 }
 
 void runtime_threads_suspend(uc_engine *uc)

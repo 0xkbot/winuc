@@ -202,6 +202,13 @@ static void put_wide(text_t *o, const uint16_t *s, size_t count)
     put(o, "\"", 1);
 }
 
+char *call_format_wide(const wchar_t *text, size_t count)
+{
+    text_t result = {0};
+    put_wide(&result, (const uint16_t *)text, count);
+    return result.data;
+}
+
 /* 读取以 unit 字节宽 0 结尾的字符串：按页观察读取，跨页拼接；*bytes 为私有堆内容（不含结尾 0），调用方释放。
  * 任一页实际未取得时返回 false。 */
 static bool read_terminated(gaddr_t address, size_t unit, uint8_t **bytes, size_t *length)
@@ -262,10 +269,9 @@ static void put_string_pointer(text_t *o, gaddr_t address, bool wide)
 
 /* ---------------------------------------------------------------- 名称识别（docs/dispatch.md#日志解析与签名） */
 
-/* 按名称表顺序找导出 RVA 等于目标 RVA 的直接导出名（不含 forwarder）；need_signature 时只取有 SDK 签名的名称，
- * *signature 写其签名。没有时返回 NULL。读取当前已映射映像的导出表。 */
-/* 返回名称为本次观察复制到私有堆的字符串，调用方同步消费后释放。 */
-static char *export_name(gaddr_t base, gaddr_t target, bool need_signature, const api_signature_t **signature)
+/* 调用方只请求一项并初始化为 NULL。名称由调用方释放，签名借用生成表。
+ * false 表示观察未完成，只有 true 时空签名才是可缓存的扫描结果。 */
+static bool scan_exports(gaddr_t base, gaddr_t target, char **observed, const api_signature_t **signature)
 {
     LONG nt_offset = 0;
     WORD magic = 0;
@@ -273,36 +279,41 @@ static char *export_name(gaddr_t base, gaddr_t target, bool need_signature, cons
     IMAGE_EXPORT_DIRECTORY exports = {0};
     if (!common_observe_read_guest(&nt_offset, base + offsetof(IMAGE_DOS_HEADER, e_lfanew), sizeof(nt_offset)) ||
         !common_observe_read_guest(&magic, base + (DWORD)nt_offset + offsetof(IMAGE_NT_HEADERS32, OptionalHeader), sizeof(magic)))
-        return NULL;
+        return false;
     bool code64 = magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC;
     size_t offset = code64 ? offsetof(IMAGE_NT_HEADERS64, OptionalHeader.DataDirectory) :
                              offsetof(IMAGE_NT_HEADERS32, OptionalHeader.DataDirectory);
-    if (!common_observe_read_guest(&dir, base + (DWORD)nt_offset + offset, sizeof(dir)) || dir.Size == 0 ||
-        !common_observe_read_guest(&exports, base + dir.VirtualAddress, sizeof(exports)))
-        return NULL;
+    if (!common_observe_read_guest(&dir, base + (DWORD)nt_offset + offset, sizeof(dir)))
+        return false;
+    if (dir.Size == 0)
+        return true;
+    if (!common_observe_read_guest(&exports, base + dir.VirtualAddress, sizeof(exports)))
+        return false;
     DWORD rva = (DWORD)(target - base);
     for (DWORD i = 0; i < exports.NumberOfNames; i++) {
         WORD ordinal = 0;
         DWORD function = 0, name_rva = 0;
         if (!common_observe_read_guest(&ordinal, base + exports.AddressOfNameOrdinals + i * sizeof(WORD), sizeof(ordinal)) ||
             !common_observe_read_guest(&function, base + exports.AddressOfFunctions + ordinal * sizeof(DWORD), sizeof(function)))
-            return NULL;
+            return false;
         if (function != rva || (function >= dir.VirtualAddress && function - dir.VirtualAddress < dir.Size))
             continue;
         if (!common_observe_read_guest(&name_rva, base + exports.AddressOfNames + i * sizeof(DWORD), sizeof(name_rva)))
-            return NULL;
+            return false;
         uint8_t *name = NULL;
         size_t length = 0;
         if (!read_terminated(base + name_rva, 1, &name, &length))
-            return NULL;
-        if (!need_signature)
-            return (char *)name;
+            return false;
+        if (observed != NULL) {
+            *observed = (char *)name;
+            return true;
+        }
         *signature = sigdb_find((const char *)name, code64);
-        if (*signature != NULL)
-            return (char *)name;
         common_free(name);
+        if (*signature != NULL)
+            return true;
     }
-    return NULL;
+    return true;
 }
 
 /* 实际 MEM_IMAGE 的 AllocationBase；仅借用数值，不取得模块所有权。 */
@@ -378,7 +389,7 @@ void call_forget(gaddr_t base, size_t size)
     ReleaseSRWLockExclusive(&call_log_lock);
 }
 
-/* 普通 API 的签名：先查缓存；未命中时定位模块并扫描导出，结果写入缓存。未取得模块时不写缓存。 */
+/* 普通 API 的签名仅缓存完成的扫描结果，读取中断时留给下次调用重新查询。 */
 static const api_signature_t *log_signature(gaddr_t target)
 {
     AcquireSRWLockShared(&call_log_lock);
@@ -397,8 +408,8 @@ static const api_signature_t *log_signature(gaddr_t target)
     if (module == 0)
         return NULL;
     const api_signature_t *signature = NULL;
-    char *name = export_name(module, target, true, &signature);
-    common_free(name);
+    if (!scan_exports(module, target, NULL, &signature))
+        return NULL;
 
     AcquireSRWLockExclusive(&call_log_lock);
     for (size_t i = log_home(target, call_log_capacity);; i = (i + 1) & (call_log_capacity - 1)) {
@@ -433,13 +444,33 @@ typedef struct chain {
     const struct chain *next;
 } chain_t;
 
-static void format_value(text_t *o, const uint8_t *bytes, const api_value_type_t *type, const chain_t *chain);
+/* 参数槽和返回值借用本地字节。指针目标只传递地址，按布局读到具体成员。 */
+typedef struct value_source {
+    const uint8_t *local;
+    gaddr_t guest;
+} value_source_t;
 
-static uint64_t load(const uint8_t *bytes, size_t size)
+static void format_value(text_t *o, value_source_t source, const api_value_type_t *type, const chain_t *chain);
+
+static value_source_t value_at(value_source_t source, size_t offset)
 {
-    uint64_t v = 0;
-    memcpy(&v, bytes, size > 8 ? 8 : size);
-    return v;
+    if (source.local != NULL)
+        source.local += offset;
+    else
+        source.guest += offset;
+    return source;
+}
+
+static bool read_value(text_t *o, value_source_t source, void *out, size_t size)
+{
+    if (source.local != NULL) {
+        memcpy(out, source.local, size);
+        return true;
+    }
+    if (common_observe_read_guest(out, source.guest, size))
+        return true;
+    put_str(o, "<unreadable>");
+    return false;
 }
 
 static int64_t sign_extend(uint64_t v, size_t bits)
@@ -457,10 +488,8 @@ static void put_function(text_t *o, gaddr_t address)
         name = b->name;
     } else {
         gaddr_t module = module_of(address);
-        if (module != 0) {
-            observed = export_name(module, address, false, NULL);
+        if (module != 0 && scan_exports(module, address, &observed, NULL))
             name = observed;
-        }
     }
     if (name != NULL) {
         put(o, "(", 1);
@@ -477,29 +506,32 @@ static void format_pointee(text_t *o, gaddr_t address, const api_value_type_t *t
             put_str(o, "<ref>");
             return;
         }
-    uint8_t *bytes = common_alloc(type->size == 0 ? 1 : type->size);
-    if (!common_observe_read_guest(bytes, address, type->size)) {
-        put_str(o, "<unreadable>");
-    } else {
-        chain_t link = {address, type, chain};
-        format_value(o, bytes, type, &link);
-    }
-    common_free(bytes);
+    chain_t link = {address, type, chain};
+    format_value(o, (value_source_t){.guest = address}, type, &link);
 }
 
-/* ANSI_STRING / UNICODE_STRING：成员依次为 Length、MaximumLength、Buffer；Buffer 按本次 Length 展开。 */
-static void format_counted(text_t *o, const uint8_t *bytes, const api_value_type_t *type)
+/* ANSI_STRING / UNICODE_STRING：只有 Buffer 内容依赖 Length。 */
+static void format_counted(text_t *o, value_source_t source, const api_value_type_t *type)
 {
     const api_value_field_t *f = type->fields;
-    uint64_t length = load(bytes + f[0].bit_offset / 8, f[0].type->size);
-    gaddr_t buffer = (gaddr_t)load(bytes + f[2].bit_offset / 8, f[2].type->size);
+    uint64_t length = 0, maximum = 0;
+    gaddr_t buffer = 0;
     put_str(o, "{Length=");
-    put_hex(o, length);
+    bool have_length = read_value(o, value_at(source, f[0].bit_offset / 8), &length, f[0].type->size);
+    if (have_length)
+        put_hex(o, length);
     put_str(o, ", MaximumLength=");
-    put_hex(o, load(bytes + f[1].bit_offset / 8, f[1].type->size));
+    if (read_value(o, value_at(source, f[1].bit_offset / 8), &maximum, f[1].type->size))
+        put_hex(o, maximum);
     put_str(o, ", Buffer=");
+    if (!read_value(o, value_at(source, f[2].bit_offset / 8), &buffer, f[2].type->size)) {
+        put(o, "}", 1);
+        return;
+    }
     if (buffer == 0) {
         put_str(o, "NULL");
+    } else if (!have_length) {
+        put_str(o, "<unreadable>");
     } else {
         uint8_t *content = common_alloc(length == 0 ? 1 : (size_t)length);
         if (!common_observe_read_guest(content, buffer, (size_t)length))
@@ -514,11 +546,11 @@ static void format_counted(text_t *o, const uint8_t *bytes, const api_value_type
 }
 
 /* 结构体 / 联合体成员；匿名成员直接展开其子成员。 */
-static void format_fields(text_t *o, const uint8_t *bytes, const api_value_type_t *type, const chain_t *chain, bool *first)
+static void format_fields(text_t *o, value_source_t source, const api_value_type_t *type, const chain_t *chain, bool *first)
 {
     for (size_t i = 0; i < type->count; i++) {
         const api_value_field_t *f = &type->fields[i];
-        const uint8_t *at = bytes + f->bit_offset / 8;
+        value_source_t at = value_at(source, f->bit_offset / 8);
         if (f->name == NULL && f->type->kind == API_VALUE_RECORD) {
             format_fields(o, at, f->type, chain, first);
             continue;
@@ -531,8 +563,11 @@ static void format_fields(text_t *o, const uint8_t *bytes, const api_value_type_
             put(o, "=", 1);
         }
         if (f->bit_size != f->type->size * 8 || f->bit_offset % 8 != 0) {
-            uint64_t v = (load(at, f->type->size) >> (f->bit_offset % 8)) &
-                         (f->bit_size >= 64 ? ~0ull : (1ull << f->bit_size) - 1);
+            size_t shift = f->bit_offset % 8;
+            uint64_t v = 0;
+            if (!read_value(o, at, &v, (shift + f->bit_size + 7) / 8))
+                continue;
+            v = (v >> shift) & (f->bit_size >= 64 ? ~0ull : (1ull << f->bit_size) - 1);
             if (f->type->kind == API_VALUE_SIGNED)
                 put_signed(o, sign_extend(v, f->bit_size));
             else
@@ -543,35 +578,40 @@ static void format_fields(text_t *o, const uint8_t *bytes, const api_value_type_
     }
 }
 
-static void format_value(text_t *o, const uint8_t *bytes, const api_value_type_t *type, const chain_t *chain)
+static void format_value(text_t *o, value_source_t source, const api_value_type_t *type, const chain_t *chain)
 {
+    uint64_t value = 0;
+    if (type->kind != API_VALUE_RECORD && type->kind != API_VALUE_ARRAY &&
+        type->kind != API_VALUE_ANSI_STRING && type->kind != API_VALUE_UNICODE_STRING) {
+        size_t size = type->size < sizeof(value) ? type->size : sizeof(value);
+        if (!read_value(o, source, &value, size))
+            return;
+    }
     switch (type->kind) {
     case API_VALUE_UNKNOWN:
-        put_hex(o, load(bytes, type->size));
+    case API_VALUE_UNSIGNED:
+        put_hex(o, value);
         break;
     case API_VALUE_SIGNED:
-        put_signed(o, sign_extend(load(bytes, type->size), type->size * 8));
-        break;
-    case API_VALUE_UNSIGNED:
-        put_hex(o, load(bytes, type->size));
+        put_signed(o, sign_extend(value, type->size * 8));
         break;
     case API_VALUE_STATUS:
         put(o, "0x", 2);
-        put_digits(o, (uint32_t)load(bytes, 4), 16, 8);
+        put_digits(o, (uint32_t)value, 16, 8);
         break;
     case API_VALUE_FLOAT:
         if (type->size == 4) {
             float f = 0;
-            memcpy(&f, bytes, 4);
+            memcpy(&f, &value, 4);
             put_float(o, f);
         } else {
             double d = 0;
-            memcpy(&d, bytes, 8);
+            memcpy(&d, &value, 8);
             put_float(o, d);
         }
         break;
     case API_VALUE_POINTER: {
-        gaddr_t address = (gaddr_t)load(bytes, type->size);
+        gaddr_t address = (gaddr_t)value;
         if (address == 0)
             put_str(o, "NULL");
         else if (type->element->kind == API_VALUE_UNKNOWN)
@@ -581,7 +621,7 @@ static void format_value(text_t *o, const uint8_t *bytes, const api_value_type_t
         break;
     }
     case API_VALUE_FUNCTION_POINTER: {
-        gaddr_t address = (gaddr_t)load(bytes, type->size);
+        gaddr_t address = (gaddr_t)value;
         if (address == 0)
             put_str(o, "NULL");
         else
@@ -590,36 +630,44 @@ static void format_value(text_t *o, const uint8_t *bytes, const api_value_type_t
     }
     case API_VALUE_ANSI:
     case API_VALUE_UTF16:
-        put_string_pointer(o, (gaddr_t)load(bytes, type->size), type->kind == API_VALUE_UTF16);
+        put_string_pointer(o, (gaddr_t)value, type->kind == API_VALUE_UTF16);
         break;
     case API_VALUE_ANSI_STRING:
     case API_VALUE_UNICODE_STRING:
-        format_counted(o, bytes, type);
+        format_counted(o, source, type);
         break;
     case API_VALUE_RECORD: {
         bool first = true;
         put(o, "{", 1);
-        format_fields(o, bytes, type, chain, &first);
+        format_fields(o, source, type, chain, &first);
         put(o, "}", 1);
         break;
     }
     case API_VALUE_ARRAY: {
         const api_value_type_t *e = type->element;
         if ((e->kind == API_VALUE_ANSI && e->size == 1) || (e->kind == API_VALUE_UTF16 && e->size == 2)) {
-            size_t n = 0;
-            while (n < type->count && load(bytes + n * e->size, e->size) != 0)
-                n++;
-            if (e->size == 1)
-                put_ansi(o, (const char *)bytes, n);
-            else
-                put_wide(o, (const uint16_t *)bytes, n);
+            uint8_t *bytes = common_alloc(type->size);
+            if (read_value(o, source, bytes, type->size)) {
+                size_t n = 0;
+                if (e->size == 1) {
+                    while (n < type->count && bytes[n] != 0)
+                        n++;
+                    put_ansi(o, (const char *)bytes, n);
+                } else {
+                    const uint16_t *wide = (const uint16_t *)bytes;
+                    while (n < type->count && wide[n] != 0)
+                        n++;
+                    put_wide(o, wide, n);
+                }
+            }
+            common_free(bytes);
             break;
         }
         put(o, "[", 1);
         for (size_t i = 0; i < type->count; i++) {
             if (i != 0)
                 put(o, ", ", 2);
-            format_value(o, bytes + i * e->size, e, chain);
+            format_value(o, value_at(source, i * e->size), e, chain);
         }
         put(o, "]", 1);
         break;
@@ -728,7 +776,7 @@ static void log_call(call_scope_t *scope, const api_binding_t *b, gaddr_t target
                 put(&line, ", ", 2);
             uint8_t value[8];
             if (argument(c, s, i, value))
-                format_value(&line, value, s->args[i], NULL);
+                format_value(&line, (value_source_t){.local = value}, s->args[i], NULL);
             else
                 put_str(&line, "<unreadable>");
         }
@@ -814,7 +862,7 @@ void call_return(call_scope_t *scope, const call_return_t *result)
         uint8_t value[8];
         return_value(result, signature, value);
         text_t line = {0};
-        format_value(&line, value, signature->ret, NULL);
+        format_value(&line, (value_source_t){.local = value}, signature->ret, NULL);
         trace_log("%s 返回=%s", signature->name, line.data);
         common_free(line.data);
         common_errors_restore(saved);

@@ -152,8 +152,6 @@ NTSTATUS process_nt_query_information_process(const api_binding_t *b, HANDLE pro
         size = sizeof(ULONG);
         break;
     }
-    if (!size)
-        return API_ORIGINAL(b, original_t)(process, info_class, info, length, returned);
     if (returned)
         *returned = size;
     call_log_result("%s 反调试画像：class=0x%x，返回=0x%lx", b->name, (unsigned)info_class, (ULONG)result);

@@ -19,6 +19,53 @@
 static void state_from_context(runtime_cpu_state_t *state, const CONTEXT *context);
 void context_state_export(const runtime_cpu_state_t *state, CONTEXT *context);
 
+#if defined(_WIN64)
+extern const uint8_t context_close_frame[];
+__declspec(noreturn) void context_close_complete(void);
+static __declspec(noreturn) void context_close_unwind(void *target, void *continuation)
+{
+    CONTEXT context = {0};
+    RtlUnwindEx(target, continuation, NULL, NULL, &context, NULL);
+    __builtin_unreachable();
+}
+
+gaddr_t context_close_target(const runtime_cpu_state_t *cpu, bool call)
+{
+    CONTEXT *caller = common_context_init(__builtin_alloca(g_context_size));
+    context_state_export(cpu, caller);
+    if (call) {
+        common_copy_from_guest_required(&caller->Rip, cpu->gpr[4], sizeof(caller->Rip));
+        caller->Rsp += sizeof(uint64_t);
+    }
+    DWORD64 base = 0, target = caller->Rsp;
+    PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(caller->Rip, &base, NULL);
+    if (function != NULL) {
+        PVOID data = NULL;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, caller->Rip, function, caller, &data, &target, NULL);
+    }
+    return target;
+}
+
+void context_close_prepare(runtime_cpu_state_t *cpu, gaddr_t target)
+{
+    uint64_t sp = (cpu->gpr[4] - 0x48) & ~UINT64_C(0xf);
+    uint64_t machine[10] = {(uintptr_t)context_close_frame + 1, 0, 0, 0, 0,
+        cpu->pc, cpu->segment[1].selector, cpu->eflags, cpu->gpr[4], cpu->segment[2].selector};
+    common_copy_to_guest_required(sp - 8, machine, sizeof(machine));
+    cpu->pc = (uintptr_t)context_close_unwind;
+    cpu->gpr[4] = sp - 8;
+    cpu->gpr[1] = target;
+    cpu->gpr[2] = (uintptr_t)context_close_complete;
+    cpu->eflags &= ~0x100u;
+}
+
+gaddr_t context_close_boundary(bool code64)
+{
+    (void)code64;
+    return (uintptr_t)context_close_complete;
+}
+#endif
+
 static PVOID runtime_veh_handle;
 static SRWLOCK runtime_veh_lock = SRWLOCK_INIT;
 
@@ -135,6 +182,8 @@ runtime_thread_t *runtime_current_thread(void)
 static __declspec(noreturn) void restore_host(runtime_thread_t *thread)
 {
     runtime_frame_t *frame = thread->resume;
+    runtime_fields_t source = {0};
+    context_fields_read(&source);
 #if defined(_WIN64)
     frame->host_context->Rax = TRUE;
 #else
@@ -142,6 +191,7 @@ static __declspec(noreturn) void restore_host(runtime_thread_t *thread)
 #endif
     context_fields_write(&frame->host_env);
     NTSTATUS status = g_nt.continue_context(frame->host_context, FALSE);
+    context_fields_write(&source);
     common_failure_fatal(&(common_failure_t){.operation = "context_install", .status = (uint32_t)status});
 }
 
@@ -180,11 +230,9 @@ static void stack_cover(runtime_fields_t *view, uintptr_t sp)
     view->deallocation = deallocation;
 }
 
-void context_enter_guest(runtime_frame_t *frame, const CONTEXT *guest, const EXCEPTION_RECORD *record)
+void context_enter_guest(runtime_frame_t *frame, const CONTEXT *guest, const EXCEPTION_RECORD *record, bool second_chance)
 {
-    runtime_thread_t *thread = frame->thread;
-    uc_win_x86_state_get(frame->uc, &thread->nx_input->cpu);
-    runtime_fields_t *sample = &thread->nx_input->sample;
+    runtime_fields_t *sample = &frame->uc->win->sample;
     runtime_fields_t installed = *sample;
     uintptr_t stack_base = sample->stack_base;
     uintptr_t stack_limit = sample->stack_limit;
@@ -197,17 +245,15 @@ void context_enter_guest(runtime_frame_t *frame, const CONTEXT *guest, const EXC
     bool cover = sp < stack_limit || sp >= stack_base;
     if (cover)
         stack_cover(&installed, sp);
-    runtime_frame_t *outer_resume = thread->resume;
-    thread->resume = frame;
     if (!context_capture_host(frame->host_context)) {
         context_fields_read(&frame->host_env);
         context_fields_write(&installed);
         NTSTATUS status = record != NULL
-            ? g_nt.raise_exception((EXCEPTION_RECORD *)record, (CONTEXT *)guest, TRUE)
+            ? g_nt.raise_exception((EXCEPTION_RECORD *)record, (CONTEXT *)guest, !second_chance)
             : g_nt.continue_context((CONTEXT *)guest, FALSE);
+        context_fields_write(&frame->host_env);
         common_failure_fatal(&(common_failure_t){.operation = "context_install", .status = (uint32_t)status});
     }
-    thread->resume = outer_resume;
     /* GUEST exit has already replaced the sole view with the actual TEB fields. */
     if (cover && sample->stack_base == installed.stack_base &&
         sample->stack_limit == installed.stack_limit && sample->deallocation == installed.deallocation) {
@@ -221,7 +267,10 @@ static LONG handoff(CONTEXT *context)
 {
     runtime_nx_input_t *input = runtime_input();
     state_from_context(&input->cpu, context);
-    context_fields_read(&input->sample);
+    runtime_thread_t *thread = runtime_current_thread();
+    runtime_fields_t *sample = thread != NULL && thread->resume != NULL
+        ? &thread->resume->uc->win->sample : &input->sample;
+    context_fields_read(sample);
 #if defined(_WIN64)
     context->Rip = (DWORD64)context_landing;
     context->Rcx = (DWORD64)input;
@@ -258,16 +307,6 @@ static LONG CALLBACK runtime_veh(EXCEPTION_POINTERS *info)
         context->Eip = (DWORD)context_probe_return;
 #endif
         return EXCEPTION_CONTINUE_EXECUTION;
-    }
-    if (thread != NULL && thread->replay_active != 0) {
-        gaddr_t lo = thread->replay_active, hi = lo + 2 * g_page_size;
-        uintptr_t address = (uintptr_t)record->ExceptionAddress;
-        uintptr_t target = record->NumberParameters > 1 ? (uintptr_t)record->ExceptionInformation[1] : 0;
-        if ((address >= lo && address < hi) || (pc >= lo && pc < hi) ||
-            (record->ExceptionCode == STATUS_ACCESS_VIOLATION && target >= lo && target <= hi)) {
-            thread->nx_input->record = *record;
-            return handoff(context);
-        }
     }
     if (record->ExceptionCode != STATUS_ACCESS_VIOLATION || record->NumberParameters < 2 ||
         record->ExceptionInformation[0] != 8 || (gaddr_t)record->ExceptionInformation[1] != pc)
@@ -357,14 +396,14 @@ __declspec(noreturn) void context_public_return(CONTEXT *context)
     context_native_hidden(&output);
 #endif
     state_from_context(&thread->nx_input->cpu, context);
-    context_fields_read(&thread->nx_input->sample);
+    context_fields_read(&thread->resume->uc->win->sample);
     restore_host(thread);
 }
 
 __declspec(noreturn) void context_probe_complete(void)
 {
     runtime_thread_t *thread = runtime_current_thread();
-    context_fields_read(&thread->nx_input->sample);
+    context_fields_read(&thread->resume->uc->win->sample);
     restore_host(thread);
 }
 
@@ -408,6 +447,7 @@ __declspec(noreturn) void context_landing_c(runtime_nx_input_t *input)
 #endif
         context_fields_write(&host);
         status = g_nt.continue_context(&entry, FALSE);
+        context_fields_write(&input->sample);
         common_failure_fatal(&(common_failure_t){.operation = "context_install", .status = (uint32_t)status});
     }
     restore_host(thread);
@@ -426,6 +466,7 @@ static uc_engine *create_root_uc(void)
     uint64_t zero = 0;
     uc_reg_write(uc, UC_X86_REG_EAX, &zero);
     uc->win = common_alloc(sizeof(runtime_instance_t));
+    uc->win->calls = call_state_create();
     uc_win_x86_attach(uc, (uint64_t)(uintptr_t)NtCurrentTeb());
     return uc;
 }
@@ -435,11 +476,12 @@ __declspec(noreturn) void context_first_landing(void *argument)
     first_input_t first = *(first_input_t *)argument;
     common_errors_restore((common_errors_t){.last_error = first.nx->sample.last_error,
         .last_status = first.nx->sample.last_status});
-    runtime_thread_t *thread = runtime_thread_register(first.nx);
+    runtime_thread_t *thread = runtime_thread_register();
+    uc_engine *uc = create_root_uc();
     CONTEXT host_context = {0};
-    runtime_frame_t frame = {.thread = thread, .uc = create_root_uc(),
+    runtime_frame_t frame = {.thread = thread, .uc = uc,
         .host_context = &host_context,
-        .calls = call_scope_begin(thread->calls, true)};
+        .calls = call_scope_begin(uc->win->calls, false)};
     AcquireSRWLockExclusive(&threads_lock);
     thread->root = &frame;
     thread->resume = &frame;
@@ -447,12 +489,12 @@ __declspec(noreturn) void context_first_landing(void *argument)
     thread->host_native_allocation = first.host_native_allocation;
     ReleaseSRWLockExclusive(&threads_lock);
     runtime_cpu_enter(&frame);
-    uc_engine *uc = frame.uc;
     uc_win_x86_state_set(uc, &first.nx->cpu);
     uint64_t pc = first.nx->cpu.pc;
     uc->win->sample = first.nx->sample;
 #if !defined(_WIN64)
     uc->win->sample64 = first.nx->sample64;
+    first.nx->sample64_target = (uintptr_t)&uc->win->sample64;
 #endif
     uc_err error = uc_emu_start(uc, pc, UINT64_MAX, 0, 0);
     call_scope_discard(&frame.calls);
@@ -480,7 +522,7 @@ EXCEPTION_DISPOSITION NTAPI context_term_handler(EXCEPTION_RECORD *record, void 
 }
 #endif
 
-/* CPU conversion, synchronous replay and real-address probes. */
+/* CPU conversion and real-address probes. */
 void context_state_export(const runtime_cpu_state_t *state, CONTEXT *c)
 {
     common_errors_t saved = common_errors_save();
@@ -584,33 +626,55 @@ static void state_from_context(runtime_cpu_state_t *state, const CONTEXT *c)
 }
 
 
+/* Only the helper's integer operands, execution ABI, SP and flags are installed.
+ * The requested address is already linear; real platform selectors address it once. */
+static void probe_context(CONTEXT *guest, const runtime_probe_cpu_t *cpu)
+{
+    guest->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS;
+    uint16_t es = 0, cs = 0, ss = 0, ds = 0, fs = 0, gs = 0;
+    __asm__ volatile("mov %%es,%0\n\tmov %%cs,%1\n\tmov %%ss,%2\n\tmov %%ds,%3\n\tmov %%fs,%4\n\tmov %%gs,%5"
+        : "=m"(es), "=m"(cs), "=m"(ss), "=m"(ds), "=m"(fs), "=m"(gs));
+    guest->SegEs = es;
+    guest->SegCs = cs;
+    guest->SegSs = ss;
+    guest->SegDs = ds;
+    guest->SegFs = fs;
+    guest->SegGs = gs;
+    guest->EFlags = cpu->eflags & ~0x100u;
+#if defined(_WIN64)
+    guest->Rsp = cpu->sp;
+#else
+    guest->Esp = (DWORD)cpu->sp;
+#endif
+}
+
 bool runtime_probe(gaddr_t address, bool write, runtime_memory_exception_t *out)
 {
     runtime_thread_t *t = runtime_current_thread();
     runtime_frame_t *frame = t->active;
+    runtime_probe_cpu_t cpu = {0};
+    uc_win_x86_probe_cpu(frame->uc, &cpu);
 #if !defined(_WIN64)
-    runtime_cpu_state_t state = {0};
-    uc_win_x86_state_get(frame->uc, &state);
-    if ((state.segment[1].flags & (1u << 21)) != 0)
-        return context_native_permission_probe(&state, address, write, out);
+    if (cpu.code64)
+        return context_native_permission_probe(&cpu, address, write, out);
 #endif
-    CONTEXT *guest = common_context_init(__builtin_alloca(g_context_size));
+    CONTEXT context = {0};
+    CONTEXT *guest = &context;
+    probe_context(guest, &cpu);
     runtime_probe_t probe = {0};
     probe.address = (uintptr_t)address;
     probe.write = write;
     probe.exception.code = STATUS_PENDING;
     probe.instruction = write ? context_probe_write_insn : context_probe_read_insn;
 #if defined(_WIN64)
-    context_cpu_export(frame->uc, guest);
     guest->Rip = (DWORD64)context_probe_routine;
     guest->Rcx = (DWORD64)&probe;
 #else
-    context_state_export(&state, guest);
     guest->Eip = (DWORD)context_probe_routine;
     guest->Ecx = (DWORD)&probe;
 #endif
     t->probe = &probe;
-    context_enter_guest(frame, guest, NULL);
+    context_enter_guest(frame, guest, NULL, false);
     t->probe = NULL;
     if (probe.exception.code == 0)
         return true;
@@ -638,19 +702,20 @@ bool runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
 {
     runtime_thread_t *thread = runtime_current_thread();
     runtime_frame_t *frame = thread->active;
+    runtime_probe_cpu_t cpu = {0};
+    uc_win_x86_probe_cpu(frame->uc, &cpu);
 #if !defined(_WIN64)
-    runtime_cpu_state_t state = {0};
-    uc_win_x86_state_get(frame->uc, &state);
-    if ((state.segment[1].flags & (1u << 21)) != 0)
-        return context_native_atomic_probe(&state, address, size, compare, value, observed, fault);
+    if (cpu.code64)
+        return context_native_atomic_probe(&cpu, address, size, compare, value, observed, fault);
 #endif
-    CONTEXT *guest = common_context_init(__builtin_alloca(g_context_size));
+    CONTEXT context = {0};
+    CONTEXT *guest = &context;
+    probe_context(guest, &cpu);
     runtime_probe_t probe = {0};
     probe.address = address;
     probe.write = true;
     probe.instruction = atomic_instruction(size);
 #if defined(_WIN64)
-    context_cpu_export(frame->uc, guest);
     guest->Rip = (DWORD64)probe.instruction;
     guest->Rdi = address;
     guest->Rsi = (DWORD64)observed;
@@ -659,7 +724,6 @@ bool runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
     guest->Rbx = value->lo;
     guest->Rcx = size == 16 ? value->hi : 0;
 #else
-    context_state_export(&state, guest);
     guest->Eip = (DWORD)(uintptr_t)probe.instruction;
     guest->Edi = (DWORD)address;
     guest->Esi = (DWORD)(uintptr_t)observed;
@@ -668,10 +732,8 @@ bool runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
     guest->Ebx = (DWORD)value->lo;
     guest->Ecx = (DWORD)(value->lo >> 32);
 #endif
-    /* 本次探测不退休guest指令，不能消费其TF。CPU中的原TF不变。 */
-    guest->EFlags &= ~0x100u;
     thread->probe = &probe;
-    context_enter_guest(frame, guest, NULL);
+    context_enter_guest(frame, guest, NULL, false);
     thread->probe = NULL;
     if (probe.exception.code != 0) {
         fault->exception = probe.exception;
@@ -754,13 +816,13 @@ static BYTE *teb_byte(gaddr_t address, const runtime_x86_platform_t *platform)
     for (size_t i = 0; i < sizeof(teb_fields) / sizeof(teb_fields[0]); i++) {
         uintptr_t field = teb + teb_fields[i].offset;
         if (address >= field && address < field + teb_fields[i].size)
-            return (BYTE *)&t->nx_input->sample + teb_fields[i].sample_offset + (address - field);
+            return (BYTE *)&t->resume->uc->win->sample + teb_fields[i].sample_offset + (address - field);
     }
 #if !defined(_WIN64)
     for (size_t i = 0; i < sizeof(teb_fields64) / sizeof(teb_fields64[0]); i++) {
         gaddr_t field = platform->teb64 + teb_fields64[i].offset;
         if (address >= field && address < field + teb_fields64[i].size)
-            return (BYTE *)&t->nx_input->sample64 + teb_fields64[i].sample_offset + (size_t)(address - field);
+            return (BYTE *)&t->resume->uc->win->sample64 + teb_fields64[i].sample_offset + (size_t)(address - field);
     }
 #else
     (void)platform;

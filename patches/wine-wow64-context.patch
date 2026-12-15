@@ -103,3 +103,12 @@ diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
          frame->restore_flags |= CONTEXT_FLOATING_POINT;
      }
      if (flags & CONTEXT_I386_XSTATE)
+@@ -1750,6 +1752,8 @@
+     frame->rbp = stack->context.Rbp;
+     frame->rsp = (ULONG64)stack;
+     frame->rip = (ULONG64)pKiUserExceptionDispatcher;
++    /* Match hardware dispatch without changing the saved user context. */
++    frame->eflags &= ~(0x100 | 0x400 | 0x40000);
+     frame->restore_flags |= CONTEXT_CONTROL;
+     return status;
+ }

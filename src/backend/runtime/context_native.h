@@ -11,6 +11,8 @@ typedef struct native_probe {
     runtime_memory_exception_t exception;
     uint64_t result[2];
     uint64_t instruction;
+    runtime_probe_cpu_t cpu; /* Current call's SP/flags/ABI; the Uc remains authoritative. */
+    uint64_t entry, address, r8, r9, r10, r11; /* Actual helper PC and integer operands. */
 } native_probe_t;
 typedef struct native_fields64 {
     uint64_t stack_base, stack_limit, deallocation;
@@ -33,7 +35,6 @@ typedef struct runtime_native_frame {
     uint64_t guest_storage;
     uint64_t exception;    /* runtime_memory_exception_t input, or zero. */
     uint64_t probe;        /* native_probe_t during one private actual access. */
-    uint64_t replay_start, replay_exception;
     uint64_t cpu_output;   /* runtime_cpu_state_t, written by native NX. */
     uint64_t host_env32, sample_env32, sample_env64;
     native_fields64_t host_env64;
@@ -46,14 +47,14 @@ typedef struct runtime_native_config {
     uint32_t frame_pointer_offset; /* uint64_t frame address within the TLS block. */
     uint32_t compatibility_cs;
     uint64_t capture_context, continue_context, raise_exception, query_memory;
-    uint64_t locate_xstate, get_xstate_mask, region_table_address, region_readers_address;
+    uint64_t locate_xstate, get_xstate_mask;
     uint64_t initialize_context, locate_legacy, set_xstate_mask, xstate_mask;
     uint32_t context_flags;
-    uint32_t page_size;
     uint64_t add_veh, remove_veh, acquire_srw, release_srw;
     uint64_t chkstk;
     uint64_t c_specific_handler;
     uint32_t input_offset, cpu_offset, sample32_offset, sample64_offset, first_offset;
+    uint32_t sample64_target_offset; /* uint64_t borrowed instance field address in static TLS. */
     uint32_t compatibility_ss, compatibility_fs;
     uint64_t create_user_stack, set_wow64_context, get_dll_handle, get_procedure;
     uint64_t first_entry32, fault_file;
@@ -61,6 +62,7 @@ typedef struct runtime_native_config {
     uint32_t context_size;
     uint64_t unicode_to_multibyte, multibyte_to_unicode; /* fixed-profile ACP conversions */
     uint64_t query_performance_counter;
+    uint64_t lookup_function, virtual_unwind, unwind_ex;
 } runtime_native_config_t;
 /* Win64 ABI; synchronously call C32 using the current real frame's HOST stack
  * and environment, then return to the original native calling frame. */

@@ -4,7 +4,7 @@
 
 跨模块接口声明在 `api.h` 中；`api_int.h` 只供 `api.c` 定义内置导出索引和导出项布局。导出数组是 `api.c` 的私有静态状态，专项模块只借用本次调用所需、类型准确的原函数指针。WMI / DXGI 各自管理方法数组、方法地址的取得步骤与临时引用。
 
-api 以 `name`、`hook` 和 `target` 表达持久绑定；dispatch 为本次调用选择入口时，直接借用命中的绑定。内置导出 HOOK 与 COM 方法使用长期静态绑定。没有 HOOK 的普通 API 只在本次同步日志中即时取得签名，不登记长期绑定。dispatch 按原目标选择入口，具体业务由对应的 [handler](README.md#handler-索引) 处理。
+api 以 `name`、`hook` 和 `target` 表达持久绑定；dispatch 为本次调用选择入口时，直接借用命中的绑定。内置导出 HOOK 使用长期静态绑定；COM 方法以所属静态模板及实际取得的多地址绑定记录表示。没有 HOOK 的普通 API 只在本次同步日志中即时取得签名，不登记长期绑定。dispatch 按原目标选择入口，具体业务由对应的 [handler](README.md#handler-索引) 处理。
 
 ## 画像直接应答的绑定
 
@@ -15,7 +15,7 @@ api 以 `name`、`hook` 和 `target` 表达持久绑定；dispatch 为本次调�
 ```c
 /* 持久绑定：name / hook 静态只读；hook 为零时只记录 SDK 参数，按原 target 执行。 */
 typedef struct api_binding {
-    const char *name;              // 静态 HOOK/COM 名；只由静态初始化写入
+    const char *name;              // 静态 HOOK/COM 名；创建记录时写入，发布后只读
     uintptr_t hook;                // 后端自有同原型入口；宿主可寻址，零为纯日志绑定
     _Atomic(gaddr_t) target;       // 长期绑定 release 写 / acquire 读；零表示未绑定或已卸载
 } api_binding_t;
@@ -89,8 +89,6 @@ bool pe_export_lookup(gaddr_t base, const char *name, gaddr_t *out);
 | UnmapViewOfFile2（memory 解除映射） | kernelbase | kernel32 无此导出 |
 | UnmapViewOfFileEx（memory 解除映射） | kernelbase | kernel32 的同名项（转发项 `api-ms-win-core-memory-l1-1-1.UnmapViewOfFileEx`） |
 | NtUnmapViewOfSection、NtUnmapViewOfSectionEx（memory 解除映射） | ntdll | — |
-| WriteProcessMemory（memory 写入） | kernel32、kernelbase | — |
-| NtWriteVirtualMemory（memory 写入） | ntdll | — |
 | RtlAddVectoredExceptionHandler（env：原调用后 VEH 链首维护） | ntdll | kernel32、kernelbase 的 AddVectoredExceptionHandler（转发项） |
 | CreateThread、CreateRemoteThread、CreateRemoteThreadEx、SuspendThread、ResumeThread、GetThreadContext、SetThreadContext（thread 控制，见 [thread 接口](handlers/thread.md#接口)） | kernel32、kernelbase | kernel32 / kernelbase 的 Wow64SuspendThread、Wow64GetThreadContext、Wow64SetThreadContext（不在 thread 契约内） |
 | _beginthreadex（创建成功登记） | ucrtbase、msvcrt | _beginthread 的自动关闭句柄不按返回值登记 |
@@ -132,7 +130,7 @@ api 初始化时调用 `LdrRegisterDllNotification` 登记回调；该登记在�
 
 通知的 LOADED 分支按 `DllBase` 与 `BaseDllName` 定位模块，再按内置清单查询该模块的实际 EAT。对于模块名相同且 `target` 仍为零的项，该分支解析直接导出，并以 release 原子写入发布 `target`；EAT 转发项和零 RVA 空槽不登记。
 
-UNLOADED 分支使用 `DllBase` 与 `SizeOfImage` 确定实际卸载范围，将 `target` 落在该范围内的绑定以 release 原子写入清零，并调用 [call_forget](dispatch.md#日志签名缓存) 清除目标落在该范围内的日志签名缓存项。通知只操作本后端已有字段、读取已映射映像，不分配、释放或打印，也不调用 loader 入口；`call_forget` 只清除既有日志缓存。绑定的静态 `name`、`hook` 及方法数组仍保留，模块重新装载时由 LOADED 分支重新定位 `target`。
+UNLOADED 分支使用 `DllBase` 与 `SizeOfImage` 确定实际卸载范围，将静态项与追加项中 `target` 落在该范围内的绑定以 release 原子写入清零，并调用 [call_forget](dispatch.md#日志签名缓存) 清除目标落在该范围内的日志签名缓存项。通知只操作本后端已有字段、读取已映射映像，不分配、释放或打印，也不调用 loader 入口；`call_forget` 只清除既有日志缓存。绑定的静态 `name`、`hook` 及方法数组仍保留，模块重新装载时由 LOADED 分支重新定位 `target`。
 
 `target` 的发布和读取分别使用 release / acquire，不新增模块副本、加载世代或保活引用。[Windows 通知契约](https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrdllnotification)提供实际装卸原因和范围；`FreeLibrary` 返回成功本身不作为已卸载的依据。
 
@@ -144,20 +142,22 @@ UNLOADED 分支使用 `DllBase` 与 `SizeOfImage` 确定实际卸载范围，将
 | API 日志中的函数名 | 已命中业务绑定的静态名；无 HOOK 时先查[日志签名缓存](dispatch.md#日志签名缓存)，未命中再用当前目标所属模块的直接导出名查询生成签名并写入缓存 |
 | 参数内容中函数指针的名称 | `api_match` 命中绑定的静态名；未命中时用指针所属模块的直接导出名，只活在本次打印 |
 
-普通日志通过 `common_query_memory` 查询目标地址，以 MEM_IMAGE 的 `AllocationBase` 定位当前映像，不取得 loader lock，也不增加模块引用或保活引用。内部查询与导出观察读取会保留 LastError 和 TEB.LastStatusValue；观察失败仅影响此次打印，不改变原调用。实际调用终点的名称取得过程见[日志、解析与签名](dispatch.md#日志解析与签名)。
+普通日志通过 `common_query_guest` 查询完整的 `gaddr_t` 目标地址，从 `MEMORY_BASIC_INFORMATION64` 取得 MEM_IMAGE 的 `AllocationBase` 作为映像基址，不取得 loader lock，也不增加模块引用或保活引用。内部查询与导出观察读取会保留 LastError 和 TEB.LastStatusValue；观察失败仅影响此次打印，不改变原调用。实际调用终点的名称取得过程见[日志、解析与签名](dispatch.md#日志解析与签名)。
 
 ## 方法绑定与地址查询
 
-绑定数组由所属业务模块拥有：WMI 与 DXGI 各自定义静态 `api_binding_t` 数组，进程期有效。api 只借用数组并管理 target 的装卸失效，不识别 CLSID、IID、Factory、Adapter 或具体方法槽。
+绑定模板数组由所属业务模块拥有：WMI 与 DXGI 各自定义静态 `api_binding_t` 数组，进程期有效。api 借用模板，拥有额外实际地址记录并管理各 target 的装卸失效，不识别 CLSID、IID、Factory、Adapter 或具体方法槽。
 
 ```c
 /* api.h；guest 执行前单线程登记，借用数组至进程结束，不复制元素。 */
 void api_register_methods(api_binding_t *methods, size_t count);
+/* 已登记模板的实际方法代码地址；保留仍存活的旧实现，元数据写锁内不调用系统、不访问 guest；非 VEH。 */
+void api_bind_method(api_binding_t *method, gaddr_t target);
 /* 所有线程可调用；原子读取固定绑定中的 target，按登记顺序直接匹配。 */
 const api_binding_t *api_match(gaddr_t target);
 ```
 
-`target` 是唯一保存函数地址的状态。初始化填表、专项模块取得方法地址和 DLL 装卸通知处理都通过该原子字段更新函数地址；dispatch 通过原子读取使用该地址。`name` 与 `hook` 静态只读。DLL 装卸沿用已有的 Windows 通知时序，卸载失效只清除 `target` 落在实际卸载模块范围内的绑定。
+每条绑定记录的 `target` 是该实际方法地址的唯一状态。专项取得方法后调用 api_bind_method：首个地址使用静态模板槽；其它实现以 name/hook/实际代码地址追加稳定记录，不覆盖旧实现。相同绑定复用已有记录；实际卸载清零后的同名同 hook 存储可以复用。追加链的根以 release/acquire 发布，节点链接及 name/hook 发布后不变；target 原子读写。登记与卸载清项共用仅含原子操作的叶写锁，锁内只操作绑定元数据；实际分配、释放、Windows 调用和日志均在锁外。匹配读者不持锁。记录存储保留进程期，使 dispatch 借用的绑定在真实调用与日志消费期间有效，不持有 COM 对象或模块引用。初始化填表和 DLL 装卸通知仍直接更新各记录的 target；dispatch 遍历静态项与追加项匹配。`name` 与 `hook` 静态只读。DLL 装卸沿用已有的 Windows 通知时序，卸载失效只清除 `target` 落在实际卸载模块范围内的绑定。
 
 ```mermaid
 sequenceDiagram
@@ -169,12 +169,15 @@ sequenceDiagram
     S->>A: api_register_methods（静态数组）
     R->>A: api_init（登记通知，填写已装载导出）
     S->>S: 实际创建或连接成功后取得方法槽
-    S->>S: 原子写所属 target，释放本次自有引用
+    S->>A: api_bind_method（模板、实际方法地址）
+    S->>S: 释放本次自有引用
     D->>A: api_match（实际函数地址）
     A-->>D: 借用匹配的绑定
     Note over A: DLL 卸载通知按实际地址范围清 target
 ```
 
-专项绑定的触发点、接口引用和方法槽见 [hardware 的专项方法绑定](handlers/hardware.md#专项方法绑定)。CoCreateInstance / Ex、CoGetClassObject 的同原型组合入口在真实调用成功后，将原 CLSID 与原 CoCreateInstance 函数指针传给 WMI；DXGI / D3D11 创建入口则将本次成功交付的真实对象借给 DXGI。专项模块不包含 `api_int.h`，也不读取内部导出索引。
+专项绑定的触发点、接口引用和方法槽见 [hardware 的专项方法绑定](handlers/hardware.md#专项方法绑定)。CoCreateInstance / Ex 在真实调用成功后，将本次实际交付接口借给 WMI；CoGetClassObject 借用实际工厂，沿其真实 CreateInstance 返回绑定实际对象；DXGI / D3D11 创建入口则将本次成功交付的真实对象借给 DXGI。专项模块不包含 `api_int.h`，也不读取内部导出索引。
 
 WoW64 后端的原生 NT 同原型入口由 memory 与 handlers 各自持有静态绑定数组，初始化时与 WMI / DXGI 一起登记。api 借用这四组数组至进程结束；AMD64 后端只登记 WMI / DXGI 两组。原生绑定的目标来自本进程已装载的 ntdll64，实际原调用仍在所属的 C64 帧中执行。
+
+WriteProcessMemory / NtWriteVirtualMemory 不保留业务 HOOK 或纯日志持久绑定。样本调用通过普通导出名解析与签名表记录请求和真实返回，Windows 消费原完成量指针（包括 NULL）；写入不发布执行归属。NtWriteVirtualMemory 的原生原型在签名输入中补充，普通日志不依赖写入 handler 或跨 ABI 完成量回传。

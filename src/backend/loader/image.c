@@ -415,34 +415,55 @@ uc_err loader_image_init(const wchar_t *path, uint64_t base, uc_win_info *info)
         image_relocate((uintptr_t)module, &relocated);
     }
     uintptr_t b = (uintptr_t)module;
+    IMAGE_NT_HEADERS *nt = image_nt(b);
+    memory_mapping_t *mapping = memory_mapping_prepare(b, nt->OptionalHeader.SizeOfImage);
     HMODULE *deps = common_alloc((import_count(b) + 1) * sizeof(HMODULE));
     size_t count = 0;
-    if (!image_bind(b, deps, &count) || !image_tls_register(b)) {
-        while (count > 0)
-            FreeLibrary(deps[--count]);
-        common_free(deps);
-        FreeLibrary(module);
-        return UC_ERR_MAP;
+    uc_err result = UC_ERR_MAP;
+    /* 嵌套 finally 的快照归原函数帧；不把 funclet 内局部交给下一层 funclet。 */
+    common_errors_t cleanup_errors = {0};
+    __try {
+        if (image_bind(b, deps, &count) && image_tls_register(b)) {
+            size_t length = wcslen(path) + 1;
+            image_path = common_alloc(length * sizeof(wchar_t));
+            memcpy(image_path, path, length * sizeof(wchar_t));
+            memory_mapping_publish(mapping);
+            mapping = NULL;
+            image_module = module;
+            if ((nt->FileHeader.Characteristics & IMAGE_FILE_DLL) == 0) {
+                image_previous_main = *image_peb_base();
+                *image_peb_base() = module;
+            }
+            info->image_base = b;
+            info->entry = b + nt->OptionalHeader.AddressOfEntryPoint;
+            IMAGE_DATA_DIRECTORY *directory = image_dir(b, IMAGE_DIRECTORY_ENTRY_TLS);
+            if (directory->Size != 0)
+                info->tls_callbacks = ((IMAGE_TLS_DIRECTORY *)(b + directory->VirtualAddress))->AddressOfCallBacks;
+            trace_log("样本装载：基址=0x%zx，入口=0x%zx，首选基址请求=%s，重定位=%s", (size_t)b, (size_t)info->entry,
+                      base != 0 ? "是" : "否", relocated ? "是" : "否");
+            result = UC_ERR_OK;
+        }
+    } __finally {
+        cleanup_errors = common_errors_save();
+        __try {
+            if (result != UC_ERR_OK) {
+                __try {
+                    while (count > 0)
+                        FreeLibrary(deps[--count]);
+                } __finally {
+                    __try {
+                        memory_mapping_discard(mapping);
+                    } __finally {
+                        FreeLibrary(module);
+                    }
+                }
+            }
+        } __finally {
+            common_free(deps); /* 成功的依赖引用随样本保留至进程结束。 */
+            common_errors_restore(cleanup_errors);
+        }
     }
-    common_free(deps); /* 依赖引用随样本保留至进程结束 */
-    IMAGE_NT_HEADERS *nt = image_nt(b);
-    memory_add_mapped(b, nt->OptionalHeader.SizeOfImage);
-    size_t length = wcslen(path) + 1;
-    image_path = common_alloc(length * sizeof(wchar_t));
-    memcpy(image_path, path, length * sizeof(wchar_t));
-    image_module = module;
-    if ((nt->FileHeader.Characteristics & IMAGE_FILE_DLL) == 0) {
-        image_previous_main = *image_peb_base();
-        *image_peb_base() = module;
-    }
-    info->image_base = b;
-    info->entry = b + nt->OptionalHeader.AddressOfEntryPoint;
-    IMAGE_DATA_DIRECTORY *directory = image_dir(b, IMAGE_DIRECTORY_ENTRY_TLS);
-    if (directory->Size != 0)
-        info->tls_callbacks = ((IMAGE_TLS_DIRECTORY *)(b + directory->VirtualAddress))->AddressOfCallBacks;
-    trace_log("样本装载：基址=0x%zx，入口=0x%zx，首选基址请求=%s，重定位=%s", (size_t)b, (size_t)info->entry,
-              base != 0 ? "是" : "否", relocated ? "是" : "否");
-    return UC_ERR_OK;
+    return result;
 }
 
 HMODULE loader_module(void)

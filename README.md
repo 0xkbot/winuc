@@ -283,10 +283,10 @@ UNICORN_WIN_LOG_CALLS=0 "$wine_root/bin/wine" "$runtime_root/python-x64/python.e
 - **停止后继续当前调用**：继续同一次函数调用时，保留停止时的寄存器和栈，并将当前指令地址作为下一次执行的起点。`win_info` 保存的是创建对象时的初始化结果，不会随执行过程更新。
 - **hooks 和指令计数的范围**：CODE/MEM hooks 观察 Unicorn 仿真执行的指令和内存访问，`count` 也只统计仿真指令。`timeout` 以微秒为单位；如果 Windows API 正在阻塞，后端会在该调用交回控制权后处理停止请求。
 - **CPU context 的恢复范围**：`context_restore` 只恢复 CPU 状态，不会恢复真实内存、Windows 对象或正在进行的 Windows 调用。`mem_unmap` 撤销页面提交，但地址空间仍保留到实例释放；`mem_regions` 只列出后端登记管理的样本内存范围。
-- **实例和资源的释放**：一次执行停止不会释放 `WinUc` 实例。Python 接口使用原有的对象终结机制释放实例资源，没有额外的 `close()` 方法。每个独立分析任务使用自己的 Python 进程，并通过结束该进程完成整个任务的资源释放。
+- **实例和资源的释放**：停止执行会保留 `WinUc` 实例。使用 `uc.close()` 显式释放实例。若仍有未返回的原生调用且承载线程仍在运行，须在原线程关闭成功后再丢弃最后一个引用。关闭失败时 Python 抛出 `UcError`，实例仍保留。详见[实例关闭](docs/runtime.md#实例关闭)。
 - **运行环境**：项目部署在隔离的 Wine 环境中，每个独立样本任务使用独立 Python 进程。结束任务或重新运行样本时，关闭该隔离环境中的全部 Wine 进程，命令见 [Wine 部署](ops.md#启动-windows-python)。
 
-当仿真发生异常时，用户 hook 可以先处理它。用户 hook 未处理的异常会交给 Windows；如果样本最终仍未处理该异常，当前公开执行调用会以 `UC_ERR_EXCEPTION` 返回，Python 随之抛出 `UcError`。对运行宿主的要求和当前支持范围见[平台约束](docs/exception.md#平台约束)及[平台范围](docs/README.md#平台范围)。
+仿真异常先按 Unicorn 的 hook 规则处理，未被消费的异常交给 Windows。只有 Windows 将未处理异常展开到公开实例的[终结帧](docs/runtime.md#终结帧与返回边界)并到达异常完成落点，当前公开执行调用才返回 `UC_ERR_EXCEPTION`，由 Python 抛出 `UcError`。未到达该边界时，Windows 的未处理异常流程可能直接终止进程。详见[事件处理](docs/runtime.md#事件处理)、[平台约束](docs/exception.md#平台约束)及[平台范围](docs/README.md#平台范围)。
 
 ## 构建与深入阅读
 

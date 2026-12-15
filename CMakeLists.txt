@@ -20,6 +20,7 @@ set(UC_WIN_BACKEND_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/trace/trace.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/region.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/region_read.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/memory.c)
 
 add_library(ucwin_backend OBJECT ${UC_WIN_BACKEND_SOURCES})
@@ -64,7 +65,7 @@ set(UC_WIN_RUNTIME_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_native32.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/env_atomic.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_probe.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_replay.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/exception.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/trace/trace_log.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/dispatch/api.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/dispatch/call.c
@@ -112,6 +113,7 @@ else()
   find_program(UC_WIN_ML64 NAMES ml64.exe
     HINTS "$ENV{VCToolsInstallDir}/bin/Hostx64/x64" REQUIRED)
   set(UC_WIN_NATIVE64_SHARED_C
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/region_read.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/hardware_query.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/hardware_io.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/hardware_identity.c)
@@ -134,7 +136,7 @@ else()
     if(native_source IN_LIST UC_WIN_NATIVE64_C)
       set(native_exception_options)
       set(native_source_options)
-      if(native_name STREQUAL "native_policy64" OR native_source IN_LIST UC_WIN_NATIVE64_SHARED_C)
+      if(native_name STREQUAL "common_native64" OR native_name STREQUAL "native_policy64" OR native_source IN_LIST UC_WIN_NATIVE64_SHARED_C)
         set(native_exception_options /EHa)
       endif()
       if(native_source IN_LIST UC_WIN_NATIVE64_SHARED_C)
@@ -153,6 +155,8 @@ else()
         DEPENDS ${native_source}
           ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common.h
           ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common_int.h
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/region.h
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/region_int.h
           ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_native.h
           ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_amd64_int.h
           ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/runtime.h

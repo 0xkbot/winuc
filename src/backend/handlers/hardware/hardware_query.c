@@ -106,6 +106,7 @@ static void value_string(hardware_value_t *value, DWORD type, const wchar_t *tex
     }
 }
 
+#if !defined(UC_WIN_NATIVE64)
 bool hardware_device_value(const GUID *class_id, DWORD property, hardware_value_t *value)
 {
     bool gpu = same_guid(class_id, &display_class);
@@ -133,6 +134,7 @@ bool hardware_device_value(const GUID *class_id, DWORD property, hardware_value_
     }
     return false;
 }
+#endif
 
 bool hardware_device_instance(const GUID *class_id, hardware_value_t *value)
 {
@@ -271,6 +273,7 @@ bool hardware_registry_value(const hardware_registry_directory_t *directory, con
     return false;
 }
 
+#if !defined(UC_WIN_NATIVE64)
 size_t hardware_registry_count(const hardware_registry_directory_t *directory)
 {
     return directory->count;
@@ -284,7 +287,6 @@ void hardware_registry_at(const hardware_registry_directory_t *directory, size_t
     registry_field_value(field, value);
 }
 
-#if !defined(UC_WIN_NATIVE64)
 void hardware_value_ansi(hardware_value_t *value)
 {
     if (value->type != REG_SZ && value->type != REG_MULTI_SZ && value->type != REG_EXPAND_SZ)

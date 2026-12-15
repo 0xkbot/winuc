@@ -44,16 +44,8 @@ static char *variant_text(const VARIANT *v)
 {
     wchar_t number[24];
     switch (V_VT(v)) {
-    case VT_BSTR: {
-        UINT n = SysStringLen(V_BSTR(v));
-        wchar_t *w = common_alloc((n + 4) * sizeof(wchar_t));
-        w[0] = L'L', w[1] = L'"';
-        memcpy(w + 2, V_BSTR(v), n * sizeof(wchar_t));
-        w[n + 2] = L'"';
-        char *s = hardware_utf8(w);
-        common_free(w);
-        return s;
-    }
+    case VT_BSTR:
+        return call_format_wide(V_BSTR(v), SysStringLen(V_BSTR(v)));
     case VT_I4:
         if (V_I4(v) < 0) {
             number[0] = L'-';
@@ -499,7 +491,7 @@ void wbem_profile_log(const char *entry, LPCWSTR klass, LPCWSTR name, const VARI
 {
     common_errors_t saved = common_errors_save();
     char *c = hardware_utf8(klass), *n = hardware_utf8(name), *v = variant_text(value);
-    call_log_result("%s 画像生成：%s.%s=%s，返回=0x0", entry, c, n, v);
+    call_log_result("%s 画像生成：%s.%s=%s，返回=0x00000000", entry, c, n, v);
     common_free(c);
     common_free(n);
     common_free(v);
@@ -712,19 +704,36 @@ HRESULT STDMETHODCALLTYPE wbem_hook_get_object_async(IWbemServices *self, const 
     common_errors_restore(saved);
     if (!handled)
         return self->lpVtbl->GetObjectAsync(self, path, flags, context, sink);
-    saved = common_errors_save();
-    sink->lpVtbl->AddRef(sink);
-    common_errors_restore(saved);
-    if (object != NULL) {
-        terminal = sink->lpVtbl->Indicate(sink, 1, &object);
+    bool sink_owned = false;
+    HRESULT result = WBEM_S_NO_ERROR;
+    __try {
         saved = common_errors_save();
-        object->lpVtbl->Release(object);
+        sink->lpVtbl->AddRef(sink);
+        sink_owned = true;
         common_errors_restore(saved);
+        if (object != NULL) {
+            __try {
+                terminal = sink->lpVtbl->Indicate(sink, 1, &object);
+            } __finally {
+                saved = common_errors_save();
+                IWbemClassObject *released = object;
+                object = NULL;
+                released->lpVtbl->Release(released);
+                common_errors_restore(saved);
+            }
+        }
+        result = sink->lpVtbl->SetStatus(sink, WBEM_STATUS_COMPLETE, terminal, NULL, NULL);
+    } __finally {
+        saved = common_errors_save();
+        if (object != NULL)
+            object->lpVtbl->Release(object);
+        __try {
+            if (sink_owned)
+                sink->lpVtbl->Release(sink);
+        } __finally {
+            common_errors_restore(saved);
+        }
     }
-    HRESULT result = sink->lpVtbl->SetStatus(sink, WBEM_STATUS_COMPLETE, terminal, NULL, NULL);
-    saved = common_errors_save();
-    sink->lpVtbl->Release(sink);
-    common_errors_restore(saved);
     return FAILED(result) ? result : WBEM_S_NO_ERROR;
 }
 
@@ -775,8 +784,14 @@ HRESULT STDMETHODCALLTYPE wbem_hook_exec_query_async(IWbemServices *self, const 
     wbem_query_t *plan = wbem_query_create_wql(query);
     if (!plan)
         return self->lpVtbl->ExecQueryAsync(self, language, query, flags, context, sink);
-    HRESULT result = wbem_enum_deliver(plan, sink);
-    wbem_query_release(plan);
+    HRESULT result = WBEM_S_NO_ERROR;
+    __try {
+        result = wbem_enum_deliver(plan, sink);
+    } __finally {
+        common_errors_t saved = common_errors_save();
+        wbem_query_release(plan);
+        common_errors_restore(saved);
+    }
     return result;
 }
 
@@ -787,8 +802,14 @@ HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum_async(IWbemServices *se
     if (!klass)
         return self->lpVtbl->CreateInstanceEnumAsync(self, filter, flags, context, sink);
     wbem_query_t *plan = wbem_query_create_class(klass);
-    HRESULT result = wbem_enum_deliver(plan, sink);
-    wbem_query_release(plan);
+    HRESULT result = WBEM_S_NO_ERROR;
+    __try {
+        result = wbem_enum_deliver(plan, sink);
+    } __finally {
+        common_errors_t saved = common_errors_save();
+        wbem_query_release(plan);
+        common_errors_restore(saved);
+    }
     return result;
 }
 

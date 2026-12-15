@@ -9,9 +9,10 @@
 
 /* guest 前单线程登记本模块静态方法数组；api 借用至进程结束。 */
 void wbem_register_methods(void);
-typedef HRESULT(WINAPI *wbem_create_instance_t)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID *);
-/* 原创建成功后传入实际 CLSID 与原 CoCreateInstance；仅本次借用，无锁、非 VEH。 */
-void wbem_class_created(REFCLSID clsid, wbem_create_instance_t create);
+/* 真实创建成功后借用实际接口；只取得本次必要的 QI 引用，由本帧 finally 释放。
+ * 无项目锁、非 VEH；E_NOINTERFACE 为不属于专项，其余绑定失败沿 common。 */
+void wbem_bind_created(REFIID iid, IUnknown *object);
+void wbem_bind_factory(REFIID iid, IUnknown *factory);
 
 /* 统一画像属性的取值种类。 */
 typedef enum wbem_profile_kind {
