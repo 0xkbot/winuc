@@ -27,7 +27,7 @@ index 8278774..bd31140 100644
 +
 +/* Windows 后端：VEX 编码只保留 BMI1 / BMI2 的通用寄存器指令（0F38 F2/F3/F5/F6/F7 与 0F3A F0）。
 + * QEMU 5.0.1 的 TCG 不实现 AVX：VEX.L=0 的 SSE 编码会忽略 vvvv 而静默算错，其余编码一律按非法指令处理，
-+ * 与 AVX 未启用的处理器对 VEX 指令产生 #UD 一致（docs/runtime.md#emu）。map 为解码得到的 0x1xx 前缀映射。 */
++ * 与 AVX 未启用的处理器对 VEX 指令产生 #UD 一致（docs/runtime/translation.md#指令能力）。map 为解码得到的 0x1xx 前缀映射。 */
 +static bool vex_is_bmi(int map, int opcode)
 +{
 +    if (map == 0x138) {

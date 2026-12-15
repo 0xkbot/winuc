@@ -1,5 +1,5 @@
 /* memory：内存 API 同原型 HOOK、保护转换与脚本 reservation 归属。
- * 契约见 docs/handlers/memory.md 与 docs/region.md。 */
+ * 契约见 docs/handlers/memory/README.md 与 docs/region.md。 */
 #ifndef UC_WIN_MEMORY_H
 #define UC_WIN_MEMORY_H
 
@@ -39,7 +39,7 @@ bool memory_has_x(DWORD p) UC_ABI(memory_has_x);
 /* UC 权限位到 Windows 原请求保护；脚本 map/protect 共用，纯函数。 */
 DWORD memory_uc_protection(uint32_t perms);
 
-/* 我方撤 X（docs/handlers/memory.md#本进程判定与内部调用）：经 common_protect_guest 的私有原生 NT 入口，以当前进程伪句柄
+/* 我方撤 X（docs/handlers/memory/README.md#本进程判定与内部调用）：经 common_protect_guest 的私有原生 NT 入口，以当前进程伪句柄
  * 把本进程 [p, p+n) 设为 protection；不经 guest hook、不改变两个当前错误值。失败为我方 NX 干预实际失败，
  * 记录 operation=NtProtectVirtualMemory 与实际状态后终止。memory、region、env 定制内存接口共用。 */
 void memory_protect_host(gaddr_t p, uint64_t n, DWORD protection) UC_ABI(memory_protect_host);
@@ -59,7 +59,7 @@ void memory_script_close(struct runtime_instance *owner);
  * 本调用线程、无项目锁/VEH；不执行 Windows 或改变 region；原生版本仅桥接 HOST 列表所有者。 */
 void memory_script_released(gaddr_t base, uint64_t size) UC_ABI(memory_script_released);
 
-/* 接管入口的共享实现（docs/handlers/memory.md#接管入口），由 api 的薄包装以所属绑定调用；
+/* 接管入口的共享实现（docs/handlers/memory/README.md#接管入口），由 api 的薄包装以所属绑定调用；
  * GUEST 域、样本栈、本承载线程、无项目锁。形参与返回值同原函数；规则见所属文档各组小节。 */
 LPVOID memory_virtual_alloc(const api_binding_t *b, LPVOID address, SIZE_T size, DWORD type, DWORD protect) UC_ABI(memory_virtual_alloc);
 LPVOID memory_virtual_alloc_ex(const api_binding_t *b, HANDLE process, LPVOID address, SIZE_T size,
@@ -93,7 +93,7 @@ NTSTATUS memory_nt_query_virtual_memory(const api_binding_t *b, HANDLE process, 
                                         MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length,
                                         PSIZE_T returned) UC_ABI(memory_nt_query_virtual_memory);
 
-/* 映射与解除映射（docs/handlers/memory.md#映射 等）。 */
+/* 映射与解除映射（docs/handlers/memory/allocation-mapping.md#映射 等）。 */
 /* 映射 */
 LPVOID memory_map_view_of_file(const api_binding_t *b, HANDLE mapping, DWORD access, DWORD offset_high,
                                DWORD offset_low, SIZE_T size) UC_ABI(memory_map_view_of_file);

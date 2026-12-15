@@ -706,7 +706,7 @@ index 3d0bebd..979c442 100644
      paddr_page = paddr & TARGET_PAGE_MASK;
  
 +    if (uc->win) {
-+        /* 接管实例：guest 地址即真实地址，按 Windows 页状态与 region 建直接项（docs/runtime.md#真实地址访存模型）。 */
++        /* 接管实例：guest 地址即真实地址，按 Windows 页状态与 region 建直接项（docs/runtime/memory.md#真实地址访存模型）。 */
 +        bool redirect = false;
 +        prot = runtime_tlb_page(vaddr_page, &redirect);
 +        bool code_page = uc_win_page_has_code(uc, vaddr_page);
@@ -2654,7 +2654,7 @@ index ccc12c8..0771cb9 100644
          cpu_x86_cpuid(env, (uint32_t)env->regs[R_EAX], (uint32_t)env->regs[R_ECX],
                      &eax, &ebx, &ecx, &edx);
 +        if (uc->win) {
-+            /* 接管实例：以当前型号的模拟值为输入合成（docs/handlers/hardware.md#cpuid）。 */
++            /* 接管实例：以当前型号的模拟值为输入合成（docs/handlers/hardware/processor.md#cpuid）。 */
 +            unsigned regs[4] = {eax, ebx, ecx, edx};
 +            hardware_cpuid((uint32_t)env->regs[R_EAX], (uint32_t)env->regs[R_ECX], regs);
 +            eax = regs[0];
@@ -3693,7 +3693,7 @@ index 505fd19..1e8429b 100644
  /* Unicorn: CODE hook 的指令长度在译码结束后回填，替换 gen_uc_tracecode 的占位 0xF1F1F1F1。
 - * 正常返回、超长 #GP（sigsetjmp）、illegal_op 与 unknown_op 各返回路径都回填实际已译码长度。
 + * 正常返回路径回填（原行为）；超长 #GP（sigsetjmp）、illegal_op 与 unknown_op 路径原版不回填，
-+ * 只对接管实例（uc->win 非 NULL）回填，普通实例保持原行为（docs/runtime.md#emu）。
++ * 只对接管实例（uc->win 非 NULL）回填，普通实例保持原行为（docs/runtime/README.md#emu）。
   * prev_op 为 gen_uc_tracecode 之前的最后一条 op，其后一条即带长度参数的 op；为 NULL 时取队首。 */
  static void patch_code_hook_size(DisasContext *s, TCGContext *tcg_ctx, bool insn_hook, TCGOp *prev_op,
                                   target_ulong pc_start)
@@ -3701,8 +3701,8 @@ index 505fd19..1e8429b 100644
  
  /* Windows 后端：VEX 编码只保留 BMI1 / BMI2 的通用寄存器指令（0F38 F2/F3/F5/F6/F7 与 0F3A F0）。
   * QEMU 5.0.1 的 TCG 不实现 AVX：VEX.L=0 的 SSE 编码会忽略 vvvv 而静默算错，其余编码一律按非法指令处理，
-- * 与 AVX 未启用的处理器对 VEX 指令产生 #UD 一致（docs/runtime.md#emu）。map 为解码得到的 0x1xx 前缀映射。 */
-+ * 与 AVX 未启用的处理器对 VEX 指令产生 #UD 一致（docs/runtime.md#emu）。只对接管实例生效。map 为解码得到的 0x1xx 前缀映射。 */
+- * 与 AVX 未启用的处理器对 VEX 指令产生 #UD 一致（docs/runtime/translation.md#指令能力）。map 为解码得到的 0x1xx 前缀映射。 */
++ * 与 AVX 未启用的处理器对 VEX 指令产生 #UD 一致（docs/runtime/translation.md#指令能力）。只对接管实例生效。map 为解码得到的 0x1xx 前缀映射。 */
  static bool vex_is_bmi(int map, int opcode)
  {
      if (map == 0x138) {
@@ -4114,7 +4114,7 @@ index 505fd19..1e8429b 100644
 +    } else if (dc->uc->win != NULL && dc->base.is_jmp == DISAS_NEXT &&
 +               (pc_next & TARGET_PAGE_MASK) != (dc->base.pc_first & TARGET_PAGE_MASK)) {
 +        /* 接管实例：下一条指令起于另一页时结束本块，使每页的取指归属与代码一致性在块入口判定
-+         * （docs/runtime.md#代码一致性）。跨页的单条指令仍属本块。 */
++         * （docs/runtime/translation.md#代码一致性）。跨页的单条指令仍属本块。 */
 +        dc->base.is_jmp = DISAS_TOO_MANY;
      }
  
@@ -4285,7 +4285,7 @@ index 1e79b94..e8dfd6d 100644
  
  /* vim: set ts=4 sts=4 sw=4 et:  */
 +
-+/* 集成补丁：接管实例的段基址、CPL 与整体 CPU 状态（docs/runtime.md 接管实例上的接口、docs/common.md CONTEXT 访问）。
++/* 集成补丁：接管实例的段基址、CPL 与整体 CPU 状态（docs/runtime/interfaces.md#接管实例上的接口、docs/common/context.md#context-访问）。
 + * 当前模式由段缓存决定，完整映像用于WoW64的混合执行。 */
 +
 +void uc_win_x86_cpuid(struct uc_struct *uc, unsigned leaf, unsigned sub, unsigned regs[4])
@@ -4568,7 +4568,7 @@ index 6e6b6ab..68ff651 100644
 +; process, fast-fails (FAST_FAIL_INVALID_SET_OF_CONTEXT) on Frame == 0
 +; (crt/src/vcruntime/jbcxrval.c). Frame != 0 makes it unwind through JIT frames
 +; that carry no unwind info, which fails as well.
-+; See the x64 jump buffer section of the Windows backend docs (docs/runtime.md).
++; See the Windows backend x64 jump buffer contract (docs/runtime/translation.md#x64-跳转缓冲区).
 +;
 +; The buffer keeps the _JUMP_BUFFER layout (jmp_buf, 256 bytes) and the state
 +; restored by the CRT non-unwinding path; the Frame slot holds the shadow stack

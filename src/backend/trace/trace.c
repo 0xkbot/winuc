@@ -1,4 +1,4 @@
-/* trace：见 trace.h 与 docs/trace.md。 */
+/* trace：见 trace.h 与 docs/trace/README.md。 */
 #include "trace.h"
 
 const wchar_t *g_trace_dir;

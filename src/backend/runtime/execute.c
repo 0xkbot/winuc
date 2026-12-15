@@ -6,7 +6,7 @@
 #include "backend/handlers/volume.h"
 #include "backend/handlers/hardware/wbem.h"
 #include "backend/handlers/hardware/dxgi.h"
-/* 真实 CPU 执行循环、接管实例与真实地址访存；见 docs/runtime.md。 */
+/* 真实 CPU 执行循环、接管实例与真实地址访存；见 docs/runtime/README.md。 */
 #include "runtime_int.h"
 #include "backend/dispatch/api.h"
 #include "backend/dispatch/call.h"
@@ -668,7 +668,7 @@ int runtime_tlb_page(uint64_t page, bool *redirect)
     return page_permissions(page);
 }
 
-/* ---------------------------------------------------------------- 代码一致性（docs/runtime.md#代码一致性） */
+/* ---------------------------------------------------------------- 代码一致性（docs/runtime/translation.md#代码一致性） */
 
 bool runtime_code_matches(uint64_t pc,
     const uint8_t *source, size_t size)

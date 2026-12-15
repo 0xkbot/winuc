@@ -1,4 +1,4 @@
-/* Thread-owned resources and actual public C execution calls. See docs/runtime.md. */
+/* Thread-owned resources and actual public C execution calls. See docs/runtime/README.md. */
 #include "runtime_int.h"
 #include "backend/memory/region.h"
 #include "backend/trace/trace.h"

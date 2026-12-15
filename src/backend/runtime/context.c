@@ -1,4 +1,4 @@
-/* HOST/GUEST field conversion and real Windows context installation. See docs/runtime.md. */
+/* HOST/GUEST field conversion and real Windows context installation. See docs/runtime/README.md. */
 #include "runtime_int.h"
 #include "backend/memory/region.h"
 #include "backend/memory/memory.h"

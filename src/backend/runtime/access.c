@@ -1,4 +1,4 @@
-/* 本次真实访存结果与未处理故障提交；见 docs/runtime.md#真实地址访存模型。 */
+/* 本次真实访存结果与未处理故障提交；见 docs/runtime/memory.md#真实地址访存模型。 */
 #include "runtime_int.h"
 #include "backend/memory/region.h"
 #pragma clang diagnostic push

@@ -12,7 +12,7 @@
 
 WinUc 封装 Unicorn，为外部 Python 分析脚本提供统一入口，并将样本的 Windows API 调用交给真实 Windows。需要适配的 Python 方法使用 UC 同名接口、遵循鸭子类型，支持通过同一对象执行、停止、读写状态和继续执行，不裁剪 UC 能力或另建执行控制模型。
 
-Windows 接管经原 `Uc` 构造按实际 Windows/Wine Python 环境开启，非 Windows 使用原始 UC；初始化不执行样本。`run` 默认依次执行初始 TLS callback 和 PE 入口并完整运行至结束，自动处理 Windows 参数及 DLL 启动 CONTEXT；脚本也可用 `emu_start` 手动控制。已确认的跨进程写入归档见 [memory](docs/handlers/memory.md#跨进程写入归档)；其余脱壳、OEP、导入恢复、dump 和产物处理由仓库外代码承担；Python 不实现 handler，不增加 RPC 或会话。
+Windows 接管经原 `Uc` 构造按实际 Windows/Wine Python 环境开启，非 Windows 使用原始 UC；初始化不执行样本。`run` 默认依次执行初始 TLS callback 和 PE 入口并完整运行至结束，自动处理 Windows 参数及 DLL 启动 CONTEXT；脚本也可用 `emu_start` 手动控制。已确认的跨进程写入归档见 [memory](docs/handlers/memory/write-archive.md#跨进程写入归档)；其余脱壳、OEP、导入恢复、dump 和产物处理由仓库外代码承担；Python 不实现 handler，不增加 RPC 或会话。
 
 ### Windows 机制复用
 
@@ -30,7 +30,7 @@ Windows 接管经原 `Uc` 构造按实际 Windows/Wine Python 环境开启，非
 
 样本负责 Windows 对象的调用顺序、同步和生命周期前提，后端不补救未同步访问或建立替代调度。handler 在自身真实调用帧中完成干预、日志及自有资源收尾，正常返回和异常展开交 Windows，不建立通用 callback leave/post/abandon 协议。
 
-线程控制见 [thread](docs/handlers/thread.md)，同原型 HOOK 见 [dispatch](docs/dispatch.md)，现场、TEB、NX 和线程资源见 [runtime](docs/runtime.md)，异常见 [exception](docs/exception.md)，私有资源和错误值见 [common](docs/common.md)，日志见 [trace](docs/trace.md)。
+线程控制见 [thread](docs/handlers/thread.md)，同原型 HOOK 见 [dispatch](docs/dispatch.md)，现场、TEB、NX 和线程资源见 [runtime](docs/runtime/README.md)，异常见 [exception](docs/exception.md)，私有资源和错误值见 [common](docs/common/README.md)，日志见 [trace](docs/trace/README.md)。
 
 ## 全项目通用规则
 
@@ -51,7 +51,7 @@ Windows 接管经原 `Uc` 构造按实际 Windows/Wine Python 环境开启，非
 - 设计与审计先依据真实调用链、实际样本或明确需求确认场景的发生依据，分析发生概率和常见程度，不凭想象构造特殊场景并将其当作设计需求。再查明 Windows 在相同条件下的行为、调用前提和责任边界，按其语义实现；不为 Windows 未承诺处理的情况自行增加预检、同步、恢复或补救机制。
 - 修复以根除问题为目标，不以最小修复或最少改动为目标。清除相关协议、状态、接口、调用方依赖及文档，不用补分支、绕过触发条件、兼容层或换名机制代替；清理不能止于合并函数或缩短代码。
 - 重构与精简先沿调用链彻底删除旧机制的接口、实现、状态、调用方依赖及仅为旧协议存在的消费者，再按已确认的外部契约实现替代机制。不保留兼容壳、占位实现或兜底来维持中间状态；删除阶段允许暂时无法构建，替代实现完成后统一构建和实际回归。新实现从当前职责、系统能力和实际结果消费者推导，不沿旧流程逐函数翻译。
-- 契约须说明适用边界内的成功、失败、部分完成、取消和放弃行为。失败路径追踪到初始化、线程登记、资源取得及诊断输出本身的实际失败，明确记录写到哪里、目的地何时可用，以及随后如何返回或终止；不能用“记录后终止”代替完整契约。具体诊断契约归 [common](docs/common.md#致命终止)。
+- 契约须说明适用边界内的成功、失败、部分完成、取消和放弃行为。失败路径追踪到初始化、线程登记、资源取得及诊断输出本身的实际失败，明确记录写到哪里、目的地何时可用，以及随后如何返回或终止；不能用“记录后终止”代替完整契约。具体诊断契约归 [common](docs/common/failure.md#致命终止)。
 - 报告缺口前查阅所属模块文档，区分已明确、存在歧义和确实缺失的定义；只将影响接口使用、协作时序或行为结果的未定义内容列为问题。
 
 ## 编码规范
@@ -60,7 +60,7 @@ Windows 接管经原 `Uc` 构造按实际 Windows/Wine Python 环境开启，非
 - 模块间只暴露 `<模块>.h`，内部声明放 `<模块>_int.h`，不额外导出后端接口；文件私有符号用 `static`。局部变量声明时初始化，Win32 结构体先清零再设置长度。
 - 闭集状态用枚举，`switch` 逐项处理，不用 `default` 掩盖遗漏，以 `-Wswitch-enum -Werror` 编译。只有调用方采取不同行动时才增加状态；两种可处理结果用 `bool`。
 - 声明旁注明签名无法表达的线程、锁、阻塞、所有权、失败处理和 VEH 限制。简单系统调用直接使用，共同复杂步骤才抽取函数。
-- 日志字段由使用者需要的具体输出决定，不因内部已有元数据而附加输出。诊断在发现处记录一次后端自身失败，上层不重复，guest API 错误沿 Windows 契约处理。返回与致命终止见 [common](docs/common.md#致命终止)及 [runtime](docs/runtime.md)。
+- 日志字段由使用者需要的具体输出决定，不因内部已有元数据而附加输出。诊断在发现处记录一次后端自身失败，上层不重复，guest API 错误沿 Windows 契约处理。返回与致命终止见 [common](docs/common/failure.md#致命终止)及 [runtime](docs/runtime/README.md)。
 - 源码和程序输出为 UTF-8；trace 在输出边界转换 UTF-16，孤立代理项以 `\uXXXX` 保留。
 
 ## 文档维护

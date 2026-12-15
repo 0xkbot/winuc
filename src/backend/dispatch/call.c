@@ -486,7 +486,7 @@ static void format_value(text_t *o, value_source_t source, const api_value_type_
     }
 }
 
-/* ---------------------------------------------------------------- 参数与返回值取值（docs/trace.md#调用时记录） */
+/* ---------------------------------------------------------------- 参数与返回值取值（docs/trace/format.md#调用时记录） */
 
 static bool context_code64(const runtime_cpu_state_t *c)
 {

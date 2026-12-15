@@ -1,4 +1,4 @@
-/* 本次跨进程写入请求的归档资源；见 docs/handlers/memory.md#跨进程写入归档。 */
+/* 本次跨进程写入请求的归档资源；见 docs/handlers/memory/write-archive.md#跨进程写入归档。 */
 #include "memory_int.h"
 #include "backend/trace/trace.h"
 #include "backend/dispatch/call.h"

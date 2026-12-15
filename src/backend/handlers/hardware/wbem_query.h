@@ -1,4 +1,4 @@
-/* 画像实例 SELECT 计划；契约见 docs/handlers/hardware.md#画像-select-计划。 */
+/* 画像实例 SELECT 计划；契约见 docs/handlers/hardware/wmi.md#画像-select-计划。 */
 #ifndef UC_WIN_WBEM_QUERY_H
 #define UC_WIN_WBEM_QUERY_H
 #include "backend/common.h"

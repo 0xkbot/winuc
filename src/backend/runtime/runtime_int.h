@@ -1,4 +1,4 @@
-/* Real execution frames and thread-owned Windows resources. See docs/runtime.md. */
+/* Real execution frames and thread-owned Windows resources. See docs/runtime/README.md. */
 #ifndef UC_WIN_RUNTIME_INT_H
 #define UC_WIN_RUNTIME_INT_H
 

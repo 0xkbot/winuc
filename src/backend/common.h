@@ -1,5 +1,5 @@
 /* common：后端生命周期、CONTEXT/XSTATE 布局、私有资源、错误值保护与致命路径。
- * 契约见 docs/common.md。 */
+ * 契约见 docs/common/README.md。 */
 #ifndef UC_WIN_COMMON_H
 #define UC_WIN_COMMON_H
 
@@ -148,7 +148,7 @@ typedef struct common_errors {
 common_errors_t common_errors_save(void) UC_ABI(common_errors_save);
 void common_errors_restore(common_errors_t saved) UC_ABI(common_errors_restore);
 
-/* ---- 后端自身失败的诊断（docs/common.md#致命终止）----
+/* ---- 后端自身失败的诊断（docs/common/failure.md#致命终止）----
  * 唯一诊断路径：发现处生成固定单行交 trace_runtime_fault。不用 CRT、通用格式化、堆或项目锁；
  * 可在 VEH、汇编交接与线程登记前调用；保留 LastError 与 TEB.LastStatusValue。 */
 enum {

@@ -3,7 +3,7 @@
 #include "wbem_view.h"
 #include "backend/dispatch/api.h"
 
-/* ---------------------------------------------------------------- 方法数组（docs/handlers/hardware.md#专项方法绑定） */
+/* ---------------------------------------------------------------- 方法数组（docs/handlers/hardware/README.md#专项方法绑定） */
 
 /* 唯一结果vtable使用SDK方法名；此表只推动同地址登记及参数日志。 */
 #define WBEM_OBJECT_METHODS(X) \

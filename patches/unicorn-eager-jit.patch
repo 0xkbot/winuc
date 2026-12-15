@@ -68,7 +68,7 @@ index 71b6b2b..852202d 100644
 -}
 -
 +/* Windows 后端：代码缓冲区整体提交，不注册按需提交的 VEH。我方 VEH 只认领已确认的我方异常
-+ * （docs/runtime.md#nx-交接），且 VEH 内不分配运行资源；按需提交会在任意线程的异常分派中提交内存。 */
++ * （docs/runtime/execution.md#nx-交接），且 VEH 内不分配运行资源；按需提交会在任意线程的异常分派中提交内存。 */
  static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
  {
      TCGContext *tcg_ctx = uc->tcg_ctx;

@@ -2,7 +2,18 @@
 
 本文说明 x64 Windows 中同一用户线程执行 x86、转入 x64、再返回 x86 的处理器机制，以及 Windows 系统模块如何使用这一机制。Heaven’s Gate（天堂之门）指其中的跨模式执行能力；WoW64 还负责装载、调用转换、线程现场、异常及系统回调。本文是 Windows 平台机制文档，不定义 WinUc 的支持范围或后端接口。
 
-公开语义引用 Microsoft 文档，指令语义引用 Intel 手册。内部模块关系采用公开系统模块分析中的符号说明：[WoW64 internals](https://wbenny.github.io/2018/11/04/wow64-internals.html) 的观察平台为 Windows 10 build 18247；[Mandiant 的 WoW64 模块分析](https://cloud.google.com/blog/topics/threat-intelligence/wow64-subsystem-internals-and-hooking-techniques/)补充系统服务转换路径。本文提炼职责和执行关系，不把内部函数名、段选择子数值、TLS 槽位、偏移或服务号定义为跨版本 ABI。异常细节沿用 [Windows 异常处理流程](windows-exceptions.md) 中注明版本的真实系统模块观察。
+公开语义引用 Microsoft 文档，指令语义引用 Intel 手册。内部模块关系采用公开系统模块分析中的符号说明：[WoW64 internals](https://wbenny.github.io/2018/11/04/wow64-internals.html) 的观察平台为 Windows 10 build 18247；[Mandiant 的 WoW64 模块分析](https://cloud.google.com/blog/topics/threat-intelligence/wow64-subsystem-internals-and-hooking-techniques/)补充系统服务转换路径。
+
+本文提炼职责和执行关系，不把内部函数名、段选择子数值、TLS 槽位、偏移或服务号定义为跨版本 ABI。异常细节沿用 [Windows 异常处理流程](windows-exceptions/README.md) 中注明版本的真实系统模块观察。
+
+## 阅读导航
+
+| 阅读目标 | 章节 |
+|---|---|
+| 区分 CPU 模式与 WoW64 系统职责 | [处理器机制](#处理器如何执行两种代码)、[模块分工](#windows-模块分工) |
+| 理解线程初态及现场归属 | [初始化](#初始化与第一段-x86-执行)、[线程、栈和现场](#线程栈和现场的归属) |
+| 跟随一次系统服务调用 | [完整往返](#一次-x86-系统服务的完整往返)、[参数转换](#参数转换与原生调用)、[返回](#返回-x86-与继续执行) |
+| 区分异常、系统回调与自行跨模式执行 | [异常恢复](#异常与非局部恢复)、[APC 与回调](#apc系统回调与嵌套执行)、[运行环境边界](#自行跨模式执行与系统运行环境的边界) |
 
 ## 处理器如何执行两种代码
 
@@ -33,7 +44,7 @@ x64 Windows 已建立 IA-32e 模式。WoW64 的 x86 代码在其中的 compatibi
 | `ntdll.dll` 的原生版本 | x64 | 原生装载和运行支持、NT 服务入口、原生异常/APC/系统回调分派 |
 | `ntoskrnl.exe` / Win32k | 内核态 x64 | 真实内核服务、线程调度、对象及系统资源管理 |
 
-Microsoft 对三个 WoW64 DLL 的职责定义见 [WoW64 实现细节](https://learn.microsoft.com/en-us/windows/win32/winprog64/wow64-implementation-details)。x64 上普通 x86 指令由处理器直接执行，不需要逐条软件解释；转换成本主要产生在跨架构边界。[WoW64 性能与内存](https://learn.microsoft.com/en-us/windows/win32/winprog64/performance-and-memory-consumption)。
+Microsoft 对三个 WoW64 DLL 的职责定义见 [WoW64 实现细节](https://learn.microsoft.com/en-us/windows/win32/winprog64/wow64-implementation-details)。x64 上普通 x86 指令由处理器直接执行，不需要逐条软件解释；转换成本主要产生在跨架构边界，见 [WoW64 性能与内存](https://learn.microsoft.com/en-us/windows/win32/winprog64/performance-and-memory-consumption)。
 
 不能把上述关系理解为所有 x86 API 都调用一次同名 x64 API。普通用户态函数可在 x86 DLL 内完成；需要系统服务的调用才进入相应转换路径。
 
@@ -54,7 +65,7 @@ WoW64 进程包含原生 ntdll 和 WoW64 运行环境。系统先建立原生启
   → 应用的 x86 执行
 ```
 
-`wow64.dll` 通过 `BTCpu*` 接口族调用 CPU 层：`BTCpuGetBopCode` 提供转换入口，`BTCpuSimulate` 衔接执行，另有初始化、现场读写和一致状态恢复接口。[Windows 10 build 18247 的 CPU 模块观察](https://wbenny.github.io/2018/11/04/wow64-internals.html#initialization-of-the-wow64-process)。
+`wow64.dll` 通过 `BTCpu*` 接口族调用 `wow64cpu.dll`。本文将后者称为 WoW64 的 CPU 层：`BTCpuGetBopCode` 提供转换入口，`BTCpuSimulate` 衔接执行，另有初始化、现场读写和一致状态恢复接口。调用关系见 [Windows 10 build 18247 的 CPU 模块观察](https://wbenny.github.io/2018/11/04/wow64-internals.html#initialization-of-the-wow64-process)。
 
 ## 线程、栈和现场的归属
 
@@ -71,7 +82,9 @@ WoW64 为线程分配额外的 64 位栈，见 [Microsoft 内存说明](https://
 
 TEB32 与原生 TEB 是不同架构视图，改写 CS 不会自动复制其字段。Microsoft 对两者历史位置关系明确限定了版本，见 [TEB 调试说明](https://learn.microsoft.com/en-us/windows/win32/debug/thread-environment-block--debugging-notes-)。
 
-`WOW64_CONTEXT` 表达 x86 寄存器，不能完整表达 x64 的 `RIP`、`RSP` 和扩展寄存器。结构定义见 [WOW64_CONTEXT](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-wow64_context)。运行中的寄存器与边界保存区也不能无条件视为两份同步快照；读取哪份现场，要按相应接口及暂停状态解释。[Wow64GetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/wow64apiset/nf-wow64apiset-wow64getthreadcontext)。
+`WOW64_CONTEXT` 表达 x86 寄存器，不能完整表达 x64 的 `RIP`、`RSP` 和扩展寄存器。结构定义见 [WOW64_CONTEXT](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-wow64_context)。
+
+运行中的寄存器与边界保存区也不能无条件视为两份同步快照；读取哪份现场，要按相应接口及暂停状态解释。[Wow64GetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/wow64apiset/nf-wow64apiset-wow64getthreadcontext)。
 
 ## 一次 x86 系统服务的完整往返
 
@@ -109,7 +122,7 @@ sequenceDiagram
 
 Microsoft 定义 WoW64 在用户态完成调用转换，再执行原生系统调用。[WoW64 实现细节](https://learn.microsoft.com/en-us/windows/win32/winprog64/wow64-implementation-details)。
 
-在公开系统模块观察中，`CpupReturnFromSimulatedCode` 是普通系统服务路径转回 x64 后的现场衔接位置。它取得 x86 参数区并保存续行状态；通用路径进入 `Wow64SystemServiceEx`，快速路径在 `wow64cpu` 内完成。`TurboThunkDispatch` 为快速转换分派提供目标。[Mandiant 模块分析](https://cloud.google.com/blog/topics/threat-intelligence/wow64-subsystem-internals-and-hooking-techniques/)。
+在公开系统模块观察中，`CpupReturnFromSimulatedCode` 是普通系统服务路径转回 x64 后的现场衔接位置。它取得 x86 参数区并保存续行状态；通用路径进入 `Wow64SystemServiceEx`，快速路径在 `wow64cpu` 内完成。`TurboThunkDispatch` 为快速转换分派提供目标，见 [Mandiant 模块分析](https://cloud.google.com/blog/topics/threat-intelligence/wow64-subsystem-internals-and-hooking-techniques/)。
 
 因此，不能用“全部经过 `Wow64SystemServiceEx`”或“全部调用原生 ntdll 同名导出”概括 WoW64。快速路径改变实现经过的模块，不改变系统服务需要满足的参数与结果语义。
 
@@ -143,7 +156,9 @@ Windows 使用 LLP64：`int`、`long` 和 `DWORD` 在 x64 仍为 32 位，指针
 
 硬件故障由原生异常机制承载，再按来源和 WoW64 状态决定是否进入 x86 分派。Microsoft 的公开语义见 [WoW64 异常处理](https://learn.microsoft.com/en-us/windows/win32/winprog64/exception-handling-under-wow64)。
 
-在已有 Windows 11 23H2 系统模块观察中，原生 ntdll 的异常入口经 `Wow64PrepareForException` 调用 CPU 一致状态恢复逻辑；`BTCpuResetToConsistentState` 将 x86 来源的处理器现场整理到 WoW64 保存区。后续经实际原生异常帧进入 `Wow64PassExceptionToGuest`，建立 x86 异常记录、现场和分派入口，再恢复 x86 执行。完整记录转换、原生展开与 x86 `NtContinue` 往返见 [WoW64 异常完整往返](windows-exceptions.md#wow64-x86-的完整往返)。
+在已有 Windows 11 23H2 系统模块观察中，原生 ntdll 的异常入口经 `Wow64PrepareForException` 调用 CPU 一致状态恢复逻辑；`BTCpuResetToConsistentState` 将 x86 来源的处理器现场整理到 WoW64 保存区。
+
+后续经实际原生异常帧进入 `Wow64PassExceptionToGuest`，建立 x86 异常记录、现场和分派入口，再恢复 x86 执行。完整记录转换、原生展开与 x86 `NtContinue` 往返见 [WoW64 异常完整往返](windows-exceptions/wow64.md#wow64-x86-的完整往返)。
 
 x64 的展开依赖函数表和展开信息，x86 的传统 SEH 使用异常注册链。恢复和展开都必须消费所属架构的现场；不能把 `WOW64_CONTEXT` 当成原生 `CONTEXT`，或把一条正常远返回路径当成异常展开协议。[x64 异常处理](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64)。
 
@@ -153,7 +168,9 @@ APC、异常和内核发起的用户回调分别有自己的分派路径，它�
 
 对普通用户 APC，排队和交付受 APC 契约控制；`QueueUserAPC` 文档特别指出跨位数地址问题。不能仅因线程执行过 x64 代码，就把任意架构的函数地址直接当成兼容的 APC 回调。[QueueUserAPC](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-queueuserapc)。
 
-GUI 系统回调还涉及 Win32k 与用户态之间的数据转换，属于 `wow64win` 的职责范围。应用回调可以再次调用系统服务，因此实际执行可形成嵌套的 x86 / 原生调用链。普通回调返回、内核回调返回和异常恢复各自沿真实系统帧完成，不存在由改写 CS 自动建立的统一回调返回协议。系统 callback 的异常边界见 [Windows 系统 callback 边界](windows-exceptions.md#系统-callback-边界)；模块职责见 [WoW64 实现细节](https://learn.microsoft.com/en-us/windows/win32/winprog64/wow64-implementation-details)。
+GUI 系统回调还涉及 Win32k 与用户态之间的数据转换，属于 `wow64win` 的职责范围。应用回调可以再次调用系统服务，因此实际执行可形成嵌套的 x86 / 原生调用链。普通回调返回、内核回调返回和异常恢复各自沿真实系统帧完成，不存在由改写 CS 自动建立的统一回调返回协议。
+
+系统 callback 的异常边界见 [Windows 系统 callback 边界](windows-exceptions/boundaries.md#系统-callback-边界)；模块职责见 [WoW64 实现细节](https://learn.microsoft.com/en-us/windows/win32/winprog64/wow64-implementation-details)。
 
 ## 自行跨模式执行与系统运行环境的边界
 

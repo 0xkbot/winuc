@@ -1,4 +1,4 @@
-/* wbem：固定 WMI 类、实例、查询与直接交付（docs/handlers/hardware.md）。 */
+/* wbem：固定 WMI 类、实例、查询与直接交付（docs/handlers/hardware/README.md）。 */
 #include "wbem.h"
 #include "wbem_query.h"
 #include "wbem_view.h"
@@ -62,7 +62,7 @@ static char *variant_text(const VARIANT *v)
 }
 
 /* ----------------------------------------------------------------
- * 画像属性表（docs/handlers/hardware.md#wmi-与-dxgi-属性） */
+ * 画像属性表（docs/handlers/hardware/wmi-schema.md#wmi-属性） */
 
 static const wbem_property_t processor_properties[] = {
     {L"Name", WBEM_CPU_BRAND, CIM_STRING, NULL},

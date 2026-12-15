@@ -1,4 +1,4 @@
-/* common：见 common.h 与 docs/common.md。 */
+/* common：见 common.h 与 docs/common/README.md。 */
 #include "common.h"
 #include "backend/trace/trace.h"
 #pragma clang diagnostic push

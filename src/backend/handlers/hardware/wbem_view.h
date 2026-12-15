@@ -1,4 +1,4 @@
-/* 固定 WMI 类、实例和已完成调用结果；契约见 docs/handlers/hardware.md。 */
+/* 固定 WMI 类、实例和已完成调用结果；契约见 docs/handlers/hardware/README.md。 */
 #ifndef UC_WIN_WBEM_VIEW_H
 #define UC_WIN_WBEM_VIEW_H
 #include "wbem_query.h"

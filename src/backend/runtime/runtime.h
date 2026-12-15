@@ -1,4 +1,4 @@
-/* env：执行入口、实例状态、线程状态、环境切换与 NX 交接。契约见 docs/runtime.md。
+/* env：执行入口、实例状态、线程状态、环境切换与 NX 交接。契约见 docs/runtime/README.md。
  * 本头为模块间接口：Unicorn 内部（集成与访存补丁）也包含它，故不引入 Windows / C11 原子头；
  * 实例与线程的内部结构见 runtime_int.h。 */
 #ifndef UC_WIN_RUNTIME_H
@@ -17,7 +17,7 @@ struct runtime_thread;
  * 仅定位，不登记、不分配、不阻塞、不取得项目锁；模块外只判断上下文是否存在。 */
 struct runtime_thread *runtime_current_thread(void);
 
-/* managed 原子RMW的单次真实CAS；契约见 docs/runtime.md#原子-rmw。 */
+/* managed 原子RMW的单次真实CAS；契约见 docs/runtime/memory.md#原子-rmw。 */
 typedef struct runtime_atomic_value {
     uint64_t lo, hi;
 } runtime_atomic_value_t;
@@ -96,7 +96,7 @@ typedef enum runtime_syscall_gate {
 } runtime_syscall_gate_t;
 
 /* SYSCALL / SYSENTER 在接管实例上无 hook 处理（seg_helper）：写退出原因 RUNTIME_EXIT_SYSCALL、续行 PC（下一条指令）与门种类，
- * 调用方随后退出内层执行；退出发生在 Unicorn 改写 RCX / R11 之前。公开层与内部线程根相同（docs/runtime.md#事件处理）。 */
+ * 调用方随后退出内层执行；退出发生在 Unicorn 改写 RCX / R11 之前。公开层与内部线程根相同（docs/runtime/execution.md#事件处理）。 */
 void runtime_syscall_exit(uc_engine *uc, uint64_t next_pc, runtime_syscall_gate_t gate);
 /* 本次实际 guest ABI 的原生门返回入口；runtime初始化后可用，非导出。 */
 
@@ -152,7 +152,7 @@ typedef struct runtime_cpu_state {
 void uc_win_x86_state_get(uc_engine *uc, runtime_cpu_state_t *state);
 void uc_win_x86_state_set(uc_engine *uc, const runtime_cpu_state_t *state);
 
-/* emu 指令路径的 CPUID 与 TSC，由 hardware.c / time.c 实现（docs/handlers/hardware.md#cpuid、time.md#接口）；两模块头含 Windows 头，
+/* emu 指令路径的 CPUID 与 TSC，由 hardware.c / time.c 实现（docs/handlers/hardware/processor.md#cpuid、time.md#接口）；两模块头含 Windows 头，
  * Unicorn 内部经本头取得原型，不引入 Windows 头。
  * hardware_cpuid：regs 入为当前 Uc CPU 型号对 (leaf, sub) 的模拟值，出为接管实例的 EAX / EBX / ECX / EDX。 */
 void hardware_cpuid(unsigned leaf, unsigned sub, unsigned regs[4]);
@@ -174,7 +174,7 @@ uc_err runtime_mem_access(uc_engine *uc, uint64_t address, uint32_t prot, void *
 
 /* 接管实例的 tcg_cpu_exec（集成补丁 qemu/softmmu/cpus.c）：CPU 因 TCG 缓冲区耗尽或缓存操作退出返回
  * EXCP_INTERRUPT 且没有其它退出原因时调用，写退出原因 RUNTIME_EXIT_REQUEST；调用方随即结束本次内层执行，runtime_execute 回到执行边界
- * （docs/runtime.md#执行边界）。 */
+ * （docs/runtime/threads.md#执行边界）。 */
 void runtime_exit_request(uc_engine *uc);
 
 /* 原 uc_ctl 调用：INIT 借用已打开、尚未初始化 CPU 的实例；失败仍归调用者 uc_close。

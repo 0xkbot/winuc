@@ -1,4 +1,4 @@
-/* 签名生成器的输入（docs/trace.md#签名生成器）：扩充 API 覆盖只改此文件。
+/* 签名生成器的输入（docs/trace/signatures.md#签名生成器）：扩充 API 覆盖只改此文件。
  * winsock2.h 须先于 windows.h，否则 windows.h 引入的 winsock.h 与之冲突。 */
 #include <winsock2.h>
 #include <ws2tcpip.h>

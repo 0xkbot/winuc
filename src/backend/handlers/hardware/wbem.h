@@ -1,5 +1,5 @@
-/* wbem：固定 WMI 类、实例及查询交付（docs/handlers/hardware.md）。
- * 专项方法数组与绑定归 wbem_binding.c（docs/handlers/hardware.md#专项方法绑定）。 */
+/* wbem：固定 WMI 类、实例及查询交付（docs/handlers/hardware/README.md）。
+ * 专项方法数组与绑定归 wbem_binding.c（docs/handlers/hardware/README.md#专项方法绑定）。 */
 #ifndef UC_WIN_WBEM_H
 #define UC_WIN_WBEM_H
 

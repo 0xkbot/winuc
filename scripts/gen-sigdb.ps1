@@ -1,4 +1,4 @@
-﻿# 签名生成器（docs/trace.md#签名生成器）：以指定的 libclang 解析 scripts\sigdb.h，
+﻿# 签名生成器（docs/trace/signatures.md#签名生成器）：以指定的 libclang 解析 scripts\sigdb.h，
 # 输出目标位数的签名表源文件。由 CMake 在 MSVC 构建环境中调用（include 路径取 INCLUDE）。
 # 用法：powershell -File scripts/gen-sigdb.ps1 -Arch x64|x86 -Libclang <libclang.dll> -Header <sigdb.h> -Out <sigdb_x64.c>
 param(
@@ -446,7 +446,7 @@ public static class SigdbGenerator
         List<string> names = new List<string>(signatures.Keys);
         names.Sort(string.CompareOrdinal);
         StringBuilder b = new StringBuilder();
-        b.Append("/* 生成文件：scripts/gen-sigdb.ps1（" + target + "），不入库。契约见 docs/trace.md#签名生成器。 */\n");
+        b.Append("/* 生成文件：scripts/gen-sigdb.ps1（" + target + "），不入库。契约见 docs/trace/signatures.md#签名生成器。 */\n");
         b.Append("#include \"backend/trace/trace.h\"\n\n");
         b.Append("static const api_value_field_t sigdb_fields[" + Math.Max(fields.Count, 1) + "];\n");
         b.Append("static const api_value_type_t sigdb_types[" + nodes.Count + "] = {\n");

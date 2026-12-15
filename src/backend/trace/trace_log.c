@@ -1,4 +1,4 @@
-/* trace：同一份日志格式化与同步写入实现，按实际调用 ABI 编译。契约见 docs/trace.md。 */
+/* trace：同一份日志格式化与同步写入实现，按实际调用 ABI 编译。契约见 docs/trace/README.md。 */
 #include "trace.h"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"

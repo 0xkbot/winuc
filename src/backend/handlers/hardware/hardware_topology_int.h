@@ -9,7 +9,7 @@ const hardware_cache_profile_t *hardware_scope_l2(hardware_cache_scope_t scope)
     return found;
 }
 
-/* ---------------------------------------------------------------- 拓扑记录（docs/handlers/hardware.md#拓扑记录） */
+/* ---------------------------------------------------------------- 拓扑记录（docs/handlers/hardware/processor.md#拓扑记录） */
 
 typedef struct topo_record {
     LOGICAL_PROCESSOR_RELATIONSHIP kind;   /* Core / Module / Cache / Package / Die / NumaNode / Group */
@@ -49,7 +49,7 @@ static KAFFINITY cores_mask(unsigned c, unsigned count)
     return mask;
 }
 
-/* 按 docs/handlers/hardware.md#拓扑记录 的顺序生成全部记录；ex 为 Ex 序列（含 Die，RelationAll 时滤除）。 */
+/* 按 docs/handlers/hardware/processor.md#拓扑记录 的顺序生成全部记录；ex 为 Ex 序列（含 Die，RelationAll 时滤除）。 */
 static size_t topo_build(bool ex, topo_record_t *out)
 {
     size_t n = 0;
