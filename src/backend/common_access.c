@@ -147,7 +147,7 @@ bool common_copy_guest(gaddr_t destination, gaddr_t source, size_t size, common_
     return success;
 }
 
-bool common_observe_read_guest(void *destination, uint64_t source, size_t size)
+bool common_observe_read_guest(void *destination, gaddr_t source, size_t size)
 {
     common_errors_t saved = common_errors_save();
     gaddr_t current = source;
@@ -229,40 +229,6 @@ NTSTATUS common_query_memory(const void *address, MEMORY_BASIC_INFORMATION *info
     NTSTATUS (NTAPI *query)(HANDLE, PVOID, MEMORY_INFORMATION_CLASS, void *, SIZE_T, SIZE_T *) = g_nt.query_virtual_memory;
 #endif
     return query((HANDLE)-1, (PVOID)address, MemoryBasicInformation, info, sizeof(*info), &returned);
-}
-
-static bool page_readable(const MEMORY_BASIC_INFORMATION *info)
-{
-    if (info->State != MEM_COMMIT || (info->Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
-        return false;
-    DWORD access = info->Protect & 0xff;
-    return access == PAGE_READONLY || access == PAGE_READWRITE || access == PAGE_WRITECOPY ||
-           access == PAGE_EXECUTE_READ || access == PAGE_EXECUTE_READWRITE || access == PAGE_EXECUTE_WRITECOPY;
-}
-
-bool common_observe_read(void *destination, const void *source, size_t size)
-{
-    common_errors_t saved = common_errors_save();
-    uintptr_t page = (uintptr_t)source & ~(uintptr_t)(g_page_size - 1);
-    uintptr_t end = (uintptr_t)source + size;
-    while (page < end) {
-        MEMORY_BASIC_INFORMATION info;
-        memset(&info, 0, sizeof(info));
-        if (common_query_memory((const void *)page, &info) != 0 || !page_readable(&info)) {
-            common_errors_restore(saved);
-            return false;
-        }
-        page = (uintptr_t)info.BaseAddress + info.RegionSize;
-    }
-    __try {
-        copy_bytes(destination, source, size);
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
-                    ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        common_errors_restore(saved);
-        return false;
-    }
-    common_errors_restore(saved);
-    return true;
 }
 
 static LONG required_memory_fault(EXCEPTION_POINTERS *exception, size_t size)

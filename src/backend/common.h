@@ -94,11 +94,10 @@ void common_bootstrap_read_close(void);
 CONTEXT *common_context_init(void *storage) UC_ABI(common_context_init);
 size_t common_context_storage_size(void) UC_ABI(common_context_storage_size);
 /* ---- 访存 ---- */
-/* 无项目锁，不改保护或消费 guard；保护两个当前错误值。
+/* 当前进程完整地址的唯一观察读取；普通指针按 (gaddr_t)(uintptr_t) 转入。
+ * 无活动帧依赖，非 VEH、无项目锁；不改保护或消费 guard，保护当前错误值。
  * true 时 destination 是完整内容；false 时调用方不得消费 destination。 */
-bool common_observe_read(void *destination, const void *source, size_t size) UC_ABI(common_observe_read);
-/* 无活动帧依赖、无锁/VEH；完整 guest 地址的观察读取；失败不消费输出，保护当前错误值。 */
-bool common_observe_read_guest(void *destination, uint64_t source, size_t size) UC_ABI(common_observe_read_guest);
+bool common_observe_read_guest(void *destination, gaddr_t source, size_t size) UC_ABI(common_observe_read_guest);
 /* 完整guest地址的真实系统操作；当前线程、无项目锁；各自保存并恢复当前错误值。
  * 地址和长度按 Windows in/out 约定改写。 */
 NTSTATUS common_query_guest(gaddr_t address, MEMORY_BASIC_INFORMATION64 *info) UC_ABI(common_query_guest);

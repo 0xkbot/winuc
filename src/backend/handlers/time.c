@@ -190,7 +190,7 @@ NTSTATUS time_nt_delay_execution(const api_binding_t *b, BOOLEAN alertable, PLAR
     LARGE_INTEGER requested;
     requested.QuadPart = 0;
     /* 只缩短非可警告、大于 50ms 的相对延时；未观察到原 interval 时按原形参调用（Windows 处理该指针）。 */
-    if (alertable || !common_observe_read(&requested, interval, sizeof(requested)) ||
+    if (alertable || !common_observe_read_guest(&requested, (gaddr_t)(uintptr_t)interval, sizeof(requested)) ||
         requested.QuadPart == TIME_NT_INFINITE ||
         requested.QuadPart >= -(LONGLONG)TIME_DELAY_MS * TIME_UNITS_PER_MS)
         return API_ORIGINAL(b, nt_delay_t)(alertable, interval);

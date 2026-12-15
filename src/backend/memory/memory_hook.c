@@ -261,7 +261,7 @@ NTSTATUS memory_nt_protect_virtual_memory(const api_binding_t *b, HANDLE process
     /* 输入观察（docs/handlers/memory/README.md#handler-处理）：未取得时首页不修正，原调用按 Windows 处理该指针。 */
     PVOID requested = NULL;
     protect_first_t first = {false, false};
-    if (common_observe_read(&requested, address, sizeof(requested)))
+    if (common_observe_read_guest(&requested, (gaddr_t)(uintptr_t)address, sizeof(requested)))
         first = protect_prepare((gaddr_t)(uintptr_t)requested);
     NTSTATUS status = API_ORIGINAL(b, nt_protect_t)(process, address, size, protect, previous);
     if (status != 0)
