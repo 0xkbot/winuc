@@ -37,7 +37,7 @@ export WINEARCH=win64
 "$wine_root/bin/wineboot" -u
 cd "$runtime_root"
 "$wine_root/bin/wine" "$runtime_root/python-x64/python.exe" -m pip install \
-    wheels/unicorn-2.1.4+winuc.1-py3-none-win_amd64.whl
+    wheels/unicorn-2.1.4+winuc.2-py3-none-win_amd64.whl
 "$wine_root/bin/wine" "$runtime_root/python-x64/python.exe" app/basic.py
 ```
 
@@ -45,7 +45,7 @@ cd "$runtime_root"
 
 ```sh
 "$wine_root/bin/wine" "$runtime_root/python-x86/python-host.exe" -m pip install \
-    wheels/unicorn-2.1.4+winuc.1-py3-none-win32.whl
+    wheels/unicorn-2.1.4+winuc.2-py3-none-win32.whl
 "$wine_root/bin/wine" "$runtime_root/python-x86/python-host.exe" app/basic.py
 ```
 

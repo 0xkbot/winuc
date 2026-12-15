@@ -22,8 +22,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/make-x86-host.ps1 `
 ```text
 runtime/
 ├── wheels/
-│   ├── unicorn-2.1.4+winuc.1-py3-none-win_amd64.whl
-│   └── unicorn-2.1.4+winuc.1-py3-none-win32.whl
+│   ├── unicorn-2.1.4+winuc.2-py3-none-win_amd64.whl
+│   └── unicorn-2.1.4+winuc.2-py3-none-win32.whl
 ├── python-x64/python.exe
 ├── python-x86/python-host.exe
 └── app/
@@ -45,7 +45,7 @@ Windows x64 安装并运行：
 
 ```powershell
 & "$runtimeRoot\python-x64\python.exe" -m pip install `
-    .\wheels\unicorn-2.1.4+winuc.1-py3-none-win_amd64.whl
+    .\wheels\unicorn-2.1.4+winuc.2-py3-none-win_amd64.whl
 & "$runtimeRoot\python-x64\python.exe" app/basic.py
 ```
 
@@ -53,7 +53,7 @@ Windows WoW64 x86 安装并运行：
 
 ```powershell
 & "$runtimeRoot\python-x86\python-host.exe" -m pip install `
-    .\wheels\unicorn-2.1.4+winuc.1-py3-none-win32.whl
+    .\wheels\unicorn-2.1.4+winuc.2-py3-none-win32.whl
 & "$runtimeRoot\python-x86\python-host.exe" app/basic.py
 ```
 
@@ -64,7 +64,7 @@ Windows WoW64 x86 安装并运行：
 ```powershell
 & 'C:\Python-x64\python.exe' -m pip install `
     --target "$runtimeRoot\python-x64\Lib\site-packages" `
-    .\wheels\unicorn-2.1.4+winuc.1-py3-none-win_amd64.whl
+    .\wheels\unicorn-2.1.4+winuc.2-py3-none-win_amd64.whl
 ```
 
 x86 对应使用带 pip 的 32 位解释器、x86 目标目录和 win32 wheel。以嵌入式 CPython 3.12 为例，在各自 Python 目录的 `python312._pth` 中保留标准库路径，并加入安装目录：

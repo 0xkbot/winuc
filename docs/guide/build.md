@@ -94,11 +94,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-python.ps1 `
 wheel 输出到仓库根目录的 `dist`：
 
 ```text
-unicorn-2.1.4+winuc.1-py3-none-win_amd64.whl
-unicorn-2.1.4+winuc.1-py3-none-win32.whl
+unicorn-2.1.4+winuc.2-py3-none-win_amd64.whl
+unicorn-2.1.4+winuc.2-py3-none-win32.whl
 ```
 
-分发名和导入包名均保留 `unicorn`。`2.1.4+winuc.1` 是本项目分发版本，底层 Unicorn API 版本仍为 2.1.4。wheel 包含完整 Python 绑定、对应位数的 `unicorn/lib/unicorn.dll` 以及上游许可文件；通过绑定现有的包内查找路径加载 DLL。标签采用 [wheel 平台标签](https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/)，分发版本采用[本地版本标识](https://packaging.python.org/en/latest/specifications/version-specifiers/#local-version-identifiers)，供离线安装或内部包源使用。
+分发名和导入包名均保留 `unicorn`。`2.1.4+winuc.2` 是本项目分发版本，底层 Unicorn API 版本仍为 2.1.4。wheel 包含完整 Python 绑定、对应位数的 `unicorn/lib/unicorn.dll` 以及上游许可文件；通过绑定现有的包内查找路径加载 DLL。标签采用 [wheel 平台标签](https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/)，分发版本采用[本地版本标识](https://packaging.python.org/en/latest/specifications/version-specifiers/#local-version-identifiers)，供离线安装或内部包源使用。
 
 安装 wheel 不需要 MSVC、LLVM 或源代码，也不需要设置 `PYTHONPATH`、`LIBUNICORN_PATH`。Python 接口和执行控制方式不随安装形式变化。
 

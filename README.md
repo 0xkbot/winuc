@@ -57,7 +57,7 @@ x86 样本需要在 WoW64 环境中运行，并使用仓库脚本生成的 `pyth
 取得本项目构建的 x64 wheel 后，用 x64 Windows Python 安装。以下 PowerShell 示例约定 Python 在 `C:\Python-x64`，当前目录中已有对应 wheel：
 
 ```powershell
-& 'C:\Python-x64\python.exe' -m pip install .\unicorn-2.1.4+winuc.1-py3-none-win_amd64.whl
+& 'C:\Python-x64\python.exe' -m pip install .\unicorn-2.1.4+winuc.2-py3-none-win_amd64.whl
 ```
 
 安装包名和 Python 导入名均为 `unicorn`，安装后使用 `from unicorn import Uc, UC_ARCH_X86`。wheel 中已经包含 Python 接口和对应位数的 DLL，无需另外配置它们的路径。从源码构建安装包的方法见[构建与文档](#构建与文档)。
@@ -152,7 +152,7 @@ uc.run()                         # 默认：全部初始 TLS 回调，然后 PE 
 
 ## 构建与文档
 
-Unicorn 固定为 **2.1.4**，本项目分发版本为 **2.1.4+winuc.1**。源码构建需要 MSVC、Windows SDK、CMake、Ninja 和同一套 LLVM 的 clang-cl/libclang。
+Unicorn 固定为 **2.1.4**，本项目分发版本为 **2.1.4+winuc.2**。源码构建需要 MSVC、Windows SDK、CMake、Ninja 和同一套 LLVM 的 clang-cl/libclang。
 
 | 文档 | 内容 |
 |---|---|
