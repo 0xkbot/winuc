@@ -153,7 +153,7 @@ WinUc 直接使用真实 Windows 地址，不建立独立的 Unicorn 地址映�
 | `uc_vmem_read` / `uc_vmem_write`（原接口） | 同 `uc_mem_read` / `uc_mem_write`；调用方按约定传入零或单一 READ / WRITE / EXEC，`prot` 按样本视图逐页核对（X 取 region 当前 X，R/W 取 Windows 实际保护，guard 与 `PAGE_NOACCESS` 页不可读） | 同上 | 同上；实际页面权限不满足返回 `UC_ERR_READ_PROT` / `UC_ERR_WRITE_PROT` / `UC_ERR_FETCH_PROT`；不另设 `prot` 参数预检 |
 | `uc_vmem_translate`（原接口） | 无地址翻译 | — | 输出等于输入地址 |
 
-脚本写入在每个区段完整复制并归还本次临时保护之后，对该区段调用原生`NtFlushInstructionCache`，保留脚本修改代码后继续原生执行的能力；实际刷新失败返回`UC_ERR_WRITE_UNMAPPED`，已写入字节保留。复制失败时不声称精确的部分完成量，不回滚实际写入；先前完整完成的区段继续保留。底层复制仅处理实际访存异常，权限转换及恢复由本接口负责。指令缓存刷新要求见[FlushInstructionCache](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-flushinstructioncache)；Unicorn翻译缓存继续按[runtime代码一致性](runtime.md#代码一致性)消费实际字节。
+脚本读写每个区段直接复制，完整完成后才推进到下一段。读取失败返回错误，调用方不得消费该次读取的输出。脚本写入在每个区段完整复制并归还本次临时保护之后，对该区段调用原生`NtFlushInstructionCache`，保留脚本修改代码后继续原生执行的能力；实际刷新失败返回`UC_ERR_WRITE_UNMAPPED`，已写入字节保留。复制失败时不声称精确的部分完成量，不回滚实际写入；先前完整完成的区段继续保留。底层复制仅处理实际访存异常，权限转换及恢复由本接口负责。指令缓存刷新要求见[FlushInstructionCache](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-flushinstructioncache)；Unicorn翻译缓存继续按[runtime代码一致性](runtime.md#代码一致性)消费实际字节。
 
 ### 脚本分配归属
 

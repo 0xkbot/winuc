@@ -10,14 +10,14 @@ __declspec(noinline) static void native_copy(void *destination, const void *sour
     __movsb(destination, source, size);
 }
 
-bool common_write_guest_native(gaddr_t address, gaddr_t source, uint64_t size, common_write_fault_t *fault)
+bool common_copy_guest_native(gaddr_t destination, gaddr_t source, size_t size, common_copy_fault_t *fault)
 {
     common_native_errors_t saved = {0};
     common_native_errors_save(&saved);
     bool success = true;
     __try {
-        native_copy((void *)(uintptr_t)address, (const void *)(uintptr_t)source, (size_t)size);
-    } __except (common_write_filter(GetExceptionInformation(), fault)) {
+        native_copy((void *)(uintptr_t)destination, (const void *)(uintptr_t)source, size);
+    } __except (common_copy_filter(GetExceptionInformation(), fault)) {
         success = false;
     }
     common_native_errors_restore(&saved);

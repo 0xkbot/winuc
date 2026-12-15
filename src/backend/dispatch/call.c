@@ -209,35 +209,22 @@ char *call_format_wide(const wchar_t *text, size_t count)
     return result.data;
 }
 
-/* 读取以 unit 字节宽 0 结尾的字符串：按页观察读取，跨页拼接；*bytes 为私有堆内容（不含结尾 0），调用方释放。
- * 任一页实际未取得时返回 false。 */
+/* 按字符读取到第一个 NUL；成功时把不含终止符的私有堆内容交给调用方。 */
 static bool read_terminated(gaddr_t address, size_t unit, uint8_t **bytes, size_t *length)
 {
     text_t raw = {0};
-    size_t scanned = 0;
-    for (;;) {
-        gaddr_t page_end = (address | (g_page_size - 1)) + 1;
-        size_t n = page_end - address;
-        uint8_t chunk[4096];
-        for (size_t done = 0; done < n;) {
-            size_t part = n - done > sizeof(chunk) ? sizeof(chunk) : n - done;
-            if (!common_observe_read_guest(chunk, address + done, part)) {
+    for (;; address += unit) {
+        uint8_t character[2] = {0};
+        if (!common_observe_read_guest(character, address, unit)) {
+            if (raw.data != NULL)
                 common_free(raw.data);
-                return false;
-            }
-            put(&raw, (const char *)chunk, part);
-            done += part;
+            return false;
         }
-        address = page_end;
-        for (; scanned + unit <= raw.length; scanned += unit) {
-            bool zero = true;
-            for (size_t k = 0; k < unit; k++)
-                zero = zero && raw.data[scanned + k] == 0;
-            if (zero) {
-                *bytes = (uint8_t *)raw.data;
-                *length = scanned;
-                return true;
-            }
+        put(&raw, (const char *)character, unit);
+        if (character[0] == 0 && character[1] == 0) {
+            *bytes = (uint8_t *)raw.data;
+            *length = raw.length - unit;
+            return true;
         }
     }
 }

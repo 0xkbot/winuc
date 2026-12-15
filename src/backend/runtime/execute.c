@@ -571,16 +571,12 @@ uc_err runtime_mem_access(uc_engine *uc, uint64_t address, uint32_t prot, void *
             if (status != 0)
                 break;
         }
-        size_t transferred = 0;
+        gaddr_t guest = address + done;
+        gaddr_t buffer = (uintptr_t)((uint8_t *)bytes + done);
+        common_copy_fault_t fault = {0};
         __try {
-            if (write) {
-                common_write_fault_t fault = {0};
-                bool success = common_write_guest(address + done, (uint8_t *)bytes + done, part, &fault);
-                status = success ? 0 : fault.status;
-                transferred = success ? part : 0;
-            } else {
-                status = common_read_guest(address + done, (uint8_t *)bytes + done, part, &transferred);
-            }
+            if (!common_copy_guest(write ? guest : buffer, write ? buffer : guest, part, &fault))
+                status = fault.status;
         } __finally {
             if (changed) {
                 ULONG discarded = 0;
@@ -598,9 +594,9 @@ uc_err runtime_mem_access(uc_engine *uc, uint64_t address, uint32_t prot, void *
             const uint64_t flush[17] = {UINT64_MAX, address + done, part};
             status = (NTSTATUS)common_native_call64(g_native_nt.flush, flush);
         }
-        done += transferred;
-        if (status != 0 || transferred != part)
+        if (status != 0)
             break;
+        done += part;
     }
     common_errors_restore(saved);
     if (status != 0 || done != size)

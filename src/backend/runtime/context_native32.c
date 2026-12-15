@@ -21,10 +21,10 @@ __declspec(allocate(".hgpda$A")) const DWORD context_native_functions_begin = 0;
 __declspec(allocate(".hgpda$Z")) const DWORD context_native_functions_end = 0;
 static DWORD native_context_size;
 static intptr_t native_delta64;
-static gaddr_t native_export(const char *name)
+static gaddr_t native_bootstrap_export(const char *name)
 {
     gaddr_t address = 0;
-    if (!pe_export_lookup(common_ntdll(true), name, &address))
+    if (!pe_export_lookup_with_reader(common_ntdll(true), name, &address, common_bootstrap_read))
         common_failure_fatal(&(common_failure_t){.operation="native_export",.status=0,.reason=name});
     return address;
 }
@@ -38,7 +38,7 @@ void context_native_init(void)
 {
     DWORD native_context_flags = 0x10000fu;
     if ((g_context_xstate & XSTATE_MASK_AVX) != 0) native_context_flags |= 0x40;
-    gaddr_t native_context_length = native_export("RtlGetExtendedContextLength2");
+    gaddr_t native_context_length = native_bootstrap_export("RtlGetExtendedContextLength2");
     uint64_t length_args[17] = {native_context_flags | 0x10u,(uintptr_t)&native_context_size,g_context_xstate};
     native_status("RtlGetExtendedContextLength2",length_args,native_context_length);
     runtime_nx_input_t *input = runtime_input();
@@ -46,42 +46,42 @@ void context_native_init(void)
     runtime_native_config_t config = {
         .tls_index_address=(uintptr_t)&_tls_index,
         .frame_pointer_offset=(uint32_t)((BYTE *)&input->native_frame-tls[_tls_index]),
-        .capture_context=native_export("RtlCaptureContext"),
-        .continue_context=native_export("NtContinue"),
-        .raise_exception=native_export("NtRaiseException"),
-        .query_memory=native_export("NtQueryVirtualMemory"),
-        .locate_xstate=native_export("RtlLocateExtendedFeature"),
-        .get_xstate_mask=native_export("RtlGetExtendedFeaturesMask"),
-        .initialize_context=native_export("RtlInitializeExtendedContext2"),
-        .locate_legacy=native_export("RtlLocateLegacyContext"),
-        .set_xstate_mask=native_export("RtlSetExtendedFeaturesMask"),
+        .capture_context=native_bootstrap_export("RtlCaptureContext"),
+        .continue_context=native_bootstrap_export("NtContinue"),
+        .raise_exception=native_bootstrap_export("NtRaiseException"),
+        .query_memory=native_bootstrap_export("NtQueryVirtualMemory"),
+        .locate_xstate=native_bootstrap_export("RtlLocateExtendedFeature"),
+        .get_xstate_mask=native_bootstrap_export("RtlGetExtendedFeaturesMask"),
+        .initialize_context=native_bootstrap_export("RtlInitializeExtendedContext2"),
+        .locate_legacy=native_bootstrap_export("RtlLocateLegacyContext"),
+        .set_xstate_mask=native_bootstrap_export("RtlSetExtendedFeaturesMask"),
         .xstate_mask=g_context_xstate, .context_flags=native_context_flags,
-        .add_veh=native_export("RtlAddVectoredExceptionHandler"),
-        .remove_veh=native_export("RtlRemoveVectoredExceptionHandler"),
-        .acquire_srw=native_export("RtlAcquireSRWLockExclusive"),
-        .release_srw=native_export("RtlReleaseSRWLockExclusive"),
-        .chkstk=native_export("__chkstk"),
-        .c_specific_handler=native_export("__C_specific_handler"),
+        .add_veh=native_bootstrap_export("RtlAddVectoredExceptionHandler"),
+        .remove_veh=native_bootstrap_export("RtlRemoveVectoredExceptionHandler"),
+        .acquire_srw=native_bootstrap_export("RtlAcquireSRWLockExclusive"),
+        .release_srw=native_bootstrap_export("RtlReleaseSRWLockExclusive"),
+        .chkstk=native_bootstrap_export("__chkstk"),
+        .c_specific_handler=native_bootstrap_export("__C_specific_handler"),
         .input_offset=(uint32_t)((BYTE *)input-tls[_tls_index]),
         .cpu_offset=(uint32_t)((BYTE *)&input->cpu-tls[_tls_index]),
         .sample32_offset=(uint32_t)((BYTE *)&input->sample-tls[_tls_index]),
         .sample64_offset=(uint32_t)((BYTE *)&input->sample64-tls[_tls_index]),
         .sample64_target_offset=(uint32_t)((BYTE *)&input->sample64_target-tls[_tls_index]),
         .first_offset=(uint32_t)((BYTE *)&input->first-tls[_tls_index]),
-        .create_user_stack=native_export("RtlCreateUserStack"),
-        .set_wow64_context=native_export("RtlWow64SetThreadContext"),
-        .get_dll_handle=native_export("LdrGetDllHandle"),
-        .get_procedure=native_export("LdrGetProcedureAddress"),
+        .create_user_stack=native_bootstrap_export("RtlCreateUserStack"),
+        .set_wow64_context=native_bootstrap_export("RtlWow64SetThreadContext"),
+        .get_dll_handle=native_bootstrap_export("LdrGetDllHandle"),
+        .get_procedure=native_bootstrap_export("LdrGetProcedureAddress"),
         .first_entry32=(uintptr_t)context_first_entry,
         .fault_file=(uintptr_t)trace_runtime_fault_handle(),
-        .copy_context=native_export("RtlCopyContext"),
+        .copy_context=native_bootstrap_export("RtlCopyContext"),
         .context_size=native_context_size,
-        .unicode_to_multibyte=native_export("RtlUnicodeToMultiByteN"),
-        .multibyte_to_unicode=native_export("RtlMultiByteToUnicodeN"),
-        .query_performance_counter=native_export("RtlQueryPerformanceCounter"),
-        .lookup_function=native_export("RtlLookupFunctionEntry"),
-        .virtual_unwind=native_export("RtlVirtualUnwind"),
-        .unwind_ex=native_export("RtlUnwindEx"),
+        .unicode_to_multibyte=native_bootstrap_export("RtlUnicodeToMultiByteN"),
+        .multibyte_to_unicode=native_bootstrap_export("RtlMultiByteToUnicodeN"),
+        .query_performance_counter=native_bootstrap_export("RtlQueryPerformanceCounter"),
+        .lookup_function=native_bootstrap_export("RtlLookupFunctionEntry"),
+        .virtual_unwind=native_bootstrap_export("RtlVirtualUnwind"),
+        .unwind_ex=native_bootstrap_export("RtlUnwindEx"),
     };
     __asm__ volatile("mov %%cs,%0" : "=m"(config.compatibility_cs));
     __asm__ volatile("mov %%ss,%0" : "=m"(config.compatibility_ss));
@@ -89,10 +89,11 @@ void context_native_init(void)
     uintptr_t begin=(uintptr_t)&context_native_functions_begin+4;
     uintptr_t end=(uintptr_t)&context_native_functions_end;
     uint64_t functions[17]={begin,(end-begin)/12,(uintptr_t)&__ImageBase};
-    if (!(uint32_t)common_native_call64(native_export("RtlAddFunctionTable"),functions))
+    if (!(uint32_t)common_native_call64(native_bootstrap_export("RtlAddFunctionTable"),functions))
         common_failure_fatal(&(common_failure_t){.operation="RtlAddFunctionTable",.status=0});
     uint64_t configure[17]={(uintptr_t)&config};
     native_status("context_native_configure",configure,(uintptr_t)context_native_configure);
+    common_bootstrap_read_close();
     uint64_t veh[17]={0};
     if (!(uint8_t)common_native_call64((uintptr_t)context_native_veh_register,veh))
         common_failure_fatal(&(common_failure_t){.operation="RtlAddVectoredExceptionHandler",.status=0});
@@ -185,7 +186,10 @@ void context_native_stack_free(gaddr_t allocation)
 {
 #if !defined(_WIN64)
     uint64_t arguments[17]={allocation};
-    common_native_call64(native_export("RtlFreeUserStack"),arguments);
+    gaddr_t target = 0;
+    if (!pe_export_lookup(common_ntdll(true), "RtlFreeUserStack", &target))
+        common_failure_fatal(&(common_failure_t){.operation = "native_export", .reason = "RtlFreeUserStack"});
+    common_native_call64(target,arguments);
 #else
     RtlFreeUserStack((void *)(uintptr_t)allocation);
 #endif

@@ -50,6 +50,9 @@ flowchart LR
 /* 按名字解析已装载映像的导出：导出目录 → 名称表 → 序号 → 地址表 → RVA + 模块基址。
  * 只读映像，不调用 loader 入口；RVA 为 0 表示空槽，RVA 落在导出目录范围内表示 forwarder，两者返回 false。 */
 bool pe_export_lookup(gaddr_t base, const char *name, gaddr_t *out);
+/* 启动期借用指定的精确读取入口；读取实际失败由 read 在当次调用帧处理。 */
+typedef void (*pe_export_read_t)(void *destination, gaddr_t source, size_t size);
+bool pe_export_lookup_with_reader(gaddr_t base, const char *name, gaddr_t *out, pe_export_read_t read);
 ```
 
 导出解析按实际 PE32/PE32+ 可选头取得导出目录，完整 guest 基址不转换为宿主指针。本次读取实际失败沿内部失败边界处理。名称表使用二分查找，不跟随转发项。跟随转发项需要按名字定位其它模块的基址，这会要求调用 loader 入口或维护模块副本，两种做法都与既有约束冲突。

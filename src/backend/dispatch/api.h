@@ -16,6 +16,9 @@ typedef struct api_binding {
 
 /* 按名字解析已装载映像的导出；只读映像，不调用 loader 入口；零 RVA 空槽与 forwarder 返回 false。 */
 bool pe_export_lookup(gaddr_t base, const char *name, gaddr_t *out);
+/* 启动期借用指定的读取入口；实际读取失败由 read 处理。 */
+typedef void (*pe_export_read_t)(void *destination, gaddr_t source, size_t size);
+bool pe_export_lookup_with_reader(gaddr_t base, const char *name, gaddr_t *out, pe_export_read_t read);
 /* 初始化第 9 步：登记 DLL 通知，再遍历已装载模块填写导出绑定。 */
 void api_init(void);
 /* guest 执行前单线程登记；借用静态数组至进程结束，卸载通知按实际范围清 target。 */

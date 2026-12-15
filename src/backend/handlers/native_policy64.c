@@ -159,12 +159,9 @@ static bool time_interval64(const LARGE_INTEGER *interval, LARGE_INTEGER *reques
         current += step;
         remaining -= step;
     }
-    typedef NTSTATUS (NTAPI *read_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
-    SIZE_T done = 0;
-    NTSTATUS status = ((read_t)(uintptr_t)g_native_nt.read)(
-        (HANDLE)-1, interval, requested, sizeof(*requested), &done);
     common_native_errors_restore(&saved);
-    return status == 0 && done == sizeof(*requested);
+    common_copy_fault_t fault = {0};
+    return common_copy_guest_native((uintptr_t)requested, (uintptr_t)interval, sizeof(*requested), &fault);
 }
 
 NTSTATUS NTAPI native_policy_delay64(BOOLEAN alertable, PLARGE_INTEGER interval)

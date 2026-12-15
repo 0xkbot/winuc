@@ -25,19 +25,18 @@ static api_export_t api_exports[API_EXPORT_COUNT];
 
 static void export_read(void *destination, gaddr_t source, size_t size)
 {
-    size_t done = 0;
-    NTSTATUS status = common_read_guest(source, destination, size, &done);
-    if (status != 0 || done != size)
-        common_failure_fatal(&(common_failure_t){.operation = "pe_export_read", .status = (uint32_t)status,
-            .present = COMMON_FAILURE_ADDRESS | COMMON_FAILURE_SIZE | COMMON_FAILURE_TRANSFERRED,
-            .address = source, .size = size, .transferred = done});
+    common_copy_fault_t fault = {0};
+    if (!common_copy_guest((uintptr_t)destination, source, size, &fault))
+        common_failure_fatal(&(common_failure_t){.operation = "pe_export_read", .status = (uint32_t)fault.status,
+            .present = COMMON_FAILURE_ADDRESS | COMMON_FAILURE_SIZE,
+            .address = fault.address, .size = size});
 }
 
-static int export_compare(gaddr_t address, const char *name)
+static int export_compare(gaddr_t address, const char *name, pe_export_read_t read)
 {
     for (size_t i = 0;; i++) {
         unsigned char value = 0;
-        export_read(&value, address + i, 1);
+        read(&value, address + i, 1);
         unsigned char expected = (unsigned char)name[i];
         if (value != expected)
             return (int)value - (int)expected;
@@ -46,25 +45,25 @@ static int export_compare(gaddr_t address, const char *name)
     }
 }
 
-bool pe_export_lookup(gaddr_t base, const char *name, gaddr_t *out)
+bool pe_export_lookup_with_reader(gaddr_t base, const char *name, gaddr_t *out, pe_export_read_t read)
 {
     LONG nt_offset = 0;
     WORD magic = 0;
-    export_read(&nt_offset, base + offsetof(IMAGE_DOS_HEADER, e_lfanew), sizeof(nt_offset));
-    export_read(&magic, base + (DWORD)nt_offset + offsetof(IMAGE_NT_HEADERS32, OptionalHeader), sizeof(magic));
+    read(&nt_offset, base + offsetof(IMAGE_DOS_HEADER, e_lfanew), sizeof(nt_offset));
+    read(&magic, base + (DWORD)nt_offset + offsetof(IMAGE_NT_HEADERS32, OptionalHeader), sizeof(magic));
     size_t directory_offset = magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC
         ? offsetof(IMAGE_NT_HEADERS64, OptionalHeader.DataDirectory)
         : offsetof(IMAGE_NT_HEADERS32, OptionalHeader.DataDirectory);
     IMAGE_DATA_DIRECTORY dir = {0};
     IMAGE_EXPORT_DIRECTORY exports = {0};
-    export_read(&dir, base + (DWORD)nt_offset + directory_offset, sizeof(dir));
-    export_read(&exports, base + dir.VirtualAddress, sizeof(exports));
+    read(&dir, base + (DWORD)nt_offset + directory_offset, sizeof(dir));
+    read(&exports, base + dir.VirtualAddress, sizeof(exports));
     size_t low = 0, high = exports.NumberOfNames;
     while (low < high) {
         size_t mid = low + (high - low) / 2;
         DWORD name_rva = 0;
-        export_read(&name_rva, base + exports.AddressOfNames + mid * sizeof(DWORD), sizeof(name_rva));
-        int order = export_compare(base + name_rva, name);
+        read(&name_rva, base + exports.AddressOfNames + mid * sizeof(DWORD), sizeof(name_rva));
+        int order = export_compare(base + name_rva, name, read);
         if (order < 0) {
             low = mid + 1;
         } else if (order > 0) {
@@ -72,8 +71,8 @@ bool pe_export_lookup(gaddr_t base, const char *name, gaddr_t *out)
         } else {
             WORD ordinal = 0;
             DWORD rva = 0;
-            export_read(&ordinal, base + exports.AddressOfNameOrdinals + mid * sizeof(WORD), sizeof(ordinal));
-            export_read(&rva, base + exports.AddressOfFunctions + ordinal * sizeof(DWORD), sizeof(rva));
+            read(&ordinal, base + exports.AddressOfNameOrdinals + mid * sizeof(WORD), sizeof(ordinal));
+            read(&rva, base + exports.AddressOfFunctions + ordinal * sizeof(DWORD), sizeof(rva));
             if (rva == 0 || (rva >= dir.VirtualAddress && rva - dir.VirtualAddress < dir.Size))
                 return false; /* 空槽没有入口，forwarder 不跟随。 */
             *out = (gaddr_t)(base + rva);
@@ -81,6 +80,11 @@ bool pe_export_lookup(gaddr_t base, const char *name, gaddr_t *out)
         }
     }
     return false;
+}
+
+bool pe_export_lookup(gaddr_t base, const char *name, gaddr_t *out)
+{
+    return pe_export_lookup_with_reader(base, name, out, export_read);
 }
 
 /* 本次借用原 Factory 绑定组；专项模块不读取 api 的内部导出索引。 */

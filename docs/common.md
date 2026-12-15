@@ -74,7 +74,7 @@ extern common_nt_t g_nt;
 /* common 初始化写入的唯一 AMD64 私有 NT 入口表；随后进程期只读。
  * PE32 辅助调用与内嵌 AMD64 实现借用同一字段，不复制入口地址或存根。 */
 typedef struct common_native_nt {
-    gaddr_t query, allocate, release, protect, read, flush;
+    gaddr_t query, allocate, release, protect, flush;
     gaddr_t compare_objects, write_file, terminate_process, query_key;
 } common_native_nt_t;
 extern common_native_nt_t g_native_nt;
@@ -206,7 +206,7 @@ Windows 维护实际栈增长与 StackLimit。runtime 切出时保存其即时�
 
 ### 完整 guest 地址与原生 NT 辅助调用
 
-guest 地址使用固定 64 位表示，宿主指针继续使用宿主类型。公共观察、必要拷贝、页面查询和脚本内存接口不通过 PE32 指针截断地址。后端初始化持有真实自进程读句柄，供 WoW64 的完整地址读取使用；该句柄由 common 取得，进程期有效。原生 ntdll 基址来自 Windows 进程环境，common 只保存该系统映像的实际基址，不登记另一套模块生命周期。
+guest 地址使用固定 64 位表示，宿主指针继续使用宿主类型。公共观察、必要拷贝、页面查询和脚本内存接口不通过 PE32 指针截断地址。WoW64 初始化第 1 步由 common 取得自进程读句柄，调用系统 `NtWow64ReadVirtualMemory64` 读取 PEB64、原生 ntdll 及其存根。第 5 步的原生导出解析继续借用此入口，原生展开表登记且 `__C_specific_handler` 接通后由 common 关闭句柄。第 1 步读取失败时直接终止，第 5 步通过已开启的故障通道记录失败并终止。原生 ntdll 基址来自 Windows 进程环境，common 只保存该系统映像的实际基址，不登记另一套模块生命周期。
 
 ```c
 /* common 初始化后只读借用；code64选择真实的本进程系统映像，未装载的架构返回0。 */
@@ -214,20 +214,25 @@ gaddr_t common_ntdll(bool code64);
 /* 本承载线程，无项目锁；仅供后端自身整数/指针参数的原生NT辅助调用，不用于guest API分派。
  * arguments有17个64位槽；原生返回值保持64位。调用帧归当前调用方，WoW64扩展寄存器跨调用保留。 */
 uint64_t common_native_call64(gaddr_t target, const uint64_t arguments[17]);
-/* 返回Windows实际NT状态；查询输出采用64位系统布局。读取的done表示本次实际完成量。 */
+/* 返回 Windows 实际 NT 状态；查询输出采用 64 位系统布局。 */
 NTSTATUS common_query_guest(gaddr_t address, MEMORY_BASIC_INFORMATION64 *info);
 NTSTATUS common_allocate_guest(gaddr_t *address, uint64_t *size, ULONG type, ULONG protection);
 NTSTATUS common_free_guest(gaddr_t *address, uint64_t *size, ULONG type);
 NTSTATUS common_protect_guest(gaddr_t *address, uint64_t *size, ULONG protection, ULONG *previous);
-NTSTATUS common_read_guest(gaddr_t address, void *bytes, size_t size, size_t *done);
-typedef struct common_write_fault {
+typedef struct common_copy_fault {
     NTSTATUS status; /* 本次实际访存异常码。 */
     gaddr_t address; /* Windows异常记录中的实际故障地址。 */
-} common_write_fault_t;
-/* 后端初始化完成后、当前HOST调用帧、非VEH、无项目锁；两个地址及fault只借用至返回。
- * 直接复制，不查询页面、不改权、不刷新指令缓存；true表示完整写入，false定义fault。
- * 不返回无法由直接复制确定的部分完成量；实际已经写入的字节保留。保护当前错误值。 */
-bool common_write_guest(gaddr_t address, const void *bytes, size_t size, common_write_fault_t *fault);
+} common_copy_fault_t;
+/* 当前 HOST 调用帧、非 VEH、无项目锁；PE32 高地址由初始化第 5 步接通后使用。
+ * 直接按给定地址和范围复制；true 表示完整复制，false 定义实际异常 fault。
+ * 失败后不消费读取输出，实际写入保留。保护当前错误值。 */
+bool common_copy_guest(gaddr_t destination, gaddr_t source, size_t size, common_copy_fault_t *fault);
+#if !defined(_WIN64)
+/* 第 5 步借用第 1 步系统读取入口解析导出，失败记录后终止。 */
+void common_bootstrap_read(void *destination, gaddr_t source, size_t size);
+/* 展开表及原生 SEH 接通后，由 common 关闭启动读取句柄。 */
+void common_bootstrap_read_close(void);
+#endif
 bool common_observe_read_guest(void *destination, gaddr_t source, size_t size);
 void common_copy_from_guest_required(void *destination, gaddr_t source, size_t size);
 /* 同样直接写入；失败在本次HOST调用方经memory_copy记录实际异常与故障地址并终止。 */
@@ -236,9 +241,9 @@ void common_copy_to_guest_required(gaddr_t destination, const void *source, size
 
 这些接口均保护当前错误值，不取得项目锁，不消费 guest 指令。普通参数访问与 guest 指令探测仍由所属路径处理；观察读取未取得完整内容时不消费输出，必要拷贝实际失败进入既有 `memory_copy` 致命边界。WoW64 的 x86 辅助调用与原生 AMD64 调用使用各自系统 ABI，64位适配代码属于后端自身 `.text`，不装载额外64位DLL，也不建立RPC、会话或替代调度。
 
-写入直接复制本进程内存。原生x64及PE32可直接表达的范围使用`memcpy`；PE32高地址由既有`common_native_call64`进入自有AMD64函数，以完整指针复制，不经`WriteProcessMemory`或`NtWriteVirtualMemory`。AMD64复制函数在自己的真实调用帧中用Windows SEH处理AV、分页读失败及guard异常，将实际异常码与故障地址写入调用方本次栈上的`fault`后正常返回；其余异常交Windows继续处理。PE32普通路径保护TEB32错误值，高地址辅助函数同时保护两种TEB的四个错误字段。接口没有活动Uc或GUEST执行帧依赖。
+读写直接复制本进程内存。原生x64及PE32可直接表达的范围使用`memcpy`；PE32高地址由既有`common_native_call64`进入自有AMD64函数，以完整指针复制。AMD64复制函数在自己的真实调用帧中用Windows SEH处理AV、分页读失败及guard异常，将实际异常码与故障地址写入调用方本次栈上的`fault`后正常返回；其余异常交Windows继续处理。PE32普通路径保护TEB32错误值，高地址辅助函数同时保护两种TEB的四个错误字段。接口没有活动Uc或GUEST执行帧依赖。
 
-写入接口不承担权限转换。脚本内存接口按[接管内存接口](region.md#接管内存接口)在复制外围取得和归还本次权限；门帧、线程及内存handler的必要输出直接写入，实际保护阻止写入时进入既有`memory_copy`致命边界。写入消费者均在`runtime_thread_init`及其中`context_native_init`完成之后运行，沿用已登记的原生展开表，初始化及导出解析顺序不变。Windows SEH及展开表依据[try-except](https://learn.microsoft.com/en-us/cpp/cpp/try-except-statement)和[RtlAddFunctionTable](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtladdfunctiontable)。
+复制接口按目标地址和长度访问，权限转换由相应调用方负责。脚本内存接口按[接管内存接口](region.md#接管内存接口)在复制外围取得和归还本次权限；门帧、线程及内存handler的必要输出直接写入，实际保护阻止写入时进入既有`memory_copy`致命边界。PE32 高地址的运行期复制使用第 5 步已登记的原生展开表。Windows SEH及展开表依据[try-except](https://learn.microsoft.com/en-us/cpp/cpp/try-except-statement)和[RtlAddFunctionTable](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtladdfunctiontable)。
 
 ```mermaid
 flowchart LR
@@ -258,7 +263,7 @@ flowchart LR
  * false 只表达本次实际观察读未完整完成；destination 不作为可用结果，
  * 调用方不得读取其任何字节，只能按本次观察未取得处理，走 omit 分支。 */
 bool common_observe_read(void *destination, const void *source, size_t size);
-/* 不需要活动执行帧；source 是完整 guest 地址。PE32 通过系统 NtWow64ReadVirtualMemory64 读取。
+/* 不需要活动执行帧；source 是完整 guest 地址。
  * 与 common_observe_read 相同，实际读取未完整完成时返回 false，不消费输出、不改 guest 行为。 */
 bool common_observe_read_guest(void *destination, uint64_t source, size_t size);
 /* 本进程内的必要拷贝：仅用于现场交接、门帧及既定干预收束。
@@ -271,11 +276,11 @@ void common_copy_required(void *destination, const void *source, size_t size);
 
 观察读取用于 [格式化参数日志](trace.md)，包括指针指向的字符串和复杂结构体，以及 MEM HOOK 的本次必要输入观察；失败仅影响本次打印或本次观察，原调用继续，不改原 API 行为。
 
-`common_observe_read` 先按 [common_query_memory](#系统入口与对象身份) 取得实际页状态，逐页判定；页状态查询本身按既有规则保护两个当前错误值，不改变它们的 guest 可见值。观察读取采用全有或全无的方式，在复制任何字节之前完成整段页状态判定；遇到 `PAGE_GUARD`、`PAGE_NOACCESS`、未提交或不可读的页，即不读取该段，整次不复制、不改写 `destination`，返回 false。页状态允许后直接 memcpy；实际 AV / 分页读失败在该次拷贝的局部 SEH 边界返回 false，调用方不消费输出。观察读取不调用任何改权操作，也不为读取临时改变页保护。
+`common_observe_read` 先按 [common_query_memory](#系统入口与对象身份) 取得实际页状态，逐页判定；页状态查询本身按既有规则保护两个当前错误值，不改变它们的 guest 可见值。观察读取采用全有或全无的方式，在复制任何字节之前完成整段页状态判定；遇到 `PAGE_GUARD`、`PAGE_NOACCESS`、未提交或不可读的页，即不读取该段，整次不复制、不改写 `destination`，返回 false。页状态允许后，按调用方给出的地址和长度直接复制；实际访存失败在该次拷贝的局部 SEH 边界返回 false，调用方不消费输出。观察读取不调用任何改权操作，也不为读取临时改变页保护。
 
 不得以实际访问代替 guard 页状态判定：guard 是一次性状态，试访问已经将其消费，样本随后看不到本应属于自己的 guard 违例；这是改变样本行为，不是读取失败。
 
-必要拷贝的宿主指针路径由`common_copy_required`直接复制；完整地址读入沿`common_read_guest`取得实际完成量，写回沿`common_write_guest`直接复制，不经`WriteProcessMemory`或`NtWriteVirtualMemory`。其失败边界只服务后端已确定的现场交接、门帧构造及已承担干预的收束，不作为原 API 参数或输出的预检。原函数对普通参数、返回槽和输出指针的实际访问由真实 ABI 和 Windows 执行，其返回失败或原生异常不进入该致命分支。仿真指令的实际读、写和取指故障，由 emu 作为同一次访问故障上报。emu 通过 [GUEST 探测](runtime.md#真实地址访存模型)取得 Windows 实际访问的结果；页状态查询失败的页也按此处理。env 按[异常交接的异常类别与字段](exception.md#仿真指令故障向-windows-投递)在样本环境中向 Windows 投递；guard 与栈增长失败分别投递各自异常，不混为 AV，也不另报查询故障。
+必要拷贝的宿主指针路径由`common_copy_required`直接复制；完整地址读取与写回均使用 `common_copy_guest`，失败记录实际访存异常及故障地址。其失败边界只服务后端已确定的现场交接、门帧构造及已承担干预的收束，不作为原 API 参数或输出的预检。原函数对普通参数、返回槽和输出指针的实际访问由真实 ABI 和 Windows 执行，其返回失败或原生异常不进入该致命分支。仿真指令的实际读、写和取指故障，由 emu 作为同一次访问故障上报。emu 通过 [GUEST 探测](runtime.md#真实地址访存模型)取得 Windows 实际访问的结果；页状态查询失败的页也按此处理。env 按[异常交接的异常类别与字段](exception.md#仿真指令故障向-windows-投递)在样本环境中向 Windows 投递；guard 与栈增长失败分别投递各自异常，不混为 AV，也不另报查询故障。
 
 ## 系统入口与对象身份
 
@@ -332,7 +337,7 @@ __declspec(noreturn) void common_failure_fatal(const common_failure_t *failure);
 __declspec(noreturn) void common_failure_fatal64(const common_failure_t *failure);
 ```
 
-两种实现共用同一固定故障行构造算法。`common_failure_fatal64` 借用 runtime 配置中的唯一 `fault_file`，以 `g_native_nt.write_file` 写入后由 `g_native_nt.terminate_process` 以 STATUS_UNSUCCESSFUL 终止，不依赖 guest 可修改的 NT 导出，不另建文件、缓冲队列或故障通道。该路径无 CRT、堆或项目锁，记录借用至终止；原生 landing 的 NtContinue 实际返回、线程 Get/Set 的系统布局建立失败及首次原生栈建立失败均在发现处直接调用它，不转交 C32。原生私有存根与 PE32 的 NtWow64ReadVirtualMemory64 存根共用 common 取得的页面，后者紧随实际原生存根数组，不以固定槽号覆盖新增条目。
+两种实现共用同一固定故障行构造算法。`common_failure_fatal64` 借用 runtime 配置中的唯一 `fault_file`，以 `g_native_nt.write_file` 写入后由 `g_native_nt.terminate_process` 以 STATUS_UNSUCCESSFUL 终止，不依赖 guest 可修改的 NT 导出，不另建文件、缓冲队列或故障通道。该路径无 CRT、堆或项目锁，记录借用至终止；原生 landing 的 NtContinue 实际返回、线程 Get/Set 的系统布局建立失败及首次原生栈建立失败均在发现处直接调用它，不转交 C32。
 
 无法继续执行、完成现场交接或维持我方 NX 时终止，不包装为 guest 参数错误或成功。Unicorn 公开接口可返回的结果继续使用既有 `uc_err` 契约；不以致命路径替代原有可返回结果。诊断只在发现处记录一次，上层不重复。
 

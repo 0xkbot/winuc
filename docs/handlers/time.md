@@ -168,4 +168,4 @@ uint64_t time_qpc64(void);
 void time_delay_completed64(int64_t requested, uint64_t start, int32_t status);
 ```
 
-原请求、替代 interval、开始时点均属于本次真实调用帧。interval 按观察读取语义取得：先通过私有 Native NtQueryVirtualMemory 查询覆盖其 8 字节的实际区间；查询失败、未提交、PAGE_GUARD 或 PAGE_NOACCESS 时不读取，保持 guard 供原 NtDelayExecution 消费。允许观察时再执行私有 Native NtReadVirtualMemory；实际读取失败同样将原参数交 NtDelayExecution 处理，不提前以普通解引用改变 API 的错误结果。该页面判断属于既有观察访存语义，不增加普通 API 参数拒绝。正常缩短延时完成后本地补时；查询在实际输出写入后，本地 `call_log_result64` 报告结果。原生内部系统调用保护两种 TEB 的 LastError/LastStatus；没有跨位时间 packet 或单独日志事件。
+原请求、替代 interval、开始时点均属于本次真实调用帧。interval 按观察读取语义取得：先通过私有 Native NtQueryVirtualMemory 查询覆盖其 8 字节的实际区间；查询失败、未提交、PAGE_GUARD 或 PAGE_NOACCESS 时不读取，保持 guard 供原 NtDelayExecution 消费。允许观察时在原生 AMD64 调用帧中直接复制这 8 字节；局部 SEH 捕获本次实际访存失败，随后将原参数交 NtDelayExecution 处理。该页面判断属于既有观察访存语义，不增加普通 API 参数拒绝。正常缩短延时完成后本地补时；查询在实际输出写入后，本地 `call_log_result64` 报告结果。原生观察读取保护两种 TEB 的 LastError/LastStatus；没有跨位时间 packet 或单独日志事件。

@@ -2,11 +2,7 @@
 #ifndef UC_WIN_COMMON_INT_H
 #define UC_WIN_COMMON_INT_H
 
-/* AMD64 ABI；初始化完成后，借用当前HOST真实帧，不进入GUEST、不改权/分配/取得锁。
- * 仅供PE32完整地址写入适配；false定义fault，保护两种TEB的四个错误值。 */
-bool common_write_guest_native(gaddr_t address, gaddr_t source, uint64_t size, common_write_fault_t *fault);
-
-static LONG common_write_filter(EXCEPTION_POINTERS *exception, common_write_fault_t *fault)
+static LONG common_copy_filter(EXCEPTION_POINTERS *exception, common_copy_fault_t *fault)
 {
     const EXCEPTION_RECORD *record = exception->ExceptionRecord;
     if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION &&

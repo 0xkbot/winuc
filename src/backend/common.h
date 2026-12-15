@@ -66,7 +66,7 @@ extern common_nt_t g_nt;
 /* common initializes the sole AMD64 private NT table before guest execution;
  * both machine modes borrow these same process-lifetime stub addresses. */
 typedef struct common_native_nt {
-    gaddr_t query, allocate, release, protect, read, flush;
+    gaddr_t query, allocate, release, protect, flush;
     gaddr_t compare_objects, write_file, terminate_process, query_key;
 } common_native_nt_t;
 extern common_native_nt_t g_native_nt;
@@ -76,6 +76,11 @@ extern common_native_nt_t g_native_nt;
  * 故障通道打开前的实际失败直接终止；平台策略在 trace_init 之后执行。 */
 void common_init(void);
 void common_platform_init(void);
+#if !defined(_WIN64)
+/* 第 5 步解析原生导出时借用，实际失败记录后终止。原生 SEH 接通后由初始化线程关闭。 */
+void common_bootstrap_read(void *destination, gaddr_t source, size_t size);
+void common_bootstrap_read_close(void);
+#endif
 
 /* ---- CONTEXT 访问 ---- */
 /* storage提供g_context_size字节；只由系统建立布局及flags，不填寄存器初态。
@@ -88,22 +93,22 @@ bool common_observe_read(void *destination, const void *source, size_t size);
 /* 无活动帧依赖、无锁/VEH；完整 guest 地址的观察读取；失败不消费输出，保护当前错误值。 */
 bool common_observe_read_guest(void *destination, uint64_t source, size_t size);
 /* 完整guest地址的真实系统操作；当前线程、无项目锁；各自保存并恢复当前错误值。
- * 地址/长度按Windows in/out约定改写，读取done为实际完成量。 */
+ * 地址和长度按 Windows in/out 约定改写。 */
 NTSTATUS common_query_guest(gaddr_t address, MEMORY_BASIC_INFORMATION64 *info);
 NTSTATUS common_allocate_guest(gaddr_t *address, uint64_t *size, ULONG type, ULONG protection);
 NTSTATUS common_free_guest(gaddr_t *address, uint64_t *size, ULONG type);
 NTSTATUS common_protect_guest(gaddr_t *address, uint64_t *size, ULONG protection, ULONG *previous);
-NTSTATUS common_read_guest(gaddr_t address, void *bytes, size_t size, size_t *done);
-typedef struct common_write_fault {
+typedef struct common_copy_fault {
     NTSTATUS status;
     gaddr_t address;
-} common_write_fault_t;
-/* 初始化完成后、HOST调用帧、非VEH、无项目锁；直接复制，不查询/改权/刷新缓存。
- * true为完整写入，false定义本次实际异常码及故障地址；不报告部分完成量或回滚。
- * 两个地址及fault借用至返回；无活动Uc依赖，保护当前错误值，高地址保护两种TEB。 */
-bool common_write_guest(gaddr_t address, const void *bytes, size_t size, common_write_fault_t *fault);
-/* 本次必要拷贝：读失败或部分完成、写入实际访存异常经memory_copy终止。
- * 写入不改权，诊断使用本次实际异常及故障地址；两个地址只借用至返回。 */
+} common_copy_fault_t;
+/* 当前 HOST 调用帧，非 VEH，无项目锁。PE32 高地址在原生 SEH 接通后使用。
+ * true 表示完整复制；false 定义实际异常 fault，读取输出不可用，实际写入保留。
+ * 两个地址及 fault 借用至返回；保护当前错误值。 */
+bool common_copy_guest(gaddr_t destination, gaddr_t source, size_t size, common_copy_fault_t *fault);
+/* 内嵌 AMD64 ABI，供 PE32 高地址复制和原生 handler 使用；保护两种 TEB。 */
+bool common_copy_guest_native(gaddr_t destination, gaddr_t source, size_t size, common_copy_fault_t *fault);
+/* 本次必要拷贝；失败时由调用方记录实际异常和故障地址并终止。 */
 void common_copy_from_guest_required(void *destination, gaddr_t source, size_t size);
 void common_copy_to_guest_required(gaddr_t destination, const void *source, size_t size);
 /* 本进程必要拷贝：现场交接、门帧、代码副本及既定干预收束；非 VEH、无分配/项目锁。

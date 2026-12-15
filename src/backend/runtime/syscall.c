@@ -19,12 +19,11 @@ static syscall_table_t syscall_tables[2];
 
 static void syscall_read(void *destination, gaddr_t address, size_t size)
 {
-    size_t done = 0;
-    NTSTATUS status = common_read_guest(address, destination, size, &done);
-    if (status != 0 || done != size)
-        common_failure_fatal(&(common_failure_t){.operation = "syscall_read", .status = (uint32_t)status,
-            .present = COMMON_FAILURE_ADDRESS | COMMON_FAILURE_SIZE | COMMON_FAILURE_TRANSFERRED,
-            .address = address, .size = size, .transferred = done});
+    common_copy_fault_t fault = {0};
+    if (!common_copy_guest((uintptr_t)destination, address, size, &fault))
+        common_failure_fatal(&(common_failure_t){.operation = "syscall_read", .status = (uint32_t)fault.status,
+            .present = COMMON_FAILURE_ADDRESS | COMMON_FAILURE_SIZE,
+            .address = fault.address, .size = size});
 }
 
 static void syscall_table_init(bool code64)
