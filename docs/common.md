@@ -13,7 +13,7 @@ flowchart LR
     open[首次 uc_win_init] --> once[InitOnceExecuteOnce → runtime_backend_init]
     once --> s1[1 common] --> s2[2 trace_init] --> s3[3 平台策略] --> s4[4 region_init]
     s4 --> s5[5 env：TLS 索引、注册 VEH] --> s6[6 time_init] --> s7[7 system / process / hardware 初始化] --> s8[8 syscall 服务号表]
-    s8 --> s9[9 call_init → WMI / DXGI / native64 绑定登记 → api_init] --> ready[允许 guest 执行]
+    s8 --> s9[9 WMI / DXGI 主动初始化 / native64 登记 → api_init] --> ready[允许 guest 执行]
 ```
 
 | 步骤 | 动作 | 顺序依据 |
@@ -26,7 +26,7 @@ flowchart LR
 | 6 [time_init](handlers/time.md#接口) | 取宿主时间基准 | 时间视图先于 guest |
 | 7 system / process / hardware | system_init 保存地址空间元数据，process_init 清零 PEB.BeingDebugged / NtGlobalFlag，hardware_init 写画像 NumberOfProcessors | 先于 guest |
 | 8 syscall | `syscall_init` 建立 [两种 ABI 的服务号表](syscall.md#服务号表) | 只读 ntdll 导出 |
-| 9 dispatch / api | [call_init](dispatch.md#日志签名缓存) 建立日志签名缓存；WMI / DXGI 各自登记静态方法数组；WoW64 同时登记 memory_native_init / native_policy_init 的原生 NT 绑定，再 [api_init](api.md#方法绑定与地址查询) | DLL 通知登记后，任一线程的模块装卸都会调用回调并读写绑定 target 与签名缓存，因此置于两者建立之后 |
+| 9 dispatch / api | WMI / DXGI 主动创建真实对象取得固定方法地址、释放临时接口并登记所属 ABI 签名；WoW64 同时登记 memory_native_init / native_policy_init 的原生 NT 绑定，再由 [api_init](api.md#注册与填表)登记通知、建立已加载模块的两级符号索引 | 模板先于模块登记建立，装卸通知和实际调用共用 api 所有的索引 |
 
 ```c
 /* runtime 的唯一 InitOnce 回调依次调用 common_init、trace_init、common_platform_init，再建立各模块。

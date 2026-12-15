@@ -20,6 +20,8 @@ const wchar_t *loader_path(void);
 
 下表依据本机实验（Windows 11 26300，x64 与 WoW64 x86）。[LoadLibraryExW](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw) 原文：“If the specified module is an executable module, static imports are not loaded; instead, the module is loaded as if DONT_RESOLVE_DLL_REFERENCES was specified.” 对 DLL，同一文档的 `DONT_RESOLVE_DLL_REFERENCES` 说明：“the system does not call DllMain for process and thread initialization and termination. Also, the system does not load additional executable modules that are referenced by the specified module.”
 
+[`DllMain` 的公开契约](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain)只说明 `lpvReserved` 在 `DLL_PROCESS_ATTACH` 时，静态加载为非 NULL，动态加载为 NULL；没有定义非 NULL 指针所指向的数据。[x86 Windows 的逆向研究](https://j00ru.vexillium.org/2009/07/dllmain-and-its-uncovered-possibilites/)记录，进程启动期间该指针实际可指向主线程初始 `CONTEXT`；装载器完成初始化后通过 `NtContinue` 恢复该现场，修改其中的指令指针可改变主线程接下来的执行位置。这是依赖系统装载器内部实现的行为，不属于 Win32 公开保证，也不能推及所有 Windows 版本和架构。WinUc 的样本映像按 `DONT_RESOLVE_DLL_REFERENCES` 分析装载，初始 DllMain 由脚本调用；WinUc 不构造或传递系统进程启动时的该 `CONTEXT`。分析依赖此行为的 DLL 时，脚本调用与操作系统启动装载的现场不同。
+
 | Windows loader 对样本映像的实际行为 | loader 的处理 |
 |---|---|
 | 映射为 MEM_IMAGE，按节设保护；ASLR 映像由内核完成重定位；登记 LDR 条目（x64 异常表随之登记，LDR Flags 0x200）；`GetProcAddress`、`FindResource(hmod)` 可用 | 以 `LoadLibraryExW(映射文件, NULL, DONT_RESOLVE_DLL_REFERENCES)` 映射样本，复用上述全部结果；映射文件在 `base` 为 0 时为 `path`，否则先用[指定基址](#指定基址)副本请求首选地址，实际装载失败后改用原文件 |

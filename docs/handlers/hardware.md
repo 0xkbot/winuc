@@ -642,7 +642,7 @@ HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum_async(IWbemServices *se
 ```
 
 
-WMI / DXGI 各自持有方法数组并负责专项定位，api 只提供通用登记、匹配及装卸失效机制。Locator / Services、DXGI Factory / Adapter 仍从真实 COM / 图形 API 取得。绑定过程只读取 SDK 槽位并发布方法地址，不读取将被画像替代的属性。统一结果和枚举 vtable 的槽继续登记纯日志绑定，保留 SDK 参数格式化。
+WMI / DXGI 在后端启动时主动创建真实对象并读取所需 vtable 槽。方法代码地址及签名、handler 登记属于代码模块，不跟随对象实例的创建和销毁；不读取将被画像替代的属性。本地结果、枚举器与已完成调用结果的只读 vtable 在同一初始化阶段登记纯日志方法。
 
 服务方法的取得与发布见[专项方法绑定](#专项方法绑定)；表内对象的属性方法只使用本地 schema。CancelAsyncCall 按真实服务方法执行，画像回调在发起调用内完成。
 
@@ -652,55 +652,22 @@ WMI / DXGI 各自持有方法数组并负责专项定位，api 只提供通用�
 
 ## 专项方法绑定
 
-WMI 绑定实现在 wbem_binding.c，DXGI 绑定实现在 dxgi_binding.c。各自的业务实现持有数组和闭集方法索引，并负责读取槽位；通用 COM 机制不承担这些职责。
+WMI 初始化归 wbem_binding.c，DXGI 初始化归 dxgi_binding.c；闭集方法数组仍由各专项拥有。
 
 ```c
-/* guest 执行前单线程登记静态数组；借用给 api 至进程结束。 */
-void wbem_register_methods(void);
-void dxgi_register_methods(void);
-/* 成功返回的实际对象/工厂只在本帧借用，临时 QI 引用由本帧释放；无锁、非 VEH。 */
-void wbem_bind_created(REFIID iid, IUnknown *object);
-void wbem_bind_factory(REFIID iid, IUnknown *factory);
-typedef HRESULT (WINAPI *dxgi_create_factory_t)(REFIID, void **);
-typedef HRESULT (WINAPI *dxgi_create_factory2_t)(UINT, REFIID, void **);
-/* 借用本次真实成功结果；临时 QI / GetAdapter 引用在返回前释放。 */
-void dxgi_bind_adapter(IDXGIAdapter *adapter);
-void dxgi_bind_factory(IUnknown *factory);
-void dxgi_bind_device(IUnknown *device);
+/* guest 前、非 VEH、无项目锁；主动取得真实接口并读取方法地址，
+ * 释放本次接口前登记静态方法数组及代码位置。实际系统失败经 common 终止。 */
+void wbem_init(void);
+void dxgi_init(void);
 ```
 
-WMI 绑定只观察真实成功输出。CoCreateInstance(Ex) 对实际交付的接口调用 wbem_bind_created；批量创建按各 MULTI_QI 的结果处理。CoGetClassObject 将实际工厂交 wbem_bind_factory，其真实 CreateInstance 成功返回后再观察实际对象；不额外创建 Locator。所需接口从本次对象的真实 QueryInterface 取得，E_NOINTERFACE 表示该对象不交付专项接口，其余绑定系统失败归 common。临时 QI 引用由取得帧的 finally 释放，保留原调用的错误值；原输出及原引用所有权保持 Windows COM 契约。ConnectServer 成功后借用其实际 IWbemServices 输出读取 SDK 槽，不增加引用，也不查询硬件实例。本地结果、枚举器与已完成调用结果的纯日志方法在初始化时根据只读 vtable 登记。
+wbem_init 调用 CoInitializeEx 建立本次 COM 使用，已有不同 apartment 模式时沿当前已初始化 COM 执行；只有本次成功的初始化计数才以 CoUninitialize 配对。通过 CoCreateInstance 创建 IWbemLocator，再以 ROOT\CIMV2 调用 ConnectServer 取得 IWbemServices，读取既定服务方法槽；不执行硬件查询、不调用 CoInitializeSecurity 或改写样本 COM 安全设置。Services、Locator 和 BSTR 由本帧取得并在返回前释放，保留两个当前 Windows 错误值。依据见 [CoInitializeEx](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex)及 [WMI 命名空间连接](https://learn.microsoft.com/en-us/windows/win32/wmisdk/creating-a-connection-to-a-wmi-namespace)。
 
-Factory 创建成功后，DXGI 借用本次 Factory 并枚举 Adapter；D3D11 优先借用原 Adapter，或从本次 Device / Context / SwapChain 取得 Device，再经 IDXGIDevice::GetAdapter 取得 Adapter。从同一 Adapter 的实际 QI 取得 GetDesc / 1 / 2 / 3 方法，返回前释放临时引用。没有 Adapter 输入及资源输出时，本次没有交付待绑定对象；EnumAdapters 返回 DXGI_ERROR_NOT_FOUND 时按实际枚举结束处理。只观察方法地址，不读取描述字段，也不另建工厂。
+dxgi_init 通过 CreateDXGIFactory1 创建真实 Factory，并以 EnumAdapters 取得 Adapter，从其真实 QueryInterface 取得 Adapter1 / 2 / 4，读取 GetDesc / 1 / 2 / 3 方法。EnumAdapters 返回 DXGI_ERROR_NOT_FOUND 表示没有交付 Adapter，不存在待登记方法；其余实际失败经 common 终止。所有临时接口由本帧释放，保留两个当前 Windows 错误值。DXGI 系统库作为后端的普通链接依赖交 Windows 管理，依据见 [CreateDXGIFactory1](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-createdxgifactory1)。
 
-绑定所需的实际系统调用失败时，在发现处沿现有 common 致命路径处理。样本自己的 Factory、Device、Adapter 和 SwapChain 保持原输出与引用所有权。
+初始化失败在发现处经 common 固定通道记录一次后终止，不返回部分后端。释放临时 COM 对象不撤销已取得的方法位置；地址随所属模块装卸由 [api](../api.md#方法绑定与地址查询)登记及清除，重载按模块内位置恢复，不重新创建对象。
 
-各专项将实际方法代码地址交 api_bind_method，以静态 name/hook 模板登记。新对象交付不同实现时保留旧地址的匹配，不覆盖仍存活旧对象的方法；相同地址复用记录，不建立逐对象协议。模块卸载时，api 通知按实际范围清除静态与追加记录的地址；下一次实际创建或连接时重新取得。额外取得接口的操作保留两个当前 Windows 错误值，通用创建入口不对整层调用保存和恢复错误值。
-
-```mermaid
-sequenceDiagram
-    participant H as 同原型创建入口
-    participant W as Windows
-    participant S as WMI / DXGI 专项绑定
-    H->>W: 原请求、真实原型
-    W-->>H: 原结果及输出
-    H->>S: 成功时借用实际返回对象/工厂
-    S->>S: 定位所需方法，原子写所属 target
-    S->>S: 释放本次自有接口，保留样本错误值
-    S-->>H: 正常返回
-    H-->>W: 按原 ABI 返回样本
-```
-
-DXGI 同原型创建共享入口（成功后借用实际输出）：
-
-```c
-HRESULT dxgi_create_factory(const api_binding_t *b, REFIID iid, void **factory);
-HRESULT dxgi_create_factory2(const api_binding_t *b, UINT flags, REFIID iid, void **factory);
-```
-
-D3D11 创建入口归 [d3d11](d3d11.md)。
-
-专项定位所用系统接口契约：[CoCreateInstance](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cocreateinstance)、[ConnectServer](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemlocator-connectserver)、[CreateDXGIFactory](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-createdxgifactory)、[D3D11CreateDevice](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-d3d11createdevice) 与 [IDXGIDevice::GetAdapter](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgidevice-getadapter)。
+CoCreateInstance(Ex)、CoGetClassObject、IWbemLocator::ConnectServer、IClassFactory::CreateInstance、CreateDXGIFactory/1/2、D3D11CreateDevice 及其交换链版本不再承担运行时绑定协议，沿 Windows 原流程执行；普通 SDK 参数和返回日志仍由模块符号索引提供。WMI 与 DXGI 的实际查询干预及固定画像输出保持既定契约。
 
 共享画像输出类型归 hardware.h：`typedef struct hardware_value { DWORD type, length; BYTE bytes[1024]; } hardware_value_t;`。hardware_value_ansi 仅转换字符串类型，保留两个错误值；registry / device 各自处理 API 输出协议。
 

@@ -40,9 +40,8 @@ static BOOL CALLBACK runtime_backend_init(PINIT_ONCE once, PVOID parameter, PVOI
     process_init();
     hardware_init(); /* 第 7 步：画像处理器数；调试字段归 process_init（docs/handlers/process.md#反调试） */
     syscall_init(); /* 第 8 步：服务号表（docs/syscall.md#服务号表） */
-    call_init();
-    wbem_register_methods();
-    dxgi_register_methods(); /* 第 9 步：各专项登记静态数组，先于 api 初始化 */
+    wbem_init();
+    dxgi_init(); /* 第 9 步：各专项登记静态数组，先于 api 初始化 */
 #if !defined(_WIN64)
     memory_native_init();
     native_policy_init();

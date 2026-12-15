@@ -4,9 +4,12 @@
 
 #include "backend/common.h"
 
-/* 持久绑定：name/hook静态只读；target由初始化、填表、卸载通知或固定绑定步骤原子写入。 */
+typedef struct api_signature api_signature_t;
+
+/* 发布后 name/signature/hook 只读；target 由 api 绑定与装卸登记原子写入。 */
 typedef struct api_binding {
-    const char *name;         /* 静态 HOOK/COM 名；创建记录时写入，发布后只读 */
+    const char *name;         /* 静态模板名或 api 持有的导出名；发布后只读 */
+    const api_signature_t *signature; /* 登记时关联所属 ABI 的只读生成签名；无签名为 NULL。 */
     uintptr_t hook;           /* 宿主可寻址的后端自有同原型入口；零为纯SDK日志。 */
     _Atomic(gaddr_t) target;  /* release 写 / acquire 读；零表示未绑定或已卸载 */
 } api_binding_t;
@@ -21,13 +24,11 @@ typedef void (*pe_export_read_t)(void *destination, gaddr_t source, size_t size)
 bool pe_export_lookup_with_reader(gaddr_t base, const char *name, gaddr_t *out, pe_export_read_t read);
 /* 初始化第 9 步：登记 DLL 通知，再遍历已装载模块填写导出绑定。 */
 void api_init(void);
-/* guest 执行前单线程登记；借用静态数组至进程结束，卸载通知按实际范围清 target。 */
-void api_register_methods(api_binding_t *methods, size_t count);
-/* 实际对象取得的方法代码地址；模板已注册，name/hook 静态。保留旧实现匹配，
- * 追加记录进程期稳定、卸载清 target、同模板空记录复用；非 VEH。
- * 写锁只保护元数据，锁内无分配/系统调用/guest访问；匹配读者无锁。 */
-void api_bind_method(api_binding_t *method, gaddr_t target);
-/* 调用期直接遍历静态绑定并原子读取 target；未命中 NULL，任意线程、无锁。 */
+/* guest 执行前单线程登记并关联指定 ABI 签名；借用静态数组至进程结束。
+ * 实际 target 随所属模块登记进入索引，固定位置供模块重载恢复。 */
+void api_register_methods(api_binding_t *methods, size_t count, bool code64);
+/* 内部共享叶锁：先二分模块范围，再二分精确符号地址。
+ * 返回进程期稳定记录的只读借用，未登记返回 NULL；不访问 guest、不解析签名。 */
 const api_binding_t *api_match(gaddr_t target);
 
 #endif

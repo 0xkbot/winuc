@@ -256,174 +256,6 @@ static void put_string_pointer(text_t *o, gaddr_t address, bool wide, size_t lim
         common_free(bytes);
 }
 
-/* ---------------------------------------------------------------- 名称识别（docs/dispatch.md#日志解析与签名） */
-
-/* 调用方只请求一项并初始化为 NULL。名称由调用方释放，签名借用生成表。
- * false 表示观察未完成，只有 true 时空签名才是可缓存的扫描结果。 */
-static bool scan_exports(gaddr_t base, gaddr_t target, char **observed, const api_signature_t **signature)
-{
-    LONG nt_offset = 0;
-    WORD magic = 0;
-    IMAGE_DATA_DIRECTORY dir = {0};
-    IMAGE_EXPORT_DIRECTORY exports = {0};
-    if (!common_observe_read_guest(&nt_offset, base + offsetof(IMAGE_DOS_HEADER, e_lfanew), sizeof(nt_offset)) ||
-        !common_observe_read_guest(&magic, base + (DWORD)nt_offset + offsetof(IMAGE_NT_HEADERS32, OptionalHeader), sizeof(magic)))
-        return false;
-    bool code64 = magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC;
-    size_t offset = code64 ? offsetof(IMAGE_NT_HEADERS64, OptionalHeader.DataDirectory) :
-                             offsetof(IMAGE_NT_HEADERS32, OptionalHeader.DataDirectory);
-    if (!common_observe_read_guest(&dir, base + (DWORD)nt_offset + offset, sizeof(dir)))
-        return false;
-    if (dir.Size == 0)
-        return true;
-    if (!common_observe_read_guest(&exports, base + dir.VirtualAddress, sizeof(exports)))
-        return false;
-    DWORD rva = (DWORD)(target - base);
-    for (DWORD i = 0; i < exports.NumberOfNames; i++) {
-        WORD ordinal = 0;
-        DWORD function = 0, name_rva = 0;
-        if (!common_observe_read_guest(&ordinal, base + exports.AddressOfNameOrdinals + i * sizeof(WORD), sizeof(ordinal)) ||
-            !common_observe_read_guest(&function, base + exports.AddressOfFunctions + ordinal * sizeof(DWORD), sizeof(function)))
-            return false;
-        if (function != rva || (function >= dir.VirtualAddress && function - dir.VirtualAddress < dir.Size))
-            continue;
-        if (!common_observe_read_guest(&name_rva, base + exports.AddressOfNames + i * sizeof(DWORD), sizeof(name_rva)))
-            return false;
-        uint8_t *name = NULL;
-        size_t length = 0;
-        if (!read_terminated(base + name_rva, 1, SIZE_MAX, &name, &length))
-            return false;
-        if (observed != NULL) {
-            *observed = (char *)name;
-            return true;
-        }
-        *signature = sigdb_find((const char *)name, code64);
-        common_free(name);
-        if (*signature != NULL)
-            return true;
-    }
-    return true;
-}
-
-/* 实际 MEM_IMAGE 的 AllocationBase；仅借用数值，不取得模块所有权。 */
-static gaddr_t module_of(gaddr_t address)
-{
-    MEMORY_BASIC_INFORMATION64 info = {0};
-    if (common_query_guest(address, &info) != 0 || info.Type != MEM_IMAGE)
-        return 0;
-    return info.AllocationBase;
-}
-
-/* ---------------------------------------------------------------- 日志签名缓存（docs/dispatch.md#日志签名缓存） */
-
-typedef struct call_log_entry {
-    gaddr_t target;                   /* 键：普通 API 实际目标地址；0 为空槽 */
-    const api_signature_t *signature; /* 导出扫描结果，借用生成表；NULL 表示该目标没有可用签名，同样缓存 */
-} call_log_entry_t;
-
-/* 叶锁：查表持共享，插入与卸载清项持独占；锁内只做表操作与扩容，不调用 loader 相关入口、不访问 guest。
- * 开放寻址线性探测，容量为 2 的幂，负载超过 3/4 时扩容；删除用后移填补，不留墓碑。 */
-static SRWLOCK call_log_lock = SRWLOCK_INIT;
-static call_log_entry_t *call_log_entries;
-static size_t call_log_count, call_log_capacity;
-
-static size_t log_home(gaddr_t target, size_t capacity)
-{
-    return (size_t)(((uint64_t)target * 0x9E3779B97F4A7C15ull) >> 32) & (capacity - 1);
-}
-
-static void log_place(call_log_entry_t *entries, size_t capacity, gaddr_t target, const api_signature_t *signature)
-{
-    size_t i = log_home(target, capacity);
-    while (entries[i].target != 0)
-        i = (i + 1) & (capacity - 1);
-    entries[i].target = target;
-    entries[i].signature = signature;
-}
-
-void call_init(void)
-{
-    if (!g_log_calls)
-        return;
-    call_log_capacity = 1024;
-    call_log_entries = common_alloc(call_log_capacity * sizeof(call_log_entry_t));
-}
-
-void call_forget(gaddr_t base, size_t size)
-{
-    if (!g_log_calls)
-        return;
-    AcquireSRWLockExclusive(&call_log_lock);
-    size_t mask = call_log_capacity - 1;
-    for (size_t k = 0; k < call_log_capacity;) {
-        gaddr_t target = call_log_entries[k].target;
-        if (target == 0 || target - base >= size) {
-            k++;
-            continue;
-        }
-        /* 后移填补：把后续探测链中初始位置不在 (hole, j] 的项移入空洞；k 处重新检查。 */
-        size_t hole = k;
-        for (size_t j = (hole + 1) & mask; call_log_entries[j].target != 0; j = (j + 1) & mask) {
-            size_t home = log_home(call_log_entries[j].target, call_log_capacity);
-            bool between = hole < j ? (home > hole && home <= j) : (home > hole || home <= j);
-            if (!between) {
-                call_log_entries[hole] = call_log_entries[j];
-                hole = j;
-            }
-        }
-        call_log_entries[hole].target = 0;
-        call_log_entries[hole].signature = NULL;
-        call_log_count--;
-    }
-    ReleaseSRWLockExclusive(&call_log_lock);
-}
-
-/* 普通 API 的签名仅缓存完成的扫描结果，读取中断时留给下次调用重新查询。 */
-static const api_signature_t *log_signature(gaddr_t target)
-{
-    AcquireSRWLockShared(&call_log_lock);
-    for (size_t i = log_home(target, call_log_capacity);; i = (i + 1) & (call_log_capacity - 1)) {
-        if (call_log_entries[i].target == target) {
-            const api_signature_t *signature = call_log_entries[i].signature;
-            ReleaseSRWLockShared(&call_log_lock);
-            return signature;
-        }
-        if (call_log_entries[i].target == 0)
-            break;
-    }
-    ReleaseSRWLockShared(&call_log_lock);
-
-    gaddr_t module = module_of(target);
-    if (module == 0)
-        return NULL;
-    const api_signature_t *signature = NULL;
-    if (!scan_exports(module, target, NULL, &signature))
-        return NULL;
-
-    AcquireSRWLockExclusive(&call_log_lock);
-    for (size_t i = log_home(target, call_log_capacity);; i = (i + 1) & (call_log_capacity - 1)) {
-        if (call_log_entries[i].target == target)
-            break; /* 其它线程已插入同一目标 */
-        if (call_log_entries[i].target == 0) {
-            if ((call_log_count + 1) * 4 > call_log_capacity * 3) {
-                size_t capacity = call_log_capacity * 2;
-                call_log_entry_t *entries = common_alloc(capacity * sizeof(call_log_entry_t));
-                for (size_t k = 0; k < call_log_capacity; k++)
-                    if (call_log_entries[k].target != 0)
-                        log_place(entries, capacity, call_log_entries[k].target, call_log_entries[k].signature);
-                common_free(call_log_entries);
-                call_log_entries = entries;
-                call_log_capacity = capacity;
-            }
-            log_place(call_log_entries, call_log_capacity, target, signature);
-            call_log_count++;
-            break;
-        }
-    }
-    ReleaseSRWLockExclusive(&call_log_lock);
-    return signature;
-}
-
 /* ---------------------------------------------------------------- 值格式化 */
 
 /* 当前参数格式化期间的展开链：指回链中同一地址、同一布局时打印 <ref>。 */
@@ -471,21 +303,11 @@ static void put_function(text_t *o, gaddr_t address)
 {
     put_hex(o, address);
     const api_binding_t *b = api_match(address);
-    const char *name = NULL;
-    char *observed = NULL;
     if (b != NULL) {
-        name = b->name;
-    } else {
-        gaddr_t module = module_of(address);
-        if (module != 0 && scan_exports(module, address, &observed, NULL))
-            name = observed;
-    }
-    if (name != NULL) {
         put(o, "(", 1);
-        put_str(o, name);
+        put_str(o, b->name);
         put(o, ")", 1);
     }
-    common_free(observed);
 }
 
 static void format_pointee(text_t *o, gaddr_t address, const api_value_type_t *type, const chain_t *chain)
@@ -766,7 +588,7 @@ static void format_argument(text_t *line, const runtime_cpu_state_t *cpu, const 
         return;
     }
     uint64_t address = 0;
-    memcpy(&address, value, signature->pointer_size);
+    memcpy(&address, value, type->size);
     unsigned length_index = (unsigned)(extent < 0 ? -extent : extent) - 1;
     uint8_t raw_length[8];
     if (!argument(cpu, signature, length_index, raw_length)) {
@@ -786,11 +608,11 @@ static void format_argument(text_t *line, const runtime_cpu_state_t *cpu, const 
     put_string_pointer(line, address, wide, length > SIZE_MAX ? SIZE_MAX : (size_t)length);
 }
 
-static void log_call(call_scope_t *scope, const api_binding_t *b, gaddr_t target, const runtime_cpu_state_t *c, gaddr_t return_pc)
+static void log_call(call_scope_t *scope, const api_binding_t *b, const runtime_cpu_state_t *c, gaddr_t return_pc)
 {
     call_state_t *t = call_scope_state(scope);
     common_errors_t saved = common_errors_save();
-    const api_signature_t *s = b != NULL ? sigdb_find(b->name, context_code64(c)) : log_signature(target);
+    const api_signature_t *s = b != NULL ? b->signature : NULL;
     if (s != NULL) {
         text_t line = {0};
         put_str(&line, s->name);
@@ -804,7 +626,7 @@ static void log_call(call_scope_t *scope, const api_binding_t *b, gaddr_t target
         trace_log("%s", line.data);
         common_free(line.data);
     }
-    if (s != NULL || b != NULL) {
+    if (s != NULL || (b != NULL && b->hook != 0)) {
         if (t->pending_count == t->pending_capacity) {
             uint64_t capacity = t->pending_capacity * 2;
             call_pending_t *calls = common_alloc((size_t)capacity * sizeof(call_pending_t));
@@ -829,7 +651,7 @@ void call_prepare(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t tar
         gaddr_t return_pc = 0;
         if (!common_observe_read_guest(&return_pc, context_sp(context), context_code64(context) ? 8 : 4))
             return_pc = 0;
-        log_call(scope, binding, target, context, (gaddr_t)return_pc);
+        log_call(scope, binding, context, (gaddr_t)return_pc);
     }
     set_pc(context, binding != NULL && binding->hook != 0 ? binding->hook : target);
 }
@@ -838,7 +660,7 @@ void call_prepare_gate(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_
 {
     const api_binding_t *binding = api_match(target);
     if (g_log_calls)
-        log_call(scope, binding, target, context, continuation);
+        log_call(scope, binding, context, continuation);
     set_pc(context, binding != NULL && binding->hook != 0 ? binding->hook : target);
 }
 
@@ -846,7 +668,7 @@ static void return_value(const call_return_t *result, const api_signature_t *sig
 {
     const api_value_type_t *type = signature->ret;
     memset(value, 0, 8);
-    if (signature->pointer_size == 8) {
+    if (result->code64) {
         memcpy(value, type->kind == API_VALUE_FLOAT ? &result->floating : &result->integer, 8);
     } else if (type->kind == API_VALUE_FLOAT) {
         double d = x87_to_double(result->x87);

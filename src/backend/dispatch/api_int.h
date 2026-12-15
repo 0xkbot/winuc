@@ -147,11 +147,6 @@ typedef enum api_export_index {
     API_NTDLL_NT_QUERY_SYSTEM_INFORMATION_EX,
     API_USER32_ENUM_DISPLAY_DEVICES_W,
     API_USER32_ENUM_DISPLAY_DEVICES_A,
-    API_COMBASE_CO_CREATE_INSTANCE,
-    API_COMBASE_CO_CREATE_INSTANCE_EX,
-    API_DXGI_CREATE_DXGI_FACTORY,
-    API_DXGI_CREATE_DXGI_FACTORY1,
-    API_DXGI_CREATE_DXGI_FACTORY2,
     API_KERNEL32_GET_ACTIVE_PROCESSOR_COUNT,
     API_KERNELBASE_GET_ACTIVE_PROCESSOR_COUNT,
     API_KERNEL32_GET_MAXIMUM_PROCESSOR_COUNT,
@@ -188,15 +183,11 @@ typedef enum api_export_index {
     API_KERNELBASE_DEVICE_IO_CONTROL,
     API_NTDLL_NT_DEVICE_IO_CONTROL_FILE,
     API_NTDLL_NT_QUERY_VOLUME_INFORMATION_FILE,
-    API_OLE32_CO_GET_CLASS_OBJECT,
-    API_COMBASE_CO_GET_CLASS_OBJECT,
-    API_D3D11_D3D11_CREATE_DEVICE,
-    API_D3D11_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN,
     API_EXPORT_COUNT,
 } api_export_index_t;
 
 /* 后端登记的全部内置导出 HOOK；api.c 定义，以 api_export_index_t 为下标静态初始化。module / binding.name /
- * binding.hook 只读，binding.target 由填表与卸载通知发布。薄包装按下标借用 &api_exports[i].binding。 */
+ * binding.hook 只读，binding.signature 初始化时关联，binding.target 由模块登记与卸载通知发布。薄包装按下标借用 &api_exports[i].binding。 */
 typedef struct api_export {
     const char *module;       /* 静态模块名（小写，含扩展名） */
     api_binding_t binding;

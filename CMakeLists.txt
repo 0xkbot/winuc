@@ -80,7 +80,6 @@ set(UC_WIN_RUNTIME_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/volume.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/system.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/display.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/d3d11.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/wbem_binding.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/dxgi_binding.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/hardware_query.c
@@ -210,8 +209,8 @@ target_include_directories(ucwin_backend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
 foreach(uc_target unicorn unicorn_static)
   target_sources(${uc_target} PRIVATE ${UC_WIN_RUNTIME_SOURCES})
   target_include_directories(${uc_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  # COM 部分：GUID 静态库；oleaut32 只在 WMI 已装载它之后使用（docs/handlers/hardware.md#专项方法绑定）。
-  target_link_libraries(${uc_target} PRIVATE ucwin_backend ntdll synchronization wbemuuid dxguid uuid oleaut32 advapi32)
+  # COM / DXGI 主动初始化及 GUID；oleaut32 在 WMI 创建后使用（docs/handlers/hardware.md#专项方法绑定）。
+  target_link_libraries(${uc_target} PRIVATE ucwin_backend ntdll synchronization wbemuuid dxgi dxguid uuid ole32 oleaut32 advapi32)
   add_dependencies(${uc_target} sigdb_generate)
   if(UC_WIN_ARCH STREQUAL "x86")
     add_dependencies(${uc_target} ucwin_native64)

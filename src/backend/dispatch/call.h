@@ -23,8 +23,6 @@ void call_state_destroy(call_state_t *state);
 call_scope_t call_scope_begin(call_state_t *state, bool nested);
 /* Current thread; discard this scope only after real terminal unwind completion. */
 void call_scope_discard(call_scope_t *scope);
-void call_init(void);
-void call_forget(gaddr_t base, size_t size);
 /* CPU 已停、当前线程、无项目锁/VEH；修改本次安装输入，不执行 Windows。 */
 void call_prepare(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t target);
 void call_prepare_gate(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t target,

@@ -8,7 +8,9 @@ static api_export_t api_exports[API_EXPORT_COUNT];
 #include "backend/runtime/runtime.h"
 #pragma clang diagnostic pop
 #include "backend/memory/memory.h"
-#include "call.h"
+#include "backend/trace/trace.h"
+#include <stdlib.h>
+#include <psapi.h>
 #include "backend/handlers/thread.h"
 #include "backend/handlers/process.h"
 #include "backend/handlers/h_time.h"
@@ -17,9 +19,6 @@ static api_export_t api_exports[API_EXPORT_COUNT];
 #include "backend/handlers/volume.h"
 #include "backend/handlers/system.h"
 #include "backend/handlers/display.h"
-#include "backend/handlers/d3d11.h"
-#include "backend/handlers/hardware/wbem.h"
-#include "backend/handlers/hardware/dxgi.h"
 
 /* ---------------------------------------------------------------- 导出解析 */
 
@@ -860,45 +859,6 @@ static BOOL WINAPI hook_user32_enum_display_devices_a(LPCSTR device, DWORD index
     return display_enum_display_devices_a(&api_exports[API_USER32_ENUM_DISPLAY_DEVICES_A].binding, device, index, output, flags);
 }
 
-/* CoCreateInstance 的同原型导出入口：先执行真实 COM 创建；以本导出绑定调用共享实现。 */
-static HRESULT WINAPI hook_combase_co_create_instance(REFCLSID clsid, LPUNKNOWN outer, DWORD context, REFIID iid, LPVOID *out)
-{
-    HRESULT result = API_ORIGINAL(&api_exports[API_COMBASE_CO_CREATE_INSTANCE].binding, HRESULT(WINAPI *)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID *))(clsid, outer, context, iid, out);
-    if (SUCCEEDED(result) && IsEqualCLSID(clsid, &CLSID_WbemLocator))
-        wbem_bind_created(iid, (IUnknown *)*out);
-    return result;
-}
-
-/* CoCreateInstanceEx 的同原型导出入口：先执行真实批量接口 COM 创建；以本导出绑定调用共享实现。 */
-static HRESULT WINAPI hook_combase_co_create_instance_ex(REFCLSID clsid, LPUNKNOWN outer, DWORD context, COSERVERINFO *server, DWORD count, MULTI_QI *results)
-{
-    HRESULT result = API_ORIGINAL(&api_exports[API_COMBASE_CO_CREATE_INSTANCE_EX].binding, HRESULT(WINAPI *)(REFCLSID, LPUNKNOWN, DWORD, COSERVERINFO *, DWORD, MULTI_QI *))(clsid, outer, context, server, count, results);
-    if (SUCCEEDED(result) && IsEqualCLSID(clsid, &CLSID_WbemLocator)) {
-        for (DWORD i = 0; i < count; i++)
-            if (SUCCEEDED(results[i].hr))
-                wbem_bind_created(results[i].pIID, results[i].pItf);
-    }
-    return result;
-}
-
-/* CreateDXGIFactory 的同原型导出入口：先执行真实 CreateDXGIFactory/1；以本导出绑定调用共享实现。 */
-static HRESULT WINAPI hook_dxgi_create_dxgi_factory(REFIID iid, void **factory)
-{
-    return dxgi_create_factory(&api_exports[API_DXGI_CREATE_DXGI_FACTORY].binding, iid, factory);
-}
-
-/* CreateDXGIFactory1 的同原型导出入口：先执行真实 CreateDXGIFactory/1；以本导出绑定调用共享实现。 */
-static HRESULT WINAPI hook_dxgi_create_dxgi_factory1(REFIID iid, void **factory)
-{
-    return dxgi_create_factory(&api_exports[API_DXGI_CREATE_DXGI_FACTORY1].binding, iid, factory);
-}
-
-/* CreateDXGIFactory2 的同原型导出入口：先执行真实 CreateDXGIFactory2；以本导出绑定调用共享实现。 */
-static HRESULT WINAPI hook_dxgi_create_dxgi_factory2(UINT flags, REFIID iid, void **factory)
-{
-    return dxgi_create_factory2(&api_exports[API_DXGI_CREATE_DXGI_FACTORY2].binding, flags, iid, factory);
-}
-
 /* GetActiveProcessorCount 的同原型导出入口：固定画像直接生成，表外查询或实际资源操作交所属共享实现。 */
 static DWORD WINAPI hook_kernel32_get_active_processor_count(WORD group)
 {
@@ -1143,324 +1103,376 @@ static NTSTATUS NTAPI hook_ntdll_nt_query_volume_information_file(HANDLE file,
     return volume_nt_query_volume_information_file(&api_exports[API_NTDLL_NT_QUERY_VOLUME_INFORMATION_FILE].binding, file, status, output, length, info_class);
 }
 
-/* CoGetClassObject 的同原型导出入口：先执行真实类工厂取得；以本导出绑定调用共享实现。 */
-static HRESULT WINAPI hook_ole32_co_get_class_object(REFCLSID clsid, DWORD context, LPVOID reserved, REFIID iid, LPVOID *out)
-{
-    HRESULT result = API_ORIGINAL(&api_exports[API_OLE32_CO_GET_CLASS_OBJECT].binding, HRESULT(WINAPI *)(REFCLSID, DWORD, LPVOID, REFIID, LPVOID *))(clsid, context, reserved, iid, out);
-    if (SUCCEEDED(result) && IsEqualCLSID(clsid, &CLSID_WbemLocator))
-        wbem_bind_factory(iid, (IUnknown *)*out);
-    return result;
-}
-
-/* CoGetClassObject 的同原型导出入口：先执行真实类工厂取得；以本导出绑定调用共享实现。 */
-static HRESULT WINAPI hook_combase_co_get_class_object(REFCLSID clsid, DWORD context, LPVOID reserved, REFIID iid, LPVOID *out)
-{
-    HRESULT result = API_ORIGINAL(&api_exports[API_COMBASE_CO_GET_CLASS_OBJECT].binding, HRESULT(WINAPI *)(REFCLSID, DWORD, LPVOID, REFIID, LPVOID *))(clsid, context, reserved, iid, out);
-    if (SUCCEEDED(result) && IsEqualCLSID(clsid, &CLSID_WbemLocator))
-        wbem_bind_factory(iid, (IUnknown *)*out);
-    return result;
-}
-
-/* D3D11CreateDevice 的同原型导出入口：先执行真实 D3D11 设备创建；以本导出绑定调用共享实现。 */
-static HRESULT WINAPI hook_d3d11_d3d11_create_device(IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver_type, HMODULE software, UINT flags, const D3D_FEATURE_LEVEL *feature_levels, UINT feature_level_count, UINT sdk_version, ID3D11Device **device, D3D_FEATURE_LEVEL *feature_level, ID3D11DeviceContext **immediate_context)
-{
-    return d3d11_create_device(&api_exports[API_D3D11_D3D11_CREATE_DEVICE].binding, adapter, driver_type, software, flags, feature_levels, feature_level_count, sdk_version, device, feature_level, immediate_context);
-}
-
-/* D3D11CreateDeviceAndSwapChain 的同原型导出入口：先执行真实 D3D11 设备及交换链创建；以本导出绑定调用共享实现。 */
-static HRESULT WINAPI hook_d3d11_d3d11_create_device_and_swap_chain(IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver_type, HMODULE software, UINT flags, const D3D_FEATURE_LEVEL *feature_levels, UINT feature_level_count, UINT sdk_version, const DXGI_SWAP_CHAIN_DESC *swap_chain_desc, IDXGISwapChain **swap_chain, ID3D11Device **device, D3D_FEATURE_LEVEL *feature_level, ID3D11DeviceContext **immediate_context)
-{
-    return d3d11_create_device_and_swap_chain(&api_exports[API_D3D11_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN].binding, adapter, driver_type, software, flags, feature_levels, feature_level_count, sdk_version, swap_chain_desc, swap_chain, device, feature_level, immediate_context);
-}
-
-
 static api_export_t api_exports[API_EXPORT_COUNT] = {
-    [API_KERNEL32_GET_ACTIVE_PROCESSOR_COUNT] = {"kernel32.dll", {"GetActiveProcessorCount", (uintptr_t)hook_kernel32_get_active_processor_count, 0}},
-    [API_KERNELBASE_GET_ACTIVE_PROCESSOR_COUNT] = {"kernelbase.dll", {"GetActiveProcessorCount", (uintptr_t)hook_kernelbase_get_active_processor_count, 0}},
-    [API_KERNEL32_GET_MAXIMUM_PROCESSOR_COUNT] = {"kernel32.dll", {"GetMaximumProcessorCount", (uintptr_t)hook_kernel32_get_maximum_processor_count, 0}},
-    [API_KERNELBASE_GET_MAXIMUM_PROCESSOR_COUNT] = {"kernelbase.dll", {"GetMaximumProcessorCount", (uintptr_t)hook_kernelbase_get_maximum_processor_count, 0}},
-    [API_KERNEL32_GET_ACTIVE_PROCESSOR_GROUP_COUNT] = {"kernel32.dll", {"GetActiveProcessorGroupCount", (uintptr_t)hook_kernel32_get_active_processor_group_count, 0}},
-    [API_KERNELBASE_GET_ACTIVE_PROCESSOR_GROUP_COUNT] = {"kernelbase.dll", {"GetActiveProcessorGroupCount", (uintptr_t)hook_kernelbase_get_active_processor_group_count, 0}},
-    [API_KERNEL32_GET_MAXIMUM_PROCESSOR_GROUP_COUNT] = {"kernel32.dll", {"GetMaximumProcessorGroupCount", (uintptr_t)hook_kernel32_get_maximum_processor_group_count, 0}},
-    [API_KERNELBASE_GET_MAXIMUM_PROCESSOR_GROUP_COUNT] = {"kernelbase.dll", {"GetMaximumProcessorGroupCount", (uintptr_t)hook_kernelbase_get_maximum_processor_group_count, 0}},
-    [API_KERNEL32_GET_PROCESS_AFFINITY_MASK] = {"kernel32.dll", {"GetProcessAffinityMask", (uintptr_t)hook_kernel32_get_process_affinity_mask, 0}},
-    [API_KERNELBASE_GET_PROCESS_AFFINITY_MASK] = {"kernelbase.dll", {"GetProcessAffinityMask", (uintptr_t)hook_kernelbase_get_process_affinity_mask, 0}},
-    [API_KERNEL32_GET_SYSTEM_CPU_SET_INFORMATION] = {"kernel32.dll", {"GetSystemCpuSetInformation", (uintptr_t)hook_kernel32_get_system_cpu_set_information, 0}},
-    [API_KERNELBASE_GET_SYSTEM_CPU_SET_INFORMATION] = {"kernelbase.dll", {"GetSystemCpuSetInformation", (uintptr_t)hook_kernelbase_get_system_cpu_set_information, 0}},
-    [API_KERNEL32_GLOBAL_MEMORY_STATUS] = {"kernel32.dll", {"GlobalMemoryStatus", (uintptr_t)hook_kernel32_global_memory_status, 0}},
-    [API_KERNELBASE_GLOBAL_MEMORY_STATUS] = {"kernelbase.dll", {"GlobalMemoryStatus", (uintptr_t)hook_kernelbase_global_memory_status, 0}},
-    [API_SETUPAPI_SETUP_DI_GET_DEVICE_REGISTRY_PROPERTY_W] = {"setupapi.dll", {"SetupDiGetDeviceRegistryPropertyW", (uintptr_t)hook_setupapi_setup_di_get_device_registry_property_w, 0}},
-    [API_SETUPAPI_SETUP_DI_GET_DEVICE_REGISTRY_PROPERTY_A] = {"setupapi.dll", {"SetupDiGetDeviceRegistryPropertyA", (uintptr_t)hook_setupapi_setup_di_get_device_registry_property_a, 0}},
-    [API_SETUPAPI_SETUP_DI_GET_DEVICE_PROPERTY_W] = {"setupapi.dll", {"SetupDiGetDevicePropertyW", (uintptr_t)hook_setupapi_setup_di_get_device_property_w, 0}},
-    [API_SETUPAPI_SETUP_DI_GET_DEVICE_INSTANCE_ID_W] = {"setupapi.dll", {"SetupDiGetDeviceInstanceIdW", (uintptr_t)hook_setupapi_setup_di_get_device_instance_id_w, 0}},
-    [API_SETUPAPI_SETUP_DI_GET_DEVICE_INSTANCE_ID_A] = {"setupapi.dll", {"SetupDiGetDeviceInstanceIdA", (uintptr_t)hook_setupapi_setup_di_get_device_instance_id_a, 0}},
-    [API_ADVAPI32_REG_QUERY_VALUE_EX_W] = {"advapi32.dll", {"RegQueryValueExW", (uintptr_t)hook_advapi32_reg_query_value_ex_w, 0}},
-    [API_KERNELBASE_REG_QUERY_VALUE_EX_W] = {"kernelbase.dll", {"RegQueryValueExW", (uintptr_t)hook_kernelbase_reg_query_value_ex_w, 0}},
-    [API_ADVAPI32_REG_QUERY_VALUE_EX_A] = {"advapi32.dll", {"RegQueryValueExA", (uintptr_t)hook_advapi32_reg_query_value_ex_a, 0}},
-    [API_KERNELBASE_REG_QUERY_VALUE_EX_A] = {"kernelbase.dll", {"RegQueryValueExA", (uintptr_t)hook_kernelbase_reg_query_value_ex_a, 0}},
-    [API_ADVAPI32_REG_GET_VALUE_W] = {"advapi32.dll", {"RegGetValueW", (uintptr_t)hook_advapi32_reg_get_value_w, 0}},
-    [API_KERNELBASE_REG_GET_VALUE_W] = {"kernelbase.dll", {"RegGetValueW", (uintptr_t)hook_kernelbase_reg_get_value_w, 0}},
-    [API_ADVAPI32_REG_GET_VALUE_A] = {"advapi32.dll", {"RegGetValueA", (uintptr_t)hook_advapi32_reg_get_value_a, 0}},
-    [API_KERNELBASE_REG_GET_VALUE_A] = {"kernelbase.dll", {"RegGetValueA", (uintptr_t)hook_kernelbase_reg_get_value_a, 0}},
-    [API_ADVAPI32_REG_ENUM_VALUE_W] = {"advapi32.dll", {"RegEnumValueW", (uintptr_t)hook_advapi32_reg_enum_value_w, 0}},
-    [API_KERNELBASE_REG_ENUM_VALUE_W] = {"kernelbase.dll", {"RegEnumValueW", (uintptr_t)hook_kernelbase_reg_enum_value_w, 0}},
-    [API_ADVAPI32_REG_ENUM_VALUE_A] = {"advapi32.dll", {"RegEnumValueA", (uintptr_t)hook_advapi32_reg_enum_value_a, 0}},
-    [API_KERNELBASE_REG_ENUM_VALUE_A] = {"kernelbase.dll", {"RegEnumValueA", (uintptr_t)hook_kernelbase_reg_enum_value_a, 0}},
-    [API_NTDLL_NT_QUERY_VALUE_KEY] = {"ntdll.dll", {"NtQueryValueKey", (uintptr_t)hook_ntdll_nt_query_value_key, 0}},
-    [API_KERNEL32_DEVICE_IO_CONTROL] = {"kernel32.dll", {"DeviceIoControl", (uintptr_t)hook_kernel32_device_io_control, 0}},
-    [API_KERNELBASE_DEVICE_IO_CONTROL] = {"kernelbase.dll", {"DeviceIoControl", (uintptr_t)hook_kernelbase_device_io_control, 0}},
-    [API_NTDLL_NT_DEVICE_IO_CONTROL_FILE] = {"ntdll.dll", {"NtDeviceIoControlFile", (uintptr_t)hook_ntdll_nt_device_io_control_file, 0}},
-    [API_NTDLL_NT_QUERY_VOLUME_INFORMATION_FILE] = {"ntdll.dll", {"NtQueryVolumeInformationFile", (uintptr_t)hook_ntdll_nt_query_volume_information_file, 0}},
-    [API_OLE32_CO_GET_CLASS_OBJECT] = {"ole32.dll", {"CoGetClassObject", (uintptr_t)hook_ole32_co_get_class_object, 0}},
-    [API_COMBASE_CO_GET_CLASS_OBJECT] = {"combase.dll", {"CoGetClassObject", (uintptr_t)hook_combase_co_get_class_object, 0}},
-    [API_D3D11_D3D11_CREATE_DEVICE] = {"d3d11.dll", {"D3D11CreateDevice", (uintptr_t)hook_d3d11_d3d11_create_device, 0}},
-    [API_D3D11_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN] = {"d3d11.dll", {"D3D11CreateDeviceAndSwapChain", (uintptr_t)hook_d3d11_d3d11_create_device_and_swap_chain, 0}},
-    [API_KERNEL32_VIRTUAL_ALLOC] = {"kernel32.dll", {"VirtualAlloc", (uintptr_t)hook_kernel32_virtual_alloc, 0}},
-    [API_KERNEL32_VIRTUAL_ALLOC_EX] = {"kernel32.dll", {"VirtualAllocEx", (uintptr_t)hook_kernel32_virtual_alloc_ex, 0}},
-    [API_KERNEL32_VIRTUAL_ALLOC_EX_NUMA] = {"kernel32.dll", {"VirtualAllocExNuma", (uintptr_t)hook_kernel32_virtual_alloc_ex_numa, 0}},
-    [API_KERNEL32_VIRTUAL_PROTECT] = {"kernel32.dll", {"VirtualProtect", (uintptr_t)hook_kernel32_virtual_protect, 0}},
-    [API_KERNEL32_VIRTUAL_PROTECT_EX] = {"kernel32.dll", {"VirtualProtectEx", (uintptr_t)hook_kernel32_virtual_protect_ex, 0}},
-    [API_KERNEL32_VIRTUAL_FREE] = {"kernel32.dll", {"VirtualFree", (uintptr_t)hook_kernel32_virtual_free, 0}},
-    [API_KERNEL32_VIRTUAL_FREE_EX] = {"kernel32.dll", {"VirtualFreeEx", (uintptr_t)hook_kernel32_virtual_free_ex, 0}},
-    [API_KERNEL32_VIRTUAL_QUERY] = {"kernel32.dll", {"VirtualQuery", (uintptr_t)hook_kernel32_virtual_query, 0}},
-    [API_KERNEL32_VIRTUAL_QUERY_EX] = {"kernel32.dll", {"VirtualQueryEx", (uintptr_t)hook_kernel32_virtual_query_ex, 0}},
-    [API_KERNELBASE_VIRTUAL_ALLOC] = {"kernelbase.dll", {"VirtualAlloc", (uintptr_t)hook_kernelbase_virtual_alloc, 0}},
-    [API_KERNELBASE_VIRTUAL_ALLOC_EX] = {"kernelbase.dll", {"VirtualAllocEx", (uintptr_t)hook_kernelbase_virtual_alloc_ex, 0}},
-    [API_KERNELBASE_VIRTUAL_ALLOC_EX_NUMA] = {"kernelbase.dll", {"VirtualAllocExNuma", (uintptr_t)hook_kernelbase_virtual_alloc_ex_numa, 0}},
-    [API_KERNELBASE_VIRTUAL_PROTECT] = {"kernelbase.dll", {"VirtualProtect", (uintptr_t)hook_kernelbase_virtual_protect, 0}},
-    [API_KERNELBASE_VIRTUAL_PROTECT_EX] = {"kernelbase.dll", {"VirtualProtectEx", (uintptr_t)hook_kernelbase_virtual_protect_ex, 0}},
-    [API_KERNELBASE_VIRTUAL_FREE] = {"kernelbase.dll", {"VirtualFree", (uintptr_t)hook_kernelbase_virtual_free, 0}},
-    [API_KERNELBASE_VIRTUAL_FREE_EX] = {"kernelbase.dll", {"VirtualFreeEx", (uintptr_t)hook_kernelbase_virtual_free_ex, 0}},
-    [API_KERNELBASE_VIRTUAL_QUERY] = {"kernelbase.dll", {"VirtualQuery", (uintptr_t)hook_kernelbase_virtual_query, 0}},
-    [API_KERNELBASE_VIRTUAL_QUERY_EX] = {"kernelbase.dll", {"VirtualQueryEx", (uintptr_t)hook_kernelbase_virtual_query_ex, 0}},
-    [API_KERNELBASE_VIRTUAL_ALLOC2] = {"kernelbase.dll", {"VirtualAlloc2", (uintptr_t)hook_kernelbase_virtual_alloc2, 0}},
-    [API_KERNELBASE_VIRTUAL_ALLOC_FROM_APP] = {"kernelbase.dll", {"VirtualAllocFromApp", (uintptr_t)hook_kernelbase_virtual_alloc_from_app, 0}},
-    [API_KERNELBASE_VIRTUAL_ALLOC2_FROM_APP] = {"kernelbase.dll", {"VirtualAlloc2FromApp", (uintptr_t)hook_kernelbase_virtual_alloc2_from_app, 0}},
-    [API_KERNELBASE_VIRTUAL_PROTECT_FROM_APP] = {"kernelbase.dll", {"VirtualProtectFromApp", (uintptr_t)hook_kernelbase_virtual_protect_from_app, 0}},
-    [API_NTDLL_NT_ALLOCATE_VIRTUAL_MEMORY] = {"ntdll.dll", {"NtAllocateVirtualMemory", (uintptr_t)hook_ntdll_nt_allocate_virtual_memory, 0}},
-    [API_NTDLL_NT_ALLOCATE_VIRTUAL_MEMORY_EX] = {"ntdll.dll", {"NtAllocateVirtualMemoryEx", (uintptr_t)hook_ntdll_nt_allocate_virtual_memory_ex, 0}},
-    [API_NTDLL_NT_PROTECT_VIRTUAL_MEMORY] = {"ntdll.dll", {"NtProtectVirtualMemory", (uintptr_t)hook_ntdll_nt_protect_virtual_memory, 0}},
-    [API_NTDLL_NT_FREE_VIRTUAL_MEMORY] = {"ntdll.dll", {"NtFreeVirtualMemory", (uintptr_t)hook_ntdll_nt_free_virtual_memory, 0}},
-    [API_NTDLL_NT_QUERY_VIRTUAL_MEMORY] = {"ntdll.dll", {"NtQueryVirtualMemory", (uintptr_t)hook_ntdll_nt_query_virtual_memory, 0}},
-    [API_KERNEL32_MAP_VIEW_OF_FILE] = {"kernel32.dll", {"MapViewOfFile", (uintptr_t)hook_kernel32_map_view_of_file, 0}},
-    [API_KERNEL32_MAP_VIEW_OF_FILE_EX] = {"kernel32.dll", {"MapViewOfFileEx", (uintptr_t)hook_kernel32_map_view_of_file_ex, 0}},
-    [API_KERNEL32_MAP_VIEW_OF_FILE_EX_NUMA] = {"kernel32.dll", {"MapViewOfFileExNuma", (uintptr_t)hook_kernel32_map_view_of_file_ex_numa, 0}},
-    [API_KERNEL32_UNMAP_VIEW_OF_FILE] = {"kernel32.dll", {"UnmapViewOfFile", (uintptr_t)hook_kernel32_unmap_view_of_file, 0}},
-    [API_KERNELBASE_MAP_VIEW_OF_FILE] = {"kernelbase.dll", {"MapViewOfFile", (uintptr_t)hook_kernelbase_map_view_of_file, 0}},
-    [API_KERNELBASE_MAP_VIEW_OF_FILE_EX] = {"kernelbase.dll", {"MapViewOfFileEx", (uintptr_t)hook_kernelbase_map_view_of_file_ex, 0}},
-    [API_KERNELBASE_MAP_VIEW_OF_FILE_EX_NUMA] = {"kernelbase.dll", {"MapViewOfFileExNuma", (uintptr_t)hook_kernelbase_map_view_of_file_ex_numa, 0}},
-    [API_KERNELBASE_UNMAP_VIEW_OF_FILE] = {"kernelbase.dll", {"UnmapViewOfFile", (uintptr_t)hook_kernelbase_unmap_view_of_file, 0}},
-    [API_KERNELBASE_MAP_VIEW_OF_FILE3] = {"kernelbase.dll", {"MapViewOfFile3", (uintptr_t)hook_kernelbase_map_view_of_file3, 0}},
-    [API_KERNELBASE_MAP_VIEW_OF_FILE3_FROM_APP] = {"kernelbase.dll", {"MapViewOfFile3FromApp", (uintptr_t)hook_kernelbase_map_view_of_file3_from_app, 0}},
-    [API_KERNELBASE_MAP_VIEW_OF_FILE_FROM_APP] = {"kernelbase.dll", {"MapViewOfFileFromApp", (uintptr_t)hook_kernelbase_map_view_of_file_from_app, 0}},
-    [API_KERNELBASE_MAP_VIEW_OF_FILE_NUMA2] = {"kernelbase.dll", {"MapViewOfFileNuma2", (uintptr_t)hook_kernelbase_map_view_of_file_numa2, 0}},
-    [API_KERNELBASE_UNMAP_VIEW_OF_FILE2] = {"kernelbase.dll", {"UnmapViewOfFile2", (uintptr_t)hook_kernelbase_unmap_view_of_file2, 0}},
-    [API_KERNELBASE_UNMAP_VIEW_OF_FILE_EX] = {"kernelbase.dll", {"UnmapViewOfFileEx", (uintptr_t)hook_kernelbase_unmap_view_of_file_ex, 0}},
-    [API_NTDLL_NT_MAP_VIEW_OF_SECTION] = {"ntdll.dll", {"NtMapViewOfSection", (uintptr_t)hook_ntdll_nt_map_view_of_section, 0}},
-    [API_NTDLL_NT_MAP_VIEW_OF_SECTION_EX] = {"ntdll.dll", {"NtMapViewOfSectionEx", (uintptr_t)hook_ntdll_nt_map_view_of_section_ex, 0}},
-    [API_NTDLL_NT_UNMAP_VIEW_OF_SECTION] = {"ntdll.dll", {"NtUnmapViewOfSection", (uintptr_t)hook_ntdll_nt_unmap_view_of_section, 0}},
-    [API_NTDLL_NT_UNMAP_VIEW_OF_SECTION_EX] = {"ntdll.dll", {"NtUnmapViewOfSectionEx", (uintptr_t)hook_ntdll_nt_unmap_view_of_section_ex, 0}},
-    [API_NTDLL_RTL_ADD_VEH] = {"ntdll.dll", {"RtlAddVectoredExceptionHandler", (uintptr_t)hook_ntdll_rtl_add_veh, 0}},
-    [API_KERNEL32_CREATE_THREAD] = {"kernel32.dll", {"CreateThread", (uintptr_t)hook_kernel32_create_thread, 0}},
-    [API_KERNEL32_CREATE_REMOTE_THREAD] = {"kernel32.dll", {"CreateRemoteThread", (uintptr_t)hook_kernel32_create_remote_thread, 0}},
-    [API_KERNEL32_CREATE_REMOTE_THREAD_EX] = {"kernel32.dll", {"CreateRemoteThreadEx", (uintptr_t)hook_kernel32_create_remote_thread_ex, 0}},
-    [API_KERNELBASE_CREATE_THREAD] = {"kernelbase.dll", {"CreateThread", (uintptr_t)hook_kernelbase_create_thread, 0}},
-    [API_KERNELBASE_CREATE_REMOTE_THREAD] = {"kernelbase.dll", {"CreateRemoteThread", (uintptr_t)hook_kernelbase_create_remote_thread, 0}},
-    [API_KERNELBASE_CREATE_REMOTE_THREAD_EX] = {"kernelbase.dll", {"CreateRemoteThreadEx", (uintptr_t)hook_kernelbase_create_remote_thread_ex, 0}},
-    [API_NTDLL_NT_CREATE_THREAD_EX] = {"ntdll.dll", {"NtCreateThreadEx", (uintptr_t)hook_ntdll_nt_create_thread_ex, 0}},
-    [API_UCRTBASE_BEGINTHREADEX] = {"ucrtbase.dll", {"_beginthreadex", (uintptr_t)hook_ucrtbase_beginthreadex, 0}},
-    [API_MSVCRT_BEGINTHREADEX] = {"msvcrt.dll", {"_beginthreadex", (uintptr_t)hook_msvcrt_beginthreadex, 0}},
-    [API_KERNEL32_SUSPEND_THREAD] = {"kernel32.dll", {"SuspendThread", (uintptr_t)hook_kernel32_suspend_thread, 0}},
-    [API_KERNEL32_RESUME_THREAD] = {"kernel32.dll", {"ResumeThread", (uintptr_t)hook_kernel32_resume_thread, 0}},
-    [API_KERNEL32_GET_THREAD_CONTEXT] = {"kernel32.dll", {"GetThreadContext", (uintptr_t)hook_kernel32_get_thread_context, 0}},
-    [API_KERNEL32_SET_THREAD_CONTEXT] = {"kernel32.dll", {"SetThreadContext", (uintptr_t)hook_kernel32_set_thread_context, 0}},
-    [API_KERNELBASE_SUSPEND_THREAD] = {"kernelbase.dll", {"SuspendThread", (uintptr_t)hook_kernelbase_suspend_thread, 0}},
-    [API_KERNELBASE_RESUME_THREAD] = {"kernelbase.dll", {"ResumeThread", (uintptr_t)hook_kernelbase_resume_thread, 0}},
-    [API_KERNELBASE_GET_THREAD_CONTEXT] = {"kernelbase.dll", {"GetThreadContext", (uintptr_t)hook_kernelbase_get_thread_context, 0}},
-    [API_KERNELBASE_SET_THREAD_CONTEXT] = {"kernelbase.dll", {"SetThreadContext", (uintptr_t)hook_kernelbase_set_thread_context, 0}},
-    [API_NTDLL_NT_SUSPEND_THREAD] = {"ntdll.dll", {"NtSuspendThread", (uintptr_t)hook_ntdll_nt_suspend_thread, 0}},
-    [API_NTDLL_NT_RESUME_THREAD] = {"ntdll.dll", {"NtResumeThread", (uintptr_t)hook_ntdll_nt_resume_thread, 0}},
-    [API_NTDLL_NT_GET_CONTEXT_THREAD] = {"ntdll.dll", {"NtGetContextThread", (uintptr_t)hook_ntdll_nt_get_context_thread, 0}},
-    [API_NTDLL_NT_SET_CONTEXT_THREAD] = {"ntdll.dll", {"NtSetContextThread", (uintptr_t)hook_ntdll_nt_set_context_thread, 0}},
-    [API_KERNEL32_GET_MODULE_FILE_NAME_A] = {"kernel32.dll", {"GetModuleFileNameA", (uintptr_t)hook_kernel32_get_module_file_name_a, 0}},
-    [API_KERNEL32_GET_MODULE_FILE_NAME_W] = {"kernel32.dll", {"GetModuleFileNameW", (uintptr_t)hook_kernel32_get_module_file_name_w, 0}},
-    [API_KERNEL32_K32_GET_MODULE_FILE_NAME_EX_A] = {"kernel32.dll", {"K32GetModuleFileNameExA", (uintptr_t)hook_kernel32_k32_get_module_file_name_ex_a, 0}},
-    [API_KERNEL32_K32_GET_MODULE_FILE_NAME_EX_W] = {"kernel32.dll", {"K32GetModuleFileNameExW", (uintptr_t)hook_kernel32_k32_get_module_file_name_ex_w, 0}},
-    [API_KERNELBASE_GET_MODULE_FILE_NAME_A] = {"kernelbase.dll", {"GetModuleFileNameA", (uintptr_t)hook_kernelbase_get_module_file_name_a, 0}},
-    [API_KERNELBASE_GET_MODULE_FILE_NAME_W] = {"kernelbase.dll", {"GetModuleFileNameW", (uintptr_t)hook_kernelbase_get_module_file_name_w, 0}},
-    [API_KERNELBASE_K32_GET_MODULE_FILE_NAME_EX_A] = {"kernelbase.dll", {"K32GetModuleFileNameExA", (uintptr_t)hook_kernelbase_k32_get_module_file_name_ex_a, 0}},
-    [API_KERNELBASE_K32_GET_MODULE_FILE_NAME_EX_W] = {"kernelbase.dll", {"K32GetModuleFileNameExW", (uintptr_t)hook_kernelbase_k32_get_module_file_name_ex_w, 0}},
-    [API_PSAPI_GET_MODULE_FILE_NAME_EX_A] = {"psapi.dll", {"GetModuleFileNameExA", (uintptr_t)hook_psapi_get_module_file_name_ex_a, 0}},
-    [API_PSAPI_GET_MODULE_FILE_NAME_EX_W] = {"psapi.dll", {"GetModuleFileNameExW", (uintptr_t)hook_psapi_get_module_file_name_ex_w, 0}},
-    [API_KERNEL32_SLEEP] = {"kernel32.dll", {"Sleep", (uintptr_t)hook_kernel32_sleep, 0}},
-    [API_KERNEL32_SLEEP_EX] = {"kernel32.dll", {"SleepEx", (uintptr_t)hook_kernel32_sleep_ex, 0}},
-    [API_KERNEL32_GET_TICK_COUNT] = {"kernel32.dll", {"GetTickCount", (uintptr_t)hook_kernel32_get_tick_count, 0}},
-    [API_KERNEL32_GET_TICK_COUNT64] = {"kernel32.dll", {"GetTickCount64", (uintptr_t)hook_kernel32_get_tick_count64, 0}},
-    [API_KERNEL32_QUERY_PERFORMANCE_COUNTER] = {"kernel32.dll", {"QueryPerformanceCounter", (uintptr_t)hook_kernel32_query_performance_counter, 0}},
-    [API_KERNEL32_GET_SYSTEM_TIME_AS_FILE_TIME] = {"kernel32.dll", {"GetSystemTimeAsFileTime", (uintptr_t)hook_kernel32_get_system_time_as_file_time, 0}},
-    [API_KERNEL32_GET_SYSTEM_TIME_PRECISE_AS_FILE_TIME] = {"kernel32.dll", {"GetSystemTimePreciseAsFileTime", (uintptr_t)hook_kernel32_get_system_time_precise_as_file_time, 0}},
-    [API_KERNEL32_GET_SYSTEM_TIME] = {"kernel32.dll", {"GetSystemTime", (uintptr_t)hook_kernel32_get_system_time, 0}},
-    [API_KERNEL32_GET_LOCAL_TIME] = {"kernel32.dll", {"GetLocalTime", (uintptr_t)hook_kernel32_get_local_time, 0}},
-    [API_KERNEL32_TIME_GET_TIME] = {"kernel32.dll", {"timeGetTime", (uintptr_t)hook_kernel32_time_get_time, 0}},
-    [API_KERNELBASE_SLEEP] = {"kernelbase.dll", {"Sleep", (uintptr_t)hook_kernelbase_sleep, 0}},
-    [API_KERNELBASE_SLEEP_EX] = {"kernelbase.dll", {"SleepEx", (uintptr_t)hook_kernelbase_sleep_ex, 0}},
-    [API_KERNELBASE_GET_TICK_COUNT] = {"kernelbase.dll", {"GetTickCount", (uintptr_t)hook_kernelbase_get_tick_count, 0}},
-    [API_KERNELBASE_GET_TICK_COUNT64] = {"kernelbase.dll", {"GetTickCount64", (uintptr_t)hook_kernelbase_get_tick_count64, 0}},
-    [API_KERNELBASE_GET_SYSTEM_TIME_AS_FILE_TIME] = {"kernelbase.dll", {"GetSystemTimeAsFileTime", (uintptr_t)hook_kernelbase_get_system_time_as_file_time, 0}},
-    [API_KERNELBASE_GET_SYSTEM_TIME_PRECISE_AS_FILE_TIME] = {"kernelbase.dll", {"GetSystemTimePreciseAsFileTime", (uintptr_t)hook_kernelbase_get_system_time_precise_as_file_time, 0}},
-    [API_KERNELBASE_GET_SYSTEM_TIME] = {"kernelbase.dll", {"GetSystemTime", (uintptr_t)hook_kernelbase_get_system_time, 0}},
-    [API_KERNELBASE_GET_LOCAL_TIME] = {"kernelbase.dll", {"GetLocalTime", (uintptr_t)hook_kernelbase_get_local_time, 0}},
-    [API_KERNELBASE__TIME64] = {"kernelbase.dll", {"_time64", (uintptr_t)hook_kernelbase__time64, 0}},
-    [API_KERNELBASE_TIME] = {"kernelbase.dll", {"time", (uintptr_t)hook_kernelbase_time, 0}},
-    [API_NTDLL_NT_DELAY_EXECUTION] = {"ntdll.dll", {"NtDelayExecution", (uintptr_t)hook_ntdll_nt_delay_execution, 0}},
-    [API_NTDLL_NT_QUERY_SYSTEM_TIME] = {"ntdll.dll", {"NtQuerySystemTime", (uintptr_t)hook_ntdll_nt_query_system_time, 0}},
-    [API_NTDLL_NT_QUERY_PERFORMANCE_COUNTER] = {"ntdll.dll", {"NtQueryPerformanceCounter", (uintptr_t)hook_ntdll_nt_query_performance_counter, 0}},
-    [API_NTDLL_RTL_QUERY_PERFORMANCE_COUNTER] = {"ntdll.dll", {"RtlQueryPerformanceCounter", (uintptr_t)hook_ntdll_rtl_query_performance_counter, 0}},
-    [API_WINMM_TIME_GET_TIME] = {"winmm.dll", {"timeGetTime", (uintptr_t)hook_winmm_time_get_time, 0}},
-    [API_UCRTBASE__TIME32] = {"ucrtbase.dll", {"_time32", (uintptr_t)hook_ucrtbase__time32, 0}},
-    [API_UCRTBASE__TIME64] = {"ucrtbase.dll", {"_time64", (uintptr_t)hook_ucrtbase__time64, 0}},
-    [API_UCRTBASE_CLOCK] = {"ucrtbase.dll", {"clock", (uintptr_t)hook_ucrtbase_clock, 0}},
-    [API_MSVCRT__TIME32] = {"msvcrt.dll", {"_time32", (uintptr_t)hook_msvcrt__time32, 0}},
-    [API_MSVCRT__TIME64] = {"msvcrt.dll", {"_time64", (uintptr_t)hook_msvcrt__time64, 0}},
-    [API_MSVCRT_CLOCK] = {"msvcrt.dll", {"clock", (uintptr_t)hook_msvcrt_clock, 0}},
-    [API_MSVCRT_TIME] = {"msvcrt.dll", {"time", (uintptr_t)hook_msvcrt_time, 0}},
-    [API_KERNEL32_IS_DEBUGGER_PRESENT] = {"kernel32.dll", {"IsDebuggerPresent", (uintptr_t)hook_kernel32_is_debugger_present, 0}},
-    [API_KERNEL32_CHECK_REMOTE_DEBUGGER_PRESENT] = {"kernel32.dll", {"CheckRemoteDebuggerPresent", (uintptr_t)hook_kernel32_check_remote_debugger_present, 0}},
-    [API_KERNEL32_GET_SYSTEM_INFO] = {"kernel32.dll", {"GetSystemInfo", (uintptr_t)hook_kernel32_get_system_info, 0}},
-    [API_KERNEL32_GET_NATIVE_SYSTEM_INFO] = {"kernel32.dll", {"GetNativeSystemInfo", (uintptr_t)hook_kernel32_get_native_system_info, 0}},
-    [API_KERNEL32_GLOBAL_MEMORY_STATUS_EX] = {"kernel32.dll", {"GlobalMemoryStatusEx", (uintptr_t)hook_kernel32_global_memory_status_ex, 0}},
-    [API_KERNEL32_GET_PHYSICALLY_INSTALLED_SYSTEM_MEMORY] = {"kernel32.dll", {"GetPhysicallyInstalledSystemMemory", (uintptr_t)hook_kernel32_get_physically_installed_system_memory, 0}},
-    [API_KERNEL32_GET_LOGICAL_PROCESSOR_INFORMATION] = {"kernel32.dll", {"GetLogicalProcessorInformation", (uintptr_t)hook_kernel32_get_logical_processor_information, 0}},
-    [API_KERNEL32_GET_DISK_FREE_SPACE_EX_W] = {"kernel32.dll", {"GetDiskFreeSpaceExW", (uintptr_t)hook_kernel32_get_disk_free_space_ex_w, 0}},
-    [API_KERNEL32_GET_DISK_FREE_SPACE_EX_A] = {"kernel32.dll", {"GetDiskFreeSpaceExA", (uintptr_t)hook_kernel32_get_disk_free_space_ex_a, 0}},
-    [API_KERNEL32_GET_DISK_FREE_SPACE_W] = {"kernel32.dll", {"GetDiskFreeSpaceW", (uintptr_t)hook_kernel32_get_disk_free_space_w, 0}},
-    [API_KERNEL32_GET_DISK_FREE_SPACE_A] = {"kernel32.dll", {"GetDiskFreeSpaceA", (uintptr_t)hook_kernel32_get_disk_free_space_a, 0}},
-    [API_KERNEL32_IS_PROCESSOR_FEATURE_PRESENT] = {"kernel32.dll", {"IsProcessorFeaturePresent", (uintptr_t)hook_kernel32_is_processor_feature_present, 0}},
-    [API_KERNELBASE_IS_DEBUGGER_PRESENT] = {"kernelbase.dll", {"IsDebuggerPresent", (uintptr_t)hook_kernelbase_is_debugger_present, 0}},
-    [API_KERNELBASE_CHECK_REMOTE_DEBUGGER_PRESENT] = {"kernelbase.dll", {"CheckRemoteDebuggerPresent", (uintptr_t)hook_kernelbase_check_remote_debugger_present, 0}},
-    [API_KERNELBASE_GET_SYSTEM_INFO] = {"kernelbase.dll", {"GetSystemInfo", (uintptr_t)hook_kernelbase_get_system_info, 0}},
-    [API_KERNELBASE_GET_NATIVE_SYSTEM_INFO] = {"kernelbase.dll", {"GetNativeSystemInfo", (uintptr_t)hook_kernelbase_get_native_system_info, 0}},
-    [API_KERNELBASE_GLOBAL_MEMORY_STATUS_EX] = {"kernelbase.dll", {"GlobalMemoryStatusEx", (uintptr_t)hook_kernelbase_global_memory_status_ex, 0}},
-    [API_KERNELBASE_GET_PHYSICALLY_INSTALLED_SYSTEM_MEMORY] = {"kernelbase.dll", {"GetPhysicallyInstalledSystemMemory", (uintptr_t)hook_kernelbase_get_physically_installed_system_memory, 0}},
-    [API_KERNELBASE_GET_LOGICAL_PROCESSOR_INFORMATION] = {"kernelbase.dll", {"GetLogicalProcessorInformation", (uintptr_t)hook_kernelbase_get_logical_processor_information, 0}},
-    [API_KERNELBASE_GET_LOGICAL_PROCESSOR_INFORMATION_EX] = {"kernelbase.dll", {"GetLogicalProcessorInformationEx", (uintptr_t)hook_kernelbase_get_logical_processor_information_ex, 0}},
-    [API_KERNELBASE_GET_DISK_FREE_SPACE_EX_W] = {"kernelbase.dll", {"GetDiskFreeSpaceExW", (uintptr_t)hook_kernelbase_get_disk_free_space_ex_w, 0}},
-    [API_KERNELBASE_GET_DISK_FREE_SPACE_EX_A] = {"kernelbase.dll", {"GetDiskFreeSpaceExA", (uintptr_t)hook_kernelbase_get_disk_free_space_ex_a, 0}},
-    [API_KERNELBASE_GET_DISK_FREE_SPACE_W] = {"kernelbase.dll", {"GetDiskFreeSpaceW", (uintptr_t)hook_kernelbase_get_disk_free_space_w, 0}},
-    [API_KERNELBASE_GET_DISK_FREE_SPACE_A] = {"kernelbase.dll", {"GetDiskFreeSpaceA", (uintptr_t)hook_kernelbase_get_disk_free_space_a, 0}},
-    [API_KERNELBASE_IS_PROCESSOR_FEATURE_PRESENT] = {"kernelbase.dll", {"IsProcessorFeaturePresent", (uintptr_t)hook_kernelbase_is_processor_feature_present, 0}},
-    [API_NTDLL_NT_QUERY_INFORMATION_PROCESS] = {"ntdll.dll", {"NtQueryInformationProcess", (uintptr_t)hook_ntdll_nt_query_information_process, 0}},
-    [API_NTDLL_NT_QUERY_SYSTEM_INFORMATION] = {"ntdll.dll", {"NtQuerySystemInformation", (uintptr_t)hook_ntdll_nt_query_system_information, 0}},
-    [API_NTDLL_NT_QUERY_SYSTEM_INFORMATION_EX] = {"ntdll.dll", {"NtQuerySystemInformationEx", (uintptr_t)hook_ntdll_nt_query_system_information_ex, 0}},
-    [API_USER32_ENUM_DISPLAY_DEVICES_W] = {"user32.dll", {"EnumDisplayDevicesW", (uintptr_t)hook_user32_enum_display_devices_w, 0}},
-    [API_USER32_ENUM_DISPLAY_DEVICES_A] = {"user32.dll", {"EnumDisplayDevicesA", (uintptr_t)hook_user32_enum_display_devices_a, 0}},
-    [API_COMBASE_CO_CREATE_INSTANCE] = {"combase.dll", {"CoCreateInstance", (uintptr_t)hook_combase_co_create_instance, 0}},
-    [API_COMBASE_CO_CREATE_INSTANCE_EX] = {"combase.dll", {"CoCreateInstanceEx", (uintptr_t)hook_combase_co_create_instance_ex, 0}},
-    [API_DXGI_CREATE_DXGI_FACTORY] = {"dxgi.dll", {"CreateDXGIFactory", (uintptr_t)hook_dxgi_create_dxgi_factory, 0}},
-    [API_DXGI_CREATE_DXGI_FACTORY1] = {"dxgi.dll", {"CreateDXGIFactory1", (uintptr_t)hook_dxgi_create_dxgi_factory1, 0}},
-    [API_DXGI_CREATE_DXGI_FACTORY2] = {"dxgi.dll", {"CreateDXGIFactory2", (uintptr_t)hook_dxgi_create_dxgi_factory2, 0}},
+    [API_KERNEL32_GET_ACTIVE_PROCESSOR_COUNT] = {"kernel32.dll", {"GetActiveProcessorCount", NULL, (uintptr_t)hook_kernel32_get_active_processor_count, 0}},
+    [API_KERNELBASE_GET_ACTIVE_PROCESSOR_COUNT] = {"kernelbase.dll", {"GetActiveProcessorCount", NULL, (uintptr_t)hook_kernelbase_get_active_processor_count, 0}},
+    [API_KERNEL32_GET_MAXIMUM_PROCESSOR_COUNT] = {"kernel32.dll", {"GetMaximumProcessorCount", NULL, (uintptr_t)hook_kernel32_get_maximum_processor_count, 0}},
+    [API_KERNELBASE_GET_MAXIMUM_PROCESSOR_COUNT] = {"kernelbase.dll", {"GetMaximumProcessorCount", NULL, (uintptr_t)hook_kernelbase_get_maximum_processor_count, 0}},
+    [API_KERNEL32_GET_ACTIVE_PROCESSOR_GROUP_COUNT] = {"kernel32.dll", {"GetActiveProcessorGroupCount", NULL, (uintptr_t)hook_kernel32_get_active_processor_group_count, 0}},
+    [API_KERNELBASE_GET_ACTIVE_PROCESSOR_GROUP_COUNT] = {"kernelbase.dll", {"GetActiveProcessorGroupCount", NULL, (uintptr_t)hook_kernelbase_get_active_processor_group_count, 0}},
+    [API_KERNEL32_GET_MAXIMUM_PROCESSOR_GROUP_COUNT] = {"kernel32.dll", {"GetMaximumProcessorGroupCount", NULL, (uintptr_t)hook_kernel32_get_maximum_processor_group_count, 0}},
+    [API_KERNELBASE_GET_MAXIMUM_PROCESSOR_GROUP_COUNT] = {"kernelbase.dll", {"GetMaximumProcessorGroupCount", NULL, (uintptr_t)hook_kernelbase_get_maximum_processor_group_count, 0}},
+    [API_KERNEL32_GET_PROCESS_AFFINITY_MASK] = {"kernel32.dll", {"GetProcessAffinityMask", NULL, (uintptr_t)hook_kernel32_get_process_affinity_mask, 0}},
+    [API_KERNELBASE_GET_PROCESS_AFFINITY_MASK] = {"kernelbase.dll", {"GetProcessAffinityMask", NULL, (uintptr_t)hook_kernelbase_get_process_affinity_mask, 0}},
+    [API_KERNEL32_GET_SYSTEM_CPU_SET_INFORMATION] = {"kernel32.dll", {"GetSystemCpuSetInformation", NULL, (uintptr_t)hook_kernel32_get_system_cpu_set_information, 0}},
+    [API_KERNELBASE_GET_SYSTEM_CPU_SET_INFORMATION] = {"kernelbase.dll", {"GetSystemCpuSetInformation", NULL, (uintptr_t)hook_kernelbase_get_system_cpu_set_information, 0}},
+    [API_KERNEL32_GLOBAL_MEMORY_STATUS] = {"kernel32.dll", {"GlobalMemoryStatus", NULL, (uintptr_t)hook_kernel32_global_memory_status, 0}},
+    [API_KERNELBASE_GLOBAL_MEMORY_STATUS] = {"kernelbase.dll", {"GlobalMemoryStatus", NULL, (uintptr_t)hook_kernelbase_global_memory_status, 0}},
+    [API_SETUPAPI_SETUP_DI_GET_DEVICE_REGISTRY_PROPERTY_W] = {"setupapi.dll", {"SetupDiGetDeviceRegistryPropertyW", NULL, (uintptr_t)hook_setupapi_setup_di_get_device_registry_property_w, 0}},
+    [API_SETUPAPI_SETUP_DI_GET_DEVICE_REGISTRY_PROPERTY_A] = {"setupapi.dll", {"SetupDiGetDeviceRegistryPropertyA", NULL, (uintptr_t)hook_setupapi_setup_di_get_device_registry_property_a, 0}},
+    [API_SETUPAPI_SETUP_DI_GET_DEVICE_PROPERTY_W] = {"setupapi.dll", {"SetupDiGetDevicePropertyW", NULL, (uintptr_t)hook_setupapi_setup_di_get_device_property_w, 0}},
+    [API_SETUPAPI_SETUP_DI_GET_DEVICE_INSTANCE_ID_W] = {"setupapi.dll", {"SetupDiGetDeviceInstanceIdW", NULL, (uintptr_t)hook_setupapi_setup_di_get_device_instance_id_w, 0}},
+    [API_SETUPAPI_SETUP_DI_GET_DEVICE_INSTANCE_ID_A] = {"setupapi.dll", {"SetupDiGetDeviceInstanceIdA", NULL, (uintptr_t)hook_setupapi_setup_di_get_device_instance_id_a, 0}},
+    [API_ADVAPI32_REG_QUERY_VALUE_EX_W] = {"advapi32.dll", {"RegQueryValueExW", NULL, (uintptr_t)hook_advapi32_reg_query_value_ex_w, 0}},
+    [API_KERNELBASE_REG_QUERY_VALUE_EX_W] = {"kernelbase.dll", {"RegQueryValueExW", NULL, (uintptr_t)hook_kernelbase_reg_query_value_ex_w, 0}},
+    [API_ADVAPI32_REG_QUERY_VALUE_EX_A] = {"advapi32.dll", {"RegQueryValueExA", NULL, (uintptr_t)hook_advapi32_reg_query_value_ex_a, 0}},
+    [API_KERNELBASE_REG_QUERY_VALUE_EX_A] = {"kernelbase.dll", {"RegQueryValueExA", NULL, (uintptr_t)hook_kernelbase_reg_query_value_ex_a, 0}},
+    [API_ADVAPI32_REG_GET_VALUE_W] = {"advapi32.dll", {"RegGetValueW", NULL, (uintptr_t)hook_advapi32_reg_get_value_w, 0}},
+    [API_KERNELBASE_REG_GET_VALUE_W] = {"kernelbase.dll", {"RegGetValueW", NULL, (uintptr_t)hook_kernelbase_reg_get_value_w, 0}},
+    [API_ADVAPI32_REG_GET_VALUE_A] = {"advapi32.dll", {"RegGetValueA", NULL, (uintptr_t)hook_advapi32_reg_get_value_a, 0}},
+    [API_KERNELBASE_REG_GET_VALUE_A] = {"kernelbase.dll", {"RegGetValueA", NULL, (uintptr_t)hook_kernelbase_reg_get_value_a, 0}},
+    [API_ADVAPI32_REG_ENUM_VALUE_W] = {"advapi32.dll", {"RegEnumValueW", NULL, (uintptr_t)hook_advapi32_reg_enum_value_w, 0}},
+    [API_KERNELBASE_REG_ENUM_VALUE_W] = {"kernelbase.dll", {"RegEnumValueW", NULL, (uintptr_t)hook_kernelbase_reg_enum_value_w, 0}},
+    [API_ADVAPI32_REG_ENUM_VALUE_A] = {"advapi32.dll", {"RegEnumValueA", NULL, (uintptr_t)hook_advapi32_reg_enum_value_a, 0}},
+    [API_KERNELBASE_REG_ENUM_VALUE_A] = {"kernelbase.dll", {"RegEnumValueA", NULL, (uintptr_t)hook_kernelbase_reg_enum_value_a, 0}},
+    [API_NTDLL_NT_QUERY_VALUE_KEY] = {"ntdll.dll", {"NtQueryValueKey", NULL, (uintptr_t)hook_ntdll_nt_query_value_key, 0}},
+    [API_KERNEL32_DEVICE_IO_CONTROL] = {"kernel32.dll", {"DeviceIoControl", NULL, (uintptr_t)hook_kernel32_device_io_control, 0}},
+    [API_KERNELBASE_DEVICE_IO_CONTROL] = {"kernelbase.dll", {"DeviceIoControl", NULL, (uintptr_t)hook_kernelbase_device_io_control, 0}},
+    [API_NTDLL_NT_DEVICE_IO_CONTROL_FILE] = {"ntdll.dll", {"NtDeviceIoControlFile", NULL, (uintptr_t)hook_ntdll_nt_device_io_control_file, 0}},
+    [API_NTDLL_NT_QUERY_VOLUME_INFORMATION_FILE] = {"ntdll.dll", {"NtQueryVolumeInformationFile", NULL, (uintptr_t)hook_ntdll_nt_query_volume_information_file, 0}},
+    [API_KERNEL32_VIRTUAL_ALLOC] = {"kernel32.dll", {"VirtualAlloc", NULL, (uintptr_t)hook_kernel32_virtual_alloc, 0}},
+    [API_KERNEL32_VIRTUAL_ALLOC_EX] = {"kernel32.dll", {"VirtualAllocEx", NULL, (uintptr_t)hook_kernel32_virtual_alloc_ex, 0}},
+    [API_KERNEL32_VIRTUAL_ALLOC_EX_NUMA] = {"kernel32.dll", {"VirtualAllocExNuma", NULL, (uintptr_t)hook_kernel32_virtual_alloc_ex_numa, 0}},
+    [API_KERNEL32_VIRTUAL_PROTECT] = {"kernel32.dll", {"VirtualProtect", NULL, (uintptr_t)hook_kernel32_virtual_protect, 0}},
+    [API_KERNEL32_VIRTUAL_PROTECT_EX] = {"kernel32.dll", {"VirtualProtectEx", NULL, (uintptr_t)hook_kernel32_virtual_protect_ex, 0}},
+    [API_KERNEL32_VIRTUAL_FREE] = {"kernel32.dll", {"VirtualFree", NULL, (uintptr_t)hook_kernel32_virtual_free, 0}},
+    [API_KERNEL32_VIRTUAL_FREE_EX] = {"kernel32.dll", {"VirtualFreeEx", NULL, (uintptr_t)hook_kernel32_virtual_free_ex, 0}},
+    [API_KERNEL32_VIRTUAL_QUERY] = {"kernel32.dll", {"VirtualQuery", NULL, (uintptr_t)hook_kernel32_virtual_query, 0}},
+    [API_KERNEL32_VIRTUAL_QUERY_EX] = {"kernel32.dll", {"VirtualQueryEx", NULL, (uintptr_t)hook_kernel32_virtual_query_ex, 0}},
+    [API_KERNELBASE_VIRTUAL_ALLOC] = {"kernelbase.dll", {"VirtualAlloc", NULL, (uintptr_t)hook_kernelbase_virtual_alloc, 0}},
+    [API_KERNELBASE_VIRTUAL_ALLOC_EX] = {"kernelbase.dll", {"VirtualAllocEx", NULL, (uintptr_t)hook_kernelbase_virtual_alloc_ex, 0}},
+    [API_KERNELBASE_VIRTUAL_ALLOC_EX_NUMA] = {"kernelbase.dll", {"VirtualAllocExNuma", NULL, (uintptr_t)hook_kernelbase_virtual_alloc_ex_numa, 0}},
+    [API_KERNELBASE_VIRTUAL_PROTECT] = {"kernelbase.dll", {"VirtualProtect", NULL, (uintptr_t)hook_kernelbase_virtual_protect, 0}},
+    [API_KERNELBASE_VIRTUAL_PROTECT_EX] = {"kernelbase.dll", {"VirtualProtectEx", NULL, (uintptr_t)hook_kernelbase_virtual_protect_ex, 0}},
+    [API_KERNELBASE_VIRTUAL_FREE] = {"kernelbase.dll", {"VirtualFree", NULL, (uintptr_t)hook_kernelbase_virtual_free, 0}},
+    [API_KERNELBASE_VIRTUAL_FREE_EX] = {"kernelbase.dll", {"VirtualFreeEx", NULL, (uintptr_t)hook_kernelbase_virtual_free_ex, 0}},
+    [API_KERNELBASE_VIRTUAL_QUERY] = {"kernelbase.dll", {"VirtualQuery", NULL, (uintptr_t)hook_kernelbase_virtual_query, 0}},
+    [API_KERNELBASE_VIRTUAL_QUERY_EX] = {"kernelbase.dll", {"VirtualQueryEx", NULL, (uintptr_t)hook_kernelbase_virtual_query_ex, 0}},
+    [API_KERNELBASE_VIRTUAL_ALLOC2] = {"kernelbase.dll", {"VirtualAlloc2", NULL, (uintptr_t)hook_kernelbase_virtual_alloc2, 0}},
+    [API_KERNELBASE_VIRTUAL_ALLOC_FROM_APP] = {"kernelbase.dll", {"VirtualAllocFromApp", NULL, (uintptr_t)hook_kernelbase_virtual_alloc_from_app, 0}},
+    [API_KERNELBASE_VIRTUAL_ALLOC2_FROM_APP] = {"kernelbase.dll", {"VirtualAlloc2FromApp", NULL, (uintptr_t)hook_kernelbase_virtual_alloc2_from_app, 0}},
+    [API_KERNELBASE_VIRTUAL_PROTECT_FROM_APP] = {"kernelbase.dll", {"VirtualProtectFromApp", NULL, (uintptr_t)hook_kernelbase_virtual_protect_from_app, 0}},
+    [API_NTDLL_NT_ALLOCATE_VIRTUAL_MEMORY] = {"ntdll.dll", {"NtAllocateVirtualMemory", NULL, (uintptr_t)hook_ntdll_nt_allocate_virtual_memory, 0}},
+    [API_NTDLL_NT_ALLOCATE_VIRTUAL_MEMORY_EX] = {"ntdll.dll", {"NtAllocateVirtualMemoryEx", NULL, (uintptr_t)hook_ntdll_nt_allocate_virtual_memory_ex, 0}},
+    [API_NTDLL_NT_PROTECT_VIRTUAL_MEMORY] = {"ntdll.dll", {"NtProtectVirtualMemory", NULL, (uintptr_t)hook_ntdll_nt_protect_virtual_memory, 0}},
+    [API_NTDLL_NT_FREE_VIRTUAL_MEMORY] = {"ntdll.dll", {"NtFreeVirtualMemory", NULL, (uintptr_t)hook_ntdll_nt_free_virtual_memory, 0}},
+    [API_NTDLL_NT_QUERY_VIRTUAL_MEMORY] = {"ntdll.dll", {"NtQueryVirtualMemory", NULL, (uintptr_t)hook_ntdll_nt_query_virtual_memory, 0}},
+    [API_KERNEL32_MAP_VIEW_OF_FILE] = {"kernel32.dll", {"MapViewOfFile", NULL, (uintptr_t)hook_kernel32_map_view_of_file, 0}},
+    [API_KERNEL32_MAP_VIEW_OF_FILE_EX] = {"kernel32.dll", {"MapViewOfFileEx", NULL, (uintptr_t)hook_kernel32_map_view_of_file_ex, 0}},
+    [API_KERNEL32_MAP_VIEW_OF_FILE_EX_NUMA] = {"kernel32.dll", {"MapViewOfFileExNuma", NULL, (uintptr_t)hook_kernel32_map_view_of_file_ex_numa, 0}},
+    [API_KERNEL32_UNMAP_VIEW_OF_FILE] = {"kernel32.dll", {"UnmapViewOfFile", NULL, (uintptr_t)hook_kernel32_unmap_view_of_file, 0}},
+    [API_KERNELBASE_MAP_VIEW_OF_FILE] = {"kernelbase.dll", {"MapViewOfFile", NULL, (uintptr_t)hook_kernelbase_map_view_of_file, 0}},
+    [API_KERNELBASE_MAP_VIEW_OF_FILE_EX] = {"kernelbase.dll", {"MapViewOfFileEx", NULL, (uintptr_t)hook_kernelbase_map_view_of_file_ex, 0}},
+    [API_KERNELBASE_MAP_VIEW_OF_FILE_EX_NUMA] = {"kernelbase.dll", {"MapViewOfFileExNuma", NULL, (uintptr_t)hook_kernelbase_map_view_of_file_ex_numa, 0}},
+    [API_KERNELBASE_UNMAP_VIEW_OF_FILE] = {"kernelbase.dll", {"UnmapViewOfFile", NULL, (uintptr_t)hook_kernelbase_unmap_view_of_file, 0}},
+    [API_KERNELBASE_MAP_VIEW_OF_FILE3] = {"kernelbase.dll", {"MapViewOfFile3", NULL, (uintptr_t)hook_kernelbase_map_view_of_file3, 0}},
+    [API_KERNELBASE_MAP_VIEW_OF_FILE3_FROM_APP] = {"kernelbase.dll", {"MapViewOfFile3FromApp", NULL, (uintptr_t)hook_kernelbase_map_view_of_file3_from_app, 0}},
+    [API_KERNELBASE_MAP_VIEW_OF_FILE_FROM_APP] = {"kernelbase.dll", {"MapViewOfFileFromApp", NULL, (uintptr_t)hook_kernelbase_map_view_of_file_from_app, 0}},
+    [API_KERNELBASE_MAP_VIEW_OF_FILE_NUMA2] = {"kernelbase.dll", {"MapViewOfFileNuma2", NULL, (uintptr_t)hook_kernelbase_map_view_of_file_numa2, 0}},
+    [API_KERNELBASE_UNMAP_VIEW_OF_FILE2] = {"kernelbase.dll", {"UnmapViewOfFile2", NULL, (uintptr_t)hook_kernelbase_unmap_view_of_file2, 0}},
+    [API_KERNELBASE_UNMAP_VIEW_OF_FILE_EX] = {"kernelbase.dll", {"UnmapViewOfFileEx", NULL, (uintptr_t)hook_kernelbase_unmap_view_of_file_ex, 0}},
+    [API_NTDLL_NT_MAP_VIEW_OF_SECTION] = {"ntdll.dll", {"NtMapViewOfSection", NULL, (uintptr_t)hook_ntdll_nt_map_view_of_section, 0}},
+    [API_NTDLL_NT_MAP_VIEW_OF_SECTION_EX] = {"ntdll.dll", {"NtMapViewOfSectionEx", NULL, (uintptr_t)hook_ntdll_nt_map_view_of_section_ex, 0}},
+    [API_NTDLL_NT_UNMAP_VIEW_OF_SECTION] = {"ntdll.dll", {"NtUnmapViewOfSection", NULL, (uintptr_t)hook_ntdll_nt_unmap_view_of_section, 0}},
+    [API_NTDLL_NT_UNMAP_VIEW_OF_SECTION_EX] = {"ntdll.dll", {"NtUnmapViewOfSectionEx", NULL, (uintptr_t)hook_ntdll_nt_unmap_view_of_section_ex, 0}},
+    [API_NTDLL_RTL_ADD_VEH] = {"ntdll.dll", {"RtlAddVectoredExceptionHandler", NULL, (uintptr_t)hook_ntdll_rtl_add_veh, 0}},
+    [API_KERNEL32_CREATE_THREAD] = {"kernel32.dll", {"CreateThread", NULL, (uintptr_t)hook_kernel32_create_thread, 0}},
+    [API_KERNEL32_CREATE_REMOTE_THREAD] = {"kernel32.dll", {"CreateRemoteThread", NULL, (uintptr_t)hook_kernel32_create_remote_thread, 0}},
+    [API_KERNEL32_CREATE_REMOTE_THREAD_EX] = {"kernel32.dll", {"CreateRemoteThreadEx", NULL, (uintptr_t)hook_kernel32_create_remote_thread_ex, 0}},
+    [API_KERNELBASE_CREATE_THREAD] = {"kernelbase.dll", {"CreateThread", NULL, (uintptr_t)hook_kernelbase_create_thread, 0}},
+    [API_KERNELBASE_CREATE_REMOTE_THREAD] = {"kernelbase.dll", {"CreateRemoteThread", NULL, (uintptr_t)hook_kernelbase_create_remote_thread, 0}},
+    [API_KERNELBASE_CREATE_REMOTE_THREAD_EX] = {"kernelbase.dll", {"CreateRemoteThreadEx", NULL, (uintptr_t)hook_kernelbase_create_remote_thread_ex, 0}},
+    [API_NTDLL_NT_CREATE_THREAD_EX] = {"ntdll.dll", {"NtCreateThreadEx", NULL, (uintptr_t)hook_ntdll_nt_create_thread_ex, 0}},
+    [API_UCRTBASE_BEGINTHREADEX] = {"ucrtbase.dll", {"_beginthreadex", NULL, (uintptr_t)hook_ucrtbase_beginthreadex, 0}},
+    [API_MSVCRT_BEGINTHREADEX] = {"msvcrt.dll", {"_beginthreadex", NULL, (uintptr_t)hook_msvcrt_beginthreadex, 0}},
+    [API_KERNEL32_SUSPEND_THREAD] = {"kernel32.dll", {"SuspendThread", NULL, (uintptr_t)hook_kernel32_suspend_thread, 0}},
+    [API_KERNEL32_RESUME_THREAD] = {"kernel32.dll", {"ResumeThread", NULL, (uintptr_t)hook_kernel32_resume_thread, 0}},
+    [API_KERNEL32_GET_THREAD_CONTEXT] = {"kernel32.dll", {"GetThreadContext", NULL, (uintptr_t)hook_kernel32_get_thread_context, 0}},
+    [API_KERNEL32_SET_THREAD_CONTEXT] = {"kernel32.dll", {"SetThreadContext", NULL, (uintptr_t)hook_kernel32_set_thread_context, 0}},
+    [API_KERNELBASE_SUSPEND_THREAD] = {"kernelbase.dll", {"SuspendThread", NULL, (uintptr_t)hook_kernelbase_suspend_thread, 0}},
+    [API_KERNELBASE_RESUME_THREAD] = {"kernelbase.dll", {"ResumeThread", NULL, (uintptr_t)hook_kernelbase_resume_thread, 0}},
+    [API_KERNELBASE_GET_THREAD_CONTEXT] = {"kernelbase.dll", {"GetThreadContext", NULL, (uintptr_t)hook_kernelbase_get_thread_context, 0}},
+    [API_KERNELBASE_SET_THREAD_CONTEXT] = {"kernelbase.dll", {"SetThreadContext", NULL, (uintptr_t)hook_kernelbase_set_thread_context, 0}},
+    [API_NTDLL_NT_SUSPEND_THREAD] = {"ntdll.dll", {"NtSuspendThread", NULL, (uintptr_t)hook_ntdll_nt_suspend_thread, 0}},
+    [API_NTDLL_NT_RESUME_THREAD] = {"ntdll.dll", {"NtResumeThread", NULL, (uintptr_t)hook_ntdll_nt_resume_thread, 0}},
+    [API_NTDLL_NT_GET_CONTEXT_THREAD] = {"ntdll.dll", {"NtGetContextThread", NULL, (uintptr_t)hook_ntdll_nt_get_context_thread, 0}},
+    [API_NTDLL_NT_SET_CONTEXT_THREAD] = {"ntdll.dll", {"NtSetContextThread", NULL, (uintptr_t)hook_ntdll_nt_set_context_thread, 0}},
+    [API_KERNEL32_GET_MODULE_FILE_NAME_A] = {"kernel32.dll", {"GetModuleFileNameA", NULL, (uintptr_t)hook_kernel32_get_module_file_name_a, 0}},
+    [API_KERNEL32_GET_MODULE_FILE_NAME_W] = {"kernel32.dll", {"GetModuleFileNameW", NULL, (uintptr_t)hook_kernel32_get_module_file_name_w, 0}},
+    [API_KERNEL32_K32_GET_MODULE_FILE_NAME_EX_A] = {"kernel32.dll", {"K32GetModuleFileNameExA", NULL, (uintptr_t)hook_kernel32_k32_get_module_file_name_ex_a, 0}},
+    [API_KERNEL32_K32_GET_MODULE_FILE_NAME_EX_W] = {"kernel32.dll", {"K32GetModuleFileNameExW", NULL, (uintptr_t)hook_kernel32_k32_get_module_file_name_ex_w, 0}},
+    [API_KERNELBASE_GET_MODULE_FILE_NAME_A] = {"kernelbase.dll", {"GetModuleFileNameA", NULL, (uintptr_t)hook_kernelbase_get_module_file_name_a, 0}},
+    [API_KERNELBASE_GET_MODULE_FILE_NAME_W] = {"kernelbase.dll", {"GetModuleFileNameW", NULL, (uintptr_t)hook_kernelbase_get_module_file_name_w, 0}},
+    [API_KERNELBASE_K32_GET_MODULE_FILE_NAME_EX_A] = {"kernelbase.dll", {"K32GetModuleFileNameExA", NULL, (uintptr_t)hook_kernelbase_k32_get_module_file_name_ex_a, 0}},
+    [API_KERNELBASE_K32_GET_MODULE_FILE_NAME_EX_W] = {"kernelbase.dll", {"K32GetModuleFileNameExW", NULL, (uintptr_t)hook_kernelbase_k32_get_module_file_name_ex_w, 0}},
+    [API_PSAPI_GET_MODULE_FILE_NAME_EX_A] = {"psapi.dll", {"GetModuleFileNameExA", NULL, (uintptr_t)hook_psapi_get_module_file_name_ex_a, 0}},
+    [API_PSAPI_GET_MODULE_FILE_NAME_EX_W] = {"psapi.dll", {"GetModuleFileNameExW", NULL, (uintptr_t)hook_psapi_get_module_file_name_ex_w, 0}},
+    [API_KERNEL32_SLEEP] = {"kernel32.dll", {"Sleep", NULL, (uintptr_t)hook_kernel32_sleep, 0}},
+    [API_KERNEL32_SLEEP_EX] = {"kernel32.dll", {"SleepEx", NULL, (uintptr_t)hook_kernel32_sleep_ex, 0}},
+    [API_KERNEL32_GET_TICK_COUNT] = {"kernel32.dll", {"GetTickCount", NULL, (uintptr_t)hook_kernel32_get_tick_count, 0}},
+    [API_KERNEL32_GET_TICK_COUNT64] = {"kernel32.dll", {"GetTickCount64", NULL, (uintptr_t)hook_kernel32_get_tick_count64, 0}},
+    [API_KERNEL32_QUERY_PERFORMANCE_COUNTER] = {"kernel32.dll", {"QueryPerformanceCounter", NULL, (uintptr_t)hook_kernel32_query_performance_counter, 0}},
+    [API_KERNEL32_GET_SYSTEM_TIME_AS_FILE_TIME] = {"kernel32.dll", {"GetSystemTimeAsFileTime", NULL, (uintptr_t)hook_kernel32_get_system_time_as_file_time, 0}},
+    [API_KERNEL32_GET_SYSTEM_TIME_PRECISE_AS_FILE_TIME] = {"kernel32.dll", {"GetSystemTimePreciseAsFileTime", NULL, (uintptr_t)hook_kernel32_get_system_time_precise_as_file_time, 0}},
+    [API_KERNEL32_GET_SYSTEM_TIME] = {"kernel32.dll", {"GetSystemTime", NULL, (uintptr_t)hook_kernel32_get_system_time, 0}},
+    [API_KERNEL32_GET_LOCAL_TIME] = {"kernel32.dll", {"GetLocalTime", NULL, (uintptr_t)hook_kernel32_get_local_time, 0}},
+    [API_KERNEL32_TIME_GET_TIME] = {"kernel32.dll", {"timeGetTime", NULL, (uintptr_t)hook_kernel32_time_get_time, 0}},
+    [API_KERNELBASE_SLEEP] = {"kernelbase.dll", {"Sleep", NULL, (uintptr_t)hook_kernelbase_sleep, 0}},
+    [API_KERNELBASE_SLEEP_EX] = {"kernelbase.dll", {"SleepEx", NULL, (uintptr_t)hook_kernelbase_sleep_ex, 0}},
+    [API_KERNELBASE_GET_TICK_COUNT] = {"kernelbase.dll", {"GetTickCount", NULL, (uintptr_t)hook_kernelbase_get_tick_count, 0}},
+    [API_KERNELBASE_GET_TICK_COUNT64] = {"kernelbase.dll", {"GetTickCount64", NULL, (uintptr_t)hook_kernelbase_get_tick_count64, 0}},
+    [API_KERNELBASE_GET_SYSTEM_TIME_AS_FILE_TIME] = {"kernelbase.dll", {"GetSystemTimeAsFileTime", NULL, (uintptr_t)hook_kernelbase_get_system_time_as_file_time, 0}},
+    [API_KERNELBASE_GET_SYSTEM_TIME_PRECISE_AS_FILE_TIME] = {"kernelbase.dll", {"GetSystemTimePreciseAsFileTime", NULL, (uintptr_t)hook_kernelbase_get_system_time_precise_as_file_time, 0}},
+    [API_KERNELBASE_GET_SYSTEM_TIME] = {"kernelbase.dll", {"GetSystemTime", NULL, (uintptr_t)hook_kernelbase_get_system_time, 0}},
+    [API_KERNELBASE_GET_LOCAL_TIME] = {"kernelbase.dll", {"GetLocalTime", NULL, (uintptr_t)hook_kernelbase_get_local_time, 0}},
+    [API_KERNELBASE__TIME64] = {"kernelbase.dll", {"_time64", NULL, (uintptr_t)hook_kernelbase__time64, 0}},
+    [API_KERNELBASE_TIME] = {"kernelbase.dll", {"time", NULL, (uintptr_t)hook_kernelbase_time, 0}},
+    [API_NTDLL_NT_DELAY_EXECUTION] = {"ntdll.dll", {"NtDelayExecution", NULL, (uintptr_t)hook_ntdll_nt_delay_execution, 0}},
+    [API_NTDLL_NT_QUERY_SYSTEM_TIME] = {"ntdll.dll", {"NtQuerySystemTime", NULL, (uintptr_t)hook_ntdll_nt_query_system_time, 0}},
+    [API_NTDLL_NT_QUERY_PERFORMANCE_COUNTER] = {"ntdll.dll", {"NtQueryPerformanceCounter", NULL, (uintptr_t)hook_ntdll_nt_query_performance_counter, 0}},
+    [API_NTDLL_RTL_QUERY_PERFORMANCE_COUNTER] = {"ntdll.dll", {"RtlQueryPerformanceCounter", NULL, (uintptr_t)hook_ntdll_rtl_query_performance_counter, 0}},
+    [API_WINMM_TIME_GET_TIME] = {"winmm.dll", {"timeGetTime", NULL, (uintptr_t)hook_winmm_time_get_time, 0}},
+    [API_UCRTBASE__TIME32] = {"ucrtbase.dll", {"_time32", NULL, (uintptr_t)hook_ucrtbase__time32, 0}},
+    [API_UCRTBASE__TIME64] = {"ucrtbase.dll", {"_time64", NULL, (uintptr_t)hook_ucrtbase__time64, 0}},
+    [API_UCRTBASE_CLOCK] = {"ucrtbase.dll", {"clock", NULL, (uintptr_t)hook_ucrtbase_clock, 0}},
+    [API_MSVCRT__TIME32] = {"msvcrt.dll", {"_time32", NULL, (uintptr_t)hook_msvcrt__time32, 0}},
+    [API_MSVCRT__TIME64] = {"msvcrt.dll", {"_time64", NULL, (uintptr_t)hook_msvcrt__time64, 0}},
+    [API_MSVCRT_CLOCK] = {"msvcrt.dll", {"clock", NULL, (uintptr_t)hook_msvcrt_clock, 0}},
+    [API_MSVCRT_TIME] = {"msvcrt.dll", {"time", NULL, (uintptr_t)hook_msvcrt_time, 0}},
+    [API_KERNEL32_IS_DEBUGGER_PRESENT] = {"kernel32.dll", {"IsDebuggerPresent", NULL, (uintptr_t)hook_kernel32_is_debugger_present, 0}},
+    [API_KERNEL32_CHECK_REMOTE_DEBUGGER_PRESENT] = {"kernel32.dll", {"CheckRemoteDebuggerPresent", NULL, (uintptr_t)hook_kernel32_check_remote_debugger_present, 0}},
+    [API_KERNEL32_GET_SYSTEM_INFO] = {"kernel32.dll", {"GetSystemInfo", NULL, (uintptr_t)hook_kernel32_get_system_info, 0}},
+    [API_KERNEL32_GET_NATIVE_SYSTEM_INFO] = {"kernel32.dll", {"GetNativeSystemInfo", NULL, (uintptr_t)hook_kernel32_get_native_system_info, 0}},
+    [API_KERNEL32_GLOBAL_MEMORY_STATUS_EX] = {"kernel32.dll", {"GlobalMemoryStatusEx", NULL, (uintptr_t)hook_kernel32_global_memory_status_ex, 0}},
+    [API_KERNEL32_GET_PHYSICALLY_INSTALLED_SYSTEM_MEMORY] = {"kernel32.dll", {"GetPhysicallyInstalledSystemMemory", NULL, (uintptr_t)hook_kernel32_get_physically_installed_system_memory, 0}},
+    [API_KERNEL32_GET_LOGICAL_PROCESSOR_INFORMATION] = {"kernel32.dll", {"GetLogicalProcessorInformation", NULL, (uintptr_t)hook_kernel32_get_logical_processor_information, 0}},
+    [API_KERNEL32_GET_DISK_FREE_SPACE_EX_W] = {"kernel32.dll", {"GetDiskFreeSpaceExW", NULL, (uintptr_t)hook_kernel32_get_disk_free_space_ex_w, 0}},
+    [API_KERNEL32_GET_DISK_FREE_SPACE_EX_A] = {"kernel32.dll", {"GetDiskFreeSpaceExA", NULL, (uintptr_t)hook_kernel32_get_disk_free_space_ex_a, 0}},
+    [API_KERNEL32_GET_DISK_FREE_SPACE_W] = {"kernel32.dll", {"GetDiskFreeSpaceW", NULL, (uintptr_t)hook_kernel32_get_disk_free_space_w, 0}},
+    [API_KERNEL32_GET_DISK_FREE_SPACE_A] = {"kernel32.dll", {"GetDiskFreeSpaceA", NULL, (uintptr_t)hook_kernel32_get_disk_free_space_a, 0}},
+    [API_KERNEL32_IS_PROCESSOR_FEATURE_PRESENT] = {"kernel32.dll", {"IsProcessorFeaturePresent", NULL, (uintptr_t)hook_kernel32_is_processor_feature_present, 0}},
+    [API_KERNELBASE_IS_DEBUGGER_PRESENT] = {"kernelbase.dll", {"IsDebuggerPresent", NULL, (uintptr_t)hook_kernelbase_is_debugger_present, 0}},
+    [API_KERNELBASE_CHECK_REMOTE_DEBUGGER_PRESENT] = {"kernelbase.dll", {"CheckRemoteDebuggerPresent", NULL, (uintptr_t)hook_kernelbase_check_remote_debugger_present, 0}},
+    [API_KERNELBASE_GET_SYSTEM_INFO] = {"kernelbase.dll", {"GetSystemInfo", NULL, (uintptr_t)hook_kernelbase_get_system_info, 0}},
+    [API_KERNELBASE_GET_NATIVE_SYSTEM_INFO] = {"kernelbase.dll", {"GetNativeSystemInfo", NULL, (uintptr_t)hook_kernelbase_get_native_system_info, 0}},
+    [API_KERNELBASE_GLOBAL_MEMORY_STATUS_EX] = {"kernelbase.dll", {"GlobalMemoryStatusEx", NULL, (uintptr_t)hook_kernelbase_global_memory_status_ex, 0}},
+    [API_KERNELBASE_GET_PHYSICALLY_INSTALLED_SYSTEM_MEMORY] = {"kernelbase.dll", {"GetPhysicallyInstalledSystemMemory", NULL, (uintptr_t)hook_kernelbase_get_physically_installed_system_memory, 0}},
+    [API_KERNELBASE_GET_LOGICAL_PROCESSOR_INFORMATION] = {"kernelbase.dll", {"GetLogicalProcessorInformation", NULL, (uintptr_t)hook_kernelbase_get_logical_processor_information, 0}},
+    [API_KERNELBASE_GET_LOGICAL_PROCESSOR_INFORMATION_EX] = {"kernelbase.dll", {"GetLogicalProcessorInformationEx", NULL, (uintptr_t)hook_kernelbase_get_logical_processor_information_ex, 0}},
+    [API_KERNELBASE_GET_DISK_FREE_SPACE_EX_W] = {"kernelbase.dll", {"GetDiskFreeSpaceExW", NULL, (uintptr_t)hook_kernelbase_get_disk_free_space_ex_w, 0}},
+    [API_KERNELBASE_GET_DISK_FREE_SPACE_EX_A] = {"kernelbase.dll", {"GetDiskFreeSpaceExA", NULL, (uintptr_t)hook_kernelbase_get_disk_free_space_ex_a, 0}},
+    [API_KERNELBASE_GET_DISK_FREE_SPACE_W] = {"kernelbase.dll", {"GetDiskFreeSpaceW", NULL, (uintptr_t)hook_kernelbase_get_disk_free_space_w, 0}},
+    [API_KERNELBASE_GET_DISK_FREE_SPACE_A] = {"kernelbase.dll", {"GetDiskFreeSpaceA", NULL, (uintptr_t)hook_kernelbase_get_disk_free_space_a, 0}},
+    [API_KERNELBASE_IS_PROCESSOR_FEATURE_PRESENT] = {"kernelbase.dll", {"IsProcessorFeaturePresent", NULL, (uintptr_t)hook_kernelbase_is_processor_feature_present, 0}},
+    [API_NTDLL_NT_QUERY_INFORMATION_PROCESS] = {"ntdll.dll", {"NtQueryInformationProcess", NULL, (uintptr_t)hook_ntdll_nt_query_information_process, 0}},
+    [API_NTDLL_NT_QUERY_SYSTEM_INFORMATION] = {"ntdll.dll", {"NtQuerySystemInformation", NULL, (uintptr_t)hook_ntdll_nt_query_system_information, 0}},
+    [API_NTDLL_NT_QUERY_SYSTEM_INFORMATION_EX] = {"ntdll.dll", {"NtQuerySystemInformationEx", NULL, (uintptr_t)hook_ntdll_nt_query_system_information_ex, 0}},
+    [API_USER32_ENUM_DISPLAY_DEVICES_W] = {"user32.dll", {"EnumDisplayDevicesW", NULL, (uintptr_t)hook_user32_enum_display_devices_w, 0}},
+    [API_USER32_ENUM_DISPLAY_DEVICES_A] = {"user32.dll", {"EnumDisplayDevicesA", NULL, (uintptr_t)hook_user32_enum_display_devices_a, 0}},
 };
 
-/* ---------------------------------------------------------------- 静态方法登记与直接匹配（docs/api.md#方法绑定与地址查询） */
+/* ---------------------------------------------------------------- 模块范围与符号索引（docs/api.md#注册与填表） */
 
-/* 静态方法数组由所属模块拥有；初始化登记，匹配与卸载通知借用至进程结束。 */
-static struct { api_binding_t *methods; size_t count; } api_method_sets[4]; /* WMI、DXGI、WoW64 memory、WoW64 handlers。 */
+/* 固定方法的代码位置用于模块重载；对象实例不参与登记。 */
+typedef struct api_method_location {
+    UNICODE_STRING module;
+    DWORD rva;
+} api_method_location_t;
+static struct {
+    api_binding_t *methods;
+    api_method_location_t *locations;
+    size_t count;
+    bool code64;
+} api_method_sets[4];
 static size_t api_method_set_count;
 
-/* 初始化登记，仅借用数组，不复制绑定或建立第二份地址索引。 */
-void api_register_methods(api_binding_t *methods, size_t count)
-{
-    api_method_sets[api_method_set_count].methods = methods;
-    api_method_sets[api_method_set_count].count = count;
-    api_method_set_count++;
-}
-
-typedef struct api_method_alias {
+/* 记录和名称进程期稳定；next 只用于所属模块的取得链或卸载后的空记录池。 */
+typedef struct api_owned_binding {
     api_binding_t binding;
-    struct api_method_alias *next; /* 发布后不变；存储进程期有效。 */
-} api_method_alias_t;
-static _Atomic(api_method_alias_t *) api_method_aliases;
+    struct api_owned_binding *next;
+    char name[];
+} api_owned_binding_t;
+typedef struct api_module {
+    gaddr_t base;
+    size_t size;
+    api_binding_t **symbols;
+    size_t count;
+    api_owned_binding_t *owned;
+} api_module_t;
 
-/* 只串行化方法元数据写者；锁内没有系统调用、分配或 guest 访问。 */
-static atomic_flag api_method_write_lock = ATOMIC_FLAG_INIT;
-static void method_write_acquire(void)
-{
-    while (atomic_flag_test_and_set_explicit(&api_method_write_lock, memory_order_acquire))
-        YieldProcessor();
-}
-static void method_write_release(void)
-{
-    atomic_flag_clear_explicit(&api_method_write_lock, memory_order_release);
-}
+/* 叶锁只保护索引和空记录池；映像读取、分配、释放及系统调用均在锁外。 */
+static SRWLOCK api_index_lock = SRWLOCK_INIT;
+static api_module_t **api_modules;
+static size_t api_module_count, api_module_capacity;
+static api_owned_binding_t *api_unused_bindings;
 
-void api_bind_method(api_binding_t *method, gaddr_t target)
+static size_t module_position(gaddr_t base)
 {
-    api_method_alias_t *created = NULL;
-    for (;;) {
-        method_write_acquire();
-        gaddr_t bound = atomic_load_explicit(&method->target, memory_order_relaxed);
-        api_method_alias_t *head = atomic_load_explicit(&api_method_aliases, memory_order_relaxed);
-        api_method_alias_t *available = NULL;
-        bool found = bound == target;
-        for (api_method_alias_t *item = head; item != NULL; item = item->next) {
-            if (item->binding.hook != method->hook || item->binding.name != method->name)
-                continue;
-            gaddr_t address = atomic_load_explicit(&item->binding.target, memory_order_relaxed);
-            found |= address == target;
-            if (address == 0)
-                available = item;
-        }
-        if (!found && bound == 0) {
-            atomic_store_explicit(&method->target, target, memory_order_release);
-            found = true;
-        }
-        if (!found && available != NULL) {
-            atomic_store_explicit(&available->binding.target, target, memory_order_release);
-            found = true;
-        }
-        if (found) {
-            method_write_release();
-            if (created != NULL)
-                common_free(created);
-            return;
-        }
-        if (created != NULL) {
-            created->next = head;
-            atomic_store_explicit(&api_method_aliases, created, memory_order_release);
-            method_write_release();
-            return;
-        }
-        method_write_release();
-        created = common_alloc(sizeof(*created));
-        created->binding = (api_binding_t){method->name, method->hook, target};
+    size_t low = 0, high = api_module_count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (api_modules[middle]->base < base)
+            low = middle + 1;
+        else
+            high = middle;
     }
+    return low;
+}
+
+/* 调用方持索引锁；返回值只在该次持锁期间有效。 */
+static api_module_t *module_find(gaddr_t address)
+{
+    size_t low = 0, high = api_module_count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (api_modules[middle]->base <= address)
+            low = middle + 1;
+        else
+            high = middle;
+    }
+    if (low == 0)
+        return NULL;
+    api_module_t *module = api_modules[low - 1];
+    return address - module->base < module->size ? module : NULL;
+}
+
+static gaddr_t binding_target(const api_binding_t *binding)
+{
+    return atomic_load_explicit(&binding->target, memory_order_acquire);
+}
+
+/* 同址查询维持原内置导出、方法模板登记顺序；普通导出在最后。 */
+static size_t binding_priority(const api_binding_t *binding)
+{
+    for (size_t i = 0; i < API_EXPORT_COUNT; i++)
+        if (binding == &api_exports[i].binding)
+            return i;
+    size_t priority = API_EXPORT_COUNT;
+    for (size_t s = 0; s < api_method_set_count; s++) {
+        for (size_t i = 0; i < api_method_sets[s].count; i++)
+            if (binding == &api_method_sets[s].methods[i])
+                return priority + i;
+        priority += api_method_sets[s].count;
+    }
+    return SIZE_MAX;
+}
+
+static int symbol_compare(const void *left, const void *right)
+{
+    const api_binding_t *a = *(api_binding_t *const *)left;
+    const api_binding_t *b = *(api_binding_t *const *)right;
+    gaddr_t x = binding_target(a), y = binding_target(b);
+    if (x != y)
+        return x < y ? -1 : 1;
+    size_t p = binding_priority(a), q = binding_priority(b);
+    return p < q ? -1 : p != q;
+}
+
+static size_t symbol_position(const api_module_t *module, gaddr_t target)
+{
+    size_t low = 0, high = module->count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (binding_target(module->symbols[middle]) < target)
+            low = middle + 1;
+        else
+            high = middle;
+    }
+    return low;
 }
 
 const api_binding_t *api_match(gaddr_t target)
 {
-    for (size_t i = 0; i < API_EXPORT_COUNT; i++) {
-        gaddr_t bound = atomic_load_explicit(&api_exports[i].binding.target, memory_order_acquire);
-        if (bound != 0 && bound == target)
-            return &api_exports[i].binding;
+    AcquireSRWLockShared(&api_index_lock);
+    api_module_t *module = module_find(target);
+    const api_binding_t *binding = NULL;
+    if (module != NULL) {
+        size_t i = symbol_position(module, target);
+        if (i < module->count && binding_target(module->symbols[i]) == target)
+            binding = module->symbols[i];
     }
-    for (size_t s = 0; s < api_method_set_count; s++)
-        for (size_t i = 0; i < api_method_sets[s].count; i++) {
-            gaddr_t bound = atomic_load_explicit(&api_method_sets[s].methods[i].target, memory_order_acquire);
-            if (bound != 0 && bound == target)
-                return &api_method_sets[s].methods[i];
-        }
-    for (api_method_alias_t *item = atomic_load_explicit(&api_method_aliases, memory_order_acquire);
-         item != NULL; item = item->next) {
-        gaddr_t bound = atomic_load_explicit(&item->binding.target, memory_order_acquire);
-        if (bound != 0 && bound == target)
-            return &item->binding;
-    }
-    return NULL;
+    ReleaseSRWLockShared(&api_index_lock);
+    return binding;
 }
 
-/* ---------------------------------------------------------------- DLL 通知（docs/api.md#实际卸载与登记资源） */
+/* 初始化时仍持有真实接口，直接取得方法代码模块及固定 RVA；不持项目锁。 */
+static void method_location(api_method_location_t *location, gaddr_t target)
+{
+    HMODULE module = NULL;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (const WCHAR *)(uintptr_t)target, &module))
+        common_failure_fatal(&(common_failure_t){.operation = "GetModuleHandleExW", .status = GetLastError()});
+    WCHAR name[MAX_PATH] = {0};
+    DWORD length = K32GetModuleBaseNameW(GetCurrentProcess(), module, name, MAX_PATH);
+    if (length == 0)
+        common_failure_fatal(&(common_failure_t){.operation = "K32GetModuleBaseNameW", .status = GetLastError()});
+    location->module.Length = (USHORT)(length * sizeof(WCHAR));
+    location->module.MaximumLength = location->module.Length + sizeof(WCHAR);
+    location->module.Buffer = common_alloc(location->module.MaximumLength);
+    memcpy(location->module.Buffer, name, location->module.MaximumLength);
+    location->rva = (DWORD)(target - (uintptr_t)module);
+}
 
-/* LdrRegisterDllNotification 的数据布局（https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrdllnotification）。 */
+void api_register_methods(api_binding_t *methods, size_t count, bool code64)
+{
+    for (size_t i = 0; i < count; i++)
+        methods[i].signature = sigdb_find(methods[i].name, code64);
+    api_method_sets[api_method_set_count].methods = methods;
+    api_method_sets[api_method_set_count].locations = common_alloc(count * sizeof(api_method_location_t));
+    api_method_sets[api_method_set_count].count = count;
+    api_method_sets[api_method_set_count].code64 = code64;
+    if (code64 == (sizeof(void *) == 8))
+        for (size_t i = 0; i < count; i++) {
+            gaddr_t target = binding_target(&methods[i]);
+            if (target != 0)
+                method_location(&api_method_sets[api_method_set_count].locations[i], target);
+        }
+    api_method_set_count++;
+}
+
+static api_owned_binding_t *binding_take(const char *name, const api_signature_t *signature)
+{
+    AcquireSRWLockExclusive(&api_index_lock);
+    api_owned_binding_t **link = &api_unused_bindings;
+    while (*link != NULL) {
+        api_owned_binding_t *item = *link;
+        if (item->binding.signature == signature && strcmp(item->binding.name, name) == 0) {
+            *link = item->next;
+            ReleaseSRWLockExclusive(&api_index_lock);
+            item->next = NULL;
+            return item;
+        }
+        link = &item->next;
+    }
+    ReleaseSRWLockExclusive(&api_index_lock);
+    size_t length = strlen(name) + 1;
+    api_owned_binding_t *item = common_alloc(sizeof(*item) + length);
+    memcpy(item->name, name, length);
+    item->binding = (api_binding_t){item->name, signature, 0, 0};
+    return item;
+}
+
+/* 调用方持独占锁；只回收自有元数据，不释放稳定记录。 */
+static void binding_recycle(api_owned_binding_t *item)
+{
+    atomic_store_explicit(&item->binding.target, 0, memory_order_release);
+    item->next = api_unused_bindings;
+    api_unused_bindings = item;
+}
+
+/* ---------------------------------------------------------------- 模块装卸登记 */
+
+/* 通知数据布局见 docs/api.md#实际卸载与登记资源。 */
 typedef struct api_dll_notification {
     ULONG flags;
     const UNICODE_STRING *full_name;
@@ -1468,14 +1480,11 @@ typedef struct api_dll_notification {
     PVOID base;
     ULONG size;
 } api_dll_notification_t;
-
 enum { API_DLL_LOADED = 1, API_DLL_UNLOADED = 2 };
-
 typedef VOID(CALLBACK *api_dll_callback_t)(ULONG reason, const api_dll_notification_t *data, PVOID context);
 typedef NTSTATUS(NTAPI *api_register_notification_t)(ULONG flags, api_dll_callback_t callback, PVOID context,
-                                                    PVOID *cookie);
+                                                   PVOID *cookie);
 
-/* 模块名比较：注册名为小写 ASCII，通知名为 UTF-16，按 ASCII 忽略大小写。 */
 static bool module_name_equal(const char *name, const UNICODE_STRING *base_name)
 {
     size_t length = base_name->Length / sizeof(WCHAR);
@@ -1489,67 +1498,272 @@ static bool module_name_equal(const char *name, const UNICODE_STRING *base_name)
     return name[length] == '\0';
 }
 
-/* 实际导出目录决定本次入口；静态清单只决定哪些名字有内置 HOOK。 */
-static void module_bind(const char *module, uintptr_t base)
+/* 仅用于一次模块登记的排序输入；名称在归并后释放。 */
+typedef struct api_export_name {
+    gaddr_t target;
+    char *name;
+    const api_signature_t *signature;
+    api_binding_t *hook;
+    DWORD order;
+} api_export_name_t;
+
+static int export_name_compare(const void *left, const void *right)
 {
-    for (size_t i = 0; i < API_EXPORT_COUNT; i++) {
-        if (strcmp(api_exports[i].module, module) != 0 ||
-            atomic_load_explicit(&api_exports[i].binding.target, memory_order_acquire) != 0)
+    const api_export_name_t *a = left, *b = right;
+    if (a->target != b->target)
+        return a->target < b->target ? -1 : 1;
+    return a->order < b->order ? -1 : a->order != b->order;
+}
+
+static char *export_name(gaddr_t address)
+{
+    size_t length = 0;
+    unsigned char c = 0;
+    do {
+        export_read(&c, address + length++, 1);
+    } while (c != 0);
+    char *name = common_alloc(length);
+    export_read(name, address, length);
+    return name;
+}
+
+/* 模块登记阶段取得一次方法归属；后续重载只按固定模块内位置恢复 target。 */
+static void module_methods(api_module_t *module, const UNICODE_STRING *name, bool code64)
+{
+    for (size_t s = 0; s < api_method_set_count; s++) {
+        if (api_method_sets[s].code64 != code64)
             continue;
-        gaddr_t target = 0;
-        if (pe_export_lookup(base, api_exports[i].binding.name, &target))
-            atomic_store_explicit(&api_exports[i].binding.target, target, memory_order_release);
+        for (size_t i = 0; i < api_method_sets[s].count; i++) {
+            api_binding_t *binding = &api_method_sets[s].methods[i];
+            api_method_location_t *location = &api_method_sets[s].locations[i];
+            if (location->module.Buffer == NULL) {
+                gaddr_t target = binding_target(binding);
+                if (target == 0 || target - module->base >= module->size)
+                    continue;
+                location->module.Length = name->Length;
+                location->module.MaximumLength = name->Length + sizeof(WCHAR);
+                location->module.Buffer = common_alloc(location->module.MaximumLength);
+                memcpy(location->module.Buffer, name->Buffer, name->Length);
+                location->rva = (DWORD)(target - module->base);
+            }
+            if (location->module.Length == name->Length &&
+                _wcsnicmp(location->module.Buffer, name->Buffer, name->Length / sizeof(WCHAR)) == 0)
+                atomic_store_explicit(&binding->target, module->base + location->rva, memory_order_release);
+        }
     }
 }
 
-static void unbind_range(api_binding_t *b, gaddr_t base, size_t size)
+/* 模块尚未发布；所有临时映像读取和分配都在索引锁外。 */
+static void module_symbols(api_module_t *module, const UNICODE_STRING *base_name)
 {
-    gaddr_t target = atomic_load_explicit(&b->target, memory_order_relaxed);
-    if (target - base < size)
-        atomic_store_explicit(&b->target, 0, memory_order_release);
+    LONG nt_offset = 0;
+    WORD magic = 0;
+    export_read(&nt_offset, module->base + offsetof(IMAGE_DOS_HEADER, e_lfanew), sizeof(nt_offset));
+    gaddr_t optional = module->base + (DWORD)nt_offset + offsetof(IMAGE_NT_HEADERS32, OptionalHeader);
+    export_read(&magic, optional, sizeof(magic));
+    bool code64 = magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    module_methods(module, base_name, code64);
+    size_t offset = code64 ? offsetof(IMAGE_OPTIONAL_HEADER64, DataDirectory) :
+                             offsetof(IMAGE_OPTIONAL_HEADER32, DataDirectory);
+    IMAGE_DATA_DIRECTORY dir = {0};
+    IMAGE_EXPORT_DIRECTORY exports = {0};
+    export_read(&dir, optional + offset, sizeof(dir));
+    if (dir.Size != 0)
+        export_read(&exports, module->base + dir.VirtualAddress, sizeof(exports));
+    size_t method_count = 0;
+    for (size_t s = 0; s < api_method_set_count; s++)
+        method_count += api_method_sets[s].count;
+    module->symbols = common_alloc(((size_t)exports.NumberOfNames + method_count) * sizeof(*module->symbols));
+    api_export_name_t *names = common_alloc((size_t)exports.NumberOfNames * sizeof(*names));
+    size_t count = 0;
+    for (DWORD i = 0; i < exports.NumberOfNames; i++) {
+        WORD ordinal = 0;
+        DWORD rva = 0, name_rva = 0;
+        export_read(&ordinal, module->base + exports.AddressOfNameOrdinals + i * sizeof(WORD), sizeof(ordinal));
+        export_read(&rva, module->base + exports.AddressOfFunctions + ordinal * sizeof(DWORD), sizeof(rva));
+        if (rva == 0 || (rva >= dir.VirtualAddress && rva - dir.VirtualAddress < dir.Size))
+            continue;
+        export_read(&name_rva, module->base + exports.AddressOfNames + i * sizeof(DWORD), sizeof(name_rva));
+        char *name = export_name(module->base + name_rva);
+        api_binding_t *hook = NULL;
+        if (code64 == (sizeof(void *) == 8)) {
+            for (size_t k = 0; k < API_EXPORT_COUNT; k++)
+                if (module_name_equal(api_exports[k].module, base_name) &&
+                    strcmp(api_exports[k].binding.name, name) == 0 &&
+                    binding_target(&api_exports[k].binding) == 0) {
+                    hook = &api_exports[k].binding;
+                    break;
+                }
+        }
+        names[count++] = (api_export_name_t){module->base + rva, name, sigdb_find(name, code64), hook, i};
+    }
+    qsort(names, count, sizeof(*names), export_name_compare);
+    for (size_t first = 0; first < count;) {
+        size_t end = first + 1;
+        while (end < count && names[end].target == names[first].target)
+            end++;
+        api_binding_t *binding = NULL;
+        const api_signature_t *signature = NULL;
+        for (size_t i = first; i < end; i++) {
+            if (signature == NULL)
+                signature = names[i].signature;
+            if (names[i].hook != NULL && (binding == NULL || binding_priority(names[i].hook) < binding_priority(binding)))
+                binding = names[i].hook;
+        }
+        if (binding == NULL) {
+            for (size_t s = 0; s < api_method_set_count && binding == NULL; s++)
+                for (size_t i = 0; i < api_method_sets[s].count; i++)
+                    if (binding_target(&api_method_sets[s].methods[i]) == names[first].target) {
+                        binding = &api_method_sets[s].methods[i];
+                        break;
+                    }
+        }
+        if (binding == NULL) {
+            api_owned_binding_t *item = binding_take(names[first].name, signature);
+            item->next = module->owned;
+            module->owned = item;
+            binding = &item->binding;
+        }
+        atomic_store_explicit(&binding->target, names[first].target, memory_order_release);
+        module->symbols[module->count++] = binding;
+        for (size_t i = first; i < end; i++)
+            common_free(names[i].name);
+        first = end;
+    }
+    common_free(names);
+    /* 本地 WMI 方法及原生 AMD64 NT 模板可在模块登记前已有实际 target。 */
+    for (size_t s = 0; s < api_method_set_count; s++)
+        for (size_t i = 0; i < api_method_sets[s].count; i++) {
+            api_binding_t *binding = &api_method_sets[s].methods[i];
+            gaddr_t target = binding_target(binding);
+            if (target == 0 || target - module->base >= module->size)
+                continue;
+            bool present = false;
+            for (size_t k = 0; k < module->count; k++)
+                present |= module->symbols[k] == binding;
+            if (!present)
+                module->symbols[module->count++] = binding;
+        }
+    qsort(module->symbols, module->count, sizeof(*module->symbols), symbol_compare);
+}
+
+/* 初始化与装卸通知均在 Windows loader 串行时序内；只有该时序修改模块表。 */
+static void module_load(gaddr_t base, size_t size, const UNICODE_STRING *base_name)
+{
+    api_module_t *module = common_alloc(sizeof(*module));
+    module->base = base;
+    module->size = size;
+    module_symbols(module, base_name);
+    api_module_t **storage = NULL;
+    size_t capacity = api_module_capacity;
+    if (api_module_count == capacity) {
+        capacity = (api_module_count + 1) * 2;
+        storage = common_alloc(capacity * sizeof(*storage));
+    }
+    AcquireSRWLockExclusive(&api_index_lock);
+    api_module_t **old = NULL;
+    if (storage != NULL) {
+        if (api_module_count != 0)
+            memcpy(storage, api_modules, api_module_count * sizeof(*storage));
+        old = api_modules;
+        api_modules = storage;
+        api_module_capacity = capacity;
+    }
+    size_t position = module_position(base);
+    memmove(api_modules + position + 1, api_modules + position,
+            (api_module_count - position) * sizeof(*api_modules));
+    api_modules[position] = module;
+    api_module_count++;
+    ReleaseSRWLockExclusive(&api_index_lock);
+    common_free(old);
+}
+
+static void module_unload(gaddr_t base)
+{
+    AcquireSRWLockExclusive(&api_index_lock);
+    size_t position = module_position(base);
+    api_module_t *module = api_modules[position];
+    memmove(api_modules + position, api_modules + position + 1,
+            (api_module_count - position - 1) * sizeof(*api_modules));
+    api_module_count--;
+    for (size_t i = 0; i < module->count; i++)
+        atomic_store_explicit(&module->symbols[i]->target, 0, memory_order_release);
+    while (module->owned != NULL) {
+        api_owned_binding_t *item = module->owned;
+        module->owned = item->next;
+        binding_recycle(item);
+    }
+    ReleaseSRWLockExclusive(&api_index_lock);
+    common_free(module->symbols);
+    common_free(module);
 }
 
 static VOID CALLBACK api_dll_notification(ULONG reason, const api_dll_notification_t *data, PVOID context)
 {
+    common_errors_t saved = common_errors_save();
     switch (reason) {
     case API_DLL_LOADED:
-        for (size_t i = 0; i < API_EXPORT_COUNT; i++) {
-            if (module_name_equal(api_exports[i].module, data->base_name)) {
-                module_bind(api_exports[i].module, (uintptr_t)data->base);
-                break;
-            }
-        }
-        return;
+        module_load((uintptr_t)data->base, data->size, data->base_name);
+        break;
     case API_DLL_UNLOADED:
-        for (size_t i = 0; i < API_EXPORT_COUNT; i++)
-            unbind_range(&api_exports[i].binding, (gaddr_t)data->base, data->size);
-        method_write_acquire();
-        for (size_t s = 0; s < api_method_set_count; s++)
-            for (size_t i = 0; i < api_method_sets[s].count; i++)
-                unbind_range(&api_method_sets[s].methods[i], (gaddr_t)data->base, data->size);
-        for (api_method_alias_t *item = atomic_load_explicit(&api_method_aliases, memory_order_acquire);
-             item != NULL; item = item->next)
-            unbind_range(&item->binding, (gaddr_t)data->base, data->size);
-        method_write_release();
-        call_forget((gaddr_t)data->base, data->size);
-        return;
+        module_unload((uintptr_t)data->base);
+        break;
     }
+    common_errors_restore(saved);
 }
+
+/* 初始模块的 SizeOfImage 从同一映像 PE 头取得；两种 ABI 的字段偏移相同。 */
+static void module_initial(gaddr_t base, const UNICODE_STRING *name)
+{
+    LONG nt_offset = 0;
+    DWORD size = 0;
+    export_read(&nt_offset, base + offsetof(IMAGE_DOS_HEADER, e_lfanew), sizeof(nt_offset));
+    export_read(&size, base + (DWORD)nt_offset + offsetof(IMAGE_NT_HEADERS32, OptionalHeader.SizeOfImage), sizeof(size));
+    module_load(base, size, name);
+}
+
+typedef NTSTATUS(NTAPI *api_loader_lock_t)(ULONG flags, ULONG *disposition, ULONG_PTR *cookie);
+typedef NTSTATUS(NTAPI *api_loader_unlock_t)(ULONG flags, ULONG_PTR cookie);
 
 void api_init(void)
 {
     common_errors_t saved = common_errors_save();
-    /* 先登记通知再遍历：两者之间装载的模块由通知填表。cookie 无消费者，登记进程期有效、不撤销。 */
+    for (size_t i = 0; i < API_EXPORT_COUNT; i++)
+        api_exports[i].binding.signature = sigdb_find(api_exports[i].binding.name, sizeof(void *) == 8);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    api_loader_lock_t lock = (api_loader_lock_t)(void *)GetProcAddress(ntdll, "LdrLockLoaderLock");
+    api_loader_unlock_t unlock = (api_loader_unlock_t)(void *)GetProcAddress(ntdll, "LdrUnlockLoaderLock");
     api_register_notification_t register_notification =
-        (api_register_notification_t)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification");
-    PVOID cookie = NULL;
-    NTSTATUS status = register_notification(0, api_dll_notification, NULL, &cookie);
+        (api_register_notification_t)(void *)GetProcAddress(ntdll, "LdrRegisterDllNotification");
+    ULONG_PTR loader_cookie = 0;
+    NTSTATUS status = lock(0, NULL, &loader_cookie);
+    if (status != 0)
+        common_failure_fatal(&(common_failure_t){.operation = "LdrLockLoaderLock", .status = (uint32_t)status});
+    PVOID notification_cookie = NULL;
+    status = register_notification(0, api_dll_notification, NULL, &notification_cookie);
     if (status != 0)
         common_failure_fatal(&(common_failure_t){.operation = "LdrRegisterDllNotification", .status = (uint32_t)status});
-    for (size_t i = 0; i < API_EXPORT_COUNT; i++) {
-        HMODULE module = GetModuleHandleA(api_exports[i].module);
-        if (module != NULL) /* 未装载：由装载通知填表 */
-            module_bind(api_exports[i].module, (uintptr_t)module);
+    LIST_ENTRY *head = &NtCurrentTeb()->ProcessEnvironmentBlock->Ldr->InMemoryOrderModuleList;
+    for (LIST_ENTRY *link = head->Flink; link != head; link = link->Flink) {
+        const LDR_DATA_TABLE_ENTRY *entry = CONTAINING_RECORD(link, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks);
+        UNICODE_STRING name = entry->FullDllName;
+        size_t length = name.Length / sizeof(WCHAR);
+        size_t first = length;
+        while (first != 0 && name.Buffer[first - 1] != L'\\')
+            first--;
+        name.Buffer += first;
+        name.Length = (USHORT)((length - first) * sizeof(WCHAR));
+        name.MaximumLength = name.Length;
+        module_initial((uintptr_t)entry->DllBase, &name);
     }
+#if !defined(_WIN64)
+    /* 原生 AMD64 ntdll 不在 PEB32 模块链；复用已有完整地址。 */
+    WCHAR text[] = L"ntdll.dll";
+    UNICODE_STRING name = {sizeof(text) - sizeof(WCHAR), sizeof(text), text};
+    module_initial(common_ntdll(true), &name);
+#endif
+    status = unlock(0, loader_cookie);
+    if (status != 0)
+        common_failure_fatal(&(common_failure_t){.operation = "LdrUnlockLoaderLock", .status = (uint32_t)status});
     common_errors_restore(saved);
 }

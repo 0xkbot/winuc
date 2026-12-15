@@ -7,12 +7,9 @@
 #include <objbase.h>
 #include <wbemcli.h>
 
-/* guest 前单线程登记本模块静态方法数组；api 借用至进程结束。 */
-void wbem_register_methods(void);
-/* 真实创建成功后借用实际接口；只取得本次必要的 QI 引用，由本帧 finally 释放。
- * 无项目锁、非 VEH；E_NOINTERFACE 为不属于专项，其余绑定失败沿 common。 */
-void wbem_bind_created(REFIID iid, IUnknown *object);
-void wbem_bind_factory(REFIID iid, IUnknown *factory);
+/* guest 前主动创建 Locator / Services，取得固定方法地址；释放临时接口后登记。
+ * 无项目锁、非 VEH；本次 COM 初始化成功时配对 CoUninitialize，实际失败沿 common。 */
+void wbem_init(void);
 
 /* 统一画像属性的取值种类。 */
 typedef enum wbem_profile_kind {

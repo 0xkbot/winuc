@@ -1,4 +1,4 @@
-# dispatch：调用准备、普通 API 日志与签名缓存
+# dispatch：调用准备与 API 日志
 
 本文定义调用准备契约；实现文件为 `src/backend/dispatch/call.c` 与 `call.h`。参数格式、SDK 签名和同原型 HOOK 行为由各自所属模块定义，执行域切换见 [runtime](runtime.md)。
 
@@ -8,38 +8,28 @@
 
 ```mermaid
 flowchart LR
-    target[原 Windows 目标 / COM 原方法] --> identify{命中长期业务绑定？}
-    identify -->|是| bound[借用绑定的静态 name / hook / target]
-    identify -->|否且开启参数日志| local[本次局部查询当前模块直接导出，持有命中的 SDK 签名指针]
-    identify -->|否且日志关闭| native[保留实际原目标]
-    bound --> trace[开启参数日志且有签名时同步格式化并打印]
-    local --> trace
-    trace --> select{本次有具体 HOOK？}
-    select -->|是| entry[按所属绑定进入具体 HOOK 入口]
-    entry --> prepared[调用准备正常返回 runtime]
-    prepared --> hook[context 恢复原帧，同原型 HOOK 完成调用]
-    hook --> effects[所属模块状态 / 干预记录]
-    select -->|否| native
-    native --> prepared_native[调用准备正常返回 runtime]
-    prepared_native --> original[context 恢复原帧，直接进入 Windows]
-    effects --> sample[按原 ABI 返回样本]
-    original --> sample
-    sample --> landing[门路径先经门返回桩恢复门续行<br/>受管落点 NX；landing 恢复 host_env 后 NtContinue 本层 host_context]
+    target[原 Windows 目标 / COM 方法] --> match[api_match：模块范围二分，再按模块内地址二分]
+    match --> log[按 binding.signature 格式化参数]
+    log --> select{binding.hook 非零？}
+    select -->|是| hook[保持原 ABI 进入同原型 handler]
+    select -->|否| native[沿原帧进入实际目标]
+    hook --> result[真实返回后消费待返回记录]
+    native --> result
 ```
 
-对于需要接管的导出，api 按[导出解析](api.md#导出解析)中的直接导出规则，在每个提供直接导出的模块各登记一个具体 HOOK 绑定，并按 `pe_export_lookup` 的解析结果填写原目标。后端不保留业务类别枚举或普通调用参数个数。无业务处理的目标沿原帧执行，SDK 签名只用于日志。
+对于需要接管的导出，api 按[导出解析](api.md#导出解析)中的直接导出规则，在每个提供直接导出的模块各登记一个具体 HOOK 绑定，并在模块登记时填写原目标和签名。后端不保留业务类别枚举或普通调用参数个数。无业务处理的目标沿原帧执行，SDK 签名只用于日志。
 
 [api_match](api.md#注册与填表) 统一按已实际绑定的原方法地址选择注册的同原型入口；具体画像结果由 [WMI / DXGI 接口 handler](handlers/hardware.md#com-接口-handler) 处理。
 
-dispatch 把原 `target` 交给 `api_match`，命中时借用返回的绑定读取 `name` 与 `hook`；普通 API 与 COM 方法共用同一次匹配。`hook` 非零时进入同原型接管入口；`hook` 为零时，该项为纯日志绑定，记录 SDK 参数后按原 `target` 执行，不增加空转发。
+dispatch 把原 `target` 交给 `api_match`，命中时借用返回的绑定读取 `name`、`signature` 与 `hook`；普通 API 与 COM 方法共用同一次匹配。`hook` 非零时进入同原型接管入口；`hook` 为零时，该项为纯日志绑定，记录 SDK 参数后按原 `target` 执行，不增加空转发。
 
-CLSID 和真实工厂来源只用于所属模块的固定绑定步骤；准确的 `this` 由具体 HOOK 的原型承接。方法地址由 WMI / DXGI 的[专项方法绑定](handlers/hardware.md#专项方法绑定)或初始化阶段的自有只读 vtable 登记，dispatch 不维护逐对象日志关联。COM 绑定名（如 `IWbemClassObject::Get`）直接用于查询由 SDK vtable 字段生成的同名签名。COM 方法与导出 API 共用参数、返回值的记录方式，以及干预行与结果行的去重规则。`This` 只打印对象地址，不展开实现 vtable；结果视图和枚举状态仍由 wbem 拥有，dispatch 不消费这些状态。
+WMI / DXGI 在后端初始化时取得固定方法地址，详见[专项方法绑定](handlers/hardware.md#专项方法绑定)。COM 方法与导出 API 共用参数、返回值记录及干预结果去重；This 只打印对象地址，不展开实现 vtable。dispatch 不消费 WMI 结果视图和枚举状态，也不在对象创建、连接或释放时重新取得方法。
 
 ## 接口
 
 绑定结构见[注册与填表](api.md#注册与填表)。runtime 在用户 hook 返回、内层执行退出后，把当前 Uc CPU 导出为本次调用帧拥有的 GUEST CPU 现场。call 只修改同一现场的目标和 syscall 门帧，随后正常返回 runtime；context 负责安装该现场并切换执行域。
 
-初始化时先由 `call_init` 建立日志签名缓存，再由 `api_init` 登记模块通知、填充绑定，之后才允许 guest 执行。内部声明归 `call.h`。
+初始化由 `api_init` 登记模块通知、建立模块及符号索引，之后才允许 guest 执行。内部声明归 `call.h`。
 
 ```c
 /* 本承载线程、CPU 已停、无项目锁/VEH；context 借用本次 HOST 调用帧，
@@ -53,10 +43,6 @@ void call_prepare_gate(call_scope_t *scope, runtime_cpu_state_t *context,
  * runtime 选择实际帧的 call_scope 并传入，只消费本范围的待返回日志，不读取 Uc。
  * callback 返回只提供这些日志字段，不提供完整 CONTEXT 或 HOST 完成信号。 */
 void call_return(call_scope_t *scope, const call_return_t *result);
-/* 后端初始化，guest 执行前单线程调用；关闭参数日志时不建立缓存。 */
-void call_init(void);
-/* api 的 DLL 卸载通知持 loader 锁调用；只清缓存，不分配、不打印。 */
-void call_forget(gaddr_t base, size_t size);
 ```
 
 每个绑定的入口都是一个薄包装，保持目标函数的真实原型（x86 含调用约定，自行清栈）。包装以 `&api_exports[i].binding`（`i` 为该绑定的 `api_export_index_t`）作为内部实现的第一个实参，原目标取自 `b->target` 这一全局发布值。
@@ -116,78 +102,11 @@ Suspend/Resume 直接调用 Windows；受管 Get/Set 在 [thread handler](handle
 
 ## 日志、解析与签名
 
-内部日志开关 `g_log_calls` 默认为 true。dispatch 先按实际目标查询已登记的导出或 COM 业务绑定，命中时使用绑定的静态名称。没有 HOOK 且开启参数日志时，dispatch 在本次调用的局部范围内取得普通 API 名称：
+内部日志开关 g_log_calls 默认为 true。call_prepare / call_prepare_gate 对原目标执行一次 api_match，直接借用 binding.signature 打印参数，并按 binding.hook 选择入口。签名关联、导出别名选择和模块生命周期全部归 [api 的模块索引](api.md#注册与填表)。dispatch 不查询内存归属、不读取导出表、不执行 sigdb_find，也不维护独立日志符号缓存。
 
-```mermaid
-flowchart LR
-    target[本次实际目标地址] --> cache{日志签名缓存命中？}
-    cache -->|是，签名非 NULL| decode
-    cache -->|是，签名为 NULL| skip
-    cache -->|否| module[common_query_guest：NtQueryVirtualMemory / MemoryBasicInformation]
-    module --> image{Type 为 MEM_IMAGE？}
-    image -->|是| exports[以 AllocationBase 读取当前映像现有导出表]
-    image -->|否| skip
-    exports --> direct[按名称表顺序：名称序号对应的直接 RVA 等于实际目标 RVA]
-    direct --> sdk{该名称有生成 SDK 签名？}
-    sdk -->|否| next[继续下一个同址直接名称]
-    next --> direct
-    sdk -->|是| local[写入缓存；dispatch 持有 const api_signature_t *，名称取 signature.name]
-    local --> decode[从本次实际输入解码，按 SDK 布局展开内容]
-    decode --> print[trace_log 同步打印]
-    module -->|实际查询失败| skip[跳过本次 API 日志，原调用继续]
-    exports -->|扫描完成且没有可用签名| none[以 NULL 签名写入缓存]
-    none --> skip
-    exports -->|导出读取未完成，不写缓存| skip
-```
+没有签名时跳过该次 SDK 参数及结果日志；有 handler 时仍执行既定干预。没有 handler、也没有签名的普通导出仅供函数指针名称显示，不压入待返回记录。日志关闭时不格式化参数、不压入记录，handler 和干预日志照常执行。
 
-导出地址表中落在导出目录范围的 RVA 表达 forwarder 字符串，不是当前模块代码地址。查询仅选择 RVA 与实际目标对应的直接导出，按名称表顺序使用首个命中 sigdb_find 的名称；不为打印调用 GetProcAddress、不追转发链，也不触发额外装载。映像归属由 [MEMORY_BASIC_INFORMATION](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-memory_basic_information) 的 MEM_IMAGE 与 AllocationBase 表达；[NtQueryVirtualMemory / ZwQueryVirtualMemory](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwqueryvirtualmemory) 的 MemoryBasicInformation 返回该结构。直接导出依据 [PE 导出表](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#export-address-table)。
-
-模块定位只使用当前地址在真实映像内存中的归属，不进入 LDR、不取得 loader lock，也不保存模块索引或新增引用。因此，其它线程的真实 TLS 回调持有 loader lock 时仍可执行日志。普通 API 签名查询与参数内函数指针的名称格式化共用这一定位方式。
-
-[common_query_guest](common.md#完整-guest-地址与原生-nt-辅助调用) 保留两个当前错误值。查询失败或地址不属于 MEM_IMAGE 时，`module_of` 返回 `0`。普通 API 签名查询此时跳过本次 API 日志，继续执行原请求，不写签名缓存，也不投递 guest 异常。
-
-导出扫描的完成状态与结果分开传递。普通 API 日志只在扫描完成后写入签名或空结果。函数指针名称只在本次打印使用，读取中断时仍打印地址。
-
-```c
-/* dispatch 内部；在本承载线程调用，不持项目锁，也不在 VEH 中。临时 MEMORY_BASIC_INFORMATION64 由本次 Nt 查询写入，
- * MEM_IMAGE 的 AllocationBase 仅借用为本次导出读取基址，不保活，也不取得 LDR 锁。 */
-static gaddr_t module_of(gaddr_t address);
-```
-
-dispatch 通过 `sigdb_find(const char *name, bool code64)` 取得 `const api_signature_t *`。命中绑定时使用绑定的静态名称和当前 CPU 的执行架构。普通 API 先查日志签名缓存，未命中时按映像可选头确定架构，用直接导出名查询签名。名称借用生成表中 `signature.name` 的静态字符串；映像导出名只用于本次签名查询，不保存其指针。参数文本同步写入后释放。后端不保存 GetProcAddress / LdrGetProcedureAddress 请求名、动态名称副本或长期无 HOOK 绑定；跨越调用的只有日志签名缓存与下文的待返回记录。
-
-### 日志签名缓存
-
-普通 API 每次调用都经过名称识别，模块查询与导出扫描位于原生交接热路径；缓存按目标地址保存扫描结果，命中时跳过两者。
-
-```c
-/* dispatch 拥有；g_log_calls 开启时由 call_init 建立，存储来自私有堆，进程期有效；g_log_calls=0 时不建立、不访问。
- * 写：dispatch 名称识别插入；api 的 DLL 卸载通知经 call_forget 清项。读：dispatch 名称识别。 */
-typedef struct call_log_entry {
-    gaddr_t target;                    /* 键：普通 API 实际目标地址；仅收录已通过真实 MEM_IMAGE 的 AllocationBase 定位所属映像的目标 */
-    const api_signature_t *signature;  /* 导出扫描结果，借用生成表；NULL 表示该目标没有可用签名，同样缓存 */
-} call_log_entry_t;
-
-/* 叶锁：dispatch 查表持共享，插入持独占；卸载通知清项持独占。锁内只做表操作与表满时的私有堆扩容，
- * 不执行模块定位、导出读取或 loader 入口，不访问 guest、不回调；不与其它后端锁嵌套。 */
-static SRWLOCK call_log_lock;
-/* 表容器：私有堆，call_init 建立；插入时表满在 call_log_lock 独占下扩容；进程期有效。 */
-static call_log_entry_t *call_log_entries;
-static size_t call_log_count, call_log_capacity;
-
-```
-
-| 项 | 契约 |
-|---|---|
-| 写 | dispatch 查表未命中，并通过 MemoryBasicInformation 取得 MEM_IMAGE 的 AllocationBase 后，按导出扫描结果插入：取得签名时写入签名，没有可用直接名称时写入 NULL；未取得模块或导出读取未完成时不写入 |
-| 读 | dispatch 每次无 HOOK 的普通 API 调用先在共享锁下查表；命中即使用缓存结果 |
-| 失效 | 模块实际卸载时由[卸载通知](api.md#实际卸载与登记资源)的 UNLOADED 分支清除目标落在该模块范围内的项，只清项、不释放存储；同址再装载的模块重新扫描 |
-
-参数内容中函数指针的名称识别不进缓存，仍按次查询。
-
-Windows 已经完成的静态导入直接按调用终点取得名称，无需先经过 GetProcAddress；动态解析所得指针使用同一流程。转发和同址别名输出当前实际终点的已知直接导出名，不声称恢复原导入名或原解析请求别名。终点没有可用直接 SDK 名称或支持的签名时跳过此次 API 日志。SDK 提供已知 Windows API 的签名和布局，不能仅凭任意私有 DLL 的同名导出承诺其原型正确。
-
-日志签名缓存未命中时，dispatch 线性扫描当前目标模块的导出名称，不建立模块副本或导出地址索引。`g_log_calls=0` 时，dispatch 不查缓存、不扫描模块与导出，也不压入待返回记录；业务绑定和实际干预记录仍照常执行。GetProcAddress / LdrGetProcedureAddress 的 guest 请求沿普通原生路径执行，不为日志登记请求名或另设解析 HOOK。内置导出的初始化与装载填表仍由 api / dispatch 负责。
+参数内函数指针同样使用 api_match，命中时显示 binding.name，即使该名称没有 SDK 签名；未命中只显示地址。GetProcAddress / LdrGetProcedureAddress 沿 Windows 原流程执行，不另存请求名或建立解析 HOOK。转发和同址别名的选择使用模块登记结果，不恢复原导入名。SDK 签名只适用于对应真实原型，私有 DLL 同名导出不能据此承诺原型正确。
 
 取得名称与签名后，dispatch 在替换目标前，从本次交接 CPU 现场及对应调用帧读取参数，按声明顺序打印 `函数名(参数内容, ...)`。普通 API 使用原调用帧；syscall 使用已经适配为真实 NT 函数 ABI 的输入和临时帧，不按原始门寄存器直接套用函数签名。复杂结构体沿生成布局展开并保留字段名，普通参数不带名称或类型；各类值的打印形式归 [trace](trace.md#签名与内容类型)。实际参数观察失败的表达归 [trace](trace.md#调用时记录)，不投递 guest 异常或改变本次调用。
 
@@ -215,8 +134,6 @@ typedef struct call_pending {
 
 SDK 头文件批量提供常见 Windows API 的签名和布局。生成阶段排除不支持的 ABI，运行时只消费生成结果。SDK 类型只用于 ABI 解码和内容格式化，生成结果不保留供输出的类型名；参数取值类别直接复用根值布局。
 
-参数内容中的函数指针先经 `api_match` 取得业务绑定名；未命中时，按上图的同一定位方式查询指针所属模块的直接导出名，不要求该名称有 SDK 签名，按名称表顺序取首个。该查询不建立索引，名称只在本次打印期间有效。签名不参与 HOOK 选择、参数传递或模拟清栈。结构和格式见 [trace](trace.md#签名与内容类型)。
-
 ## 干预结果标记
 
 ```c
@@ -230,7 +147,7 @@ typedef struct call_return {
     gaddr_t pc, sp;
     uint64_t integer;
     uint64_t floating; /* XMM0 低 64 位 */
-    BYTE x87[10];     /* FXSAVE 逻辑 ST0；由本次签名所属 ABI 选择 */
+    BYTE x87[10];     /* FXSAVE 逻辑 ST0；code64 为 false 时解码浮点返回值 */
     bool code64;      /* 本次实际返回现场的执行架构；不跨架构比较栈位置 */
 } call_return_t;
 call_state_t *call_state_create(void); /* 实例取得；关闭参数日志时不分配 */
@@ -246,8 +163,8 @@ void call_log_result64(const char *format, ...); /* AMD64 ABI，本次真实原�
 
 scope、state 及 pending 的共享字段使用固定 64 位地址/计数与单字节标记，保留 x64 原有计数能力；每实例只有一份数组，由 dispatch 写入，实例关闭时回收。同一实例的执行同步遵循 UC 接口前提，不增加共享锁。地址只借用当前进程对象，签名图仍由原 HOST 格式化路径消费。
 
-`call_log_result64` 从当前真实原生帧借用稳定 scope 地址，在实际报告时重新读取该 scope 的 state、当前 pending 根和计数，再标记本范围栈顶。原 Windows 调用中的回调或嵌套执行可使数组增长，禁止缓存 pending 元素或 reported 指针。原生参数列表仅在本地 AMD64 ABI 消费，trace 只接收借用的 tid/file 和格式化参数。普通 call_prepare、签名查找、参数展开与返回处理留在原 HOST 阶段。
+`call_log_result64` 从当前真实原生帧借用稳定 scope 地址，在实际报告时重新读取该 scope 的 state、当前 pending 根和计数，再标记本范围栈顶。原 Windows 调用中的回调或嵌套执行可使数组增长，禁止缓存 pending 元素或 reported 指针。原生参数列表仅在本地 AMD64 ABI 消费，trace 只接收借用的 tid/file 和格式化参数。普通 call_prepare、已登记签名的消费、参数展开与返回处理留在原 HOST 阶段。
 
 runtime 只保存不透明 state 与本层 scope，并明确传给 call_prepare / call_return。call_log_result 经 runtime_current_calls 取得当前实际帧范围，只标记本范围栈顶，再调用 trace_vlog 写文本。trace 不包含 dispatch 或 runtime 内部布局。参数日志关闭时仍打印干预行。
 
-普通调用及系统调用准备借用本次 `runtime_cpu_state_t`，按 CS 段缓存的实际执行架构选择 ABI。签名表携带其指针宽度；参数、指针内容、返回地址及函数名称观察均使用完整 guest 地址。返回记录同时带实际 XMM0 与 ST0 字节，由签名所属 ABI 选择消费。Windows CONTEXT 转换和安装仍只归 runtime。
+普通调用及系统调用准备借用本次 `runtime_cpu_state_t`，按 CS 段缓存的实际执行架构选择 ABI。指针宽度来自参数根布局；参数、指针内容和返回地址使用完整 guest 地址。返回记录同时带实际 XMM0 与 ST0 字节，由 call_return_t.code64 选择消费。Windows CONTEXT 转换和安装仍只归 runtime。

@@ -14,7 +14,7 @@ src/backend/
 ├── trace/                      日志目录、故障通道、线程日志与签名查找
 └── handlers/
     ├── registry* / device*     注册表与设备 API 分派
-    ├── system* / volume* / display* / d3d11*  系统、卷与图形 API 分派
+    ├── system* / volume* / display*  系统、卷与图形 API 分派
     ├── process* / thread*      进程及线程 API 策略
     ├── time.c / h_time.h       时间与共享页画像
     └── hardware/               硬件画像、注册表/设备查询、WMI 与 DXGI
@@ -89,7 +89,7 @@ flowchart TB
 | 普通 API、模块装载、资源、TLS/FLS、调度及异常分派 | Windows；固定画像查询与回调按[直接应答](#固定画像直接应答)处理 |
 | 内存与线程控制、反调试、时间与硬件画像 | 内置同原型 handler |
 | WMI、DXGI、传感器及一致硬件画像 | 内置 handler 与 API/COM 绑定 |
-| 普通 API 名称识别、参数格式化及我方干预记录 | dispatch 按实际目标即时反查当前直接导出名，按生成的签名表格式化；trace 写文本 |
+| 普通 API 名称识别、参数格式化及我方干预记录 | api 在模块登记时关联名称、handler 和签名；dispatch 按实际地址查两级索引并格式化，trace 写文本 |
 
 guest 修改普通系统模块的权限或内容，以及由此引发的异常，仍由 Windows 和 guest 处理。后端只处理自身施加的 NX、参数改写和重定向。无法维持这些交接时，按[致命终止](common.md#致命终止)处理。
 
@@ -143,9 +143,9 @@ sequenceDiagram
 | CONTEXT/XSTATE 布局、私有分配器、内部辅助调用的错误值保护 | [common](common.md) |
 | 受管范围、guest 当前/分配执行权限与拓扑版本 | [region](region.md#模块状态) |
 | 实际译码字节、页内 TB 成员及失效链 | Unicorn 的 TB / TCG arena 与 PageDesc；见 [runtime 代码一致性](runtime.md#代码一致性) |
-| 长期导出绑定与专项方法数组 | [api](api.md#注册与填表) / [WMI 与 DXGI](handlers/hardware.md#专项方法绑定) |
+| 模块范围、符号索引、长期导出绑定与专项方法数组 | [api](api.md#注册与填表) / [WMI 与 DXGI](handlers/hardware.md#专项方法绑定) |
 | WMI 计划、枚举对象、本地对象与已完成调用结果 | [hardware 状态与接口](handlers/hardware.md#状态与接口) |
-| 日志签名缓存与待返回记录 | [dispatch](dispatch.md#日志签名缓存)及[日志记录](dispatch.md#日志解析与签名) |
+| 每实例待返回日志记录 | [dispatch 日志记录](dispatch.md#日志解析与签名) |
 | 后端初始化编排、系统调用服务号表 | runtime 的唯一 InitOnce 回调，见[初始化顺序](common.md#后端生命周期)；[syscall](syscall.md#服务号表) |
 | 系统地址空间元数据、时间视图与硬件画像 | [system](handlers/system.md) / [time](handlers/time.md#接口) / [hardware](handlers/hardware.md#必需硬件画像) |
 | 日志目录与最小故障通道 | [trace](trace.md#职责与输出) |
@@ -153,7 +153,7 @@ sequenceDiagram
 
 ## 对象状态
 
-后端只保存 Windows 无法直接回答、但策略又必须跨调用识别的事实。内存保护、模块范围、文件和 section 的来源，以及对象的实际内容，都由 Windows 持有；能够向 Windows 查询的信息，不在后端另存一份。
+后端只保存 Windows 无法直接回答、但策略又必须跨调用识别的事实。内存保护、文件和 section 的来源，以及对象的实际内容，都由 Windows 持有；模块装卸通知提供的范围仅在 api 中作为已确认的符号查询索引，不承担 Windows 模块生命周期管理。
 
 | 状态 | 键 | 所有者 | 建立 | 释放 |
 |---|---|---|---|---|
@@ -178,7 +178,7 @@ sequenceDiagram
 | [syscall](syscall.md) | 系统调用门、门返回桩与服务号表 |
 | [region](region.md) | 普通模块与登记来源、取指归属、guest 执行权限、页面语义与执行缓存 |
 | [api](api.md) | 通用导出解析、静态方法数组登记、直接地址匹配，以及 DLL 装卸时绑定的更新与失效规则；专项绑定归 WMI / DXGI |
-| [dispatch](dispatch.md) | 原目标匹配、同原型调用、内存效果完成点、普通 API 日志与签名缓存 |
+| [dispatch](dispatch.md) | 原目标匹配、同原型调用、内存效果完成点、API 参数与返回日志 |
 | [trace](trace.md) | 格式化 API 参数、复杂结构体与普通干预日志 |
 | [handler 索引](#handler-索引) | 内置同原型 HOOK 与所属模块；文档位于 handlers/ |
 
@@ -197,7 +197,6 @@ sequenceDiagram
 | volume / display | 磁盘与卷容量、显示设备枚举 | [volume](handlers/volume.md) / [display](handlers/display.md) |
 | hardware | 唯一硬件画像、CPUID 与专项数据生成 | [画像定义](handlers/hardware.md#必需硬件画像) |
 | WMI / DXGI | 本地画像对象、枚举、传感器与显卡描述 | [COM handler](handlers/hardware.md#com-接口-handler)、[方法绑定](handlers/hardware.md#专项方法绑定) |
-| d3d11 | 真实设备创建后触发 DXGI 绑定 | [d3d11](handlers/d3d11.md) |
 | time | 纯延时、时间查询、CRT 时间与共享页 | [时间 HOOK](handlers/time.md#同原型时间-hook) |
 
 公共约定只在所属文档定义：导出登记、原目标与绑定见 [api 的注册与填表](api.md#注册与填表)；同原型调用时序见 [dispatch](dispatch.md#同原型-hook-完成一次调用)；干预日志与结果行去重见 [trace 的干预行为记录](trace.md#干预行为记录)；LastError / TEB.LastStatusValue 的边界规则见 [common 的资源与错误值](common.md#资源与错误值)。

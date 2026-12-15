@@ -6,7 +6,7 @@
 #include "backend/dispatch/call.h"
 #if !defined(_WIN64)
 
-#define BIND(index, text, symbol) [index] = {text, (uintptr_t)native_policy_##symbol##64, 0}
+#define BIND(index, text, symbol) [index] = {text, NULL, (uintptr_t)native_policy_##symbol##64, 0}
 static api_binding_t native_bindings[NATIVE_POLICY_COUNT] = {
     BIND(NATIVE_QUERY_PROCESS,"NtQueryInformationProcess",query_process),
     BIND(NATIVE_QUERY_SYSTEM,"NtQuerySystemInformation",query_system),
@@ -37,6 +37,6 @@ void native_policy_init(void)
         native_policy_bindings[i] = (native_policy_binding_ref_t){
             .target_address = (uintptr_t)&binding->target};
     }
-    api_register_methods(native_bindings, NATIVE_POLICY_COUNT);
+    api_register_methods(native_bindings, NATIVE_POLICY_COUNT, true);
 }
 #endif

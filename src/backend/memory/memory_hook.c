@@ -633,15 +633,15 @@ NTSTATUS memory_nt_unmap_view_of_section_ex(const api_binding_t *b, HANDLE proce
 #if !defined(_WIN64)
 /* C32 owns both the actual bindings and the shared policy. C64 borrows addresses. */
 static api_binding_t native_bindings[MEMORY_NATIVE_COUNT] = {
-    [MEMORY_NATIVE_ALLOCATE] = {"NtAllocateVirtualMemory", (uintptr_t)memory_native_allocate64, 0},
-    [MEMORY_NATIVE_ALLOCATE_EX] = {"NtAllocateVirtualMemoryEx", (uintptr_t)memory_native_allocate_ex64, 0},
-    [MEMORY_NATIVE_PROTECT] = {"NtProtectVirtualMemory", (uintptr_t)memory_native_protect64, 0},
-    [MEMORY_NATIVE_FREE] = {"NtFreeVirtualMemory", (uintptr_t)memory_native_free64, 0},
-    [MEMORY_NATIVE_QUERY] = {"NtQueryVirtualMemory", (uintptr_t)memory_native_query64, 0},
-    [MEMORY_NATIVE_MAP] = {"NtMapViewOfSection", (uintptr_t)memory_native_map64, 0},
-    [MEMORY_NATIVE_MAP_EX] = {"NtMapViewOfSectionEx", (uintptr_t)memory_native_map_ex64, 0},
-    [MEMORY_NATIVE_UNMAP] = {"NtUnmapViewOfSection", (uintptr_t)memory_native_unmap64, 0},
-    [MEMORY_NATIVE_UNMAP_EX] = {"NtUnmapViewOfSectionEx", (uintptr_t)memory_native_unmap_ex64, 0},
+    [MEMORY_NATIVE_ALLOCATE] = {"NtAllocateVirtualMemory", NULL, (uintptr_t)memory_native_allocate64, 0},
+    [MEMORY_NATIVE_ALLOCATE_EX] = {"NtAllocateVirtualMemoryEx", NULL, (uintptr_t)memory_native_allocate_ex64, 0},
+    [MEMORY_NATIVE_PROTECT] = {"NtProtectVirtualMemory", NULL, (uintptr_t)memory_native_protect64, 0},
+    [MEMORY_NATIVE_FREE] = {"NtFreeVirtualMemory", NULL, (uintptr_t)memory_native_free64, 0},
+    [MEMORY_NATIVE_QUERY] = {"NtQueryVirtualMemory", NULL, (uintptr_t)memory_native_query64, 0},
+    [MEMORY_NATIVE_MAP] = {"NtMapViewOfSection", NULL, (uintptr_t)memory_native_map64, 0},
+    [MEMORY_NATIVE_MAP_EX] = {"NtMapViewOfSectionEx", NULL, (uintptr_t)memory_native_map_ex64, 0},
+    [MEMORY_NATIVE_UNMAP] = {"NtUnmapViewOfSection", NULL, (uintptr_t)memory_native_unmap64, 0},
+    [MEMORY_NATIVE_UNMAP_EX] = {"NtUnmapViewOfSectionEx", NULL, (uintptr_t)memory_native_unmap_ex64, 0},
 };
 memory_native_binding_ref_t memory_native_bindings[MEMORY_NATIVE_COUNT];
 
@@ -655,7 +655,7 @@ void memory_native_init(void)
         memory_native_bindings[i] = (memory_native_binding_ref_t){
             .binding_address = (uintptr_t)binding, .target_address = (uintptr_t)&binding->target};
     }
-    api_register_methods(native_bindings, MEMORY_NATIVE_COUNT);
+    api_register_methods(native_bindings, MEMORY_NATIVE_COUNT, true);
 }
 
 void memory_native_allocate_committed(uint32_t binding, uint32_t type, uint32_t protection,

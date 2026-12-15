@@ -22,7 +22,7 @@ CreateFileW 使用 `GENERIC_WRITE`、`FILE_SHARE_READ`、`CREATE_ALWAYS`、`FILE
 
 日志参考 [x64dbg 参数视图](https://github.com/x64dbg/x64dbg/blob/development/src/gui/Src/Gui/CPUArgumentWidget.h)和[值格式化](https://help.x64dbg.com/en/latest/introduction/Formatting.html)，直接打印 `函数名(参数内容, ...)`。普通参数不带名称和类型，结构体保留成员名。有已知内容布局的指针只打印展开内容；void 指针、不完整类型目标及函数指针打印 `0x` 十六进制地址。类型和布局只用于内部解码。
 
-Windows SDK 头文件经 Clang 批量生成日志签名及内容布局，覆盖已声明且 ABI 可解码的 API。每个后端构建同时生成并编入 x86 与 x64 两套只读表；运行时按实际调用 ABI 选择，不按后端指针宽度解释样本参数。CMake 调用[签名生成器](#签名生成器)，以 `UC_WIN_LIBCLANG` 指定的 libclang 解析本机 Windows SDK 头文件。libclang 默认路径为仓库 `build/llvm/bin/libclang.dll`；`scripts/build.ps1 -LLVMDir` 同时选择编译器与此库。
+Windows SDK 头文件经 Clang 批量生成日志签名及内容布局，覆盖已声明且 ABI 可解码的 API。每个后端构建同时生成并编入 x86 与 x64 两套只读表；api 登记符号时按所属 ABI 关联，不按后端指针宽度解释样本参数。CMake 调用[签名生成器](#签名生成器)，以 `UC_WIN_LIBCLANG` 指定的 libclang 解析本机 Windows SDK 头文件。libclang 默认路径为仓库 `build/llvm/bin/libclang.dll`；`scripts/build.ps1 -LLVMDir` 同时选择编译器与此库。
 
 生成结果不入库。生成表在进程期内长期只读，参数按声明顺序关联 ABI 宽度和内容布局图；结构体成员名用于内容展示。
 
@@ -61,7 +61,6 @@ typedef struct api_signature {
     const api_value_type_t *const *args; // count 个只读根布局指针，按声明顺序借用至进程结束
     const api_value_type_t *ret;         // 返回值根布局；void 返回为 NULL，不打印结果行
     const int *text_extents;     // 可解析的字符串长度形参；0 无，正数按字符、负数按字节，绝对值为形参序号从 1 开始
-    unsigned pointer_size;              // 生成表所属 ABI 的指针宽度，4 或 8；参数与返回日志读取
 } api_signature_t;
 
 // 返回生成表的只读借用，进程期有效；未收录返回 NULL，不输出该次 API 日志。
@@ -91,7 +90,7 @@ const api_signature_t *sigdb_find(const char *name, bool code64);
 
 运行时按[签名生成器](#签名生成器)给出的根布局解码；未收录的签名跳过该次 API 日志，原调用和业务 HOOK 照常执行。句柄按声明宽度输出（HANDLE 为指针宽度，HFILE 为 int 宽度）；void 或不完整目标只打印地址，不因数值恰好命中函数而改按函数指针格式化。
 
-参数取值直接使用根布局的 `kind` 和 `size`。x64 的前四个参数中，FLOAT 从对应 XMM 位置读取；SIGNED、UNSIGNED、STATUS 和各类指针（包括 FUNCTION_POINTER）从对应整数寄存器读取；其余参数从 ABI 栈位置读取。x86 按 `size` 和参数栈布局读取。
+参数来源由本次 CPU 实际执行 ABI 决定，取值类别与宽度直接使用根布局的 `kind` 和 `size`；带长度关联的字符串参数也按其根布局的 `size` 读取指针。x64 的前四个参数中，FLOAT 从对应 XMM 位置读取；SIGNED、UNSIGNED、STATUS 和各类指针（包括 FUNCTION_POINTER）从对应整数寄存器读取；其余参数从 ABI 栈位置读取。x86 按 `size` 和参数栈布局读取。返回值解码按 `call_return_t.code64` 选择本次实际返回 ABI，不在每条签名中另存架构或指针宽度。
 
 该规则同时适用于普通函数原帧和已适配的 syscall 临时帧。复杂结构体指针仍按指针 ABI 取值，随后沿目标布局展开内容。未知内容布局只影响值的格式化，不另设参数分类或宽度副本。
 
@@ -147,7 +146,7 @@ const api_signature_t *sigdb_find(const char *name, bool code64);
 
 已收录签名的参数槽实际读取失败时，该参数打印 `<unreadable>`；其余参数仍按本次实际观察继续格式化。单个参数内容观察失败不会投递样本异常或改变 API 结果。
 
-参数的 ABI 解码和格式化在 dispatch 的内部日志步骤中完成。寄存器值取自本承载线程本次实际调用的输入，栈与内容经 common 观察读取。参数内容中的函数指针名称按 [dispatch](dispatch.md#日志解析与签名) 取得，不建立索引。行缓冲随内容增长，结构体层级和字符串不作固定截断；内容在进入 HOOK 前一次性读取和格式化，不保留跨调用的参数副本。
+参数的 ABI 解码和格式化在 dispatch 的内部日志步骤中完成。寄存器值取自本承载线程本次实际调用的输入，栈与内容经 common 观察读取。参数内容中的函数指针名称经 [dispatch](dispatch.md#日志解析与签名) 查询 api 的模块符号索引取得。行缓冲随内容增长，结构体层级和字符串不作固定截断；内容在进入 HOOK 前一次性读取和格式化，不保留跨调用的参数副本。
 
 字符串内容中的引号、反斜杠及控制字符生成可读转义，UTF-16 孤立代理项保留为 `\uXXXX`；格式化文本直接打印。普通 API 日志无需专用 handler。
 
@@ -262,7 +261,7 @@ HANDLE trace_runtime_fault_handle(void);
 
 ## 状态与所有权
 
-SDK 生成签名及共享内容布局是只读元数据，dispatch 借用它们完成本次格式化。参数文本、递归展开链和日志行均是单次调用的局部资源，返回前释放；后端不建立通用 pre/post 参数封送或后台日志线程。跨越一次调用的只有[调用结果记录](#调用结果记录)中的待返回记录，即签名指针、返回 PC、入口 SP 和已报告标记，不保存参数副本。具体干预复用 `trace_log` / `call_log_result`，不为各类动作增加专属事件接口。
+SDK 生成签名及共享内容布局是只读元数据，api 在符号登记时关联，dispatch 借用它们完成本次格式化。参数文本、递归展开链和日志行均是单次调用的局部资源，返回前释放；后端不建立通用 pre/post 参数封送或后台日志线程。跨越一次调用的只有[调用结果记录](#调用结果记录)中的待返回记录，即签名指针、返回 PC、入口 SP 和已报告标记，不保存参数副本。具体干预复用 `trace_log` / `call_log_result`，不为各类动作增加专属事件接口。
 
 每线程日志句柄的打开与关闭见[职责与输出](#职责与输出)，句柄存放于 [runtime 的线程状态](runtime.md#线程状态与交接接口)；HOST 与原生日志都只借用当前线程已有句柄写入，内部辅助保护两种 TEB 的实际错误值。最小故障通道由 trace_init 预开，进程期有效。不进入后端的辅助线程不登记日志身份、不打开日志文件，也不产生 trace 输出。
 

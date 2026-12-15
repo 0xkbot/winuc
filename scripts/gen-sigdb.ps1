@@ -488,7 +488,7 @@ public static class SigdbGenerator
             int extentStart;
             string extentTable = extentStarts.TryGetValue(s.name, out extentStart) ? "&sigdb_text_extents[" + extentStart + "]" : "NULL";
             b.Append("    {\"" + s.name + "\", " + s.args.Length + ", " + (s.args.Length == 0 ? "NULL" : "&sigdb_args[" + starts[i] + "]") + ", " +
-                     (s.ret < 0 ? "NULL" : Type(s.ret)) + ", " + extentTable + ", " + pointerSize + "},\n");
+                     (s.ret < 0 ? "NULL" : Type(s.ret)) + ", " + extentTable + "},\n");
         }
         b.Append("};\n");
         b.Append("const size_t " + prefix + "_count = " + names.Count + ";\n");

@@ -3,12 +3,6 @@
 #include "wbem_view.h"
 #include "backend/dispatch/api.h"
 
-static HRESULT STDMETHODCALLTYPE wbem_hook_factory_create(IClassFactory *self, IUnknown *outer, REFIID iid, void **object);
-static HRESULT STDMETHODCALLTYPE wbem_hook_connect_server(IWbemLocator *self, const BSTR network_resource,
-                                                         const BSTR user, const BSTR password, const BSTR locale,
-                                                         long security_flags, const BSTR authority,
-                                                         IWbemContext *context, IWbemServices **services);
-
 /* ---------------------------------------------------------------- 方法数组（docs/handlers/hardware.md#专项方法绑定） */
 
 /* 唯一结果vtable使用SDK方法名；此表只推动同地址登记及参数日志。 */
@@ -60,7 +54,7 @@ static HRESULT STDMETHODCALLTYPE wbem_hook_connect_server(IWbemLocator *self, co
     X(GET_RESULT_SERVICES, GetResultServices, "IWbemCallResult::GetResultServices") \
     X(GET_CALL_STATUS, GetCallStatus, "IWbemCallResult::GetCallStatus")
 
-/* 同一清单声明服务入口并从本次 Services vtable 发布 target。 */
+/* 初始化从真实 Services vtable 取得固定方法代码地址。 */
 #define WBEM_SERVICE_METHODS(X) \
     X(GET_OBJECT, GetObject, "IWbemServices::GetObject", wbem_hook_get_object) \
     X(GET_OBJECT_ASYNC, GetObjectAsync, "IWbemServices::GetObjectAsync", wbem_hook_get_object_async) \
@@ -89,8 +83,6 @@ enum {
     WBEM_CALL_RESULT_METHOD_COUNT,
 };
 enum {
-    WBEM_FACTORY_CREATE,
-    WBEM_CONNECT_SERVER,
 #define SERVICE_METHOD_INDEX(id, member, label, hook) WBEM_##id,
     WBEM_SERVICE_METHODS(SERVICE_METHOD_INDEX)
 #undef SERVICE_METHOD_INDEX
@@ -99,25 +91,29 @@ enum {
     WBEM_CALL_RESULT_BINDING_FIRST = WBEM_ENUM_BINDING_FIRST + WBEM_ENUM_METHOD_COUNT,
     WBEM_BINDING_COUNT = WBEM_CALL_RESULT_BINDING_FIRST + WBEM_CALL_RESULT_METHOD_COUNT,
 };
-/* name/hook 静态只读；本地 target 在第 9 步初始化，服务 target 从 ConnectServer 输出发布。 */
+/* 所有 target 在第 9 步主动创建对象后取得；对象实例不参与绑定生命周期。 */
 static api_binding_t wbem_bindings[WBEM_BINDING_COUNT] = {
-    [WBEM_FACTORY_CREATE] = {"IClassFactory::CreateInstance", (uintptr_t)wbem_hook_factory_create, 0},
-    [WBEM_CONNECT_SERVER] = {"IWbemLocator::ConnectServer", (uintptr_t)wbem_hook_connect_server, 0},
-#define SERVICE_BINDING(id, member, label, hook) [WBEM_##id] = {label, (uintptr_t)hook, 0},
+#define SERVICE_BINDING(id, member, label, hook) [WBEM_##id] = {label, NULL, (uintptr_t)hook, 0},
     WBEM_SERVICE_METHODS(SERVICE_BINDING)
 #undef SERVICE_BINDING
-#define VIEW_BINDING(id, member, label) [WBEM_NATIVE_BINDING_COUNT + WBEM_OBJECT_##id] = {label, 0, 0},
+#define VIEW_BINDING(id, member, label) [WBEM_NATIVE_BINDING_COUNT + WBEM_OBJECT_##id] = {label, NULL, 0, 0},
     WBEM_OBJECT_METHODS(VIEW_BINDING)
 #undef VIEW_BINDING
-#define ENUM_BINDING(id, member, label) [WBEM_ENUM_BINDING_FIRST + WBEM_ENUM_METHOD_##id] = {label, 0, 0},
+#define ENUM_BINDING(id, member, label) [WBEM_ENUM_BINDING_FIRST + WBEM_ENUM_METHOD_##id] = {label, NULL, 0, 0},
     WBEM_ENUM_METHODS(ENUM_BINDING)
 #undef ENUM_BINDING
-#define CALL_RESULT_BINDING(id, member, label) [WBEM_CALL_RESULT_BINDING_FIRST + WBEM_CALL_RESULT_METHOD_##id] = {label, 0, 0},
+#define CALL_RESULT_BINDING(id, member, label) [WBEM_CALL_RESULT_BINDING_FIRST + WBEM_CALL_RESULT_METHOD_##id] = {label, NULL, 0, 0},
     WBEM_CALL_RESULT_METHODS(CALL_RESULT_BINDING)
 #undef CALL_RESULT_BINDING
 };
 
-void wbem_register_methods(void)
+static void check(HRESULT status, const char *operation)
+{
+    if (FAILED(status))
+        common_failure_fatal(&(common_failure_t){.operation = operation, .status = (uint32_t)status});
+}
+
+void wbem_init(void)
 {
 #define OBJECT_METHOD_INIT(id, member, label) \
     atomic_store_explicit(&wbem_bindings[WBEM_NATIVE_BINDING_COUNT + WBEM_OBJECT_##id].target, \
@@ -137,88 +133,29 @@ void wbem_register_methods(void)
     WBEM_CALL_RESULT_METHODS(CALL_RESULT_METHOD_INIT)
 #undef CALL_RESULT_METHOD_INIT
 #undef WBEM_CALL_RESULT_METHODS
-    api_register_methods(wbem_bindings, WBEM_BINDING_COUNT);
-}
-
-static void check(HRESULT status, const char *operation, const char *reason)
-{
-    if (FAILED(status))
-        common_failure_fatal(&(common_failure_t){.operation = operation, .status = (uint32_t)status, .reason = reason});
-}
-
-void wbem_bind_created(REFIID iid, IUnknown *object)
-{
     common_errors_t saved = common_errors_save();
+    HRESULT initialized = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (initialized != RPC_E_CHANGED_MODE)
+        check(initialized, "CoInitializeEx");
     IWbemLocator *locator = NULL;
-    bool owned = !IsEqualIID(iid, &IID_IWbemLocator);
-    if (!owned)
-        locator = (IWbemLocator *)object;
-    else {
-        HRESULT status = object->lpVtbl->QueryInterface(object, &IID_IWbemLocator, (void **)&locator);
-        if (status == E_NOINTERFACE) {
-            common_errors_restore(saved);
-            return;
-        }
-        check(status, "QueryInterface", "IWbemLocator");
-    }
-    __try {
-        api_bind_method(&wbem_bindings[WBEM_CONNECT_SERVER], (gaddr_t)locator->lpVtbl->ConnectServer);
-    } __finally {
-        if (owned)
-            locator->lpVtbl->Release(locator);
-        common_errors_restore(saved);
-    }
-}
-
-void wbem_bind_factory(REFIID iid, IUnknown *object)
-{
-    common_errors_t saved = common_errors_save();
-    IClassFactory *factory = NULL;
-    bool owned = !IsEqualIID(iid, &IID_IClassFactory);
-    if (!owned)
-        factory = (IClassFactory *)object;
-    else {
-        HRESULT status = object->lpVtbl->QueryInterface(object, &IID_IClassFactory, (void **)&factory);
-        if (status == E_NOINTERFACE) {
-            common_errors_restore(saved);
-            return;
-        }
-        check(status, "QueryInterface", "IClassFactory");
-    }
-    __try {
-        api_bind_method(&wbem_bindings[WBEM_FACTORY_CREATE], (gaddr_t)factory->lpVtbl->CreateInstance);
-    } __finally {
-        if (owned)
-            factory->lpVtbl->Release(factory);
-        common_errors_restore(saved);
-    }
-}
-
-static HRESULT STDMETHODCALLTYPE wbem_hook_factory_create(IClassFactory *self, IUnknown *outer, REFIID iid, void **object)
-{
-    HRESULT result = self->lpVtbl->CreateInstance(self, outer, iid, object);
-    if (SUCCEEDED(result))
-        wbem_bind_created(iid, (IUnknown *)*object);
-    return result;
-}
-
-static void wbem_bind_methods(IWbemServices *services)
-{
-#define SERVICE_BIND(id, member, label, hook) \
-    api_bind_method(&wbem_bindings[WBEM_##id], (gaddr_t)services->lpVtbl->member);
-    WBEM_SERVICE_METHODS(SERVICE_BIND)
-#undef SERVICE_BIND
+    check(CoCreateInstance(&CLSID_WbemLocator, NULL, CLSCTX_INPROC_SERVER,
+                          &IID_IWbemLocator, (void **)&locator), "CoCreateInstance(IWbemLocator)");
+    BSTR name = SysAllocString(L"ROOT\\CIMV2");
+    if (name == NULL)
+        common_failure_fatal(&(common_failure_t){.operation = "SysAllocString", .status = (uint32_t)E_OUTOFMEMORY});
+    IWbemServices *services = NULL;
+    check(locator->lpVtbl->ConnectServer(locator, name, NULL, NULL, NULL, 0, NULL, NULL, &services),
+          "IWbemLocator::ConnectServer");
+#define SERVICE_INIT(id, member, label, hook) \
+    atomic_store_explicit(&wbem_bindings[WBEM_##id].target, (uintptr_t)services->lpVtbl->member, memory_order_relaxed);
+    WBEM_SERVICE_METHODS(SERVICE_INIT)
+#undef SERVICE_INIT
 #undef WBEM_SERVICE_METHODS
-}
-
-static HRESULT STDMETHODCALLTYPE wbem_hook_connect_server(IWbemLocator *self, const BSTR network_resource,
-                                                         const BSTR user, const BSTR password, const BSTR locale,
-                                                         long security_flags, const BSTR authority,
-                                                         IWbemContext *context, IWbemServices **services)
-{
-    HRESULT result = self->lpVtbl->ConnectServer(
-        self, network_resource, user, password, locale, security_flags, authority, context, services);
-    if (SUCCEEDED(result))
-        wbem_bind_methods(*services);
-    return result;
+    api_register_methods(wbem_bindings, WBEM_BINDING_COUNT, sizeof(void *) == 8);
+    services->lpVtbl->Release(services);
+    SysFreeString(name);
+    locator->lpVtbl->Release(locator);
+    if (SUCCEEDED(initialized))
+        CoUninitialize();
+    common_errors_restore(saved);
 }
