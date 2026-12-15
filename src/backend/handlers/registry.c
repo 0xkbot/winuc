@@ -101,38 +101,121 @@ LSTATUS registry_query_value_ex_a(const api_binding_t *b, HKEY key, LPCSTR name,
     return matched ? registry_output(b, &value, type, output, length, ERROR_SUCCESS) : ERROR_FILE_NOT_FOUND;
 }
 
-LSTATUS registry_get_value_w(const api_binding_t *b, HKEY key, LPCWSTR subkey, LPCWSTR name, DWORD flags,
-                                 LPDWORD type, PVOID output, LPDWORD length)
+static LSTATUS get_value_directory(HKEY key, LPCWSTR subkey, DWORD flags,
+                                  const hardware_registry_directory_t **directory)
 {
-    const hardware_registry_directory_t *directory = registry_directory(key, subkey);
-    if (!directory)
-        return API_ORIGINAL(b, LSTATUS(WINAPI *)(HKEY, LPCWSTR, LPCWSTR, DWORD, LPDWORD, PVOID, LPDWORD))(
-            key, subkey, name, flags, type, output, length);
+    DWORD view = flags & (RRF_SUBKEY_WOW6432KEY | RRF_SUBKEY_WOW6464KEY);
+    if (view == 0 || subkey == NULL || *subkey == L'\0') {
+        *directory = registry_directory(key, subkey);
+        return ERROR_SUCCESS;
+    }
+    HKEY opened = NULL;
+    REGSAM access = KEY_QUERY_VALUE | (view == RRF_SUBKEY_WOW6432KEY ? KEY_WOW64_32KEY : KEY_WOW64_64KEY);
+    LSTATUS result = RegOpenKeyExW(key, subkey, 0, access, &opened);
+    if (result != ERROR_SUCCESS)
+        return result;
+    *directory = registry_directory(opened, NULL);
+    RegCloseKey(opened);
+    return ERROR_SUCCESS;
+}
+
+/* Combinations rejected by the real API retain its parameter handling. */
+static bool get_value_uses_original(DWORD flags, PVOID output, LPDWORD length)
+{
+    DWORD views = RRF_SUBKEY_WOW6432KEY | RRF_SUBKEY_WOW6464KEY;
+    return (output != NULL && length == NULL) || (flags & views) == views ||
+           ((flags & RRF_RT_REG_EXPAND_SZ) && !(flags & RRF_NOEXPAND) &&
+            (flags & RRF_RT_ANY) != RRF_RT_ANY);
+}
+
+static LSTATUS get_value_type(DWORD flags, const hardware_value_t *value)
+{
+    DWORD accepted = flags & RRF_RT_ANY;
+    if (accepted == 0 || accepted == RRF_RT_ANY)
+        return ERROR_SUCCESS;
+    DWORD mask = 0;
+    switch (value->type) {
+    case REG_SZ: mask = RRF_RT_REG_SZ; break;
+    case REG_MULTI_SZ: mask = RRF_RT_REG_MULTI_SZ; break;
+    case REG_BINARY: mask = RRF_RT_REG_BINARY; break;
+    case REG_DWORD: mask = RRF_RT_REG_DWORD; break;
+    case REG_QWORD: mask = RRF_RT_REG_QWORD; break;
+    }
+    if (!(accepted & mask))
+        return ERROR_UNSUPPORTED_TYPE;
+    if (value->type == REG_BINARY &&
+        ((accepted == RRF_RT_DWORD && value->length != sizeof(DWORD)) ||
+         (accepted == RRF_RT_QWORD && value->length != sizeof(uint64_t))))
+        return ERROR_DATATYPE_MISMATCH;
+    return ERROR_SUCCESS;
+}
+
+static LSTATUS get_value_output(const api_binding_t *b, const hardware_value_t *value, bool matched,
+                                DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
+{
+    DWORD capacity = output != NULL ? *length : 0;
+    LSTATUS result = ERROR_FILE_NOT_FOUND;
+    if (matched) {
+        result = get_value_type(flags, value);
+        if (result == ERROR_SUCCESS && output != NULL) {
+            if (capacity < value->length)
+                result = ERROR_MORE_DATA;
+            else
+                memcpy(output, value->bytes, value->length);
+        }
+        if (type != NULL)
+            *type = value->type;
+        if (length != NULL)
+            *length = value->length;
+    }
+    if (result != ERROR_SUCCESS && output != NULL && (flags & RRF_ZEROONFAILURE))
+        memset(output, 0, capacity);
+    if (matched)
+        call_log_result("%s 画像注册表：长度=%lu，返回=%ld", b->name, value->length, result);
+    return result;
+}
+
+LSTATUS registry_get_value_w(const api_binding_t *b, HKEY key, LPCWSTR subkey, LPCWSTR name, DWORD flags,
+                            LPDWORD type, PVOID output, LPDWORD length)
+{
+    typedef LSTATUS(WINAPI *get_value_t)(HKEY, LPCWSTR, LPCWSTR, DWORD, LPDWORD, PVOID, LPDWORD);
+    if (get_value_uses_original(flags, output, length))
+        return API_ORIGINAL(b, get_value_t)(key, subkey, name, flags, type, output, length);
+    const hardware_registry_directory_t *directory = NULL;
+    LSTATUS result = get_value_directory(key, subkey, flags, &directory);
+    if (result != ERROR_SUCCESS)
+        return result;
+    if (directory == NULL)
+        return API_ORIGINAL(b, get_value_t)(key, subkey, name, flags, type, output, length);
     hardware_value_t value = {0};
-    if (!hardware_registry_value(directory, name, &value))
-        return ERROR_FILE_NOT_FOUND;
-    return registry_output(b, &value, type, output, length, ERROR_SUCCESS);
+    bool matched = hardware_registry_value(directory, name, &value);
+    return get_value_output(b, &value, matched, flags, type, output, length);
 }
 
 LSTATUS registry_get_value_a(const api_binding_t *b, HKEY key, LPCSTR subkey, LPCSTR name, DWORD flags,
-                                 LPDWORD type, PVOID output, LPDWORD length)
+                            LPDWORD type, PVOID output, LPDWORD length)
 {
+    typedef LSTATUS(WINAPI *get_value_t)(HKEY, LPCSTR, LPCSTR, DWORD, LPDWORD, PVOID, LPDWORD);
+    if (get_value_uses_original(flags, output, length))
+        return API_ORIGINAL(b, get_value_t)(key, subkey, name, flags, type, output, length);
     common_errors_t saved = common_errors_save();
     wchar_t wide_subkey[512] = {0}, wide_name[512] = {0};
     if (subkey)
         MultiByteToWideChar(CP_ACP, 0, subkey, -1, wide_subkey, 512);
     if (name)
         MultiByteToWideChar(CP_ACP, 0, name, -1, wide_name, 512);
-    const hardware_registry_directory_t *directory = registry_directory(key, subkey ? wide_subkey : NULL);
+    const hardware_registry_directory_t *directory = NULL;
+    LSTATUS result = get_value_directory(key, subkey ? wide_subkey : NULL, flags, &directory);
     hardware_value_t value = {0};
-    bool matched = directory && hardware_registry_value(directory, wide_name, &value);
+    bool matched = directory != NULL && hardware_registry_value(directory, wide_name, &value);
     if (matched)
         hardware_value_ansi(&value);
     common_errors_restore(saved);
-    if (!directory)
-        return API_ORIGINAL(b, LSTATUS(WINAPI *)(HKEY, LPCSTR, LPCSTR, DWORD, LPDWORD, PVOID, LPDWORD))(
-            key, subkey, name, flags, type, output, length);
-    return matched ? registry_output(b, &value, type, output, length, ERROR_SUCCESS) : ERROR_FILE_NOT_FOUND;
+    if (result != ERROR_SUCCESS)
+        return result;
+    if (directory == NULL)
+        return API_ORIGINAL(b, get_value_t)(key, subkey, name, flags, type, output, length);
+    return get_value_output(b, &value, matched, flags, type, output, length);
 }
 
 LSTATUS registry_enum_value_w(const api_binding_t *b, HKEY key, DWORD index, LPWSTR name, LPDWORD name_length,

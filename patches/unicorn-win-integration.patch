@@ -1375,10 +1375,18 @@ index 8ba10e1..4f57966 100644
 +DEF_HELPER_2(check_exit_request, void, ptr, i32)
 +DEF_HELPER_2(win_tb_entry, void, ptr, ptr)
 diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
-index 17ceb19..059a4e1 100644
+index 17ceb19..05fd92b 100644
 --- a/qemu/accel/tcg/translate-all.c
 +++ b/qemu/accel/tcg/translate-all.c
-@@ -142,7 +142,9 @@ struct page_collection {
+@@ -29,6 +29,7 @@
+ 
+ #include "exec/cputlb.h"
+ #include "exec/tb-hash.h"
++#include "exec/tb-lookup.h"
+ #include "translate-all.h"
+ #include "qemu/bitmap.h"
+ #include "qemu/timer.h"
+@@ -142,7 +143,9 @@ struct page_collection {
  
  /* In system mode we want L1_MAP to be based on ram offsets,
     while in user mode we want it to be based on virtual addresses.  */
@@ -1389,7 +1397,7 @@ index 17ceb19..059a4e1 100644
  # define L1_MAP_ADDR_SPACE_BITS  HOST_LONG_BITS
  #else
  # define L1_MAP_ADDR_SPACE_BITS  TARGET_PHYS_ADDR_SPACE_BITS
-@@ -1031,7 +1033,7 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
+@@ -1031,7 +1034,7 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
      uint32_t cflags = cpu->cflags_next_tb;
  
      if (cflags == -1) {
@@ -1398,7 +1406,35 @@ index 17ceb19..059a4e1 100644
      }
  
      cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
-@@ -1460,6 +1462,12 @@ static void build_page_bitmap(struct uc_struct *uc, PageDesc *p)
+@@ -1053,17 +1056,18 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
+                    (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cflags))) {
+ 
+         tb = tb_htable_lookup(cpu, pc, cs_base, flags, cflags);
+-        cpu->tb_jmp_cache[hash] = tb;
+-
+-        if (tb == NULL) {
+-            mmap_lock();
+-            tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
+-            mmap_unlock();
+-            /* We add the TB in the virtual pc hash table for the fast lookup */
+-            cpu->tb_jmp_cache[hash] = tb;
+-        }
+     }
+ 
++    if (tb != NULL && uc->win && win_tb_stale(cpu, tb)) {
++        tb = NULL;
++    }
++    if (tb == NULL) {
++        mmap_lock();
++        tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
++        mmap_unlock();
++    }
++    cpu->tb_jmp_cache[hash] = tb;
++
+     // If we still couldn't generate a TB, it must be out of memory.
+     if (tb == NULL) {
+         return UC_ERR_NOMEM;
+@@ -1460,6 +1464,12 @@ static void build_page_bitmap(struct uc_struct *uc, PageDesc *p)
      }
  }
  
@@ -1411,7 +1447,7 @@ index 17ceb19..059a4e1 100644
  /* add the tb in the target page and protect it if necessary
   *
   * Called with mmap_lock held for user-mode emulation.
-@@ -1577,6 +1585,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
+@@ -1577,6 +1587,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
      target_ulong virt_page2;
      tcg_insn_unit *gen_code_buf;
      int gen_code_size, search_size, max_insns;
@@ -1419,7 +1455,7 @@ index 17ceb19..059a4e1 100644
  
      assert_memory_lock();
  #ifdef HAVE_PTHREAD_JIT_PROTECT
-@@ -1629,7 +1638,10 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
+@@ -1629,7 +1640,10 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
  
      tcg_ctx->cpu = env_cpu(env);
      UC_TRACE_START(UC_TRACE_TB_TRANS);
@@ -1430,7 +1466,7 @@ index 17ceb19..059a4e1 100644
      UC_TRACE_END(UC_TRACE_TB_TRANS, "[uc] translate tb 0x%" PRIx64 ": ", tb->pc);
      tcg_ctx->cpu = NULL;
  
-@@ -1689,6 +1701,16 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
+@@ -1689,6 +1703,16 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
          ROUND_UP((uintptr_t)gen_code_buf + gen_code_size + search_size,
                   CODE_GEN_ALIGN);
  
@@ -1447,7 +1483,7 @@ index 17ceb19..059a4e1 100644
      /* init jump list */
      tb->jmp_list_head = (uintptr_t)NULL;
      tb->jmp_list_next[0] = (uintptr_t)NULL;
-@@ -1819,7 +1841,12 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
+@@ -1819,7 +1843,12 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
      if (current_tb_modified) {
          page_collection_unlock(pages);
          /* Force execution of one insn next time.  */
@@ -1461,7 +1497,7 @@ index 17ceb19..059a4e1 100644
          mmap_unlock();
          cpu_loop_exit_noexc(cpu);
      }
-@@ -1997,7 +2024,7 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
+@@ -1997,7 +2026,7 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
  #endif
  
      /* Generate a new TB executing the I/O insn.  */
@@ -1597,7 +1633,7 @@ index 68c6567..d0654f1 100644
  TranslationBlock *tb_htable_lookup(CPUState *cpu, target_ulong pc,
                                     target_ulong cs_base, uint32_t flags,
 diff --git a/qemu/include/exec/tb-lookup.h b/qemu/include/exec/tb-lookup.h
-index 685217d..344c79a 100644
+index 685217d..9085f5f 100644
 --- a/qemu/include/exec/tb-lookup.h
 +++ b/qemu/include/exec/tb-lookup.h
 @@ -16,6 +16,9 @@
@@ -1610,25 +1646,6 @@ index 685217d..344c79a 100644
  /* Might cause an exception, so have a longjmp destination ready */
  static inline TranslationBlock *
  tb_lookup__cpu_state(CPUState *cpu, target_ulong *pc, target_ulong *cs_base,
-@@ -38,12 +41,18 @@ tb_lookup__cpu_state(CPUState *cpu, target_ulong *pc, target_ulong *cs_base,
-                tb->flags == *flags &&
-                tb->trace_vcpu_dstate == *cpu->trace_dstate &&
-                (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cf_mask)) {
-+        if (env->uc->win && win_tb_stale(cpu, tb)) {
-+            return NULL;
-+        }
-         return tb;
-     }
-     tb = tb_htable_lookup(cpu, *pc, *cs_base, *flags, cf_mask);
-     if (tb == NULL) {
-         return NULL;
-     }
-+    if (env->uc->win && win_tb_stale(cpu, tb)) {
-+        return NULL;
-+    }
-     cpu->tb_jmp_cache[hash] = tb;
-     return tb;
- }
 diff --git a/qemu/include/exec/translator.h b/qemu/include/exec/translator.h
 index a86cd75..466cd70 100644
 --- a/qemu/include/exec/translator.h

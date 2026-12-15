@@ -23,6 +23,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 
 public static class SigdbGenerator
 {
@@ -30,6 +31,7 @@ public static class SigdbGenerator
     [StructLayout(LayoutKind.Sequential)] public struct CXType { public int kind; public IntPtr d0, d1; }
     [StructLayout(LayoutKind.Sequential)] public struct CXString { public IntPtr data; public uint flags; }
     [StructLayout(LayoutKind.Sequential)] public struct CXSourceLocation { public IntPtr p0, p1; public uint data; }
+    [StructLayout(LayoutKind.Sequential)] public struct CXSourceRange { public IntPtr p0, p1; public uint start, end; }
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] public delegate int ChildVisitor(CXCursor c, CXCursor parent, IntPtr data);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] public delegate int FieldVisitor(CXCursor c, IntPtr data);
 
@@ -51,6 +53,9 @@ public static class SigdbGenerator
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern uint clang_Cursor_isFunctionInlined(CXCursor c);
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXSourceLocation clang_getCursorLocation(CXCursor c);
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern void clang_getSpellingLocation(CXSourceLocation l, out IntPtr file, out uint line, out uint column, out uint offset);
+    [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern void clang_getExpansionLocation(CXSourceLocation l, out IntPtr file, out uint line, out uint column, out uint offset);
+    [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXSourceRange clang_getCursorExtent(CXCursor c);
+    [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXSourceLocation clang_getRangeEnd(CXSourceRange r);
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXString clang_getFileName(IntPtr file);
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr clang_getCString(CXString s);
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern void clang_disposeString(CXString s);
@@ -84,17 +89,18 @@ public static class SigdbGenerator
               T_FLOAT = 21, T_DOUBLE = 22, T_LONGDOUBLE = 23, T_POINTER = 101, T_RECORD = 105, T_ENUM = 106,
               T_TYPEDEF = 107, T_FUNCNOPROTO = 110, T_FUNCPROTO = 111, T_CONSTARRAY = 112, T_VECTOR = 113,
               T_INCOMPLETEARRAY = 114, T_ELABORATED = 119, T_ATTRIBUTED = 163;
-    const int CURSOR_STRUCT = 2, CURSOR_FUNCTION = 8;
+    const int CURSOR_STRUCT = 2, CURSOR_FUNCTION = 8, CURSOR_PARAMETER = 10;
     const int CC_C = 1, CC_STDCALL = 2, CC_WIN64 = 10;
 
     class Node { public string kind; public long size; public int element = -1; public long count; public int fields = -1; }
     class Field { public string name; public int type; public long bitOffset, bitSize; }
-    class Signature { public string name; public int[] args; public int ret; }
+    class Signature { public string name; public int[] args, extents; public int ret; }
 
     static List<Node> nodes = new List<Node>();
     static Dictionary<string, int> nodeKeys = new Dictionary<string, int>();
     static List<Field> fields = new List<Field>();
     static Dictionary<string, Signature> signatures = new Dictionary<string, Signature>();
+    static Dictionary<IntPtr, string> sources = new Dictionary<IntPtr, string>();
     static long pointerSize;
     static string resourceDir;
 
@@ -244,6 +250,88 @@ public static class SigdbGenerator
         return k == T_RECORD || k == T_VECTOR || k == T_CONSTARRAY;
     }
 
+    // The preprocessed type omits SAL. Only direct, unconditional annotations on
+    // a parameter clause control logging. Count references must name another parameter.
+    static string ParameterPrefix(CXSourceLocation start, CXSourceLocation end)
+    {
+        IntPtr firstFile, lastFile; uint line, column, first, last;
+        clang_getExpansionLocation(start, out firstFile, out line, out column, out first);
+        clang_getExpansionLocation(end, out lastFile, out line, out column, out last);
+        if (firstFile == IntPtr.Zero || firstFile != lastFile || first >= last)
+            return "";
+        string source;
+        if (!sources.TryGetValue(firstFile, out source)) {
+            source = Encoding.ASCII.GetString(File.ReadAllBytes(Str(clang_getFileName(firstFile))));
+            sources.Add(firstFile, source);
+        }
+        return Regex.Replace(source.Substring((int)first, (int)(last - first)), @"/\*[\s\S]*?\*/|//[^\r\n]*", "");
+    }
+
+    static void ParameterAnnotations(CXCursor declaration, Signature signature)
+    {
+        List<CXCursor> parameters = new List<CXCursor>();
+        ChildVisitor visitor = delegate(CXCursor child, CXCursor parent, IntPtr data) {
+            if (child.kind == CURSOR_PARAMETER)
+                parameters.Add(child);
+            return 1;
+        };
+        clang_visitChildren(declaration, visitor, IntPtr.Zero);
+        GC.KeepAlive(visitor);
+        if (parameters.Count != signature.args.Length)
+            return;
+
+        string[] names = new string[parameters.Count];
+        for (int i = 0; i < names.Length; i++)
+            names[i] = Str(clang_getCursorSpelling(parameters[i]));
+        CXSourceLocation start = clang_getCursorLocation(declaration);
+        for (int i = 0; i < parameters.Count; i++) {
+            CXCursor parameter = parameters[i];
+            string prefix = ParameterPrefix(start, clang_getCursorLocation(parameter));
+            start = clang_getRangeEnd(clang_getCursorExtent(parameter));
+            int kind = clang_getCanonicalType(clang_getCursorType(parameter)).kind;
+            if (kind != T_POINTER)
+                continue;
+            int count = 0;
+            foreach (Match token in Regex.Matches(prefix,
+                     @"\b(_[A-Za-z0-9_]+)\b(?:\s*\(((?:[^()]|\([^()]*\))*)\))?")) {
+                string annotation = token.Groups[1].Value;
+                if (annotation.StartsWith("_Out_", StringComparison.Ordinal) ||
+                    annotation.StartsWith("_Outptr_", StringComparison.Ordinal) ||
+                    annotation.StartsWith("_Deref_out_", StringComparison.Ordinal)) {
+                    signature.args[i] = OpaquePointer();
+                    count = 0;
+                    break;
+                }
+                if ((annotation.StartsWith("_In_reads_", StringComparison.Ordinal) ||
+                     annotation.StartsWith("_Inout_updates_", StringComparison.Ordinal)) &&
+                    (nodes[signature.args[i]].kind == "API_VALUE_ANSI" ||
+                     nodes[signature.args[i]].kind == "API_VALUE_UTF16")) {
+                    int index = Array.IndexOf(names, token.Groups[2].Value.Trim());
+                    if (index < 0)
+                        continue;
+                    Node length = nodes[signature.args[index]];
+                    if (length.kind != "API_VALUE_SIGNED" && length.kind != "API_VALUE_UNSIGNED")
+                        continue;
+                    count = annotation.IndexOf("_bytes_", StringComparison.Ordinal) >= 0 ? -(index + 1) : index + 1;
+                }
+            }
+            if (count != 0) {
+                if (signature.extents == null)
+                    signature.extents = new int[parameters.Count];
+                signature.extents[i] = count;
+            }
+        }
+    }
+
+    static int OpaquePointer()
+    {
+        Node identity = new Node();
+        identity.kind = "API_VALUE_POINTER";
+        identity.size = pointerSize;
+        identity.element = Scalar("API_VALUE_UNKNOWN", 0);
+        return Add("opaque pointer", identity);
+    }
+
     static void Function(CXCursor cursor)
     {
         if (clang_isCursorDefinition(cursor) != 0 || clang_Cursor_isFunctionInlined(cursor) != 0)
@@ -256,10 +344,10 @@ public static class SigdbGenerator
         if (path.StartsWith(resourceDir, StringComparison.OrdinalIgnoreCase))
             return; // clang 自带头文件（intrinsic 等）
         string name = Str(clang_getCursorSpelling(cursor));
-        SignatureOf(name, clang_getCursorType(cursor), false);
+        SignatureOf(name, clang_getCursorType(cursor), false, cursor);
     }
 
-    static void SignatureOf(string name, CXType t, bool objectMethod)
+    static void SignatureOf(string name, CXType t, bool objectMethod, CXCursor declaration)
     {
         if (signatures.ContainsKey(name))
             return;
@@ -283,15 +371,12 @@ public static class SigdbGenerator
         s.args = new int[count];
         for (uint i = 0; i < count; i++) {
             if (objectMethod && i == 0) {
-                Node identity = new Node();
-                identity.kind = "API_VALUE_POINTER";
-                identity.size = pointerSize;
-                identity.element = Scalar("API_VALUE_UNKNOWN", 0);
-                s.args[i] = Add("COM identity pointer", identity);
+                s.args[i] = OpaquePointer();
             } else {
                 s.args[i] = Classify(clang_getArgType(t, i));
             }
         }
+        ParameterAnnotations(declaration, s);
         s.ret = clang_getCanonicalType(result).kind == T_VOID ? -1 : Classify(result);
         signatures[name] = s;
     }
@@ -307,7 +392,7 @@ public static class SigdbGenerator
             while (t.kind == T_ATTRIBUTED)
                 t = clang_Type_getModifiedType(t);
             if (t.kind == T_POINTER)
-                SignatureOf(name + "::" + Str(clang_getCursorSpelling(field)), clang_getPointeeType(t), true);
+                SignatureOf(name + "::" + Str(clang_getCursorSpelling(field)), clang_getPointeeType(t), true, field);
             return 1;
         };
         clang_Type_visitFields(clang_getCursorType(cursor), visitor, IntPtr.Zero);
@@ -383,11 +468,27 @@ public static class SigdbGenerator
         foreach (int a in args)
             b.Append("    " + Type(a) + ",\n");
         b.Append("};\n");
+        List<int> extents = new List<int>();
+        Dictionary<string, int> extentStarts = new Dictionary<string, int>();
+        foreach (string name in names) {
+            if (signatures[name].extents == null)
+                continue;
+            extentStarts.Add(name, extents.Count);
+            extents.AddRange(signatures[name].extents);
+        }
+        if (extents.Count != 0) {
+            b.Append("static const int sigdb_text_extents[] = {\n");
+            foreach (int extent in extents)
+                b.Append("    " + extent + ",\n");
+            b.Append("};\n");
+        }
         b.Append("const api_signature_t " + prefix + "_table[" + names.Count + "] = {\n");
         for (int i = 0; i < names.Count; i++) {
             Signature s = signatures[names[i]];
+            int extentStart;
+            string extentTable = extentStarts.TryGetValue(s.name, out extentStart) ? "&sigdb_text_extents[" + extentStart + "]" : "NULL";
             b.Append("    {\"" + s.name + "\", " + s.args.Length + ", " + (s.args.Length == 0 ? "NULL" : "&sigdb_args[" + starts[i] + "]") + ", " +
-                     (s.ret < 0 ? "NULL" : Type(s.ret)) + ", " + pointerSize + "},\n");
+                     (s.ret < 0 ? "NULL" : Type(s.ret)) + ", " + extentTable + ", " + pointerSize + "},\n");
         }
         b.Append("};\n");
         b.Append("const size_t " + prefix + "_count = " + names.Count + ";\n");

@@ -65,7 +65,7 @@ flowchart TD
 
 首选请求使用既有文件副本转换：按文件中的重定位项对 `HIGHLOW` / `DIR64` 加地址差值，跳过 `ABSOLUTE`；目录为空时没有转换项，不拒绝。副本头部 `ImageBase` 写为请求地址，清除 `DYNAMIC_BASE`（0x40）与 `FORCE_INTEGRITY`（0x80），使 Windows 按该首选地址装载；副本中的签名不再成立。副本写入 `%TEMP%\uc-<pid>\<原文件名>`，通过 `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)` 交 Windows。
 
-副本 IO 或 Windows 装载实际失败后，直接用原文件交 Windows 装载；Windows 成功返回任何地址都接受。成功装载副本后，在实际映像中恢复原 `DllCharacteristics`，不按请求地址访问映像，也不在装载后再次重定位。原文件装载路径保留既有映像重定位及 `ImageBase` 更新，空目录不构成失败。实际地址通过 `uc_win_info.image_base` 返回，入口与 TLS 数组地址取自该实际映像。
+副本 IO 或 Windows 装载实际失败后，直接用原文件交 Windows 装载；Windows 成功返回任何地址都接受。成功装载副本后，在实际映像中恢复原 `DllCharacteristics`，不按请求地址访问映像，也不在装载后再次重定位。原文件装载路径保留既有映像重定位及 `ImageBase` 更新，空目录不构成失败。实际地址通过 `uc_win_info.image_base` 返回，入口与 TLS 数组地址取自该实际映像。无 PE 入口的映像返回 entry=0。PE32 无法表示的首选地址直接由 Windows 使用原文件选址。
 
 文件副本及取得的映像引用保留至进程结束。目录通过 `GetTempPathW` 与 `CreateDirectoryW` 取得，`ERROR_ALREADY_EXISTS` 沿用已存在目录，文件以 `CREATE_ALWAYS` 写入。资源、IO 和 Windows 调用的实际失败沿既有失败边界处理，不增加 PE 格式判定。
 

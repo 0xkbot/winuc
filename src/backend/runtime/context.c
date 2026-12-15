@@ -3,7 +3,6 @@
 #include "backend/memory/region.h"
 #include "backend/memory/memory.h"
 #include "backend/handlers/h_time.h"
-#include "syscall.h"
 #include <string.h>
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Weverything"
@@ -59,21 +58,6 @@ gaddr_t context_close_boundary(bool code64)
 
 static PVOID runtime_veh_handle;
 static SRWLOCK runtime_veh_lock = SRWLOCK_INIT;
-
-#if !defined(_WIN64)
-void context_native_syscall_return(void);
-#endif
-
-gaddr_t context_syscall_return(bool code64)
-{
-#if defined(_WIN64)
-    (void)code64;
-    return (gaddr_t)(uintptr_t)syscall_gate_return;
-#else
-    return code64 ? (gaddr_t)(uintptr_t)context_native_syscall_return
-                  : (gaddr_t)(uintptr_t)syscall_gate_return;
-#endif
-}
 
 #if !defined(_WIN64)
 typedef struct native_identity {
@@ -442,6 +426,13 @@ __declspec(noreturn) void context_landing_c(runtime_nx_input_t *input)
         common_failure_fatal(&(common_failure_t){.operation = "context_install", .status = (uint32_t)status});
     }
     restore_host(thread);
+}
+
+__declspec(noreturn) void context_close_finish(void)
+{
+    runtime_nx_input_t *input = runtime_input();
+    input->cpu.pc = context_close_boundary(false);
+    context_landing_c(input);
 }
 
 static uc_engine *create_root_uc(void)

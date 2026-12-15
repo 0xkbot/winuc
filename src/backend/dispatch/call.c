@@ -3,7 +3,6 @@
 #include "call_int.h"
 #include "api.h"
 #include "backend/trace/trace.h"
-#include "backend/runtime/syscall.h"
 #include <math.h>
 #include <stdarg.h>
 
@@ -210,27 +209,29 @@ char *call_format_wide(const wchar_t *text, size_t count)
 }
 
 /* 按字符读取到第一个 NUL；成功时把不含终止符的私有堆内容交给调用方。 */
-static bool read_terminated(gaddr_t address, size_t unit, uint8_t **bytes, size_t *length)
+static bool read_terminated(gaddr_t address, size_t unit, size_t limit, uint8_t **bytes, size_t *length)
 {
     text_t raw = {0};
-    for (;; address += unit) {
+    for (; limit != 0; address += unit, limit--) {
         uint8_t character[2] = {0};
         if (!common_observe_read_guest(character, address, unit)) {
             if (raw.data != NULL)
                 common_free(raw.data);
             return false;
         }
+        if (character[0] == 0 && character[1] == 0)
+            break;
         put(&raw, (const char *)character, unit);
-        if (character[0] == 0 && character[1] == 0) {
-            *bytes = (uint8_t *)raw.data;
-            *length = raw.length - unit;
-            return true;
-        }
     }
+    if (raw.data == NULL)
+        raw.data = common_alloc(unit);
+    *bytes = (uint8_t *)raw.data;
+    *length = raw.length;
+    return true;
 }
 
 /* 字符串指针：NULL、#n（非零且小于 0x10000，不解引用）、内容或 <unreadable>。 */
-static void put_string_pointer(text_t *o, gaddr_t address, bool wide)
+static void put_string_pointer(text_t *o, gaddr_t address, bool wide, size_t limit)
 {
     if (address == 0) {
         put_str(o, "NULL");
@@ -243,7 +244,7 @@ static void put_string_pointer(text_t *o, gaddr_t address, bool wide)
     }
     uint8_t *bytes = NULL;
     size_t length = 0;
-    if (!read_terminated(address, wide ? 2 : 1, &bytes, &length)) {
+    if (!read_terminated(address, wide ? 2 : 1, limit, &bytes, &length)) {
         put_str(o, "<unreadable>");
         return;
     }
@@ -251,7 +252,8 @@ static void put_string_pointer(text_t *o, gaddr_t address, bool wide)
         put_wide(o, (const uint16_t *)bytes, length / 2);
     else
         put_ansi(o, (const char *)bytes, length);
-    common_free(bytes);
+    if (bytes != NULL)
+        common_free(bytes);
 }
 
 /* ---------------------------------------------------------------- 名称识别（docs/dispatch.md#日志解析与签名） */
@@ -289,7 +291,7 @@ static bool scan_exports(gaddr_t base, gaddr_t target, char **observed, const ap
             return false;
         uint8_t *name = NULL;
         size_t length = 0;
-        if (!read_terminated(base + name_rva, 1, &name, &length))
+        if (!read_terminated(base + name_rva, 1, SIZE_MAX, &name, &length))
             return false;
         if (observed != NULL) {
             *observed = (char *)name;
@@ -617,7 +619,7 @@ static void format_value(text_t *o, value_source_t source, const api_value_type_
     }
     case API_VALUE_ANSI:
     case API_VALUE_UTF16:
-        put_string_pointer(o, (gaddr_t)value, type->kind == API_VALUE_UTF16);
+        put_string_pointer(o, (gaddr_t)value, type->kind == API_VALUE_UTF16, SIZE_MAX);
         break;
     case API_VALUE_ANSI_STRING:
     case API_VALUE_UNICODE_STRING:
@@ -749,6 +751,41 @@ void call_scope_discard(call_scope_t *scope)
     if (g_log_calls)
         call_scope_state(scope)->pending_count = scope->base;
 }
+static void format_argument(text_t *line, const runtime_cpu_state_t *cpu, const api_signature_t *signature,
+                            unsigned index)
+{
+    uint8_t value[8];
+    if (!argument(cpu, signature, index, value)) {
+        put_str(line, "<unreadable>");
+        return;
+    }
+    const api_value_type_t *type = signature->args[index];
+    int extent = signature->text_extents == NULL ? 0 : signature->text_extents[index];
+    if (extent == 0) {
+        format_value(line, (value_source_t){.local = value}, type, NULL);
+        return;
+    }
+    uint64_t address = 0;
+    memcpy(&address, value, signature->pointer_size);
+    unsigned length_index = (unsigned)(extent < 0 ? -extent : extent) - 1;
+    uint8_t raw_length[8];
+    if (!argument(cpu, signature, length_index, raw_length)) {
+        put_hex(line, address);
+        return;
+    }
+    const api_value_type_t *length_type = signature->args[length_index];
+    uint64_t length = 0;
+    memcpy(&length, raw_length, length_type->size);
+    if (length_type->kind == API_VALUE_SIGNED && sign_extend(length, length_type->size * 8) < 0) {
+        put_hex(line, address);
+        return;
+    }
+    bool wide = type->kind == API_VALUE_UTF16;
+    if (extent < 0 && wide)
+        length /= sizeof(uint16_t);
+    put_string_pointer(line, address, wide, length > SIZE_MAX ? SIZE_MAX : (size_t)length);
+}
+
 static void log_call(call_scope_t *scope, const api_binding_t *b, gaddr_t target, const runtime_cpu_state_t *c, gaddr_t return_pc)
 {
     call_state_t *t = call_scope_state(scope);
@@ -761,11 +798,7 @@ static void log_call(call_scope_t *scope, const api_binding_t *b, gaddr_t target
         for (unsigned i = 0; i < s->count; i++) {
             if (i != 0)
                 put(&line, ", ", 2);
-            uint8_t value[8];
-            if (argument(c, s, i, value))
-                format_value(&line, (value_source_t){.local = value}, s->args[i], NULL);
-            else
-                put_str(&line, "<unreadable>");
+            format_argument(&line, c, s, i);
         }
         put(&line, ")", 1);
         trace_log("%s", line.data);
@@ -800,16 +833,13 @@ void call_prepare(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t tar
     }
     set_pc(context, binding != NULL && binding->hook != 0 ? binding->hook : target);
 }
-void call_prepare_syscall(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t continuation,
-                          runtime_syscall_gate_t gate)
+void call_prepare_gate(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t target,
+                       gaddr_t continuation)
 {
-    gaddr_t target = syscall_adapt(context, continuation, gate);
-    if (target != 0) {
-        const api_binding_t *binding = api_match(target);
-        if (g_log_calls)
-            log_call(scope, binding, target, context, continuation);
-        set_pc(context, binding != NULL && binding->hook != 0 ? binding->hook : target);
-    }
+    const api_binding_t *binding = api_match(target);
+    if (g_log_calls)
+        log_call(scope, binding, target, context, continuation);
+    set_pc(context, binding != NULL && binding->hook != 0 ? binding->hook : target);
 }
 
 static void return_value(const call_return_t *result, const api_signature_t *signature, uint8_t value[8])

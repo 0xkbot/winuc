@@ -3,7 +3,6 @@
 #include "backend/handlers/hardware/hardware.h"
 #include "backend/trace/trace.h"
 #include "backend/dispatch/call.h"
-#include <psapi.h>
 
 #define SYSTEM_STATUS_INFO_LENGTH_MISMATCH ((NTSTATUS)0xC0000004L)
 enum {
@@ -87,38 +86,9 @@ static NTSTATUS topo_nt(const api_binding_t *b, bool ex, LOGICAL_PROCESSOR_RELAT
     return result;
 }
 
-static void memory_resources(MEMORYSTATUSEX *status)
+static DWORD memory_load(uint64_t total, uint64_t available)
 {
-    common_errors_t saved = common_errors_save();
-    PERFORMANCE_INFORMATION performance = {0};
-    performance.cb = sizeof(performance);
-    if (!GetPerformanceInfo(&performance, sizeof(performance)))
-        common_failure_fatal(&(common_failure_t){.operation = "GetPerformanceInfo", .status = GetLastError()});
-    status->ullTotalPageFile = (uint64_t)performance.CommitLimit * performance.PageSize;
-    status->ullAvailPageFile = (uint64_t)(performance.CommitLimit - performance.CommitTotal) * performance.PageSize;
-    uintptr_t first = platform.minimum_address;
-    uintptr_t last = platform.maximum_address;
-    status->ullTotalVirtual = last - first + 1;
-    uintptr_t address = first;
-    while (address <= last) {
-        MEMORY_BASIC_INFORMATION region = {0};
-        if (!VirtualQuery((void *)address, &region, sizeof(region)))
-            common_failure_fatal(
-                &(common_failure_t){.operation = "VirtualQuery(memory resources)", .status = GetLastError()});
-        if (region.State == MEM_FREE)
-            status->ullAvailVirtual += region.RegionSize;
-        address = (uintptr_t)region.BaseAddress + region.RegionSize;
-    }
-    common_errors_restore(saved);
-}
-
-static void memory_status(MEMORYSTATUSEX *status)
-{
-    *status = (MEMORYSTATUSEX){.dwLength = sizeof(*status),
-                               .ullTotalPhys = g_hardware_profile.memory_bytes,
-                               .ullAvailPhys = g_hardware_profile.available_memory_bytes};
-    status->dwMemoryLoad = (DWORD)((status->ullTotalPhys - status->ullAvailPhys) * 100 / status->ullTotalPhys);
-    memory_resources(status);
+    return (DWORD)((total - available) * 100 / total);
 }
 
 NTSTATUS system_nt_query_system_information(const api_binding_t *b, SYSTEM_INFORMATION_CLASS info_class, PVOID info,
@@ -239,27 +209,28 @@ BOOL system_get_system_cpu_set_information(const api_binding_t *b, PSYSTEM_CPU_S
 
 VOID system_global_memory_status(const api_binding_t *b, LPMEMORYSTATUS status)
 {
-    MEMORYSTATUSEX extended = {.dwLength = sizeof(extended)};
-    memory_status(&extended);
-    *status = (MEMORYSTATUS){.dwLength = sizeof(*status), .dwMemoryLoad = extended.dwMemoryLoad};
-#define MEMORY_FIELD(old, wide) status->old = extended.wide > SIZE_MAX ? SIZE_MAX : (SIZE_T)extended.wide
-    MEMORY_FIELD(dwTotalPhys, ullTotalPhys);
-    MEMORY_FIELD(dwAvailPhys, ullAvailPhys);
-    MEMORY_FIELD(dwTotalPageFile, ullTotalPageFile);
-    MEMORY_FIELD(dwAvailPageFile, ullAvailPageFile);
-    MEMORY_FIELD(dwTotalVirtual, ullTotalVirtual);
-    MEMORY_FIELD(dwAvailVirtual, ullAvailVirtual);
-#undef MEMORY_FIELD
+    API_ORIGINAL(b, VOID(WINAPI *)(LPMEMORYSTATUS))(status);
+    uint64_t total = g_hardware_profile.memory_bytes;
+    uint64_t available = g_hardware_profile.available_memory_bytes;
+    status->dwMemoryLoad = memory_load(total, available);
+    status->dwTotalPhys = total > SIZE_MAX ? SIZE_MAX : (SIZE_T)total;
+    status->dwAvailPhys = available > SIZE_MAX ? SIZE_MAX : (SIZE_T)available;
     trace_log("%s 内存画像：total=%zu，available=%zu", b->name, (size_t)status->dwTotalPhys,
               (size_t)status->dwAvailPhys);
 }
 
 BOOL system_global_memory_status_ex(const api_binding_t *b, LPMEMORYSTATUSEX status)
 {
-    memory_status(status);
-    call_log_result("%s 内存画像：total=%llu，available=%llu，返回=1", b->name, status->ullTotalPhys,
-                     status->ullAvailPhys);
-    return TRUE;
+    BOOL result = API_ORIGINAL(b, BOOL(WINAPI *)(LPMEMORYSTATUSEX))(status);
+    if (result) {
+        uint64_t total = g_hardware_profile.memory_bytes;
+        uint64_t available = g_hardware_profile.available_memory_bytes;
+        status->dwMemoryLoad = memory_load(total, available);
+        status->ullTotalPhys = total;
+        status->ullAvailPhys = available;
+        call_log_result("%s 内存画像：total=%llu，available=%llu，返回=%d", b->name, total, available, result);
+    }
+    return result;
 }
 
 BOOL system_get_physically_installed_system_memory(const api_binding_t *b, PULONGLONG kilobytes)

@@ -241,7 +241,7 @@ typedef struct runtime_native_entry {
 
 仅在关闭仍有在途原生调用的实例时，原线程在 GUEST 域计算展开目标。两种 AMD64 承载方式使用相同规则。普通调用从入场 SP 指向的真实返回槽取得调用方 PC，以入场 SP 加 8 为调用方 RSP。异常投递直接使用故障 PC 和入场 SP。关闭入口以此和入场非易失整数寄存器构造临时现场，调用 [RtlLookupFunctionEntry](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtllookupfunctionentry)。有函数表项时取 [RtlVirtualUnwind](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlvirtualunwind) 的 EstablisherFrame，无表项时沿用[叶函数](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64?view=msvc-170#unwind-procedure)的 RSP。目标只用于本次真实展开。x86 直接使用入场链头。
 
-`uc_close` 先调用 `runtime_close`。没有在途原生调用或其承载线程已经真实结束时，可以释放实例；否则只在原线程上用现有现场安装和 `uc_emu_start` 驱动 [RtlUnwindEx](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlunwindex)／RtlUnwind，完成真实 finally 与自有资源收尾后再释放。错误线程、当前 ABI 与保存的原生调用 ABI 不同，或正常停止但尚未到达关闭完成落点时，返回 `UC_ERR_RESOURCE`；UC 的实际错误原样返回。不释放仍被引用的实例、栈、映像或日志。当前 CPU 保留实际执行现场，脚本可沿普通执行接口继续；后端不保存待执行的 close 请求。guest 栈本身不满足 Windows 展开前提时，仍由 Windows 处理实际异常，不承诺修补其元数据或栈。
+`uc_close` 先调用 `runtime_close`。没有在途原生调用或其承载线程已经真实结束时，可以释放实例；否则只在原线程上用现有现场安装和 `uc_emu_start` 驱动 [RtlUnwindEx](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlunwindex)／RtlUnwind，完成真实 finally 与自有资源收尾后再释放。错误线程、当前 ABI 与保存的原生调用 ABI 不同，或正常停止但尚未到达关闭完成落点时，返回 `UC_ERR_RESOURCE`；UC 的实际错误原样返回。不释放仍被引用的实例、栈、映像或日志。被中断时当前 CPU 保留实际执行现场，脚本可沿普通执行接口继续。实际完成落点只把完成 PC 交给宿主，由实际执行帧的完成边界释放原生调用所有者；即使这次结束是从中断处公开继续，随后关闭也可直接释放实例。完成和释放之间不启动分析暂停。后端不保存待执行的 close 请求。guest 栈本身不满足 Windows 展开前提时，仍由 Windows 处理实际异常，不承诺修补其元数据或栈。
 
 Python `WinUc.close()` 只在 C 关闭成功后撤销 finalizer 和 handle。GC 同样调用 C 关闭；其失败可见，不把失败当成功，也不创建异线程清理任务。脚本必须在原线程显式关闭仍有原生调用的实例，再丢弃最后引用。Windows 对象和其它样本线程的同步仍由脚本负责。
 
@@ -519,7 +519,7 @@ __declspec(noreturn) void context_atomic_probe_return(void);
 
 | 实现项 | 位置与行为 |
 |---|---|
-| 核对 | 查找命中和实际 TB 入口（含直链）均消费覆盖页的 Windows 页面状态、region 逻辑 X 和精确字节。变化时失效相交 TB 并解除旧直链；实际 AV / 分页读失败交重译后的正常取指路径处理，不扩大读取到未执行页 |
+| 核对 | 脚本显式请求缓存及实际 TB 入口（含直链）消费覆盖页的 Windows 页面状态、region 逻辑 X 和精确字节。执行用的缓存查找交由实际 TB 入口处理。变化时失效相交 TB 并解除旧直链；实际 AV / 分页读失败交重译后的正常取指路径处理，不扩大读取到未执行页 |
 | 按页结束翻译块 | 接管实例的下一条指令起于另一页时结束本块；跨页的单条指令仍属本块，其两页均保留实际取指语义 |
 
 **原生写入与其它实例的写入**在下一次实际 TB 入口消费，包括同页直链循环；不要求写者通知后端。执行方同步仍由样本负责，不暂停线程或替样本建立同步。
@@ -590,7 +590,7 @@ uc_err uc_win_init(uc_mode mode, const wchar_t *path, uint64_t base,
                    uc_engine **uc, uc_win_info *info);
 ```
 
-mode 与宿主位数匹配。首次初始化建立后端环境；初始化函数创建实例、guest 栈，并按请求装载映像。实际失败按 uc_err 返回，或沿所属内部失败边界处理。CPU 使用原 lazy 初始化，调用方仍可在首次 CPU 操作前配置型号。CPU 初态在 reset 后、调用者首次寄存器操作前写入一次；实例通过 uc_close 关闭。
+mode 与宿主位数匹配。首次初始化建立后端环境；初始化函数创建实例、guest 栈，并按请求装载映像。完全成功后才向调用方交付实例和初始化结果。可经接口返回的实际失败将句柄输出置为 NULL，初始化信息仅在成功时写入。没有 PE 入口的映像返回 entry=0。PE32 无法表示的首选地址沿由 Windows 选址的路径装载。CPU 使用原 lazy 初始化，调用方仍可在首次 CPU 操作前配置型号。CPU 初态在 reset 后、调用者首次寄存器操作前写入一次；实例通过 uc_close 关闭。
 
 ### 接管实例上的接口
 

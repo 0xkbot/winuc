@@ -404,7 +404,7 @@ uc_err loader_image_init(const wchar_t *path, uint64_t base, uc_win_info *info)
     runtime_thread_attach();
     bool relocated = false;
     HMODULE module = NULL;
-    if (base != 0)
+    if (base != 0 && base <= UINTPTR_MAX)
         module = load_preferred(path, (uintptr_t)base, &relocated);
     if (module == NULL) {
         module = LoadLibraryExW(path, NULL, DONT_RESOLVE_DLL_REFERENCES);
@@ -435,7 +435,7 @@ uc_err loader_image_init(const wchar_t *path, uint64_t base, uc_win_info *info)
                 *image_peb_base() = module;
             }
             info->image_base = b;
-            info->entry = b + nt->OptionalHeader.AddressOfEntryPoint;
+            info->entry = nt->OptionalHeader.AddressOfEntryPoint ? b + nt->OptionalHeader.AddressOfEntryPoint : 0;
             IMAGE_DATA_DIRECTORY *directory = image_dir(b, IMAGE_DIRECTORY_ENTRY_TLS);
             if (directory->Size != 0)
                 info->tls_callbacks = ((IMAGE_TLS_DIRECTORY *)(b + directory->VirtualAddress))->AddressOfCallBacks;

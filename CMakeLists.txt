@@ -211,7 +211,7 @@ foreach(uc_target unicorn unicorn_static)
   target_sources(${uc_target} PRIVATE ${UC_WIN_RUNTIME_SOURCES})
   target_include_directories(${uc_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   # COM 部分：GUID 静态库；oleaut32 只在 WMI 已装载它之后使用（docs/handlers/hardware.md#专项方法绑定）。
-  target_link_libraries(${uc_target} PRIVATE ucwin_backend ntdll synchronization wbemuuid dxguid uuid oleaut32 psapi)
+  target_link_libraries(${uc_target} PRIVATE ucwin_backend ntdll synchronization wbemuuid dxguid uuid oleaut32 advapi32)
   add_dependencies(${uc_target} sigdb_generate)
   if(UC_WIN_ARCH STREQUAL "x86")
     add_dependencies(${uc_target} ucwin_native64)

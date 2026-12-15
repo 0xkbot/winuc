@@ -464,7 +464,7 @@ bool context_native_execute(runtime_native_frame_t *frame);
  * 在局部基础 CONTEXT 中求取目标并发起 RtlUnwindEx，不请求扩展/浮点布局。
  * 返回槽读取及虚拟展开的实际异常交 GUEST 系统分派；continuation 为同位数完成落点。 */
 __declspec(noreturn) void context_native_close_unwind(const runtime_native_entry_t *entry, void *continuation);
-/* Win64 ABI；Windows完成展开后采集实际CPU/TEB，沿现有native landing恢复HOST。
+/* Win64 ABI；Windows 完成展开后向 HOST 交付完成 PC，沿现有 native landing 恢复 HOST。
  * 不回到guest代码，不建立回调取消或待清理请求。 */
 __declspec(noreturn) void context_native_close_complete(void);
 ```

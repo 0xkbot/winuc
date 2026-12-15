@@ -3,6 +3,7 @@ extern context_landing_c:proc
 extern context_first_landing:proc
 extern context_capture_finish:proc
 extern context_public_return:proc
+extern context_close_finish:proc
 extern context_probe_complete:proc
 extern context_term_handler:proc
 extern common_context_init:proc
@@ -65,7 +66,10 @@ context_exception_boundary::
     call context_capture_public
     int 3
 context_close_complete::
-    call context_capture_public
+    cld
+    and rsp, -16
+    sub rsp, 20h
+    call context_close_finish
     int 3
 context_public_frame endp
 

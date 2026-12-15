@@ -105,21 +105,28 @@ static HRESULT STDMETHODCALLTYPE enum_clone(IEnumWbemClassObject *self, IEnumWbe
     common_errors_restore(saved);
     return WBEM_S_NO_ERROR;
 }
-static HRESULT enum_emit(IEnumWbemClassObject *self, ULONG count, IWbemObjectSink *sink, bool all)
+static bool delivery_next(wbem_query_t *query, wbem_enum_t *enumerator, ULONG *cursor, ULONG *index)
 {
-    enum_add_ref(self);
-    bool sink_owned = false;
+    if (enumerator != NULL)
+        return next_index(enumerator, index);
+    ULONG total = wbem_profile_instances(wbem_query_class(query));
+    while (*cursor < total) {
+        *index = (*cursor)++;
+        if (wbem_query_matches(query, *index))
+            return true;
+    }
+    return false;
+}
+
+static HRESULT enum_emit(wbem_query_t *query, wbem_enum_t *enumerator, ULONG count, IWbemObjectSink *sink)
+{
+    sink->lpVtbl->AddRef(sink);
     HRESULT result = WBEM_S_NO_ERROR;
-    /* 外层 finally 写、内层 finally 读，存储必须属于原函数帧。 */
-    common_errors_t cleanup_errors = {0};
     __try {
-        sink->lpVtbl->AddRef(sink);
-        sink_owned = true;
-        wbem_enum_t *enumerator = enum_of(self);
-        ULONG produced = 0, index = 0;
+        ULONG produced = 0, index = 0, cursor = 0;
         HRESULT delivery = WBEM_S_NO_ERROR;
-        while ((all || produced < count) && next_index(enumerator, &index)) {
-            IWbemClassObject *object = wbem_view_create(enumerator->query, index, WBEM_OBJECT_INSTANCE);
+        while ((enumerator == NULL || produced < count) && delivery_next(query, enumerator, &cursor, &index)) {
+            IWbemClassObject *object = wbem_view_create(query, index, WBEM_OBJECT_INSTANCE);
             __try {
                 delivery = sink->lpVtbl->Indicate(sink, 1, &object);
             } __finally {
@@ -131,36 +138,35 @@ static HRESULT enum_emit(IEnumWbemClassObject *self, ULONG count, IWbemObjectSin
                 break;
             produced++;
         }
-        HRESULT terminal = FAILED(delivery) ? delivery : (all || produced == count ? WBEM_S_NO_ERROR : WBEM_S_FALSE);
+        HRESULT terminal = FAILED(delivery) ? delivery :
+            (enumerator == NULL || produced == count ? WBEM_S_NO_ERROR : WBEM_S_FALSE);
         result = sink->lpVtbl->SetStatus(sink, WBEM_STATUS_COMPLETE, terminal, NULL, NULL);
     } __finally {
-        cleanup_errors = common_errors_save();
-        __try {
-            if (sink_owned)
-                sink->lpVtbl->Release(sink);
-        } __finally {
-            enum_release(self);
-            common_errors_restore(cleanup_errors);
-        }
+        common_errors_t saved = common_errors_save();
+        sink->lpVtbl->Release(sink);
+        common_errors_restore(saved);
     }
     return FAILED(result) ? result : WBEM_S_NO_ERROR;
 }
+
 static HRESULT STDMETHODCALLTYPE enum_next_async(IEnumWbemClassObject *self, ULONG count, IWbemObjectSink *sink)
 {
-    return enum_emit(self, count, sink, false);
-}
-HRESULT wbem_enum_deliver(wbem_query_t *query, IWbemObjectSink *sink)
-{
-    IEnumWbemClassObject *enumerator = wbem_enum_create(query);
+    wbem_enum_t *enumerator = enum_of(self);
+    enum_add_ref(self);
     HRESULT result = WBEM_S_NO_ERROR;
     __try {
-        result = enum_emit(enumerator, 0, sink, true);
+        result = enum_emit(enumerator->query, enumerator, count, sink);
     } __finally {
         common_errors_t saved = common_errors_save();
-        enum_release(enumerator);
+        enum_release(self);
         common_errors_restore(saved);
     }
     return result;
+}
+
+HRESULT wbem_enum_deliver(wbem_query_t *query, IWbemObjectSink *sink)
+{
+    return enum_emit(query, NULL, 0, sink);
 }
 const IEnumWbemClassObjectVtbl wbem_enum_vtbl = {
     .QueryInterface = enum_query_interface, .AddRef = enum_add_ref, .Release = enum_release,

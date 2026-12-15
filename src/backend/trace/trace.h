@@ -39,6 +39,7 @@ typedef struct api_signature {
     unsigned count;
     const api_value_type_t *const *args; /* count 个只读根布局指针，按声明顺序借用至进程结束 */
     const api_value_type_t *ret;         /* 返回值根布局；void 返回为 NULL，不打印结果行 */
+    const int *text_extents;            /* No extent = 0. One-based signed argument index: +characters, -bytes. */
     unsigned pointer_size;              /* 生成表所属调用 ABI 的指针宽度：4 或 8。 */
 } api_signature_t;
 

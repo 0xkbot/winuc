@@ -7,6 +7,7 @@ extern context_landing_c:proc
 extern context_first_landing:proc
 extern context_capture_finish:proc
 extern context_public_return:proc
+extern context_close_finish:proc
 extern context_probe_complete:proc
 extern common_context_init:proc
 extern g_context_xstate:qword
@@ -133,7 +134,9 @@ context_exception_boundary proc
 context_exception_boundary endp
 
 context_close_complete proc
-    call context_capture_public
+    cld
+    and esp, -16
+    call context_close_finish
     int 3
 context_close_complete endp
 

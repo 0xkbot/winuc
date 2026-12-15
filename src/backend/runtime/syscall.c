@@ -115,17 +115,33 @@ static const syscall_entry_t *syscall_find(uint32_t number, bool code64)
     return NULL;
 }
 
+#if !defined(_WIN64)
+void context_native_syscall_return(void);
+#endif
+
+static gaddr_t syscall_return_address(bool code64)
+{
+#if !defined(_WIN64)
+    if (code64)
+        return (uintptr_t)context_native_syscall_return;
+#else
+    (void)code64;
+#endif
+    return (uintptr_t)syscall_gate_return;
+}
+
 gaddr_t syscall_adapt(runtime_cpu_state_t *context, gaddr_t continuation, runtime_syscall_gate_t gate)
 {
     bool code64 = (context->segment[1].flags & (1u << 21)) != 0;
     const syscall_entry_t *entry = syscall_find((uint32_t)context->gpr[0], code64);
-    gaddr_t return_address = context_syscall_return(code64);
+    gaddr_t return_address = syscall_return_address(code64);
     if (code64) {
         gaddr_t sp = context->gpr[4];
         gaddr_t s = (sp - GATE_K - 0x28) & ~(gaddr_t)15;
         uint64_t frame[1 + GATE_K / 8 + 5] = {0};
         frame[0] = return_address;
-        syscall_read(&frame[5], sp + 0x28, GATE_STACK_ARGS * 8);
+        if (entry != NULL)
+            syscall_read(&frame[5], sp + 0x28, GATE_STACK_ARGS * 8);
         uint64_t *machine = &frame[1 + GATE_K / 8];
         machine[0] = continuation;
         machine[1] = context->segment[1].selector;

@@ -27,11 +27,11 @@
 |---|---|---|
 | SYSTEM_INFO | 处理器数量、掩码、类型、级别和签名 | 页大小用 common 的 g_page_size；分配粒度用 common 的 g_allocation_granularity；地址上下限、当前与 native 架构由 system_init 读取后只读保存 |
 | SystemBasicInformation | 画像物理页数、最高页号、处理器数量及掩码；最低页号 0，timer_resolution 156250 | 页大小、分配粒度与地址范围同 SYSTEM_INFO |
-| MEMORYSTATUS / EX | 物理总量、可用量与负载 | GetPerformanceInfo 的真实 CommitLimit / CommitTotal / PageSize 生成提交额度；VirtualQuery 遍历本进程地址范围生成可用虚拟地址空间；真实调用失败经 common |
+| MEMORYSTATUS / EX | 物理总量、可用量与负载 | 原 GlobalMemoryStatus / Ex 提供动态字段及实际调用结果；Ex 成功后才覆盖物理画像 |
 | GetProcessAffinityMask | 当前进程 system mask 为画像掩码 | process mask 及调用结果来自真实调度查询；system mask 的生成不以原查询成功为前提 |
 | DXGI GetDesc 系列 | 描述、PCI 四元组、全部显存、Flags 和抢占粒度；AdapterLuid 固定为 {LowPart=1, HighPart=0} | 实际 Adapter 对象仍归 Windows；描述中的固定 LUID 不作为真实资源选择凭据 |
 
-提交页数与页大小的含义见 [PERFORMANCE_INFORMATION](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-performance_information)，本进程连续页范围及状态见 [VirtualQuery](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualquery)，平台元数据入口见 [GetSystemInfo](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsysteminfo)。
+进程提交上限及其余动态字段见 [MEMORYSTATUSEX](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/ns-sysinfoapi-memorystatusex)，平台元数据入口见 [GetSystemInfo](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsysteminfo)。
 
 真实地址空间元数据由 [system 的 `system_platform_t`](system.md) 持有，`system_init` 写入后只读；hardware 只提供固定画像及专项生成。
 
@@ -120,7 +120,7 @@ query 在发布前完成类、条件和投影的构造，并捕获 ProcessorId�
 /* wbem_enum.h：另持 query 引用；Next 输出引用交 caller Release。
  * 仅游标在叶锁内更新，筛选、对象创建和回调在锁外。 */
 IEnumWbemClassObject *wbem_enum_create(wbem_query_t *query);
-/* 异步服务在当前调用内用临时枚举对象完成全部交付并释放；终态保留服务查询语义。 */
+/* 异步服务借用发起方持有的 query，以本帧局部位置遍历并交付；终态保留服务查询语义。 */
 HRESULT wbem_enum_deliver(wbem_query_t *query, IWbemObjectSink *sink);
 /* wbem_view.h：另持 query 引用，最后 Release 归还；kind 由创建入口写入，供系统属性、文本及 Clone 使用。
  * 本地值分配实际失败经 common 终止；构造时无项目锁、非 VEH。 */

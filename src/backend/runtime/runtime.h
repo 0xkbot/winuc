@@ -88,7 +88,7 @@ unsigned uc_win_tb_flush_count(uc_engine *uc);
 void uc_win_hook_return(uc_engine *uc, uintptr_t jit_return,
                         unsigned flush_count, bool counted);
 
-/* 门种类（docs/syscall.md#门种类）：emu 退出点按实际指令写入 runtime_instance_t.syscall_gate，runtime_execute 交 call_prepare_syscall。闭集。 */
+/* 门种类（docs/syscall.md#门种类）：emu 退出点按实际指令写入 runtime_instance_t.syscall_gate，runtime_execute 交 syscall_adapt。闭集。 */
 typedef enum runtime_syscall_gate {
     RUNTIME_GATE_SYSCALL,  /* x64 SYSCALL：服务号 EAX，参数 R10 / RDX / R8 / R9 与原 SP+0x28 起的栈参数 */
     RUNTIME_GATE_SYSENTER, /* x86 SYSENTER：服务号 EAX，参数自 EDX+8 */
@@ -99,7 +99,6 @@ typedef enum runtime_syscall_gate {
  * 调用方随后退出内层执行；退出发生在 Unicorn 改写 RCX / R11 之前。公开层与内部线程根相同（docs/runtime.md#事件处理）。 */
 void runtime_syscall_exit(uc_engine *uc, uint64_t next_pc, runtime_syscall_gate_t gate);
 /* 本次实际 guest ABI 的原生门返回入口；runtime初始化后可用，非导出。 */
-uint64_t context_syscall_return(bool code64);
 
 typedef enum runtime_exception_cause {
     RUNTIME_EXCEPTION_ARCHITECTURAL,

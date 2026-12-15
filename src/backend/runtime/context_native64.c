@@ -355,15 +355,8 @@ __declspec(noreturn) void context_native_close_unwind(const runtime_native_entry
 __declspec(noreturn) void context_native_close_complete(void)
 {
     runtime_native_frame_t *frame = context_native_current_frame();
-    typedef void (NTAPI *capture_t)(CONTEXT *);
-    CONTEXT context;
-    zero_bytes(&context, sizeof(context));
-    ((capture_t)(uintptr_t)native_config.capture_context)(&context);
     runtime_cpu_state_t *cpu = (runtime_cpu_state_t *)(uintptr_t)frame->cpu_output;
-    native_cpu_capture(cpu, &context);
     cpu->pc = (uintptr_t)context_native_close_complete;
-    fields32_read((native_fields32_t *)(uintptr_t)frame->sample_env32);
-    fields64_read((native_fields64_t *)(uintptr_t)frame->sample_env64);
     context_native_landing_c(frame);
 }
 

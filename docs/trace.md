@@ -60,6 +60,7 @@ typedef struct api_signature {
     unsigned count;
     const api_value_type_t *const *args; // count 个只读根布局指针，按声明顺序借用至进程结束
     const api_value_type_t *ret;         // 返回值根布局；void 返回为 NULL，不打印结果行
+    const int *text_extents;     // 可解析的字符串长度形参；0 无，正数按字符、负数按字节，绝对值为形参序号从 1 开始
     unsigned pointer_size;              // 生成表所属 ABI 的指针宽度，4 或 8；参数与返回日志读取
 } api_signature_t;
 
@@ -163,7 +164,7 @@ const api_signature_t *sigdb_find(const char *name, bool code64);
 [tid=4812 t=48213381251] CloseHandle 返回=1
 ```
 
-结果行只打印返回值，不打印输出参数，因为生成元数据没有参数方向信息。依据 Windows SDK 10.0.26100.0 的 `shared/sal.h`，未定义 `_PREFAST_` 时，`_USE_DECLSPECS_FOR_SAL` 被取消，`_Out_` / `_Inout_` 展开为空，Clang AST 中不保留方向。
+结果行只打印返回值。SDK 中可识别的纯输出缓冲区在入口只打印地址，显式容量由其已有形参打印。源声明中可解析的字符串长度用于限制输入观察。依据 Windows SDK 10.0.26100.0 的 `shared/sal.h`，未定义 `_PREFAST_` 时，`_USE_DECLSPECS_FOR_SAL` 被取消，`_Out_` / `_Inout_` 展开为空，Clang 类型中不保留方向，生成器从原 SDK 形参声明取得可识别的直接标记。
 
 返回值从调用返回样本时的现场读取：x64 整数、指针与 STATUS 取 RAX，FLOAT 取 XMM0；x86 取 EAX，8 字节整数取 EDX:EAX，FLOAT 取 x87 ST0。
 

@@ -148,7 +148,7 @@ WinUc 直接使用真实 Windows 地址，不建立独立的 Unicorn 地址映�
 | `uc_mem_map(addr, size, perms)` | 对新范围按系统分配粒度保留地址，只提交请求页；位于同实例已有保留范围内时直接提交。按原权限提交，仅实际 X 请求成功后撤 X | 成功段登记为 guest，`current_x` 与 `allocation_x` 取 `perms & UC_PROT_EXEC` | 分配失败返回 `UC_ERR_MAP`；已完成段保留；撤 X 失败走内部致命路径 |
 | `uc_mem_protect(addr, size, perms)` | 按原请求执行真实 Protect。成功后，与原生 handler 共用 NX／region 处理流程，按既有块、`host_x` 与缺口逐段处理，覆盖完整请求范围 | 更新既有块 current_x，并登记结果带 X 的缺口 | Protect 失败返回 `UC_ERR_ARG`，不提交 region；我方撤 X 失败走内部致命路径 |
 | `uc_mem_unmap(addr, size)` | 按实际保留边界逐段 `MEM_DECOMMIT`；地址保留到所属实例关闭，期间可由同实例重新提交 | 真实完成段 `region_remove` | 失败返回 `UC_ERR_ARG`，不回滚已完成段 |
-| `uc_mem_regions` | 不改变 Windows 状态；逐块按 Windows 属性区段与 region 取交集 | 每段 X 取 current_x，R/W 取该段实际状态 | 返回分段后的样本视图，不用首页属性代表整块 |
+| `uc_mem_regions` | 不改变 Windows 状态；逐块按 Windows 属性区段与 region 取交集 | R/W 取该段实际可访问性，X 取实际可访问性与 current_x 的交集；guard 和不可访问页与 uc_vmem_* 使用同一访问视图 | 返回分段后的样本视图，不用首页属性代表整块 |
 | `uc_mem_read` / `uc_mem_write`（原接口） | 按 Windows 当前连续区段读写本进程；这两个脚本接口不受 guest 页保护限制。需要时临时取得读写权限：只读或 COW 文件视图使用 `PAGE_WRITECOPY`，可共享写的视图保持共享写入。复制外围的真实 `__finally` 恢复本次改权前的实际保护；恢复可执行保护时使用 `PAGE_TARGETS_NO_UPDATE` 保留 CFG 目标信息。普通 API 参数访问不使用该路径 | 不发布字节通知或额外代码代次；TB 在执行入口消费实际译码字节与页面执行语义，见[代码一致性](runtime.md#代码一致性) | 实际未完成返回 `UC_ERR_READ_UNMAPPED` / `UC_ERR_WRITE_UNMAPPED`；已完成前缀保留；我方保护恢复失败进入已有致命边界；内部调用保护两个当前错误值 |
 | `uc_vmem_read` / `uc_vmem_write`（原接口） | 同 `uc_mem_read` / `uc_mem_write`；调用方按约定传入零或单一 READ / WRITE / EXEC，`prot` 按样本视图逐页核对（X 取 region 当前 X，R/W 取 Windows 实际保护，guard 与 `PAGE_NOACCESS` 页不可读） | 同上 | 同上；实际页面权限不满足返回 `UC_ERR_READ_PROT` / `UC_ERR_WRITE_PROT` / `UC_ERR_FETCH_PROT`；不另设 `prot` 参数预检 |
 | `uc_vmem_translate`（原接口） | 无地址翻译 | — | 输出等于输入地址 |

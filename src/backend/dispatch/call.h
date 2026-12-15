@@ -27,8 +27,8 @@ void call_init(void);
 void call_forget(gaddr_t base, size_t size);
 /* CPU 已停、当前线程、无项目锁/VEH；修改本次安装输入，不执行 Windows。 */
 void call_prepare(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t target);
-void call_prepare_syscall(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t continuation,
-                          runtime_syscall_gate_t gate);
+void call_prepare_gate(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t target,
+                       gaddr_t continuation);
 /* 只读实际返回值、PC/SP；只消费 scope 范围，不读取 runtime 布局或 Uc。 */
 void call_return(call_scope_t *scope, const call_return_t *result);
 /* 本线程、无项目锁、非 VEH。借用 count 个 UTF-16 代码单元，返回带引号的 UTF-8 文本。

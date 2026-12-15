@@ -46,9 +46,9 @@ CLSID 和真实工厂来源只用于所属模块的固定绑定步骤；准确�
  * target 为实际原目标。选择绑定、记录参数及待返回项后仅修改入口 PC。 */
 void call_prepare(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t target);
 /* 同上；先由 syscall_adapt 以实际门输入建立临时帧并适配 NT ABI，
- * continuation 为门续行 PC。未收录的服务号沿 syscall 给出的返回桩现场执行。 */
-void call_prepare_syscall(call_scope_t *scope, runtime_cpu_state_t *context,
-                          gaddr_t continuation, runtime_syscall_gate_t gate);
+ * target 是已收录服务的实际 NT 入口，continuation 为门续行 PC。 */
+void call_prepare_gate(call_scope_t *scope, runtime_cpu_state_t *context,
+                       gaddr_t target, gaddr_t continuation);
 /* 本承载线程、非 VEH、无项目锁；只读实际现场的 PC/SP 与返回值。
  * runtime 选择实际帧的 call_scope 并传入，只消费本范围的待返回日志，不读取 Uc。
  * callback 返回只提供这些日志字段，不提供完整 CONTEXT 或 HOST 完成信号。 */
@@ -63,7 +63,7 @@ void call_forget(gaddr_t base, size_t size);
 
 `call_prepare` 命中绑定时，只把交接 CPU 现场 的 PC 改为 `b->hook`，参数与返回地址仍保留在样本原帧中。包装在 GUEST 域的样本栈上执行，返回样本代码时经 NX 与 landing 回到宿主。HOOK 不依赖线程暂存，也没有“入口读一次”的时序约束。原型相同的别名（含同一 HOOK 在不同模块的直接导出）各自使用一个包装，共享内部实现。
 
-syscall 门帧布局、ABI 适配、门续行恢复及未收录服务号的进入方式统一归 [syscall](syscall.md#syscall)；dispatch 在适配完成后才识别具体 NT HOOK 及打印参数。
+syscall 门帧布局、ABI 适配、门续行恢复及未收录服务号的进入方式统一归 [syscall](syscall.md#syscall)；runtime 完成适配后，将实际 NT 目标和日志续行交 dispatch；dispatch 识别具体 NT HOOK 及打印参数。
 
 ## 同原型 HOOK 完成一次调用
 
