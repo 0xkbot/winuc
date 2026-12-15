@@ -88,7 +88,7 @@ unsigned uc_win_tb_flush_count(uc_engine *uc);
 void uc_win_hook_return(uc_engine *uc, uintptr_t jit_return,
                         unsigned flush_count, bool counted);
 
-/* 门种类（docs/syscall.md#门种类）：emu 退出点按实际指令写入 runtime_instance_t.syscall_gate，runtime_execute 交 syscall_adapt。闭集。 */
+/* 门种类（docs/syscall.md#门种类）：emu 退出点按实际指令写入 runtime_instance_t.syscall_gate，runtime_execute 交 syscall_prepare。闭集。 */
 typedef enum runtime_syscall_gate {
     RUNTIME_GATE_SYSCALL,  /* x64 SYSCALL：服务号 EAX，参数 R10 / RDX / R8 / R9 与原 SP+0x28 起的栈参数 */
     RUNTIME_GATE_SYSENTER, /* x86 SYSENTER：服务号 EAX，参数自 EDX+8 */
@@ -177,6 +177,11 @@ uc_err runtime_mem_access(uc_engine *uc, uint64_t address, uint32_t prot, void *
  * （docs/runtime.md#执行边界）。 */
 void runtime_exit_request(uc_engine *uc);
 
+/* 原 uc_ctl 调用：INIT 借用已打开、尚未初始化 CPU 的实例；失败仍归调用者 uc_close。
+ * RUN 完整推进 TLS/入口/启动 CONTEXT 续行，completed=0 表示主动取消。
+ * 当前承载线程、无项目锁/非 VEH；path/info/completed 仅借用本次调用。 */
+uc_err runtime_init(uc_engine *uc, const wchar_t *path, uint64_t base, uc_win_info *info);
+uc_err runtime_run(uc_engine *uc, uint64_t entry, bool tls, int *completed);
 /* 原 uc_emu_start 的实际 Windows 执行段；本次 C 帧在函数内建立并结束。
  * true 表示最外层公开执行已返回，uc_emu_start 完成原收尾和超时线程 join 后暂停线程表中的其他线程。 */
 bool runtime_execute(uc_engine *uc);

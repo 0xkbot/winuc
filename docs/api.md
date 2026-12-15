@@ -14,6 +14,7 @@ typedef struct api_binding {
     const api_signature_t * __ptr64 signature;    // 登记时关联所属 ABI 的生成签名，NULL 表示无签名；发布后只读
     uint64_t hook;                      // 固定同原型入口；0 表示执行原目标；发布后只读
     _Atomic(gaddr_t) target;             // 唯一实际入口，release 写 / acquire 读；0 为未绑定或已卸载
+    uint64_t syscall_hook;              // 固定自定义syscall封装；0表示按真实NT入口转交；发布后只读
 } api_binding_t;
 typedef struct api_export {
     const char *module;                  // 静态小写模块名
@@ -47,7 +48,7 @@ static size_t api_method_set_count;
 
 模块内符号数组在模块登记时一次构造，count 表示有效项数；只有动态装卸的模块表保留 capacity 管理扩容。索引只保存 binding 指针，不复制实际地址、名称、handler 或签名。模块范围来自 Windows 的装载信息，仅用于本后端符号索引，不建立模块引用或替代 Windows 模块生命周期。
 
-api_binding_t 的名称与签名指针各使用明确的 64 位存储槽，hook 和 target 同样为 64 位，两种执行 ABI 直接借用同一记录，不建立 target_address / binding_address 引用表。x86 名称和签名取回通过本 ABI 的访问器完成约定的无损往返，不增加来源判断或窄化校验；可变参数日志必须传访问器返回的本 ABI 指针值。
+api_binding_t 的名称与签名指针各使用明确的 64 位存储槽，hook、syscall_hook 和 target 同样为 64 位，两种执行 ABI 直接借用同一记录，不建立 target_address / binding_address 引用表。x86 名称和签名取回通过本 ABI 的访问器完成约定的无损往返，不增加来源判断或窄化校验；可变参数日志必须传访问器返回的本 ABI 指针值。
 
 `api_match` 先二分定位 base 不大于目标地址的最后一个模块，以 `target - base < size` 判断归属，再二分匹配模块内的精确 target。无模块或无符号返回 NULL，不执行内存归属查询、导出读取或 `sigdb_find`。
 
@@ -169,3 +170,5 @@ void api_register_native(api_binding_t *bindings, size_t count);
 方法的名称、签名、handler 以及所属代码位置在初始化时确定。对象实例的创建、销毁不修改登记，api 不持有 COM 对象。临时真实接口释放前，api 登记非导出方法的模块名与 RVA 为只读位置；WoW64 原生 NT 模板沿首次模块登记取得完整地址归属。模块名及 RVA 只用于模块重载时恢复实际 target，target 仍是执行入口的唯一权威值。位置数组由 api_register_methods 按模板数量一次取得，进程期持有；模块名首次归属时复制并持有。HOST 方法登记通过 [GetModuleHandleExW](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getmodulehandleexw) 的 FROM_ADDRESS | UNCHANGED_REFCOUNT 与 [K32GetModuleBaseNameW](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getmodulebasenamew) 取得代码模块名，不增加模块引用；这两项实际失败同样经 common 固定通道终止。方法集合保留所属 ABI，以区分 WoW64 的同名 x86/x64 模块。后续模块加载按模块名、ABI 和固定 RVA 恢复 target，卸载清零 target；普通导出仍按新映像导出表解析。
 
 运行时不再提供 api_bind_method，不再追加方法地址、扩容模块内符号数组或为方法登记保留重试、查重、别名链及空记录。静态方法数组和只读位置共同提供初始化与重载所需信息，不保存对象身份或 vtable 实例副本。WoW64 原生 NT 模板以 code64=true 登记，其余模板按宿主 ABI 登记。
+
+系统调用服务号表在上述索引完成后建立，只借用稳定binding；syscall_hook的调用规范、参数视图及封装归[syscall](syscall.md#自定义入口与参数宏)，普通hook原型保持不变。

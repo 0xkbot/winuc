@@ -4,16 +4,16 @@
 
 ## 后端生命周期
 
-后端的生命周期与进程相同。进程内首次调用[定制接口](runtime.md#定制接口) `uc_win_init` 时，后端通过 `InitOnceExecuteOnce` 调用 runtime 的唯一初始化回调，完成一次初始化。此后，只有 `uc_win_init` 建立的接管实例与后端自建的内部实例使用 Windows 后端。`uc_open` 打开的实例保持原 Unicorn 行为，不接入后端，也不触发初始化。
+后端的生命周期与进程相同。进程内首次调用[定制接口](runtime.md#定制接口) `UC_CTL_WIN_INIT` 时，后端通过 `InitOnceExecuteOnce` 调用 runtime 的唯一初始化回调，完成一次初始化。此后，只有 `UC_CTL_WIN_INIT` 接管的实例与后端自建的内部实例使用 Windows 后端。`uc_open` 打开的实例保持原 Unicorn 行为，不接入后端，也不触发初始化。
 
 后端不显式释放：样本运行后，PEB、已装载模块和真实线程均已改变进程状态，因此一个进程只服务一个样本。后端自有资源与 Windows 对象在进程结束时由 Windows 回收。接管实例仍由调用方以 `uc_close` 释放，释放实例不结束后端的生命周期。
 
 ```mermaid
 flowchart LR
-    open[首次 uc_win_init] --> once[InitOnceExecuteOnce → runtime_backend_init]
+    open[首次 UC_CTL_WIN_INIT] --> once[InitOnceExecuteOnce → runtime_backend_init]
     once --> s1[1 common] --> s2[2 trace_init] --> s3[3 平台策略] --> s4[4 region_init]
-    s4 --> s5[5 env：TLS 索引、注册 VEH] --> s6[6 time_init] --> s7[7 system / process / hardware 初始化] --> s8[8 syscall 服务号表]
-    s8 --> s9[9 WMI / DXGI 主动初始化 / native64 登记 → api_init] --> ready[允许 guest 执行]
+    s4 --> s5[5 env：TLS 索引、注册 VEH] --> s6[6 time_init] --> s7[7 system / process / hardware 初始化] --> s8[8 WMI / DXGI / native64 登记 → api_init]
+    s8 --> s9[9 syscall 服务号表] --> ready[允许 guest 执行]
 ```
 
 | 步骤 | 动作 | 顺序依据 |
@@ -25,8 +25,8 @@ flowchart LR
 | 5 env | `TlsAlloc` 取得 `runtime_thread_tls`；建立[终结与返回边界](runtime.md#终结帧与返回边界)，测量[断点 PC 调整](exception.md#仿真指令故障向-windows-投递)；以 First=1 注册我方 VEH，句柄由所属 ABI 的 context_veh.c 持有 | 先于 guest 执行与首次 NX |
 | 6 [time_init](handlers/time.md#接口) | 取宿主时间基准 | 时间视图先于 guest |
 | 7 system / process / hardware | system_init 保存地址空间元数据，process_init 清零 PEB.BeingDebugged / NtGlobalFlag，hardware_init 写画像 NumberOfProcessors | 先于 guest |
-| 8 syscall | `syscall_init` 建立 [两种 ABI 的服务号表](syscall.md#服务号表) | 只读 ntdll 导出 |
-| 9 dispatch / api | WMI / DXGI 主动创建真实对象取得固定方法地址、释放临时接口并登记所属 ABI 签名；WoW64 同时登记 memory_register_native / 各 handler 的 register_native 的原生 NT 绑定，再由 [api_init](api.md#注册与填表)登记通知、建立已加载模块的两级符号索引 | 模板先于模块登记建立，装卸通知和实际调用共用 api 所有的索引 |
+| 8 dispatch / api | WMI / DXGI 主动创建真实对象取得固定方法地址、释放临时接口并登记所属 ABI 签名；WoW64 同时登记 memory_register_native / 各 handler 的 register_native 的原生 NT 绑定，再由 [api_init](api.md#注册与填表)登记通知、建立已加载模块的两级符号索引 | 模板先于模块登记建立，装卸通知和实际调用共用 api 所有的索引 |
+| 9 syscall | `syscall_init` 建立[两种ABI服务号表](syscall.md#服务号表)，一次关联已完成的API绑定 | API索引先于服务号表，guest执行前完成 |
 
 ```c
 /* runtime 的唯一 InitOnce 回调依次调用 common_init、trace_init、common_platform_init，再建立各模块。
@@ -35,7 +35,7 @@ void common_init(void);
 void common_platform_init(void);
 ```
 
-后端初始化的任一步实际失败时，均沿[致命终止](#致命终止)路径结束，不经 `uc_win_init` 返回；第 2 步之前没有记录目的地。后端自有资源与线程记录不在进程结束前统一释放；已终止线程的记录只在下次线程登记时回收（见 [runtime](runtime.md#线程登记与回收)）。
+后端初始化的任一步实际失败时，均沿[致命终止](#致命终止)路径结束，不经 `UC_CTL_WIN_INIT` 返回；第 2 步之前没有记录目的地。后端自有资源与线程记录不在进程结束前统一释放；已终止线程的记录只在下次线程登记时回收（见 [runtime](runtime.md#线程登记与回收)）。
 
 ## 初始化与状态
 
@@ -309,13 +309,13 @@ bool common_same_object(HANDLE first, HANDLE second);
 flowchart LR
     failed[运行时实际内部失败] --> fixed[发现处 common 生成固定单行写 runtime-fault.log，无堆 / CRT / 通用格式化]
     fixed --> boundary{可经接口返回？}
-    boundary -->|是：如 uc_win_init 的实际失败| returned[common_failure_record 返回后，调用方按接口返回 uc_err]
+    boundary -->|是：如 UC_CTL_WIN_INIT 的实际失败| returned[common_failure_record 返回后，调用方按接口返回 uc_err]
     boundary -->|否| terminate[common_failure_fatal 沿内部原生终止路径结束]
     guest[guest 指令故障：栈溢出 / guard / 除零等样本侧异常] --> windows[恢复 guest 环境后交 Windows 异常分派，不进入后端致命路径]
     api[普通 API 的实际失败] --> result[保留原返回值或 Windows 异常]
 ```
 
-后端自身的实际失败只有一条诊断路径。无论失败发生在普通路径、VEH、汇编交接、必要访存、线程登记前后，还是 `trace_log` 自身写入时，都在发现处由 common 生成下文定义的固定单行，并交给预开的最小通道 `runtime-fault.log`。记录后，致命失败终止进程；可经接口返回的失败，例如 [uc_win_init](loader.md#接口) 装载失败，由调用方返回 `uc_err`。
+后端自身的实际失败只有一条诊断路径。无论失败发生在普通路径、VEH、汇编交接、必要访存、线程登记前后，还是 `trace_log` 自身写入时，都在发现处由 common 生成下文定义的固定单行，并交给预开的最小通道 `runtime-fault.log`。记录后，致命失败终止进程；可经接口返回的失败，例如 [UC_CTL_WIN_INIT](loader.md#接口) 装载失败，由调用方返回 `uc_err`。
 
 `trace_log` 只写行为日志，不承担诊断，因此不存在诊断递归。故障通道成功打开前没有记录目的地：私有终止入口尚未建立时直接 fast-fail，建立后直接调用该入口终止；不调用记录函数。trace_init 在本次调用栈构造路径并打开通道，此后才通过私有堆保存长期目录。
 
@@ -353,7 +353,7 @@ runtime_failure operation=memory_copy status=0x00000000c0000005 address=0x000000
 | 后端为自身故障投递或其它交接动作发起的 NT 调用返回失败，含后端安装现场的 `NtContinue` 返回 | `operation` 为发现处的静态调用名，如 `NtRaiseException`、`NtContinue`；`status` 为本次实际状态 |
 | 无法完成已确认的我方 NX 交接 | `operation` 为发现处实际失败的调用名，`status` 为其实际状态；`reason` 为发现处静态原因；`pc`、`sp` 取本次 CPU 输入或交接 `CONTEXT` |
 | 本进程必要拷贝发生实际访存异常 | `operation=memory_copy`；`status` 与 `address` 取 Windows 异常记录，`size` 为本次拷贝长度；失败即终止，不报告无法确定的完成量 |
-| `uc_win_init` 创建 guest 栈失败 | `operation=RtlCreateUserStack`，`status` 取原始 NTSTATUS。先写入 `runtime-fault.log`，再释放本次实例资源并返回 `UC_ERR_NOMEM` |
+| `UC_CTL_WIN_INIT` 创建 guest 栈失败 | `operation=RtlCreateUserStack`，`status` 取原始 NTSTATUS。先写入 `runtime-fault.log`，再释放本次实例资源并返回 `UC_ERR_NOMEM` |
 | 其余后端自身调用的实际失败（初始化第 3 步起、线程登记、普通路径、可返回接口的失败） | `operation` 为发现处实际失败的调用名，`status` 为其实际状态；需要定位对象时加 `reason` 或 `address` / `size` |
 | `trace_log` 自身写线程日志失败 | `operation=NtWriteFile`，`status` 为原 NTSTATUS，`size`、`transferred` 为本段请求与 IOSB 的实际完成字节数 |
 

@@ -1,6 +1,6 @@
 # runtime：初始化、真实线程与原 Unicorn 执行
 
-WinUc 封装 UC 并增加 Windows API 复用能力；Python 脚本通过 WinUc 使用 UC 的执行及分析能力，见[项目定位](README.md#项目定位)。底层 Windows 扩展仅新增公开初始化函数 `uc_win_init`；Python 方法的封装契约与当前实现见[Python 绑定](#python-绑定)。原子操作、取指与代码缓存的既有实现契约见下文 [emu](#emu)。
+WinUc 封装 UC 并增加 Windows API 复用能力；Python 脚本通过 WinUc 使用 UC 的执行及分析能力，见[项目定位](README.md#项目定位)。底层通过原 `uc_open` / `uc_ctl` 接入 Windows 后端，不新增公开 C 函数；Python 方法的封装契约与当前实现见[Python 绑定](#python-绑定)。原子操作、取指与代码缓存的既有实现契约见下文 [emu](#emu)。
 
 ## 共源状态与 Windows 布局访问
 
@@ -78,6 +78,8 @@ typedef struct runtime_instance {
     runtime_fields_t sample; /* 当前实例离开实际执行帧后保存的 guest 环境。 */
     native_fields64_t sample64; /* 同一实例的真实 TEB64 样本字段视图。 */
     gaddr_t initial_sp; /* Installed once by lazy CPU initialization. */
+    void * __ptr64 startup_storage; /* 实例拥有的可写启动 CONTEXT 存储，首次 run 取得，关闭释放。 */
+    struct runtime_startup * __ptr64 startup; /* 仅借用当前 run 的调用帧和启动阶段，返回即撤销。 */
     bool loaded_image; /* This instance acquired loader ownership. */
     call_state_t * __ptr64 calls; /* Instance-owned pending call records, shared by its nested scopes. */
     void * __ptr64 native_owner; /* Held only while the oldest real native call remains on its stack. */
@@ -251,7 +253,7 @@ typedef struct runtime_native_entry {
 
 `uc_close` 先调用 `runtime_close`。没有在途原生调用或其承载线程已经真实结束时，可以释放实例；否则只在原线程上用现有现场安装和 `uc_emu_start` 驱动 [RtlUnwindEx](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtlunwindex)／RtlUnwind，完成真实 finally 与自有资源收尾后再释放。错误线程、当前 ABI 与保存的原生调用 ABI 不同，或正常停止但尚未到达关闭完成落点时，返回 `UC_ERR_RESOURCE`；UC 的实际错误原样返回。不释放仍被引用的实例、栈、映像或日志。被中断时当前 CPU 保留实际执行现场，脚本可沿普通执行接口继续。实际完成落点只把完成 PC 交给宿主，由实际执行帧的完成边界释放原生调用所有者；即使这次结束是从中断处公开继续，随后关闭也可直接释放实例。完成和释放之间不启动分析暂停。后端不保存待执行的 close 请求。guest 栈本身不满足 Windows 展开前提时，仍由 Windows 处理实际异常，不承诺修补其元数据或栈。
 
-Python `WinUc.close()` 只在 C 关闭成功后撤销 finalizer 和 handle。GC 同样调用 C 关闭；其失败可见，不把失败当成功，也不创建异线程清理任务。脚本必须在原线程显式关闭仍有原生调用的实例，再丢弃最后引用。Windows 对象和其它样本线程的同步仍由脚本负责。
+Python `Uc.close()` 只在 C 关闭成功后撤销 finalizer 和 handle。GC 同样调用 C 关闭；其失败可见，不把失败当成功，也不创建异线程清理任务。脚本必须在原线程显式关闭仍有原生调用的实例，再丢弃最后引用。Windows 对象和其它样本线程的同步仍由脚本负责。
 
 ```c
 /* 当前调用线程；无项目锁/VEH。成功后 uc_close 才能释放实例。 */
@@ -587,18 +589,32 @@ clang-cl 下，`uc_setjmp` 声明带有 `__attribute__((returns_twice))`，使�
 
 ## 定制接口
 
-唯一新增的公开函数用于初始化。path 为 NULL 时只建立接管实例；path 非 NULL 时先装载样本，但不执行样本入口、初始 TLS callback 或 DllMain。base 为 0 时由 Windows 选址；非 0 时先请求首选地址，实际装载失败后交原文件让 Windows 选址。Windows 成功返回的实际地址始终通过 `info.image_base` 返回，不要求等于请求值。
+初始化和完整运行复用 `uc_ctl`，不导出单独的初始化或执行函数。`uc_open` 仍只创建普通实例；Windows Python 的 x86 `Uc` 构造随后接管同一实例。非 Windows Python 保留原 UC 路径，接受但不消费 `path` / `base`，不装载 PE，也不尝试启动 Wine。
 
 ```c
 typedef struct uc_win_info {
-    uint64_t image_base, entry, tls_callbacks; /* 实际映像地址；无样本时为 0 */
-    uint64_t sp, return_address; /* 初始调用帧；执行期间不改写此结果 */
+    uint64_t image_base, entry, tls_callbacks;
+    uint64_t sp, return_address;
 } uc_win_info;
-uc_err uc_win_init(uc_mode mode, const wchar_t *path, uint64_t base,
-                   uc_engine **uc, uc_win_info *info);
+/* uc_open 后、首次 CPU 操作前、本线程、无锁/非 VEH。 */
+uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_INIT, 3), path, base, &info);
+/* 本线程、无锁/非 VEH；entry 为实际 VA，tls 为 int，completed 为 int 输出。 */
+uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_RUN, 3), entry, tls, &completed);
 ```
 
-mode 与宿主位数匹配。首次初始化建立后端环境；初始化函数创建实例、guest 栈，并按请求装载映像。完全成功后才向调用方交付实例和初始化结果。可经接口返回的实际失败将句柄输出置为 NULL，初始化信息仅在成功时写入。没有 PE 入口的映像返回 entry=0。PE32 无法表示的首选地址沿由 Windows 选址的路径装载。CPU 使用原 lazy 初始化，调用方仍可在首次 CPU 操作前配置型号。CPU 初态在 reset 后、调用者首次寄存器操作前写入一次；实例通过 uc_close 关闭。
+INIT 的三个参数分别为 `const wchar_t *`、`uint64_t`、`uc_win_info *`。path 为 NULL 时只建立接管实例；否则装载样本，不执行初始 TLS、DllMain 或入口。base 为 0 时由 Windows 选址，非 0 时为首选请求，实际地址通过 image_base 返回。无 PE 入口时 entry=0。mode 与 Windows Python 位数匹配；CPU 保持 lazy 初始化，可在首次 CPU 操作前设置型号。
+
+INIT 成功才写 info；实际栈创建失败返回 UC_ERR_NOMEM，装载失败返回 UC_ERR_MAP，调用者仍拥有原 uc_open 句柄并通过 uc_close 释放已取得的实例资源。后端全局初始化的致命失败按 common 契约处理。Python 构造失败立即关闭本次实例，不交付对象。
+
+RUN 为完整运行，不接受 until、count 或 timeout；本次暂不使用原分析 exits 配置，返回后恢复其启用状态。仅使用当前实例取得的映像，未装载映像的实例可从显式 entry 运行脚本写入的代码，不借用其它实例的 PE/TLS。默认依次调用当前 PE 数组中的全部初始 TLS callbacks，再调用指定入口；tls=0 跳过初始 TLS。TLS 以 `(image_base, DLL_PROCESS_ATTACH, NULL)` 调用；DLL 入口以 `(image_base, DLL_PROCESS_ATTACH, startup_context)` 调用。x86 自动建立 stdcall 栈，x64 自动建立寄存器参数、对齐栈和 shadow space。DLL 入口为 PE 入口（可含 CRT），不是另行查找导出 DllMain。EXE 执行 PE 启动入口，由 CRT 取得 main/WinMain 参数。
+
+RUN 在同一个公开执行帧中推进各阶段，阶段正常返回及内部缓存退出不返回 Python，不触发阶段间分析暂停。DLL BOOL=FALSE 时结束并返回 UC_ERR_MAP，不补造系统 loader 的 detach/卸载流程；其它实际执行错误返回原 uc_err。正常 DLL 入口返回后恢复启动 CONTEXT；其默认续行是本实例返回边界，入口修改 PC/SP 等字段后执行修改后的续行。EXE 的启动 CONTEXT 指向指定 PE 入口；TLS 完成后恢复它并继续运行。原生 ExitProcess 等仍直接结束承载进程，不能变成库返回。
+
+启动 CONTEXT 的存储由实例在首次 RUN 取得，后续 RUN 重新建立本轮内容，uc_close 释放；通过 common 的系统布局和 CPU 转换建立，不借用 HOST 续行或 Unicorn CPU-only context。它是样本可读写的启动续行输入，不是另一份当前 CPU；恢复之后当前 CPU 仍由 Uc 唯一拥有。分析映像不是系统启动装载，DLL 的默认续行是分析返回边界，不冒充承载 Python 进程的初始线程现场。普通 DLL 返回以完成本轮启动为结束；不额外等待或终止样本线程。
+
+RUN 正常完成置 completed=1；显式 emu_stop 在阶段未完成时取消本轮并置 completed=0，保留当前 CPU、Windows 在途帧和启动 CONTEXT，后续可用 emu_start 手动继续。取消不会自动继续剩余启动阶段，不建立恢复计划。异常或 hook 错误立即退出，不推进下个阶段。再次 RUN 是重新启动调用序列，不是继续取消的调用；同步及在途帧生命周期由调用方遵守实例关闭契约。
+
+平台依据：[DllMain](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain)、[TLS directory](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-directory)、[x64 ABI](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention?view=msvc-170)。启动 DLL 的第三参数指向 CONTEXT 的系统观察及适用边界见 [loader](loader.md#装载)；Wine 11.0 的 ntdll loader 的 LdrInitializeThunk/process_attach 传递启动 context，而 call_tls_callbacks 独立传 NULL，见 [Wine 11 loader](https://github.com/wine-mirror/wine/blob/wine-11.0/dlls/ntdll/loader.c)。
 
 ### 接管实例上的接口
 
@@ -650,48 +666,24 @@ WinUc 中 CPU 事件先交原 Unicorn 用户 hook；`UC_HOOK_INSN_INVALID` 返�
 
 ### Python 绑定
 
-`WinUc` 直接调用 `uc_win_init` 建立实例，不执行 Python 绑定与 DLL 的版本号匹配预检。普通 `Uc` 保留上游构造行为。
-
-Python 绑定与对应位数的 DLL 作为同一个 `unicorn` wheel 安装。本项目分发版本为 `2.1.4+winuc.1`，底层 Unicorn API 版本仍为 2.1.4。DLL 位于包内 `unicorn/lib/unicorn.dll`，沿绑定原有加载路径取得；安装方式不改变构造方法、执行控制或状态所有权。构建和安装命令见 [ops](../ops.md#构建-python-wheel)。
+Python 绑定复用原始 `Uc` 类及其架构子类，不提供 `WinUc` 类或兼容别名。构造不执行绑定/DLL 版本匹配预检。
 
 ```python
-class WinUc(UcIntel):
-    def __init__(self, mode, path=None, base=0, cpu=None): ...
+class Uc:
+    def __init__(self, arch, mode, cpu=None, *, path=None, base=0): ...
+    def run(self, entry=None, *, tls=True) -> bool: ...
     def close(self): ...
 ```
 
-**已确认封装契约**：WinUc 是脚本使用 UC 能力的统一入口；需要适配的 Python 接口按鸭子类型由同名方法接管，其余复用 UC 已有实现。方法接管同时追踪到实际执行、CPU、真实内存、hooks 与返回消费者；Python 不保存另一份 CPU 或页面属性状态。调用方使用同一个 WinUc 对象执行、停止、读改状态和继续，必要的原生调用续行由底层保留。
+Windows Python（sys.platform == 'win32'，包括 Wine 启动的 Windows Python）的 x86 Uc 经 uc_open / UC_CTL_WIN_INIT 接管；其它宿主及架构使用原 uc_open 路径。检测依据是运行解释器的实际平台，不检测 Wine 环境变量、发行版或 DLL 符号。path 支持字符串及 PathLike，base 为首选请求。Windows 后端按对应位数 Windows wheel 分发，原始 UC 库和平台分发方式继续用于非 Windows 宿主。
 
-`WinUc(UcIntel)` 重写构造和实例创建，调用 `uc_win_init` 并将输出转换成 `win_info`。[实例关闭](#实例关闭)由 `WinUc.close()` 完成。执行及分析方法复用 Uc 实现，底层通过同一实例接入 Windows 后端。Python 对象不另外保存 CPU 或内存属性状态。
+同一对象复用执行、停止、寄存器、context、内存、hooks 及控制方法。Python 不另存 CPU 或页面状态。close 只有在 uc_close 成功后才撤销 finalizer、清空句柄和 callback 引用；失败抛 UcError 并保留对象。
 
-`win_info` 是按属性访问的初始化结果对象，字段如下。它与 C 的 `uc_win_info` 分别表达 Python 使用结果和原生 ABI，不共享布局。
+Windows 接管成功后，win_info 按属性提供 image_base、entry、tls_callbacks、sp、return_address；前两个无样本时为 0，tls_callbacks 为构造时按指针宽度读取零结尾 PE 数组所得的实际函数地址元组，无回调时为 ()。sp/return_address 为初始调用帧。它们是初始化输出，不随运行刷新。C 输出只借用构造栈，不长期保存回调数组地址。RUN 则按本次实际 PE 数组调用初始回调，不将该分析用元组作为另一份运行计划。
 
-| Python 字段 | 类型与契约 |
-|---|---|
-| `image_base` / `entry` | `int`，实际映像基址 / PE 入口；无样本时为 `0` |
-| `tls_callbacks` | `tuple[int, ...]`，按 PE 数组顺序排列的初始回调函数实际地址；无回调时为 `()` |
-| `sp` / `return_address` | `int`，构造准备的 guest 栈初始指针 / 返回边界 |
+run 的 entry=None 取 win_info.entry，显式 entry 为实际 VA；tls 默认为 True。正常完成返回 True，主动取消返回 False；执行错误抛 UcError，Python hook 异常按原绑定返回。run 适用于 Windows 接管实例；普通 UC 的原始执行控制由 emu_start 提供。run 没有自动 TLS-once 状态，每次调用均执行参数指定的完整启动序列。
 
-构造成功取得原生初始化结果后，绑定按本进程指针宽度直接读取 C 输出指向的零结尾回调数组，一次性生成地址元组；零终止项不进入元组，不经 `mem_read` 转发。C 输出仅在构造调用栈中使用，Python 结果不保留数组地址。回调地址元组和其余字段均为初始化结果，执行后不刷新，不跟踪样本对原数组的后续修改；没有回调时无需读取数组。
-
-```mermaid
-sequenceDiagram
-    participant P as Python 脚本
-    participant F as WinUc 构造
-    participant C as uc_win_init / loader
-    P->>F: WinUc(mode, path, base, cpu)
-    F->>C: 原生初始化与可选装载
-    C-->>F: 实际映像地址 / TLS 数组 VA / 初始调用帧
-    F->>F: 读取本进程指针数组，生成回调地址元组
-    F-->>P: win_info；不执行样本
-    P->>F: 直接遍历 tls_callbacks，逐个 emu_start
-```
-
-WinUc 不提供运行策略方法。脚本直接遍历 `win_info.tls_callbacks` 并安排初始调用；初始 TLS、DllMain 和入口的参数、栈布局、执行顺序及限制由脚本通过 WinUc 设置。Python 不实现系统 handler。
-
-### 定制接口边界
-
-真实地址、系统 CONTEXT、平台异常分派及线程同步约束见所属模块。普通 uc_open/Uc 实例不接入 Windows 后端。
+初始化与运行分开；脚本也可直接使用 emu_start 自行安排 TLS、DLL 和任意函数，不被 run 强制接管。Python 不实现系统 handler。真实地址、CONTEXT、异常分派及线程同步按所属模块契约执行。
 
 接管CPU自有的用户段描述符表由Uc取得并释放。保存的CPU context同时拥有这张自有表的字节副本，其自有GDTR以context模式元数据中的归属位表示，内容不保存context缓冲区的裸指针；context_reg_*按当前context地址计算副本位置，恢复到Uc时指向目标Uc自有表。Python既有bytes/pickle搬移context后仍可直接读写和恢复。因此离开原Uc生命周期后，context_reg_*仍可独立消费该context。样本设置的外部GDTR/LDT地址仍是guest内存地址，CPU context不复制其内存或生命周期。
 

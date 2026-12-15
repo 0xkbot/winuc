@@ -182,24 +182,29 @@ BOOL process_get_process_affinity_mask(const api_binding_t *b, HANDLE process, P
 
 #endif
 
-/* Only the original ABI entry is distinct; policy runs in the shared function above. */
+/* NT原型入口与syscall参数封装共用上面的策略实现。 */
 #if defined(UC_WIN_NATIVE64)
 NTSTATUS NTAPI process_query_information_entry(HANDLE process, PROCESSINFOCLASS info_class, PVOID info, ULONG length, PULONG returned)
 {
     return process_nt_query_information_process(&process_native_bindings[0], process, info_class, info, length, returned);
 }
+NTSTATUS NTAPI process_query_information_entry_syscall(SYSCALL_PARAMETERS)
+{
+    return process_query_information_entry(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PROCESSINFOCLASS, 1), SYSCALL_ARG(PVOID, 2), SYSCALL_ARG(ULONG, 3), SYSCALL_ARG(PULONG, 4));
+}
 #elif !defined(_WIN64)
 /* 共享指针和入口在注册时写入，静态存储只做零初始化。 */
 #define PROCESS_NATIVE_METHODS(X) \
-    X(0, "NtQueryInformationProcess", process_query_information_entry)
+    X(0, "NtQueryInformationProcess", process_query_information_entry, process_query_information_entry_syscall_abi64)
 api_binding_t process_native_bindings[1] = {0};
 void process_register_native(void)
 {
     const uint64_t args[17] = {0};
     common_native_call64((uintptr_t)process_init_abi64, args);
-#define METHOD_BINDING(index, symbol, entry) \
+#define METHOD_BINDING(index, symbol, entry, syscall_entry) \
     process_native_bindings[index].name = symbol; \
-    process_native_bindings[index].hook = (uintptr_t)entry##_abi64;
+    process_native_bindings[index].hook = (uintptr_t)entry##_abi64; \
+    process_native_bindings[index].syscall_hook = (uintptr_t)syscall_entry;
     PROCESS_NATIVE_METHODS(METHOD_BINDING)
 #undef METHOD_BINDING
     api_register_native(process_native_bindings, sizeof(process_native_bindings) / sizeof(process_native_bindings[0]));

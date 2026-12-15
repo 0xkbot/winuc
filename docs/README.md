@@ -26,19 +26,19 @@ src/backend/
 
 **WinUc 是对 Unicorn Engine 的封装，增加了 Windows API 复用能力，为 Python 分析脚本提供统一的使用入口。脚本通过 WinUc 使用 UC 的执行控制、寄存器、上下文（context）、内存和钩子（hooks）接口。样本调用 Windows API 时，后端将执行交给真实 Windows；返回样本代码后，再由 UC 继续仿真。** 核心上下文切换、Windows 原生 API 复用和基础 handler 均集成在 Unicorn 内部。
 
-需要适配的接口由 WinUc 以同名 Python 方法接管，调用方式遵循鸭子类型，并复用 UC 已有能力。Python 封装和底层 Windows 适配共同完成一次调用。使用者始终操作同一个 WinUc 对象，反复执行、停止、读取和修改状态，然后继续执行。底层负责衔接 CPU 状态、真实进程内存，以及继续 Windows 调用所需的现场。
+需要适配的接口由 WinUc 以同名 Python 方法接管，调用方式遵循鸭子类型，并复用 UC 已有能力。Python 封装和底层 Windows 适配共同完成一次调用。使用者始终操作同一个 Uc 对象，反复执行、停止、读取和修改状态，然后继续执行。底层负责衔接 CPU 状态、真实进程内存，以及继续 Windows 调用所需的现场。
 
 接口设计和修复以这条使用主线为准，不以补齐 WinUc 与普通 Uc 的全部差异为目标。封装不能裁剪 UC 能力、建立另一套执行控制模型，或要求脚本协调两套状态。
 
 本项目供外部 Python 分析项目使用，主要用途是解密算法仿真和数据分析，运行环境为隔离的 Wine。脱壳策略、OEP 识别、导入恢复、内存 dump 和产物处理由仓库外的高层 Python 代码实现。库内不保存这些策略的状态，也不提供专用的采集、分析或恢复接口。
 
-普通 `uc_open` / `Uc` 实例保持 Unicorn 原有执行路径。Windows 扩展只新增 `uc_win_init`，对应 Python 的 `WinUc` 构造方法。该接口可以接收 EXE/DLL 路径和首选基址请求，完成装载后返回入口地址、TLS 回调数组地址及初始调用帧信息；Python 绑定将初始回调提取为函数实际地址元组，脚本直接遍历。脚本通过 WinUc 的执行和分析方法安排样本流程，决定初始 TLS 回调、DllMain 和入口的执行顺序。后端继续负责 Windows 原生 API 复用、真实回调、异常分派、画像和参数日志。
+Python 统一通过 `Uc(arch, mode, cpu=None, *, path=None, base=0)` 创建对象。Windows Python（包括 Wine 中的 Windows Python）的 x86 实例通过原 uc_open / uc_ctl 接入 Windows 后端；非 Windows 原生 Python 保持 UC 原有执行路径，path/base 不触发 PE 装载。删除独立 WinUc 类与 uc_win_init 导出函数。Windows 构造可装载 EXE/DLL，但不执行样本。run(entry=None, tls=True) 默认完成初始 TLS 与 PE 入口的整个启动和执行流程，或由脚本使用 emu_start 手动安排。完整参数、CONTEXT 与结束行为见 [runtime](runtime.md#定制接口)。
 
 后端职责遵守 [Windows 机制复用](../AGENTS.md#windows-机制复用)；样本调用顺序与对象同步遵守[项目规范](../AGENTS.md#windows-对象同步与-handler-收尾)。
 
 ```mermaid
 flowchart TB
-    P[Python 分析脚本] <--> F[WinUc 统一入口]
+    P[Python 分析脚本] <--> F[Uc 统一入口]
     F <--> U[UC 执行 / 停止 / 寄存器 / context / hooks]
     F <--> M
     subgraph N[Unicorn 内部 Windows 后端]
@@ -63,7 +63,7 @@ flowchart TB
 |---|---|
 | guest / 样本 | 被仿真的目标程序，及其在真实进程中的地址、栈与环境内容 |
 | 宿主 | 执行后端自身代码、持有 `uc_emu_start` 调用帧的本次线程上下文 |
-| 接管实例 | `uc_win_init` 建立或后端为新线程建立的 Uc；只有它接入后端 |
+| 接管实例 | `Uc` 构造经 uc_ctl 建立或后端为新线程建立的 Uc；只有它接入后端 |
 | 执行域 / 域 | HOST 使用宿主栈和宿主 TEB 栈环境，GUEST 使用样本栈和样本 TEB 栈环境。两栈独立，系统 CONTEXT 负责安装现场；env 在交接边界切换 TEB 字段和错误值 |
 | 真实执行 C 帧 | 一次公开调用或线程根中，用于继续 HOST 执行的实际 C 调用帧；后端不为 callback 另建执行层 |
 | 受管范围 / region | 已登记给后端的地址范围，记录 guest 归属及执行权限；拓扑变化推进全局缓存版本 |
@@ -95,7 +95,7 @@ guest 修改普通系统模块的权限或内容，以及由此引发的异常�
 
 ## 执行主线
 
-进程内首次调用 `uc_win_init` 时，先完成[后端初始化](common.md#后端生命周期)，之后才能进入下列执行主线。图中展示的是会返回的原生调用；普通进程退出仍执行 Windows 的退出流程，不转换为库调用返回。
+进程内首次调用 `UC_CTL_WIN_INIT` 时，先完成[后端初始化](common.md#后端生命周期)，之后才能进入下列执行主线。图中展示的是会返回的原生调用；普通进程退出仍执行 Windows 的退出流程，不转换为库调用返回。
 
 ```mermaid
 sequenceDiagram
@@ -179,7 +179,7 @@ sequenceDiagram
 |---|---|
 | [loader](loader.md) | 定制接口：样本 EXE / DLL 装载（可请求首选基址）、主模块身份与真实 TLS 通知 |
 | [common](common.md) | 后端生命周期与初始化顺序、基础平台资源、CONTEXT/XSTATE、错误值、私有资源及致命路径 |
-| [runtime](runtime.md) | 初始化接口（`uc_win_init` / `WinUc`）与原 `uc_emu_start`、可返回的库调用、线程状态、宿主续行、环境切换、NX 交接；emu 执行契约 |
+| [runtime](runtime.md) | 原 UC 初始化与完整运行接口与原 `uc_emu_start`、可返回的库调用、线程状态、宿主续行、环境切换、NX 交接；emu 执行契约 |
 | [异常交接](exception.md) | 仿真指令故障投递、栈增长、PAGE_GUARD、访问违例、断点与单步、平台约束 |
 | [Windows 异常处理流程](windows-exceptions.md) | Windows 自身的内核交付、调试通知、VEH/VCH、x86/x64 搜索与展开、WoW64、现场恢复及最终终止 |
 | [Windows 天堂之门与 WoW64](windows-heavens-gate.md) | Windows x86 / x64 跨模式执行、系统模块职责、服务转换与返回、现场及异常/APC/系统回调边界 |

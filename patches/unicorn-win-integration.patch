@@ -1,101 +1,152 @@
-diff --git a/bindings/python/unicorn/__init__.py b/bindings/python/unicorn/__init__.py
-index a93e12a..98c0199 100644
---- a/bindings/python/unicorn/__init__.py
-+++ b/bindings/python/unicorn/__init__.py
-@@ -2,3 +2,8 @@
- from . import arm_const, arm64_const, mips_const, sparc_const, m68k_const, x86_const, riscv_const, s390x_const, tricore_const
- from .unicorn_const import *
- from .unicorn import Uc, ucsubclass, uc_version, uc_arch_supported, version_bind, debug, UcError, __version__
-+import sys as _sys
-+
-+if _sys.version_info.major >= 3:
-+    # Windows 原生后端的接管实例（docs/runtime.md#python-绑定）
-+    from .unicorn import WinUc
-diff --git a/bindings/python/unicorn/unicorn_py3/__init__.py b/bindings/python/unicorn/unicorn_py3/__init__.py
-index e3ef4c3..dc0a99e 100644
---- a/bindings/python/unicorn/unicorn_py3/__init__.py
-+++ b/bindings/python/unicorn/unicorn_py3/__init__.py
-@@ -1 +1,2 @@
- from .unicorn import *
-+from .win import *
+diff --git a/bindings/python/unicorn/unicorn_const.py b/bindings/python/unicorn/unicorn_const.py
+index 82476d2..ae25f89 100644
+--- a/bindings/python/unicorn/unicorn_const.py
++++ b/bindings/python/unicorn/unicorn_const.py
+@@ -145,5 +145,7 @@ UC_CTL_TLB_FLUSH = 11
+ UC_CTL_TLB_TYPE = 12
+ UC_CTL_TCG_BUFFER_SIZE = 13
+ UC_CTL_CONTEXT_MODE = 14
++UC_CTL_WIN_INIT = 15
++UC_CTL_WIN_RUN = 16
+ UC_CTL_CONTEXT_CPU = 1
+ UC_CTL_CONTEXT_MEMORY = 2
 diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
+index 6f50eab..89f1ef4 100644
 --- a/bindings/python/unicorn/unicorn_py3/unicorn.py
 +++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
-@@ -752,4 +752,4 @@
+@@ -7,6 +7,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Generic, Iterable, Iterat
+ 
+ import ctypes
+ import functools
++import os
++import sys
++from itertools import takewhile
++from types import SimpleNamespace
+ import weakref
+ import warnings
+ from unicorn import unicorn_const as uc
+@@ -625,27 +629,16 @@ def ucsubclass(cls):
+     return cls
+ 
+ 
++class _uc_win_info(ctypes.Structure):
++    _fields_ = tuple((name, ctypes.c_uint64) for name in
++                    ('image_base', 'entry', 'tls_callbacks', 'sp', 'return_address'))
++
++
+ class Uc(RegStateManager):
+     """Unicorn Engine class.
+     """
+ 
+-    @staticmethod
+-    def __is_compliant() -> bool:
+-        """Checks whether Unicorn binding version complies with Unicorn library.
+-
+-        Returns: `True` if versions match, `False` otherwise
+-        """
+-
+-        uc_maj, uc_min, _ = uc_version()
+-        bnd_maj, bnd_min, _ = version_bind()
+-
+-        return (uc_maj, uc_min) == (bnd_maj, bnd_min)
+-
+-    def __new__(cls, arch: int, mode: int, cpu: Optional[int] = None):
+-        # verify version compatibility with the core before doing anything
+-        if not Uc.__is_compliant():
+-            raise UcError(uc.UC_ERR_VERSION)
+-
++    def __new__(cls, arch: int, mode: int, cpu: Optional[int] = None, *, path=None, base=0):
+         import importlib
+ 
+         def __uc_subclass(pkgname: str, clsname: str):
+@@ -681,13 +674,15 @@ class Uc(RegStateManager):
+         # return the appropriate unicorn subclass type
+         return super(Uc, cls).__new__(subclass)
+ 
+-    def __init__(self, arch: int, mode: int, cpu: Optional[int] = None) -> None:
++    def __init__(self, arch: int, mode: int, cpu: Optional[int] = None, *, path=None, base=0) -> None:
+         """Initialize a Unicorn engine instance.
+ 
+         Args:
+             arch: emulated architecture identifier (see UC_ARCH_* constants)
+             mode: emulated processor mode (see UC_MODE_* constants)
+             cpu: emulated cpu model (see UC_CPU_* constants) [optional]
++            path: optional EXE/DLL path on Windows, including Windows Python under Wine
++            base: preferred image address; Windows returns the actual address
+         """
+ 
+         self._arch = arch
+@@ -701,9 +696,6 @@ class Uc(RegStateManager):
+             self._uch = None
+             raise UcError(status)
+ 
+-        if cpu is not None:
+-            self.ctl_set_cpu_model(cpu)
+-
+         # we have to keep a reference to the callbacks so they do not get gc-ed
+         # see: https://docs.python.org/3/library/ctypes.html#callback-functions
+         self._callbacks: Dict[int, ctypes._FuncPointer] = {}
+@@ -714,6 +706,51 @@ class Uc(RegStateManager):
+         # create a finalizer object that will appropriately free up resources when
+         # this instance undergoes garbage collection.
+         self.__finalizer = weakref.finalize(self, Uc.release_handle, self._uch)
++        try:
++            if sys.platform == 'win32' and arch == uc.UC_ARCH_X86:
++                info = _uc_win_info()
++                self.ctl(uc.UC_CTL_WIN_INIT, uc.UC_CTL_IO_READ_WRITE,
++                         ctypes.c_wchar_p(None if path is None else os.fspath(path)),
++                         ctypes.c_uint64(base), ctypes.byref(info))
++                callbacks = ()
++                if info.tls_callbacks:
++                    pointers = ctypes.cast(info.tls_callbacks, ctypes.POINTER(ctypes.c_void_p))
++                    callbacks = tuple(takewhile(bool, pointers))
++                self.win_info = SimpleNamespace(image_base=info.image_base, entry=info.entry,
++                                               tls_callbacks=callbacks, sp=info.sp,
++                                               return_address=info.return_address)
++            if cpu is not None:
++                self.ctl_set_cpu_model(cpu)
++        except BaseException:
++            self.close()
++            raise
++
++    def close(self) -> None:
++        """Release the engine; live Windows frames finish on their original thread."""
++        status = uclib.uc_close(self._uch)
++        if status != uc.UC_ERR_OK:
++            raise UcError(status)
++        self.__finalizer.detach()
++        self._uch = None
++        self._callbacks.clear()
++        self._mmio_callbacks.clear()
++
++    def run(self, entry: Optional[int] = None, *, tls: bool = True) -> bool:
++        """Run Windows startup through completion, including initial TLS by default.
++
++        entry is an actual VA and defaults to the image's PE entry. Returns True
++        on completion, False on emu_stop cancellation. Errors and hook exceptions
++        propagate. Use emu_start for manual execution or continuation.
++        """
++        self._hook_exception = None
++        completed = ctypes.c_int()
++        self.ctl(uc.UC_CTL_WIN_RUN, uc.UC_CTL_IO_READ_WRITE,
++                 ctypes.c_uint64(self.win_info.entry if entry is None else entry),
++                 ctypes.c_int(tls), ctypes.byref(completed))
++        if self._hook_exception is not None:
++            raise self._hook_exception
++        return bool(completed.value)
++
+ 
+     @staticmethod
+     def release_handle(uch: uc_engine) -> None:
+@@ -751,7 +788,7 @@ class Uc(RegStateManager):
+         Args:
              begin   : emulation starting address
              until   : emulation ending address
 -            timeout : limit emulation to a certain amount of time (milliseconds)
 +            timeout : limit emulation to a certain amount of time (microseconds)
              count   : limit emulation to a certain amount of instructions
-diff --git a/bindings/python/unicorn/unicorn_py3/win.py b/bindings/python/unicorn/unicorn_py3/win.py
-new file mode 100644
-index 0000000..49be668
---- /dev/null
-+++ b/bindings/python/unicorn/unicorn_py3/win.py
-@@ -0,0 +1,63 @@
-+"""Windows initialization; all execution and analysis methods are inherited."""
-+from __future__ import annotations
-+import ctypes
-+import os
-+import weakref
-+from itertools import takewhile
-+from types import SimpleNamespace
-+from unicorn import unicorn_const as uc
-+from .unicorn import Uc, UcError, uclib
-+from .arch.intel import UcIntel
-+from .arch.types import uc_engine, uc_err
-+
-+class uc_win_info(ctypes.Structure):
-+    _fields_ = tuple((name, ctypes.c_uint64) for name in
-+                    ('image_base', 'entry', 'tls_callbacks', 'sp', 'return_address'))
-+
-+class WinUc(UcIntel):
-+    def __new__(cls, mode, path=None, base=0, cpu=None):
-+        return object.__new__(cls)
-+
-+    def __init__(self, mode, path=None, base=0, cpu=None):
-+        init = uclib.uc_win_init
-+        init.restype = uc_err
-+        init.argtypes = (ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_uint64,
-+                         ctypes.POINTER(uc_engine), ctypes.POINTER(uc_win_info))
-+        self._arch = uc.UC_ARCH_X86
-+        self._mode = mode
-+        self._uch = uc_engine()
-+        info = uc_win_info()
-+        status = init(mode, None if path is None else os.fspath(path), base,
-+                      ctypes.byref(self._uch), ctypes.byref(info))
-+        if status != uc.UC_ERR_OK:
-+            self._uch = None
-+            raise UcError(status)
-+        self._Uc__finalizer = weakref.finalize(self, Uc.release_handle, self._uch)
-+        callbacks = ()
-+        if info.tls_callbacks:
-+            pointers = ctypes.cast(info.tls_callbacks, ctypes.POINTER(ctypes.c_void_p))
-+            callbacks = tuple(takewhile(bool, pointers))
-+        self.win_info = SimpleNamespace(image_base=info.image_base, entry=info.entry,
-+                                       tls_callbacks=callbacks, sp=info.sp,
-+                                       return_address=info.return_address)
-+        self._callbacks = {}
-+        self._mmio_callbacks = {}
-+        self._hook_exception = None
-+        if cpu is not None:
-+            try:
-+                self.ctl_set_cpu_model(cpu)
-+            except BaseException:
-+                self._Uc__finalizer()
-+                raise
-+
-+    def close(self):
-+        """Finish live Windows frames on their original thread, then release the instance."""
-+        status = uclib.uc_close(self._uch)
-+        if status != uc.UC_ERR_OK:
-+            raise UcError(status)
-+        self._Uc__finalizer.detach()
-+        self._uch = None
-+        self._callbacks.clear()
-+        self._mmio_callbacks.clear()
-+
-+__all__ = ['WinUc']
+ 
+         Raises:
 diff --git a/include/uc_priv.h b/include/uc_priv.h
 index 0be8bcf..3fecf7b 100644
 --- a/include/uc_priv.h
@@ -141,24 +192,31 @@ index 0be8bcf..3fecf7b 100644
  struct uc_context {
      size_t context_size;  // size of the real internal context structure
 diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
-index b4ffc6b..9670189 100644
+index b4ffc6b..b85a721 100644
 --- a/include/unicorn/unicorn.h
 +++ b/include/unicorn/unicorn.h
-@@ -1449,6 +1449,18 @@ size_t uc_context_size(uc_engine *uc);
+@@ -605,6 +605,10 @@ typedef enum uc_control_type {
+     // controle if context_save/restore should work with snapshots
+     // Write: @args = (int)
+     UC_CTL_CONTEXT_MODE,
++    // Windows attach: read/write (const wchar_t *path, uint64_t base, uc_win_info *info).
++    UC_CTL_WIN_INIT,
++    // Complete startup/run: read/write (uint64_t entry, int tls, int *completed).
++    UC_CTL_WIN_RUN,
+ } uc_control_type;
+ 
+ /*
+@@ -1449,6 +1453,14 @@ size_t uc_context_size(uc_engine *uc);
  UNICORN_EXPORT
  uc_err uc_context_free(uc_context *context);
  
-+/* Windows 扩展的唯一公开入口；装载不执行样本。见 docs/runtime.md。 */
++/* Windows 初始化输出；由原 uc_ctl 的 UC_CTL_WIN_INIT 填写。装载不执行样本。
++ * INIT 在 uc_open 后、首次 CPU 操作前调用，失败仍由调用方 uc_close。
++ * RUN 默认由 Python 选择 PE 入口与 TLS，completed 区分完整结束和主动取消。 */
 +typedef struct uc_win_info {
 +    uint64_t image_base, entry, tls_callbacks;
 +    uint64_t sp, return_address;
 +} uc_win_info;
-+/* path 为 NULL 时只初始化；mode 与宿主位数一致。CPU 保持 lazy 初始化，
-+ * 调用方仍可在首次 CPU 操作前设置型号。base 为首选请求；请求装载失败后由 Windows 选址，
-+ * info 始终返回实际映像地址。info 归调用方，uc 以 uc_close 释放。 */
-+UNICORN_EXPORT
-+uc_err uc_win_init(uc_mode mode, const wchar_t *path, uint64_t base,
-+                   uc_engine **uc, uc_win_info *info);
 +
  #ifdef __cplusplus
  }
@@ -4616,7 +4674,7 @@ index 6e6b6ab..68ff651 100644
 \ No newline at end of file
 +END
 diff --git a/uc.c b/uc.c
-index 75b89a0..ba8fa5d 100644
+index 75b89a0..d603d34 100644
 --- a/uc.c
 +++ b/uc.c
 @@ -13,8 +13,12 @@
@@ -4991,7 +5049,28 @@ index 75b89a0..ba8fa5d 100644
          if (!uc->context_restore) {
              memcpy(uc->cpu->env_ptr, context->data, context->context_size);
              restore_jit_state(uc);
-@@ -2911,6 +3012,11 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+@@ -2632,6 +2733,20 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+     va_start(args, control);
+ 
+     switch (type) {
++    case UC_CTL_WIN_INIT: {
++        const wchar_t *path = va_arg(args, const wchar_t *);
++        uint64_t base = va_arg(args, uint64_t);
++        uc_win_info *info = va_arg(args, uc_win_info *);
++        err = runtime_init(uc, path, base, info);
++        break;
++    }
++    case UC_CTL_WIN_RUN: {
++        uint64_t entry = va_arg(args, uint64_t);
++        int tls = va_arg(args, int);
++        int *completed = va_arg(args, int *);
++        err = runtime_run(uc, entry, tls != 0, completed);
++        break;
++    }
+     case UC_CTL_UC_MODE: {
+         if (rw == UC_CTL_IO_READ) {
+             int *pmode = va_arg(args, int *);
+@@ -2911,6 +3026,11 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
  
          if (rw == UC_CTL_IO_WRITE) {
              uc->tb_flush(uc);

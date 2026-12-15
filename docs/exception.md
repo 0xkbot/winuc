@@ -10,7 +10,7 @@ GUEST 域内产生异常时，Windows 在实际样本栈上搜索与展开，不
 
 | 样本栈 | 栈底 | 结果 |
 |---|---|---|
-| `uc_win_init` 建立的实例栈，Windows 实际搜索到初始 ABI 的终结帧 | [真实终结帧](runtime.md#终结帧与返回边界) | Windows 分派到终结处理器后执行真实展开，异常完成落点使本层返回 `UC_ERR_EXCEPTION`；展开期间的分析停止保留现场，按 UC 停止语义返回；样本 UEF 不被调用 |
+| `UC_CTL_WIN_INIT` 建立的实例栈，Windows 实际搜索到初始 ABI 的终结帧 | [真实终结帧](runtime.md#终结帧与返回边界) | Windows 分派到终结处理器后执行真实展开，异常完成落点使本层返回 `UC_ERR_EXCEPTION`；展开期间的分析停止保留现场，按 UC 停止语义返回；样本 UEF 不被调用 |
 | 调用方把 SP 改到自己映射的内存 | 无终结帧 | Windows 按未处理异常结束进程 |
 | Windows 线程栈（独立入口自建内部实例的线程） | Windows 线程启动帧 | 启动帧调用 UEF，未处理时 Windows 结束进程，与原生一致 |
 
@@ -113,7 +113,7 @@ GUEST 探测的实际访问先触发 Windows 消费该页的一次性 guard；�
 | 非法指令 | `STATUS_ILLEGAL_INSTRUCTION`（`0xC000001D`） | 重试同一指令 |
 | 特权指令 | `STATUS_PRIVILEGED_INSTRUCTION`（`0xC0000096`） | 重试同一指令 |
 
-Windows 用户态的特权指令（如 `HLT`、`CLI`、`STI`、读写控制寄存器）同样按上表投递。原 Unicorn 以 CPL 0 执行，`HLT` 不产生故障，而是结束仿真并返回 `UC_ERR_OK`；Unicorn 2.1.4 的 `target/i386/translate.c` 对 0xF4 仅在 CPL 非 0 时产生 #GP。因此，接管实例按 Windows 用户态以 CPL 3 执行 guest：`uc_win_init` 和实际入口建立内部实例时，在 Unicorn 内部把 CPU 状态 `hflags` 的 CPL 位（`HF_CPL_MASK`）置为 3。
+Windows 用户态的特权指令（如 `HLT`、`CLI`、`STI`、读写控制寄存器）同样按上表投递。原 Unicorn 以 CPL 0 执行，`HLT` 不产生故障，而是结束仿真并返回 `UC_ERR_OK`；Unicorn 2.1.4 的 `target/i386/translate.c` 对 0xF4 仅在 CPL 非 0 时产生 #GP。因此，接管实例按 Windows 用户态以 CPL 3 执行 guest：`UC_CTL_WIN_INIT` 和实际入口建立内部实例时，在 Unicorn 内部把 CPU 状态 `hflags` 的 CPL 位（`HF_CPL_MASK`）置为 3。
 
 Unicorn 没有设置 CPL 的公开接口。x64 模式下，写 `UC_X86_REG_CS` / `SS` 只改选择子，不重算 CPL（`target/i386/unicorn.c`）；x86 32 位模式下，写 `SS` 会经 `cpu_x86_load_seg` 按描述符 DPL 重算 CPL（`cpu.h` 的 `cpu_x86_load_seg_cache`）。普通Uc保持这些原语义。接管实例的CS/SS写入按真实平台段描述符加载段缓存，整个CPU的CPL仍由Windows用户态接管契约维持为3。
 

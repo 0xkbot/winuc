@@ -12,7 +12,7 @@
 
 struct runtime_instance;
 #if !defined(_WIN64)
-/* HOST32 初始化第9步：经 api_register_native 一次登记九个共享原生 NT binding。 */
+/* HOST32 初始化第8步：经 api_register_native 一次登记九个共享原生 NT binding。 */
 void memory_register_native(void);
 #endif
 /* 消费已完成映射/代码效果；Windows 查询及撤 X 在锁外，元数据由 region 发布。 */

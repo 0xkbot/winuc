@@ -10,7 +10,7 @@ guest 指按下表装载、映射与改权明确登记的样本地址范围；�
 
 | 登记来源 | 时点 | 去 X |
 |---|---|---|
-| 样本映像 | [uc_win_init](loader.md#装载) 在依赖前准备 NX，依赖与 TLS 登记成功后发布 region | 依赖初始化前撤 X，发布前不接管目标取指 |
+| 样本映像 | [UC_CTL_WIN_INIT](loader.md#装载) 在依赖前准备 NX，依赖与 TLS 登记成功后发布 region | 依赖初始化前撤 X，发布前不接管目标取指 |
 | 样本分配或映射的内存 | 分配 HOOK 成功后；映射 HOOK 成功后经 [memory_add_mapped](#接口与块结构)（SEC_IMAGE 与普通视图） | 是，按 [CFG 有效调用目标](handlers/memory.md#cfg-有效调用目标) |
 | 不在 region 内的本进程页被样本改为带 X | Protect HOOK 原调用成功后（[memory_track_code](#接口与块结构)） | 映像页（`MEM_IMAGE`）否，保留宿主 X；其余页是 |
 | 脚本经原接口映射的内存 | `uc_mem_map` 成功后（[接管内存接口](#接管内存接口)） | 是，按 [CFG 有效调用目标](handlers/memory.md#cfg-有效调用目标) |

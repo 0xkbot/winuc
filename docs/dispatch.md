@@ -2,7 +2,7 @@
 
 本文定义调用准备契约；实现文件为 `src/backend/dispatch/call.c`、`call_log.c` 与 `call.h`。参数格式、SDK 签名和同原型 HOOK 行为由各自所属模块定义，执行域切换见 [runtime](runtime.md)。
 
-调用准备阶段只选择实际目标，按原 ABI 记录参数，并修改本次 GUEST CPU 现场 的入口。该阶段不安装现场、不执行 Windows 调用，也不返回 NX 或完成分类。
+普通调用准备选择实际目标，按原 ABI 记录参数，并修改本次 GUEST CPU 入口。系统调用日志只观察 syscall 已准备的入口及原参数。两者均不安装现场或执行 Windows 调用。
 
 ## 职责
 
@@ -27,7 +27,7 @@ WMI / DXGI 在后端初始化时取得固定方法地址，详见[专项方法�
 
 ## 接口
 
-绑定结构见[注册与填表](api.md#注册与填表)。runtime 在用户 hook 返回、内层执行退出后，把当前 Uc CPU 导出为本次调用帧拥有的 GUEST CPU 现场。call 只修改同一现场的目标和 syscall 门帧，随后正常返回 runtime；context 负责安装该现场并切换执行域。
+绑定结构见[注册与填表](api.md#注册与填表)。runtime 在用户 hook 返回、内层执行退出后，把当前 Uc CPU 导出为本次调用帧拥有的 GUEST CPU 现场。call_prepare只修改同一现场的普通调用目标，syscall门帧由syscall准备，随后正常返回 runtime；context 负责安装该现场并切换执行域。
 
 初始化由 `api_init` 登记模块通知、建立模块及符号索引，之后才允许 guest 执行。内部声明归 `call.h`。
 
@@ -35,10 +35,11 @@ WMI / DXGI 在后端初始化时取得固定方法地址，详见[专项方法�
 /* 本承载线程、CPU 已停、无项目锁/VEH；context 借用本次 HOST 调用帧，
  * target 为实际原目标。选择绑定、记录参数及待返回项后仅修改入口 PC。 */
 void call_prepare(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t target);
-/* 同上；先由 syscall_adapt 以实际门输入建立临时帧并适配 NT ABI，
- * target 是已收录服务的实际 NT 入口，continuation 为门续行 PC。 */
-void call_prepare_gate(call_scope_t *scope, runtime_cpu_state_t *context,
-                       gaddr_t target, gaddr_t continuation);
+/* 本承载线程、CPU已停、无项目锁/VEH。只观察已准备的系统调用。
+ * binding来自服务号表，arguments为原始栈参数视图，context的SP为实际封装/NT入口SP。
+ * 不选择普通hook，不修改PC；按门寄存器与原参数区格式化并登记实际返回边界。 */
+void call_log_syscall(call_scope_t *scope, const runtime_cpu_state_t *context,
+                     const api_binding_t *binding, gaddr_t arguments, gaddr_t continuation);
 /* 本承载线程、非 VEH、无项目锁；只读实际现场的 PC/SP 与返回值。
  * runtime 选择实际帧的 call_scope 并传入，只消费本范围的待返回日志，不读取 Uc。
  * callback 返回只提供这些日志字段，不提供完整 CONTEXT 或 HOST 完成信号。 */
@@ -49,7 +50,7 @@ void call_return(call_scope_t *scope, const call_return_t *result);
 
 `call_prepare` 命中绑定时，只把交接 CPU 现场 的 PC 改为 `b->hook`，参数与返回地址仍保留在样本原帧中。包装在 GUEST 域的样本栈上执行，返回样本代码时经 NX 与 landing 回到宿主。HOOK 不依赖线程暂存，也没有“入口读一次”的时序约束。原型相同的别名（含同一 HOOK 在不同模块的直接导出）各自使用一个包装，共享内部实现。
 
-syscall 门帧布局、ABI 适配、门续行恢复及未收录服务号的进入方式统一归 [syscall](syscall.md#syscall)；runtime 完成适配后，将实际 NT 目标和日志续行交 dispatch；dispatch 识别具体 NT HOOK 及打印参数。
+syscall的自定义入口、门帧和续行归[syscall](syscall.md)。服务号表直接提供固定binding和syscall_hook；runtime准备实际入口后调用call_log_syscall。普通call_prepare不参与syscall入口选择。
 
 ## 同原型 HOOK 完成一次调用
 
@@ -62,9 +63,6 @@ sequenceDiagram
     participant S as 所属模块 / trace
     E->>E: hook 已返回、内层已停，把当前 CPU 导出为本次交接 CPU 现场
     E->>D: emu 已停，本次确定的原目标及调用输入
-    opt syscall 门路径
-        D->>D: 保存门续行，先适配本次交接输入与临时帧为 NT 函数 ABI
-    end
     D->>D: api_match 取得绑定；按 g_log_calls 打印参数行并压入待返回记录
     D-->>E: 调用准备结束，同一 CPU 现场包含实际入口
     E->>H: context 安装现场并进入 GUEST 域
@@ -102,13 +100,13 @@ Suspend/Resume 直接调用 Windows；受管 Get/Set 在 [thread handler](handle
 
 ## 日志、解析与签名
 
-内部日志开关 g_log_calls 默认为 true。call_prepare / call_prepare_gate 对原目标执行一次 api_match，直接借用 binding.signature 打印参数，并按 binding.hook 选择入口。签名关联、导出别名选择和模块生命周期全部归 [api 的模块索引](api.md#注册与填表)。dispatch 不查询内存归属、不读取导出表、不执行 sigdb_find，也不维护独立日志符号缓存。
+内部日志开关 g_log_calls 默认为 true。call_prepare 对普通目标执行一次 api_match，并按 binding.hook 选择入口；call_log_syscall直接借用服务号表提供的binding，入口已由syscall_prepare确定。两者均借用binding.signature打印参数。签名关联、导出别名选择和模块生命周期全部归 [api 的模块索引](api.md#注册与填表)。dispatch 不查询内存归属、不读取导出表、不执行 sigdb_find，也不维护独立日志符号缓存。
 
 没有签名时跳过该次 SDK 参数及结果日志；有 handler 时仍执行既定干预。没有 handler、也没有签名的普通导出仅供函数指针名称显示，不压入待返回记录。日志关闭时不格式化参数、不压入记录，handler 和干预日志照常执行。
 
 参数内函数指针同样使用 api_match，命中时显示 binding.name，即使该名称没有 SDK 签名；未命中只显示地址。GetProcAddress / LdrGetProcedureAddress 沿 Windows 原流程执行，不另存请求名或建立解析 HOOK。转发和同址别名的选择使用模块登记结果，不恢复原导入名。SDK 签名只适用于对应真实原型，私有 DLL 同名导出不能据此承诺原型正确。
 
-取得名称与签名后，dispatch 在替换目标前，从本次交接 CPU 现场及对应调用帧读取参数，按声明顺序打印 `函数名(参数内容, ...)`。普通 API 使用原调用帧；syscall 使用已经适配为真实 NT 函数 ABI 的输入和临时帧，不按原始门寄存器直接套用函数签名。复杂结构体沿生成布局展开并保留字段名，普通参数不带名称或类型；各类值的打印形式归 [trace](trace.md#签名与内容类型)。实际参数观察失败的表达归 [trace](trace.md#调用时记录)，不投递 guest 异常或改变本次调用。
+取得名称与签名后，dispatch 在替换目标前，从本次交接 CPU 现场及对应调用帧读取参数，按声明顺序打印 `函数名(参数内容, ...)`。普通 API 使用原调用帧；syscall按原始门映射读取：AMD64首参取R10，其余寄存器参数取RDX/R8/R9，栈参数来自原RSP+0x28；x86来自EDX+8或EDX。封装所接收的参数视图不作为NT参数打印。复杂结构体沿生成布局展开并保留字段名，普通参数不带名称或类型；各类值的打印形式归 [trace](trace.md#签名与内容类型)。实际参数观察失败的表达归 [trace](trace.md#调用时记录)，不投递 guest 异常或改变本次调用。
 
 参数行之后，dispatch 为本次调用压入待返回记录；调用返回样本时经 NX landing 由 `call_return` 消费并打印结果行。结果行格式、HOOK 已报告时的去重及 landing 时序归 [trace 的调用结果记录](trace.md#调用结果记录)。
 
@@ -166,4 +164,4 @@ scope、state 及 pending 的共享字段使用固定 64 位地址/计数与单�
 
 runtime 只保存不透明 state 与本层 scope，并明确传给 call_prepare / call_return。call_log_result 经 runtime_current_calls 取得当前实际帧范围，只标记本范围栈顶，再调用 trace_vlog 写文本。trace 不包含 dispatch 或 runtime 内部布局。参数日志关闭时仍打印干预行。
 
-普通调用及系统调用准备借用本次 `runtime_cpu_state_t`，按 CS 段缓存的实际执行架构选择 ABI。指针宽度来自参数根布局；参数、指针内容和返回地址使用完整 guest 地址。返回记录同时带实际 XMM0 与 ST0 字节，由 call_return_t.code64 选择消费。Windows CONTEXT 转换和安装仍只归 runtime。
+普通调用准备及系统调用日志借用本次 `runtime_cpu_state_t`，按 CS 段缓存的实际执行架构选择 ABI。指针宽度来自参数根布局；参数、指针内容和返回地址使用完整 guest 地址。返回记录同时带实际 XMM0 与 ST0 字节，由 call_return_t.code64 选择消费。Windows CONTEXT 转换和安装仍只归 runtime。

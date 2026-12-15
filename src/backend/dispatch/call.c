@@ -498,26 +498,34 @@ static gaddr_t context_sp(const runtime_cpu_state_t *c)
     return context_code64(c) ? c->gpr[4] : (uint32_t)c->gpr[4];
 }
 
-/* 参数来源由实际执行 ABI 决定，SDK 布局只用于观察。 */
-static bool argument(const runtime_cpu_state_t *c, const api_signature_t *s, unsigned i, uint8_t value[8])
+/* 只在本次格式化借用；stack是第一个栈参数，不复制参数或CPU。 */
+typedef struct argument_source {
+    const runtime_cpu_state_t *cpu;
+    gaddr_t stack;
+    bool syscall;
+} argument_source_t;
+
+static bool argument(const argument_source_t *source, const api_signature_t *s,
+                     unsigned i, uint8_t value[8])
 {
+    const runtime_cpu_state_t *c = source->cpu;
     memset(value, 0, 8);
     if (context_code64(c)) {
         if (i < 4) {
-            if (s->args[i]->kind == API_VALUE_FLOAT)
+            if (!source->syscall && s->args[i]->kind == API_VALUE_FLOAT)
                 memcpy(value, c->fx + 160 + 16 * i, 8);
             else {
-                const unsigned registers[4] = {1, 2, 8, 9};
+                const unsigned registers[4] = {source->syscall ? 10u : 1u, 2, 8, 9};
                 memcpy(value, &c->gpr[registers[i]], 8);
             }
             return true;
         }
-        return common_observe_read_guest(value, c->gpr[4] + 8 + 8 * (uint64_t)i, 8);
+        return common_observe_read_guest(value, source->stack + 8 * (uint64_t)(i - 4), 8);
     }
-    size_t offset = 4;
+    size_t offset = 0;
     for (unsigned k = 0; k < i; k++)
         offset += (s->args[k]->size + 3) & ~(size_t)3;
-    return common_observe_read_guest(value, (uint32_t)c->gpr[4] + offset, s->args[i]->size);
+    return common_observe_read_guest(value, (uint32_t)(source->stack + offset), s->args[i]->size);
 }
 
 /* x87 80 位扩展精度（FSAVE 映像中 ST0 的 10 字节）转 double。 */
@@ -573,11 +581,11 @@ void call_scope_discard(call_scope_t *scope)
     if (g_log_calls)
         call_scope_state(scope)->pending_count = scope->base;
 }
-static void format_argument(text_t *line, const runtime_cpu_state_t *cpu, const api_signature_t *signature,
+static void format_argument(text_t *line, const argument_source_t *source, const api_signature_t *signature,
                             unsigned index)
 {
     uint8_t value[8];
-    if (!argument(cpu, signature, index, value)) {
+    if (!argument(source, signature, index, value)) {
         put_str(line, "<unreadable>");
         return;
     }
@@ -591,7 +599,7 @@ static void format_argument(text_t *line, const runtime_cpu_state_t *cpu, const 
     memcpy(&address, value, type->size);
     unsigned length_index = (unsigned)(extent < 0 ? -extent : extent) - 1;
     uint8_t raw_length[8];
-    if (!argument(cpu, signature, length_index, raw_length)) {
+    if (!argument(source, signature, length_index, raw_length)) {
         put_hex(line, address);
         return;
     }
@@ -608,8 +616,9 @@ static void format_argument(text_t *line, const runtime_cpu_state_t *cpu, const 
     put_string_pointer(line, address, wide, length > SIZE_MAX ? SIZE_MAX : (size_t)length);
 }
 
-static void log_call(call_scope_t *scope, const api_binding_t *b, const runtime_cpu_state_t *c, gaddr_t return_pc)
+static void log_call(call_scope_t *scope, const api_binding_t *b, const argument_source_t *source, gaddr_t return_pc)
 {
+    const runtime_cpu_state_t *c = source->cpu;
     call_state_t *t = call_scope_state(scope);
     common_errors_t saved = common_errors_save();
     const api_signature_t *s = b != NULL ? api_binding_signature(b) : NULL;
@@ -620,7 +629,7 @@ static void log_call(call_scope_t *scope, const api_binding_t *b, const runtime_
         for (unsigned i = 0; i < s->count; i++) {
             if (i != 0)
                 put(&line, ", ", 2);
-            format_argument(&line, c, s, i);
+            format_argument(&line, source, s, i);
         }
         put(&line, ")", 1);
         trace_log("%s", line.data);
@@ -651,17 +660,19 @@ void call_prepare(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t tar
         gaddr_t return_pc = 0;
         if (!common_observe_read_guest(&return_pc, context_sp(context), context_code64(context) ? 8 : 4))
             return_pc = 0;
-        log_call(scope, binding, context, (gaddr_t)return_pc);
+        argument_source_t source = {.cpu = context,
+            .stack = context_code64(context) ? context_sp(context) + 0x28 : (uint32_t)(context_sp(context) + 4)};
+        log_call(scope, binding, &source, return_pc);
     }
     set_pc(context, binding != NULL && binding->hook != 0 ? binding->hook : target);
 }
-void call_prepare_gate(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t target,
-                       gaddr_t continuation)
+void call_log_syscall(call_scope_t *scope, const runtime_cpu_state_t *context,
+                     const api_binding_t *binding, gaddr_t arguments, gaddr_t continuation)
 {
-    const api_binding_t *binding = api_match(target);
-    if (g_log_calls)
-        log_call(scope, binding, context, continuation);
-    set_pc(context, binding != NULL && binding->hook != 0 ? binding->hook : target);
+    if (g_log_calls) {
+        argument_source_t source = {.cpu = context, .stack = arguments, .syscall = true};
+        log_call(scope, binding, &source, continuation);
+    }
 }
 
 static void return_value(const call_return_t *result, const api_signature_t *signature, uint8_t value[8])

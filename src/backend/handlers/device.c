@@ -170,22 +170,27 @@ NTSTATUS device_nt_io_control_file(const api_binding_t *b, HANDLE file, HANDLE e
 }
 
 
-/* Only the original ABI entry is distinct; policy runs in the shared function above. */
+/* NT原型入口与syscall参数封装共用上面的策略实现。 */
 #if defined(UC_WIN_NATIVE64)
 NTSTATUS NTAPI device_io_control_entry(HANDLE file, HANDLE event, device_io_apc_t apc, PVOID context, PIO_STATUS_BLOCK status, ULONG control, PVOID input, ULONG input_length, PVOID output, ULONG output_length)
 {
     return device_nt_io_control_file(&device_native_bindings[0], file, event, apc, context, status, control, input, input_length, output, output_length);
 }
+NTSTATUS NTAPI device_io_control_entry_syscall(SYSCALL_PARAMETERS)
+{
+    return device_io_control_entry(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(HANDLE, 1), SYSCALL_ARG(device_io_apc_t, 2), SYSCALL_ARG(PVOID, 3), SYSCALL_ARG(PIO_STATUS_BLOCK, 4), SYSCALL_ARG(ULONG, 5), SYSCALL_ARG(PVOID, 6), SYSCALL_ARG(ULONG, 7), SYSCALL_ARG(PVOID, 8), SYSCALL_ARG(ULONG, 9));
+}
 #elif !defined(_WIN64)
 /* 共享指针和入口在注册时写入，静态存储只做零初始化。 */
 #define DEVICE_NATIVE_METHODS(X) \
-    X(0, "NtDeviceIoControlFile", device_io_control_entry)
+    X(0, "NtDeviceIoControlFile", device_io_control_entry, device_io_control_entry_syscall_abi64)
 api_binding_t device_native_bindings[1] = {0};
 void device_register_native(void)
 {
-#define METHOD_BINDING(index, symbol, entry) \
+#define METHOD_BINDING(index, symbol, entry, syscall_entry) \
     device_native_bindings[index].name = symbol; \
-    device_native_bindings[index].hook = (uintptr_t)entry##_abi64;
+    device_native_bindings[index].hook = (uintptr_t)entry##_abi64; \
+    device_native_bindings[index].syscall_hook = (uintptr_t)syscall_entry;
     DEVICE_NATIVE_METHODS(METHOD_BINDING)
 #undef METHOD_BINDING
     api_register_native(device_native_bindings, sizeof(device_native_bindings) / sizeof(device_native_bindings[0]));

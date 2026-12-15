@@ -361,7 +361,7 @@ clock_t time_crt_clock(const api_binding_t *b)
 
 #endif
 
-/* Only the original ABI entry is distinct; policy runs in the shared function above. */
+/* NT原型入口与syscall参数封装共用上面的策略实现。 */
 #if defined(UC_WIN_NATIVE64)
 NTSTATUS NTAPI time_delay_entry(BOOLEAN alertable, PLARGE_INTEGER interval)
 {
@@ -379,19 +379,32 @@ BOOL NTAPI time_rtl_qpc_entry(LARGE_INTEGER *counter)
 {
     return time_query_performance_counter(&time_native_bindings[3], counter);
 }
+NTSTATUS NTAPI time_delay_entry_syscall(SYSCALL_PARAMETERS)
+{
+    return time_delay_entry(SYSCALL_ARG(BOOLEAN, 0), SYSCALL_ARG(PLARGE_INTEGER, 1));
+}
+NTSTATUS NTAPI time_system_time_entry_syscall(SYSCALL_PARAMETERS)
+{
+    return time_system_time_entry(SYSCALL_ARG(PLARGE_INTEGER, 0));
+}
+NTSTATUS NTAPI time_qpc_entry_syscall(SYSCALL_PARAMETERS)
+{
+    return time_qpc_entry(SYSCALL_ARG(PLARGE_INTEGER, 0), SYSCALL_ARG(PLARGE_INTEGER, 1));
+}
 #elif !defined(_WIN64)
 /* 共享指针和入口在注册时写入，静态存储只做零初始化。 */
 #define TIME_NATIVE_METHODS(X) \
-    X(0, "NtDelayExecution", time_delay_entry) \
-    X(1, "NtQuerySystemTime", time_system_time_entry) \
-    X(2, "NtQueryPerformanceCounter", time_qpc_entry) \
-    X(3, "RtlQueryPerformanceCounter", time_rtl_qpc_entry)
+    X(0, "NtDelayExecution", time_delay_entry, time_delay_entry_syscall_abi64) \
+    X(1, "NtQuerySystemTime", time_system_time_entry, time_system_time_entry_syscall_abi64) \
+    X(2, "NtQueryPerformanceCounter", time_qpc_entry, time_qpc_entry_syscall_abi64) \
+    X(3, "RtlQueryPerformanceCounter", time_rtl_qpc_entry, 0)
 api_binding_t time_native_bindings[4] = {0};
 void time_register_native(void)
 {
-#define METHOD_BINDING(index, symbol, entry) \
+#define METHOD_BINDING(index, symbol, entry, syscall_entry) \
     time_native_bindings[index].name = symbol; \
-    time_native_bindings[index].hook = (uintptr_t)entry##_abi64;
+    time_native_bindings[index].hook = (uintptr_t)entry##_abi64; \
+    time_native_bindings[index].syscall_hook = (uintptr_t)syscall_entry;
     TIME_NATIVE_METHODS(METHOD_BINDING)
 #undef METHOD_BINDING
     api_register_native(time_native_bindings, sizeof(time_native_bindings) / sizeof(time_native_bindings[0]));

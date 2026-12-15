@@ -69,6 +69,16 @@ context_native_syscall_return proc frame
     lea rsp, [rsp+90h]
     iretq
 context_native_syscall_return endp
+context_native_syscall_handler_return proc frame
+    .pushframe
+    .allocstack 30h
+    .endprolog
+    mov rcx, [rsp+30h]
+    mov r11, [rsp+40h]
+    lea rsp, [rsp+30h]
+    iretq
+context_native_syscall_handler_return endp
+
 context_native_trap_raise proc frame
     push rbp
     .pushreg rbp

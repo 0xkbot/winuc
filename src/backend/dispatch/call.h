@@ -2,6 +2,7 @@
 #ifndef UC_WIN_CALL_H
 #define UC_WIN_CALL_H
 #include "backend/common.h"
+#include "api.h"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
 #include "backend/runtime/runtime.h"
@@ -25,8 +26,10 @@ call_scope_t call_scope_begin(call_state_t *state, bool nested);
 void call_scope_discard(call_scope_t *scope);
 /* CPU 已停、当前线程、无项目锁/VEH；修改本次安装输入，不执行 Windows。 */
 void call_prepare(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t target);
-void call_prepare_gate(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t target,
-                       gaddr_t continuation);
+/* 已准备系统调用的原参数日志；binding来自服务号表，不匹配或改写目标。
+ * arguments借用本次原始参数区，context的SP为实际新入口SP。 */
+void call_log_syscall(call_scope_t *scope, const runtime_cpu_state_t *context,
+                     const api_binding_t *binding, gaddr_t arguments, gaddr_t continuation);
 /* 只读实际返回值、PC/SP；只消费 scope 范围，不读取 runtime 布局或 Uc。 */
 void call_return(call_scope_t *scope, const call_return_t *result);
 /* 本线程、无项目锁、非 VEH。借用 count 个 UTF-16 代码单元，返回带引号的 UTF-8 文本。

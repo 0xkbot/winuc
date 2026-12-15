@@ -294,15 +294,15 @@ Python 返回后，入口保存其退出状态，按上文命令结束本 prefix
 ## Python 初始化与常用接口
 
 ```python
-from unicorn import WinUc, UC_MODE_64
+from unicorn import Uc, UC_ARCH_X86, UC_MODE_64
 
-u = WinUc(UC_MODE_64)                        # 只建立 Windows 接管实例
-# 或者：u = WinUc(UC_MODE_64, path="sample.dll", base=0)
+u = Uc(UC_ARCH_X86, UC_MODE_64)                        # 只建立 Windows 接管实例
+# 或者：u = Uc(UC_ARCH_X86, UC_MODE_64, path="sample.dll", base=0)
 ```
 
 `mode` 必须与 Windows Python 的位数一致。`path` 可以是 EXE 或 DLL 的路径。`base=0` 表示由 Windows 选择地址，非零值表示请求指定的装载基址。可选的 `cpu` 参数用于在首次 CPU 操作前配置 Unicorn CPU 型号。
 
-初始化不执行样本入口、初始 TLS callback 或 DLL 入口。`u.win_info` 包含：
+初始化不执行样本入口、初始 TLS callback 或 DLL 入口；调用 `run()` 默认完成 TLS 与入口执行，也可用 `emu_start` 手动安排。`u.win_info` 包含：
 
 | 字段 | 脚本用途 |
 |---|---|
@@ -316,6 +316,7 @@ u = WinUc(UC_MODE_64)                        # 只建立 Windows 接管实例
 
 | 方法 | 使用方式 |
 |---|---|
+| `run(entry=None, tls=True)` | 默认完成初始 TLS 与 PE 入口，完整结束返回 True，主动取消返回 False |
 | `emu_start(begin, until, timeout=0, count=0)` | 从 `begin` 执行；`until` 在到达地址时停止；`timeout` 单位为微秒，`count` 限制仿真指令数；`timeout`、`count` 为零时不设置对应限制 |
 | `emu_stop()` | 请求停止当前执行。返回脚本后，读取当前 PC，并在下一次 `emu_start` 中传入继续地址 |
 | `reg_read` / `reg_write`、批量版本 | 读取和修改同一 Uc CPU 的寄存器 |
@@ -334,7 +335,7 @@ u = WinUc(UC_MODE_64)                        # 只建立 Windows 接管实例
 
 公开仿真调用发生错误时，Python 抛出 `UcError`，其 `errno` 对应相应的 `UC_ERR_*`。Python hook 抛出的异常也会经原绑定返回脚本。
 
-停止执行会保留实例。`WinUc.close()` 在底层 `uc_close` 成功后撤销 finalizer 并清空句柄。关闭失败时抛出 `UcError`，实例和 finalizer 仍然保留。存在在途原生调用时，按[实例关闭](docs/runtime.md#实例关闭)的要求在原线程关闭成功后再丢弃最后一个引用。关闭实例不会结束进程级后端，完整任务的资源生命周期以所属 Python 进程结束为边界。
+停止执行会保留实例。`Uc.close()` 在底层 `uc_close` 成功后撤销 finalizer 并清空句柄。关闭失败时抛出 `UcError`，实例和 finalizer 仍然保留。存在在途原生调用时，按[实例关闭](docs/runtime.md#实例关闭)的要求在原线程关闭成功后再丢弃最后一个引用。关闭实例不会结束进程级后端，完整任务的资源生命周期以所属 Python 进程结束为边界。
 
 ## 示例：停止、修改与继续
 
@@ -342,12 +343,12 @@ u = WinUc(UC_MODE_64)                        # 只建立 Windows 接管实例
 
 ```python
 import struct
-from unicorn import WinUc, UC_MODE_32, UC_MODE_64, UC_HOOK_CODE
+from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_MODE_64, UC_HOOK_CODE
 from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_EIP, UC_X86_REG_RIP
 
 is64 = struct.calcsize("P") == 8
 pc = UC_X86_REG_RIP if is64 else UC_X86_REG_EIP
-u = WinUc(UC_MODE_64 if is64 else UC_MODE_32)
+u = Uc(UC_ARCH_X86, UC_MODE_64 if is64 else UC_MODE_32)
 
 address = 0x30000000
 code = b"\xb8\x01\x00\x00\x00\x83\xc0\x02"  # mov eax,1; add eax,2
@@ -384,58 +385,36 @@ print(u.reg_read(UC_X86_REG_EAX))            # 22
 
 ## 示例：脚本安排 TLS 与 DLL 初始化
 
-将以下代码保存为 `app/dll_init.py`，运行时传入与 Python 同位数的 DLL 路径。这个例子依次执行初始 TLS callbacks 和 PE DLL 入口，调用参数中的 reason 为 `DLL_PROCESS_ATTACH`。执行次序由脚本明确安排。EXE 入口不使用 DLL 的三个参数，脚本应按目标入口的约定准备调用。
-
-参数定义见 Microsoft 的 [DllMain](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain) 和 [PE TLS directory](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-directory)。x64 的三个整数参数分别写入 RCX、RDX 和 R8；初始栈已留出寄存器参数所需的栈空间（shadow space），并满足函数入口的对齐要求，见 [x64 调用约定](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention?view=msvc-170)。x86 的三个参数则写在栈上的返回地址之后。
+将以下代码保存为 `app/dll_init.py`，运行时传入与 Python 同位数的 DLL 路径。
 
 ```python
 import struct
 import sys
-from unicorn import WinUc, UC_MODE_32, UC_MODE_64
-from unicorn.x86_const import (
-    UC_X86_REG_EAX, UC_X86_REG_ESP, UC_X86_REG_RSP,
-    UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8,
-)
+from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_MODE_64
 
-width = struct.calcsize("P")
-is64 = width == 8
-u = WinUc(UC_MODE_64 if is64 else UC_MODE_32, path=sys.argv[1])
-info = u.win_info
-sp = UC_X86_REG_RSP if is64 else UC_X86_REG_ESP
-
-def call_attach(target):
-    # 准备一次新的三参数调用；不用于接续暂停中的函数。
-    u.reg_write(sp, info.sp)
-    u.mem_write(info.sp, info.return_address.to_bytes(width, "little"))
-    args = (info.image_base, 1, 0)
-    if is64:
-        for reg, value in zip((UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8), args):
-            u.reg_write(reg, value)
-    else:
-        u.mem_write(info.sp + width, struct.pack("<III", *args))
-    u.emu_start(target, info.return_address)
-
-for callback in info.tls_callbacks:
-    call_attach(callback)
-
-if info.entry:
-    call_attach(info.entry)
-    print("DLL entry BOOL:", u.reg_read(UC_X86_REG_EAX))
+mode = UC_MODE_64 if struct.calcsize("P") == 8 else UC_MODE_32
+u = Uc(UC_ARCH_X86, mode, path=sys.argv[1])
+print("completed:", u.run())
+# u.run(tls=False)             # 显式跳过初始 TLS
+# u.run(entry=address)         # 指定入口实际 VA
+u.close()
 ```
 
-Windows x64 在上述环境变量设置后运行：
+`run()` 默认在同一次执行调用内完成全部初始 TLS、DLL 入口和启动 CONTEXT 续行。TLS 第三参数为 NULL，DLL 入口第三参数为可写的启动 CONTEXT 地址；自动处理 x86 栈参数和 x64 参数寄存器、shadow space、栈对齐。DLL 入口 BOOL=FALSE 抛 UcError(UC_ERR_MAP)。正常完成返回 True，emu_stop 主动取消返回 False，不把单次内层退出当作完整结束。取消后可使用 emu_start 手动继续；再次 run 是新一轮启动。
+
+Windows x64：
 
 ```powershell
 & "$runtimeRoot\python-x64\python.exe" app/dll_init.py app/sample.dll
 ```
 
-在前述 Wine 部署环境中，运行 x64 DLL 示例：
+Wine x64：
 
 ```sh
 "$wine_root/bin/wine" "$runtime_root/python-x64/python.exe" app/dll_init.py app/sample.dll
 ```
 
-DLL 入口 BOOL 为零时，表示该次初始化失败，由调用脚本决定后续动作。此例只完成所列初始化调用；后续导出函数的参数、调用约定和执行位置由使用该 DLL 的脚本设置。
+EXE 同样使用 run，默认从 PE 入口执行；Windows 的 ExitProcess 会直接结束承载进程。后续 DLL 导出函数仍由脚本按其原型准备参数，再使用 emu_start。完整参数及启动现场契约见 [runtime](docs/runtime.md#定制接口)。
 
 ## 日志
 

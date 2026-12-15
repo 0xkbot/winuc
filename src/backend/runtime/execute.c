@@ -40,9 +40,8 @@ static BOOL CALLBACK runtime_backend_init(PINIT_ONCE once, PVOID parameter, PVOI
     system_init();
     process_init();
     hardware_init(); /* 第 7 步：画像处理器数；调试字段归 process_init（docs/handlers/process.md#反调试） */
-    syscall_init(); /* 第 8 步：服务号表（docs/syscall.md#服务号表） */
     wbem_init();
-    dxgi_init(); /* 第 9 步：各专项登记静态数组，先于 api 初始化 */
+    dxgi_init(); /* 第 8 步：各专项登记静态数组，先于 api 初始化 */
 #if !defined(_WIN64)
     context_register_native();
     memory_register_native();
@@ -54,22 +53,34 @@ static BOOL CALLBACK runtime_backend_init(PINIT_ONCE once, PVOID parameter, PVOI
     device_register_native();
     volume_register_native();
 #endif
-    api_init(); /* 第 9 步：登记通知与填表后才允许 guest 执行 */
+    api_init(); /* 第 8 步：先完成两种 ABI 的模块与 handler 绑定。 */
+    syscall_init(); /* 第 9 步：服务号表借用已经发布的 binding。 */
     return TRUE;
 }
 
+typedef enum runtime_startup_stage {
+    STARTUP_TLS,
+    STARTUP_ENTRY,
+    STARTUP_DLL_RETURN,
+    STARTUP_CONTINUE,
+    STARTUP_DONE,
+} runtime_startup_stage_t;
+
+typedef struct runtime_startup {
+    CONTEXT *context; /* Instance-owned storage; this call only borrows the object. */
+    const PIMAGE_TLS_CALLBACK *callbacks; /* Current PE array, advanced after each return. */
+    runtime_frame_t *frame; /* Only the actual outer RUN frame consumes startup stages. */
+    HMODULE image;
+    gaddr_t entry;
+    bool dll;
+    runtime_startup_stage_t stage;
+} runtime_startup_t;
+
 /* ---------------------------------------------------------------- 定制接口：实例 */
 
-UNICORN_EXPORT uc_err uc_win_init(uc_mode mode, const wchar_t *path, uint64_t base,
-    uc_engine **uc, uc_win_info *info)
+uc_err runtime_init(uc_engine *instance, const wchar_t *path, uint64_t base, uc_win_info *info)
 {
     InitOnceExecuteOnce(&runtime_once, runtime_backend_init, NULL, NULL);
-    *uc = NULL;
-    uc_engine *instance = NULL;
-    uc_err err = uc_open(UC_ARCH_X86, mode, &instance);
-    if (err != UC_ERR_OK)
-        return err;
-
     common_errors_t saved = common_errors_save();
     runtime_instance_t *win = common_alloc(sizeof(runtime_instance_t));
     INITIAL_TEB guest_stack = {0};
@@ -78,7 +89,6 @@ UNICORN_EXPORT uc_err uc_win_init(uc_mode mode, const wchar_t *path, uint64_t ba
         common_failure_record(&(common_failure_t){.operation = "RtlCreateUserStack", .status = (uint32_t)status});
         common_errors_restore(saved);
         common_free(win);
-        uc_close(instance);
         return UC_ERR_NOMEM;
     }
     common_errors_restore(saved);
@@ -119,15 +129,12 @@ UNICORN_EXPORT uc_err uc_win_init(uc_mode mode, const wchar_t *path, uint64_t ba
     win->initial_sp = sp;
     uc_win_info result = {.sp = sp, .return_address = (gaddr_t)context_return_boundary};
     if (path != NULL) {
-        err = loader_image_init(path, base, &result);
-        if (err != UC_ERR_OK) {
-            uc_close(instance);
+        uc_err err = loader_image_init(path, base, &result);
+        if (err != UC_ERR_OK)
             return err;
-        }
         win->loaded_image = true;
     }
     *info = result;
-    *uc = instance;
     return UC_ERR_OK;
 }
 
@@ -148,6 +155,7 @@ void runtime_cpu_init(uc_engine *uc)
 
 void runtime_instance_free(struct runtime_instance *win)
 {
+    common_free(win->startup_storage);
     call_state_destroy(win->calls);
     memory_script_close(win);
     if (win->loaded_image)
@@ -255,6 +263,133 @@ static bool execution_complete(runtime_frame_t *frame)
         native_owner_return(uc->win, &cpu);
     }
     return complete;
+}
+
+/* Each fresh Windows call reuses the instance's initial guest stack, never a
+ * paused call's SP. The writable CONTEXT is the continuation after initialization. */
+static void startup_call(uc_engine *uc, gaddr_t target, const uintptr_t arguments[3])
+{
+    runtime_cpu_state_t cpu = {0};
+    uc_win_x86_state_get(uc, &cpu);
+    cpu.pc = target;
+    cpu.gpr[4] = uc->win->initial_sp;
+    uintptr_t *stack = (uintptr_t *)(uintptr_t)cpu.gpr[4];
+    stack[0] = (uintptr_t)context_return_boundary;
+#if defined(_WIN64)
+    cpu.gpr[1] = arguments[0];
+    cpu.gpr[2] = arguments[1];
+    cpu.gpr[8] = arguments[2];
+#else
+    memcpy(stack + 1, arguments, 3 * sizeof(uintptr_t));
+#endif
+    uc_win_x86_state_set(uc, &cpu);
+}
+
+static bool startup_next(uc_engine *uc, runtime_startup_t *startup)
+{
+    for (;;) {
+        switch (startup->stage) {
+        case STARTUP_TLS:
+            if (startup->callbacks != NULL && *startup->callbacks != NULL) {
+                gaddr_t target = (uintptr_t)*startup->callbacks++;
+                const uintptr_t arguments[3] = {(uintptr_t)startup->image, DLL_PROCESS_ATTACH, 0};
+                startup_call(uc, target, arguments);
+                return true;
+            }
+            startup->stage = STARTUP_ENTRY;
+            break;
+        case STARTUP_ENTRY:
+            if (startup->dll && startup->entry != 0) {
+                const uintptr_t arguments[3] = {(uintptr_t)startup->image, DLL_PROCESS_ATTACH,
+                    (uintptr_t)startup->context};
+                startup->stage = STARTUP_DLL_RETURN;
+                startup_call(uc, startup->entry, arguments);
+                return true;
+            }
+            startup->stage = STARTUP_CONTINUE;
+            break;
+        case STARTUP_DLL_RETURN: {
+            runtime_cpu_state_t cpu = {0};
+            uc_win_x86_state_get(uc, &cpu);
+            if ((uint32_t)cpu.gpr[0] == 0) {
+                uc->invalid_error = UC_ERR_MAP;
+                return false;
+            }
+            startup->stage = STARTUP_CONTINUE;
+            break;
+        }
+        case STARTUP_CONTINUE:
+#if !defined(_WIN64)
+            if (!startup->dll) {
+                uintptr_t *stack = (uintptr_t *)(uintptr_t)uc->win->initial_sp;
+                stack[0] = (uintptr_t)context_return_boundary;
+                stack[1] = (uintptr_t)NtCurrentTeb()->ProcessEnvironmentBlock;
+            }
+#endif
+            context_cpu_import(uc, startup->context);
+            startup->stage = STARTUP_DONE;
+            return cpu_pc(uc) != (gaddr_t)context_return_boundary;
+        case STARTUP_DONE:
+            return false;
+        }
+    }
+}
+
+uc_err runtime_run(uc_engine *uc, uint64_t entry, bool tls, int *completed)
+{
+    *completed = 0;
+    /* This first public CPU access also completes Unicorn's lazy initialization. */
+    uint32_t eax = 0;
+    uc_err error = uc_reg_read(uc, UC_X86_REG_EAX, &eax);
+    if (error != UC_ERR_OK)
+        return error;
+    runtime_instance_t *win = uc->win;
+    if (win->startup_storage == NULL)
+        win->startup_storage = common_alloc(common_context_storage_size());
+    CONTEXT *context = common_context_init(win->startup_storage);
+    HMODULE image = win->loaded_image ? loader_module() : NULL;
+    bool dll = false;
+    const PIMAGE_TLS_CALLBACK *callbacks = NULL;
+    if (image != NULL) {
+        const BYTE *base = (const BYTE *)image;
+        const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + ((const IMAGE_DOS_HEADER *)base)->e_lfanew);
+        dll = (nt->FileHeader.Characteristics & IMAGE_FILE_DLL) != 0;
+        const IMAGE_DATA_DIRECTORY *directory = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
+        if (tls && directory->Size != 0)
+            callbacks = (const PIMAGE_TLS_CALLBACK *)(uintptr_t)
+                ((const IMAGE_TLS_DIRECTORY *)(base + directory->VirtualAddress))->AddressOfCallBacks;
+    }
+    runtime_cpu_state_t initial = {0};
+    uc_win_x86_state_get(uc, &initial);
+    initial.pc = dll || entry == 0 ? (gaddr_t)context_return_boundary : entry;
+    initial.gpr[4] = win->initial_sp;
+    uintptr_t *stack = (uintptr_t *)(uintptr_t)win->initial_sp;
+    stack[0] = (uintptr_t)context_return_boundary;
+    if (dll) {
+        initial.gpr[4] += sizeof(uintptr_t); /* Caller continuation after the synthetic entry call. */
+    } else {
+        uintptr_t peb = (uintptr_t)NtCurrentTeb()->ProcessEnvironmentBlock;
+#if defined(_WIN64)
+        initial.gpr[1] = peb;
+#else
+        stack[1] = peb;
+#endif
+    }
+    context_state_export(&initial, context);
+    runtime_startup_t startup = {.context = context, .callbacks = callbacks, .image = image,
+        .entry = entry, .dll = dll, .stage = STARTUP_TLS};
+    bool use_exits = uc->use_exits;
+    uc->use_exits = false; /* RUN owns its completion boundary; analysis exits belong to emu_start. */
+    win->startup = &startup;
+    if (startup_next(uc, &startup))
+        error = uc_emu_start(uc, cpu_pc(uc), (gaddr_t)context_return_boundary, 0, 0);
+    else
+        error = uc->invalid_error;
+    win->startup = NULL;
+    uc->use_exits = use_exits;
+    *completed = error == UC_ERR_OK && startup.stage == STARTUP_DONE &&
+        cpu_pc(uc) == (gaddr_t)context_return_boundary;
+    return error;
 }
 
 void runtime_current_cpuid(unsigned leaf, unsigned sub, unsigned regs[4])
@@ -393,12 +528,14 @@ static void execute_loop(uc_engine *uc)
             uc_win_x86_state_get(uc, &input);
             bool code64 = (input.segment[1].flags & (1u << 21)) != 0;
             if (code64 != (win->syscall_gate == RUNTIME_GATE_SYSCALL))
-                common_failure_fatal(&(common_failure_t){.operation = "syscall_adapt",
+                common_failure_fatal(&(common_failure_t){.operation = "syscall_prepare",
                     .status = (uint32_t)RUNTIME_STATUS_NOT_IMPLEMENTED, .reason = "syscall_gate_not_execution_mode",
                     .present = COMMON_FAILURE_PC, .pc = win->syscall_continuation});
-            gaddr_t target = syscall_adapt(&input, win->syscall_continuation, win->syscall_gate);
-            if (target != 0)
-                call_prepare_gate(&frame->calls, &input, target, win->syscall_continuation);
+            gaddr_t arguments = 0;
+            const api_binding_t *binding = syscall_prepare(
+                &input, win->syscall_continuation, win->syscall_gate, &arguments);
+            if (binding != NULL)
+                call_log_syscall(&frame->calls, &input, binding, arguments, win->syscall_continuation);
             native_transfer(frame, &input, NULL);
             break;
         }
@@ -444,7 +581,25 @@ bool runtime_execute(uc_engine *uc)
     thread->nx_input->sample64_target = (uintptr_t)&uc->win->sample64;
 #endif
     runtime_cpu_enter(&frame);
-    execute_loop(uc);
+    runtime_startup_t *startup = uc->win->startup;
+    if (startup != NULL) {
+        if (startup->frame == NULL)
+            startup->frame = &frame;
+        else
+            startup = NULL; /* Nested emu_start retains the original low-level contract. */
+    }
+    for (;;) {
+        execute_loop(uc);
+        if (startup == NULL || uc->invalid_error != UC_ERR_OK)
+            break;
+        if (cpu_pc(uc) == (gaddr_t)context_return_boundary) {
+            if (!startup_next(uc, startup))
+                break;
+            uc->stop_request = false;
+        } else if (uc->stop_request || uc->win->exit != RUNTIME_EXIT_REQUEST) {
+            break;
+        }
+    }
     thread->resume = outer_resume;
 #if !defined(_WIN64)
     thread->nx_input->sample64_target = outer_resume != NULL

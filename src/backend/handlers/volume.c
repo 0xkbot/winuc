@@ -118,22 +118,27 @@ NTSTATUS volume_nt_query_volume_information_file(const api_binding_t *b, HANDLE 
     return result;
 }
 
-/* Only the original ABI entry is distinct; policy runs in the shared function above. */
+/* NT原型入口与syscall参数封装共用上面的策略实现。 */
 #if defined(UC_WIN_NATIVE64)
 NTSTATUS NTAPI volume_query_information_entry(HANDLE file, PIO_STATUS_BLOCK status, PVOID output, ULONG length, ULONG info_class)
 {
     return volume_nt_query_volume_information_file(&volume_native_bindings[0], file, status, output, length, info_class);
 }
+NTSTATUS NTAPI volume_query_information_entry_syscall(SYSCALL_PARAMETERS)
+{
+    return volume_query_information_entry(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PIO_STATUS_BLOCK, 1), SYSCALL_ARG(PVOID, 2), SYSCALL_ARG(ULONG, 3), SYSCALL_ARG(ULONG, 4));
+}
 #elif !defined(_WIN64)
 /* 共享指针和入口在注册时写入，静态存储只做零初始化。 */
 #define VOLUME_NATIVE_METHODS(X) \
-    X(0, "NtQueryVolumeInformationFile", volume_query_information_entry)
+    X(0, "NtQueryVolumeInformationFile", volume_query_information_entry, volume_query_information_entry_syscall_abi64)
 api_binding_t volume_native_bindings[1] = {0};
 void volume_register_native(void)
 {
-#define METHOD_BINDING(index, symbol, entry) \
+#define METHOD_BINDING(index, symbol, entry, syscall_entry) \
     volume_native_bindings[index].name = symbol; \
-    volume_native_bindings[index].hook = (uintptr_t)entry##_abi64;
+    volume_native_bindings[index].hook = (uintptr_t)entry##_abi64; \
+    volume_native_bindings[index].syscall_hook = (uintptr_t)syscall_entry;
     VOLUME_NATIVE_METHODS(METHOD_BINDING)
 #undef METHOD_BINDING
     api_register_native(volume_native_bindings, sizeof(volume_native_bindings) / sizeof(volume_native_bindings[0]));

@@ -26,6 +26,8 @@ typedef struct runtime_instance {
     runtime_fields_t sample; /* 当前实例离开实际执行帧后保存的 guest 环境。 */
     native_fields64_t sample64; /* 同一实例的真实 TEB64 样本字段视图。 */
     gaddr_t initial_sp; /* Installed once by lazy CPU initialization. */
+    void * __ptr64 startup_storage; /* Writable startup CONTEXT storage, owned until uc_close. */
+    struct runtime_startup * __ptr64 startup; /* Borrowed RUN call frame, NULL outside that call. */
     bool loaded_image; /* This instance acquired loader ownership. */
     call_state_t * __ptr64 calls; /* Instance-owned pending call records, shared by its nested scopes. */
     void * __ptr64 native_owner; /* Held only while the oldest real native call remains on its stack. */

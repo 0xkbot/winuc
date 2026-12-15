@@ -1,10 +1,10 @@
 # loader：初始化时装载样本
 
-唯一公开初始化接口见 [runtime](runtime.md#定制接口)。loader 负责请求 Windows 映射、原文件装载路径的重定位、绑定导入、登记 TLS 数据及受管页，并返回实际映像地址。它不创建样本主线程，也不调用入口、初始 TLS callback 或 DllMain。Python 脚本通过 WinUc 访问 UC 的执行能力，自行决定执行流程。
+通过原 UC 控制接口初始化，契约见 [runtime](runtime.md#定制接口)。loader 负责请求 Windows 映射、原文件装载路径的重定位、绑定导入、登记 TLS 数据及受管页，并返回实际映像地址。它不创建样本主线程，也不调用入口、初始 TLS callback 或 DllMain。Python 脚本通过 Uc 使用执行能力，可选择 run 完整启动或手动 emu_start。
 
 ## 职责
 
-loader 保留 EXE / DLL 分析装载与首选基址请求；Windows 负责真实依赖、TLS 载体的数据与通知生命周期。样本保持 DONT 分析映像状态；脚本手动调用 DllMain 不会使 Windows 将其登记为已初始化 DLL，也不产生样本后续 DllMain 通知。EXE 初始化时建立样本主模块身份，DLL 初始化不替换 PEB 中的主模块。普通线程、FLS 与进程退出沿 Windows 原流程执行。
+loader 保留 EXE / DLL 分析装载与首选基址请求；Windows 负责真实依赖、TLS 载体的数据与通知生命周期。样本保持 DONT 分析映像状态；脚本或 run 调用 DLL 入口不会使 Windows 将其登记为已初始化 DLL，也不产生样本后续 DllMain 通知。EXE 初始化时建立样本主模块身份，DLL 初始化不替换 PEB 中的主模块。普通线程、FLS 与进程退出沿 Windows 原流程执行。
 
 ## 接口
 
@@ -20,7 +20,7 @@ const wchar_t *loader_path(void);
 
 下表依据本机实验（Windows 11 26300，x64 与 WoW64 x86）。[LoadLibraryExW](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw) 原文：“If the specified module is an executable module, static imports are not loaded; instead, the module is loaded as if DONT_RESOLVE_DLL_REFERENCES was specified.” 对 DLL，同一文档的 `DONT_RESOLVE_DLL_REFERENCES` 说明：“the system does not call DllMain for process and thread initialization and termination. Also, the system does not load additional executable modules that are referenced by the specified module.”
 
-[`DllMain` 的公开契约](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain)只说明 `lpvReserved` 在 `DLL_PROCESS_ATTACH` 时，静态加载为非 NULL，动态加载为 NULL；没有定义非 NULL 指针所指向的数据。[x86 Windows 的逆向研究](https://j00ru.vexillium.org/2009/07/dllmain-and-its-uncovered-possibilites/)记录，进程启动期间该指针实际可指向主线程初始 `CONTEXT`；装载器完成初始化后通过 `NtContinue` 恢复该现场，修改其中的指令指针可改变主线程接下来的执行位置。这是依赖系统装载器内部实现的行为，不属于 Win32 公开保证，也不能推及所有 Windows 版本和架构。WinUc 的样本映像按 `DONT_RESOLVE_DLL_REFERENCES` 分析装载，初始 DllMain 由脚本调用；WinUc 不构造或传递系统进程启动时的该 `CONTEXT`。分析依赖此行为的 DLL 时，脚本调用与操作系统启动装载的现场不同。
+[`DllMain` 的公开契约](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain)只说明 `lpvReserved` 在 `DLL_PROCESS_ATTACH` 时，静态加载为非 NULL，动态加载为 NULL；没有定义非 NULL 指针所指向的数据。[x86 Windows 的逆向研究](https://j00ru.vexillium.org/2009/07/dllmain-and-its-uncovered-possibilites/)记录，进程启动期间该指针实际可指向主线程初始 `CONTEXT`；装载器完成初始化后通过 `NtContinue` 恢复该现场，修改其中的指令指针可改变主线程接下来的执行位置。这是依赖系统装载器内部实现的行为，不属于 Win32 公开保证，也不能推及所有 Windows 版本和架构。WinUc 的样本映像按 `DONT_RESOLVE_DLL_REFERENCES` 分析装载，初始 DllMain 由脚本调用；run 为 DLL 入口准备本实例启动续行的真实 Windows `CONTEXT` 对象，传入其地址，并在成功返回后消费修改后的现场；默认续行为分析返回边界。它不是承载 Python 的初始线程现场，也不把分析装载改成系统启动装载。手动 emu_start 的第三参数由脚本自行准备。
 
 | Windows loader 对样本映像的实际行为 | loader 的处理 |
 |---|---|
@@ -28,7 +28,7 @@ const wchar_t *loader_path(void);
 | 非 ASLR 映像不在首选基址时返回成功但不重定位，内存中 ImageBase 仍为首选值 | 保留原文件装载路径的既有重定位：按实际基址与内存头部 ImageBase 的差值应用重定位并更新 ImageBase；空目录没有转换项，不据此拒绝。`info`、主模块身份及受管范围均使用实际 `HMODULE` |
 | 不解析导入表，也不加载依赖 DLL | loader 按导入描述符逐项调用 `LoadLibraryA` 装载依赖，再以 `GetProcAddress`（名称或序号）填写 IAT。Windows 负责依赖的初始化、转发与 API set 解析。依赖模块不是样本代码，按 [region 的取指归属判定](region.md#取指归属判定)属于普通模块，采用原生执行，与样本自身调用 LoadLibrary 时相同 |
 | 不调用 TLS 回调，不分配隐式 TLS | 样本带 TLS directory 时正常装载一个真实 DLL 载体，由 Windows 注册同一 TLS 模板与索引，见[静态 TLS 与真实线程通知](#静态-tls-与真实线程通知) |
-| 不调用入口（DLL 不调用 DllMain），LDR EntryPoint 为 0 | EXE 入口、TLS callback 与 DLL 入口均由脚本自行调用，见[运行](#运行) |
+| 不调用入口（DLL 不调用 DllMain），LDR EntryPoint 为 0 | EXE 入口、TLS callback 与 DLL 入口由 run 完整启动或脚本手动调用，见[运行](#运行) |
 
 映像重定位完成后、装载依赖前，loader 通过 memory 的构造准备接口按 Windows 实际保护撤 X，暂不发布 region；本次准备记录只持有实际段范围与原保护。依赖初始化若实际反调目标，目标取指产生的原生 NX 不属于尚未发布的接管范围，异常及依赖装载结果交 Windows，实际失败沿 `UC_ERR_MAP` 回收。依赖与 TLS 载体均成功后才发布目标 region，并释放本次准备记录。装载期间不执行样本代码，不提前仿真依赖反调。
 
@@ -44,7 +44,7 @@ TLS 数据由 Windows 拥有，后端不管理 guest 的 TLS/FLS 槽与 TEB TLS 
 
 TLS 载体格式依据 Windows 11 22631 x64 / WoW64 的装载器行为：外部 TLS 模板与索引 VA 可用于静态 TLS 登记，已有线程与新线程由装载器分配独立数据；载体需要空导入描述符及非零 DllMain 入口，才能同时完成数据登记和线程回调。`SizeOfZeroFill`、线程通知和资源释放按系统真实装载流程处理，后端不另造零填充或槽管理。
 
-初始化完成前，loader 不转交样本 callback。C 初始化输出的 `uc_win_info.tls_callbacks` 是样本当前回调数组的真实 VA。Python 绑定在构造时提取该数组中的回调函数实际地址，以 `win_info.tls_callbacks` 元组交给脚本直接遍历并自行调用初始通知，见 [Python 绑定](runtime.md#python-绑定)。后续真实线程通知仍读取样本当前数组，由 Windows loader 桥按原 reason 传给样本，不改成初始进程通知。该桥不建立固定运行状态或 callback 取消协议。
+初始化完成前，loader 不转交样本 callback。C 初始化输出的 `uc_win_info.tls_callbacks` 是样本当前回调数组的真实 VA。Python 绑定在构造时提取该数组中的回调函数实际地址，以 `win_info.tls_callbacks` 元组供脚本手动调用初始通知；run 默认直接按本轮实际 PE 数组顺序执行初始回调，见 [Python 绑定](runtime.md#python-绑定)。后续真实线程通知仍读取样本当前数组，由 Windows loader 桥按原 reason 传给样本，不改成初始进程通知。该桥不建立固定运行状态或 callback 取消协议。
 
 ### 指定基址
 
@@ -73,7 +73,7 @@ flowchart TD
 
 ## 运行
 
-Python 脚本通过 `WinUc.emu_start` 运行样本，底层进入 `uc_emu_start`。loader 不拥有执行参数、停止状态、样本主线程或公开实例归还协议。脚本从初始化输出和实际 PE 取得所需的入口及回调地址，loader 不另存一套执行计划。
+Python 脚本通过 `Uc.run(entry=None, tls=True)` 完整运行，或通过 `Uc.emu_start` 分段运行。完整启动流程归 [runtime](runtime.md#定制接口)，loader 只提供装载结果。loader 不拥有执行参数、停止状态、样本主线程或公开实例归还协议。脚本从初始化输出和实际 PE 取得所需的入口及回调地址，loader 不另存一套执行计划。
 
 ### 主动停止与实例归还
 

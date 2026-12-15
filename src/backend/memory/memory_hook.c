@@ -640,6 +640,42 @@ NTSTATUS memory_nt_unmap_view_of_section_ex(const api_binding_t *b, HANDLE proce
     }
 MEMORY_NT_BINDINGS(MEMORY_ENTRY)
 #undef MEMORY_ENTRY
+NTSTATUS NTAPI memory_entry_allocate_syscall(SYSCALL_PARAMETERS)
+{
+    return memory_entry_allocate(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID *, 1), SYSCALL_ARG(ULONG_PTR, 2), SYSCALL_ARG(PSIZE_T, 3), SYSCALL_ARG(ULONG, 4), SYSCALL_ARG(ULONG, 5));
+}
+NTSTATUS NTAPI memory_entry_allocate_ex_syscall(SYSCALL_PARAMETERS)
+{
+    return memory_entry_allocate_ex(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID *, 1), SYSCALL_ARG(PSIZE_T, 2), SYSCALL_ARG(ULONG, 3), SYSCALL_ARG(ULONG, 4), SYSCALL_ARG(MEM_EXTENDED_PARAMETER *, 5), SYSCALL_ARG(ULONG, 6));
+}
+NTSTATUS NTAPI memory_entry_protect_syscall(SYSCALL_PARAMETERS)
+{
+    return memory_entry_protect(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID *, 1), SYSCALL_ARG(PSIZE_T, 2), SYSCALL_ARG(ULONG, 3), SYSCALL_ARG(PULONG, 4));
+}
+NTSTATUS NTAPI memory_entry_free_syscall(SYSCALL_PARAMETERS)
+{
+    return memory_entry_free(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID *, 1), SYSCALL_ARG(PSIZE_T, 2), SYSCALL_ARG(ULONG, 3));
+}
+NTSTATUS NTAPI memory_entry_query_syscall(SYSCALL_PARAMETERS)
+{
+    return memory_entry_query(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID, 1), SYSCALL_ARG(MEMORY_INFORMATION_CLASS, 2), SYSCALL_ARG(PVOID, 3), SYSCALL_ARG(SIZE_T, 4), SYSCALL_ARG(PSIZE_T, 5));
+}
+NTSTATUS NTAPI memory_entry_map_syscall(SYSCALL_PARAMETERS)
+{
+    return memory_entry_map(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(HANDLE, 1), SYSCALL_ARG(PVOID *, 2), SYSCALL_ARG(ULONG_PTR, 3), SYSCALL_ARG(SIZE_T, 4), SYSCALL_ARG(PLARGE_INTEGER, 5), SYSCALL_ARG(PSIZE_T, 6), SYSCALL_ARG(ULONG, 7), SYSCALL_ARG(ULONG, 8), SYSCALL_ARG(ULONG, 9));
+}
+NTSTATUS NTAPI memory_entry_map_ex_syscall(SYSCALL_PARAMETERS)
+{
+    return memory_entry_map_ex(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(HANDLE, 1), SYSCALL_ARG(PVOID *, 2), SYSCALL_ARG(PLARGE_INTEGER, 3), SYSCALL_ARG(PSIZE_T, 4), SYSCALL_ARG(ULONG, 5), SYSCALL_ARG(ULONG, 6), SYSCALL_ARG(MEM_EXTENDED_PARAMETER *, 7), SYSCALL_ARG(ULONG, 8));
+}
+NTSTATUS NTAPI memory_entry_unmap_syscall(SYSCALL_PARAMETERS)
+{
+    return memory_entry_unmap(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID, 1));
+}
+NTSTATUS NTAPI memory_entry_unmap_ex_syscall(SYSCALL_PARAMETERS)
+{
+    return memory_entry_unmap_ex(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID, 1), SYSCALL_ARG(ULONG, 2));
+}
 #undef MEMORY_ARGUMENTS
 #elif !defined(_WIN64)
 /* HOST32 唯一定义；原生入口读取同一固定布局，不保存地址引用转发表。 */
@@ -649,7 +685,8 @@ void memory_register_native(void)
 {
 #define MEMORY_HOOK(id, symbol, export_name, implementation, parameters, arguments) \
     memory_nt_bindings[MEMORY_BINDING_##id].name = export_name; \
-    memory_nt_bindings[MEMORY_BINDING_##id].hook = (uintptr_t)memory_entry_##symbol##_abi64;
+    memory_nt_bindings[MEMORY_BINDING_##id].hook = (uintptr_t)memory_entry_##symbol##_abi64; \
+    memory_nt_bindings[MEMORY_BINDING_##id].syscall_hook = (uintptr_t)memory_entry_##symbol##_syscall_abi64;
     MEMORY_NT_BINDINGS(MEMORY_HOOK)
 #undef MEMORY_HOOK
     api_register_native(memory_nt_bindings, MEMORY_BINDING_COUNT);

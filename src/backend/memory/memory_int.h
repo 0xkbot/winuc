@@ -2,6 +2,7 @@
 #ifndef UC_WIN_MEMORY_INT_H
 #define UC_WIN_MEMORY_INT_H
 #include "memory.h"
+#include "backend/runtime/syscall.h"
 
 #define MEMORY_NT_BINDINGS(X) \
     X(ALLOCATE, allocate, "NtAllocateVirtualMemory", memory_nt_allocate_virtual_memory, \
@@ -42,12 +43,14 @@ typedef enum memory_binding_index {
 #if defined(UC_WIN_NATIVE64)
 extern api_binding_t memory_nt_bindings[MEMORY_BINDING_COUNT];
 #define MEMORY_ENTRY(id, symbol, name, implementation, parameters, arguments) \
-    NTSTATUS NTAPI memory_entry_##symbol parameters UC_ABI(memory_entry_##symbol);
+    NTSTATUS NTAPI memory_entry_##symbol parameters UC_ABI(memory_entry_##symbol); \
+    NTSTATUS NTAPI memory_entry_##symbol##_syscall(SYSCALL_PARAMETERS) UC_ABI(memory_entry_##symbol##_syscall);
     MEMORY_NT_BINDINGS(MEMORY_ENTRY)
 #undef MEMORY_ENTRY
 #elif !defined(_WIN64)
 #define MEMORY_ENTRY(id, symbol, name, implementation, parameters, arguments) \
-    void memory_entry_##symbol##_abi64(void);
+    void memory_entry_##symbol##_abi64(void); \
+    void memory_entry_##symbol##_syscall_abi64(void);
     MEMORY_NT_BINDINGS(MEMORY_ENTRY)
 #undef MEMORY_ENTRY
 #endif

@@ -1,9 +1,10 @@
 /* syscall：两种真实 ntdll 的服务表与实际 guest ABI 门帧。见 docs/syscall.md。 */
 #include "syscall.h"
+#include "backend/dispatch/api.h"
 
 typedef struct syscall_entry {
     uint32_t number;
-    gaddr_t target;
+    const api_binding_t *binding;
     uint32_t stack_bytes;
 } syscall_entry_t;
 typedef struct syscall_table {
@@ -14,7 +15,8 @@ typedef struct syscall_table {
 static syscall_table_t syscall_tables[2];
 #define STATUS_INVALID_SYSTEM_SERVICE_VALUE 0xC000001Cu
 #define EFLAGS_RF 0x10000u
-#define GATE_K 0x90u
+#define GATE_FORWARD_K 0x90u
+#define GATE_HANDLER_K 0x30u
 #define GATE_STACK_ARGS 13u
 
 static void syscall_read(void *destination, gaddr_t address, size_t size)
@@ -53,7 +55,7 @@ static void syscall_table_init(bool code64)
             continue;
         BYTE bytes[32] = {0};
         syscall_read(bytes, base + rva, sizeof(bytes));
-        syscall_entry_t entry = {.target = base + rva};
+        syscall_entry_t entry = {.binding = api_match(base + rva)};
         if (code64) {
             if (memcmp(bytes, "\x4c\x8b\xd1\xb8", 4) != 0)
                 continue;
@@ -117,71 +119,89 @@ static const syscall_entry_t *syscall_find(uint32_t number, bool code64)
 
 #if !defined(_WIN64)
 void context_native_syscall_return(void);
+void context_native_syscall_handler_return(void);
 #endif
 
-static gaddr_t syscall_return_address(bool code64)
+static gaddr_t syscall_return_address(bool code64, bool handler)
 {
 #if !defined(_WIN64)
     if (code64)
-        return (uintptr_t)context_native_syscall_return;
+        return handler ? (uintptr_t)context_native_syscall_handler_return :
+                         (uintptr_t)context_native_syscall_return;
+    return (uintptr_t)syscall_gate_return;
 #else
     (void)code64;
+    return handler ? (uintptr_t)syscall_handler_return : (uintptr_t)syscall_gate_return;
 #endif
-    return (uintptr_t)syscall_gate_return;
 }
 
-gaddr_t syscall_adapt(runtime_cpu_state_t *context, gaddr_t continuation, runtime_syscall_gate_t gate)
+const api_binding_t *syscall_prepare(runtime_cpu_state_t *context, gaddr_t continuation,
+                                     runtime_syscall_gate_t gate, gaddr_t *arguments)
 {
     bool code64 = (context->segment[1].flags & (1u << 21)) != 0;
     const syscall_entry_t *entry = syscall_find((uint32_t)context->gpr[0], code64);
-    gaddr_t return_address = syscall_return_address(code64);
+    const api_binding_t *binding = entry != NULL ? entry->binding : NULL;
+    bool handler = entry == NULL || binding->syscall_hook != 0;
+    gaddr_t return_address = syscall_return_address(code64, handler);
     if (code64) {
         gaddr_t sp = context->gpr[4];
-        gaddr_t s = (sp - GATE_K - 0x28) & ~(gaddr_t)15;
-        uint64_t frame[1 + GATE_K / 8 + 5] = {0};
+        *arguments = sp + 0x28;
+        size_t k = handler ? GATE_HANDLER_K : GATE_FORWARD_K;
+        gaddr_t s = (sp - k - 0x28) & ~(gaddr_t)15;
+        size_t count = 1 + k / 8 + 5;
+        uint64_t *frame = __builtin_alloca(count * sizeof(*frame));
+        memset(frame, 0, count * sizeof(*frame));
         frame[0] = return_address;
-        if (entry != NULL)
-            syscall_read(&frame[5], sp + 0x28, GATE_STACK_ARGS * 8);
-        uint64_t *machine = &frame[1 + GATE_K / 8];
+        if (entry != NULL) {
+            if (handler)
+                frame[5] = *arguments;
+            else
+                syscall_read(&frame[5], *arguments, GATE_STACK_ARGS * 8);
+        }
+        uint64_t *machine = &frame[1 + k / 8];
         machine[0] = continuation;
         machine[1] = context->segment[1].selector;
         machine[2] = context->eflags & ~(uint64_t)EFLAGS_RF;
         machine[3] = sp;
         machine[4] = context->segment[2].selector;
-        common_copy_to_guest_required(s - 8, frame, sizeof(frame));
+        common_copy_to_guest_required(s - 8, frame, count * sizeof(*frame));
         if (entry == NULL) {
             context->pc = return_address;
             context->gpr[4] = s;
             context->gpr[0] = STATUS_INVALID_SYSTEM_SERVICE_VALUE;
-            return 0;
+            return NULL;
         }
         context->gpr[4] = s - 8;
         context->gpr[1] = context->gpr[10];
-        return entry->target;
+    } else {
+        gaddr_t f = (uint32_t)(context->gpr[4] - 8);
+        switch (gate) {
+        case RUNTIME_GATE_SYSENTER: *arguments = (uint32_t)(context->gpr[2] + 8); break;
+        case RUNTIME_GATE_INT2E: *arguments = (uint32_t)context->gpr[2]; break;
+        case RUNTIME_GATE_SYSCALL: __builtin_unreachable();
+        }
+        uint32_t tail[2] = {context->eflags & ~EFLAGS_RF, (uint32_t)continuation};
+        common_copy_to_guest_required(f, tail, sizeof(tail));
+        if (entry == NULL) {
+            context->pc = return_address;
+            context->gpr[4] = f;
+            context->gpr[0] = STATUS_INVALID_SYSTEM_SERVICE_VALUE;
+            return NULL;
+        }
+        size_t n = handler ? sizeof(uint32_t) : entry->stack_bytes;
+        BYTE *call = __builtin_alloca(4 + n);
+        uint32_t return32 = (uint32_t)return_address;
+        memcpy(call, &return32, 4);
+        if (handler) {
+            uint32_t args = (uint32_t)*arguments;
+            memcpy(call + 4, &args, sizeof(args));
+        } else if (n != 0) {
+            syscall_read(call + 4, *arguments, n);
+        }
+        context->gpr[4] = (uint32_t)(f - n - 4);
+        common_copy_to_guest_required(context->gpr[4], call, 4 + n);
     }
-    gaddr_t f = (uint32_t)(context->gpr[4] - 8);
-    gaddr_t source = 0;
-    switch (gate) {
-    case RUNTIME_GATE_SYSENTER: source = (uint32_t)(context->gpr[2] + 8); break;
-    case RUNTIME_GATE_INT2E: source = (uint32_t)context->gpr[2]; break;
-    case RUNTIME_GATE_SYSCALL: __builtin_unreachable();
-    }
-    uint32_t tail[2] = {context->eflags & ~EFLAGS_RF, (uint32_t)continuation};
-    common_copy_to_guest_required(f, tail, sizeof(tail));
-    if (entry == NULL) {
-        context->pc = return_address;
-        context->gpr[4] = f;
-        context->gpr[0] = STATUS_INVALID_SYSTEM_SERVICE_VALUE;
-        return 0;
-    }
-    size_t n = entry->stack_bytes;
-    uint8_t *call = common_alloc(4 + n);
-    uint32_t return32 = (uint32_t)return_address;
-    memcpy(call, &return32, 4);
-    if (n != 0)
-        syscall_read(call + 4, source, n);
-    context->gpr[4] = (uint32_t)(f - n - 4);
-    common_copy_to_guest_required(context->gpr[4], call, 4 + n);
-    common_free(call);
-    return entry->target;
+    context->pc = handler ? binding->syscall_hook :
+        atomic_load_explicit(&binding->target, memory_order_acquire);
+    return binding;
 }

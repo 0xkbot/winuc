@@ -279,7 +279,7 @@ BOOL system_is_processor_feature_present(const api_binding_t *b, DWORD feature)
 
 #endif
 
-/* Only the original ABI entry is distinct; policy runs in the shared function above. */
+/* NT原型入口与syscall参数封装共用上面的策略实现。 */
 #if defined(UC_WIN_NATIVE64)
 NTSTATUS NTAPI system_query_information_entry(SYSTEM_INFORMATION_CLASS info_class, PVOID info, ULONG length, PULONG returned)
 {
@@ -289,17 +289,26 @@ NTSTATUS NTAPI system_query_information_ex_entry(SYSTEM_INFORMATION_CLASS info_c
 {
     return system_nt_query_system_information_ex(&system_native_bindings[1], info_class, input, input_length, info, length, returned);
 }
+NTSTATUS NTAPI system_query_information_entry_syscall(SYSCALL_PARAMETERS)
+{
+    return system_query_information_entry(SYSCALL_ARG(SYSTEM_INFORMATION_CLASS, 0), SYSCALL_ARG(PVOID, 1), SYSCALL_ARG(ULONG, 2), SYSCALL_ARG(PULONG, 3));
+}
+NTSTATUS NTAPI system_query_information_ex_entry_syscall(SYSCALL_PARAMETERS)
+{
+    return system_query_information_ex_entry(SYSCALL_ARG(SYSTEM_INFORMATION_CLASS, 0), SYSCALL_ARG(PVOID, 1), SYSCALL_ARG(ULONG, 2), SYSCALL_ARG(PVOID, 3), SYSCALL_ARG(ULONG, 4), SYSCALL_ARG(PULONG, 5));
+}
 #elif !defined(_WIN64)
 /* 共享指针和入口在注册时写入，静态存储只做零初始化。 */
 #define SYSTEM_NATIVE_METHODS(X) \
-    X(0, "NtQuerySystemInformation", system_query_information_entry) \
-    X(1, "NtQuerySystemInformationEx", system_query_information_ex_entry)
+    X(0, "NtQuerySystemInformation", system_query_information_entry, system_query_information_entry_syscall_abi64) \
+    X(1, "NtQuerySystemInformationEx", system_query_information_ex_entry, system_query_information_ex_entry_syscall_abi64)
 api_binding_t system_native_bindings[2] = {0};
 void system_register_native(void)
 {
-#define METHOD_BINDING(index, symbol, entry) \
+#define METHOD_BINDING(index, symbol, entry, syscall_entry) \
     system_native_bindings[index].name = symbol; \
-    system_native_bindings[index].hook = (uintptr_t)entry##_abi64;
+    system_native_bindings[index].hook = (uintptr_t)entry##_abi64; \
+    system_native_bindings[index].syscall_hook = (uintptr_t)syscall_entry;
     SYSTEM_NATIVE_METHODS(METHOD_BINDING)
 #undef METHOD_BINDING
     api_register_native(system_native_bindings, sizeof(system_native_bindings) / sizeof(system_native_bindings[0]));

@@ -253,6 +253,17 @@ syscall_gate_return proc frame
     lea rsp, [rsp+90h]
     iretq
 syscall_gate_return endp
+; 自定义handler只接收一个原参数视图，home区与该指针按16字节对齐占30h。
+syscall_handler_return proc frame
+    .pushframe
+    .allocstack 30h
+    .endprolog
+    mov rcx, [rsp+30h]
+    mov r11, [rsp+40h]
+    lea rsp, [rsp+30h]
+    iretq
+syscall_handler_return endp
+
 
 
 ; Windows unwind links the ordinary close function back to the stopped guest PC/SP.
