@@ -12,7 +12,7 @@
 
 struct runtime_instance;
 #if !defined(_WIN64)
-/* HOST32 初始化第8步：经 api_register_native 一次登记九个共享原生 NT binding。 */
+/* HOST32 初始化第8步：经 api_register_native 一次登记十个共享原生 NT binding。 */
 void memory_register_native(void);
 #endif
 /* 消费已完成映射/代码效果；Windows 查询及撤 X 在锁外，元数据由 region 发布。 */
@@ -121,5 +121,12 @@ BOOL memory_unmap_view_of_file_ex(const api_binding_t *b, PVOID address, ULONG f
 BOOL memory_unmap_view_of_file2(const api_binding_t *b, HANDLE process, PVOID address, ULONG flags) UC_ABI(memory_unmap_view_of_file2);
 NTSTATUS memory_nt_unmap_view_of_section(const api_binding_t *b, HANDLE process, PVOID address) UC_ABI(memory_nt_unmap_view_of_section);
 NTSTATUS memory_nt_unmap_view_of_section_ex(const api_binding_t *b, HANDLE process, PVOID address, ULONG flags) UC_ABI(memory_nt_unmap_view_of_section_ex);
+
+/* 原参数与完成量指针交 Windows；返回后按实际结果归档符合条件的跨进程请求。
+ * 不读取完成量；归档辅助操作保护错误值，失败沿 common 致命边界。 */
+BOOL memory_write_process_memory(const api_binding_t *b, HANDLE process, LPVOID address,
+    LPCVOID buffer, SIZE_T size, SIZE_T *written) UC_ABI(memory_write_process_memory);
+NTSTATUS memory_nt_write_virtual_memory(const api_binding_t *b, HANDLE process, PVOID address,
+    PVOID buffer, SIZE_T size, PSIZE_T written) UC_ABI(memory_nt_write_virtual_memory);
 
 #endif

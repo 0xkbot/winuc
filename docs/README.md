@@ -24,15 +24,15 @@ src/backend/
 
 ## 项目定位
 
-**WinUc 是对 Unicorn Engine 的封装，增加了 Windows API 复用能力，为 Python 分析脚本提供统一的使用入口。脚本通过 WinUc 使用 UC 的执行控制、寄存器、上下文（context）、内存和钩子（hooks）接口。样本调用 Windows API 时，后端将执行交给真实 Windows；返回样本代码后，再由 UC 继续仿真。** 核心上下文切换、Windows 原生 API 复用和基础 handler 均集成在 Unicorn 内部。
+**WinUc 是对 Unicorn Engine 的封装，增加了 Windows API 复用能力，为 Python 分析脚本提供统一的使用入口。脚本通过 Uc 使用 UC 的执行控制、寄存器、上下文（context）、内存和钩子（hooks）接口。样本调用 Windows API 时，后端将执行交给真实 Windows；返回样本代码后，再由 UC 继续仿真。** 核心上下文切换、Windows 原生 API 复用和基础 handler 均集成在 Unicorn 内部。
 
-需要适配的接口由 WinUc 以同名 Python 方法接管，调用方式遵循鸭子类型，并复用 UC 已有能力。Python 封装和底层 Windows 适配共同完成一次调用。使用者始终操作同一个 Uc 对象，反复执行、停止、读取和修改状态，然后继续执行。底层负责衔接 CPU 状态、真实进程内存，以及继续 Windows 调用所需的现场。
+需要适配的接口由 Uc 在 Windows 环境以同名 Python 方法接管，调用方式遵循鸭子类型，并复用 UC 已有能力。Python 封装和底层 Windows 适配共同完成一次调用。使用者始终操作同一个 Uc 对象，反复执行、停止、读取和修改状态，然后继续执行。底层负责衔接 CPU 状态、真实进程内存，以及继续 Windows 调用所需的现场。
 
 接口设计和修复以这条使用主线为准，不以补齐 WinUc 与普通 Uc 的全部差异为目标。封装不能裁剪 UC 能力、建立另一套执行控制模型，或要求脚本协调两套状态。
 
-本项目供外部 Python 分析项目使用，主要用途是解密算法仿真和数据分析，运行环境为隔离的 Wine。脱壳策略、OEP 识别、导入恢复、内存 dump 和产物处理由仓库外的高层 Python 代码实现。库内不保存这些策略的状态，也不提供专用的采集、分析或恢复接口。
+本项目供外部 Python 分析项目使用，主要用途是解密算法仿真和数据分析，运行环境为隔离的 Wine。[跨进程写入归档](handlers/memory.md#跨进程写入归档)是已确认的内置采集策略；其余脱壳策略、OEP 识别、导入恢复、内存 dump 和产物处理由仓库外的高层 Python 代码实现。其余分析策略的状态和专用采集、分析、恢复接口由外部代码维护。
 
-Python 统一通过 `Uc(arch, mode, cpu=None, *, path=None, base=0)` 创建对象。Windows Python（包括 Wine 中的 Windows Python）的 x86 实例通过原 uc_open / uc_ctl 接入 Windows 后端；非 Windows 原生 Python 保持 UC 原有执行路径，path/base 不触发 PE 装载。删除独立 WinUc 类与 uc_win_init 导出函数。Windows 构造可装载 EXE/DLL，但不执行样本。run(entry=None, tls=True) 默认完成初始 TLS 与 PE 入口的整个启动和执行流程，或由脚本使用 emu_start 手动安排。完整参数、CONTEXT 与结束行为见 [runtime](runtime.md#定制接口)。
+Python 统一通过 `Uc(arch, mode, cpu=None, *, path=None, base=0)` 创建对象。Windows Python（包括 Wine 中的 Windows Python）的 x86 实例通过原 uc_open / uc_ctl 接入 Windows 后端；非 Windows 原生 Python 保持 UC 原有执行路径，path/base 不触发 PE 装载。不提供独立的 Windows Python 类或初始化导出函数。Windows 构造可装载 EXE/DLL，但不执行样本。run(entry=None, tls=True) 默认完成初始 TLS 与 PE 入口的整个启动和执行流程，或由脚本使用 emu_start 手动安排。完整参数、CONTEXT 与结束行为见 [runtime](runtime.md#定制接口)。
 
 后端职责遵守 [Windows 机制复用](../AGENTS.md#windows-机制复用)；样本调用顺序与对象同步遵守[项目规范](../AGENTS.md#windows-对象同步与-handler-收尾)。
 
@@ -100,7 +100,7 @@ guest 修改普通系统模块的权限或内容，以及由此引发的异常�
 ```mermaid
 sequenceDiagram
     participant P as Python 分析脚本
-    participant F as WinUc
+    participant F as Uc
     participant E as uc_emu_start 外层控制 / env
     participant U as Unicorn 内层执行
     participant H as dispatch / typed handler

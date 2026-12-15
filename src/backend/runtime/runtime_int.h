@@ -89,7 +89,6 @@ struct runtime_thread {
     runtime_thread_t *sample_next; /* Private sample index, same record. */
 };
 
-extern DWORD runtime_thread_tls;
 extern SRWLOCK threads_lock;
 
 void runtime_cpu_enter(runtime_frame_t *frame);

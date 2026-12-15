@@ -659,7 +659,7 @@ index 77168f3..712b420 100644
              if (unlikely(cpu->exit_request)) {
                  continue;
 diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
-index 3d0bebd..2fa1192 100644
+index 3d0bebd..979c442 100644
 --- a/qemu/accel/tcg/cputlb.c
 +++ b/qemu/accel/tcg/cputlb.c
 @@ -36,6 +36,7 @@
@@ -1049,7 +1049,7 @@ index 3d0bebd..2fa1192 100644
              io_writex(env, iotlbentry, mmu_idx, val, addr, retaddr,
                        op ^ (need_swap * MO_BSWAP));
              return;
-@@ -2575,6 +2836,213 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2575,6 +2836,224 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
      cpu_stq_data_ra(env, ptr, val, 0);
  }
  
@@ -1216,29 +1216,40 @@ index 3d0bebd..2fa1192 100644
 +    if (uc->stop_request || uc->quit_request) {
 +        win_access_exit(uc, retaddr, synced);
 +    }
-+    for (;;) {
-+        if (win_atomic_cas(env, address, size, retaddr, &zero, &zero, &candidate)) {
-+            break;
++    if (operation == WIN_ATOMIC_CMPXCHG) {
++        runtime_atomic_value_t physical_compare = win_atomic_endian(compare, size, op);
++        runtime_atomic_value_t physical_value = win_atomic_endian(value, size, op);
++        /* The guest already supplies both operands. A mismatching comparison
++         * completes this instruction with the observed value; it is not a retry. */
++        while (!win_atomic_cas(env, address, size, retaddr,
++                              &physical_compare, &physical_value, &candidate)) {
 +        }
-+    }
-+    for (;;) {
 +        result.old_value = win_atomic_endian(candidate, size, op);
 +        result.new_value = win_atomic_new(operation, result.old_value, compare, value, size);
-+        runtime_atomic_value_t physical = win_atomic_endian(result.new_value, size, op);
-+        runtime_atomic_value_t observed = {0};
-+        bool loaded = win_atomic_cas(env, address, size, retaddr, &candidate, &physical, &observed);
-+        if (loaded && win_atomic_equal(observed, candidate)) {
-+            /* A successful CAS is the one guest commit, including a failed guest cmpxchg. */
-+            break;
-+        }
-+        if (!loaded) {
-+            for (;;) {
-+                if (win_atomic_cas(env, address, size, retaddr, &zero, &zero, &candidate)) {
-+                    break;
-+                }
++    } else {
++        for (;;) {
++            if (win_atomic_cas(env, address, size, retaddr, &zero, &zero, &candidate)) {
++                break;
 +            }
-+        } else {
-+            candidate = observed;
++        }
++        for (;;) {
++            result.old_value = win_atomic_endian(candidate, size, op);
++            result.new_value = win_atomic_new(operation, result.old_value, compare, value, size);
++            runtime_atomic_value_t physical = win_atomic_endian(result.new_value, size, op);
++            runtime_atomic_value_t observed = {0};
++            bool loaded = win_atomic_cas(env, address, size, retaddr, &candidate, &physical, &observed);
++            if (loaded && win_atomic_equal(observed, candidate)) {
++                break;
++            }
++            if (!loaded) {
++                for (;;) {
++                    if (win_atomic_cas(env, address, size, retaddr, &zero, &zero, &candidate)) {
++                        break;
++                    }
++                }
++            } else {
++                candidate = observed;
++            }
 +        }
 +    }
 +    win_memory_hook(env, address, size, UC_HOOK_MEM_READ_AFTER_IDX, UC_MEM_READ_AFTER,
@@ -1263,7 +1274,7 @@ index 3d0bebd..2fa1192 100644
  /* First set of helpers allows passing in of OI and RETADDR.  This makes
     them callable from other helpers.  */
  
-@@ -2585,6 +3053,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2585,6 +3064,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define ATOMIC_MMU_LOOKUP atomic_mmu_lookup(env, addr, oi, retaddr)
  #define ATOMIC_MMU_CLEANUP
  #define ATOMIC_MMU_IDX   get_mmuidx(oi)
@@ -1271,7 +1282,7 @@ index 3d0bebd..2fa1192 100644
  
  #define DATA_SIZE 1
  #include "atomic_template.h"
-@@ -2595,7 +3064,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2595,7 +3075,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define DATA_SIZE 4
  #include "atomic_template.h"
  
@@ -1280,7 +1291,7 @@ index 3d0bebd..2fa1192 100644
  #define DATA_SIZE 8
  #include "atomic_template.h"
  #endif
-@@ -2610,6 +3079,8 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2610,6 +3090,8 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #undef EXTRA_ARGS
  #undef ATOMIC_NAME
  #undef ATOMIC_MMU_LOOKUP
@@ -1289,7 +1300,7 @@ index 3d0bebd..2fa1192 100644
  #define EXTRA_ARGS         , TCGMemOpIdx oi
  #define ATOMIC_NAME(X)     HELPER(glue(glue(atomic_ ## X, SUFFIX), END))
  #define ATOMIC_MMU_LOOKUP  atomic_mmu_lookup(env, addr, oi, GETPC())
-@@ -2623,7 +3094,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2623,7 +3105,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define DATA_SIZE 4
  #include "atomic_template.h"
  

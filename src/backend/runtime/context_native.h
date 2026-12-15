@@ -8,6 +8,25 @@
 #pragma clang diagnostic ignored "-Wunused-function"
 #include "runtime.h"
 #pragma clang diagnostic pop
+/* Current thread only, no allocation/API/locks; this ABI owns the TEB address.
+ * PE32 reuses the actual native leaf entry, without collecting segment descriptors. */
+#if !defined(_WIN64)
+typedef struct native_identity {
+    uint64_t teb;
+    uint16_t cs, ss;
+} native_identity_t;
+void context_native_identity(native_identity_t *identity);
+#endif
+static inline uint64_t context_teb64(void)
+{
+#if defined(_WIN64)
+    return (uintptr_t)NtCurrentTeb();
+#else
+    native_identity_t identity = {0};
+    context_native_identity(&identity);
+    return identity.teb;
+#endif
+}
 /* Instance-owned oldest native entry; valid while native_owner is held.
  * Captured from CPU/TEB fields only. Both carriers read it on the GUEST close path. */
 typedef struct runtime_native_entry {

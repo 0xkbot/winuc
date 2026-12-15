@@ -4,6 +4,11 @@
 #include "memory.h"
 #include "backend/runtime/syscall.h"
 
+/* 原调用已返回，本次 handler/线程，无项目锁/VEH；完整地址与长度只借用至返回。
+ * HOST 拥有本次文件/缓冲，native64 同步桥接该所有者；保护错误值，实际失败终止。 */
+void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buffer,
+    uint64_t size, bool success) UC_ABI(memory_archive_write);
+
 #define MEMORY_NT_BINDINGS(X) \
     X(ALLOCATE, allocate, "NtAllocateVirtualMemory", memory_nt_allocate_virtual_memory, \
       (HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect), \
@@ -31,7 +36,10 @@
     X(UNMAP, unmap, "NtUnmapViewOfSection", memory_nt_unmap_view_of_section, \
       (HANDLE process, PVOID address), (process, address)) \
     X(UNMAP_EX, unmap_ex, "NtUnmapViewOfSectionEx", memory_nt_unmap_view_of_section_ex, \
-      (HANDLE process, PVOID address, ULONG flags), (process, address, flags))
+      (HANDLE process, PVOID address, ULONG flags), (process, address, flags)) \
+    X(WRITE, write, "NtWriteVirtualMemory", memory_nt_write_virtual_memory, \
+      (HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written), \
+      (process, address, buffer, size, written))
 
 typedef enum memory_binding_index {
 #define MEMORY_INDEX(id, symbol, name, implementation, parameters, arguments) MEMORY_BINDING_##id,

@@ -1,0 +1,111 @@
+/* 本次跨进程写入请求的归档资源；见 docs/handlers/memory.md#跨进程写入归档。 */
+#include "memory_int.h"
+#include "backend/trace/trace.h"
+#include "backend/dispatch/call.h"
+
+#if defined(UC_WIN_NATIVE64)
+#include "backend/runtime/context_native.h"
+extern void memory_archive_write_host(uint64_t process, gaddr_t address, gaddr_t buffer,
+    uint64_t size, bool success) __asm__("memory_archive_write");
+
+void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buffer,
+    uint64_t size, bool success)
+{
+    const uint32_t arguments[] = {(uint32_t)process, (uint32_t)(process >> 32),
+        (uint32_t)address, (uint32_t)(address >> 32), (uint32_t)buffer, (uint32_t)(buffer >> 32),
+        (uint32_t)size, (uint32_t)(size >> 32), success};
+    context_native_call32((uint32_t)(uintptr_t)memory_archive_write_host, arguments, sizeof(arguments));
+}
+#else
+#include <stdio.h>
+#include <wchar.h>
+
+#if defined(_WIN64)
+typedef UNICODE_STRING archive_image_name_t;
+#else
+/* The user-mode SDK exposes only its own ABI's UNICODE_STRING. This query
+ * returns the actual AMD64 layout; Buffer points into our low HOST allocation. */
+typedef struct archive_image_name {
+    USHORT Length, MaximumLength;
+    _Alignas(8) uint64_t Buffer;
+} archive_image_name_t;
+#endif
+
+void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buffer,
+    uint64_t size, bool success)
+{
+    common_errors_t saved = common_errors_save();
+    /* Query through the actual AMD64 ntdll so the original handle stays complete.
+     * The output uses the system's AMD64 UNICODE_STRING layout in both HOSTs. */
+    enum { NAME_BYTES = 0x10000, WRITE_CHUNK = 0x10000 };
+    archive_image_name_t *name = common_alloc(sizeof(*name) + NAME_BYTES);
+    gaddr_t query = 0;
+    if (!pe_export_lookup(common_ntdll(true), "NtQueryInformationProcess", &query))
+        common_failure_fatal(&(common_failure_t){.operation = "native_export", .status = 0,
+            .reason = "NtQueryInformationProcess"});
+    const uint64_t arguments[17] = {process, 27, (uintptr_t)name, sizeof(*name) + NAME_BYTES, 0};
+    NTSTATUS status = (NTSTATUS)common_native_call64(query, arguments);
+    if (status < 0)
+        common_failure_fatal(&(common_failure_t){.operation = "NtQueryInformationProcess", .status = (uint32_t)status,
+            .reason = "write_archive_image"});
+#if defined(_WIN64)
+    const wchar_t *text = name->Buffer;
+#else
+    const wchar_t *text = (const wchar_t *)(uintptr_t)name->Buffer;
+#endif
+    size_t first = 0, count = name->Length / sizeof(wchar_t);
+    for (size_t i = 0; i < count; i++)
+        if (text[i] == L'\\' || text[i] == L'/')
+            first = i + 1;
+    count -= first;
+    size_t capacity = count + 64;
+    wchar_t *path = common_alloc(capacity * sizeof(wchar_t));
+    swprintf(path, capacity, L"dumps\\%.*ls_0x%llx_0x%llx_%ls.bin", (int)count, text + first,
+        (unsigned long long)address, (unsigned long long)size, success ? L"True" : L"False");
+    common_free(name);
+    if (!CreateDirectoryW(L"dumps", NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
+        common_failure_fatal(&(common_failure_t){.operation = "CreateDirectoryW", .status = GetLastError(),
+            .reason = "write_archive"});
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        common_failure_fatal(&(common_failure_t){.operation = "CreateFileW", .status = GetLastError(),
+            .reason = "write_archive"});
+#if !defined(_WIN64)
+    BYTE *copy = NULL;
+#endif
+    for (uint64_t offset = 0; offset < size;) {
+        DWORD part = size - offset > WRITE_CHUNK ? WRITE_CHUNK : (DWORD)(size - offset);
+        const void *bytes = (const void *)(uintptr_t)(buffer + offset);
+#if !defined(_WIN64)
+        if (buffer + offset + part - 1 > UINTPTR_MAX) {
+            if (copy == NULL)
+                copy = common_alloc(WRITE_CHUNK);
+            common_copy_from_guest_required(copy, buffer + offset, part);
+            bytes = copy;
+        }
+#endif
+        DWORD written = 0;
+        if (!WriteFile(file, bytes, part, &written, NULL))
+            common_failure_fatal(&(common_failure_t){.operation = "WriteFile", .status = GetLastError(),
+                .reason = "write_archive", .present = COMMON_FAILURE_ADDRESS | COMMON_FAILURE_SIZE | COMMON_FAILURE_TRANSFERRED,
+                .address = buffer + offset, .size = part, .transferred = written});
+        if (written == 0)
+            common_failure_fatal(&(common_failure_t){.operation = "WriteFile", .status = ERROR_WRITE_FAULT,
+                .reason = "write_archive", .present = COMMON_FAILURE_ADDRESS | COMMON_FAILURE_SIZE | COMMON_FAILURE_TRANSFERRED,
+                .address = buffer + offset, .size = part, .transferred = 0});
+        offset += written;
+    }
+    if (!CloseHandle(file))
+        common_failure_fatal(&(common_failure_t){.operation = "CloseHandle", .status = GetLastError(),
+            .reason = "write_archive"});
+#if !defined(_WIN64)
+    if (copy != NULL)
+        common_free(copy);
+#endif
+    char *formatted = call_format_wide(path, wcslen(path));
+    trace_log("跨进程写入归档：文件=%s", formatted);
+    common_free(formatted);
+    common_free(path);
+    common_errors_restore(saved);
+}
+#endif

@@ -12,7 +12,7 @@
 
 WinUc 封装 Unicorn，为外部 Python 分析脚本提供统一入口，并将样本的 Windows API 调用交给真实 Windows。需要适配的 Python 方法使用 UC 同名接口、遵循鸭子类型，支持通过同一对象执行、停止、读写状态和继续执行，不裁剪 UC 能力或另建执行控制模型。
 
-Windows 接管经原 `Uc` 构造按实际 Windows/Wine Python 环境开启，非 Windows 使用原始 UC；初始化不执行样本。`run` 默认依次执行初始 TLS callback 和 PE 入口并完整运行至结束，自动处理 Windows 参数及 DLL 启动 CONTEXT；脚本也可用 `emu_start` 手动控制。脱壳、OEP、导入恢复、dump 和产物处理由仓库外代码承担；Python 不实现 handler，不增加 RPC 或会话。
+Windows 接管经原 `Uc` 构造按实际 Windows/Wine Python 环境开启，非 Windows 使用原始 UC；初始化不执行样本。`run` 默认依次执行初始 TLS callback 和 PE 入口并完整运行至结束，自动处理 Windows 参数及 DLL 启动 CONTEXT；脚本也可用 `emu_start` 手动控制。已确认的跨进程写入归档见 [memory](docs/handlers/memory.md#跨进程写入归档)；其余脱壳、OEP、导入恢复、dump 和产物处理由仓库外代码承担；Python 不实现 handler，不增加 RPC 或会话。
 
 ### Windows 机制复用
 

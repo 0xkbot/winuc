@@ -321,6 +321,27 @@ static NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section_ex(HANDLE process, PVO
 }
 
 
+static BOOL WINAPI hook_kernel32_write_process_memory(HANDLE process, LPVOID address,
+    LPCVOID buffer, SIZE_T size, SIZE_T *written)
+{
+    return memory_write_process_memory(&api_exports[API_KERNEL32_WRITE_PROCESS_MEMORY].binding,
+        process, address, buffer, size, written);
+}
+
+static BOOL WINAPI hook_kernelbase_write_process_memory(HANDLE process, LPVOID address,
+    LPCVOID buffer, SIZE_T size, SIZE_T *written)
+{
+    return memory_write_process_memory(&api_exports[API_KERNELBASE_WRITE_PROCESS_MEMORY].binding,
+        process, address, buffer, size, written);
+}
+
+static NTSTATUS NTAPI hook_ntdll_nt_write_virtual_memory(HANDLE process, PVOID address,
+    PVOID buffer, SIZE_T size, PSIZE_T written)
+{
+    return memory_nt_write_virtual_memory(&api_exports[API_NTDLL_NT_WRITE_VIRTUAL_MEMORY].binding,
+        process, address, buffer, size, written);
+}
+
 static PVOID NTAPI hook_ntdll_rtl_add_veh(ULONG first, PVECTORED_EXCEPTION_HANDLER handler)
 {
     PVOID result = API_ORIGINAL(&api_exports[API_NTDLL_RTL_ADD_VEH].binding,
@@ -1105,6 +1126,12 @@ static NTSTATUS NTAPI hook_ntdll_nt_query_volume_information_file(HANDLE file,
 }
 
 /* 自定义syscall入口仅提取参数，仍调用同一真实原型handler。 */
+static NTSTATUS NTAPI hook_ntdll_nt_write_virtual_memory_syscall(SYSCALL_PARAMETERS)
+{
+    return hook_ntdll_nt_write_virtual_memory(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID, 1),
+        SYSCALL_ARG(PVOID, 2), SYSCALL_ARG(SIZE_T, 3), SYSCALL_ARG(PSIZE_T, 4));
+}
+
 static NTSTATUS NTAPI hook_ntdll_nt_allocate_virtual_memory_syscall(SYSCALL_PARAMETERS)
 {
     return hook_ntdll_nt_allocate_virtual_memory(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID *, 1), SYSCALL_ARG(ULONG_PTR, 2), SYSCALL_ARG(PSIZE_T, 3), SYSCALL_ARG(ULONG, 4), SYSCALL_ARG(ULONG, 5));
@@ -1244,6 +1271,7 @@ static NTSTATUS NTAPI hook_ntdll_nt_query_volume_information_file_syscall(SYSCAL
     X(API_KERNEL32_VIRTUAL_FREE_EX, "kernel32.dll", "VirtualFreeEx", hook_kernel32_virtual_free_ex, 0) \
     X(API_KERNEL32_VIRTUAL_QUERY, "kernel32.dll", "VirtualQuery", hook_kernel32_virtual_query, 0) \
     X(API_KERNEL32_VIRTUAL_QUERY_EX, "kernel32.dll", "VirtualQueryEx", hook_kernel32_virtual_query_ex, 0) \
+    X(API_KERNEL32_WRITE_PROCESS_MEMORY, "kernel32.dll", "WriteProcessMemory", hook_kernel32_write_process_memory, 0) \
     X(API_KERNELBASE_VIRTUAL_ALLOC, "kernelbase.dll", "VirtualAlloc", hook_kernelbase_virtual_alloc, 0) \
     X(API_KERNELBASE_VIRTUAL_ALLOC_EX, "kernelbase.dll", "VirtualAllocEx", hook_kernelbase_virtual_alloc_ex, 0) \
     X(API_KERNELBASE_VIRTUAL_ALLOC_EX_NUMA, "kernelbase.dll", "VirtualAllocExNuma", hook_kernelbase_virtual_alloc_ex_numa, 0) \
@@ -1253,6 +1281,7 @@ static NTSTATUS NTAPI hook_ntdll_nt_query_volume_information_file_syscall(SYSCAL
     X(API_KERNELBASE_VIRTUAL_FREE_EX, "kernelbase.dll", "VirtualFreeEx", hook_kernelbase_virtual_free_ex, 0) \
     X(API_KERNELBASE_VIRTUAL_QUERY, "kernelbase.dll", "VirtualQuery", hook_kernelbase_virtual_query, 0) \
     X(API_KERNELBASE_VIRTUAL_QUERY_EX, "kernelbase.dll", "VirtualQueryEx", hook_kernelbase_virtual_query_ex, 0) \
+    X(API_KERNELBASE_WRITE_PROCESS_MEMORY, "kernelbase.dll", "WriteProcessMemory", hook_kernelbase_write_process_memory, 0) \
     X(API_KERNELBASE_VIRTUAL_ALLOC2, "kernelbase.dll", "VirtualAlloc2", hook_kernelbase_virtual_alloc2, 0) \
     X(API_KERNELBASE_VIRTUAL_ALLOC_FROM_APP, "kernelbase.dll", "VirtualAllocFromApp", hook_kernelbase_virtual_alloc_from_app, 0) \
     X(API_KERNELBASE_VIRTUAL_ALLOC2_FROM_APP, "kernelbase.dll", "VirtualAlloc2FromApp", hook_kernelbase_virtual_alloc2_from_app, 0) \
@@ -1262,6 +1291,7 @@ static NTSTATUS NTAPI hook_ntdll_nt_query_volume_information_file_syscall(SYSCAL
     X(API_NTDLL_NT_PROTECT_VIRTUAL_MEMORY, "ntdll.dll", "NtProtectVirtualMemory", hook_ntdll_nt_protect_virtual_memory, hook_ntdll_nt_protect_virtual_memory_syscall) \
     X(API_NTDLL_NT_FREE_VIRTUAL_MEMORY, "ntdll.dll", "NtFreeVirtualMemory", hook_ntdll_nt_free_virtual_memory, hook_ntdll_nt_free_virtual_memory_syscall) \
     X(API_NTDLL_NT_QUERY_VIRTUAL_MEMORY, "ntdll.dll", "NtQueryVirtualMemory", hook_ntdll_nt_query_virtual_memory, hook_ntdll_nt_query_virtual_memory_syscall) \
+    X(API_NTDLL_NT_WRITE_VIRTUAL_MEMORY, "ntdll.dll", "NtWriteVirtualMemory", hook_ntdll_nt_write_virtual_memory, hook_ntdll_nt_write_virtual_memory_syscall) \
     X(API_KERNEL32_MAP_VIEW_OF_FILE, "kernel32.dll", "MapViewOfFile", hook_kernel32_map_view_of_file, 0) \
     X(API_KERNEL32_MAP_VIEW_OF_FILE_EX, "kernel32.dll", "MapViewOfFileEx", hook_kernel32_map_view_of_file_ex, 0) \
     X(API_KERNEL32_MAP_VIEW_OF_FILE_EX_NUMA, "kernel32.dll", "MapViewOfFileExNuma", hook_kernel32_map_view_of_file_ex_numa, 0) \

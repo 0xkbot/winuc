@@ -1,6 +1,6 @@
 # runtime：初始化、真实线程与原 Unicorn 执行
 
-WinUc 封装 UC 并增加 Windows API 复用能力；Python 脚本通过 WinUc 使用 UC 的执行及分析能力，见[项目定位](README.md#项目定位)。底层通过原 `uc_open` / `uc_ctl` 接入 Windows 后端，不新增公开 C 函数；Python 方法的封装契约与当前实现见[Python 绑定](#python-绑定)。原子操作、取指与代码缓存的既有实现契约见下文 [emu](#emu)。
+WinUc 封装 UC 并增加 Windows API 复用能力；Python 脚本通过 Uc 使用 UC 的执行及分析能力，见[项目定位](README.md#项目定位)。底层通过原 `uc_open` / `uc_ctl` 接入 Windows 后端，不新增公开 C 函数；Python 方法的封装契约与当前实现见[Python 绑定](#python-绑定)。原子操作、取指与代码缓存的既有实现契约见下文 [emu](#emu)。
 
 ## 共源状态与 Windows 布局访问
 
@@ -19,7 +19,7 @@ Windows WoW64 所必需的首次 NX、HOST 续行、TEB 安装、callback 返回
 ```mermaid
 sequenceDiagram
     participant P as Python 脚本
-    participant F as WinUc
+    participant F as Uc
     participant U as uc_emu_start
     participant E as runtime
     participant W as Windows
@@ -202,9 +202,9 @@ HOST 与 GUEST 使用独立的栈，共用 TLS/FLS、PEB、激活上下文栈及
 
 VEH 只认领我方 NX 和精确 probe 指令的异常。处理 NX 时，VEH 先将原始 CONTEXT 转换到固定 CPU 输入，并把实际环境写回所属实例；首次 NX 尚无实例时使用引导输入。随后，VEH 改写 landing PC 和参数，保持 SP、清除 TF，不装入虚拟调试寄存器。landing 在 VEH 外完成 HOST 栈的建立及线程登记，再恢复实际续行。
 
-后端以零初始化的 C 静态线程数据存放 NX 输入，不执行动态构造。Windows loader 为模块和真实线程提供存储；原动态 TLS 索引仍仅定位 runtime 线程记录。VEH 不分配、不取得项目锁，landing 才取得线程执行资源。依据：[Microsoft 静态 TLS](https://learn.microsoft.com/en-us/cpp/parallel/thread-local-storage-tls)、[VEH 约束](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nc-winnt-pvectored_exception_handler)；Wine 11.0 的 ntdll loader `alloc_tls_slot` 为已有线程建立模块数据，`alloc_thread_tls` 先于线程通知建立新线程数据，见 [Wine 11 loader](https://github.com/wine-mirror/wine/blob/wine-11.0/dlls/ntdll/loader.c)。
+后端以零初始化的 C 静态线程数据存放 NX 输入及当前 runtime 线程记录的借用指针，不执行动态构造。Windows loader 为模块和真实线程提供存储；线程记录在本线程执行资源取得后发布，真实线程结束后由线程资源索引回收，不另取动态 TLS 索引。VEH 不分配、不取得项目锁，landing 才取得线程执行资源。依据：[Microsoft 静态 TLS](https://learn.microsoft.com/en-us/cpp/parallel/thread-local-storage-tls)、[VEH 约束](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nc-winnt-pvectored_exception_handler)；Wine 11.0 的 ntdll loader `alloc_tls_slot` 为已有线程建立模块数据，`alloc_thread_tls` 先于线程通知建立新线程数据，见 [Wine 11 loader](https://github.com/wine-mirror/wine/blob/wine-11.0/dlls/ntdll/loader.c)。
 
-TLS 索引取得与登记的实际失败由 runtime 在发现处写最小故障通道，再终止；不继续发布无法定位的线程记录。VEH 注册和链首重建同样在系统调用实际失败时终止；Add / Remove 接口只定义 NULL / 0 失败，不借用未定义的 LastError。依据：[AddVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-addvectoredexceptionhandler)、[RemoveVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-removevectoredexceptionhandler)、[TlsSetValue](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-tlssetvalue)。
+线程执行资源取得的实际失败由 runtime 在发现处写最小故障通道，再终止；资源取得后直接发布本线程静态 TLS 指针。VEH 注册和链首重建同样在系统调用实际失败时终止；Add / Remove 接口只定义 NULL / 0 失败，不借用未定义的 LastError。依据：[AddVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-addvectoredexceptionhandler)、[RemoveVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-removevectoredexceptionhandler)。
 
 模块外不包含 runtime_int.h。runtime.h 仅暴露不透明线程定位、绑定 Uc、日志目的地及当前 call_scope；CPU/CONTEXT 转换采用前置结构声明，不引入 Windows 头。thread handler 在锁外使用取得的 Uc；真实线程和调用方同步维持其寿命。
 
@@ -444,13 +444,15 @@ flowchart TD
     invalid -->|stop 或改 PC| control[消费 UC 既有停止或重取指状态]
 ```
 
+页面权限与改道分类分别由实际消费者取得：TB 内容比较只消费 Windows 页面状态和 region 的逻辑 X，不计算 TEB 改道分类；TLB 填充及原子直接路径选择再取得改道分类。TEB 改道在一次访问内借用当前实例和实际 TEB 地址，逐字节匹配不重复定位线程。
+
 **TLB 失效点**：本承载线程在每次 NX 返回 HOST、处理全局 `region_version` 变化，以及本实例内存操作实际完成后同步 TLB。实际访存 hook 返回后，后端丢弃本次 helper 缓存的地址、权限和 TLB 项，重新取得访问状态，不只等待下一轮 vm_start。
 
 若本线程仿真期间，其它线程以原生代码释放正在访问的页，或将该页改为不可访问，直接 TLB 项仍指向该页。由此产生的宿主访存异常不属于我方认领范围，由 Windows 结束进程；这一边界与原生程序中的同类跨线程竞争一致。
 
 ### 原子 RMW
 
-接管实例共享同一个 Windows 真实地址空间。managed 翻译使用并行内存语义，LOCK 与隐式 XCHG 通过真实原子操作完成，不得退化为独立的 load/store。普通 `uc_open` 实例保持原翻译分支。RMW 的 cmpxchg、xchg、算术/位操作及 min/max 统一使用一次真实 CAS 的结果；返回的 old/new 取自成功提交的操作，不以非原子读取替代。
+接管实例共享同一个 Windows 真实地址空间。managed 翻译使用并行内存语义，LOCK 与隐式 XCHG 通过真实原子操作完成，不得退化为独立的 load/store。普通 `uc_open` 实例保持原翻译分支。RMW 的 cmpxchg、xchg、算术/位操作及 min/max 使用真实 CAS 的结果，不以非原子读取替代。guest cmpxchg 直接以原比较值和替换值执行一次真实 CAS，以 observed 取得实际 old，并据比较结果确定 new；比较不匹配也是本条指令的真实完成，不进入提交重试。其余需从旧值计算 new 的操作使用 CAS 循环，old/new 取自最终提交。实际访问故障沿原 invalid hook 和重试边界处理。
 
 ```mermaid
 flowchart LR
@@ -606,7 +608,7 @@ INIT 的三个参数分别为 `const wchar_t *`、`uint64_t`、`uc_win_info *`�
 
 INIT 成功才写 info；实际栈创建失败返回 UC_ERR_NOMEM，装载失败返回 UC_ERR_MAP，调用者仍拥有原 uc_open 句柄并通过 uc_close 释放已取得的实例资源。后端全局初始化的致命失败按 common 契约处理。Python 构造失败立即关闭本次实例，不交付对象。
 
-RUN 为完整运行，不接受 until、count 或 timeout；本次暂不使用原分析 exits 配置，返回后恢复其启用状态。仅使用当前实例取得的映像，未装载映像的实例可从显式 entry 运行脚本写入的代码，不借用其它实例的 PE/TLS。默认依次调用当前 PE 数组中的全部初始 TLS callbacks，再调用指定入口；tls=0 跳过初始 TLS。TLS 以 `(image_base, DLL_PROCESS_ATTACH, NULL)` 调用；DLL 入口以 `(image_base, DLL_PROCESS_ATTACH, startup_context)` 调用。x86 自动建立 stdcall 栈，x64 自动建立寄存器参数、对齐栈和 shadow space。DLL 入口为 PE 入口（可含 CRT），不是另行查找导出 DllMain。EXE 执行 PE 启动入口，由 CRT 取得 main/WinMain 参数。
+RUN 为完整运行，不接受 until、count 或 timeout；本次暂不使用原分析 exits 配置，返回后恢复其启用状态。仅使用当前实例取得的映像，未装载映像的实例可从显式 entry 运行脚本写入的代码，不借用其它实例的 PE/TLS。默认依次调用当前 PE 数组中的全部初始 TLS callbacks，再调用指定入口；tls=0 跳过初始 TLS。TLS 以 `(image_base, DLL_PROCESS_ATTACH, NULL)` 调用；DLL 入口以 `(image_base, DLL_PROCESS_ATTACH, startup_context)` 调用。x86 自动建立 stdcall 栈，x64 自动建立寄存器参数、对齐栈和 shadow space。DLL 入口为 PE 入口（可含 CRT），不是另行查找导出 DllMain。EXE 执行 PE 启动入口，首参数为本进程 PEB，由 CRT 取得 main/WinMain 参数；初始栈返回地址为本实例返回边界。
 
 RUN 在同一个公开执行帧中推进各阶段，阶段正常返回及内部缓存退出不返回 Python，不触发阶段间分析暂停。DLL BOOL=FALSE 时结束并返回 UC_ERR_MAP，不补造系统 loader 的 detach/卸载流程；其它实际执行错误返回原 uc_err。正常 DLL 入口返回后恢复启动 CONTEXT；其默认续行是本实例返回边界，入口修改 PC/SP 等字段后执行修改后的续行。EXE 的启动 CONTEXT 指向指定 PE 入口；TLS 完成后恢复它并继续运行。原生 ExitProcess 等仍直接结束承载进程，不能变成库返回。
 
@@ -618,7 +620,7 @@ RUN 正常完成置 completed=1；显式 emu_stop 在阶段未完成时取消本
 
 ### 接管实例上的接口
 
-Python 脚本通过 WinUc 的执行、停止、寄存器、context、内存、hooks 及控制方法使用 UC 能力；需要适配的方法由 WinUc 接管，并由底层完成真实内存、缓存、事件和 Windows 续行的衔接。底层复用 Unicorn C 接口，不保留额外定制执行/装载/内存/异常查询函数。各能力的行为按所属模块定义，不由与普通 Uc 的差异推导补齐、裁剪或另设接口的要求。
+Python 脚本通过 Uc 的执行、停止、寄存器、context、内存、hooks 及控制方法使用 UC 能力；需要适配的方法由 Uc 接管，并由底层完成真实内存、缓存、事件和 Windows 续行的衔接。底层复用 Unicorn C 接口，不保留额外定制执行/装载/内存/异常查询函数。各能力的行为按所属模块定义，不由与普通 Uc 的差异推导补齐、裁剪或另设接口的要求。
 
 ### WoW64 CPU 与混合执行
 
@@ -654,7 +656,7 @@ typedef struct runtime_x86_platform {
 void runtime_x86_platform(runtime_x86_platform_t *out);
 ```
 
-初态段描述符由实际平台输入建立，Unicorn 为本实例取得用户段描述符存储，CPU 释放时归还；真实 Windows GDT 与 TEB 仍由系统持有。公开段寄存器写入按当前 GDTR/LDT 的实际描述符更新段缓存，描述符观察读取不需要活动执行帧。失效的描述符、权限或实际读取失败按 UC 寄存器接口返回异常错误，不改变 CPU。
+完整平台初态及其段描述符用于后端平台初始化和 CPU attach。后续现场捕获按本次 Windows CONTEXT 的有效组读取实际选择子及描述符；TEB 字段访问只取得当前线程所需的真实 TEB 地址，不重新采集平台段初态，也不新增线程期地址副本。Unicorn 为本实例取得用户段描述符存储，CPU 释放时归还；真实 Windows GDT 与 TEB 仍由系统持有。公开段寄存器写入按当前 GDTR/LDT 的实际描述符更新段缓存，描述符观察读取不需要活动执行帧。失效的描述符、权限或实际读取失败按 UC 寄存器接口返回异常错误，不改变 CPU。
 
 接管实例及其 `uc_context` 的寄存器接口支持完整 x86-64 寄存器集合，同时保留 UC 同名 32/16/8 位别名、batch 与 context 读写。context 保存、恢复直接使用 Unicorn CPU 映像，包含段缓存与当前模式；context 的内部访问能力随 context 自身存活，不借用源 Uc 的生命周期。`emu_start(begin, ...)` 将完整 begin 写入当前 CPU，停止后在 64 位代码中继续执行时不截断 PC。`uc_query` / `ctl_get_mode` 仍报告创建模式，当前译码方式由 CPU 架构状态表达。
 

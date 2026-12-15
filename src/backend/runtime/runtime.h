@@ -126,7 +126,7 @@ typedef struct runtime_cpu_segment {
     uint16_t selector;
 } runtime_cpu_segment_t;
 
-/* 当前承载线程的平台初态；runtime_x86_platform 从实际 WoW64 环境取得，仅供首次CPU初始化。
+/* 当前承载线程的平台初态；runtime_x86_platform 从实际 WoW64 环境取得，供后端平台初始化和CPU attach。
  * 无项目锁、非VEH；所有字段由本次调用写入，调用方拥有存储。 */
 typedef struct runtime_x86_platform {
     uint64_t teb32, teb64;

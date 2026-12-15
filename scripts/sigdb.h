@@ -31,6 +31,6 @@ NTSYSAPI NTSTATUS NTAPI NtCreateThreadEx(PHANDLE ThreadHandle, ACCESS_MASK Desir
     PVOID Argument, ULONG CreateFlags, SIZE_T ZeroBits, SIZE_T StackSize, SIZE_T MaximumStackSize,
     struct _PS_ATTRIBUTE_LIST *AttributeList);
 
-/* SDK 未公开的普通 NT 写入；仅供原参数/返回日志生成签名，不接管完成量。 */
+/* SDK 未公开的 NT 写入；同原型归档 handler 保留原完成量指针。 */
 NTSYSAPI NTSTATUS NTAPI NtWriteVirtualMemory(HANDLE ProcessHandle, PVOID BaseAddress,
     PVOID Buffer, SIZE_T NumberOfBytesToWrite, PSIZE_T NumberOfBytesWritten);

@@ -41,11 +41,6 @@ gaddr_t context_close_boundary(bool code64)
 
 
 #if !defined(_WIN64)
-typedef struct native_identity {
-    uint64_t teb;
-    uint16_t cs, ss;
-} native_identity_t;
-void context_native_identity(native_identity_t *identity);
 typedef struct native_hidden_output {
     uint32_t gpr, xmm, ymmh, avx;
     uint16_t cs64, cs32;
@@ -114,14 +109,6 @@ void context_fields_write(const runtime_fields_t *fields)
     TEB_FIELD(ULONG, TEB_GUARANTEED) = fields->guaranteed_stack_bytes;
     TEB_FIELD(DWORD, TEB_LAST_ERROR) = fields->last_error;
     TEB_FIELD(NTSTATUS, TEB_LAST_STATUS) = fields->last_status;
-}
-
-runtime_thread_t *runtime_current_thread(void)
-{
-    DWORD saved = GetLastError();
-    runtime_thread_t *thread = TlsGetValue(runtime_thread_tls);
-    SetLastError(saved);
-    return thread;
 }
 
 static __declspec(noreturn) void restore_host(runtime_thread_t *thread)
@@ -268,9 +255,6 @@ LONG NTAPI context_veh(EXCEPTION_POINTERS *info)
 
 void runtime_thread_init(void)
 {
-    runtime_thread_tls = TlsAlloc();
-    if (runtime_thread_tls == TLS_OUT_OF_INDEXES)
-        common_failure_fatal(&(common_failure_t){.operation = "TlsAlloc", .status = GetLastError()});
     if (!context_veh_register())
         common_failure_fatal(&(common_failure_t){.operation = "AddVectoredExceptionHandler", .status = 0});
 #if !defined(_WIN64)
@@ -632,33 +616,31 @@ bool runtime_teb_page(gaddr_t page)
         if (((teb + teb_fields[i].offset) & ~(uintptr_t)0xFFF) == page)
             return true;
 #if !defined(_WIN64)
-    runtime_x86_platform_t platform = {0};
-    runtime_x86_platform(&platform);
+    uint64_t teb64 = context_teb64();
     for (size_t i = 0; i < sizeof(teb_fields64) / sizeof(teb_fields64[0]); i++)
-        if (((platform.teb64 + teb_fields64[i].offset) & ~UINT64_C(0xFFF)) == page)
+        if (((teb64 + teb_fields64[i].offset) & ~UINT64_C(0xFFF)) == page)
             return true;
 #endif
     return false;
 }
 
 /* 本线程 TEB 中 address 处的字节：落在环境字段内时返回 sample 中对应字节的地址，否则返回真实地址。 */
-static BYTE *teb_byte(gaddr_t address, const runtime_x86_platform_t *platform)
+static BYTE *teb_byte(gaddr_t address, runtime_instance_t *win, uint64_t teb64)
 {
     uintptr_t teb = (uintptr_t)NtCurrentTeb();
-    runtime_thread_t *t = runtime_current_thread();
     for (size_t i = 0; i < sizeof(teb_fields) / sizeof(teb_fields[0]); i++) {
         uintptr_t field = teb + teb_fields[i].offset;
         if (address >= field && address < field + teb_fields[i].size)
-            return (BYTE *)&t->resume->uc->win->sample + teb_fields[i].sample_offset + (address - field);
+            return (BYTE *)&win->sample + teb_fields[i].sample_offset + (address - field);
     }
 #if !defined(_WIN64)
     for (size_t i = 0; i < sizeof(teb_fields64) / sizeof(teb_fields64[0]); i++) {
-        gaddr_t field = platform->teb64 + teb_fields64[i].offset;
+        gaddr_t field = teb64 + teb_fields64[i].offset;
         if (address >= field && address < field + teb_fields64[i].size)
-            return (BYTE *)&t->resume->uc->win->sample64 + teb_fields64[i].sample_offset + (size_t)(address - field);
+            return (BYTE *)&win->sample64 + teb_fields64[i].sample_offset + (size_t)(address - field);
     }
 #else
-    (void)platform;
+    (void)teb64;
 #endif
     return (BYTE *)(uintptr_t)address;
 }
@@ -667,24 +649,26 @@ uint64_t runtime_redirect_read(uint64_t address, unsigned size)
 {
     if ((address & ~(uint64_t)0xFFF) == TIME_SHARED_PAGE)
         return time_shared_read(address - TIME_SHARED_PAGE, size); /* guest 读 KUSER_SHARED_DATA 的唯一入口 */
-    runtime_x86_platform_t platform = {0};
+    runtime_instance_t *win = runtime_current_thread()->resume->uc->win;
+    uint64_t teb64 = 0;
 #if !defined(_WIN64)
-    runtime_x86_platform(&platform);
+    teb64 = context_teb64();
 #endif
     uint64_t value = 0;
     for (unsigned i = 0; i < size; i++)
-        value |= (uint64_t)*teb_byte(address + i, &platform) << (8 * i);
+        value |= (uint64_t)*teb_byte(address + i, win, teb64) << (8 * i);
     return value;
 }
 
 void runtime_redirect_write(uint64_t address, unsigned size, uint64_t value)
 {
-    runtime_x86_platform_t platform = {0};
+    runtime_instance_t *win = runtime_current_thread()->resume->uc->win;
+    uint64_t teb64 = 0;
 #if !defined(_WIN64)
-    runtime_x86_platform(&platform);
+    teb64 = context_teb64();
 #endif
     for (unsigned i = 0; i < size; i++)
-        *teb_byte(address + i, &platform) = (BYTE)(value >> (8 * i));
+        *teb_byte(address + i, win, teb64) = (BYTE)(value >> (8 * i));
 }
 
 void context_cpu_export(uc_engine *uc, CONTEXT *context)

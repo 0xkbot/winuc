@@ -77,6 +77,7 @@ set(UC_WIN_RUNTIME_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/dispatch/call_log.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/syscall.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/memory_hook.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/memory_archive.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/thread.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/loader/image.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/process.c
@@ -128,6 +129,7 @@ else()
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/region.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/memory.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/memory_hook.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/memory_archive.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/process.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/system.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/time.c

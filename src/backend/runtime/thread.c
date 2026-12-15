@@ -9,16 +9,16 @@
 #include "unicorn/x86.h"
 #pragma clang diagnostic pop
 
-DWORD runtime_thread_tls;
 SRWLOCK threads_lock = SRWLOCK_INIT;
 
 /* Every carrier owns one resource record; only sample_next participates in pause. */
 static runtime_thread_t *resource_threads;
 static runtime_thread_t *sample_threads;
 static __declspec(thread) runtime_nx_input_t nx_input;
+static __declspec(thread) runtime_thread_t *current_thread;
 
 runtime_nx_input_t *runtime_input(void) { return &nx_input; }
-
+runtime_thread_t *runtime_current_thread(void) { return current_thread; }
 
 static size_t decimal(wchar_t *out, DWORD value)
 {
@@ -174,8 +174,7 @@ static runtime_thread_t *thread_resources(void)
         }
         thread->identity.trace_file = thread_log(thread->identity.tid);
         thread->nx_input = runtime_input();
-        if (!TlsSetValue(runtime_thread_tls, thread))
-            common_failure_fatal(&(common_failure_t){.operation = "TlsSetValue", .status = GetLastError()});
+        current_thread = thread;
     }
     common_errors_restore(saved);
     return thread;

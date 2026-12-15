@@ -291,6 +291,17 @@ Python 返回后，入口保存其退出状态，按上文命令结束本 prefix
 
 容器停止后，部署方导出 `/work/run/trace`、`/work/out` 和容器日志，再删除本任务容器及命名卷。`docker cp` 支持从已停止容器导出文件，见 [Docker container cp](https://docs.docker.com/reference/cli/docker/container/cp/)。实际导出失败时保留容器和卷，向调用方返回失败。
 
+## 非 Windows 原生 Python
+
+Linux/macOS 原生 Python 使用同一套修改后的 Python 绑定，并加载该平台的原始 Unicorn 动态库；不尝试加载 Windows DLL 或启动 Wine。Windows wheel 仍只用于 Windows Python。使用源码绑定时，可通过原有库查找参数指定原始 UC 库目录：
+
+```sh
+PYTHONPATH="$PWD/src/third_party/unicorn/bindings/python" \
+LIBUNICORN_PATH=/path/to/native/unicorn/lib python3 analysis.py
+```
+
+构造同样接受 path/base，在此环境中不装载映像；执行、内存、寄存器和 hooks 使用原 UC 行为。完整 Windows 启动 run 适用于 Windows/Wine 接管实例；普通 UC 使用 emu_start。
+
 ## Python 初始化与常用接口
 
 ```python
@@ -421,3 +432,7 @@ EXE 同样使用 run，默认从 PE 入口执行；Windows 的 ExitProcess 会�
 在第一次 WinUc 初始化前选定进程工作目录。后端在该目录建立 `trace`，包含每线程的 `<pid>-<tid>.log` 和后端自身失败的 `runtime-fault.log`。初始化后样本改变工作目录不会改变日志目的地。
 
 默认开启格式化 API 参数及结果日志。需要关闭这部分输出时，在启动 Python 前设置 `UNICORN_WIN_LOG_CALLS=0`；干预记录仍开启。详细格式和生命周期见 [trace](docs/trace.md#职责与输出)。
+
+## 跨进程写入归档
+
+样本调用 WriteProcessMemory / NtWriteVirtualMemory，且请求大小大于 `0x100`、目标不是本进程时，原调用返回后把完整源数据写入调用时工作目录的 `dumps`。成功和失败请求均保存；文件名为 `进程名_0x地址_0x请求大小_True或False.bin`，同名覆盖。完整范围与失败行为见 [memory](docs/handlers/memory.md#跨进程写入归档)。

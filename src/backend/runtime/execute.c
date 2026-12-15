@@ -640,12 +640,8 @@ void runtime_syscall_exit(uc_engine *uc, uint64_t next_pc, runtime_syscall_gate_
 
 /* ---------------------------------------------------------------- 真实地址访存 */
 
-int runtime_tlb_page(uint64_t page, bool *redirect)
+static int page_permissions(uint64_t page)
 {
-    *redirect = page == TIME_SHARED_PAGE || runtime_teb_page(page);
-#if !defined(_WIN64)
-    *redirect = *redirect || page > UINTPTR_MAX;
-#endif
     MEMORY_BASIC_INFORMATION64 info;
     ZeroMemory(&info, sizeof(info));
     if (common_query_guest(page, &info) != 0)
@@ -663,6 +659,15 @@ int runtime_tlb_page(uint64_t page, bool *redirect)
     return prot;
 }
 
+int runtime_tlb_page(uint64_t page, bool *redirect)
+{
+    *redirect = page == TIME_SHARED_PAGE || runtime_teb_page(page);
+#if !defined(_WIN64)
+    *redirect = *redirect || page > UINTPTR_MAX;
+#endif
+    return page_permissions(page);
+}
+
 /* ---------------------------------------------------------------- 代码一致性（docs/runtime.md#代码一致性） */
 
 bool runtime_code_matches(uint64_t pc,
@@ -673,8 +678,7 @@ bool runtime_code_matches(uint64_t pc,
     uint64_t page = pc & ~(uint64_t)(g_page_size - 1);
     uint64_t last = (pc + size - 1) & ~(uint64_t)(g_page_size - 1);
     for (;;) {
-        bool redirect = false;
-        if (!(runtime_tlb_page(page, &redirect) & UC_PROT_EXEC))
+        if (!(page_permissions(page) & UC_PROT_EXEC))
             return false;
         if (page == last)
             break;

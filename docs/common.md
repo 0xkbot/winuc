@@ -12,7 +12,7 @@
 flowchart LR
     open[首次 UC_CTL_WIN_INIT] --> once[InitOnceExecuteOnce → runtime_backend_init]
     once --> s1[1 common] --> s2[2 trace_init] --> s3[3 平台策略] --> s4[4 region_init]
-    s4 --> s5[5 env：TLS 索引、注册 VEH] --> s6[6 time_init] --> s7[7 system / process / hardware 初始化] --> s8[8 WMI / DXGI / native64 登记 → api_init]
+    s4 --> s5[5 env：静态 TLS 定位、注册 VEH] --> s6[6 time_init] --> s7[7 system / process / hardware 初始化] --> s8[8 WMI / DXGI / native64 登记 → api_init]
     s8 --> s9[9 syscall 服务号表] --> ready[允许 guest 执行]
 ```
 
@@ -22,7 +22,7 @@ flowchart LR
 | 2 [trace_init](trace.md#写入接口) | 建立 `<cwd>\trace`、预开最小故障通道，读取 `g_log_calls` | 此后的致命失败才有记录目的地 |
 | 3 平台策略 | x86 调用 `SetProcessDEPPolicy` 启用 DEP 并关闭 ATL thunk 仿真，不判定结果；两种位数检查 CET 用户态影子栈（[平台约束](exception.md#平台约束)） | 不满足即无法建立 NX 接管，先于任何状态建立 |
 | 4 region | `region_init` 建立模块私有当前表 | region 读取前完成 |
-| 5 env | `TlsAlloc` 取得 `runtime_thread_tls`；建立[终结与返回边界](runtime.md#终结帧与返回边界)，测量[断点 PC 调整](exception.md#仿真指令故障向-windows-投递)；以 First=1 注册我方 VEH，句柄由所属 ABI 的 context_veh.c 持有 | 先于 guest 执行与首次 NX |
+| 5 env | 静态 TLS 定位当前线程记录与 NX 输入；建立[终结与返回边界](runtime.md#终结帧与返回边界)，测量[断点 PC 调整](exception.md#仿真指令故障向-windows-投递)；以 First=1 注册我方 VEH，句柄由所属 ABI 的 context_veh.c 持有 | 先于 guest 执行与首次 NX |
 | 6 [time_init](handlers/time.md#接口) | 取宿主时间基准 | 时间视图先于 guest |
 | 7 system / process / hardware | system_init 保存地址空间元数据，process_init 清零 PEB.BeingDebugged / NtGlobalFlag，hardware_init 写画像 NumberOfProcessors | 先于 guest |
 | 8 dispatch / api | WMI / DXGI 主动创建真实对象取得固定方法地址、释放临时接口并登记所属 ABI 签名；WoW64 同时登记 memory_register_native / 各 handler 的 register_native 的原生 NT 绑定，再由 [api_init](api.md#注册与填表)登记通知、建立已加载模块的两级符号索引 | 模板先于模块登记建立，装卸通知和实际调用共用 api 所有的索引 |

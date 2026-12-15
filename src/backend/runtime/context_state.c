@@ -156,22 +156,18 @@ void context_state_capture(runtime_cpu_state_t *state, const CONTEXT *context)
     memcpy(captured.fx, &control, sizeof(control));
     memcpy(captured.fx + 24, &mxcsr, sizeof(mxcsr));
     context_state_import(&captured, context);
-    uint64_t teb32 = 0, teb64 = 0;
-#if defined(UC_WIN_NATIVE64)
-    BYTE *teb = (BYTE *)NtCurrentTeb();
-    teb64 = (uintptr_t)teb;
-    teb32 = (uintptr_t)(teb + *(volatile int32_t *)(teb + 0x180c));
-#else
-    runtime_x86_platform_t platform = {0};
-    runtime_x86_platform(&platform);
-    teb32 = platform.teb32;
-    teb64 = platform.teb64;
-#endif
     if ((context->ContextFlags & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
         captured.segment[1] = context_segment((uint16_t)context->SegCs, 0);
         captured.segment[2] = context_segment((uint16_t)context->SegSs, 0);
     }
     if ((context->ContextFlags & CONTEXT_SEGMENTS) == CONTEXT_SEGMENTS) {
+        uint64_t teb32 = 0, teb64 = context_teb64();
+#if defined(UC_WIN_NATIVE64)
+        BYTE *teb = (BYTE *)(uintptr_t)teb64;
+        teb32 = (uintptr_t)(teb + *(volatile int32_t *)(teb + 0x180c));
+#elif !defined(_WIN64)
+        teb32 = (uintptr_t)NtCurrentTeb();
+#endif
         captured.segment[0] = context_segment((uint16_t)context->SegEs, 0);
         captured.segment[3] = context_segment((uint16_t)context->SegDs, 0);
         captured.segment[4] = context_segment((uint16_t)context->SegFs, teb32);

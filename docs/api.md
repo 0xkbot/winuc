@@ -95,6 +95,8 @@ static api_module_t *module_find(gaddr_t address);
 | VirtualFree、VirtualFreeEx（memory 释放） | kernel32、kernelbase | — |
 | NtFreeVirtualMemory（memory 释放） | ntdll | — |
 | VirtualQuery、VirtualQueryEx（memory 基本查询） | kernel32、kernelbase | — |
+| WriteProcessMemory（memory 跨进程写入归档） | kernel32、kernelbase | — |
+| NtWriteVirtualMemory（memory 跨进程写入归档） | ntdll | — |
 | NtQueryVirtualMemory（memory 基本查询） | ntdll | — |
 | MapViewOfFile、MapViewOfFileEx、MapViewOfFileExNuma（memory 映射） | kernel32、kernelbase | — |
 | MapViewOfFile3、MapViewOfFile3FromApp、MapViewOfFileNuma2（memory 映射） | kernelbase | kernel32 无此导出 |

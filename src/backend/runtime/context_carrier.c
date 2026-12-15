@@ -101,13 +101,13 @@ void context_native_init(void)
 }
 void context_native_fields_read(native_fields64_t *fields)
 {
-    runtime_x86_platform_t platform={0};runtime_x86_platform(&platform);
-    common_copy_from_guest_required(&fields->stack_base,platform.teb64+0x8,8);
-    common_copy_from_guest_required(&fields->stack_limit,platform.teb64+0x10,8);
-    common_copy_from_guest_required(&fields->deallocation,platform.teb64+0x1478,8);
-    common_copy_from_guest_required(&fields->guaranteed_stack_bytes,platform.teb64+0x1748,4);
-    common_copy_from_guest_required(&fields->last_error,platform.teb64+0x68,4);
-    common_copy_from_guest_required(&fields->last_status,platform.teb64+0x1250,4);
+    uint64_t teb64=context_teb64();
+    common_copy_from_guest_required(&fields->stack_base,teb64+0x8,8);
+    common_copy_from_guest_required(&fields->stack_limit,teb64+0x10,8);
+    common_copy_from_guest_required(&fields->deallocation,teb64+0x1478,8);
+    common_copy_from_guest_required(&fields->guaranteed_stack_bytes,teb64+0x1748,4);
+    common_copy_from_guest_required(&fields->last_error,teb64+0x68,4);
+    common_copy_from_guest_required(&fields->last_status,teb64+0x1250,4);
 }
 #endif
 #if !defined(_WIN64)

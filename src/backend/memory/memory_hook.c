@@ -630,6 +630,30 @@ NTSTATUS memory_nt_unmap_view_of_section_ex(const api_binding_t *b, HANDLE proce
     return status;
 }
 
+/* ---------------------------------------------------------------- 跨进程写入（docs/handlers/memory.md#跨进程写入归档） */
+
+BOOL memory_write_process_memory(const api_binding_t *b, HANDLE process, LPVOID address,
+    LPCVOID buffer, SIZE_T size, SIZE_T *written)
+{
+    BOOL result = API_ORIGINAL(b, BOOL(WINAPI *)(HANDLE, LPVOID, LPCVOID, SIZE_T, SIZE_T *))(
+        process, address, buffer, size, written);
+    if (size > 0x100 && !is_self(process))
+        memory_archive_write((uint64_t)(intptr_t)process, (uintptr_t)address,
+            (uintptr_t)buffer, size, result != FALSE);
+    return result;
+}
+
+NTSTATUS memory_nt_write_virtual_memory(const api_binding_t *b, HANDLE process, PVOID address,
+    PVOID buffer, SIZE_T size, PSIZE_T written)
+{
+    NTSTATUS status = API_ORIGINAL(b, NTSTATUS(NTAPI *)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T))(
+        process, address, buffer, size, written);
+    if (size > 0x100 && !is_self(process))
+        memory_archive_write((uint64_t)(intptr_t)process, (uintptr_t)address,
+            (uintptr_t)buffer, size, status >= 0);
+    return status;
+}
+
 #if defined(UC_WIN_NATIVE64)
 /* 原型选择在真实原生入口完成，全部策略仍在上面的共源函数。 */
 #define MEMORY_ARGUMENTS(...) __VA_ARGS__
@@ -675,6 +699,11 @@ NTSTATUS NTAPI memory_entry_unmap_syscall(SYSCALL_PARAMETERS)
 NTSTATUS NTAPI memory_entry_unmap_ex_syscall(SYSCALL_PARAMETERS)
 {
     return memory_entry_unmap_ex(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID, 1), SYSCALL_ARG(ULONG, 2));
+}
+NTSTATUS NTAPI memory_entry_write_syscall(SYSCALL_PARAMETERS)
+{
+    return memory_entry_write(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID, 1),
+        SYSCALL_ARG(PVOID, 2), SYSCALL_ARG(SIZE_T, 3), SYSCALL_ARG(PSIZE_T, 4));
 }
 #undef MEMORY_ARGUMENTS
 #elif !defined(_WIN64)
