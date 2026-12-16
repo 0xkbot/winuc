@@ -14,3 +14,4 @@ curl -fL "https://github.com/wine-mirror/wine/compare/wine-12.0-rc2...$wine_ref.
 patch --no-backup-if-mismatch -d "$wine_source" -p1 < "$project_root/patches/wine-wow64-context.patch"
 patch --no-backup-if-mismatch -d "$wine_source" -p1 < "$project_root/patches/wine-amd64-unwind.patch"
 patch --no-backup-if-mismatch -d "$wine_source" -p1 < "$project_root/patches/wine-registry-output.patch"
+patch --no-backup-if-mismatch -d "$wine_source" -p1 < "$project_root/patches/wine-peb-affinity.patch"

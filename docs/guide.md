@@ -217,7 +217,7 @@ bash scripts/fetch-wine.sh
 bash scripts/build-wine.sh
 ```
 
-fetch 脚本并行下载官方 12.0-rc2 xz 源码包，应用 rc2 到该固定 master 提交的上游增量，再应用 `wine-wow64-context.patch`、`wine-amd64-unwind.patch` 与 `wine-registry-output.patch`。已有源码由调用方管理替换，`WINE_SOURCE_URL` 可指定同一 rc2 源码包的镜像 URL。下载目录由本次 fetch 调用取得并在退出时释放。默认提交只在明确升级时更新，不跟随浮动 master 自动变化。
+fetch 脚本并行下载官方 12.0-rc2 xz 源码包，应用 rc2 到该固定 master 提交的上游增量，再应用 `wine-wow64-context.patch`、`wine-amd64-unwind.patch`、`wine-registry-output.patch` 与 `wine-peb-affinity.patch`。已有源码由调用方管理替换，`WINE_SOURCE_URL` 可指定同一 rc2 源码包的镜像 URL。下载目录由本次 fetch 调用取得并在退出时释放。默认提交只在明确升级时更新，不跟随浮动 master 自动变化。
 
 build 脚本完整编译同一份源码的 Unix 运行组件、wineserver 和两种 PE 模块，再安装到 `build/wine-context/install`。当前 Linux x86-64 平台的可选运行功能通过显式 with 选项启用，包括 X11/Wayland、OpenGL/Vulkan/OpenCL、ALSA/PulseAudio/OSS、VA-API/FFmpeg/GStreamer、打印、摄像与扫描、USB、智能卡、网络认证和 Win16；构建机提供对应开发依赖，镜像提供对应运行库。测试目标独立于运行功能，继续按需回归。当前固定源码配套 Wine Mono 11.3.0 和 Wine Gecko 2.47.4；build 脚本按源码中的配套版本下载两种 Gecko 架构和 Mono 的官方安装包，保存在正式运行目录的 share/wine/mono、share/wine/gecko，供干净前缀离线初始化和实际加载使用。运行组件均来自本次固定源码构建，不混装其它版本的 ntdll、wow64 或 server。替换旧版本时，先结束使用该目录的 Wine 进程并移除旧 obj、install，再从新源码构建；构建与安装期间不从该输出目录启动 Wine。
 
@@ -227,7 +227,7 @@ build 脚本完整编译同一份源码的 Unix 运行组件、wineserver 和两
 bash scripts/build-wine.sh src/third_party/wine build/wine-context
 ```
 
-三份补丁在当前固定源码中的职责分别见[现场安装与异常桥](design/exception.md#wine-现场安装与异常桥)、[AMD64 展开栈槽读取](design/exception.md#wine-amd64-展开栈槽读取)和[注册表失败输出](handlers.md#输出与编码)。后端使用相同的系统现场、异常与注册表接口，修补运行目录由上述构建统一取得。
+四份补丁在当前固定源码中的职责分别见[现场安装与异常桥](design/exception.md#wine-现场安装与异常桥)、[AMD64 展开栈槽读取](design/exception.md#wine-amd64-展开栈槽读取)、[注册表失败输出](handlers.md#输出与编码)和[Wine 亲和性兼容](handlers.md#wine-亲和性兼容)。后端使用相同的系统现场、异常、注册表与亲和性接口，修补运行目录由上述构建统一取得。
 
 ### 启动 Windows Python
 

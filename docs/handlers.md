@@ -558,6 +558,14 @@ BOOL process_get_process_affinity_mask(const api_binding_t *b, HANDLE process, P
                                         PDWORD_PTR system_mask);
 ```
 
+### Wine 亲和性兼容
+
+项目固定的 Wine 12.0-rc2 使用 `wine-peb-affinity.patch`，恢复 Wine 11.0 的系统亲和性掩码来源：`get_system_affinity_mask()` 从本进程 `PEB.NumberOfProcessors` 生成指针宽度内的掩码，不再从 Unix 侧独立 `cpu_count` 生成。WinUc 初始化仍按硬件画像设置 PEB32/64 为 24；本进程的亲和性查询和合法位判断因而使用同一画像范围。
+
+依据是 [Wine 11.0 的 virtual.c](https://github.com/wine-mirror/wine/blob/wine-11.0/dlls/ntdll/unix/virtual.c) 与当前固定 Wine 12.0-rc2 的 `ntdll/unix/unix_private.h`、`process.c`、`thread.c` 源码观察。该 helper 同时服务进程和线程亲和性的查询、设置，不只作用于 `NtSetInformationProcess` 的一次调用。
+
+后端仍将原始 NT 请求交给 Wine；兼容补丁不裁剪请求、不在 WinUc 中生成成功结果，也不更改 Wine 的线程创建和调度流程。实际线程继续由 Linux 调度。该兼容只恢复旧版的可见掩码来源，不增加 Linux 在线 CPU，也不提供 24 个独立 vCPU；亲和性投递到 Linux 后的结果沿原平台实现处理。
+
 ### 反调试
 
 | 入口 | 固定结果 |
