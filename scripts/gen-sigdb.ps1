@@ -1,10 +1,10 @@
-﻿# 签名生成器（docs/trace/signatures.md#签名生成器）：以指定的 libclang 解析 scripts\sigdb.h，
+﻿# 签名生成器（docs/trace/signatures.md#签名生成器）：以指定的 libclang 分组解析 SDK 入口，
 # 输出目标位数的签名表源文件。由 CMake 在 MSVC 构建环境中调用（include 路径取 INCLUDE）。
-# 用法：powershell -File scripts/gen-sigdb.ps1 -Arch x64|x86 -Libclang <libclang.dll> -Header <sigdb.h> -Out <sigdb_x64.c>
+# 用法：powershell -File scripts/gen-sigdb.ps1 -Arch x64|x86 -Libclang <libclang.dll> -Groups <分组目录> -Out <sigdb_x64.c>
 param(
     [Parameter(Mandatory = $true)][string]$Arch,
     [Parameter(Mandatory = $true)][string]$Libclang,
-    [Parameter(Mandatory = $true)][string]$Header,
+    [Parameter(Mandatory = $true)][string]$Groups,
     [Parameter(Mandatory = $true)][string]$Out
 )
 $ErrorActionPreference = 'Stop'
@@ -12,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 # 32 位 PowerShell，此时经 Sysnative 改由 64 位 PowerShell 重新执行本脚本。
 if (-not [Environment]::Is64BitProcess) {
     & "$env:SystemRoot\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath `
-        -Arch $Arch -Libclang $Libclang -Header $Header -Out $Out
+        -Arch $Arch -Libclang $Libclang -Groups $Groups -Out $Out
     exit $LASTEXITCODE
 }
 
@@ -48,6 +48,13 @@ public static class SigdbGenerator
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern uint clang_visitChildren(CXCursor c, ChildVisitor v, IntPtr data);
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern int clang_getCursorKind(CXCursor c);
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXString clang_getCursorSpelling(CXCursor c);
+    [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXString clang_getCursorUSR(CXCursor c);
+    [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXString clang_Cursor_getMangling(CXCursor c);
+    [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern uint clang_getCursorLinkage(CXCursor c);
+    [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern uint clang_isPODType(CXType t);
+    [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern void clang_disposeTranslationUnit(IntPtr tu);
+    [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern void clang_disposeIndex(IntPtr index);
+    [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern void clang_disposeDiagnostic(IntPtr diagnostic);
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXType clang_getCursorType(CXCursor c);
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern uint clang_isCursorDefinition(CXCursor c);
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern uint clang_Cursor_isFunctionInlined(CXCursor c);
@@ -86,15 +93,15 @@ public static class SigdbGenerator
 
     // CXTypeKind / CXCursorKind / CXCallingConv 取值（clang-c/Index.h，ABI 稳定）。
     const int T_VOID = 2, T_BOOL = 3, T_CHAR_U = 4, T_UINT128 = 12, T_CHAR_S = 13, T_WCHAR = 15, T_INT128 = 20,
-              T_FLOAT = 21, T_DOUBLE = 22, T_LONGDOUBLE = 23, T_POINTER = 101, T_RECORD = 105, T_ENUM = 106,
+              T_FLOAT = 21, T_DOUBLE = 22, T_LONGDOUBLE = 23, T_POINTER = 101, T_LVALUEREF = 103, T_RVALUEREF = 104, T_RECORD = 105, T_ENUM = 106,
               T_TYPEDEF = 107, T_FUNCNOPROTO = 110, T_FUNCPROTO = 111, T_CONSTARRAY = 112, T_VECTOR = 113,
               T_INCOMPLETEARRAY = 114, T_ELABORATED = 119, T_ATTRIBUTED = 163;
     const int CURSOR_STRUCT = 2, CURSOR_FUNCTION = 8, CURSOR_PARAMETER = 10;
-    const int CC_C = 1, CC_STDCALL = 2, CC_WIN64 = 10;
+    const int CC_C = 1, CC_STDCALL = 2, CC_FASTCALL = 3, CC_THISCALL = 4, CC_WIN64 = 10, CC_VECTORCALL = 12;
 
     class Node { public string kind; public long size; public int element = -1; public long count; public int fields = -1; }
     class Field { public string name; public int type; public long bitOffset, bitSize; }
-    class Signature { public string name; public int[] args, extents; public int ret; }
+    class Signature { public string name; public int[] args, extents; public int ret; public int[] locations; public int resultLocation; }
 
     static List<Node> nodes = new List<Node>();
     static Dictionary<string, int> nodeKeys = new Dictionary<string, int>();
@@ -102,7 +109,7 @@ public static class SigdbGenerator
     static Dictionary<string, Signature> signatures = new Dictionary<string, Signature>();
     static Dictionary<IntPtr, string> sources = new Dictionary<IntPtr, string>();
     static long pointerSize;
-    static string resourceDir;
+    static string resourceDir, parseKey;
 
     static string Str(CXString s)
     {
@@ -168,8 +175,8 @@ public static class SigdbGenerator
         CXType c = clang_getCanonicalType(cur);
         long size = clang_Type_getSizeOf(c);
         switch (c.kind) {
-        case T_POINTER: {
-            CXType pointee = cur.kind == T_POINTER ? clang_getPointeeType(cur) : clang_getPointeeType(c);
+        case T_POINTER: case T_LVALUEREF: case T_RVALUEREF: {
+            CXType pointee = (cur.kind == T_POINTER || cur.kind == T_LVALUEREF || cur.kind == T_RVALUEREF) ? clang_getPointeeType(cur) : clang_getPointeeType(c);
             CXType pc = clang_getCanonicalType(pointee);
             if (pc.kind == T_FUNCPROTO || pc.kind == T_FUNCNOPROTO)
                 return Scalar("API_VALUE_FUNCTION_POINTER", pointerSize);
@@ -193,7 +200,7 @@ public static class SigdbGenerator
             string spelling = Str(clang_getTypeSpelling(c));
             string kind = spelling == "struct _UNICODE_STRING" ? "API_VALUE_UNICODE_STRING"
                         : spelling == "struct _STRING" ? "API_VALUE_ANSI_STRING" : "API_VALUE_RECORD";
-            string key = "R:" + spelling;
+            string key = "R:" + parseKey + ":" + Str(clang_getCursorUSR(clang_getTypeDeclaration(c)));
             int id;
             if (nodeKeys.TryGetValue(key, out id))
                 return id;
@@ -289,7 +296,7 @@ public static class SigdbGenerator
             string prefix = ParameterPrefix(start, clang_getCursorLocation(parameter));
             start = clang_getRangeEnd(clang_getCursorExtent(parameter));
             int kind = clang_getCanonicalType(clang_getCursorType(parameter)).kind;
-            if (kind != T_POINTER)
+            if (kind != T_POINTER && kind != T_LVALUEREF && kind != T_RVALUEREF)
                 continue;
             int count = 0;
             foreach (Match token in Regex.Matches(prefix,
@@ -334,7 +341,7 @@ public static class SigdbGenerator
 
     static void Function(CXCursor cursor)
     {
-        if (clang_isCursorDefinition(cursor) != 0 || clang_Cursor_isFunctionInlined(cursor) != 0)
+        if (clang_isCursorDefinition(cursor) != 0 || clang_Cursor_isFunctionInlined(cursor) != 0 || clang_getCursorLinkage(cursor) != 4)
             return;
         IntPtr file; uint line, column, offset;
         clang_getSpellingLocation(clang_getCursorLocation(cursor), out file, out line, out column, out offset);
@@ -345,6 +352,10 @@ public static class SigdbGenerator
             return; // clang 自带头文件（intrinsic 等）
         string name = Str(clang_getCursorSpelling(cursor));
         SignatureOf(name, clang_getCursorType(cursor), false, cursor);
+        string mangled = Str(clang_Cursor_getMangling(cursor));
+        Signature signature;
+        if (mangled != "" && !signatures.ContainsKey(mangled) && signatures.TryGetValue(name, out signature))
+            signatures.Add(mangled, signature);
     }
 
     static void SignatureOf(string name, CXType t, bool objectMethod, CXCursor declaration)
@@ -355,18 +366,14 @@ public static class SigdbGenerator
             t = clang_Type_getModifiedType(t);
         if (t.kind != T_FUNCPROTO || clang_isFunctionTypeVariadic(t) != 0)
             return;
-        int cc = clang_getFunctionTypeCallingConv(t);
-        bool supported = pointerSize == 8 ? (cc == CC_C || cc == CC_STDCALL || cc == CC_WIN64) : (cc == CC_C || cc == CC_STDCALL);
-        if (!supported)
-            return;
         CXType result = clang_getResultType(t);
-        if (Aggregate(result))
-            return;
         int count = clang_getNumArgTypes(t);
-        for (uint i = 0; i < count; i++)
-            if (Aggregate(clang_getArgType(t, i)))
-                return;
+        if (objectMethod) {
+            if (Aggregate(result)) return;
+            for (uint i = 0; i < count; i++) if (Aggregate(clang_getArgType(t, i))) return;
+        }
         Signature s = new Signature();
+        if (!Plan(t, s)) return;
         s.name = name;
         s.args = new int[count];
         for (uint i = 0; i < count; i++) {
@@ -399,42 +406,252 @@ public static class SigdbGenerator
         GC.KeepAlive(visitor);
     }
 
-    public static int Run(string libclang, string header, string output, string target, long pointer, string[] includes)
+    class AbiPiece {
+        public string space;
+        public int index;
+        public long source, value, size;
+    }
+    class AbiLocation {
+        public bool indirect;
+        public List<AbiPiece> pieces = new List<AbiPiece>();
+    }
+    class Homogeneous { public CXType type; public long offset; }
+    static List<AbiLocation> locations = new List<AbiLocation>();
+    static Dictionary<string, int> locationKeys = new Dictionary<string, int>();
+
+    static bool Floating(CXType t) { return t.kind == T_FLOAT || t.kind == T_DOUBLE || t.kind == T_LONGDOUBLE; }
+    static bool RegisterSize(long size) { return size == 1 || size == 2 || size == 4 || size == 8; }
+    static bool Record(CXType t) { return t.kind == T_RECORD || t.kind == T_CONSTARRAY; }
+    static bool AbiType(CXType t, bool result)
+    {
+        if (t.kind == T_VOID)
+            return result;
+        long size = clang_Type_getSizeOf(t);
+        if (t.kind == T_VECTOR)
+            return size == 8 || size == 16 || size == 32;
+        if (Record(t))
+            return size > 0 && (result || clang_isPODType(t) != 0);
+        return size > 0 && size <= 8 &&
+            (t.kind >= T_BOOL && t.kind <= T_LONGDOUBLE || t.kind == T_ENUM ||
+             t.kind == T_POINTER || t.kind == T_LVALUEREF || t.kind == T_RVALUEREF);
+    }
+
+    static void HomogeneousFields(CXType t, long offset, List<Homogeneous> result)
+    {
+        t = clang_getCanonicalType(t);
+        if (t.kind == T_RECORD && clang_getTypeDeclaration(t).kind != 3) {
+            FieldVisitor visitor = delegate(CXCursor field, IntPtr data) {
+                if (clang_Cursor_isBitField(field) != 0) {
+                    Homogeneous invalid = new Homogeneous(); invalid.type = t; result.Add(invalid);
+                } else {
+                    HomogeneousFields(clang_getCursorType(field), offset + clang_Cursor_getOffsetOfField(field) / 8, result);
+                }
+                return 1;
+            };
+            clang_Type_visitFields(t, visitor, IntPtr.Zero);
+            GC.KeepAlive(visitor);
+        } else if (t.kind == T_CONSTARRAY) {
+            CXType element = clang_getArrayElementType(t);
+            long count = clang_getArraySize(t), size = clang_Type_getSizeOf(element);
+            if (count > 4) {
+                Homogeneous invalid = new Homogeneous(); invalid.type = t; result.Add(invalid);
+            } else {
+                for (long i = 0; i < count; i++) HomogeneousFields(element, offset + i * size, result);
+            }
+        } else {
+            Homogeneous leaf = new Homogeneous(); leaf.type = t; leaf.offset = offset; result.Add(leaf);
+        }
+    }
+
+    static List<Homogeneous> HomogeneousAggregate(CXType t)
+    {
+        if (t.kind != T_RECORD || clang_isPODType(t) == 0)
+            return null;
+        List<Homogeneous> leaves = new List<Homogeneous>();
+        HomogeneousFields(t, 0, leaves);
+        if (leaves.Count == 0 || leaves.Count > 4)
+            return null;
+        CXType first = leaves[0].type;
+        if (!Floating(first) && first.kind != T_VECTOR)
+            return null;
+        long size = clang_Type_getSizeOf(first);
+        string identity = Str(clang_getTypeSpelling(first));
+        for (int i = 0; i < leaves.Count; i++)
+            if (Str(clang_getTypeSpelling(leaves[i].type)) != identity || leaves[i].offset != i * size)
+                return null;
+        return clang_Type_getSizeOf(t) == leaves.Count * size && size <= 32 ? leaves : null;
+    }
+
+    static AbiPiece Piece(string space, int index, long source, long value, long size)
+    {
+        AbiPiece p = new AbiPiece(); p.space = space; p.index = index;
+        p.source = source; p.value = value; p.size = size; return p;
+    }
+    static AbiLocation Direct(string space, int index, long offset, long size)
+    {
+        AbiLocation l = new AbiLocation(); l.pieces.Add(Piece(space, index, offset, 0, size)); return l;
+    }
+    static int Location(AbiLocation location)
+    {
+        StringBuilder key = new StringBuilder(location.indirect ? "I" : "D");
+        foreach (AbiPiece p in location.pieces)
+            key.Append("/" + p.space + ":" + p.index + ":" + p.source + ":" + p.value + ":" + p.size);
+        int id;
+        if (locationKeys.TryGetValue(key.ToString(), out id)) return id;
+        id = locations.Count; locations.Add(location); locationKeys.Add(key.ToString(), id); return id;
+    }
+
+    static bool Plan(CXType function, Signature signature)
+    {
+        int cc = clang_getFunctionTypeCallingConv(function);
+        bool vector = cc == CC_VECTORCALL;
+        bool fast = cc == CC_FASTCALL || vector;
+        bool supported = pointerSize == 8 ? cc == CC_C || cc == CC_STDCALL || cc == CC_WIN64 || vector :
+            cc == CC_C || cc == CC_STDCALL || cc == CC_FASTCALL || cc == CC_THISCALL || vector;
+        if (!supported) return false;
+        CXType result = clang_getCanonicalType(clang_getResultType(function));
+        if (!AbiType(result, true)) return false;
+        int count = clang_getNumArgTypes(function);
+        CXType[] types = new CXType[count];
+        AbiLocation[] args = new AbiLocation[count];
+        List<Homogeneous>[] aggregates = new List<Homogeneous>[count];
+        for (uint i = 0; i < count; i++) {
+            types[i] = clang_getCanonicalType(clang_getArgType(function, i));
+            if (!AbiType(types[i], false)) return false;
+            aggregates[i] = vector ? HomogeneousAggregate(types[i]) : null;
+        }
+        List<Homogeneous> returnAggregate = vector ? HomogeneousAggregate(result) : null;
+        long resultSize = clang_Type_getSizeOf(result);
+        bool hidden = Record(result) && returnAggregate == null &&
+            (!RegisterSize(resultSize) || clang_isPODType(result) == 0);
+        bool hiddenRegister = hidden && (pointerSize == 8 || fast);
+        int ordinalBase = hidden ? 1 : 0;
+        long stack = hidden && !hiddenRegister ? pointerSize : 0;
+        int integers = hiddenRegister && pointerSize == 4 ? 1 : 0;
+        bool[] vectors = new bool[6];
+        int nextVector = 0;
+        // Primitive vector arguments reserve their positions before HVA allocation.
+        for (int i = 0; i < count; i++) {
+            CXType type = types[i];
+            bool vectorArgument = vector && (Floating(type) || type.kind == T_VECTOR);
+            bool legacyVector = !vector && pointerSize == 4 && type.kind == T_VECTOR;
+            if (!vectorArgument && !legacyVector) continue;
+            int slot = pointerSize == 8 ? i + ordinalBase : nextVector++;
+            if (slot < (vector ? 6 : 3)) {
+                args[i] = Direct("API_ABI_VECTOR", slot, 0, clang_Type_getSizeOf(type));
+                vectors[slot] = true;
+            }
+        }
+        for (int i = 0; i < count; i++) {
+            List<Homogeneous> hva = aggregates[i];
+            if (hva == null) continue;
+            List<int> available = new List<int>();
+            for (int slot = 0; slot < vectors.Length; slot++) if (!vectors[slot]) available.Add(slot);
+            if (available.Count < hva.Count) continue;
+            AbiLocation location = new AbiLocation();
+            for (int j = 0; j < hva.Count; j++) {
+                int slot = available[j]; vectors[slot] = true;
+                location.pieces.Add(Piece("API_ABI_VECTOR", slot, 0, hva[j].offset, clang_Type_getSizeOf(hva[j].type)));
+            }
+            args[i] = location;
+        }
+        // Allocate every remaining argument in declaration order, including spilled references.
+        for (int i = 0; i < count; i++) {
+            if (args[i] != null) continue;
+            CXType type = types[i]; long size = clang_Type_getSizeOf(type);
+            if (pointerSize == 8) {
+                int ordinal = ordinalBase + i;
+                bool indirect = type.kind == T_VECTOR || Record(type) && !RegisterSize(size);
+                args[i] = ordinal < 4 ? Direct("API_ABI_GPR", new int[] {1, 2, 8, 9}[ordinal], 0, indirect ? pointerSize : size) :
+                    Direct("API_ABI_STACK", 0, (ordinal - 4) * 8L, indirect ? pointerSize : size);
+                if (Floating(type) && ordinal < 4 && !vector)
+                    args[i] = Direct("API_ABI_VECTOR", ordinal, 0, size);
+                args[i].indirect = indirect;
+            } else {
+                bool indirect = type.kind == T_VECTOR || aggregates[i] != null;
+                bool integer = indirect || !Record(type) && !Floating(type) && size <= 4;
+                if (cc == CC_THISCALL && i == 0) {
+                    args[i] = Direct("API_ABI_GPR", 1, 0, size);
+                } else if (fast && integer && integers < 2) {
+                    args[i] = Direct("API_ABI_GPR", integers++ == 0 ? 1 : 2, 0, indirect ? pointerSize : size);
+                } else {
+                    args[i] = Direct("API_ABI_STACK", 0, stack, indirect ? pointerSize : size);
+                    stack += indirect ? pointerSize : (size + 3) & ~3L;
+                }
+                args[i].indirect = indirect;
+            }
+        }
+        signature.locations = new int[count];
+        for (int i = 0; i < count; i++) signature.locations[i] = Location(args[i]);
+        if (result.kind == T_VOID) { signature.resultLocation = -1; return true; }
+        AbiLocation ret = new AbiLocation();
+        if (hidden) {
+            ret = hiddenRegister ? Direct("API_ABI_GPR", 1, 0, pointerSize) : Direct("API_ABI_STACK", 0, 0, pointerSize);
+            ret.indirect = true;
+        } else if (returnAggregate != null) {
+            for (int i = 0; i < returnAggregate.Count; i++)
+                ret.pieces.Add(Piece("API_ABI_VECTOR", i, 0, returnAggregate[i].offset, clang_Type_getSizeOf(returnAggregate[i].type)));
+        } else if (Floating(result)) {
+            ret = Direct(pointerSize == 8 || vector ? "API_ABI_VECTOR" : "API_ABI_X87", 0, 0, resultSize);
+        } else if (result.kind == T_VECTOR) {
+            ret = Direct("API_ABI_VECTOR", 0, 0, resultSize);
+        } else if (pointerSize == 4 && resultSize == 8) {
+            ret.pieces.Add(Piece("API_ABI_GPR", 0, 0, 0, 4)); ret.pieces.Add(Piece("API_ABI_GPR", 2, 0, 4, 4));
+        } else { ret = Direct("API_ABI_GPR", 0, 0, resultSize); }
+        signature.resultLocation = Location(ret);
+        return true;
+    }
+
+    public static int Run(string libclang, string groups, string output, string target, long pointer, string[] includes)
     {
         if (LoadLibraryW(libclang) == IntPtr.Zero)
             throw new Exception("LoadLibraryW " + libclang + " failed: " + Marshal.GetLastWin32Error());
         pointerSize = pointer;
         resourceDir = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(libclang), "..", "lib", "clang")) + "\\";
-        List<string> args = new List<string>();
-        args.Add("-x"); args.Add("c"); args.Add("--target=" + target);
-        args.Add("-fms-extensions"); args.Add("-fms-compatibility");
-        foreach (string inc in includes) { args.Add("-isystem"); args.Add(inc); }
+        string[] resources = Directory.GetDirectories(resourceDir);
+        Array.Sort(resources, StringComparer.Ordinal);
+        string resource = resources[resources.Length - 1];
+        string[] headers = Directory.GetFiles(groups);
+        Array.Sort(headers, StringComparer.Ordinal);
         IntPtr index = clang_createIndex(0, 0);
-        IntPtr tu = clang_parseTranslationUnit(index, header, args.ToArray(), args.Count, IntPtr.Zero, 0, 0x40 /* SkipFunctionBodies */);
-        if (tu == IntPtr.Zero)
-            throw new Exception("clang_parseTranslationUnit failed");
-        uint diagnostics = clang_getNumDiagnostics(tu);
-        int errors = 0;
-        for (uint i = 0; i < diagnostics; i++) {
-            IntPtr d = clang_getDiagnostic(tu, i);
-            if (clang_getDiagnosticSeverity(d) >= 3) {
-                Console.Error.WriteLine(Str(clang_formatDiagnostic(d, 0x3)));
-                errors++;
+        foreach (string header in headers) {
+            string extension = Path.GetExtension(header);
+            if (extension != ".c" && extension != ".cpp") continue;
+            bool cpp = extension == ".cpp";
+            parseKey = target + ":" + Path.GetFileName(header);
+            List<string> args = new List<string>();
+            args.Add("-x"); args.Add(cpp ? "c++" : "c"); args.Add("--target=" + target);
+            args.Add("-fms-extensions"); args.Add("-fms-compatibility"); args.Add("-mavx");
+            args.Add("-resource-dir=" + resource);
+            args.Add("-isystem"); args.Add(Path.Combine(resource, "include"));
+            foreach (string inc in includes) { args.Add("-isystem"); args.Add(inc); }
+            IntPtr tu = clang_parseTranslationUnit(index, header, args.ToArray(), args.Count, IntPtr.Zero, 0, 0x40);
+            if (tu == IntPtr.Zero) throw new Exception("clang_parseTranslationUnit " + header + " failed");
+            int errors = 0;
+            for (uint i = 0; i < clang_getNumDiagnostics(tu); i++) {
+                IntPtr d = clang_getDiagnostic(tu, i);
+                if (clang_getDiagnosticSeverity(d) >= 3) {
+                    Console.Error.WriteLine(Str(clang_formatDiagnostic(d, 0x3)));
+                    errors++;
+                }
+                clang_disposeDiagnostic(d);
             }
+            if (errors != 0) { clang_disposeTranslationUnit(tu); clang_disposeIndex(index); return 1; }
+            int before = signatures.Count;
+            ChildVisitor visitor = delegate(CXCursor c, CXCursor parent, IntPtr data) {
+                if (c.kind == CURSOR_FUNCTION) Function(c);
+                else if (!cpp && c.kind == CURSOR_STRUCT) Interface(c);
+                return c.kind == 22 || c.kind == 23 ? 2 : 1; // namespace / extern C only
+            };
+            clang_visitChildren(clang_getTranslationUnitCursor(tu), visitor, IntPtr.Zero);
+            GC.KeepAlive(visitor);
+            Console.WriteLine(Path.GetFileName(header) + ": +" + (signatures.Count - before) + " signature names");
+            sources.Clear();
+            clang_disposeTranslationUnit(tu);
         }
-        if (errors != 0)
-            return 1;
-        ChildVisitor visitor = delegate(CXCursor c, CXCursor parent, IntPtr data) {
-            if (clang_getCursorKind(c) == CURSOR_FUNCTION)
-                Function(c);
-            else if (clang_getCursorKind(c) == CURSOR_STRUCT)
-                Interface(c);
-            return 1; // CXChildVisit_Continue
-        };
-        clang_visitChildren(clang_getTranslationUnitCursor(tu), visitor, IntPtr.Zero);
-        GC.KeepAlive(visitor);
+        clang_disposeIndex(index);
         Emit(output, target);
-        Console.WriteLine("sigdb " + target + ": " + signatures.Count + " signatures, " + nodes.Count + " types, " + fields.Count + " fields");
+        Console.WriteLine("sigdb " + target + ": " + signatures.Count + " names, " + nodes.Count + " types, " + locations.Count + " locations");
         return 0;
     }
 
@@ -458,37 +675,41 @@ public static class SigdbGenerator
         foreach (Field f in fields)
             b.Append("    {" + (f.name == null ? "NULL" : "\"" + f.name + "\"") + ", " + Type(f.type) + ", " + f.bitOffset + ", " + f.bitSize + "},\n");
         b.Append("};\n");
-        List<int> args = new List<int>();
+        b.Append("static const api_abi_piece_t sigdb_pieces[] = {\n");
+        List<int> pieceStarts = new List<int>();
+        int pieceCount = 0;
+        foreach (AbiLocation location in locations) {
+            pieceStarts.Add(pieceCount);
+            foreach (AbiPiece piece in location.pieces) {
+                b.Append("    {" + piece.space + ", " + piece.index + ", " + piece.source + ", " + piece.value + ", " + piece.size + "},\n");
+                pieceCount++;
+            }
+        }
+        b.Append("};\nstatic const api_abi_location_t sigdb_locations[] = {\n");
+        for (int i = 0; i < locations.Count; i++)
+            b.Append("    {" + (locations[i].indirect ? "API_ABI_INDIRECT" : "API_ABI_DIRECT") + ", " + locations[i].pieces.Count + ", &sigdb_pieces[" + pieceStarts[i] + "]},\n");
+        b.Append("};\nstatic const api_parameter_t sigdb_args[] = {\n");
         List<int> starts = new List<int>();
+        Dictionary<Signature, int> argumentStarts = new Dictionary<Signature, int>();
+        int argCount = 0;
         foreach (string name in names) {
-            starts.Add(args.Count);
-            args.AddRange(signatures[name].args);
+            Signature signature = signatures[name];
+            int start;
+            if (argumentStarts.TryGetValue(signature, out start)) { starts.Add(start); continue; }
+            starts.Add(argCount);
+            argumentStarts.Add(signature, argCount);
+            for (int i = 0; i < signature.args.Length; i++) {
+                b.Append("    {{" + Type(signature.args[i]) + ", &sigdb_locations[" + signature.locations[i] + "]}, " +
+                    (signature.extents == null ? 0 : signature.extents[i]) + "},\n");
+                argCount++;
+            }
         }
-        b.Append("static const api_value_type_t *const sigdb_args[" + Math.Max(args.Count, 1) + "] = {\n");
-        foreach (int a in args)
-            b.Append("    " + Type(a) + ",\n");
         b.Append("};\n");
-        List<int> extents = new List<int>();
-        Dictionary<string, int> extentStarts = new Dictionary<string, int>();
-        foreach (string name in names) {
-            if (signatures[name].extents == null)
-                continue;
-            extentStarts.Add(name, extents.Count);
-            extents.AddRange(signatures[name].extents);
-        }
-        if (extents.Count != 0) {
-            b.Append("static const int sigdb_text_extents[] = {\n");
-            foreach (int extent in extents)
-                b.Append("    " + extent + ",\n");
-            b.Append("};\n");
-        }
         b.Append("const api_signature_t " + prefix + "_table[" + names.Count + "] = {\n");
         for (int i = 0; i < names.Count; i++) {
             Signature s = signatures[names[i]];
-            int extentStart;
-            string extentTable = extentStarts.TryGetValue(s.name, out extentStart) ? "&sigdb_text_extents[" + extentStart + "]" : "NULL";
-            b.Append("    {\"" + s.name + "\", " + s.args.Length + ", " + (s.args.Length == 0 ? "NULL" : "&sigdb_args[" + starts[i] + "]") + ", " +
-                     (s.ret < 0 ? "NULL" : Type(s.ret)) + ", " + extentTable + "},\n");
+            b.Append("    {\"" + names[i] + "\", " + s.args.Length + ", " + (s.args.Length == 0 ? "NULL" : "&sigdb_args[" + starts[i] + "]") + ", {" +
+                     (s.ret < 0 ? "NULL, NULL" : Type(s.ret) + ", &sigdb_locations[" + s.resultLocation + "]") + "}},\n");
         }
         b.Append("};\n");
         b.Append("const size_t " + prefix + "_count = " + names.Count + ";\n");
@@ -500,4 +721,4 @@ Add-Type -TypeDefinition $source -Language CSharp
 $target = @{ x64 = 'x86_64-pc-windows-msvc'; x86 = 'i686-pc-windows-msvc' }[$Arch]
 $pointer = @{ x64 = 8; x86 = 4 }[$Arch]
 $includes = @($env:INCLUDE -split ';' | Where-Object { $_ -ne '' })
-exit [SigdbGenerator]::Run((Resolve-Path $Libclang).Path, (Resolve-Path $Header).Path, $Out, $target, $pointer, $includes)
+exit [SigdbGenerator]::Run((Resolve-Path $Libclang).Path, (Resolve-Path $Groups).Path, $Out, $target, $pointer, $includes)

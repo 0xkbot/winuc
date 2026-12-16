@@ -265,33 +265,154 @@ typedef struct chain {
     const struct chain *next;
 } chain_t;
 
-/* 参数槽和返回值借用本地字节。指针目标只传递地址，按布局读到具体成员。 */
+static bool context_code64(const runtime_cpu_state_t *c)
+{
+    return (c->segment[1].flags & (1u << 21)) != 0;
+}
+
+static gaddr_t context_sp(const runtime_cpu_state_t *c)
+{
+    return context_code64(c) ? c->gpr[4] : (uint32_t)c->gpr[4];
+}
+
+/* 入口与返回只借用 runtime 已有现场；stack 为原始栈参数区锚点。 */
+typedef struct abi_source {
+    const runtime_cpu_state_t *cpu;
+    gaddr_t stack;
+    bool syscall;
+} abi_source_t;
+
+typedef enum value_source_kind {
+    VALUE_SOURCE_GUEST,
+    VALUE_SOURCE_ABI,
+} value_source_kind_t;
+
 typedef struct value_source {
-    const uint8_t *local;
-    gaddr_t guest;
+    value_source_kind_t kind;
+    size_t offset;
+    union {
+        gaddr_t guest;
+        struct {
+            const abi_source_t *source;
+            const api_abi_location_t *location;
+        } abi;
+    };
 } value_source_t;
 
 static void format_value(text_t *o, value_source_t source, const api_value_type_t *type, const chain_t *chain);
 
 static value_source_t value_at(value_source_t source, size_t offset)
 {
-    if (source.local != NULL)
-        source.local += offset;
-    else
-        source.guest += offset;
+    source.offset += offset;
     return source;
+}
+
+/* x87 80 位扩展精度（FXSAVE 映像中 ST0 的 10 字节）转 double。 */
+static double x87_to_double(const BYTE *r)
+{
+    uint64_t mantissa = 0;
+    memcpy(&mantissa, r, 8);
+    unsigned exponent = (unsigned)(r[8] | (r[9] << 8)) & 0x7FFF;
+    bool negative = (r[9] & 0x80) != 0;
+    double v;
+    if (exponent == 0x7FFF)
+        v = (mantissa << 1) == 0 ? INFINITY : NAN;
+    else
+        v = ldexp((double)mantissa, (int)exponent - 16383 - 63);
+    return negative ? -v : v;
+}
+
+/* 生成的位置已确定逻辑覆盖范围；这里只读取本次成员与片段的交集。 */
+static bool read_piece(const abi_source_t *source, const api_abi_piece_t *piece,
+                       size_t offset, void *out, size_t size)
+{
+    const runtime_cpu_state_t *cpu = source->cpu;
+    size_t at = piece->source_offset + offset;
+    switch (piece->space) {
+    case API_ABI_GPR: {
+        unsigned index = source->syscall && piece->index == 1 ? 10u : piece->index;
+        memcpy(out, (const uint8_t *)&cpu->gpr[index] + at, size);
+        return true;
+    }
+    case API_ABI_VECTOR: {
+        uint8_t *bytes = out;
+        if (at < 16) {
+            size_t low = size < 16 - at ? size : 16 - at;
+            memcpy(bytes, cpu->fx + 160 + 16 * piece->index + at, low);
+            bytes += low;
+            size -= low;
+            at += low;
+        }
+        if (size != 0)
+            memcpy(bytes, cpu->ymmh + 16 * piece->index + at - 16, size);
+        return true;
+    }
+    case API_ABI_X87: {
+        double value = x87_to_double(cpu->fx + 32);
+        if (piece->size == 4) {
+            float small = (float)value;
+            memcpy(out, (const uint8_t *)&small + at, size);
+        } else {
+            memcpy(out, (const uint8_t *)&value + at, size);
+        }
+        return true;
+    }
+    case API_ABI_STACK: {
+        gaddr_t address = source->stack + at;
+        if (!context_code64(cpu))
+            address = (uint32_t)address;
+        return common_observe_read_guest(out, address, size);
+    }
+    }
+    __builtin_unreachable();
+}
+
+static bool source_read(value_source_t source, void *out, size_t size)
+{
+    switch (source.kind) {
+    case VALUE_SOURCE_GUEST:
+        return common_observe_read_guest(out, source.guest + source.offset, size);
+    case VALUE_SOURCE_ABI:
+        for (unsigned i = 0; i < source.abi.location->count; i++) {
+            const api_abi_piece_t *piece = &source.abi.location->pieces[i];
+            size_t first = source.offset > piece->value_offset ? source.offset : piece->value_offset;
+            size_t last = source.offset + size < piece->value_offset + piece->size ?
+                source.offset + size : piece->value_offset + piece->size;
+            if (first < last && !read_piece(source.abi.source, piece, first - piece->value_offset,
+                    (uint8_t *)out + first - source.offset, last - first))
+                return false;
+        }
+        return true;
+    }
+    __builtin_unreachable();
 }
 
 static bool read_value(text_t *o, value_source_t source, void *out, size_t size)
 {
-    if (source.local != NULL) {
-        memcpy(out, source.local, size);
-        return true;
-    }
-    if (common_observe_read_guest(out, source.guest, size))
+    if (source_read(source, out, size))
         return true;
     put_str(o, "<unreadable>");
     return false;
+}
+
+/* INDIRECT 的片段是指针本身，解析后改为对象的内存视图，不拷贝对象。 */
+static bool value_source_bind(const abi_source_t *source, const api_value_spec_t *value,
+                            value_source_t *out)
+{
+    *out = (value_source_t){.kind = VALUE_SOURCE_ABI,
+        .abi = {.source = source, .location = value->location}};
+    switch (value->location->mode) {
+    case API_ABI_DIRECT:
+        return true;
+    case API_ABI_INDIRECT: {
+        gaddr_t address = 0;
+        if (!source_read(*out, &address, context_code64(source->cpu) ? 8 : 4))
+            return false;
+        *out = (value_source_t){.kind = VALUE_SOURCE_GUEST, .guest = address};
+        return true;
+    }
+    }
+    __builtin_unreachable();
 }
 
 static int64_t sign_extend(uint64_t v, size_t bits)
@@ -318,7 +439,7 @@ static void format_pointee(text_t *o, gaddr_t address, const api_value_type_t *t
             return;
         }
     chain_t link = {address, type, chain};
-    format_value(o, (value_source_t){.guest = address}, type, &link);
+    format_value(o, (value_source_t){.kind = VALUE_SOURCE_GUEST, .guest = address}, type, &link);
 }
 
 /* ANSI_STRING / UNICODE_STRING：只有 Buffer 内容依赖 Length。 */
@@ -488,64 +609,6 @@ static void format_value(text_t *o, value_source_t source, const api_value_type_
 
 /* ---------------------------------------------------------------- 参数与返回值取值（docs/trace/format.md#调用时记录） */
 
-static bool context_code64(const runtime_cpu_state_t *c)
-{
-    return (c->segment[1].flags & (1u << 21)) != 0;
-}
-
-static gaddr_t context_sp(const runtime_cpu_state_t *c)
-{
-    return context_code64(c) ? c->gpr[4] : (uint32_t)c->gpr[4];
-}
-
-/* 只在本次格式化借用；stack是第一个栈参数，不复制参数或CPU。 */
-typedef struct argument_source {
-    const runtime_cpu_state_t *cpu;
-    gaddr_t stack;
-    bool syscall;
-} argument_source_t;
-
-static bool argument(const argument_source_t *source, const api_signature_t *s,
-                     unsigned i, uint8_t value[8])
-{
-    const runtime_cpu_state_t *c = source->cpu;
-    memset(value, 0, 8);
-    if (context_code64(c)) {
-        if (i < 4) {
-            if (!source->syscall && s->args[i]->kind == API_VALUE_FLOAT)
-                memcpy(value, c->fx + 160 + 16 * i, 8);
-            else {
-                const unsigned registers[4] = {source->syscall ? 10u : 1u, 2, 8, 9};
-                memcpy(value, &c->gpr[registers[i]], 8);
-            }
-            return true;
-        }
-        return common_observe_read_guest(value, source->stack + 8 * (uint64_t)(i - 4), 8);
-    }
-    size_t offset = 0;
-    for (unsigned k = 0; k < i; k++)
-        offset += (s->args[k]->size + 3) & ~(size_t)3;
-    return common_observe_read_guest(value, (uint32_t)(source->stack + offset), s->args[i]->size);
-}
-
-/* x87 80 位扩展精度（FSAVE 映像中 ST0 的 10 字节）转 double。 */
-static double x87_to_double(const BYTE *r)
-{
-    uint64_t mantissa = 0;
-    memcpy(&mantissa, r, 8);
-    unsigned exponent = (unsigned)(r[8] | (r[9] << 8)) & 0x7FFF;
-    bool negative = (r[9] & 0x80) != 0;
-    double v;
-    if (exponent == 0x7FFF)
-        v = (mantissa << 1) == 0 ? INFINITY : NAN;
-    else
-        v = ldexp((double)mantissa, (int)exponent - 16383 - 63);
-    return negative ? -v : v;
-}
-
-/* 返回值：x64 整数 / 指针 / STATUS 取 RAX，FLOAT 取 XMM0；x86 取 EAX，8 字节整数取 EDX:EAX，FLOAT 取 ST0。 */
-
-
 /* ---------------------------------------------------------------- 参数行与待返回记录 */
 
 /* return_pc：普通调用为入口栈顶返回地址（实际未读取时为 0），syscall 门为门续行 PC。 */
@@ -581,31 +644,34 @@ void call_scope_discard(call_scope_t *scope)
     if (g_log_calls)
         call_scope_state(scope)->pending_count = scope->base;
 }
-static void format_argument(text_t *line, const argument_source_t *source, const api_signature_t *signature,
+static void format_argument(text_t *line, const abi_source_t *source, const api_signature_t *signature,
                             unsigned index)
 {
-    uint8_t value[8];
-    if (!argument(source, signature, index, value)) {
+    const api_parameter_t *parameter = &signature->args[index];
+    const api_value_type_t *type = parameter->value.type;
+    value_source_t value = {0};
+    if (!value_source_bind(source, &parameter->value, &value)) {
         put_str(line, "<unreadable>");
         return;
     }
-    const api_value_type_t *type = signature->args[index];
-    int extent = signature->text_extents == NULL ? 0 : signature->text_extents[index];
+    int extent = parameter->text_extent;
     if (extent == 0) {
-        format_value(line, (value_source_t){.local = value}, type, NULL);
+        format_value(line, value, type, NULL);
         return;
     }
-    uint64_t address = 0;
-    memcpy(&address, value, type->size);
+    gaddr_t address = 0;
+    if (!read_value(line, value, &address, type->size))
+        return;
     unsigned length_index = (unsigned)(extent < 0 ? -extent : extent) - 1;
-    uint8_t raw_length[8];
-    if (!argument(source, signature, length_index, raw_length)) {
+    const api_value_spec_t *length_spec = &signature->args[length_index].value;
+    const api_value_type_t *length_type = length_spec->type;
+    value_source_t length_source = {0};
+    uint64_t length = 0;
+    if (!value_source_bind(source, length_spec, &length_source) ||
+        !source_read(length_source, &length, length_type->size)) {
         put_hex(line, address);
         return;
     }
-    const api_value_type_t *length_type = signature->args[length_index];
-    uint64_t length = 0;
-    memcpy(&length, raw_length, length_type->size);
     if (length_type->kind == API_VALUE_SIGNED && sign_extend(length, length_type->size * 8) < 0) {
         put_hex(line, address);
         return;
@@ -616,12 +682,27 @@ static void format_argument(text_t *line, const argument_source_t *source, const
     put_string_pointer(line, address, wide, length > SIZE_MAX ? SIZE_MAX : (size_t)length);
 }
 
-static void log_call(call_scope_t *scope, const api_binding_t *b, const argument_source_t *source, gaddr_t return_pc)
+static void log_call(call_scope_t *scope, const api_binding_t *b, const abi_source_t *source, gaddr_t return_pc)
 {
     const runtime_cpu_state_t *c = source->cpu;
     call_state_t *t = call_scope_state(scope);
     common_errors_t saved = common_errors_save();
     const api_signature_t *s = b != NULL ? api_binding_signature(b) : NULL;
+    gaddr_t result_address = 0;
+    bool result_address_read = false;
+    if (s != NULL && s->ret.type != NULL) {
+        switch (s->ret.location->mode) {
+        case API_ABI_DIRECT:
+            break;
+        case API_ABI_INDIRECT: {
+            value_source_t value = {0};
+            result_address_read = value_source_bind(source, &s->ret, &value);
+            if (result_address_read)
+                result_address = value.guest;
+            break;
+        }
+        }
+    }
     if (s != NULL) {
         text_t line = {0};
         put_str(&line, s->name);
@@ -634,6 +715,8 @@ static void log_call(call_scope_t *scope, const api_binding_t *b, const argument
         put(&line, ")", 1);
         trace_log("%s", line.data);
         common_free(line.data);
+    } else if (b != NULL) {
+        trace_log("%s", api_binding_name(b));
     }
     if (s != NULL || (b != NULL && b->hook != 0)) {
         if (t->pending_count == t->pending_capacity) {
@@ -648,6 +731,8 @@ static void log_call(call_scope_t *scope, const api_binding_t *b, const argument
         call->signature_address = (uintptr_t)s;
         call->entry_sp = context_sp(c);
         call->return_pc = return_pc;
+        call->result_address = result_address;
+        call->result_address_read = result_address_read;
         call->reported = false;
         call->code64 = context_code64(c);
     }
@@ -660,7 +745,7 @@ void call_prepare(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t tar
         gaddr_t return_pc = 0;
         if (!common_observe_read_guest(&return_pc, context_sp(context), context_code64(context) ? 8 : 4))
             return_pc = 0;
-        argument_source_t source = {.cpu = context,
+        abi_source_t source = {.cpu = context,
             .stack = context_code64(context) ? context_sp(context) + 0x28 : (uint32_t)(context_sp(context) + 4)};
         log_call(scope, binding, &source, return_pc);
     }
@@ -670,52 +755,46 @@ void call_log_syscall(call_scope_t *scope, const runtime_cpu_state_t *context,
                      const api_binding_t *binding, gaddr_t arguments, gaddr_t continuation)
 {
     if (g_log_calls) {
-        argument_source_t source = {.cpu = context, .stack = arguments, .syscall = true};
+        abi_source_t source = {.cpu = context, .stack = arguments, .syscall = true};
         log_call(scope, binding, &source, continuation);
     }
 }
 
-static void return_value(const call_return_t *result, const api_signature_t *signature, uint8_t value[8])
-{
-    const api_value_type_t *type = signature->ret;
-    memset(value, 0, 8);
-    if (result->code64) {
-        memcpy(value, type->kind == API_VALUE_FLOAT ? &result->floating : &result->integer, 8);
-    } else if (type->kind == API_VALUE_FLOAT) {
-        double d = x87_to_double(result->x87);
-        if (type->size == 4) {
-            float f = (float)d;
-            memcpy(value, &f, 4);
-        } else {
-            memcpy(value, &d, 8);
-        }
-    } else {
-        memcpy(value, &result->integer, 8);
-    }
-}
-
-void call_return(call_scope_t *scope, const call_return_t *result)
+void call_return(call_scope_t *scope, const runtime_cpu_state_t *returned)
 {
     if (!g_log_calls)
         return;
     call_state_t *thread = call_scope_state(scope);
-    gaddr_t sp = result->sp, pc = result->pc;
+    gaddr_t sp = context_sp(returned), pc = returned->pc;
+    bool code64 = context_code64(returned);
+    abi_source_t source = {.cpu = returned};
     while (thread->pending_count > scope->base) {
         const call_pending_t *top = &call_state_pending(thread)[thread->pending_count - 1];
-        if (top->code64 != result->code64 || top->entry_sp >= sp)
+        if (top->code64 != code64 || top->entry_sp >= sp)
             break;
         thread->pending_count--;
         const api_signature_t *signature = (const api_signature_t *)(uintptr_t)top->signature_address;
-        if (pc != top->return_pc || top->reported || signature == NULL || signature->ret == NULL)
+        if (pc != top->return_pc || top->reported || signature == NULL || signature->ret.type == NULL)
             continue;
         common_errors_t saved = common_errors_save();
-        uint8_t value[8];
-        return_value(result, signature, value);
+        value_source_t value = {0};
+        bool readable = false;
+        switch (signature->ret.location->mode) {
+        case API_ABI_DIRECT:
+            readable = value_source_bind(&source, &signature->ret, &value);
+            break;
+        case API_ABI_INDIRECT:
+            readable = top->result_address_read;
+            value = (value_source_t){.kind = VALUE_SOURCE_GUEST, .guest = top->result_address};
+            break;
+        }
         text_t line = {0};
-        format_value(&line, (value_source_t){.local = value}, signature->ret, NULL);
+        if (readable)
+            format_value(&line, value, signature->ret.type, NULL);
+        else
+            put_str(&line, "<unreadable>");
         trace_log("%s 返回=%s", signature->name, line.data);
         common_free(line.data);
         common_errors_restore(saved);
     }
 }
-

@@ -26,7 +26,7 @@ WinUc 根据内置的 API 函数声明解析参数和返回值，并默认记录
 
 `tid` 是真实线程 ID。`t` 是系统真实高精度性能计数器（QPC）的计数值，可用于对齐同一进程中各线程的日志；它不是毫秒，也不受样本时间改写影响。不同线程的时间戳若相差不超过一个计数刻度，不能据此确定先后，见 [Microsoft 的 QPC 时间戳说明](https://learn.microsoft.com/en-us/windows/win32/sysinfo/acquiring-high-resolution-time-stamps#guidance-for-acquiring-time-stamps)。
 
-WinUc 在 API 调用前写入参数行，在 API 返回样本代码后写入结果行。结果行只显示返回值，不显示输出参数；没有返回值的 void 函数不输出结果行。如果日志签名表中没有收录某个 API 的函数声明，WinUc 会照常执行该调用，但不记录这类参数和结果日志。完整格式见 [API 日志](../trace/format.md#调用时记录)。
+WinUc 在 API 调用前写入参数行，在 API 返回样本代码后写入结果行。结果行只显示返回值，不显示输出参数；没有返回值的 void 函数不输出结果行。如果已经识别某个 API 的名称，但日志签名表中没有收录其函数声明，调用前只打印函数名，不带括号，也不打印参数和普通返回值。完整格式见 [API 日志](../trace/format.md#调用时记录)。
 
 ## 装载与干预行为
 
@@ -56,7 +56,7 @@ runtime_failure operation=memory_copy status=0x00000000c0000005 address=0x000000
 
 ## 日志开关与保存
 
-在启动 Python 前设置环境变量 `UNICORN_WIN_LOG_CALLS=0`，即可关闭 API 参数和结果日志。WinUc 仍会记录样本装载、干预行为和后端自身失败。这个变量只在后端初始化时读取一次，运行中修改不会改变当前设置。
+在启动 Python 前设置环境变量 `UNICORN_WIN_LOG_CALLS=0`，即可关闭 API 调用名称、参数和结果日志。WinUc 仍会记录样本装载、干预行为和后端自身失败。这个变量只在后端初始化时读取一次，运行中修改不会改变当前设置。
 
 以下命令沿用 [Windows 安装](windows.md#部署文件与-windows-启动)或 [Wine 启动](wine.md#启动-windows-python)中的目录与变量，工作目录仍为各自部署目录。
 

@@ -52,6 +52,9 @@ bool memory_commit_protection(gaddr_t base, uint64_t size, DWORD protection) UC_
  * 本调用线程、无项目锁/VEH，保护两个错误值；失败保留此前已完成段。
  * map 复用同 owner 的 reserve；unmap 只撤提交，地址保留到 owner 关闭。 */
 uc_err memory_script_map(struct runtime_instance *owner, gaddr_t address, uint64_t size, uint32_t perms);
+/* loader 原始二进制：同一调用线程、无锁/非 VEH，保护错误值；Windows 决定实际地址和大小。
+ * 成功后 reservation 归 owner，沿 close/真实 MEM_RELEASE 释放；分配失败记录一次并返回 UC_ERR_MAP。 */
+uc_err memory_script_allocate(struct runtime_instance *owner, gaddr_t *address, uint64_t size, uint32_t perms);
 uc_err memory_script_unmap(gaddr_t address, uint64_t size);
 /* 关闭时直接释放 owner 的剩余 reserve；不查询或跳过，实际失败终止。 */
 void memory_script_close(struct runtime_instance *owner);

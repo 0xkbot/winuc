@@ -101,6 +101,18 @@ typedef struct script_reservation {
 /* Sole reservation ownership list; region_lock protects metadata only. */
 static script_reservation_t *script_reservations;
 
+static void script_reservation_add(struct runtime_instance *owner, gaddr_t base, uint64_t size)
+{
+    script_reservation_t *record = common_alloc(sizeof(*record));
+    record->base = base;
+    record->size = size;
+    record->owner = owner;
+    AcquireSRWLockExclusive(&region_lock);
+    record->next = script_reservations;
+    script_reservations = record;
+    ReleaseSRWLockExclusive(&region_lock);
+}
+
 /* Find the owner's reservation containing address, or the next owned boundary.
  * Only the boundary escapes the metadata lock; nodes remain private. */
 static bool script_reservation_segment(struct runtime_instance *owner, gaddr_t address,
@@ -181,14 +193,7 @@ uc_err memory_script_map(struct runtime_instance *owner, gaddr_t address, uint64
                 break;
             }
             reserved_base = allocated;
-            script_reservation_t *record = common_alloc(sizeof(*record));
-            record->base = reserved_base;
-            record->size = reserved_size;
-            record->owner = owner;
-            AcquireSRWLockExclusive(&region_lock);
-            record->next = script_reservations;
-            script_reservations = record;
-            ReleaseSRWLockExclusive(&region_lock);
+            script_reservation_add(owner, reserved_base, reserved_size);
         }
         gaddr_t committed = p;
         uint64_t commit = next - p;
@@ -214,6 +219,25 @@ uc_err memory_script_map(struct runtime_instance *owner, gaddr_t address, uint64
     }
     common_errors_restore(saved);
     return result;
+}
+
+uc_err memory_script_allocate(struct runtime_instance *owner, gaddr_t *address, uint64_t size, uint32_t perms)
+{
+    common_errors_t saved = common_errors_save();
+    uint64_t allocated_size = size;
+    DWORD guest = memory_uc_protection(perms);
+    NTSTATUS status = common_allocate_guest(address, &allocated_size, MEM_RESERVE | MEM_COMMIT, guest);
+    if (status != 0) {
+        common_failure_record(&(common_failure_t){.operation = "NtAllocateVirtualMemory", .status = (uint32_t)status});
+        common_errors_restore(saved);
+        return UC_ERR_MAP;
+    }
+    script_reservation_add(owner, *address, allocated_size);
+    if (memory_has_x(guest))
+        memory_protect_host(*address, allocated_size, memory_host_protection(guest));
+    region_add(*address, allocated_size, (perms & UC_PROT_EXEC) != 0);
+    common_errors_restore(saved);
+    return UC_ERR_OK;
 }
 
 uc_err memory_script_unmap(gaddr_t address, uint64_t size)

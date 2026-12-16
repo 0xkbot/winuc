@@ -178,10 +178,18 @@ uc_err runtime_mem_access(uc_engine *uc, uint64_t address, uint32_t prot, void *
 void runtime_exit_request(uc_engine *uc);
 
 /* 原 uc_ctl 调用：INIT 借用已打开、尚未初始化 CPU 的实例；失败仍归调用者 uc_close。
- * RUN 完整推进 TLS/入口/启动 CONTEXT 续行，completed=0 表示主动取消。
- * 当前承载线程、无项目锁/非 VEH；path/info/completed 仅借用本次调用。 */
+ * path 以 MZ 分流为 PE / 原始二进制；构造只装载，raw 分配归实例的 memory_script。
+ * RUN entry 为实际装载基址的 RVA（无映像时基址0），0采用 PE 入口或 raw 基址；until为VA。
+ * raw 默认无参数、无 TLS/DllMain，init 不增加前置动作。
+ * 可先初始化 TLS/DllMain，再按机器字参数调用目标；until/timeout 只约束目标。
+ * DLL 独立启动 CONTEXT 由 guest 导出；入口改写自动续行，普通返回交回 RUN。
+ * 暂停保留自动阶段，emu_start 可继续；不保留尚未开始的显式目标。
+ * completed=0 表示目标或初始化被停止。
+ * 当前承载线程、无项目锁/非 VEH；path/info/arguments/completed 仅借用本次调用。 */
 uc_err runtime_init(uc_engine *uc, const wchar_t *path, uint64_t base, uc_win_info *info);
-uc_err runtime_run(uc_engine *uc, uint64_t entry, bool tls, int *completed);
+uc_err runtime_run(uc_engine *uc, uint64_t entry, const uint64_t *arguments,
+                   size_t count, bool init, uint64_t until, uint64_t timeout,
+                   int *completed);
 /* 原 uc_emu_start 的实际 Windows 执行段；本次 C 帧在函数内建立并结束。
  * true 表示最外层公开执行已返回，uc_emu_start 完成原收尾和超时线程 join 后暂停线程表中的其他线程。 */
 bool runtime_execute(uc_engine *uc);

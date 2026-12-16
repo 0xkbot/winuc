@@ -1,6 +1,6 @@
 /* 样本映像装载；Windows 映射、导入、TLS 数据与线程通知保持 loader 契约。 */
 #include "backend/memory/memory.h"
-#include "loader_int.h"
+#include "loader.h"
 #include "backend/runtime/runtime.h"
 #include "backend/trace/trace.h"
 #include <string.h>
@@ -185,8 +185,7 @@ static void NTAPI image_tls_bridge(PVOID module, DWORD reason, PVOID reserved)
         if (callback == NULL)
             break;
         runtime_thread_attach();
-        trace_log("TLS 回调：地址=0x%zx，原因=0x%x", (size_t)(uintptr_t)callback, reason);
-        loader_tls_call(callback, image_module, reason, reserved);
+        callback(image_module, reason, reserved);
     }
 }
 
@@ -399,7 +398,7 @@ static HMODULE load_preferred(const wchar_t *path, uintptr_t base, bool *relocat
     return module;
 }
 
-uc_err loader_image_init(const wchar_t *path, uint64_t base, uc_win_info *info)
+static uc_err image_pe_init(const wchar_t *path, uint64_t base, uc_win_info *info)
 {
     runtime_thread_attach();
     bool relocated = false;
@@ -466,6 +465,81 @@ uc_err loader_image_init(const wchar_t *path, uint64_t base, uc_win_info *info)
     return result;
 }
 
+/* The caller owns file. The allocation is immediately owned by memory's existing
+ * reservation list, including when a later file read fails. */
+static uc_err image_raw_init(struct runtime_instance *owner, HANDLE file, uint64_t base, uc_win_info *info)
+{
+    LARGE_INTEGER size = {0};
+    if (!GetFileSizeEx(file, &size)) {
+        common_failure_record(&(common_failure_t){.operation = "GetFileSizeEx", .status = GetLastError()});
+        return UC_ERR_MAP;
+    }
+    LARGE_INTEGER start = {0};
+    if (!SetFilePointerEx(file, start, NULL, FILE_BEGIN)) {
+        common_failure_record(&(common_failure_t){.operation = "SetFilePointerEx", .status = GetLastError()});
+        return UC_ERR_MAP;
+    }
+    gaddr_t address = base;
+    uc_err error = memory_script_allocate(owner, &address, (uint64_t)size.QuadPart, UC_PROT_ALL);
+    if (error != UC_ERR_OK)
+        return error;
+    BYTE buffer[0x10000] = {0};
+    uint64_t offset = 0;
+    while (offset < (uint64_t)size.QuadPart) {
+        uint64_t remaining = (uint64_t)size.QuadPart - offset;
+        DWORD part = remaining < sizeof(buffer) ? (DWORD)remaining : (DWORD)sizeof(buffer);
+        DWORD read = 0;
+        if (!ReadFile(file, buffer, part, &read, NULL)) {
+            common_failure_record(&(common_failure_t){.operation = "ReadFile", .status = GetLastError()});
+            return UC_ERR_MAP;
+        }
+        if (read == 0)
+            break;
+        common_copy_to_guest_required(address + offset, buffer, read);
+        offset += read;
+    }
+    info->image_base = address;
+    info->entry = address;
+    info->tls_callbacks = 0;
+    trace_log("原始二进制装载：基址=0x%llx，大小=0x%llx，入口=0x%llx",
+        (unsigned long long)address, (unsigned long long)offset, (unsigned long long)address);
+    return UC_ERR_OK;
+}
+
+uc_err loader_image_init(struct runtime_instance *owner, const wchar_t *path, uint64_t base,
+                         uc_win_info *info, bool *pe)
+{
+    runtime_thread_attach();
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        common_failure_record(&(common_failure_t){.operation = "CreateFileW", .status = GetLastError()});
+        return UC_ERR_MAP;
+    }
+    WORD signature = 0;
+    DWORD read = 0;
+    if (!ReadFile(file, &signature, sizeof(signature), &read, NULL)) {
+        common_failure_record(&(common_failure_t){.operation = "ReadFile", .status = GetLastError()});
+        CloseHandle(file);
+        return UC_ERR_MAP;
+    }
+    uc_err result = UC_ERR_MAP;
+    if (signature == IMAGE_DOS_SIGNATURE) {
+        CloseHandle(file);
+        result = image_pe_init(path, base, info);
+        if (result == UC_ERR_OK)
+            *pe = true;
+    } else {
+        __try {
+            result = image_raw_init(owner, file, base, info);
+            if (result == UC_ERR_OK)
+                *pe = false;
+        } __finally {
+            CloseHandle(file);
+        }
+    }
+    return result;
+}
+
 HMODULE loader_module(void)
 {
     return image_module;
@@ -476,7 +550,3 @@ const wchar_t *loader_path(void)
     return image_path;
 }
 
-void loader_tls_return(const call_return_t *result)
-{
-    call_return(runtime_current_calls(), result);
-}

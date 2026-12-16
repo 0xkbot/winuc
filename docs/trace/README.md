@@ -14,11 +14,11 @@
 
 ## 职责与输出
 
-trace 负责每线程同步 UTF-8 文本日志。dispatch 按 SDK 生成签名格式化本次调用参数，具体 handler 在完成实际干预后打印结果；trace 只负责文本格式化与写入。
+trace 负责每线程同步 UTF-8 文本日志。dispatch 按 SDK 生成签名格式化本次调用参数，已识别名称但无签名时只打印绑定名称，具体 handler 在完成实际干预后打印结果；trace 只负责文本格式化与写入。
 
 日志目录是 trace 初始化时进程当前工作目录下的 `trace` 子目录。guest 执行前，`trace_init` 通过 GetCurrentDirectoryW 取得一次当前工作目录，拼成 `<cwd>\trace` 绝对路径，再调用 CreateDirectoryW。返回 `ERROR_ALREADY_EXISTS` 表示目录已存在，不算失败。该路径由 trace 唯一持有，初始化后只读；样本之后改变工作目录不会影响它。runtime 经 [g_trace_dir](#写入接口) 借用该路径来构造线程文件路径，不保存目录副本，也不改变 guest 工作目录。
 
-`trace_init` 读取一次环境变量 `UNICORN_WIN_LOG_CALLS`：值恰为 `0` 时关闭参数及结果日志，其余值和未设置时开启；结果存于进程期只读的 `g_log_calls`。干预记录始终开启。
+`trace_init` 读取一次环境变量 `UNICORN_WIN_LOG_CALLS`：值恰为 `0` 时关闭 API 调用名称、参数及结果日志，其余值和未设置时开启；结果存于进程期只读的 `g_log_calls`。干预记录和[DLL 启动入口改写事件](format.md#dll-启动入口改写事件)始终开启。
 
 日志句柄的打开与关闭只在本节定义。每个承载线程首次进入后端时，env 在非 VEH 的资源初始化处直接调用一次 CreateFileW，打开 `<cwd>\trace\<pid>-<tid>.log`；pid、tid 为十进制真实 ID。首次进入的时点包括 `uc_emu_start` 调用、[初始化装载](../loader.md#接口)的调用方、真实 callback 入口，或首次 NX 后负责恢复 HOST 续行的 landing 入口。
 
@@ -76,4 +76,4 @@ SDK 生成签名及共享内容布局是只读元数据，api 在符号登记时
 
 每线程日志句柄的打开与关闭见[职责与输出](#职责与输出)，句柄存放于 [runtime 的线程状态](../runtime/threads.md#线程状态与交接接口)；HOST 与原生日志都只借用当前线程已有句柄写入，内部辅助保护两种 TEB 的实际错误值。最小故障通道由 trace_init 预开，进程期有效。不进入后端的辅助线程不登记日志身份、不打开日志文件，也不产生 trace 输出。
 
-干预结果标记的接口与范围归 [dispatch](../dispatch.md#干预结果标记)。loader 的同原型调用桩在 TLS callback 返回时采集日志字段，只提供 `call_return_t`，不采集完整 CPU 现场，也不安装现场。
+干预结果标记的接口与范围归 [dispatch](../dispatch.md#干预结果标记)。TLS callback 不建立专用日志入口或返回采集；普通 API 日志仅在通用边界消费 runtime 已有现场。

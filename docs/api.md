@@ -12,6 +12,7 @@
 |---|---|
 | handler 原函数调用 | 具体静态 binding.target |
 | API 参数与返回日志 | api_match 返回的 binding.signature |
+| 无签名 API 调用名称 | 同一次 api_match 返回的 binding.name |
 | 参数中函数指针名称 | 同一次 api_match 返回的 binding.name；无签名仍可显示名称 |
 | 模块卸载 | DllBase 定位模块及其全部符号，不扫描其它模块 |
 
@@ -69,7 +70,7 @@ api_binding_t 的名称与签名指针各使用明确的 64 位存储槽，hook�
 
 Windows loader 的进程级串行化见 [DllMain 的 loader lock 说明](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain#remarks)，模块链及公开字段见 [PEB_LDR_DATA / LDR_DATA_TABLE_ENTRY](https://learn.microsoft.com/en-us/windows/win32/api/winternl/ns-winternl-peb_ldr_data)。LdrLockLoaderLock / LdrUnlockLoaderLock 的 flags=0 获取与释放语义依据 Wine 11.0 `dlls/ntdll/loader.c` 的实际实现；这里只复用系统 loader 锁，不增加后端装卸锁、世代或加载状态。
 
-`module_load` 一次遍历有名直接导出，按模块名及符号名选择既定 handler，按 PE 可选头确定 ABI 并关联 SDK 签名。普通导出没有 handler 时 hook 为 0；无 SDK 签名的导出仍保存名称，供函数指针格式化。静态 handler 槽沿既有契约只绑定一个实际入口，已有其它目标的槽不被同名模块覆盖。模块内符号排序后发布，普通 API 调用不再补充符号或缓存空查询结果。
+`module_load` 一次遍历有名直接导出，按模块名及符号名选择既定 handler，按 PE 可选头确定 ABI 并关联 SDK 签名。普通导出没有 handler 时 hook 为 0；无 SDK 签名的导出仍保存名称，供调用名称日志和函数指针格式化。静态 handler 槽沿既有契约只绑定一个实际入口，已有其它目标的槽不被同名模块覆盖。模块内符号排序后发布，普通 API 调用不再补充符号或缓存空查询结果。
 
 ## 实际卸载与登记资源
 

@@ -50,7 +50,7 @@ extern DWORD g_context_size;                /* 系统布局分配大小，含系
 extern DWORD g_context_flags;               /* 原生安装组：x86 只以 EXTENDED_REGISTERS安装浮点；布局容量另含 FLOATING_POINT和调试组。 */
 extern DWORD64 g_context_xstate;             /* 后端支持范围与系统启用范围的交集；用于布局初始化及交接。 */
 extern HANDLE g_private_heap;  /* 后端创建并拥有的私有堆。 */
-/* 日志模块初始化后只读；只控制 API 参数行和结果行。 */
+/* 日志模块初始化后只读；只控制 API 调用名称、参数行和结果行。 */
 extern bool g_log_calls;
 
 /* 后端自身内部调用的私有 NT 入口：第 1 步从当前 ntdll 取得各函数的系统调用门，

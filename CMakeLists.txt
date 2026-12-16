@@ -44,6 +44,9 @@ add_subdirectory(src/third_party/unicorn)
 # 后端直接编入 Unicorn：动态库 unicorn 与静态库 unicorn_static 都含 uc.c，二者同样加入后端。
 # 日志签名表（docs/trace/signatures.md#签名生成器）：构建期以所选 LLVM 的 libclang 按目标位数生成，不入库。
 # 生成规则所在目录与使用它的 Unicorn 目标不同：经 sigdb_generate 目标排序，并在 Unicorn 目录标记为生成文件。
+file(GLOB UC_WIN_SIGDB_GROUPS CONFIGURE_DEPENDS
+  ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb/*.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb/*.cpp)
 set(UC_WIN_SIGDB)
 set(UC_WIN_LIBCLANG "${CMAKE_CURRENT_SOURCE_DIR}/build/llvm/bin/libclang.dll" CACHE FILEPATH "签名生成器使用的 libclang")
 foreach(sigdb_arch x86 x64)
@@ -52,8 +55,9 @@ foreach(sigdb_arch x86 x64)
   add_custom_command(OUTPUT ${sigdb_source}
     COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen-sigdb.ps1
             -Arch ${sigdb_arch} -Libclang ${UC_WIN_LIBCLANG}
-            -Header ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb.h -Out ${sigdb_source}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen-sigdb.ps1 ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb.h
+            -Groups ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb -Out ${sigdb_source}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen-sigdb.ps1
+            ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb ${UC_WIN_SIGDB_GROUPS}
     VERBATIM)
 endforeach()
 add_custom_target(sigdb_generate DEPENDS ${UC_WIN_SIGDB})
@@ -111,8 +115,7 @@ set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/thread.c
   DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn
   APPEND PROPERTY COMPILE_OPTIONS /clang:-fno-builtin-memcpy)
 if(UC_WIN_ARCH STREQUAL "x64")
-  list(APPEND UC_WIN_RUNTIME_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_x64.asm
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/loader/tls_x64.asm)
+  list(APPEND UC_WIN_RUNTIME_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_x64.asm)
 else()
   # AMD64 code shares the PE32 image. Keep the compiler's native unwind data;
   # the runtime registers the .hgpda$M range with native RtlAddFunctionTable.
@@ -192,12 +195,10 @@ else()
     PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_x86.asm
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common_native_x86.asm
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/loader/tls_x86.asm
     DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn PROPERTIES COMPILE_OPTIONS "/safeseh")
   list(APPEND UC_WIN_RUNTIME_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_x86.asm
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common_native_x86.asm
-    ${UC_WIN_NATIVE64_OBJECTS}
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/loader/tls_x86.asm)
+    ${UC_WIN_NATIVE64_OBJECTS})
 endif()
 target_include_directories(ucwin_backend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/include)
 foreach(uc_target unicorn unicorn_static)

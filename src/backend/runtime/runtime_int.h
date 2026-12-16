@@ -21,14 +21,21 @@ typedef enum runtime_exit {
 
 typedef native_fields32_t runtime_fields_t;
 
+typedef enum runtime_image_kind {
+    RUNTIME_IMAGE_NONE,
+    RUNTIME_IMAGE_PE,
+    RUNTIME_IMAGE_BINARY,
+} runtime_image_kind_t;
+
 typedef struct runtime_instance {
     void * __ptr64 guest_allocation; /* Owned GUEST stack reservation, released by uc_close. */
     runtime_fields_t sample; /* 当前实例离开实际执行帧后保存的 guest 环境。 */
     native_fields64_t sample64; /* 同一实例的真实 TEB64 样本字段视图。 */
     gaddr_t initial_sp; /* Installed once by lazy CPU initialization. */
-    void * __ptr64 startup_storage; /* Writable startup CONTEXT storage, owned until uc_close. */
-    struct runtime_startup * __ptr64 startup; /* Borrowed RUN call frame, NULL outside that call. */
-    bool loaded_image; /* This instance acquired loader ownership. */
+    void * __ptr64 startup_storage; /* Independent guest-derived DllMain startup CONTEXT; next setup overwrites, uc_close frees. */
+    struct runtime_startup * __ptr64 startup; /* Instance-owned TLS/DllMain/automatic stage; retained on pause, uc_close frees. */
+    runtime_image_kind_t image_kind; /* runtime_init selects once after successful loading. */
+    gaddr_t binary_base; /* BINARY only: default entry / RVA base; allocation belongs to memory_script. */
     call_state_t * __ptr64 calls; /* Instance-owned pending call records, shared by its nested scopes. */
     void * __ptr64 native_owner; /* Held only while the oldest real native call remains on its stack. */
     gaddr_t native_stack; /* Reservation of the oldest native entry SP. */

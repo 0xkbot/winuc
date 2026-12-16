@@ -10,13 +10,6 @@
 
 typedef struct call_state call_state_t;
 typedef struct call_scope { _Alignas(8) uint64_t state_address; uint64_t base; } call_scope_t;
-typedef struct call_return {
-    gaddr_t pc, sp;
-    uint64_t integer;
-    uint64_t floating; /* XMM0 low 64 bits. */
-    BYTE x87[10]; /* FXSAVE logical ST0; x86 ABI consumes this field. */
-    bool code64; /* Actual return context; compare pending stacks only within its ABI. */
-} call_return_t;
 /* 实例取得；参数日志关闭时返回 NULL。实例关闭时由所有者销毁。 */
 call_state_t *call_state_create(void);
 void call_state_destroy(call_state_t *state);
@@ -30,8 +23,9 @@ void call_prepare(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t tar
  * arguments借用本次原始参数区，context的SP为实际新入口SP。 */
 void call_log_syscall(call_scope_t *scope, const runtime_cpu_state_t *context,
                      const api_binding_t *binding, gaddr_t arguments, gaddr_t continuation);
-/* 只读实际返回值、PC/SP；只消费 scope 范围，不读取 runtime 布局或 Uc。 */
-void call_return(call_scope_t *scope, const call_return_t *result);
+/* 当前承载线程、CPU 已停、无项目锁/VEH。只借用已有返回现场至本次调用结束，
+ * 不保存 CPU 指针、不执行 guest；仅消费 scope 范围，不读取 Uc 或 runtime 私有布局。 */
+void call_return(call_scope_t *scope, const runtime_cpu_state_t *returned);
 /* 本线程、无项目锁、非 VEH。借用 count 个 UTF-16 代码单元，返回带引号的 UTF-8 文本。
  * 调用方用 common_free 释放，分配失败沿 common 致命路径处理。 */
 char *call_format_wide(const wchar_t *text, size_t count);

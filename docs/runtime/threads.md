@@ -26,20 +26,26 @@ struct runtime_frame {
 
 `runtime_frame_t` 是当前 HOST 栈上的真实执行帧。线程的 `resume` 指向应由 Windows 恢复的 HOST 续行帧；`active` 指向当前允许访问 Uc CPU 的 HOST 执行帧。切入 GUEST 时，`resume` 继续保留，而 `active` 暂时撤销。公开实例保存自身当前的 guest 环境，包括 x86 ExceptionList；执行返回和再次进入时均不重建初态。线程表的跨线程读取受 `threads_lock` 保护，真实续行由本线程使用。实例的 `sample` 字段保存 guest 的 TEB 环境，访问时遵循 UC 对同一实例的执行同步前提，不另加共享锁。
 
-公开初始化结果直接返回给调用方，实例只保留初始 SP、装载归属与自有栈分配基址。sample 常驻所属实例；切入 GUEST 时安装该实例的字段，切出时将实际字段直接写回同一实例，不经 TLS sample 搬运。首次 NX 尚未建立实例时，静态 TLS 暂存该次引导现场；建立内部 Uc 后立即交给实例。NX 输入的存储由 Windows loader 拥有。
+公开初始化结果直接返回给调用方，实例保留初始 SP、装载种类与自有栈分配基址；原始二进制另保留实际基址用于默认入口与 RVA 转换，PE 基址仍从 loader_module 取得。sample 常驻所属实例；切入 GUEST 时安装该实例的字段，切出时将实际字段直接写回同一实例，不经 TLS sample 搬运。首次 NX 尚未建立实例时，静态 TLS 暂存该次引导现场；建立内部 Uc 后立即交给实例。NX 输入的存储由 Windows loader 拥有。
 
 实例内的 `runtime_memory_exception_t` 保存跨 QEMU 退出传递的实际访存异常，`runtime_exception_facts_t` 保存 CPU 故障生产处提供的原因。两者分别由对应退出分支消费；投递在实际 HOST 帧上组成 Windows 记录，不保存线程期异常副本。
 
 ```c
 /* 设计摘录；完整内部布局归 runtime_int.h，CPU 故障事实归 exception 文档。 */
+typedef enum runtime_image_kind {
+    RUNTIME_IMAGE_NONE,
+    RUNTIME_IMAGE_PE,
+    RUNTIME_IMAGE_BINARY,
+} runtime_image_kind_t;
 typedef struct runtime_instance {
     void * __ptr64 guest_allocation; /* Owned GUEST stack reservation, released by uc_close. */
     runtime_fields_t sample; /* 当前实例离开实际执行帧后保存的 guest 环境。 */
     native_fields64_t sample64; /* 同一实例的真实 TEB64 样本字段视图。 */
     gaddr_t initial_sp; /* Installed once by lazy CPU initialization. */
     void * __ptr64 startup_storage; /* 实例拥有的可写启动 CONTEXT 存储，首次 run 取得，关闭释放。 */
-    struct runtime_startup * __ptr64 startup; /* 仅借用当前 run 的调用帧和启动阶段，返回即撤销。 */
-    bool loaded_image; /* This instance acquired loader ownership. */
+    struct runtime_startup * __ptr64 startup; /* 实例拥有的 TLS/DllMain/自动入口阶段，暂停保留，关闭释放。 */
+    runtime_image_kind_t image_kind; /* NONE / PE / BINARY，构造成功的格式选择结果。 */
+    gaddr_t binary_base; /* 仅 BINARY 有效，来源为 loader 成功输出，执行默认入口/RVA 转换使用。 */
     call_state_t * __ptr64 calls; /* Instance-owned pending call records, shared by its nested scopes. */
     void * __ptr64 native_owner; /* Held only while the oldest real native call remains on its stack. */
     gaddr_t native_stack; /* Reservation of the oldest native entry SP. */

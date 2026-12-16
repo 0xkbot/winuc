@@ -20,9 +20,9 @@
 
 本项目供外部 Python 分析项目使用，主要用途是解密算法仿真和数据分析，运行环境为隔离的 Wine。[跨进程写入归档](handlers/memory/write-archive.md#跨进程写入归档)是已确认的内置采集策略；其余脱壳策略、OEP 识别、导入恢复、内存 dump 和产物处理由仓库外的高层 Python 代码实现。其余分析策略的状态和专用采集、分析、恢复接口由外部代码维护。
 
-Python 统一通过 `Uc(arch, mode, cpu=None, *, path=None, base=0)` 创建对象。Windows Python（包括 Wine 中的 Windows Python）创建 `UC_ARCH_X86` 实例时，通过原 `uc_open` / `uc_ctl` 接入 Windows 后端；这包括使用 `UC_MODE_32` 的 x86 实例和使用 `UC_MODE_64` 的 x64 实例。非 Windows 原生 Python 保持 UC 原有执行路径，`path` / `base` 不触发 PE 装载。不提供独立的 Windows Python 类或初始化导出函数。Windows 构造可装载 EXE/DLL，但不执行样本。
+Python 统一通过 `Uc(arch, mode, cpu=None, *, path=None, base=0)` 创建对象。Windows Python（包括 Wine 中的 Windows Python）创建 `UC_ARCH_X86` 实例时，通过原 `uc_open` / `uc_ctl` 接入 Windows 后端；这包括使用 `UC_MODE_32` 的 x86 实例和使用 `UC_MODE_64` 的 x64 实例。非 Windows 原生 Python 保持 UC 原有执行路径，`path` / `base` 不触发文件装载。不提供独立的 Windows Python 类或初始化导出函数。Windows 构造可装载 EXE/DLL 或非 PE 原始二进制，但不执行样本；原始字节使用同一实例的受管内存与执行接口。
 
-`run(entry=None, *, tls=True)` 默认依次执行初始 TLS 回调和 PE 入口，并运行至本轮结束。脚本也可以使用 `emu_start` 手动安排各次调用。完整参数、CONTEXT 与结束行为见 [runtime](runtime/interfaces.md#定制接口)。
+`run(entry=None, args=None, *, init=False, until=None, timeout=None)` 默认调用 PE 入口或原始二进制基址；原始二进制不执行前置初始化；非零 entry 使用相对实际 image_base 的 RVA，until 和 emu_start 仍使用 VA；init=True 时先执行初始 TLS 与 DLL 的 DllMain，再按参数调用目标。RUN 自动提供启动 CONTEXT 的 DLL 入口成功返回后，入口字段改写会记录事件并自动续行；自动阶段暂停后可用 emu_start 继续。地址和时间限制只作用于目标执行。脚本也可以使用 `emu_start` 手动安排各次调用。完整参数、CONTEXT 与结束行为见 [runtime](runtime/interfaces.md#定制接口)。
 
 后端职责遵守 [Windows 机制复用](../AGENTS.md#windows-机制复用)；样本调用顺序与对象同步遵守[项目规范](../AGENTS.md#windows-对象同步与-handler-收尾)。
 

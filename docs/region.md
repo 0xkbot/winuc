@@ -193,6 +193,12 @@ struct runtime_instance;
 /* 本线程、非 VEH、无后端锁；内部保护两个错误值。每段完成后更新 region。 */
 uc_err memory_script_map(struct runtime_instance *owner, gaddr_t address,
                          uint64_t size, uint32_t perms);
+/* loader 原始二进制装载：本线程、非 VEH、无后端锁。
+ * *base 输入 Windows 分配地址请求，成功后输出实际基址；size 为请求字节数。
+ * 按 perms 提交并完成 NX/region 登记；取得的 allocation 归 owner，memory_script_close 释放。
+ * 实际 Windows 分配失败返回 UC_ERR_MAP；撤 X 等内部失败沿既有致命边界。 */
+uc_err memory_script_allocate(struct runtime_instance *owner, gaddr_t *base,
+                              uint64_t size, uint32_t perms);
 uc_err memory_script_unmap(gaddr_t address, uint64_t size);
 void memory_script_close(struct runtime_instance *owner);
 /* 真实 MEM_RELEASE 成功后消费，撤销范围内的唯一归属记录。 */
@@ -210,6 +216,8 @@ stateDiagram-v2
     保留 --> [*]: owner 关闭，按实际 base 整块释放
     已提交 --> [*]: owner 关闭或样本真实 MEM_RELEASE 成功
 ```
+
+memory_script_allocate 为 loader 的原始二进制提供同一套 reservation、NX 与 region 归属，不另建 loader allocation 列表。它把地址与长度直接交 Windows 保留并提交，按实际基址记录 owner 并将带 X 的页发布为 guest；实际地址请求失败不改用其它地址、不探测备用范围。loader 写入文件字节后仍由该唯一记录持有资源；构造中的后续 IO 失败或实例关闭均调用 memory_script_close 释放。新增接口不改变 uc_mem_map 的原地址和权限契约。
 
 同一保留范围只属于一个实例，后端不建立跨 owner 的子分配协议；地址冲突由真实 Windows 分配结果处理。`mem_unmap` 后，该保留范围尚未释放，外部分配不能占用，同一 owner 可以重新提交。跨保留范围的脚本请求逐段完成，逐段消费实际结果，不增加事务或回滚。新取得且提交失败的 reservation 在失败出口释放；已经完成的提交段保留。
 

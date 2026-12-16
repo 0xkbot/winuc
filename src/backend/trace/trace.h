@@ -29,20 +29,48 @@ typedef struct api_value_field {
 } api_value_field_t;
 struct api_value_type {
     api_value_kind_t kind;
-    size_t size;                     /* 目标 ABI 字节数；函数/字符串指针为指针宽度，字符数组元素为 1/2 */
+    size_t size;                    /* 内容字节数；指针为目标指针宽度，字符数组元素为 1/2 */
     const api_value_type_t *element; /* 普通指针目标或数组元素；函数指针为 NULL，不解引用 */
     size_t count;                    /* 结构成员数或固定数组长度，其余为 0 */
     const api_value_field_t *fields; /* 结构体/联合体/计数字符串成员（计数字符串依次为 Length、MaximumLength、Buffer） */
 };
+typedef enum api_abi_space {
+    API_ABI_GPR,
+    API_ABI_VECTOR,
+    API_ABI_X87,
+    API_ABI_STACK,
+} api_abi_space_t;
+typedef struct api_abi_piece {
+    api_abi_space_t space;
+    unsigned index;                 /* GPR 沿 runtime CPU 编号；向量沿 XMM/YMM 编号 */
+    size_t source_offset;           /* 寄存器内偏移或相对栈参数区锚点的偏移 */
+    size_t value_offset, size;      /* 在逻辑值中的目标偏移及贡献字节数 */
+} api_abi_piece_t;
+typedef enum api_abi_mode {
+    API_ABI_DIRECT,
+    API_ABI_INDIRECT,
+} api_abi_mode_t;
+typedef struct api_abi_location {
+    api_abi_mode_t mode;
+    unsigned count;
+    const api_abi_piece_t *pieces;
+} api_abi_location_t;
+typedef struct api_value_spec {
+    const api_value_type_t *type;
+    const api_abi_location_t *location;
+} api_value_spec_t;
+typedef struct api_parameter {
+    api_value_spec_t value;
+    int text_extent;               /* 0 无；绝对值为从 1 开始的参数索引，正数为字符、负数为字节 */
+} api_parameter_t;
 typedef struct api_signature {
     const char *name;
     unsigned count;
-    const api_value_type_t *const *args; /* count 个只读根布局指针，按声明顺序借用至进程结束 */
-    const api_value_type_t *ret;         /* 返回值根布局；void 返回为 NULL，不打印结果行 */
-    const int *text_extents;            /* No extent = 0. One-based signed argument index: +characters, -bytes. */
+    const api_parameter_t *args;    /* count 项，只读借用至进程结束 */
+    api_value_spec_t ret;           /* ret.type == NULL 为 void，不读取 location */
 } api_signature_t;
 
-/* 返回生成表的只读借用，进程期有效；未收录返回 NULL，不输出该次 API 日志。
+/* 返回生成表的只读借用，进程期有效；未收录返回 NULL，dispatch 对已识别的调用只打印绑定名称。
  * 生成表按 name 字节序排序，二分查找；无锁、不分配，任意线程可调用。 */
 const api_signature_t *sigdb_find(const char *name, bool code64);
 

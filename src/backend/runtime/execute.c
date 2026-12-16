@@ -62,17 +62,20 @@ typedef enum runtime_startup_stage {
     STARTUP_TLS,
     STARTUP_ENTRY,
     STARTUP_DLL_RETURN,
-    STARTUP_CONTINUE,
+    STARTUP_AUTO_READY,
+    STARTUP_AUTO_RETURN,
     STARTUP_DONE,
 } runtime_startup_stage_t;
 
 typedef struct runtime_startup {
-    CONTEXT *context; /* Instance-owned storage; this call only borrows the object. */
     const PIMAGE_TLS_CALLBACK *callbacks; /* Current PE array, advanced after each return. */
     runtime_frame_t *frame; /* Only the actual outer RUN frame consumes startup stages. */
     HMODULE image;
     gaddr_t entry;
     bool dll;
+    bool split_automatic; /* This RUN target's timer must end before automatic execution. */
+    CONTEXT *context; /* Borrowed from this instance's startup_storage. */
+    gaddr_t original_entry; /* Entry before the current DLL call; consumed at its real return. */
     runtime_startup_stage_t stage;
 } runtime_startup_t;
 
@@ -129,10 +132,13 @@ uc_err runtime_init(uc_engine *instance, const wchar_t *path, uint64_t base, uc_
     win->initial_sp = sp;
     uc_win_info result = {.sp = sp, .return_address = (gaddr_t)context_return_boundary};
     if (path != NULL) {
-        uc_err err = loader_image_init(path, base, &result);
+        bool pe = false;
+        uc_err err = loader_image_init(win, path, base, &result, &pe);
         if (err != UC_ERR_OK)
             return err;
-        win->loaded_image = true;
+        win->image_kind = pe ? RUNTIME_IMAGE_PE : RUNTIME_IMAGE_BINARY;
+        if (!pe)
+            win->binary_base = result.image_base;
     }
     *info = result;
     return UC_ERR_OK;
@@ -155,11 +161,18 @@ void runtime_cpu_init(uc_engine *uc)
 
 void runtime_instance_free(struct runtime_instance *win)
 {
+    common_free(win->startup);
     common_free(win->startup_storage);
     call_state_destroy(win->calls);
     memory_script_close(win);
-    if (win->loaded_image)
+    switch (win->image_kind) {
+    case RUNTIME_IMAGE_NONE:
+    case RUNTIME_IMAGE_BINARY:
+        break;
+    case RUNTIME_IMAGE_PE:
         loader_image_detach();
+        break;
+    }
     if (win->guest_allocation != NULL)
         RtlFreeUserStack(win->guest_allocation);
     runtime_threads_resume(win);
@@ -218,6 +231,9 @@ uc_err runtime_close(uc_engine *uc)
         common_errors_restore(saved);
         return UC_ERR_RESOURCE;
     }
+    /* Real Windows unwind abandons the interrupted call and its automatic stages. */
+    if (win->startup != NULL)
+        win->startup->stage = STARTUP_DONE;
     context_close_prepare(&cpu, &win->native_entry);
     uc_win_x86_state_set(uc, &cpu);
     uc_err error = uc_emu_start(uc, cpu.pc, context_close_boundary(code64), 0, 0);
@@ -265,8 +281,8 @@ static bool execution_complete(runtime_frame_t *frame)
     return complete;
 }
 
-/* Each fresh Windows call reuses the instance's initial guest stack, never a
- * paused call's SP. The writable CONTEXT is the continuation after initialization. */
+/* Initialization calls use the existing root call frame. The independent DLL
+ * CONTEXT describes its startup entry and argument, not a HOST continuation. */
 static void startup_call(uc_engine *uc, gaddr_t target, const uintptr_t arguments[3])
 {
     runtime_cpu_state_t cpu = {0};
@@ -285,6 +301,40 @@ static void startup_call(uc_engine *uc, gaddr_t target, const uintptr_t argument
     uc_win_x86_state_set(uc, &cpu);
 }
 
+static void run_target_call(uc_engine *uc, gaddr_t target,
+                            const uint64_t *arguments, size_t count);
+
+static runtime_startup_t *startup_prepare(runtime_instance_t *win)
+{
+    if (win->startup == NULL)
+        win->startup = common_alloc(sizeof(runtime_startup_t));
+    *win->startup = (runtime_startup_t){.stage = STARTUP_DONE};
+    return win->startup;
+}
+
+static CONTEXT *dll_context_prepare(uc_engine *uc, runtime_startup_t *startup)
+{
+    runtime_instance_t *win = uc->win;
+    if (win->startup_storage == NULL)
+        win->startup_storage = common_alloc(common_context_storage_size());
+    CONTEXT *context = common_context_init(win->startup_storage);
+    context_cpu_export(uc, context);
+#if defined(_WIN64)
+    context->Rip = (uintptr_t)context_return_boundary;
+    context->Rsp = win->initial_sp;
+    context->Rcx = (uintptr_t)context_return_boundary;
+    context->Rdx = (uintptr_t)NtCurrentTeb()->ProcessEnvironmentBlock;
+#else
+    context->Eip = (uintptr_t)context_return_boundary;
+    context->Esp = win->initial_sp;
+    context->Eax = (uintptr_t)context_return_boundary;
+    context->Ebx = (uintptr_t)NtCurrentTeb()->ProcessEnvironmentBlock;
+#endif
+    startup->context = context;
+    startup->original_entry = (uintptr_t)context_return_boundary;
+    return context;
+}
+
 static bool startup_next(uc_engine *uc, runtime_startup_t *startup)
 {
     for (;;) {
@@ -300,14 +350,15 @@ static bool startup_next(uc_engine *uc, runtime_startup_t *startup)
             break;
         case STARTUP_ENTRY:
             if (startup->dll && startup->entry != 0) {
+                CONTEXT *context = dll_context_prepare(uc, startup);
                 const uintptr_t arguments[3] = {(uintptr_t)startup->image, DLL_PROCESS_ATTACH,
-                    (uintptr_t)startup->context};
+                    (uintptr_t)context};
                 startup->stage = STARTUP_DLL_RETURN;
                 startup_call(uc, startup->entry, arguments);
                 return true;
             }
-            startup->stage = STARTUP_CONTINUE;
-            break;
+            startup->stage = STARTUP_DONE;
+            return false;
         case STARTUP_DLL_RETURN: {
             runtime_cpu_state_t cpu = {0};
             uc_win_x86_state_get(uc, &cpu);
@@ -315,27 +366,80 @@ static bool startup_next(uc_engine *uc, runtime_startup_t *startup)
                 uc->invalid_error = UC_ERR_MAP;
                 return false;
             }
-            startup->stage = STARTUP_CONTINUE;
+#if defined(_WIN64)
+            gaddr_t entry = startup->context->Rcx;
+            const char *field = "RCX";
+#else
+            gaddr_t entry = startup->context->Eax;
+            const char *field = "EAX";
+#endif
+            if (entry == startup->original_entry) {
+                startup->stage = STARTUP_DONE;
+                return false;
+            }
+            trace_log("异常事件：DllMain 改写启动入口，模块=0x%llx，字段=%s，原入口=0x%llx，新入口=0x%llx",
+                (unsigned long long)(uintptr_t)startup->image, field,
+                (unsigned long long)startup->original_entry, (unsigned long long)entry);
+            startup->stage = STARTUP_AUTO_READY;
+            if (startup->split_automatic)
+                return false;
             break;
         }
-        case STARTUP_CONTINUE:
-#if !defined(_WIN64)
-            if (!startup->dll) {
-                uintptr_t *stack = (uintptr_t *)(uintptr_t)uc->win->initial_sp;
-                stack[0] = (uintptr_t)context_return_boundary;
-                stack[1] = (uintptr_t)NtCurrentTeb()->ProcessEnvironmentBlock;
-            }
+        case STARTUP_AUTO_READY: {
+#if defined(_WIN64)
+            gaddr_t entry = startup->context->Rcx;
+            const uint64_t argument = startup->context->Rdx;
+#else
+            gaddr_t entry = startup->context->Eax;
+            const uint64_t argument = startup->context->Ebx;
 #endif
-            context_cpu_import(uc, startup->context);
+            startup->stage = STARTUP_AUTO_RETURN;
+            run_target_call(uc, entry, &argument, 1);
+            return true;
+        }
+        case STARTUP_AUTO_RETURN:
             startup->stage = STARTUP_DONE;
-            return cpu_pc(uc) != (gaddr_t)context_return_boundary;
+            return false;
         case STARTUP_DONE:
             return false;
         }
     }
 }
 
-uc_err runtime_run(uc_engine *uc, uint64_t entry, bool tls, int *completed)
+/* These are integer/pointer machine-word slots. Typed aggregate and floating
+ * calls remain under the caller's emu_start register/stack control. */
+static void run_target_call(uc_engine *uc, gaddr_t target,
+                            const uint64_t *arguments, size_t count)
+{
+    runtime_cpu_state_t cpu = {0};
+    uc_win_x86_state_get(uc, &cpu);
+    cpu.pc = target;
+    if ((cpu.segment[1].flags & (1u << 21)) != 0) {
+        size_t stack_count = count > 4 ? count - 4 : 0;
+        size_t stack_bytes = (stack_count * sizeof(uint64_t) + 15) & ~(size_t)15;
+        cpu.gpr[4] = uc->win->initial_sp - stack_bytes;
+        uint64_t *stack = (uint64_t *)(uintptr_t)cpu.gpr[4];
+        stack[0] = (uint64_t)(uintptr_t)context_return_boundary;
+        const unsigned registers[4] = {1, 2, 8, 9};
+        for (size_t index = 0; index < count; ++index) {
+            if (index < 4)
+                cpu.gpr[registers[index]] = arguments[index];
+            else
+                stack[index + 1] = arguments[index];
+        }
+    } else {
+        cpu.gpr[4] = uc->win->initial_sp - count * sizeof(uint32_t);
+        uint32_t *stack = (uint32_t *)(uintptr_t)cpu.gpr[4];
+        stack[0] = (uint32_t)(uintptr_t)context_return_boundary;
+        for (size_t index = 0; index < count; ++index)
+            stack[index + 1] = (uint32_t)arguments[index];
+    }
+    uc_win_x86_state_set(uc, &cpu);
+}
+
+uc_err runtime_run(uc_engine *uc, uint64_t entry, const uint64_t *arguments,
+                   size_t count, bool init, uint64_t until, uint64_t timeout,
+                   int *completed)
 {
     *completed = 0;
     /* This first public CPU access also completes Unicorn's lazy initialization. */
@@ -344,51 +448,99 @@ uc_err runtime_run(uc_engine *uc, uint64_t entry, bool tls, int *completed)
     if (error != UC_ERR_OK)
         return error;
     runtime_instance_t *win = uc->win;
-    if (win->startup_storage == NULL)
-        win->startup_storage = common_alloc(common_context_storage_size());
-    CONTEXT *context = common_context_init(win->startup_storage);
-    HMODULE image = win->loaded_image ? loader_module() : NULL;
+    if (win->startup != NULL)
+        win->startup->stage = STARTUP_DONE; /* A fresh RUN abandons the old automatic call. */
+    HMODULE image = NULL;
     bool dll = false;
+    gaddr_t image_base = 0;
+    gaddr_t image_entry = 0;
     const PIMAGE_TLS_CALLBACK *callbacks = NULL;
+    switch (win->image_kind) {
+    case RUNTIME_IMAGE_NONE:
+        break;
+    case RUNTIME_IMAGE_BINARY:
+        image_base = win->binary_base;
+        image_entry = image_base;
+        break;
+    case RUNTIME_IMAGE_PE:
+        image = loader_module();
+        image_base = (gaddr_t)(uintptr_t)image;
+        break;
+    }
     if (image != NULL) {
         const BYTE *base = (const BYTE *)image;
         const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + ((const IMAGE_DOS_HEADER *)base)->e_lfanew);
         dll = (nt->FileHeader.Characteristics & IMAGE_FILE_DLL) != 0;
+        if (nt->OptionalHeader.AddressOfEntryPoint != 0)
+            image_entry = (gaddr_t)(uintptr_t)image + nt->OptionalHeader.AddressOfEntryPoint;
         const IMAGE_DATA_DIRECTORY *directory = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
-        if (tls && directory->Size != 0)
+        if (init && directory->Size != 0)
             callbacks = (const PIMAGE_TLS_CALLBACK *)(uintptr_t)
                 ((const IMAGE_TLS_DIRECTORY *)(base + directory->VirtualAddress))->AddressOfCallBacks;
     }
-    runtime_cpu_state_t initial = {0};
-    uc_win_x86_state_get(uc, &initial);
-    initial.pc = dll || entry == 0 ? (gaddr_t)context_return_boundary : entry;
-    initial.gpr[4] = win->initial_sp;
-    uintptr_t *stack = (uintptr_t *)(uintptr_t)win->initial_sp;
-    stack[0] = (uintptr_t)context_return_boundary;
-    if (dll) {
-        initial.gpr[4] += sizeof(uintptr_t); /* Caller continuation after the synthetic entry call. */
-    } else {
-        uintptr_t peb = (uintptr_t)NtCurrentTeb()->ProcessEnvironmentBlock;
-#if defined(_WIN64)
-        initial.gpr[1] = peb;
-#else
-        stack[1] = peb;
-#endif
-    }
-    context_state_export(&initial, context);
-    runtime_startup_t startup = {.context = context, .callbacks = callbacks, .image = image,
-        .entry = entry, .dll = dll, .stage = STARTUP_TLS};
     bool use_exits = uc->use_exits;
-    uc->use_exits = false; /* RUN owns its completion boundary; analysis exits belong to emu_start. */
-    win->startup = &startup;
-    if (startup_next(uc, &startup))
-        error = uc_emu_start(uc, cpu_pc(uc), (gaddr_t)context_return_boundary, 0, 0);
-    else
-        error = uc->invalid_error;
-    win->startup = NULL;
+    uc->use_exits = false; /* Explicit RUN limits belong to its target call. */
+    if (init && image != NULL) {
+        runtime_startup_t *startup = startup_prepare(win);
+        *startup = (runtime_startup_t){.callbacks = callbacks, .image = image,
+            .entry = image_entry, .dll = dll, .stage = STARTUP_TLS};
+        if (startup_next(uc, startup))
+            error = uc_emu_start(uc, cpu_pc(uc), (gaddr_t)context_return_boundary, 0, 0);
+        if (error != UC_ERR_OK || startup->stage != STARTUP_DONE) {
+            if (error != UC_ERR_OK)
+                startup->stage = STARTUP_DONE;
+            uc->use_exits = use_exits;
+            return error;
+        }
+    }
+    gaddr_t target = entry != 0 ? image_base + entry
+                               : init && dll ? 0 : image_entry;
+    if (target != 0) {
+        uint64_t default_arguments[3] = {0};
+        const uint64_t *target_arguments = arguments;
+        size_t target_count = count;
+        if (arguments == NULL && image != NULL && target == image_entry) {
+            target_arguments = default_arguments;
+            if (dll) {
+                default_arguments[0] = (uint64_t)(uintptr_t)image;
+                default_arguments[1] = DLL_PROCESS_ATTACH;
+                runtime_startup_t *startup = startup_prepare(win);
+                startup->image = image;
+                startup->stage = STARTUP_DLL_RETURN;
+                startup->split_automatic = true;
+                default_arguments[2] = (uint64_t)(uintptr_t)dll_context_prepare(uc, startup);
+                target_count = 3;
+            } else {
+                default_arguments[0] = (uint64_t)(uintptr_t)NtCurrentTeb()->ProcessEnvironmentBlock;
+                target_count = 1;
+            }
+        }
+        run_target_call(uc, target, target_arguments, target_count);
+        error = uc_emu_start(uc, target, until, timeout, 0);
+        runtime_startup_t *startup = win->startup;
+        if (startup != NULL) {
+            startup->split_automatic = false;
+            if (error == UC_ERR_OK && startup->stage == STARTUP_AUTO_READY) {
+                startup_next(uc, startup);
+                error = uc_emu_start(uc, cpu_pc(uc), (gaddr_t)context_return_boundary, 0, 0);
+            }
+        }
+        if (error != UC_ERR_OK && startup != NULL)
+            startup->stage = STARTUP_DONE;
+        *completed = error == UC_ERR_OK && cpu_pc(uc) == (gaddr_t)context_return_boundary &&
+            (startup == NULL || startup->stage == STARTUP_DONE);
+        if (*completed && dll && target == image_entry && arguments != NULL) {
+            uint32_t result = 0;
+            error = uc_reg_read(uc, UC_X86_REG_EAX, &result);
+            if (error == UC_ERR_OK && result == 0)
+                error = UC_ERR_MAP;
+            if (error != UC_ERR_OK)
+                *completed = 0;
+        }
+    } else {
+        *completed = 1;
+    }
     uc->use_exits = use_exits;
-    *completed = error == UC_ERR_OK && startup.stage == STARTUP_DONE &&
-        cpu_pc(uc) == (gaddr_t)context_return_boundary;
     return error;
 }
 
@@ -484,13 +636,7 @@ static void native_transfer(runtime_frame_t *frame, const runtime_cpu_state_t *g
      * actual target and discards this scope after the HOST handoff returns. */
     if (returned->pc == (gaddr_t)context_exception_boundary)
         return;
-    call_return_t result = {.pc = returned->pc, .sp = returned->gpr[4],
-        .code64 = (returned->segment[1].flags & (1u << 21)) != 0};
-    memcpy(&result.floating, returned->fx + 160, sizeof(result.floating));
-    memcpy(result.x87, returned->fx + 32, sizeof(result.x87));
-    result.integer = result.code64 ? returned->gpr[0] :
-        (uint32_t)returned->gpr[0] | ((uint64_t)(uint32_t)returned->gpr[2] << 32);
-    call_return(&frame->calls, &result);
+    call_return(&frame->calls, returned);
 }
 
 static void execute_loop(uc_engine *uc)
@@ -582,23 +728,34 @@ bool runtime_execute(uc_engine *uc)
 #endif
     runtime_cpu_enter(&frame);
     runtime_startup_t *startup = uc->win->startup;
-    if (startup != NULL) {
+    if (startup != NULL && startup->stage != STARTUP_DONE) {
         if (startup->frame == NULL)
             startup->frame = &frame;
         else
             startup = NULL; /* Nested emu_start retains the original low-level contract. */
+    } else {
+        startup = NULL;
     }
     for (;;) {
         execute_loop(uc);
         if (startup == NULL || uc->invalid_error != UC_ERR_OK)
             break;
         if (cpu_pc(uc) == (gaddr_t)context_return_boundary) {
+            /* A stage return must not erase the current public call's stop budget.
+             * A later emu_start begins with fresh UC counters and consumes this return. */
+            if (uc->timed_out || (uc->emu_count != 0 && uc->emu_counter >= uc->emu_count))
+                break;
             if (!startup_next(uc, startup))
                 break;
             uc->stop_request = false;
         } else if (uc->stop_request || uc->win->exit != RUNTIME_EXIT_REQUEST) {
             break;
         }
+    }
+    if (startup != NULL) {
+        startup->frame = NULL;
+        if (uc->invalid_error != UC_ERR_OK)
+            startup->stage = STARTUP_DONE;
     }
     thread->resume = outer_resume;
 #if !defined(_WIN64)

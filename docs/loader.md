@@ -1,24 +1,39 @@
 # loader：初始化时装载样本
 
-通过原 UC 控制接口初始化，契约见 [runtime](runtime/interfaces.md#定制接口)。loader 负责请求 Windows 映射、原文件装载路径的重定位、绑定导入、登记 TLS 数据及受管页，并返回实际映像地址。它不创建样本主线程，也不调用入口、初始 TLS callback 或 DllMain。Python 脚本通过 Uc 使用执行能力，可选择 run 完整启动或手动 emu_start。
+通过原 UC 控制接口初始化，契约见 [runtime](runtime/interfaces.md#定制接口)。loader 根据文件开头的 MZ 标记选择 PE 或原始二进制装载；PE 路径负责请求 Windows 映射、原文件重定位、绑定导入、登记 TLS 数据及受管页，原始二进制路径直接分配受管内存并读入字节，均返回实际装载地址。它不创建样本主线程，也不调用入口、初始 TLS callback 或 DllMain。Python 脚本通过 Uc 使用执行能力，可选择 run 完整启动或手动 emu_start。
 
 阅读顺序：[职责](#职责) → [装载接口](#接口)与[系统装载结果](#装载) → [启动 CONTEXT](#启动-dll-的-context)、[TLS 通知](#静态-tls-与真实线程通知)与[指定基址](#指定基址) → [状态及回调接口](#状态)。
 
 ## 职责
 
-loader 提供 EXE / DLL 分析装载与首选基址请求；Windows 负责真实依赖、TLS 载体的数据与通知生命周期。样本映像保持 `DONT_RESOLVE_DLL_REFERENCES` 装载状态：脚本或 run 调用 DLL 入口不会使 Windows 将其登记为已初始化 DLL，也不会让系统随后为样本调用 DllMain。EXE 初始化时建立样本主模块身份，DLL 初始化不替换 PEB 中的主模块。普通线程、FLS 与进程退出沿 Windows 原流程执行。
+loader 提供 EXE / DLL 与原始二进制分析装载及基址请求；Windows 负责真实依赖、TLS 载体的数据与通知生命周期。样本映像保持 `DONT_RESOLVE_DLL_REFERENCES` 装载状态：脚本或 run 调用 DLL 入口不会使 Windows 将其登记为已初始化 DLL，也不会让系统随后为样本调用 DllMain。EXE 初始化时建立样本主模块身份，DLL 初始化不替换 PEB 中的主模块。普通线程、FLS 与进程退出沿 Windows 原流程执行。
 
 ## 接口
 
 ```c
-/* 初始化内部调用；base 为首选请求，info 返回 Windows 实际地址。实际 IO / Windows 调用失败返回 UC_ERR_MAP。 */
-uc_err loader_image_init(const wchar_t *path, uint64_t base, uc_win_info *info);
+/* 初始化内部调用；本线程、非 VEH、无后端锁。owner 借用本次实例；base 为地址请求。
+ * 成功时 info 返回实际地址，*pe 表示 PE 路径；实际 IO / Windows 调用失败返回 UC_ERR_MAP。
+ * raw allocation 归 memory 的 owner 记录，构造失败或关闭均由 memory_script_close 释放。 */
+uc_err loader_image_init(struct runtime_instance *owner, const wchar_t *path,
+                         uint64_t base, uc_win_info *info, bool *pe);
 void loader_image_detach(void); /* 关闭初始化实例时恢复借用的主模块身份 */
 HMODULE loader_module(void);
 const wchar_t *loader_path(void);
 ```
 
 ## 装载
+
+loader 读取文件开头的两个字节：MZ 选择 PE 路径，其余内容选择原始二进制路径。这是装载格式分流，不增加 PE 合法性校验；MZ 文件继续交 Windows 决定实际装载结果，PE 装载失败不会退回原始二进制路径。实际文件打开、长度取得和读取失败沿本次 IO 失败边界记录并返回 UC_ERR_MAP，文件句柄由本次 loader 调用关闭。
+
+### 原始二进制
+
+原始文件调用 [memory_script_allocate](region.md#脚本分配归属)，以本次实例为 owner、base 为 Windows 地址请求、文件长度为大小、UC_PROT_ALL 为 guest 权限取得内存。Windows 返回的实际基址是唯一装载地址；随后以固定大小的 HOST 缓冲区分块调用 ReadFile，再经既有 common_copy_to_guest_required 把已读字节写入完整 guest 地址 base + offset。该路径覆盖 DWORD 单次 IO 长度，PE32 不把高位 guest 地址截断为宿主指针；guest 拷贝的实际失败沿已有访存失败边界处理。该分配沿现有 reservation 所有权、NX 和 region 流程执行，实际地址请求或资源分配失败返回 UC_ERR_MAP，不探测其它地址、不增加地址兜底。
+
+raw 路径没有 PE 重定位、导入、TLS 或 DllMain，也不替换 PEB 的主模块身份、不登记 Windows DLL 模块。info.image_base 和 info.entry 都是实际 raw 基址，TLS callback 为空；构造不执行字节。默认 run 从该基址调用且不传参数，显式非零 entry 仍表示相对该实际基址的 RVA，init=True 没有前置动作。显式 args、until 与 timeout 沿 runtime 的普通目标调用规则执行。
+
+allocation 一经取得就由 memory 的唯一 owner 记录持有；文件读取随后失败时也由既有构造关闭路径调用 memory_script_close 释放，loader 不增加第二份释放标志、地址副本或独立回滚。正常 uc_close 使用同一释放路径。
+
+### PE 映像
 
 下表依据本机实验（Windows 11 26300，x64 与 WoW64 x86）。
 
@@ -46,7 +61,9 @@ const wchar_t *loader_path(void);
 
 [x86 Windows 的逆向研究](https://j00ru.vexillium.org/2009/07/dllmain-and-its-uncovered-possibilites/)记录，进程启动期间该指针实际可指向主线程初始 `CONTEXT`；装载器完成初始化后通过 `NtContinue` 恢复该现场，修改其中的指令指针可改变主线程接下来的执行位置。这是依赖系统装载器内部实现的行为，不属于 Win32 公开保证，也不能推及所有 Windows 版本和架构。
 
-WinUc 的样本映像按 `DONT_RESOLVE_DLL_REFERENCES` 分析装载，初始 DllMain 由脚本调用；run 为 DLL 入口准备本实例启动续行的真实 Windows `CONTEXT` 对象，传入其地址，并在成功返回后消费修改后的现场；默认续行为分析返回边界。它不是承载 Python 的初始线程现场，也不把分析装载改成系统启动装载。手动 emu_start 的第三参数由脚本自行准备。
+Windows 11 22631 的原生模块观察：进程首次启动时，x86 / WoW64 DLL 的第三参数指向主线程待恢复的初始 CONTEXT，EAX / EBX 表示启动入口与参数；x64 对应 RCX / RDX。改变其中的入口后，同一主线程先进入改写后的目标。它不是 DllMain 当前执行点的即时现场。动态 LoadLibrary 的 DLL_PROCESS_ATTACH，以及新线程的 DLL_THREAD_ATTACH，第三参数均为 NULL；这一内部布局观察只约束本项目已确认的平台，不提升为 Win32 公开保证。
+
+WinUc 的样本映像保持 DONT_RESOLVE_DLL_REFERENCES 分析装载，run 为自动 DLL 入口调用准备来自同一 Uc guest 状态的独立启动 CONTEXT，并在成功返回后自动处理启动入口改写。独立 DLL 分析以既有返回边界和 PEB 作为默认启动入口与参数；普通返回由现有 Uc 调用边界完成，不把 Python 线程交给系统线程启动桩。具体字段、BOOL 消费、自动续行、暂停继续及所有权由 [runtime](runtime/interfaces.md#定制接口)完整定义。手工 emu_start 的第三参数由脚本自行准备。此行为不改变构造时依赖 LoadLibrary 的原生初始化流程，也不使系统将主样本登记为已初始化 DLL。
 
 ### 静态 TLS 与真实线程通知
 
@@ -81,26 +98,18 @@ flowchart TD
 
 首选请求使用既有文件副本转换：按文件中的重定位项对 `HIGHLOW` / `DIR64` 加地址差值，跳过 `ABSOLUTE`；目录为空时没有转换项，不拒绝。副本头部 `ImageBase` 写为请求地址，清除 `DYNAMIC_BASE`（0x40）与 `FORCE_INTEGRITY`（0x80），使 Windows 按该首选地址装载；副本中的签名不再成立。副本写入 `%TEMP%\uc-<pid>\<原文件名>`，通过 `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)` 交 Windows。
 
-副本 IO 或 Windows 装载实际失败后，直接用原文件交 Windows 装载；Windows 成功返回任何地址都接受。成功装载副本后，在实际映像中恢复原 `DllCharacteristics`，不按请求地址访问映像，也不在装载后再次重定位。原文件装载路径保留既有映像重定位及 `ImageBase` 更新，空目录不构成失败。实际地址通过 `uc_win_info.image_base` 返回，入口与 TLS 数组地址取自该实际映像。无 PE 入口的映像返回 entry=0。PE32 无法表示的首选地址直接由 Windows 使用原文件选址。
+副本 IO 或 Windows 装载实际失败后，直接用原文件交 Windows 装载；Windows 成功返回任何地址都接受。成功装载副本后，在实际映像中恢复原 `DllCharacteristics`，不按请求地址访问映像，也不在装载后再次重定位。原文件装载路径保留既有映像重定位及 `ImageBase` 更新，空目录不构成失败。实际地址通过 `uc_win_info.image_base` 返回，entry 与 TLS 数组地址取自该实际映像并保持 VA；RUN 的显式 entry 则按 [runtime](runtime/interfaces.md#定制接口) 接收相对实际 image_base 的 RVA。无 PE 入口的映像返回 entry=0。PE32 无法表示的首选地址直接由 Windows 使用原文件选址。
 
 文件副本及取得的映像引用保留至进程结束。目录通过 `GetTempPathW` 与 `CreateDirectoryW` 取得，`ERROR_ALREADY_EXISTS` 沿用已存在目录，文件以 `CREATE_ALWAYS` 写入。资源、IO 和 Windows 调用的实际失败沿既有失败边界处理，不增加 PE 格式判定。
 
 ## 执行职责边界
 
-Python 脚本通过 `Uc.run(entry=None, tls=True)` 完整运行，或通过 `Uc.emu_start` 分段运行。完整启动流程归 [runtime](runtime/interfaces.md#定制接口)，loader 只提供装载结果。loader 不拥有执行参数、停止状态、样本主线程或公开实例归还协议。脚本从初始化输出和实际 PE 取得所需的入口及回调地址，loader 不另存一套执行计划。
+Python 脚本通过 `Uc.run(entry=None, args=None, init=False, until=None, timeout=None)` 初始化并运行，或通过 `Uc.emu_start` 分段运行。完整启动流程归 [runtime](runtime/interfaces.md#定制接口)，loader 只提供装载结果。loader 不拥有执行参数、停止状态、样本主线程或公开实例归还协议。脚本从初始化输出和实际 PE 取得所需的入口及回调地址，loader 不另存一套执行计划。
 
 runtime 与原 Unicorn 生命周期负责停止、继续及公开 Uc 资源，见 [runtime](runtime/execution.md#执行入口与宿主续行)。loader 不保留 mutex、永久停放或 callback 取消机制。
 
 ## 状态
 
-loader 保存已装载样本映像、原路径与 TLS 载体；它们服务原生模块身份、线程通知和装载资源生命周期。TLS 数据归 Windows，后端不分配或切换 guest TLS/FLS 槽。
+loader 的 PE 路径保存已装载样本映像、原路径与 TLS 载体；它们服务原生模块身份、线程通知和装载资源生命周期。原始二进制 allocation 属于 memory 的实例归属记录，不作为 PE 模块保存。TLS 数据归 Windows，后端不分配或切换 guest TLS/FLS 槽。
 
-loader 拥有真实 TLS callback 的同原型汇编调用桩。callback 正常返回时，调用桩只采集 `call_return_t` 所需字段并交给 dispatch，随后沿真实 Windows 调用帧执行 `ret`。调用桩不读取 runtime 的线程或执行帧内部布局。
-
-```c
-/* loader_int.h：本线程、样本环境，按真实 ABI 调用；普通返回沿 Windows 帧 ret。
- * callback/image/reason/reserved 仅本次借用，异常及展开交 Windows。 */
-void loader_tls_call(PIMAGE_TLS_CALLBACK callback, HMODULE image, DWORD reason, PVOID reserved);
-/* 普通返回处的同步日志消费；result 借用至返回，不保存完整 CONTEXT。 */
-void loader_tls_return(const call_return_t *result);
-```
+真实线程通知按 `PIMAGE_TLS_CALLBACK` 原型直接调用样本 callback，不打印 TLS 回调日志，也不建立返回值采集或结果消费调用桩。正常返回、异常与展开沿 Windows 真实调用帧执行；TLS 内普通 API 的通用日志归 dispatch，尾调用 API 不在 TLS 返回处补记结果。
