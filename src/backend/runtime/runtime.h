@@ -1,4 +1,4 @@
-/* env：执行入口、实例状态、线程状态、环境切换与 NX 交接。契约见 docs/runtime/README.md。
+/* env：执行入口、实例状态、线程状态、环境切换与 NX 交接。契约见 docs/design/runtime.md。
  * 本头为模块间接口：Unicorn 内部（集成与访存补丁）也包含它，故不引入 Windows / C11 原子头；
  * 实例与线程的内部结构见 runtime_int.h。 */
 #ifndef UC_WIN_RUNTIME_H
@@ -17,7 +17,7 @@ struct runtime_thread;
  * 仅定位，不登记、不分配、不阻塞、不取得项目锁；模块外只判断上下文是否存在。 */
 struct runtime_thread *runtime_current_thread(void);
 
-/* managed 原子RMW的单次真实CAS；契约见 docs/runtime/memory.md#原子-rmw。 */
+/* managed 原子RMW的单次真实CAS；契约见 docs/design/memory.md#原子-rmw。 */
 typedef struct runtime_atomic_value {
     uint64_t lo, hi;
 } runtime_atomic_value_t;
@@ -88,7 +88,7 @@ unsigned uc_win_tb_flush_count(uc_engine *uc);
 void uc_win_hook_return(uc_engine *uc, uintptr_t jit_return,
                         unsigned flush_count, bool counted);
 
-/* 门种类（docs/syscall.md#门种类）：emu 退出点按实际指令写入 runtime_instance_t.syscall_gate，runtime_execute 交 syscall_prepare。闭集。 */
+/* 门种类（docs/design/syscall.md#门种类）：emu 退出点按实际指令写入 runtime_instance_t.syscall_gate，runtime_execute 交 syscall_prepare。闭集。 */
 typedef enum runtime_syscall_gate {
     RUNTIME_GATE_SYSCALL,  /* x64 SYSCALL：服务号 EAX，参数 R10 / RDX / R8 / R9 与原 SP+0x28 起的栈参数 */
     RUNTIME_GATE_SYSENTER, /* x86 SYSENTER：服务号 EAX，参数自 EDX+8 */
@@ -96,7 +96,7 @@ typedef enum runtime_syscall_gate {
 } runtime_syscall_gate_t;
 
 /* SYSCALL / SYSENTER 在接管实例上无 hook 处理（seg_helper）：写退出原因 RUNTIME_EXIT_SYSCALL、续行 PC（下一条指令）与门种类，
- * 调用方随后退出内层执行；退出发生在 Unicorn 改写 RCX / R11 之前。公开层与内部线程根相同（docs/runtime/execution.md#事件处理）。 */
+ * 调用方随后退出内层执行；退出发生在 Unicorn 改写 RCX / R11 之前。公开层与内部线程根相同（docs/design/runtime.md#事件处理）。 */
 void runtime_syscall_exit(uc_engine *uc, uint64_t next_pc, runtime_syscall_gate_t gate);
 /* 本次实际 guest ABI 的原生门返回入口；runtime初始化后可用，非导出。 */
 
@@ -152,7 +152,7 @@ typedef struct runtime_cpu_state {
 void uc_win_x86_state_get(uc_engine *uc, runtime_cpu_state_t *state);
 void uc_win_x86_state_set(uc_engine *uc, const runtime_cpu_state_t *state);
 
-/* emu 指令路径的 CPUID 与 TSC，由 hardware.c / time.c 实现（docs/handlers/hardware/processor.md#cpuid、time.md#接口）；两模块头含 Windows 头，
+/* emu 指令路径的 CPUID 与 TSC，由 hardware.c / time.c 实现（docs/handlers.md#cpuid、time.md#接口）；两模块头含 Windows 头，
  * Unicorn 内部经本头取得原型，不引入 Windows 头。
  * hardware_cpuid：regs 入为当前 Uc CPU 型号对 (leaf, sub) 的模拟值，出为接管实例的 EAX / EBX / ECX / EDX。 */
 void hardware_cpuid(unsigned leaf, unsigned sub, unsigned regs[4]);
@@ -165,7 +165,7 @@ uint64_t time_tsc(void);
 bool runtime_code_matches(uint64_t pc,
     const uint8_t *source, size_t size);
 
-/* 接管实例上原 uc_mem_read / uc_mem_write / uc_vmem_read / uc_vmem_write（docs/region.md#接管内存接口）：
+/* 接管实例上原 uc_mem_read / uc_mem_write / uc_vmem_read / uc_vmem_write（docs/design/memory.md#接管内存接口）：
  * 按实际 Windows 区段读写本进程；必要的临时改权由本次复制帧 finally 撤销，只读映射使用系统 COW。
  * 恢复可执行保护时保持 CFG 目标；普通 API 参数访问不使用本接口，不发布字节代次通知。
  * prot 为 0 表示 uc_mem_*；否则为 uc_vmem_* 的 prot，按样本视图核对（X 取 region，R / W 取 Windows 当前保护），
@@ -174,7 +174,7 @@ uc_err runtime_mem_access(uc_engine *uc, uint64_t address, uint32_t prot, void *
 
 /* 接管实例的 tcg_cpu_exec（集成补丁 qemu/softmmu/cpus.c）：CPU 因 TCG 缓冲区耗尽或缓存操作退出返回
  * EXCP_INTERRUPT 且没有其它退出原因时调用，写退出原因 RUNTIME_EXIT_REQUEST；调用方随即结束本次内层执行，runtime_execute 回到执行边界
- * （docs/runtime/threads.md#执行边界）。 */
+ * （docs/design/runtime.md#执行边界）。 */
 void runtime_exit_request(uc_engine *uc);
 
 /* 原 uc_ctl 调用：INIT 借用已打开、尚未初始化 CPU 的实例；失败仍归调用者 uc_close。
@@ -191,9 +191,9 @@ uc_err runtime_run(uc_engine *uc, uint64_t entry, const uint64_t *arguments,
                    size_t count, bool init, uint64_t until, uint64_t timeout,
                    int *completed);
 /* 原 uc_emu_start 的实际 Windows 执行段；本次 C 帧在函数内建立并结束。
- * true 表示最外层公开执行已返回，uc_emu_start 完成原收尾和超时线程 join 后暂停线程表中的其他线程。 */
+ * true 表示本次实际执行需在公开返回边界暂停；emu_start/RUN/close 完成收尾和计时线程 join 后消费。 */
 bool runtime_execute(uc_engine *uc);
-/* 当前线程；suspend 在原 emu_start 收尾之后从 runtime 私有样本索引 复制目标句柄，排除当前线程；
+/* 当前线程；suspend 在实际公开返回、原 UC 收尾之后从 runtime 私有样本索引 复制目标句柄，排除当前线程；
  * resume 在创建本轮 timer 之前调用。
  * 保存真实 SuspendThread 配对句柄，resume 各归还一次并释放。无公开线程控制接口。 */
 void runtime_threads_suspend(uc_engine *uc);

@@ -1,10 +1,10 @@
-/* 本次跨进程写入请求的归档资源；见 docs/handlers/memory/write-archive.md#跨进程写入归档。 */
+/* 本次跨进程写入请求的归档资源；见 docs/handlers.md#跨进程写入归档。 */
 #include "memory_int.h"
 #include "backend/trace/trace.h"
 #include "backend/dispatch/call.h"
 
 #if defined(UC_WIN_NATIVE64)
-#include "backend/runtime/context_native.h"
+#include "backend/runtime/context/context_native.h"
 extern void memory_archive_write_host(uint64_t process, gaddr_t address, gaddr_t buffer,
     uint64_t size, bool success) __asm__("memory_archive_write");
 

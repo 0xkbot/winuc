@@ -119,13 +119,13 @@ index 6f50eab8a023eab0ac30bf186d4ba1d8b51b411b..d9aff6a4409190a1a4582042950cf4c0
 +        self._callbacks.clear()
 +        self._mmio_callbacks.clear()
 +
-+    def run(self, entry: Optional[int] = None, args=None, *, init: bool = False,
++    def run(self, entry: Optional[int] = None, args=None, *, init: bool = True,
 +            until: Optional[int] = None, timeout: Optional[int] = None) -> bool:
 +        """Call an entry RVA in the loaded PE or raw binary.
 +
 +        None or zero uses the PE entry or the raw binary's allocation base.
 +        With no loaded file, the image base is zero. until remains an absolute VA.
-+        init runs initial TLS and DLL DllMain before the target; a default DLL
++        init defaults to True: run TLS and DLL DllMain before the target; a DLL
 +        entry is then not called twice. A rewritten startup entry is called
 +        automatically. Raw binaries have no PE initialization or default arguments.
 +        args=None selects standard PE entry arguments; an explicit sequence supplies
@@ -161,10 +161,9 @@ index 6f50eab8a023eab0ac30bf186d4ba1d8b51b411b..d9aff6a4409190a1a4582042950cf4c0
  
          Raises:
 diff --git a/include/uc_priv.h b/include/uc_priv.h
-index 0be8bcff5957c67d406750490cdc8dd43199310c..3fecf7b0551f28bc8fb40302acdff5f8b3a1a219 100644
 --- a/include/uc_priv.h
 +++ b/include/uc_priv.h
-@@ -269,8 +269,26 @@ static inline bool _hook_exists_bounded(struct list_item *cur, uint64_t addr)
+@@ -269,8 +269,26 @@
  typedef struct TargetPageBits TargetPageBits;
  typedef struct TCGContext TCGContext;
  
@@ -191,7 +190,7 @@ index 0be8bcff5957c67d406750490cdc8dd43199310c..3fecf7b0551f28bc8fb40302acdff5f8
      uc_mode mode;
      uc_err errnum; // qemu/cpu-exec.c
      AddressSpace address_space_memory;
-@@ -430,6 +448,12 @@ struct uc_struct {
+@@ -430,6 +448,12 @@
      bool skip_sync_pc_on_exit;
  };
  
@@ -204,6 +203,17 @@ index 0be8bcff5957c67d406750490cdc8dd43199310c..3fecf7b0551f28bc8fb40302acdff5f8
  // Metadata stub for the variable-size cpu context used with uc_context_*()
  struct uc_context {
      size_t context_size;  // size of the real internal context structure
+@@ -573,5 +597,10 @@
+ #define UC_TRACE_END(loc, fmt, ...)
+ #endif
+ 
++/* Internal execution core. The caller owns the final public pause boundary;
++ * runtime execution alone updates analysis_pause, pre-execution errors retain it. */
++uc_err uc_emu_start_internal(uc_engine *uc, uint64_t begin, uint64_t until,
++                           uint64_t timeout, size_t count, bool *analysis_pause);
++
+ #endif
+ /* vim: set ts=4 noet:  */
 diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
 index b4ffc6bc75ff865f04fa8cfc12b6743404599ecf..60f01dee89c36f3e0f26fb657de9afb400cd4f9a 100644
 --- a/include/unicorn/unicorn.h
@@ -722,7 +732,7 @@ index 3d0bebd33ef98a7dbab6ce5c21d9996ced1c83ed..979c44275cfeccee6fb933ebdee4ff4f
      paddr_page = paddr & TARGET_PAGE_MASK;
  
 +    if (uc->win) {
-+        /* 接管实例：guest 地址即真实地址，按 Windows 页状态与 region 建直接项（docs/runtime.md#真实地址访存模型）。 */
++        /* 接管实例：guest 地址即真实地址，按 Windows 页状态与 region 建直接项（docs/design/memory.md#真实地址访存模型）。 */
 +        bool redirect = false;
 +        prot = runtime_tlb_page(vaddr_page, &redirect);
 +        bool code_page = uc_win_page_has_code(uc, vaddr_page);
@@ -1486,8 +1496,8 @@ index ee1ea595ff890b60d8a7c1ea950ff13e481b5848..05fd92bd2b2396a9170312d35324eca1
  }
  #elif defined(_WIN32)
  /* Windows 后端：代码缓冲区整体提交，不注册按需提交的 VEH。我方 VEH 只认领已确认的我方异常
-- * （docs/runtime/execution.md#nx-交接），且 VEH 内不分配运行资源；按需提交会在任意线程的异常分派中提交内存。 */
-+ * （docs/runtime.md#nx-交接），且 VEH 内不分配运行资源；按需提交会在任意线程的异常分派中提交内存。 */
+- * （docs/design/runtime.md#nx-交接），且 VEH 内不分配运行资源；按需提交会在任意线程的异常分派中提交内存。 */
++ * （docs/design/runtime.md#nx-交接），且 VEH 内不分配运行资源；按需提交会在任意线程的异常分派中提交内存。 */
  static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
  {
      TCGContext *tcg_ctx = uc->tcg_ctx;
@@ -2679,7 +2689,7 @@ index ccc12c8192e834912f882fad80788dae29b0ede8..0771cb97ccaa9625dc64f47357e7a814
          cpu_x86_cpuid(env, (uint32_t)env->regs[R_EAX], (uint32_t)env->regs[R_ECX],
                      &eax, &ebx, &ecx, &edx);
 +        if (uc->win) {
-+            /* 接管实例：以当前型号的模拟值为输入合成（docs/handlers/hardware.md#cpuid）。 */
++            /* 接管实例：以当前型号的模拟值为输入合成（docs/handlers.md#cpuid）。 */
 +            unsigned regs[4] = {eax, ebx, ecx, edx};
 +            hardware_cpuid((uint32_t)env->regs[R_EAX], (uint32_t)env->regs[R_ECX], regs);
 +            eax = regs[0];
@@ -3413,7 +3423,7 @@ index 97447fee38d16e1b2665dae9141416126fc09698..5c46d0cf1940aae14288f9e6d57351a6
      }
  
 +    if (uc->win && !hooked) {
-+        /* 接管实例：无 hook 处理时内层执行完全退出，交 syscall 门路径（docs/syscall.md）；不返回。 */
++        /* 接管实例：无 hook 处理时内层执行完全退出，交 syscall 门路径（docs/design/syscall.md）；不返回。 */
 +        cpu_restore_state(uc->cpu, GETPC(), true);
 +        runtime_syscall_exit(uc, env->eip + next_eip_addend, RUNTIME_GATE_SYSCALL);
 +        uc->win_exit = true;
@@ -3445,7 +3455,7 @@ index 97447fee38d16e1b2665dae9141416126fc09698..5c46d0cf1940aae14288f9e6d57351a6
      }
  
 +    if (uc->win && !hooked) {
-+        /* 接管实例：无 hook 处理时内层执行完全退出，交 syscall 门路径（docs/syscall.md）；不返回。 */
++        /* 接管实例：无 hook 处理时内层执行完全退出，交 syscall 门路径（docs/design/syscall.md）；不返回。 */
 +        cpu_restore_state(uc->cpu, GETPC(), true);
 +        runtime_syscall_exit(uc, env->eip + next_eip_addend, RUNTIME_GATE_SYSENTER);
 +        uc->win_exit = true;
@@ -3491,7 +3501,7 @@ index 67b00d5268f1790b0a8325307fca1dc13f7ce508..1e8429ba3b76b658c334faa5c187da2e
  {
      // Unicorn: allow all I/O instructions
 -    return;
-+    /* 集成补丁：接管实例按 Windows 用户态恢复 I/O 权限检查（docs/exception.md#非访存故障）。CPL 3 且 IOPL 不足时
++    /* 集成补丁：接管实例按 Windows 用户态恢复 I/O 权限检查（docs/design/exception.md#非访存故障）。CPL 3 且 IOPL 不足时
 +     * helper_check_io 因 TR 非可用 32 位 TSS 按 GETPC 抛带权限原因的 #GP；检查先于 IN/OUT hook。 */
 +    if (s->uc->win == NULL) {
 +        return;
@@ -3718,7 +3728,7 @@ index 67b00d5268f1790b0a8325307fca1dc13f7ce508..1e8429ba3b76b658c334faa5c187da2e
  /* Unicorn: CODE hook 的指令长度在译码结束后回填，替换 gen_uc_tracecode 的占位 0xF1F1F1F1。
 - * 正常返回、超长 #GP（sigsetjmp）、illegal_op 与 unknown_op 各返回路径都回填实际已译码长度。
 + * 正常返回路径回填（原行为）；超长 #GP（sigsetjmp）、illegal_op 与 unknown_op 路径原版不回填，
-+ * 只对接管实例（uc->win 非 NULL）回填，普通实例保持原行为（docs/runtime.md#emu）。
++ * 只对接管实例（uc->win 非 NULL）回填，普通实例保持原行为（docs/design/translation.md#指令能力）。
   * prev_op 为 gen_uc_tracecode 之前的最后一条 op，其后一条即带长度参数的 op；为 NULL 时取队首。 */
  static void patch_code_hook_size(DisasContext *s, TCGContext *tcg_ctx, bool insn_hook, TCGOp *prev_op,
                                   target_ulong pc_start)
@@ -3726,8 +3736,8 @@ index 67b00d5268f1790b0a8325307fca1dc13f7ce508..1e8429ba3b76b658c334faa5c187da2e
  
  /* Windows 后端：VEX 编码只保留 BMI1 / BMI2 的通用寄存器指令（0F38 F2/F3/F5/F6/F7 与 0F3A F0）。
   * QEMU 5.0.1 的 TCG 不实现 AVX：VEX.L=0 的 SSE 编码会忽略 vvvv 而静默算错，其余编码一律按非法指令处理，
-- * 与 AVX 未启用的处理器对 VEX 指令产生 #UD 一致（docs/runtime/translation.md#指令能力）。map 为解码得到的 0x1xx 前缀映射。 */
-+ * 与 AVX 未启用的处理器对 VEX 指令产生 #UD 一致（docs/runtime.md#emu）。只对接管实例生效。map 为解码得到的 0x1xx 前缀映射。 */
+- * 与 AVX 未启用的处理器对 VEX 指令产生 #UD 一致（docs/design/translation.md#指令能力）。map 为解码得到的 0x1xx 前缀映射。 */
++ * 与 AVX 未启用的处理器对 VEX 指令产生 #UD 一致（docs/design/translation.md#指令能力）。只对接管实例生效。map 为解码得到的 0x1xx 前缀映射。 */
  static bool vex_is_bmi(int map, int opcode)
  {
      if (map == 0x138) {
@@ -4139,7 +4149,7 @@ index 67b00d5268f1790b0a8325307fca1dc13f7ce508..1e8429ba3b76b658c334faa5c187da2e
 +    } else if (dc->uc->win != NULL && dc->base.is_jmp == DISAS_NEXT &&
 +               (pc_next & TARGET_PAGE_MASK) != (dc->base.pc_first & TARGET_PAGE_MASK)) {
 +        /* 接管实例：下一条指令起于另一页时结束本块，使每页的取指归属与代码一致性在块入口判定
-+         * （docs/runtime.md#代码一致性）。跨页的单条指令仍属本块。 */
++         * （docs/design/translation.md#代码一致性）。跨页的单条指令仍属本块。 */
 +        dc->base.is_jmp = DISAS_TOO_MANY;
      }
  
@@ -4310,7 +4320,7 @@ index 1e79b948cb590ca683c8f5c2026585deb6dc1fd7..e8dfd6d817bc5cefd39eed23ce646c51
  
  /* vim: set ts=4 sts=4 sw=4 et:  */
 +
-+/* 集成补丁：接管实例的段基址、CPL 与整体 CPU 状态（docs/runtime.md 接管实例上的接口、docs/common.md CONTEXT 访问）。
++/* 集成补丁：接管实例的段基址、CPL 与整体 CPU 状态（docs/design/context.md#wow64-cpu-与混合执行、docs/design/context.md#context-访问）。
 + * 当前模式由段缓存决定，完整映像用于WoW64的混合执行。 */
 +
 +void uc_win_x86_cpuid(struct uc_struct *uc, unsigned leaf, unsigned sub, unsigned regs[4])
@@ -4593,7 +4603,7 @@ index 6e6b6ab9635ee5d6bd10d808ed54b177d57cdb1e..68ff651bc1364c87a5a90979f57f6248
 +; process, fast-fails (FAST_FAIL_INVALID_SET_OF_CONTEXT) on Frame == 0
 +; (crt/src/vcruntime/jbcxrval.c). Frame != 0 makes it unwind through JIT frames
 +; that carry no unwind info, which fails as well.
-+; See the x64 jump buffer section of the Windows backend docs (docs/runtime.md).
++; See the x64 jump buffer section of the Windows backend docs (docs/design/translation.md#x64-跳转缓冲区).
 +;
 +; The buffer keeps the _JUMP_BUFFER layout (jmp_buf, 256 bytes) and the state
 +; restored by the CRT non-unwinding path; the Frame slot holds the shadow stack
@@ -4710,7 +4720,6 @@ index 6e6b6ab9635ee5d6bd10d808ed54b177d57cdb1e..68ff651bc1364c87a5a90979f57f6248
 \ No newline at end of file
 +END
 diff --git a/uc.c b/uc.c
-index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9da4a21ea 100644
 --- a/uc.c
 +++ b/uc.c
 @@ -13,8 +13,12 @@
@@ -4726,7 +4735,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
  
  // target specific headers
  #include "qemu/target/m68k/unicorn.h"
-@@ -297,6 +301,10 @@ static uc_err uc_init_engine(uc_engine *uc)
+@@ -297,6 +301,10 @@
          uc->reg_reset(uc);
      }
  
@@ -4737,10 +4746,11 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      uc->context_content = UC_CTL_CONTEXT_CPU;
  
      uc->unmapped_regions = g_array_new(false, false, sizeof(MemoryRegion *));
-@@ -499,6 +507,15 @@ uc_err uc_close(uc_engine *uc)
+@@ -498,6 +506,15 @@
+ {
      int i;
      MemoryRegion *mr;
- 
++
 +    // 接管实例：另释放 runtime_instance_t 与 guest 栈
 +    if (uc->win) {
 +        uc_err close_error = runtime_close(uc);
@@ -4749,11 +4759,10 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
 +        runtime_instance_free(uc->win);
 +        uc->win = NULL;
 +    }
-+
+ 
      if (!uc->init_done) {
          free(uc);
-         return UC_ERR_OK;
-@@ -580,7 +597,7 @@ uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
+@@ -580,7 +597,7 @@
      UC_INIT(uc);
      reg_read_t reg_read = uc->reg_read;
      void *env = uc->cpu->env_ptr;
@@ -4762,7 +4771,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      int i;
  
      for (i = 0; i < count; i++) {
-@@ -605,7 +622,7 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
+@@ -605,7 +622,7 @@
      UC_INIT(uc);
      reg_write_t reg_write = uc->reg_write;
      void *env = uc->cpu->env_ptr;
@@ -4771,7 +4780,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      int setpc = 0;
      int i;
  
-@@ -622,6 +639,9 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
+@@ -622,6 +639,9 @@
      if (setpc) {
          // force to quit execution and flush TB
          uc->quit_request = true;
@@ -4781,7 +4790,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
          break_translation_loop(uc);
      }
  
-@@ -636,7 +656,7 @@ uc_err uc_reg_read_batch2(uc_engine *uc, int const *regs, void *const *vals,
+@@ -636,7 +656,7 @@
      UC_INIT(uc);
      reg_read_t reg_read = uc->reg_read;
      void *env = uc->cpu->env_ptr;
@@ -4790,7 +4799,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      int i;
  
      for (i = 0; i < count; i++) {
-@@ -660,7 +680,7 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
+@@ -660,7 +680,7 @@
      UC_INIT(uc);
      reg_write_t reg_write = uc->reg_write;
      void *env = uc->cpu->env_ptr;
@@ -4799,7 +4808,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      int setpc = 0;
      int i;
  
-@@ -676,6 +696,9 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
+@@ -676,6 +696,9 @@
      if (setpc) {
          // force to quit execution and flush TB
          uc->quit_request = true;
@@ -4809,7 +4818,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
          break_translation_loop(uc);
      }
  
-@@ -688,7 +711,7 @@ uc_err uc_reg_read(uc_engine *uc, int regid, void *value)
+@@ -688,7 +711,7 @@
  {
      UC_INIT(uc);
      size_t size = (size_t)-1;
@@ -4818,7 +4827,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      restore_jit_state(uc);
      return err;
  }
-@@ -700,7 +723,7 @@ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
+@@ -700,7 +723,7 @@
      int setpc = 0;
      size_t size = (size_t)-1;
      uc_err err =
@@ -4827,7 +4836,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      if (err) {
          restore_jit_state(uc);
          return err;
-@@ -720,7 +743,7 @@ UNICORN_EXPORT
+@@ -720,7 +743,7 @@
  uc_err uc_reg_read2(uc_engine *uc, int regid, void *value, size_t *size)
  {
      UC_INIT(uc);
@@ -4836,7 +4845,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      restore_jit_state(uc);
      return err;
  }
-@@ -731,7 +754,7 @@ uc_err uc_reg_write2(uc_engine *uc, int regid, const void *value, size_t *size)
+@@ -731,7 +754,7 @@
      UC_INIT(uc);
      int setpc = 0;
      uc_err err =
@@ -4845,7 +4854,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      if (err) {
          restore_jit_state(uc);
          return err;
-@@ -739,6 +762,9 @@ uc_err uc_reg_write2(uc_engine *uc, int regid, const void *value, size_t *size)
+@@ -739,6 +762,9 @@
      if (setpc) {
          // force to quit execution and flush TB
          uc->quit_request = true;
@@ -4855,7 +4864,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
          break_translation_loop(uc);
      }
  
-@@ -780,6 +806,11 @@ static bool check_mem_area(uc_engine *uc, uint64_t address, size_t size)
+@@ -780,6 +806,11 @@
  uc_err uc_vmem_translate(uc_engine *uc, uint64_t address, uc_prot prot,
                                uint64_t *paddress)
  {
@@ -4867,7 +4876,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      UC_INIT(uc);
  
      if (!(UC_PROT_READ == prot || UC_PROT_WRITE == prot ||
-@@ -816,6 +847,9 @@ UNICORN_EXPORT
+@@ -816,6 +847,9 @@
  uc_err uc_vmem_read(uc_engine *uc, uint64_t address, uc_prot prot,
                             void *_bytes, size_t size)
  {
@@ -4877,7 +4886,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      size_t count = 0, len;
      uint8_t *bytes = _bytes;
      uint64_t align;
-@@ -862,6 +896,9 @@ UNICORN_EXPORT
+@@ -862,6 +896,9 @@
  uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
                             void *_bytes, size_t size)
  {
@@ -4887,7 +4896,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      size_t count = 0, len;
      uint8_t *bytes = _bytes;
      uint64_t align;
-@@ -912,6 +949,9 @@ uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
+@@ -912,6 +949,9 @@
  UNICORN_EXPORT
  uc_err uc_mem_read(uc_engine *uc, uint64_t address, void *_bytes, uint64_t size)
  {
@@ -4897,7 +4906,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      uint64_t count = 0, len;
      uint8_t *bytes = _bytes;
  
-@@ -952,6 +992,9 @@ UNICORN_EXPORT
+@@ -952,6 +992,9 @@
  uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
                      uint64_t size)
  {
@@ -4907,15 +4916,26 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      uint64_t count = 0, len;
      const uint8_t *bytes = _bytes;
  
-@@ -1077,6 +1120,7 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+@@ -1076,6 +1119,18 @@
+ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
                      uint64_t timeout, size_t count)
  {
++    bool analysis_pause = false;
++    uc_err error = uc_emu_start_internal(uc, begin, until, timeout, count,
++                                        &analysis_pause);
++    if (analysis_pause) {
++        runtime_threads_suspend(uc);
++    }
++    return error;
++}
++
++uc_err uc_emu_start_internal(uc_engine *uc, uint64_t begin, uint64_t until,
++                           uint64_t timeout, size_t count, bool *analysis_pause)
++{
      uc_err err;
-+    bool pause_windows_threads = false;
  
      // reset the counter
-     uc->emu_counter = 0;
-@@ -1110,6 +1154,10 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+@@ -1110,6 +1165,10 @@
  #endif
  #ifdef UNICORN_HAS_X86
      case UC_ARCH_X86:
@@ -4926,7 +4946,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
          switch (uc->mode) {
          default:
              break;
-@@ -1221,11 +1269,19 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+@@ -1221,11 +1280,19 @@
          uc->exits[uc->nested_level - 1] = until;
      }
  
@@ -4940,24 +4960,14 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
  
 -    uc->vm_start(uc);
 +    if (uc->win) {
-+        pause_windows_threads = runtime_execute(uc);
++        *analysis_pause = runtime_execute(uc);
 +    } else {
 +        uc->vm_start(uc);
 +    }
  
      uc->nested_level--;
  
-@@ -1250,6 +1306,9 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
-     // once we are done.
-     err = uc->invalid_error;
-     uc->invalid_error = 0;
-+    if (pause_windows_threads) {
-+        runtime_threads_suspend(uc);
-+    }
-     return err;
- }
- 
-@@ -1351,7 +1410,7 @@ static uc_err mem_map(uc_engine *uc, MemoryRegion *block)
+@@ -1351,7 +1418,7 @@
  }
  
  static uc_err mem_map_check(uc_engine *uc, uint64_t address, uint64_t size,
@@ -4966,7 +4976,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
  {
      if (size == 0) {
          // invalid memory mapping
-@@ -1390,6 +1449,9 @@ UNICORN_EXPORT
+@@ -1390,6 +1457,9 @@
  uc_err uc_mem_map(uc_engine *uc, uint64_t address, uint64_t size,
                    uint32_t perms)
  {
@@ -4976,7 +4986,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      uc_err res;
  
      UC_INIT(uc);
-@@ -1409,6 +1471,9 @@ UNICORN_EXPORT
+@@ -1409,6 +1479,9 @@
  uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
                        uint32_t perms, void *ptr)
  {
@@ -4986,7 +4996,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      uc_err res;
  
      UC_INIT(uc);
-@@ -1434,6 +1499,9 @@ uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
+@@ -1434,6 +1507,9 @@
                     uc_cb_mmio_read_t read_cb, void *user_data_read,
                     uc_cb_mmio_write_t write_cb, void *user_data_write)
  {
@@ -4996,7 +5006,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      uc_err res;
  
      UC_INIT(uc);
-@@ -1713,6 +1781,9 @@ UNICORN_EXPORT
+@@ -1713,6 +1789,9 @@
  uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
                        uint32_t perms)
  {
@@ -5006,7 +5016,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      MemoryRegion *mr;
      uint64_t addr = address;
      uint64_t pc;
-@@ -1835,6 +1906,9 @@ static uc_err uc_mem_unmap_snapshot(struct uc_struct *uc, uint64_t address,
+@@ -1835,6 +1914,9 @@
  UNICORN_EXPORT
  uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
  {
@@ -5016,7 +5026,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      MemoryRegion *mr;
      uint64_t addr;
      uint64_t count, len;
-@@ -2100,6 +2174,17 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+@@ -2100,6 +2182,17 @@
                           int64_t address)
  {
      struct uc_struct *uc = handle;
@@ -5034,7 +5044,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      struct list_item *cur;
      struct hook *hook;
      int hook_flags =
-@@ -2146,6 +2231,9 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+@@ -2146,6 +2239,9 @@
          }
  
          if (HOOK_BOUND_CHECK(hook, (uint64_t)address)) {
@@ -5044,7 +5054,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
              JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
                  uc, address, size, hook->user_data));
          }
-@@ -2162,11 +2250,17 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+@@ -2162,11 +2258,17 @@
              break;
          }
      }
@@ -5062,7 +5072,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      uint32_t i;
      uc_mem_region *r = NULL;
  
-@@ -2242,7 +2336,7 @@ uc_err uc_context_alloc(uc_engine *uc, uc_context **context)
+@@ -2242,7 +2344,7 @@
      if (*_context) {
          (*_context)->context_size = size - sizeof(uc_context);
          (*_context)->arch = uc->arch;
@@ -5071,7 +5081,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
          (*_context)->fv = NULL;
          restore_jit_state(uc);
          return UC_ERR_OK;
-@@ -2581,6 +2675,13 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
+@@ -2581,6 +2683,13 @@
      }
  
      if (uc->context_content & UC_CTL_CONTEXT_CPU) {
@@ -5085,7 +5095,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
          if (!uc->context_restore) {
              memcpy(uc->cpu->env_ptr, context->data, context->context_size);
              restore_jit_state(uc);
-@@ -2632,6 +2733,24 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+@@ -2632,6 +2741,24 @@
      va_start(args, control);
  
      switch (type) {
@@ -5110,7 +5120,7 @@ index 75b89a0176b4e89fdde43e3d26ce5af9a2b6adef..3c4b8a03d63d0af28882bad49b6925a9
      case UC_CTL_UC_MODE: {
          if (rw == UC_CTL_IO_READ) {
              int *pmode = va_arg(args, int *);
-@@ -2911,6 +3030,11 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+@@ -2911,6 +3038,11 @@
  
          if (rw == UC_CTL_IO_WRITE) {
              uc->tb_flush(uc);

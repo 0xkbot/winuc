@@ -1,4 +1,4 @@
-/* Thread-owned resources and actual public C execution calls. See docs/runtime/README.md. */
+/* Thread-owned resources and actual public C execution calls. See docs/design/runtime.md. */
 #include "runtime_int.h"
 #include "backend/memory/region.h"
 #include "backend/trace/trace.h"
@@ -84,7 +84,7 @@ static void reclaim_threads(void)
         ended = thread->next;
         if (thread->root != NULL) {
             uc_close(thread->root->uc);
-            RtlFreeUserStack(thread->host_stack.StackAllocationBase);
+            RtlFreeUserStack((void *)(uintptr_t)thread->host_allocation);
             if (thread->host_native_allocation != 0)
                 context_native_stack_free(thread->host_native_allocation);
         }

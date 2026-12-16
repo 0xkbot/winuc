@@ -1,9 +1,9 @@
-/* region：见 region.h 与 docs/region.md。
+/* region：见 region.h 与 docs/design/memory.md。
  * 当前表为按 base 升序、互不重叠的块数组；写者在 region_lock 下复制、拆分并合并相邻等价块、原子发布新表，
  * 锁外读者先登记借用再读取；旧表进入待回收链，写者在借用归零后于锁外释放。 */
 #include "region.h"
 #if defined(UC_WIN_NATIVE64)
-#include "backend/runtime/context_native.h"
+#include "backend/runtime/context/context_native.h"
 
 /* 当前表及私有堆只有 HOST 写者；这里仅排列相应真实 cdecl32 调用的实参。 */
 extern void region_add_host(gaddr_t p, uint64_t n, bool x) __asm__("region_add");

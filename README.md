@@ -4,9 +4,9 @@
 
 例如，你想单独运行某个 DLL 中的解密函数。这个函数除了计算，还会申请内存、查询系统信息或调用其它 Windows API。使用普通 [Unicorn Engine](https://github.com/unicorn-engine/unicorn) 时，这些系统调用需要由使用者补充处理。WinUc 将 Unicorn 与真实 Windows/Wine 环境连接起来：**样本指令由 Unicorn 仿真，普通 Windows API 由真实系统执行，返回样本代码后继续仿真。** 系统调用过程中回调样本函数时，也会交回 Unicorn 执行。
 
-你始终通过同一个 `Uc` 对象控制执行、读写寄存器和内存，并添加钩子（hooks）来观察执行过程。使用过 Unicorn 的读者可以继续使用熟悉的方法名，WinUc 会完成与 Windows 环境之间的适配。Windows/Wine 的 Windows Python 自动接入 Windows 后端；非 Windows 原生 Python 使用原始 UC，path/base 不触发装载。下文将被分析的程序或机器码称为“样本”。
+你始终通过同一个 `Uc` 对象控制执行、读写寄存器和内存，并添加钩子（hooks）来观察执行过程。使用过 Unicorn 的读者可以继续使用熟悉的方法名，WinUc 会完成与 Windows 环境之间的适配。Windows/Wine 的 Windows Python 创建 x86/x64 实例时自动接入 Windows 后端；非 Windows 原生 Python 使用原始 UC，path/base 不触发装载。下文将被分析的程序或机器码称为“样本”。
 
-[快速开始](#快速开始) · [使用边界](#使用边界) · [构建与文档](#构建与文档)
+[执行原理](#执行原理) · [快速开始](#快速开始) · [Python 接口](#python-接口) · [运行日志](#运行日志) · [使用边界](#使用边界) · [构建与文档](#构建与文档)
 
 ## 可以用它做什么
 
@@ -16,16 +16,7 @@
 - **暂停后修改和继续**：在关注的位置停止，读取或修改当前状态，再从当前指令地址（PC）继续同一次调用。
 - **执行原始机器码**：由脚本直接写入代码和数据，无需提供 EXE/DLL 文件。脚本可以让代码按函数方式返回，也可以指定停止地址或通过 hook 停止。
 
-[跨进程写入归档](docs/handlers/memory/write-archive.md#跨进程写入归档)由内置 handler 按已确认策略处理；其余脱壳策略、OEP 识别、导入恢复、内存 dump 与产物处理由仓库外的 Python 分析代码承担；WinUc 为这些流程提供底层执行能力。
-
-```mermaid
-flowchart LR
-    P[Python 准备参数和数据] --> U[Unicorn 仿真目标函数]
-    U -->|调用系统 API| W[真实 Windows / Wine]
-    W -->|返回样本代码或回调样本函数| U
-    U -->|停止或函数返回| R[Python 读取和修改状态]
-    R -->|继续执行| U
-```
+[跨进程写入归档](docs/handlers.md#跨进程写入归档)由内置 handler 按已确认策略处理；其余脱壳策略、OEP 识别、导入恢复、内存 dump 与产物处理由仓库外的 Python 分析代码承担；WinUc 为这些流程提供底层执行能力。
 
 ## 主要功能
 
@@ -41,6 +32,35 @@ flowchart LR
 | 内置分析策略 | 适配内存和线程控制 API，提供反调试、时间调整策略，并通过 WMI、DXGI 和传感器等接口返回相互一致的硬件信息 |
 | 运行日志 | 为每个线程记录 API 参数、返回值、样本装载，以及库对参数或行为的改写；后端自身失败时另写诊断文件 |
 
+## 执行原理
+
+WinUc 在承载 Python 的同一进程内装载样本。样本指针就是真实进程地址，Unicorn 与 Windows API 访问同一份内存；后端根据已登记的样本范围及其执行权限，决定当前位置由 Unicorn 仿真，还是进入原生执行。
+
+**样本调用 Windows API 时**，后端从当前 Unicorn CPU 取得现场，按实际 x86 或 x64 调用约定切换栈及必要的线程环境，再由当前真实线程执行系统函数。普通模块装载、对象操作、同步、调度和异常分派由 Windows/Wine 完成。内置 handler 在真实调用帧中处理反调试、时间、硬件画像等既定策略，并记录 API 参数及干预行为。
+
+**Windows 返回或回调样本时**，需要接管的样本页已被后端撤去真实执行权限，执行尝试产生 NX 异常。后端只按[既定归属条件](docs/design/runtime.md#nx-交接)接管这类异常，将实际 CPU 现场交回同一个 Unicorn 实例执行。回调完成后继续原 Windows 调用帧，API 返回后继续样本指令。
+
+```mermaid
+sequenceDiagram
+    participant P as Python 脚本
+    participant U as 同一 Uc / Unicorn
+    participant W as 真实 Windows / Wine
+    P->>U: 准备数据和参数，run / emu_start
+    U->>U: 仿真样本指令，触发用户 hooks
+    U->>W: 按实际 ABI 交接，执行 API 或内置 handler
+    opt 系统 API 回调样本
+        W->>U: 样本页 NX，转入回调仿真
+        U->>W: 回调返回，继续原系统调用
+    end
+    W->>U: 返回样本，导入实际现场并继续仿真
+    U-->>P: 函数返回或满足停止条件
+    P->>U: 读取、修改状态，从当前 PC 继续
+```
+
+分析停止时，当前 CPU、样本内存和仍在途的 Windows 调用帧会保留。脚本可读取和修改同一个 `Uc` 的状态，再以当前 PC 调用 `emu_start` 继续。CODE/MEM hooks 与指令计数只覆盖该实例仿真执行的部分；原生 API 中的指令和内存访问不触发这些 hooks。原生 API 阻塞时，停止请求要等控制权交回后端后才处理。
+
+完整交接时序见[架构与执行主线](docs/design/architecture.md#执行主线)。
+
 ## 快速开始
 
 ### 运行环境与安装
@@ -50,9 +70,9 @@ WinUc 的后端是 Windows DLL，运行时使用与目标同位数的 **Windows 
 | 平台 | Python 与目标 | WinUc 模式 |
 |---|---|---|
 | Windows 10+ x64 / Wine x64 | x64 Windows Python + x64 样本 | `UC_MODE_64` |
-| Windows WoW64 / Wine 11 新 WoW64 | x86 Windows `python-host.exe` + x86 样本 | `UC_MODE_32` |
+| Windows WoW64 / Wine 新 WoW64 | x86 Windows `python-host.exe` + x86 样本 | `UC_MODE_32` |
 
-x86 样本需要在 WoW64 环境中运行，并使用仓库脚本生成的 `python-host.exe`，操作见 [x86 Python 宿主](docs/guide/windows.md#x86-python-宿主)。在 Wine 上运行时，使用本项目构建的修补版 Wine 11.0；其中包含新 WoW64 所需的 CPU 状态恢复修复，准备方式见 [Wine 部署](docs/guide/wine.md)。
+x86 样本需要在 WoW64 环境中运行，并使用仓库脚本生成的 `python-host.exe`，操作见 [x86 Python 宿主](docs/guide.md#x86-python-宿主)。Wine 使用项目固定提交构建的修补版 12.0-rc2，具体提交、补丁和部署命令见 [Wine 部署](docs/guide.md#wine-构建与运行)。
 
 取得本项目构建的 x64 wheel 后，用 x64 Windows Python 安装。以下 PowerShell 示例约定 Python 在 `C:\Python-x64`，当前目录中已有对应 wheel：
 
@@ -62,7 +82,7 @@ x86 样本需要在 WoW64 环境中运行，并使用仓库脚本生成的 `pyth
 
 安装包名和 Python 导入名均为 `unicorn`，安装后使用 `from unicorn import Uc, UC_ARCH_X86`。wheel 中已经包含 Python 接口和对应位数的 DLL，无需另外配置它们的路径。从源码构建安装包的方法见[构建与文档](#构建与文档)。
 
-Linux/macOS 原生 Python 可使用同一套源码绑定和该平台的原始 UC 库，自动沿原始 UC 路径执行；path/base 不装载 PE。具体配置见 [非 Windows 原生 Python](docs/guide/python.md#非-windows-原生-python)。
+Linux/macOS 原生 Python 可使用同一套源码绑定和该平台的原始 UC 库，自动沿原始 UC 路径执行；path/base 不装载 PE。具体配置见 [非 Windows 原生 Python](docs/python.md#非-windows-原生-python)。
 
 ### 初始化信息 win_info
 
@@ -71,8 +91,8 @@ Linux/macOS 原生 Python 可使用同一套源码绑定和该平台的原始 UC
 | 字段 | 类型 | 含义与用法 |
 |---|---|---|
 | `image_base` | `int` | 样本映像的实际装载基址。目标函数的实际地址可用 `info.image_base + rva` 计算 |
-| `entry` | `int` | EXE/DLL 的 PE 入口实际地址。使用 CRT 的 DLL 通常在此完成 CRT 初始化，它不一定是源代码中 DllMain 函数的地址；没有入口时为 `0` |
-| `tls_callbacks` | `tuple[int, ...]` | 构造时读取的初始 TLS 回调函数实际地址，按 PE 数组顺序排列；没有回调时为 `()`。`run()` 默认执行初始 TLS，手动调用时须按回调原型准备参数 |
+| `entry` | `int` | PE 入口的实际 VA，或原始二进制的实际基址。使用 CRT 的 DLL 通常在 PE 入口完成 CRT 初始化，它不一定是源代码中 DllMain 的地址；PE 没有入口时为 `0` |
+| `tls_callbacks` | `tuple[int, ...]` | 构造时读取的初始 TLS 回调函数实际地址，按 PE 数组顺序排列；没有回调时为 `()`。`run(init=True)` 执行初始 TLS，手动调用时须按回调原型准备参数 |
 | `sp` | `int` | 后端为新的独立函数调用准备的初始栈指针。脚本准备新调用时，可将它写入 `RSP` / `ESP` |
 | `return_address` | `int` | 后端准备的返回边界地址。脚本将它放入函数调用帧，并作为 `emu_start` 的 `until`，即可在函数返回到此地址时停止 |
 
@@ -105,6 +125,7 @@ uc.reg_write(UC_X86_REG_RDX, 11)
 
 uc.emu_start(code_address, info.return_address)
 print(uc.reg_read(UC_X86_REG_RAX))
+uc.close()
 ```
 
 在上述 PowerShell 环境中运行：
@@ -123,20 +144,57 @@ from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_MODE_64
 
 mode = UC_MODE_64 if struct.calcsize("P") == 8 else UC_MODE_32
 uc = Uc(UC_ARCH_X86, mode, path="sample.exe")
-uc.run()                         # 默认：全部初始 TLS 回调，然后 PE 入口，运行至结束
-# uc.run(tls=False)              # 跳过 TLS
-# uc.run(entry=address)          # 指定实际入口 VA，仍默认执行 TLS
+uc.run()                         # 默认：先执行初始 TLS 和 DLL 初始化，再执行目标
+# uc.run(init=False)             # 跳过前置初始化，只调用 PE 入口
+# uc.run(entry=target_rva, init=False)  # 已初始化后，直接调用 image_base + target_rva
 ```
 
-同样的调用支持 DLL。构造只装载映像并准备环境；`run()` 自动完成初始 TLS、PE 入口和 DLL 启动 CONTEXT 续行。正常结束返回 `True`，通过 `emu_stop` 主动取消时返回 `False`。执行错误会抛出 `UcError`，Python hook 中的异常也会重新抛回脚本。EXE 调用 ExitProcess 会直接结束承载 Python 进程。
+同样的调用支持 DLL。构造只装载映像并准备环境；`run()` 默认执行初始 TLS 和 DLL 初始化，默认 DLL 入口不重复调用。`run()` 自动提供 DLL 启动 CONTEXT，并在入口成功返回后处理启动入口改写。正常完成返回 `True`，达到地址、超时或通过 `emu_stop` 停止时返回 `False`。执行错误会抛出 `UcError`，Python hook 中的异常也会重新抛回脚本。EXE 调用 ExitProcess 会直接结束承载 Python 进程。
 
-任意目标函数由脚本按调用约定准备参数，以 `uc.win_info.image_base + rva` 定位后使用 `emu_start` 执行。初始化、取消后继续、DLL 入口失败及启动参数的说明见 [Python 使用指南](docs/guide/python.md#示例tls-与-dll-初始化)；完整契约见 [runtime](docs/runtime/interfaces.md#定制接口)。
+任意目标函数可用 `run(entry=rva, args=...)` 调用；需要特殊调用约定时，由脚本准备寄存器和栈，以 `uc.win_info.image_base + rva` 定位后使用 `emu_start` 执行。初始化、DLL 启动参数、暂停继续及错误行为完整定义在 [run 接口](docs/python.md#run)。
+
+## Python 接口
+
+所有方法都作用于同一个 `Uc`。以下片段演示调用已知 DLL 函数：分析脚本需先取得 `target_rva`，并按函数原型分配 `buffer_address` 指向的缓冲区、确定 `length`。构造只装载样本，执行后可通过寄存器和内存读取结果：
+
+```python
+from unicorn import Uc, UC_ARCH_X86, UC_MODE_64
+
+uc = Uc(UC_ARCH_X86, UC_MODE_64, path="sample.dll")
+completed = uc.run(entry=target_rva, args=(buffer_address, length),
+                   init=True, timeout=5_000_000)
+```
+
+`run` 的完整签名为 `run(entry=None, args=None, *, init=True, until=None, timeout=None)`。默认先执行初始 TLS 和 DLL 初始化，再调用目标；省略 entry 时使用 EXE 入口或 raw 基址，DLL 只完成初始化。显式 init=False 跳过前置初始化。非零 entry 为 RVA，until 为 VA；args 传整数或指针参数，timeout 单位为微秒。完成返回 True，地址、超时或主动停止返回 False；目标函数返回值从寄存器或内存读取。
+
+| 接口 | 用途 |
+|---|---|
+| `Uc(arch, mode, cpu=None, *, path=None, base=0)` | 创建实例，可装载 EXE/DLL 或 raw；构造不执行样本 |
+| `win_info` | 取得实际基址、入口、初始 TLS 地址、初始 SP 和返回边界 |
+| `run(...)` | 自动准备整数/指针参数与函数调用帧，按需完成前置初始化 |
+| `emu_start(begin, until, timeout=0, count=0)` / `emu_stop()` | 手动执行和停止；begin/until 为 VA，count 只统计仿真指令 |
+| `mem_map` / `mem_read` / `mem_write` / `mem_protect` / `mem_unmap` / `mem_regions` | 分配、读写、改权、撤销提交及枚举受管内存 |
+| `reg_read` / `reg_write` 及 batch 版本 | 读取或修改当前 CPU 寄存器 |
+| `context_save` / `context_update` / `context_restore` | 保存、更新和恢复 CPU 状态 |
+| `hook_add` / `hook_del` | 观察仿真指令和内存访问，在 hook 内读写状态或停止 |
+| `ctl_remove_cache` / `ctl_flush_tb` | 清除指令翻译缓存 |
+| `close()` | 显式关闭实例，成功后释放实例资源 |
+
+每次 run 都准备新的调用帧。对于已暂停的实例，继续同一次调用时保留当前栈与寄存器，以当前 PC 使用 emu_start：
+
+```python
+from unicorn.x86_const import UC_X86_REG_RIP  # x86 使用 UC_X86_REG_EIP
+
+uc.emu_start(uc.reg_read(UC_X86_REG_RIP), uc.win_info.return_address)
+```
+
+完整参数、默认行为、错误与生命周期，以及 hooks 和暂停修改示例，集中在 [Python 接口与示例](docs/python.md)。
 
 ## 运行日志
 
 首次初始化时，后端在进程工作目录下建立 `trace`，每线程写入 `<pid>-<tid>.log`，后端自身失败写入 `runtime-fault.log`。默认记录 API 参数、结果和干预行为；启动 Python 前设置 `UNICORN_WIN_LOG_CALLS=0` 可关闭参数与结果日志。
 
-日志格式、保存方式和跨进程写入归档见 [阅读日志](docs/guide/logs.md)。
+日志格式、保存方式和跨进程写入归档见 [阅读日志](docs/guide.md#日志与跨进程写入归档)。
 
 ## 使用边界
 
@@ -145,10 +203,10 @@ uc.run()                         # 默认：全部初始 TLS 回调，然后 PE 
 - **停止后继续当前调用**：继续同一次函数调用时，保留停止时的寄存器和栈，并将当前指令地址作为下一次执行的起点。`win_info` 保存的是创建对象时的初始化结果，不会随执行过程更新。
 - **hooks 和指令计数的范围**：CODE/MEM hooks 观察 Unicorn 仿真执行的指令和内存访问，`count` 也只统计仿真指令。`timeout` 以微秒为单位；如果 Windows API 正在阻塞，后端会在该调用交回控制权后处理停止请求。
 - **CPU context 的恢复范围**：`context_restore` 只恢复 CPU 状态，不会恢复真实内存、Windows 对象或正在进行的 Windows 调用。`mem_unmap` 撤销页面提交，但地址空间仍保留到实例释放；`mem_regions` 只列出后端登记管理的样本内存范围。
-- **实例和资源的释放**：停止执行会保留 `Uc` 实例。使用 `uc.close()` 显式释放实例。若仍有未返回的原生调用且承载线程仍在运行，须在原线程关闭成功后再丢弃最后一个引用。关闭失败时 Python 抛出 `UcError`，实例仍保留。详见[实例关闭](docs/runtime/execution.md#实例关闭)。
-- **运行环境**：项目部署在隔离的 Wine 环境中，每个独立样本任务使用独立 Python 进程。结束任务或重新运行样本时，关闭该隔离环境中的全部 Wine 进程，命令见 [Wine 部署](docs/guide/wine.md#启动-windows-python)。
+- **实例和资源的释放**：停止执行会保留 `Uc` 实例。使用 `uc.close()` 显式释放实例。若仍有未返回的原生调用且承载线程仍在运行，须在原线程关闭成功后再丢弃最后一个引用。关闭失败时 Python 抛出 `UcError`，实例仍保留。详见[实例关闭](docs/design/runtime.md#实例关闭)。
+- **运行环境**：项目部署在隔离的 Wine 环境中，每个独立样本任务使用独立 Python 进程。结束任务或重新运行样本时，关闭该隔离环境中的全部 Wine 进程，命令见 [Wine 部署](docs/guide.md#启动-windows-python)。
 
-仿真异常和 Windows 进程终止的返回边界见 [Python 使用指南](docs/guide/python.md#真实地址内存枚举与异常边界)。
+仿真异常和 Windows 进程终止的返回边界见 [Python 使用指南](docs/python.md#错误与实例关闭)。
 
 ## 构建与文档
 
@@ -156,8 +214,9 @@ Unicorn 固定为 **2.1.4**，本项目分发版本为 **2.1.4+winuc.2**。源�
 
 | 文档 | 内容 |
 |---|---|
-| [使用指南](docs/guide/README.md) | 构建打包、Windows/Wine 安装、Docker 部署、Python 示例和日志 |
-| [架构与模块设计](docs/README.md) | 项目定位、执行主线、状态所有者和模块导航 |
-| [公开接口](docs/runtime/interfaces.md#定制接口) | Uc 构造、完整运行、停止与继续执行 |
-| [handler 索引](docs/README.md#handler-索引) | 内存、线程、反调试、时间及一致硬件画像 |
+| [文档入口](docs/README.md) | 使用、接口、内部设计与 Windows 参考资料的统一目录 |
+| [Python 接口与示例](docs/python.md) | 完整调用契约、状态操作、hooks、停止继续和关闭 |
+| [构建 DLL 与 wheel](docs/guide.md#构建-dll-与-python-wheel) | 从源码编译和打包 |
+| [安装与运行](docs/guide.md#运行环境) | Windows/Wine 环境与启动命令 |
+| [架构与执行主线](docs/design/architecture.md) | 工作原理、职责边界和状态所有者 |
 | [协作规范](AGENTS.md) | 开发与文档维护要求 |

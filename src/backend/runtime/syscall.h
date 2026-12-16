@@ -1,8 +1,8 @@
-/* syscall：服务号表、门帧与 ABI 适配。契约见 docs/syscall.md。门种类枚举归 runtime.h，门返回桩归 context_x64.asm / context_x86.asm。 */
+/* syscall：服务号表、门帧与 ABI 适配。契约见 docs/design/syscall.md。门种类枚举归 runtime.h，门返回桩归 context_x64.asm / context_x86.asm。 */
 #ifndef UC_WIN_SYSCALL_H
 #define UC_WIN_SYSCALL_H
 
-#include "backend/common.h"
+#include "backend/common/common.h"
 /* Unicorn 公开头的 platform.h 定义未使用的 static 函数；只对第三方头屏蔽该告警。 */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"

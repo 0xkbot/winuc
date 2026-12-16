@@ -1,8 +1,8 @@
-/* region：guest 归属、执行权限与执行缓存版本。契约见 docs/region.md。 */
+/* region：guest 归属、执行权限与执行缓存版本。契约见 docs/design/memory.md。 */
 #ifndef UC_WIN_REGION_H
 #define UC_WIN_REGION_H
 
-#include "backend/common.h"
+#include "backend/common/common.h"
 
 /* region 写拓扑叶锁；分析挂起期间短暂持有以排除在途写者，不跨公开返回。 */
 extern SRWLOCK region_lock;

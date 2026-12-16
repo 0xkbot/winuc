@@ -1,0 +1,69 @@
+diff --git a/dlls/kernelbase/registry.c b/dlls/kernelbase/registry.c
+--- a/dlls/kernelbase/registry.c
++++ b/dlls/kernelbase/registry.c
+@@ -1902,6 +1902,7 @@
+                           LPDWORD pcbData )
+ {
+     DWORD dwType, cbData = (pvData && pcbData) ? *pcbData : 0;
++    DWORD original_size = cbData;
+     PVOID pvBuf = NULL;
+     LONG ret;
+ 
+@@ -1927,7 +1928,7 @@
+             samDesired |= (dwFlags & RRF_SUBKEY_WOW6432KEY) ? KEY_WOW64_32KEY : KEY_WOW64_64KEY;
+ 
+         ret = RegOpenKeyExW(hKey, pszSubKey, 0, samDesired, &hKey);
+-        if (ret != ERROR_SUCCESS) return ret;
++        if (ret != ERROR_SUCCESS) goto done;
+     }
+ 
+     ret = RegQueryValueExW(hKey, pszValue, NULL, &dwType, pvData, &cbData);
+@@ -1997,11 +1998,12 @@
+ 
+     apply_restrictions(dwFlags, dwType, cbData, &ret);
+ 
+-    if (pvData && ret != ERROR_SUCCESS && (dwFlags & RRF_ZEROONFAILURE))
+-        ZeroMemory(pvData, *pcbData);
+-
+     if (pdwType) *pdwType = dwType;
+     if (pcbData) *pcbData = cbData;
++
++done:
++    if (pvData && ret != ERROR_SUCCESS && (dwFlags & RRF_ZEROONFAILURE))
++        ZeroMemory(pvData, original_size);
+ 
+     return ret;
+ }
+@@ -2017,6 +2019,7 @@
+                              LPDWORD pcbData )
+ {
+     DWORD dwType, cbData = (pvData && pcbData) ? *pcbData : 0;
++    DWORD original_size = cbData;
+     PVOID pvBuf = NULL;
+     LONG ret;
+ 
+@@ -2042,7 +2045,7 @@
+             samDesired |= (dwFlags & RRF_SUBKEY_WOW6432KEY) ? KEY_WOW64_32KEY : KEY_WOW64_64KEY;
+ 
+         ret = RegOpenKeyExA(hKey, pszSubKey, 0, samDesired, &hKey);
+-        if (ret != ERROR_SUCCESS) return ret;
++        if (ret != ERROR_SUCCESS) goto done;
+     }
+ 
+     ret = RegQueryValueExA(hKey, pszValue, NULL, &dwType, pvData, &cbData);
+@@ -2112,11 +2115,12 @@
+ 
+     apply_restrictions(dwFlags, dwType, cbData, &ret);
+ 
+-    if (pvData && ret != ERROR_SUCCESS && (dwFlags & RRF_ZEROONFAILURE))
+-        ZeroMemory(pvData, *pcbData);
+-
+     if (pdwType) *pdwType = dwType;
+     if (pcbData) *pcbData = cbData;
++
++done:
++    if (pvData && ret != ERROR_SUCCESS && (dwFlags & RRF_ZEROONFAILURE))
++        ZeroMemory(pvData, original_size);
+ 
+     return ret;
+ }

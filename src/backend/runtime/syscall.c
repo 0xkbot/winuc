@@ -1,4 +1,4 @@
-/* syscall：两种真实 ntdll 的服务表与实际 guest ABI 门帧。见 docs/syscall.md。 */
+/* syscall：两种真实 ntdll 的服务表与实际 guest ABI 门帧。见 docs/design/syscall.md。 */
 #include "syscall.h"
 #include "backend/dispatch/api.h"
 

@@ -1,11 +1,11 @@
-/* trace：每线程同步 UTF-8 文本日志、SDK 生成签名与最小故障通道。契约见 docs/trace/README.md。 */
+/* trace：每线程同步 UTF-8 文本日志、SDK 生成签名与最小故障通道。契约见 docs/design/trace.md。 */
 #ifndef UC_WIN_TRACE_H
 #define UC_WIN_TRACE_H
 
-#include "backend/common.h"
+#include "backend/common/common.h"
 #include <stdarg.h>
 
-/* ---- SDK 生成签名与内容布局（docs/trace/signatures.md#签名与内容类型）；生成表进程期只读 ---- */
+/* ---- SDK 生成签名与内容布局（docs/design/trace.md#签名结构与查找接口）；生成表进程期只读 ---- */
 typedef enum api_value_kind {
     API_VALUE_UNKNOWN,
     API_VALUE_SIGNED,

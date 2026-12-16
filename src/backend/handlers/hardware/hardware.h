@@ -1,4 +1,4 @@
-/* hardware：唯一硬件画像与专项生成（docs/handlers/hardware/README.md）。
+/* hardware：唯一硬件画像与专项生成（docs/handlers.md#硬件画像与处理器）。
  * hardware_cpuid 的声明在 runtime.h（调用方为只含 runtime.h 的集成补丁）；WMI / DXGI 方法 HOOK 归 wbem.h、dxgi.h。 */
 #ifndef UC_WIN_HARDWARE_H
 #define UC_WIN_HARDWARE_H

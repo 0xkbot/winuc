@@ -3,7 +3,7 @@
 #define UC_WIN_HARDWARE_TEXT_INT_H
 #include "hardware.h"
 #if defined(UC_WIN_NATIVE64)
-#include "backend/runtime/context_native.h"
+#include "backend/runtime/context/context_native.h"
 #endif
 
 static inline void hardware_bytes_copy(void *destination, const void *source, size_t size)

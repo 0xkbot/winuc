@@ -1,4 +1,4 @@
-/* hardware：唯一硬件画像、专项数据生成与 CPUID 合成（docs/handlers/hardware/README.md）。
+/* hardware：唯一硬件画像、专项数据生成与 CPUID 合成（docs/handlers.md#硬件画像与处理器）。
  * WMI / DXGI 方法与传感器在 wbem.c、dxgi.c，绑定分别在 wbem_binding.c、dxgi_binding.c。 */
 #include "hardware.h"
 #include "hardware_int.h"
@@ -93,7 +93,7 @@ static unsigned id_bits(unsigned count)
     return bits;
 }
 
-/* x2APIC 编号的 SMT 位宽与 Core 层位移（docs/handlers/hardware/processor.md#cpuid）。 */
+/* x2APIC 编号的 SMT 位宽与 Core 层位移（docs/handlers.md#cpuid）。 */
 static unsigned smt_bits(void)
 {
     unsigned p = g_hardware_profile.performance_threads, e = g_hardware_profile.efficiency_threads;
@@ -122,7 +122,7 @@ char *hardware_utf8(const wchar_t *text)
     return out;
 }
 
-/* ---------------------------------------------------------------- CPUID（docs/handlers/hardware/processor.md#cpuid） */
+/* ---------------------------------------------------------------- CPUID（docs/handlers.md#cpuid） */
 
 /* 叶 4：当前逻辑处理器（P 核 0）可见的第 sub 个缓存（P 核各级，随后封装 L3）。 */
 static void cpuid_cache(unsigned sub, unsigned out[4])

@@ -1,4 +1,4 @@
-/* dxgi：DXGI 适配器描述的画像改写（docs/handlers/hardware/outputs.md#dxgi-描述）。
+/* dxgi：DXGI 适配器描述的画像改写（docs/handlers.md#dxgi-描述）。
  * 方法数组与主动初始化归 dxgi_binding.c。 */
 #ifndef UC_WIN_DXGI_H
 #define UC_WIN_DXGI_H

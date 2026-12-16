@@ -17,9 +17,9 @@ set(UC_WIN_C_FLAGS
   /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE)
 
 set(UC_WIN_BACKEND_SOURCES
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common_access.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common_fault.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/common.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/common_access.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/common_fault.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/trace/trace.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/region.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/region_read.c
@@ -28,7 +28,7 @@ set(UC_WIN_BACKEND_SOURCES
 add_library(ucwin_backend OBJECT ${UC_WIN_BACKEND_SOURCES})
 target_compile_options(ucwin_backend PRIVATE ${UC_WIN_C_FLAGS})
 # 保留实际 C 拷贝调用，让 x64 / WoW64 的实际访存异常沿 Windows 调用帧进入局部 SEH。
-set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common_access.c APPEND PROPERTY
+set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/common_access.c APPEND PROPERTY
   COMPILE_OPTIONS /clang:-fno-builtin-memcpy)
 target_include_directories(ucwin_backend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
@@ -42,7 +42,7 @@ set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
 add_link_options(/INCREMENTAL:NO)
 add_subdirectory(src/third_party/unicorn)
 # 后端直接编入 Unicorn：动态库 unicorn 与静态库 unicorn_static 都含 uc.c，二者同样加入后端。
-# 日志签名表（docs/trace/signatures.md#签名生成器）：构建期以所选 LLVM 的 libclang 按目标位数生成，不入库。
+# 日志签名表（docs/design/trace.md#签名生成器）：构建期以所选 LLVM 的 libclang 按目标位数生成，不入库。
 # 生成规则所在目录与使用它的 Unicorn 目标不同：经 sigdb_generate 目标排序，并在 Unicorn 目录标记为生成文件。
 file(GLOB UC_WIN_SIGDB_GROUPS CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb/*.c
@@ -65,59 +65,62 @@ set_source_files_properties(${UC_WIN_SIGDB} DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR
 
 set(UC_WIN_RUNTIME_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/execute.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/memory.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/access.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/thread.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_carrier.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_state.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_veh.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_unwind.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/env_atomic.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_probe.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_carrier.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_state.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_stack.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_veh.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_unwind.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/atomic.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_probe.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/exception.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/trace/trace_log.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/dispatch/api.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/dispatch/api_exports.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/dispatch/call.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/dispatch/call_log.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/syscall.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/memory_hook.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/memory_archive.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/thread.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/thread/thread.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/loader/image.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/process.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/registry.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/device.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/volume.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/system.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/display.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/ui.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/crypto.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/wbem_binding.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/process/process.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/registry/registry.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/device/device.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/volume/volume.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/system/system.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/display/display.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/ui/ui.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/crypto/crypto.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/wbem/wbem_binding.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/dxgi_binding.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/hardware_query.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/hardware_io.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/hardware_identity.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/hardware.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/hardware_topology.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/wbem_query.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/wbem_text.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/wbem_view.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/wbem_enum.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/wbem.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/wbem/wbem_query.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/wbem/wbem_text.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/wbem/wbem_view.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/wbem/wbem_enum.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/wbem/wbem.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/dxgi.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/time.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/time/time.c
   ${UC_WIN_SIGDB})
 # 源文件属性按目录生效：后端源由 Unicorn 子目录的目标编译，属性须设在该目录。
 set_source_files_properties(${UC_WIN_RUNTIME_SOURCES} DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn
   PROPERTIES COMPILE_OPTIONS "${UC_WIN_C_FLAGS};-Wno-unused-command-line-argument") # Unicorn 目标自带 /std:c11，由 gnu11 覆盖
-set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/execute.c
+set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/memory.c
   DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn
   APPEND PROPERTY COMPILE_OPTIONS /clang:-fno-builtin-memcmp)
-set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/thread.c
+set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/thread/thread.c
   DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn
   APPEND PROPERTY COMPILE_OPTIONS /clang:-fno-builtin-memcpy)
 if(UC_WIN_ARCH STREQUAL "x64")
-  list(APPEND UC_WIN_RUNTIME_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_x64.asm)
+  list(APPEND UC_WIN_RUNTIME_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_x64.asm)
 else()
   # AMD64 code shares the PE32 image. Keep the compiler's native unwind data;
   # the runtime registers the .hgpda$M range with native RtlAddFunctionTable.
@@ -125,23 +128,24 @@ else()
     HINTS "$ENV{VCToolsInstallDir}/bin/Hostx64/x64" REQUIRED)
   # 同一份业务源码分别生成 HOST 与嵌入 AMD64 机器码；全局状态只由 HOST 定义。
   set(UC_WIN_NATIVE64_SHARED_C
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common_access.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common_fault.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_state.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_veh.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_unwind.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/common_access.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/common_fault.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_state.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_stack.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_veh.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_unwind.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/region_read.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/region.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/memory.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/memory_hook.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/memory_archive.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/process.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/system.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/time.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/thread.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/registry.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/device.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/volume.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/process/process.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/system/system.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/time/time.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/thread/thread.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/registry/registry.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/device/device.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/volume/volume.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/dispatch/call_log.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/trace/trace_log.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/hardware_query.c
@@ -149,14 +153,14 @@ else()
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/hardware_identity.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/hardware_topology.c)
   set(UC_WIN_NATIVE64_C
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_wow64.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_wow64.c
     ${UC_WIN_NATIVE64_SHARED_C})
   # 自定义原生编译同样依赖其实际后端声明；新模块内部头由同一规则接入。
   file(GLOB_RECURSE UC_WIN_ABI_HEADERS CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/*.h)
-  set(UC_WIN_NATIVE64_ASM ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_native_x64.asm
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_native_call_x64.asm
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_native_probe_x64.asm)
+  set(UC_WIN_NATIVE64_ASM ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_native_x64.asm
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_native_call_x64.asm
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_native_probe_x64.asm)
   set(UC_WIN_NATIVE64_OBJECTS)
   foreach(native_source IN LISTS UC_WIN_NATIVE64_C UC_WIN_NATIVE64_ASM)
     get_filename_component(native_name ${native_source} NAME_WE)
@@ -195,18 +199,18 @@ else()
   set_source_files_properties(${UC_WIN_NATIVE64_OBJECTS}
     DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn
     PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
-  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_x86.asm
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common_native_x86.asm
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_x86.asm
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/common_native_x86.asm
     DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn PROPERTIES COMPILE_OPTIONS "/safeseh")
-  list(APPEND UC_WIN_RUNTIME_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context_x86.asm
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common_native_x86.asm
+  list(APPEND UC_WIN_RUNTIME_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_x86.asm
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/common_native_x86.asm
     ${UC_WIN_NATIVE64_OBJECTS})
 endif()
 target_include_directories(ucwin_backend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/include)
 foreach(uc_target unicorn unicorn_static)
   target_sources(${uc_target} PRIVATE ${UC_WIN_RUNTIME_SOURCES})
   target_include_directories(${uc_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  # COM / DXGI 主动初始化及 GUID；oleaut32 在 WMI 创建后使用（docs/handlers/hardware/README.md#专项方法绑定）。
+  # COM / DXGI 主动初始化及 GUID；oleaut32 在 WMI 创建后使用（docs/handlers.md#专项方法绑定）。
   # UI 的窗口确认消息使用 user32；comctl32 原入口由实际导出绑定借用。
   target_link_libraries(${uc_target} PRIVATE ucwin_backend ntdll synchronization wbemuuid dxgi dxguid uuid ole32 oleaut32 advapi32 user32)
   add_dependencies(${uc_target} sigdb_generate)

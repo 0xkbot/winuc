@@ -1,4 +1,4 @@
-﻿# 签名生成器（docs/trace/signatures.md#签名生成器）：以指定的 libclang 分组解析 SDK 入口，
+﻿# 签名生成器（docs/design/trace.md#签名生成器）：以指定的 libclang 分组解析 SDK 入口，
 # 输出目标位数的签名表源文件。由 CMake 在 MSVC 构建环境中调用（include 路径取 INCLUDE）。
 # 用法：powershell -File scripts/gen-sigdb.ps1 -Arch x64|x86 -Libclang <libclang.dll> -Groups <分组目录> -Out <sigdb_x64.c>
 param(
@@ -101,7 +101,7 @@ public static class SigdbGenerator
 
     class Node { public string kind; public long size; public int element = -1; public long count; public int fields = -1; }
     class Field { public string name; public int type; public long bitOffset, bitSize; }
-    class Signature { public string name; public int[] args, extents; public int ret; public int[] locations; public int resultLocation; }
+    class Signature { public int[] args, extents; public int ret; public int[] locations; public int resultLocation; }
 
     static List<Node> nodes = new List<Node>();
     static Dictionary<string, int> nodeKeys = new Dictionary<string, int>();
@@ -351,30 +351,35 @@ public static class SigdbGenerator
         if (path.StartsWith(resourceDir, StringComparison.OrdinalIgnoreCase))
             return; // clang 自带头文件（intrinsic 等）
         string name = Str(clang_getCursorSpelling(cursor));
-        SignatureOf(name, clang_getCursorType(cursor), false, cursor);
         string mangled = Str(clang_Cursor_getMangling(cursor));
-        Signature signature;
-        if (mangled != "" && !signatures.ContainsKey(mangled) && signatures.TryGetValue(name, out signature))
+        // Both fixed targets use MSVC linkage: C++ identities start with '?'.
+        // Bare C export names remain available alongside their own decoration.
+        bool cpp = mangled.StartsWith("?", StringComparison.Ordinal);
+        string key = cpp ? mangled : name;
+        if (signatures.ContainsKey(key))
+            return;
+        Signature signature = BuildSignature(clang_getCursorType(cursor), false, cursor);
+        if (signature == null)
+            return;
+        signatures.Add(key, signature);
+        if (!cpp && mangled != "" && !signatures.ContainsKey(mangled))
             signatures.Add(mangled, signature);
     }
 
-    static void SignatureOf(string name, CXType t, bool objectMethod, CXCursor declaration)
+    static Signature BuildSignature(CXType t, bool objectMethod, CXCursor declaration)
     {
-        if (signatures.ContainsKey(name))
-            return;
         while (t.kind == T_ATTRIBUTED)
             t = clang_Type_getModifiedType(t);
         if (t.kind != T_FUNCPROTO || clang_isFunctionTypeVariadic(t) != 0)
-            return;
+            return null;
         CXType result = clang_getResultType(t);
         int count = clang_getNumArgTypes(t);
         if (objectMethod) {
-            if (Aggregate(result)) return;
-            for (uint i = 0; i < count; i++) if (Aggregate(clang_getArgType(t, i))) return;
+            if (Aggregate(result)) return null;
+            for (uint i = 0; i < count; i++) if (Aggregate(clang_getArgType(t, i))) return null;
         }
         Signature s = new Signature();
-        if (!Plan(t, s)) return;
-        s.name = name;
+        if (!Plan(t, s)) return null;
         s.args = new int[count];
         for (uint i = 0; i < count; i++) {
             if (objectMethod && i == 0) {
@@ -385,7 +390,7 @@ public static class SigdbGenerator
         }
         ParameterAnnotations(declaration, s);
         s.ret = clang_getCanonicalType(result).kind == T_VOID ? -1 : Classify(result);
-        signatures[name] = s;
+        return s;
     }
 
     static void Interface(CXCursor cursor)
@@ -398,8 +403,12 @@ public static class SigdbGenerator
             CXType t = clang_getCursorType(field);
             while (t.kind == T_ATTRIBUTED)
                 t = clang_Type_getModifiedType(t);
-            if (t.kind == T_POINTER)
-                SignatureOf(name + "::" + Str(clang_getCursorSpelling(field)), clang_getPointeeType(t), true, field);
+            string key = name + "::" + Str(clang_getCursorSpelling(field));
+            if (t.kind == T_POINTER && !signatures.ContainsKey(key)) {
+                Signature signature = BuildSignature(clang_getPointeeType(t), true, field);
+                if (signature != null)
+                    signatures.Add(key, signature);
+            }
             return 1;
         };
         clang_Type_visitFields(clang_getCursorType(cursor), visitor, IntPtr.Zero);
@@ -663,7 +672,7 @@ public static class SigdbGenerator
         List<string> names = new List<string>(signatures.Keys);
         names.Sort(string.CompareOrdinal);
         StringBuilder b = new StringBuilder();
-        b.Append("/* 生成文件：scripts/gen-sigdb.ps1（" + target + "），不入库。契约见 docs/trace/signatures.md#签名生成器。 */\n");
+        b.Append("/* 生成文件：scripts/gen-sigdb.ps1（" + target + "），不入库。契约见 docs/design/trace.md#签名生成器。 */\n");
         b.Append("#include \"backend/trace/trace.h\"\n\n");
         b.Append("static const api_value_field_t sigdb_fields[" + Math.Max(fields.Count, 1) + "];\n");
         b.Append("static const api_value_type_t sigdb_types[" + nodes.Count + "] = {\n");

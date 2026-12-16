@@ -1,9 +1,9 @@
 /* memory：保护转换、NX 结果消费与脚本 reservation 归属。
- * 契约见 memory.h、docs/region.md 与 docs/handlers/memory/README.md；同原型 HOOK 在 memory_hook.c。 */
+ * 契约见 memory.h、docs/design/memory.md 与 docs/handlers.md#内存-api-与写入归档；同原型 HOOK 在 memory_hook.c。 */
 #include "memory.h"
 #include "region.h"
 #if defined(UC_WIN_NATIVE64)
-#include "backend/runtime/context_native.h"
+#include "backend/runtime/context/context_native.h"
 #endif
 
 enum { BASE_MASK = 0xFF };

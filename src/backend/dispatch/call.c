@@ -1,4 +1,4 @@
-/* 调用准备与格式化日志。只修改交接输入；现场安装归context。见docs/dispatch.md。 */
+/* 调用准备与格式化日志。只修改交接输入；现场安装归context。见docs/design/dispatch.md。 */
 #include "call.h"
 #include "call_int.h"
 #include "api.h"
@@ -607,7 +607,7 @@ static void format_value(text_t *o, value_source_t source, const api_value_type_
     }
 }
 
-/* ---------------------------------------------------------------- 参数与返回值取值（docs/trace/format.md#调用时记录） */
+/* ---------------------------------------------------------------- 参数与返回值取值（docs/design/trace.md#调用时记录） */
 
 /* ---------------------------------------------------------------- 参数行与待返回记录 */
 

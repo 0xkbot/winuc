@@ -1,11 +1,11 @@
-/* api 模块内部声明：只由 api.c（导出解析、内置导出绑定、直接匹配与 DLL 通知）包含。
- * 契约见 docs/api.md。 */
+/* api 模块内部声明：api.c 消费索引与登记，api_exports.c 定义内置绑定。
+ * 契约见 docs/design/api.md。 */
 #ifndef UC_WIN_API_INT_H
 #define UC_WIN_API_INT_H
 
 #include "api.h"
 
-/* ---------------------------------------------------------------- 内置导出绑定（docs/api.md#内置登记） */
+/* ---------------------------------------------------------------- 内置导出绑定（docs/design/api.md#内置登记） */
 
 typedef enum api_export_index {
     API_KERNEL32_VIRTUAL_ALLOC,
@@ -205,12 +205,16 @@ typedef enum api_export_index {
     API_EXPORT_COUNT,
 } api_export_index_t;
 
-/* 后端登记的全部内置导出 HOOK；api.c 定义，以 api_export_index_t 为下标静态初始化。module / binding.name /
+/* 后端登记的全部内置导出 HOOK；api_exports.c 定义，以 api_export_index_t 为下标静态初始化。module / binding.name /
  * binding.hook 只读，binding.signature 初始化时关联，binding.target 由模块登记与卸载通知发布。薄包装按下标借用 &api_exports[i].binding。 */
 typedef struct api_export {
     const char *module;       /* 静态模块名（小写，含扩展名） */
     api_binding_t binding;
 } api_export_t;
 
+/* 模块内唯一数组；初始化填写固定入口与签名，api.c 发布/清除 target。 */
+extern api_export_t api_exports[API_EXPORT_COUNT];
+/* 初始化期、无锁/VEH、guest 前调用；不登记模块，不改变原初始化顺序。 */
+void api_exports_init(void);
 
 #endif

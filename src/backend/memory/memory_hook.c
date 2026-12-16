@@ -1,5 +1,5 @@
 /* memory：内存 API 的唯一策略与同原型入口，按两种 ABI 共源编译。
- * 真实 NT 参数、返回及 NX 处理留在当前调用帧，元数据写入归唯一 HOST 所有者。见 docs/handlers/memory/README.md。 */
+ * 真实 NT 参数、返回及 NX 处理留在当前调用帧，元数据写入归唯一 HOST 所有者。见 docs/handlers.md#内存-api-与写入归档。 */
 #include "memory.h"
 #include "region.h"
 #include "backend/trace/trace.h"
@@ -41,7 +41,7 @@ static gaddr_t block_end(const region_info_t *r, gaddr_t end)
     return e < end ? e : end;
 }
 
-/* 系统回写的 Nt 范围（docs/handlers/memory/README.md#本进程判定与内部调用）。 */
+/* 系统回写的 Nt 范围（docs/handlers.md#本进程判定与内部调用）。 */
 static void nt_range(PVOID *address, PSIZE_T size, gaddr_t *base, uint64_t *n)
 {
     PVOID b = NULL;
@@ -52,7 +52,7 @@ static void nt_range(PVOID *address, PSIZE_T size, gaddr_t *base, uint64_t *n)
     *n = s;
 }
 
-/* ---------------------------------------------------------------- 分配（docs/handlers/memory/allocation-mapping.md#分配） */
+/* ---------------------------------------------------------------- 分配（docs/handlers.md#分配） */
 
 /* 原调用成功后：需要时撤 X，并登记 region。返回是否撤 X（调用方据此打印干预行）。 */
 static bool alloc_commit(DWORD type, DWORD protect, gaddr_t base, uint64_t n)
@@ -178,7 +178,7 @@ NTSTATUS memory_nt_allocate_virtual_memory_ex(const api_binding_t *b, HANDLE pro
     return nt_alloc_done(b, address, size, type, protect, status);
 }
 
-/* ---------------------------------------------------------------- 改权（docs/handlers/memory/protection-query.md#改权） */
+/* ---------------------------------------------------------------- 改权（docs/handlers.md#改权） */
 
 /* 调用前首页状态：region 内非 host_x 块时需修正旧保护。 */
 typedef struct protect_first {
@@ -258,7 +258,7 @@ NTSTATUS memory_nt_protect_virtual_memory(const api_binding_t *b, HANDLE process
 {
     if (!is_self(process))
         return API_ORIGINAL(b, nt_protect_t)(process, address, size, protect, previous);
-    /* 输入观察（docs/handlers/memory/README.md#handler-处理）：未取得时首页不修正，原调用按 Windows 处理该指针。 */
+    /* 输入观察（docs/handlers.md#内存-api-处理）：未取得时首页不修正，原调用按 Windows 处理该指针。 */
     PVOID requested = NULL;
     protect_first_t first = {false, false};
     if (common_observe_read_guest(&requested, (gaddr_t)(uintptr_t)address, sizeof(requested)))
@@ -274,7 +274,7 @@ NTSTATUS memory_nt_protect_virtual_memory(const api_binding_t *b, HANDLE process
     return status;
 }
 
-/* ---------------------------------------------------------------- 释放（docs/handlers/memory/allocation-mapping.md#释放） */
+/* ---------------------------------------------------------------- 释放（docs/handlers.md#释放） */
 
 /* 自 address 所在分配的 AllocationBase 起，累加 AllocationBase 相同的连续区段；
  * address 不在任何分配内（查询失败或 MEM_FREE）时范围为空，原调用按 Windows 返回失败。 */
@@ -366,7 +366,7 @@ NTSTATUS memory_nt_free_virtual_memory(const api_binding_t *b, HANDLE process, P
     return status;
 }
 
-/* ---------------------------------------------------------------- 基本查询（docs/handlers/memory/protection-query.md#基本查询） */
+/* ---------------------------------------------------------------- 基本查询（docs/handlers.md#基本查询） */
 
 static void query_native_view(MEMORY_BASIC_INFORMATION64 *info)
 {
@@ -441,7 +441,7 @@ NTSTATUS memory_nt_query_virtual_memory(const api_binding_t *b, HANDLE process, 
     return status;
 }
 
-/* ---------------------------------------------------------------- 映射（docs/handlers/memory/allocation-mapping.md#映射） */
+/* ---------------------------------------------------------------- 映射（docs/handlers.md#映射） */
 
 /* 原调用成功后：按实际视图范围登记，撤 X 时打印干预行（nt：返回值为 NTSTATUS）。 */
 /* 映像视图（MEM_IMAGE）按头部 SizeOfImage 登记：x64 Windows 在视图中 SizeOfImage 之后附加一页系统可执行页，
@@ -561,7 +561,7 @@ NTSTATUS memory_nt_map_view_of_section_ex(const api_binding_t *b, HANDLE section
     return is_self(process) ? nt_map_done(b, address, view_size, status) : status;
 }
 
-/* ---------------------------------------------------------------- 解除映射（docs/handlers/memory/allocation-mapping.md#解除映射） */
+/* ---------------------------------------------------------------- 解除映射（docs/handlers.md#解除映射） */
 
 typedef BOOL(WINAPI *unmap_view_of_file_t)(LPCVOID);
 typedef BOOL(WINAPI *unmap_view_of_file_ex_t)(PVOID, ULONG);
@@ -630,7 +630,7 @@ NTSTATUS memory_nt_unmap_view_of_section_ex(const api_binding_t *b, HANDLE proce
     return status;
 }
 
-/* ---------------------------------------------------------------- 跨进程写入（docs/handlers/memory/write-archive.md#跨进程写入归档） */
+/* ---------------------------------------------------------------- 跨进程写入（docs/handlers.md#跨进程写入归档） */
 
 BOOL memory_write_process_memory(const api_binding_t *b, HANDLE process, LPVOID address,
     LPCVOID buffer, SIZE_T size, SIZE_T *written)

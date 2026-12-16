@@ -2,7 +2,6 @@ src/third_party/
 build/
 /dist/
 trace/
-!docs/trace/
 !src/backend/trace/
 __pycache__/
 /imgui.ini

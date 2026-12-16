@@ -1,7 +1,7 @@
 /* dispatch：实际报告点的结果标记与日志，按调用 ABI 共源编译。 */
 #include "call_int.h"
 #include "backend/trace/trace.h"
-#include "backend/runtime/context_native.h"
+#include "backend/runtime/context/context_native.h"
 
 void call_log_result(const char *format, ...)
 {

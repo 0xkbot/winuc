@@ -1,14 +1,14 @@
-/* Real execution frames and thread-owned Windows resources. See docs/runtime/README.md. */
+/* Real execution frames and thread-owned Windows resources. See docs/design/runtime.md. */
 #ifndef UC_WIN_RUNTIME_INT_H
 #define UC_WIN_RUNTIME_INT_H
 
-#include "backend/common.h"
+#include "backend/common/common.h"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
 #include "runtime.h"
 #pragma clang diagnostic pop
 #include "backend/dispatch/call.h"
-#include "context_native.h"
+#include "backend/runtime/context/context_native.h"
 
 typedef enum runtime_exit {
     RUNTIME_EXIT_NONE,
@@ -38,6 +38,7 @@ typedef struct runtime_instance {
     gaddr_t binary_base; /* BINARY only: default entry / RVA base; allocation belongs to memory_script. */
     call_state_t * __ptr64 calls; /* Instance-owned pending call records, shared by its nested scopes. */
     void * __ptr64 native_owner; /* Held only while the oldest real native call remains on its stack. */
+    bool native_unwinding; /* While native_owner is held: cleanup entry installed; pauses resume the current CPU. */
     gaddr_t native_stack; /* Reservation of the oldest native entry SP. */
     runtime_native_entry_t native_entry; /* Raw entry facts, valid while native_owner is held. */
     HANDLE * __ptr64 paused_threads; /* 本次分析停止实际取得的 SuspendThread 配对。 */
@@ -59,7 +60,7 @@ typedef struct runtime_nx_input {
     native_fields64_t sample64;      /* First NX bootstrap TEB64 fields. */
     uint64_t sample64_target;        /* Borrowed current resume instance's sample64 address, or zero. */
     uint64_t native_frame;           /* Current actual native C frame; restored on nested return. */
-    native_first_input_t first;
+    runtime_first_input_t first;
 } runtime_nx_input_t;
 
 struct runtime_frame {
@@ -86,7 +87,7 @@ struct runtime_thread {
     runtime_frame_t *resume;          /* Actual NtContinue continuation; never Uc access permission. */
     runtime_frame_t *active;          /* HOST Uc accessor, published under threads_lock by runtime. */
     runtime_frame_t *root;            /* Lives on the thread-owned HOST stack until real termination. */
-    INITIAL_TEB host_stack;
+    gaddr_t host_allocation; /* HOST stack reservation, freed after real thread exit. */
     gaddr_t host_native_allocation;   /* Actual first native HOST stack, reclaimed after thread termination. */
     runtime_nx_input_t *nx_input;      /* NULL before runtime resources; then borrows static handoff storage. */
     runtime_identity_t identity;
@@ -129,7 +130,7 @@ void context_capture_finish(CONTEXT *context, const BYTE *state);
 __declspec(noreturn) void context_public_return(CONTEXT *context);
 __declspec(noreturn) void context_probe_complete(void);
 __declspec(noreturn) void context_landing_c(runtime_nx_input_t *input);
-__declspec(noreturn) void context_first_landing(void *input);
+__declspec(noreturn) void context_first_landing(const runtime_first_input_t *input);
 
 
 void context_landing(void);

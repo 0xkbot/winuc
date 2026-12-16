@@ -1,8 +1,8 @@
-/* api：基础注册、目标绑定与同原型 HOOK 入口。契约见 docs/api.md。 */
+/* api：基础注册、目标绑定与同原型 HOOK 入口。契约见 docs/design/api.md。 */
 #ifndef UC_WIN_API_H
 #define UC_WIN_API_H
 
-#include "backend/common.h"
+#include "backend/common/common.h"
 
 typedef struct api_signature api_signature_t;
 
