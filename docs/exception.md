@@ -22,6 +22,8 @@ RaiseException、NtRaiseException、NtContinue、RtlRestoreContext、RtlUnwind �
 
 [实例关闭](runtime/execution.md#实例关闭)的 AMD64 返回槽访问和虚拟展开发生在原线程的 GUEST 关闭入口。原生交接和异常投递只记录关闭所需的原始入场数据，不预先执行该步骤。关闭入口直接进行系统展开所需的访问，不把这类 guest 数据访问失败转换为 HOST 必需拷贝的后端致命错误。guest 破坏的现场、栈和展开数据不由后端修复。关闭中实际发生的异常也沿上述 GUEST 分派流程处理。
 
+异常平台分支统一只读 [common 第 3 步](common/lifecycle.md#windowswine-平台事实) 发布的 g_platform_wine；runtime_exception_init 仅承担既有异常测量，不重复识别 Wine。
+
 ## 阅读导航
 
 | 主题 | 章节 |
@@ -234,7 +236,7 @@ Wine 11.0 原发行版的新 WoW64 现场处理存在两项机制缺口：WoW64 
 
 ### Wine 11 新 WoW64 现场修复
 
-修复归 Wine，后端使用相同的系统 CONTEXT、NtContinue 与 NtRaiseException 接口。Wine 固定为 `wine-11.0`；源码与运行目录由 [Wine 构建与部署](guide/wine.md#构建隔离-wine)管理，补丁为 [wine-wow64-context.patch](../patches/wine-wow64-context.patch)。
+修复归 Wine，后端使用相同的系统 CONTEXT、NtContinue 与 NtRaiseException 接口。缺陷最初观察于 `wine-11.0`，当前源码固定版本见 Wine 指南；源码与运行目录由 [Wine 构建与部署](guide/wine.md#构建隔离-wine)管理，补丁为 [wine-wow64-context.patch](../patches/wine-wow64-context.patch)。
 
 | Wine 修改点 | 输入、写入与消费者 |
 |---|---|

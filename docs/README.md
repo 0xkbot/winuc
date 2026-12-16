@@ -86,6 +86,8 @@ flowchart TB
 | volume / display | 磁盘与卷容量、显示设备枚举 | [volume](handlers/volume.md) / [display](handlers/display.md) |
 | hardware | 唯一硬件画像、CPUID 与专项数据生成 | [画像定义](handlers/hardware/profile.md#必需硬件画像) |
 | WMI / DXGI | 本地画像对象、枚举、传感器与显卡描述 | [COM handler](handlers/hardware/wmi.md#com-接口-handler)、[方法绑定](handlers/hardware/README.md#专项方法绑定) |
+| crypto | SystemFunction033 的平台适配与真实系统加密调用 | [crypto](handlers/crypto.md) |
+| ui | 标准提示框自动确认、模态对话框确认消息与原回调 | [UI handler](handlers/ui.md) |
 | time | 纯延时、时间查询、CRT 时间与共享页 | [时间 HOOK](handlers/time.md#同原型时间-hook) |
 
 公共约定只在所属文档定义：导出登记、原目标与绑定见 [api 的注册与填表](api.md#注册与填表)；同原型调用时序见 [dispatch](dispatch.md#同原型-hook-完成一次调用)；干预日志与结果行去重见 [trace 的干预行为记录](trace/format.md#干预行为记录)；LastError / TEB.LastStatusValue 的边界规则见 [common 的资源与错误值](common/access.md#资源与错误值)。
@@ -190,11 +192,13 @@ handler 的内部声明用 `UC_ABI` 标记链接名；原生直接入口只将�
 | 执行帧、线程资源、TLS 定位与终止回收 | [runtime 线程状态](runtime/threads.md#线程状态与交接接口)与[登记回收](runtime/threads.md#线程登记与回收) |
 | HOST 续行、GUEST 安装现场、NX 输入与样本 TEB 视图 | [runtime 现场存储](runtime/execution.md#现场存储)、[环境切换](runtime/execution.md#环境切换)及 [NX 交接](runtime/execution.md#nx-交接) |
 | 线程 Get/Set 的临时转换 | [thread](handlers/thread.md#控制流操作时序)；权威状态为目标 Uc CPU |
+| Windows/Wine 平台事实 g_platform_wine | [common 初始化](common/lifecycle.md#后端生命周期)；第 3 步唯一写入，exception 与 crypto 只读借用 |
 | CONTEXT/XSTATE 布局、私有分配器、内部辅助调用的错误值保护 | [common](common/README.md) |
 | 受管范围、guest 当前/分配执行权限与拓扑版本 | [region](region.md#模块状态) |
 | 实际译码字节、页内 TB 成员及失效链 | Unicorn 的 TB / TCG arena 与 PageDesc；见 [runtime 代码一致性](runtime/translation.md#代码一致性) |
 | 模块范围、符号索引、长期导出绑定与专项方法数组 | [api](api.md#注册与填表) / [WMI 与 DXGI](handlers/hardware/README.md#专项方法绑定) |
 | WMI 计划、枚举对象、本地对象与已完成调用结果 | [hardware 状态与接口](handlers/hardware/wmi.md#状态与接口) |
+| UI 模态调用帧、原回调和确认请求 | [ui 的调用与状态](handlers/ui.md#dialogbox-调用与状态)；当前真实 C 帧拥有，线程私有定位，Windows 管理窗口 |
 | 每实例待返回日志记录 | [dispatch 日志记录](dispatch.md#日志解析与签名) |
 | 后端初始化编排、系统调用服务号表 | runtime 的唯一 InitOnce 回调，见[初始化顺序](common/lifecycle.md#后端生命周期)；[syscall](syscall.md#服务号表) |
 | 系统地址空间元数据、时间视图与硬件画像 | [system](handlers/system.md) / [time](handlers/time.md#接口) / [hardware](handlers/hardware/profile.md#必需硬件画像) |
@@ -217,7 +221,7 @@ handler 的内部声明用 `UC_ABI` 标记链接名；原生直接入口只将�
 
 ## 平台范围
 
-支持的平台为 Windows 10+ x64、Windows WoW64 x86、Wine x64 和 Wine 11 新 WoW64 x86。后端与承载进程的 PE 位数相同；在 Wine 中也使用同位数的 Windows Python。分析 x86 EXE/DLL 样本时，使用 PE32 格式的后端 DLL、32 位 Windows Python 和 `UC_MODE_32`。Wine 是一等平台，四种平台分别评价；x86 接管只面向 WoW64。
+支持的平台为 Windows 10+ x64、Windows WoW64 x86、Wine x64 和新 WoW64 x86。后端与承载进程的 PE 位数相同；在 Wine 中也使用同位数的 Windows Python。分析 x86 EXE/DLL 样本时，使用 PE32 格式的后端 DLL、32 位 Windows Python 和 `UC_MODE_32`。Wine 是一等平台，四种平台分别评价；x86 接管只面向 WoW64。
 
 WoW64 接管实例支持 Heaven's Gate：同一 Unicorn CPU 按实际 CS 段描述符在 compatibility mode 与 AMD64 模式之间执行远转移，`UC_MODE_32` 仍表示构造时的架构。寄存器、context 与继续执行使用同一对象；原生调用按本次实际 ABI 复用对应 ntdll，Windows/Wine 负责 WoW64 转换和异常分派。完整契约见 [runtime](runtime/execution.md#现场存储)、[原生 AMD64 适配](common/wow64.md#wow64-原生-amd64-适配契约)与 [syscall](syscall.md)。
 

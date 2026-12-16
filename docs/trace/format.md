@@ -107,6 +107,8 @@ API 日志包括调用前的参数行，以及满足[结果记录条件](#调用
 
 干预日志独立于 SDK 签名和 g_log_calls，在动作实际完成时同步写入；g_log_calls 只控制 API 调用参数行与结果行。g_log_calls 关闭时没有待返回记录，`call_log_result` 只调用 trace_vlog 写入。
 
+UI 自动确认的行为归 [ui](../handlers/ui.md)。直接确认通过 call_log_result 记录选定按钮和结果；真实模态调用先记录确认请求，实际返回后记录返回结果。两者独立于普通参数日志开关，不把消息已投递表达为调用已完成。
+
 ## DLL 启动入口改写事件
 
 runtime 在 RUN 自动准备 CONTEXT 的 DLL 入口成功返回、消费真实 BOOL 后，发现启动入口字段与调用前不同，即通过 trace_log 在当前线程日志同步记录一次事件，再进入自动续行。x86 / WoW64 的字段名为 EAX，x64 为 RCX。事件只包含所属模块基址、字段名、原入口与新入口；CONTEXT 中的原入口与新入口均为实际 VA，不采用公开 RUN entry 的 RVA 表示。地址采用 0x 十六进制，沿用 tid/t 前缀。下面是格式示例：

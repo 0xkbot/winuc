@@ -82,6 +82,9 @@ extern common_native_nt_t g_native_nt;
  * 故障通道打开前的实际失败直接终止；平台策略在 trace_init 之后执行。 */
 void common_init(void);
 void common_platform_init(void);
+/* common_platform_init第3步唯一写入，guest执行前发布；进程期只读。
+ * exception与crypto借用平台事实，不另行探测或保存副本。 */
+extern bool g_platform_wine;
 #if !defined(_WIN64)
 /* 第 5 步解析原生导出时借用，实际失败记录后终止。原生 SEH 接通后由初始化线程关闭。 */
 void common_bootstrap_read(void *destination, gaddr_t source, size_t size);

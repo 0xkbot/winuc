@@ -8,6 +8,7 @@
 #include "backend/dispatch/api.h"
 #include "common_int.h"
 
+bool g_platform_wine;
 DWORD g_page_size;
 DWORD g_allocation_granularity;
 DWORD g_context_size;
@@ -230,6 +231,9 @@ static void context_layout_init(void)
 
 void common_platform_init(void)
 {
+    common_errors_t saved = common_errors_save();
+    g_platform_wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != NULL;
+    common_errors_restore(saved);
 #if !defined(_WIN64)
     /* x86：启用 DEP、关闭 ATL thunk 仿真，不判定结果。本项目提供的非 NX 兼容宿主上设置后执行标志为 0x3D；
      * Windows 与 Wine 11 新 WoW64 的实际平台前提见 docs/exception.md#平台约束。 */

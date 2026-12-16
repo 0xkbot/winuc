@@ -90,6 +90,8 @@ set(UC_WIN_RUNTIME_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/volume.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/system.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/display.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/ui.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/crypto.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/wbem_binding.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/dxgi_binding.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/hardware_query.c
@@ -205,7 +207,8 @@ foreach(uc_target unicorn unicorn_static)
   target_sources(${uc_target} PRIVATE ${UC_WIN_RUNTIME_SOURCES})
   target_include_directories(${uc_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   # COM / DXGI 主动初始化及 GUID；oleaut32 在 WMI 创建后使用（docs/handlers/hardware/README.md#专项方法绑定）。
-  target_link_libraries(${uc_target} PRIVATE ucwin_backend ntdll synchronization wbemuuid dxgi dxguid uuid ole32 oleaut32 advapi32)
+  # UI 的窗口确认消息使用 user32；comctl32 原入口由实际导出绑定借用。
+  target_link_libraries(${uc_target} PRIVATE ucwin_backend ntdll synchronization wbemuuid dxgi dxguid uuid ole32 oleaut32 advapi32 user32)
   add_dependencies(${uc_target} sigdb_generate)
   if(UC_WIN_ARCH STREQUAL "x86")
     add_dependencies(${uc_target} ucwin_native64)

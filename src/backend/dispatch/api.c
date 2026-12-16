@@ -20,6 +20,90 @@ static api_export_t api_exports[API_EXPORT_COUNT];
 #include "backend/handlers/volume.h"
 #include "backend/handlers/system.h"
 #include "backend/handlers/display.h"
+#include "backend/handlers/ui.h"
+#include "backend/handlers/crypto.h"
+
+/* UI 自动确认入口；行为与原生回调时序见 docs/handlers/ui.md。 */
+static int WINAPI hook_user32_message_box_a(HWND owner, LPCSTR text, LPCSTR caption, UINT type)
+{
+    return ui_message_box_a(&api_exports[API_USER32_MESSAGE_BOX_A].binding, owner, text, caption, type);
+}
+
+static int WINAPI hook_user32_message_box_ex_a(HWND owner, LPCSTR text, LPCSTR caption, UINT type, WORD language)
+{
+    return ui_message_box_ex_a(&api_exports[API_USER32_MESSAGE_BOX_EX_A].binding, owner, text, caption, type, language);
+}
+
+static int WINAPI hook_user32_message_box_timeout_a(HWND owner, LPCSTR text, LPCSTR caption, UINT type, WORD language, DWORD timeout)
+{
+    return ui_message_box_timeout_a(&api_exports[API_USER32_MESSAGE_BOX_TIMEOUT_A].binding, owner, text, caption, type, language, timeout);
+}
+
+static int WINAPI hook_user32_message_box_indirect_a(const MSGBOXPARAMSA *parameters)
+{
+    return ui_message_box_indirect_a(&api_exports[API_USER32_MESSAGE_BOX_INDIRECT_A].binding, parameters);
+}
+
+static INT_PTR WINAPI hook_user32_dialog_box_param_a(HINSTANCE instance, LPCSTR template_name, HWND owner, DLGPROC procedure, LPARAM parameter)
+{
+    return ui_dialog_box_param_a(&api_exports[API_USER32_DIALOG_BOX_PARAM_A].binding, instance, template_name, owner, procedure, parameter);
+}
+
+static INT_PTR WINAPI hook_user32_dialog_box_indirect_param_a(HINSTANCE instance, LPCDLGTEMPLATE template_name, HWND owner, DLGPROC procedure, LPARAM parameter)
+{
+    return ui_dialog_box_indirect_param_a(&api_exports[API_USER32_DIALOG_BOX_INDIRECT_PARAM_A].binding, instance, template_name, owner, procedure, parameter);
+}
+
+static int WINAPI hook_user32_message_box_w(HWND owner, LPCWSTR text, LPCWSTR caption, UINT type)
+{
+    return ui_message_box_w(&api_exports[API_USER32_MESSAGE_BOX_W].binding, owner, text, caption, type);
+}
+
+static int WINAPI hook_user32_message_box_ex_w(HWND owner, LPCWSTR text, LPCWSTR caption, UINT type, WORD language)
+{
+    return ui_message_box_ex_w(&api_exports[API_USER32_MESSAGE_BOX_EX_W].binding, owner, text, caption, type, language);
+}
+
+static int WINAPI hook_user32_message_box_timeout_w(HWND owner, LPCWSTR text, LPCWSTR caption, UINT type, WORD language, DWORD timeout)
+{
+    return ui_message_box_timeout_w(&api_exports[API_USER32_MESSAGE_BOX_TIMEOUT_W].binding, owner, text, caption, type, language, timeout);
+}
+
+static int WINAPI hook_user32_message_box_indirect_w(const MSGBOXPARAMSW *parameters)
+{
+    return ui_message_box_indirect_w(&api_exports[API_USER32_MESSAGE_BOX_INDIRECT_W].binding, parameters);
+}
+
+static INT_PTR WINAPI hook_user32_dialog_box_param_w(HINSTANCE instance, LPCWSTR template_name, HWND owner, DLGPROC procedure, LPARAM parameter)
+{
+    return ui_dialog_box_param_w(&api_exports[API_USER32_DIALOG_BOX_PARAM_W].binding, instance, template_name, owner, procedure, parameter);
+}
+
+static INT_PTR WINAPI hook_user32_dialog_box_indirect_param_w(HINSTANCE instance, LPCDLGTEMPLATE template_name, HWND owner, DLGPROC procedure, LPARAM parameter)
+{
+    return ui_dialog_box_indirect_param_w(&api_exports[API_USER32_DIALOG_BOX_INDIRECT_PARAM_W].binding, instance, template_name, owner, procedure, parameter);
+}
+
+static HRESULT WINAPI hook_comctl32_task_dialog(HWND owner, HINSTANCE instance, PCWSTR title, PCWSTR instruction, PCWSTR content, TASKDIALOG_COMMON_BUTTON_FLAGS buttons, PCWSTR icon, int *button)
+{
+    return ui_task_dialog(&api_exports[API_COMCTL32_TASK_DIALOG].binding, owner, instance, title, instruction, content, buttons, icon, button);
+}
+
+static HRESULT WINAPI hook_comctl32_task_dialog_indirect(const TASKDIALOGCONFIG *config, int *button, int *radio, BOOL *verification)
+{
+    return ui_task_dialog_indirect(&api_exports[API_COMCTL32_TASK_DIALOG_INDIRECT].binding, config, button, radio, verification);
+}
+
+/* SystemFunction033沿平台契约复用真实系统加密入口，见docs/handlers/crypto.md。 */
+static NTSTATUS WINAPI hook_advapi32_system_function033(crypto_ustring_t *data, const crypto_ustring_t *key)
+{
+    return crypto_system_function033(&api_exports[API_ADVAPI32_SYSTEM_FUNCTION033].binding, data, key);
+}
+
+static NTSTATUS WINAPI hook_cryptsp_system_function033(crypto_ustring_t *data, const crypto_ustring_t *key)
+{
+    return crypto_system_function033(&api_exports[API_CRYPTSP_SYSTEM_FUNCTION033].binding, data, key);
+}
 
 /* ---------------------------------------------------------------- 导出解析 */
 
@@ -1403,7 +1487,23 @@ static NTSTATUS NTAPI hook_ntdll_nt_query_volume_information_file_syscall(SYSCAL
     X(API_NTDLL_NT_QUERY_SYSTEM_INFORMATION, "ntdll.dll", "NtQuerySystemInformation", hook_ntdll_nt_query_system_information, hook_ntdll_nt_query_system_information_syscall) \
     X(API_NTDLL_NT_QUERY_SYSTEM_INFORMATION_EX, "ntdll.dll", "NtQuerySystemInformationEx", hook_ntdll_nt_query_system_information_ex, hook_ntdll_nt_query_system_information_ex_syscall) \
     X(API_USER32_ENUM_DISPLAY_DEVICES_W, "user32.dll", "EnumDisplayDevicesW", hook_user32_enum_display_devices_w, 0) \
-    X(API_USER32_ENUM_DISPLAY_DEVICES_A, "user32.dll", "EnumDisplayDevicesA", hook_user32_enum_display_devices_a, 0)
+    X(API_USER32_ENUM_DISPLAY_DEVICES_A, "user32.dll", "EnumDisplayDevicesA", hook_user32_enum_display_devices_a, 0) \
+    X(API_USER32_MESSAGE_BOX_A, "user32.dll", "MessageBoxA", hook_user32_message_box_a, 0) \
+    X(API_USER32_MESSAGE_BOX_EX_A, "user32.dll", "MessageBoxExA", hook_user32_message_box_ex_a, 0) \
+    X(API_USER32_MESSAGE_BOX_TIMEOUT_A, "user32.dll", "MessageBoxTimeoutA", hook_user32_message_box_timeout_a, 0) \
+    X(API_USER32_MESSAGE_BOX_INDIRECT_A, "user32.dll", "MessageBoxIndirectA", hook_user32_message_box_indirect_a, 0) \
+    X(API_USER32_DIALOG_BOX_PARAM_A, "user32.dll", "DialogBoxParamA", hook_user32_dialog_box_param_a, 0) \
+    X(API_USER32_DIALOG_BOX_INDIRECT_PARAM_A, "user32.dll", "DialogBoxIndirectParamA", hook_user32_dialog_box_indirect_param_a, 0) \
+    X(API_USER32_MESSAGE_BOX_W, "user32.dll", "MessageBoxW", hook_user32_message_box_w, 0) \
+    X(API_USER32_MESSAGE_BOX_EX_W, "user32.dll", "MessageBoxExW", hook_user32_message_box_ex_w, 0) \
+    X(API_USER32_MESSAGE_BOX_TIMEOUT_W, "user32.dll", "MessageBoxTimeoutW", hook_user32_message_box_timeout_w, 0) \
+    X(API_USER32_MESSAGE_BOX_INDIRECT_W, "user32.dll", "MessageBoxIndirectW", hook_user32_message_box_indirect_w, 0) \
+    X(API_USER32_DIALOG_BOX_PARAM_W, "user32.dll", "DialogBoxParamW", hook_user32_dialog_box_param_w, 0) \
+    X(API_USER32_DIALOG_BOX_INDIRECT_PARAM_W, "user32.dll", "DialogBoxIndirectParamW", hook_user32_dialog_box_indirect_param_w, 0) \
+    X(API_COMCTL32_TASK_DIALOG, "comctl32.dll", "TaskDialog", hook_comctl32_task_dialog, 0) \
+    X(API_COMCTL32_TASK_DIALOG_INDIRECT, "comctl32.dll", "TaskDialogIndirect", hook_comctl32_task_dialog_indirect, 0) \
+    X(API_ADVAPI32_SYSTEM_FUNCTION033, "advapi32.dll", "SystemFunction033", hook_advapi32_system_function033, 0) \
+    X(API_CRYPTSP_SYSTEM_FUNCTION033, "cryptsp.dll", "SystemFunction033", hook_cryptsp_system_function033, 0)
 static api_export_t api_exports[API_EXPORT_COUNT] = {
 #define EXPORT_BINDING(index, module, name, hook, syscall_entry) [index] = {module, {0}},
     API_EXPORT_BINDINGS(EXPORT_BINDING)

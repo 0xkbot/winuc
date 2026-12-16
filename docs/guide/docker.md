@@ -4,9 +4,17 @@
 
 本页定义可选 Docker 部署环境的配置和任务生命周期，供部署方实现镜像及任务编排使用。仓库提供 [Wine 构建](wine.md)和 [Windows Python / wheel 安装入口](windows.md)，不直接提供本页所述镜像或容器编排程序。
 
-镜像采用 Ubuntu 24.04 `linux/amd64`，安装 Wine 11.0 的 Linux 运行依赖，并按 [Wine 指南](wine.md)放入修补版 Wine。同时放入 x64 和 x86 两套完整的 Windows Python 目录，在各自目录安装对应 wheel；x86 目录使用 `python-host.exe` 启动。两种位数共用镜像和 win64 prefix；任务启动时选择对应解释器，x86 使用 Wine 11 新 WoW64。构建镜像时以运行账户初始化干净 prefix，不装入样本。
+镜像采用 Ubuntu 24.04 `linux/amd64`，安装当前固定 Wine 版本的 Linux 运行依赖，并按 [Wine 指南](wine.md)放入修补版 Wine。同时放入 x64 和 x86 两套完整的 Windows Python 目录，在各自目录安装对应 wheel；x86 目录使用 `python-host.exe` 启动。两种位数共用镜像和 win64 prefix；任务启动时选择对应解释器，x86 使用新 WoW64。构建镜像时以运行账户初始化干净 prefix，不装入样本。
+
+干净 prefix 保留默认 Wine Mono 初始化，并通过真实 msiexec 静默安装两种架构的配套 Gecko MSI，使任务直接使用镜像中已安装的 HTML 引擎。安装失败使本次镜像构建失败，沿构建进程的退出状态和输出返回。
 
 Wine 编译产物按版本固定复用。后续 WinUc 更新只替换对应 wheel 和运行文件，不重复编译 Wine；Wine 本身升级时才重新构建其运行目录。 宿主只保留 Wine 指南指定的正式修补运行目录；Docker 构建时将它复制到本次临时构建上下文，构建结束删除该副本，不在部署目录长期保存第二份 Wine。正式镜像从干净 prefix 构建，不继承安装第三方应用的试验前缀。
+
+镜像构建阶段在一次独立的 Wine Python 进程中访问配置的常见国内网站，通过真实 Winsock 解析取得当时的 IPv4 地址，保留原始 HTTP 状态和访问错误记录。构建结果将域名到地址的映射固化为最终镜像的 WINUC_DNS_CACHE 环境配置；不保存构建进程的内存，也不把访问网站后的 Wine prefix 装入正式镜像。
+
+部署入口从选定镜像读取这份配置，为任务生成 Docker --add-host 参数；Docker 将固定记录放入本容器的 /etc/hosts。两种 Windows Python 启动时由 sitecustomize 对固化域名逐项调用真实 DnsQuery_W，以 DNS_QUERY_NO_WIRE_QUERY 查询 A 记录并释放返回记录，Wine 自然建立本进程的 DNS 缓存。样本任务继续使用 network none，不重新访问外部 DNS 或网站。查询失败在已可用的 stderr 输出实际 DNS_STATUS 并终止 Python 启动；调用方沿容器退出与日志导出流程返回失败。
+
+当前固定 Wine 的 DnsQuery_W hosts 查询在首条匹配记录处结束，因此缓存中的 A 记录采用该域名的首个固定地址；其余真实解析地址仍保留在镜像配置和容器 hosts 中。这是 Wine 12.0-rc2 固定提交的实际运行行为，对应上游 [do_query_hosts](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/dnsapi/query.c)，不由后端改写 DNS 返回内容。
 
 镜像入口通过 `xvfb-run -a -s '-screen 0 1920x1080x24 -nolisten tcp'` 启动任务，为 Wine 提供 1920×1080、24 位色深的真实 X11 屏幕。显示模式和屏幕尺寸由 Wine 的 DirectDraw `GetDisplayMode`、`EnumDisplaySettings`、`GetSystemMetrics` 等原接口返回，后端不另设分辨率画像或改写这些查询。
 

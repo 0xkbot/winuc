@@ -180,10 +180,13 @@ static api_module_t *module_find(gaddr_t address);
 | GetActiveProcessorCount、GetMaximumProcessorCount、GetActiveProcessorGroupCount、GetMaximumProcessorGroupCount、GetSystemCpuSetInformation（system）；GetProcessAffinityMask（process） | kernel32、kernelbase | — |
 | GetLogicalProcessorInformationEx（system 画像拓扑） | kernelbase | kernel32 的同名项（转发项 `api-ms-win-core-sysinfo-l1-1-0.GetLogicalProcessorInformationEx`） |
 | EnumDisplayDevicesW、EnumDisplayDevicesA（display 画像） | user32 | — |
+| MessageBoxA/W、MessageBoxExA/W、MessageBoxIndirectA/W、MessageBoxTimeoutA/W、DialogBoxParamA/W、DialogBoxIndirectParamA/W（[ui](handlers/ui.md)） | user32 的实际直接导出 | 按实际导出解析 |
+| SystemFunction033（[crypto](handlers/crypto.md)） | advapi32、cryptsp 的实际直接导出 | 按实际转发/同址别名处理 |
+| TaskDialog、TaskDialogIndirect（[ui](handlers/ui.md)） | comctl32 的实际直接导出 | 按实际导出解析 |
 | RegQueryValueExA/W、RegGetValueA/W、RegEnumValueA/W（registry） | advapi32、kernelbase | — |
 | NtQueryValueKey（registry） | ntdll | — |
 | SetupDiGetDeviceRegistryPropertyA/W、SetupDiGetDevicePropertyW、SetupDiGetDeviceInstanceIdA/W（device） | setupapi | — |
 | DeviceIoControl（device） | kernel32、kernelbase | — |
 | NtDeviceIoControlFile（device）、NtQueryVolumeInformationFile（volume） | ntdll | — |
 
-Zw* 与对应 Nt* 是 ntdll 的同一地址，不另登记。上表直接导出与转发关系的依据为 Windows 11 26300 System32 / SysWOW64 对应模块的导出目录；表内模块未装载时，由 DLL 装载通知填表。
+UI 与 crypto 行按实际装载模块导出登记；Timeout 原型的平台观察依据与行为边界见 [UI](handlers/ui.md)。其余行中，Zw* 与对应 Nt* 是 ntdll 的同一地址，不另登记。其直接导出与转发关系的依据为 Windows 11 26300 System32 / SysWOW64 对应模块的导出目录；表内模块未装载时，由 DLL 装载通知填表。

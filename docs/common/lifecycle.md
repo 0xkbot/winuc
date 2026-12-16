@@ -20,7 +20,7 @@ flowchart LR
 |---|---|---|
 | 1 common | `g_page_size`、CONTEXT 布局三项、`g_private_heap`、`g_nt` 私有 NT 入口 | 后续各步的分配、查询与致命路径依赖 |
 | 2 [trace_init](../trace/README.md#写入接口) | 建立 `<cwd>\trace`、预开最小故障通道，读取 `g_log_calls` | 此后的致命失败才有记录目的地 |
-| 3 平台策略 | x86 调用 `SetProcessDEPPolicy` 启用 DEP 并关闭 ATL thunk 仿真，不判定结果；两种位数检查 CET 用户态影子栈（[平台约束](../exception.md#平台约束)） | CET 前提不满足时在此终止；此步骤先于 region、线程交接及画像状态建立 |
+| 3 平台策略 | 探测一次 ntdll 的 wine_get_version 导出并写入唯一 g_platform_wine，随后 x86 调用 `SetProcessDEPPolicy` 启用 DEP 并关闭 ATL thunk 仿真，不判定结果；两种位数检查 CET 用户态影子栈（[平台约束](../exception.md#平台约束)） | CET 前提不满足时在此终止；此步骤先于 region、线程交接及画像状态建立 |
 | 4 region | `region_init` 建立模块私有当前表 | region 读取前完成 |
 | 5 env | 静态 TLS 定位当前线程记录与 NX 输入；建立[终结与返回边界](../runtime/execution.md#终结帧与返回边界)，测量[断点 PC 调整](../exception.md#仿真指令故障向-windows-投递)；以 First=1 注册我方 VEH，句柄由所属 ABI 的 context_veh.c 持有 | 先于 guest 执行与首次 NX |
 | 6 [time_init](../handlers/time.md#接口) | 取宿主时间基准 | 时间视图先于 guest |
@@ -83,3 +83,13 @@ extern common_native_nt_t g_native_nt;
 CONTEXT 大小、组与有效 mask 的规则统一见[系统布局与复制](context.md#系统布局与复制)。
 
 日志开关、目录与句柄归 [trace](../trace/README.md#职责与输出)，common 不另存路径或产物目录。
+
+## Windows/Wine 平台事实
+
+common.c 唯一持有 bool g_platform_wine。runtime 的唯一 InitOnce 回调在第 3 步 common_platform_init 中，以当前 ntdll 是否导出 wine_get_version 取得平台事实，探测辅助操作保存/恢复 LastError 与 TEB.LastStatusValue。此后直到进程退出只读，runtime/exception.c 消费它选择已有平台异常语义，crypto.c 消费它选择原 033 或真实 032；各消费者不保存副本，不重复探测，不增加初始化步骤。common.h 公开只读借用约束，Windows 在进程结束时回收全局存储。
+
+```c
+/* common_platform_init 第3步唯一写入；guest执行前发布，进程期只读。
+ * exception/crypto借用平台事实，不另行探测或复制。 */
+extern bool g_platform_wine;
+```

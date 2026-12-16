@@ -4,7 +4,7 @@
 
 ## 构建隔离 Wine
 
-Linux 构建机需要准备 Wine 的构建依赖、x86/x64 PE 编译器和链接器，以及与待构建源码同为 Wine 11.0 的基础运行目录。基础目录的默认位置为 `/opt/wine-stable`。
+当前源码固定为 Wine 上游 master 提交 `ebef8a7e271b403529f7f757c1e3e9e699165ff9`，版本标识为 12.0-rc2。Linux 构建机需要 C/C++、x86/x64 PE 交叉编译器、aria2 以及 Wine 的完整构建依赖。
 
 从仓库根目录执行：
 
@@ -13,15 +13,17 @@ bash scripts/fetch-wine.sh
 bash scripts/build-wine.sh
 ```
 
-输出为 `build/wine-context/install`。脚本从基础发行复制运行文件，再安装本项目修改的 `ntdll.so`、`wow64.dll` 和 AMD64 `ntdll.dll`。修复范围见 [Wine 现场修复](../exception.md#wine-11-新-wow64-现场修复)和 [AMD64 展开栈槽读取](../exception.md#wine-11-amd64-展开栈槽读取)。构建期间不使用该输出目录运行 Wine。
+fetch 脚本并行下载官方 12.0-rc2 xz 源码包，应用 rc2 到该固定 master 提交的上游增量，再应用 `wine-wow64-context.patch` 与 `wine-amd64-unwind.patch`。已有源码由调用方管理替换，`WINE_SOURCE_URL` 可指定同一 rc2 源码包的镜像 URL。下载目录由本次 fetch 调用取得并在退出时释放。默认提交只在明确升级时更新，不跟随浮动 master 自动变化。
 
-源码目录、工作目录和基础运行目录也可以通过参数显式指定：
+build 脚本完整编译同一份源码的 Unix 运行组件、wineserver 和两种 PE 模块，再安装到 `build/wine-context/install`。当前 Linux x86-64 平台的可选运行功能通过显式 with 选项启用，包括 X11/Wayland、OpenGL/Vulkan/OpenCL、ALSA/PulseAudio/OSS、VA-API/FFmpeg/GStreamer、打印、摄像与扫描、USB、智能卡、网络认证和 Win16；构建机提供对应开发依赖，镜像提供对应运行库。测试目标独立于运行功能，继续按需回归。当前固定源码配套 Wine Mono 11.3.0 和 Wine Gecko 2.47.4；build 脚本按源码中的配套版本下载两种 Gecko 架构和 Mono 的官方安装包，保存在正式运行目录的 share/wine/mono、share/wine/gecko，供干净前缀离线初始化和实际加载使用。不从 11.0 基础发行复制文件，不混装其它版本的 ntdll、wow64 或 server。替换旧版本时，先结束使用该目录的 Wine 进程并移除旧 obj、install，再从新源码构建；构建与安装期间不从该输出目录启动 Wine。
+
+源码和工作目录可显式指定：
 
 ```sh
-bash scripts/build-wine.sh src/third_party/wine build/wine-context /opt/wine-stable
+bash scripts/build-wine.sh src/third_party/wine build/wine-context
 ```
 
-已有 Wine 源码由调用方管理更新。首次获取时，可以通过 `WINE_SOURCE_URL` 指定 Wine 11.0 发布包的镜像 URL。
+Wine 11.0 的原始缺陷与修复职责见[现场修复](../exception.md#wine-11-新-wow64-现场修复)和 [AMD64 展开栈槽读取](../exception.md#wine-11-amd64-展开栈槽读取)。两份补丁继续应用到当前固定源码；旧版本观察不自动成为新版本的运行结论。
 
 ## 启动 Windows Python
 

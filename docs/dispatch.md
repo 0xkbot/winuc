@@ -98,6 +98,8 @@ HOOK 不保存或恢复 LastError、TEB.LastStatusValue。内部辅助操作在�
 
 内存 HOOK 在返回样本前完成结果消费、我方输出修正和 region 提交；成功、部分完成与失败的提交时序、Protect 收束、SEC_IMAGE 去 X 以及样本原有保护与普通模块行为的边界归 [memory](handlers/memory/README.md#handler-处理)。原调用或回调产生的原生异常沿 Windows 搜索、继续及展开，不捕获后转为返回值或后端 fatal，也不重放调用。
 
+UI 的直接确认结果及保留真实回调的确认消息由 [ui](handlers/ui.md) 承担。dispatch 不运行 GUI 策略，不合成 DLGPROC 或 TaskDialog 的生命周期与返回值。
+
 ## 控制流入口
 
 Suspend/Resume 直接调用 Windows；受管 Get/Set 在 [thread handler](handlers/thread.md#控制流操作时序) 内直接读写目标 Uc CPU。样本的异常、继续、展开及线程退出/终止入口经 runtime 恢复样本环境和原调用帧后直入 Windows。仿真故障的投递归 [exception](exception.md#仿真指令故障向-windows-投递)，call 不参与异常分派。

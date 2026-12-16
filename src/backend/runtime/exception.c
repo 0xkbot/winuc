@@ -5,8 +5,6 @@
 #define FLAGS_TF 0x100u
 #define FLAGS_RF 0x10000u
 
-static bool platform_wine;
-
 static intptr_t raise_breakpoint_delta;
 
 intptr_t runtime_raise_breakpoint_delta(void)
@@ -36,7 +34,6 @@ static LONG raise_filter(EXCEPTION_POINTERS *info)
 void runtime_exception_init(void)
 {
     common_errors_t saved = common_errors_save();
-    platform_wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != NULL;
     EXCEPTION_RECORD record;
     ZeroMemory(&record, sizeof(record));
     record.ExceptionCode = (DWORD)STATUS_BREAKPOINT;
@@ -101,7 +98,7 @@ bool runtime_exception_convert(runtime_frame_t *frame, const runtime_exception_f
             break;
         case 4:
             record->code = EXCEPTION_INT_OVERFLOW;
-            if (platform_wine)
+            if (g_platform_wine)
                 record->address = facts->next_pc;
             cpu->pc = facts->next_pc;
             break;
@@ -114,7 +111,7 @@ bool runtime_exception_convert(runtime_frame_t *frame, const runtime_exception_f
             break;
         case 0x2C:
             record->code = 0xC0000420u;
-            if (platform_wine)
+            if (g_platform_wine)
                 cpu->eflags |= FLAGS_RF;
             break;
         case 0x2D:
@@ -123,7 +120,7 @@ bool runtime_exception_convert(runtime_frame_t *frame, const runtime_exception_f
                 cpu->pc = facts->next_pc + 1;
                 return false;
             }
-            if (platform_wine)
+            if (g_platform_wine)
                 cpu->eflags |= FLAGS_RF;
             record->code = EXCEPTION_BREAKPOINT;
             record->nparams = 1;
@@ -142,7 +139,7 @@ bool runtime_exception_convert(runtime_frame_t *frame, const runtime_exception_f
             cpu->eflags &= ~FLAGS_TF;
         switch (facts->vector) {
         case 0:
-            record->code = facts->cause == RUNTIME_EXCEPTION_DIVIDE_OVERFLOW && !platform_wine
+            record->code = facts->cause == RUNTIME_EXCEPTION_DIVIDE_OVERFLOW && !g_platform_wine
                 ? EXCEPTION_INT_OVERFLOW : EXCEPTION_INT_DIVIDE_BY_ZERO;
             break;
         case 1:
@@ -169,7 +166,7 @@ bool runtime_exception_convert(runtime_frame_t *frame, const runtime_exception_f
             memcpy(&control, cpu->fx, sizeof(control));
             memcpy(&status, cpu->fx + 2, sizeof(status));
             record->code = floating_code((status & ~control) & 0x3fu, (status & 0x40u) != 0);
-            record->nparams = platform_wine ? 0 : 1;
+            record->nparams = g_platform_wine ? 0 : 1;
             break;
         }
         case 19: {
