@@ -5,7 +5,7 @@
 
 #include "backend/runtime/syscall.h"
 #if defined(UC_WIN_NATIVE64)
-extern api_binding_t system_native_bindings[2];
+extern api_export_t system_native_bindings[2];
 NTSTATUS NTAPI system_query_information_entry(SYSTEM_INFORMATION_CLASS info_class, PVOID info, ULONG length, PULONG returned) UC_ABI(system_query_information_entry);
 NTSTATUS NTAPI system_query_information_ex_entry(SYSTEM_INFORMATION_CLASS info_class, PVOID input, ULONG input_length, PVOID info, ULONG length, PULONG returned) UC_ABI(system_query_information_ex_entry);
 NTSTATUS NTAPI system_query_information_entry_syscall(SYSCALL_PARAMETERS) UC_ABI(system_query_information_entry_syscall);

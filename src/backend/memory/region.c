@@ -90,7 +90,7 @@ static void table_append(region_table_t *table, region_info_t block)
     table->blocks[table->count++] = block;
 }
 
-/* 把 old 复制到 fresh，按 change 改写 [p, end) 交集；容量由调用方按每旧块至多四段及末尾缺口分配。 */
+/* 把 old 复制到 fresh，按 change 改写连续的 [p, end) 交集。 */
 static void table_apply(region_table_t *fresh, const region_table_t *old, gaddr_t p, gaddr_t end,
                         region_change_t change)
 {
@@ -154,19 +154,32 @@ static void table_apply(region_table_t *fresh, const region_table_t *old, gaddr_
         table_append(fresh, (region_info_t){cursor, end - cursor, change.x, change.x, change.host_x});
 }
 
+static size_t table_capacity(size_t count, region_edit_t edit)
+{
+    switch (edit) {
+    case REGION_EDIT_ADD:
+    case REGION_EDIT_PROTECT:
+        return count + 2; /* 连续范围只有两端可以切开旧块。 */
+    case REGION_EDIT_REMOVE:
+        return count + 1;
+    case REGION_EDIT_TRACK:
+        return count * 2 + 1; /* N 个旧块之间及两端至多 N+1 个缺口。 */
+    }
+    __builtin_unreachable();
+}
+
 /* 容量在锁外分配；锁内发现当前表已增长到超过估计时释放锁、重新分配。 */
 static void region_update(gaddr_t p, uint64_t size, region_change_t change)
 {
     gaddr_t end = p + size;
     for (;;) {
         region_table_t *current = region_table_borrow();
-        /* 每个旧块最多产生“缺口 + 自身三段”，末尾再加一个缺口。 */
-        size_t capacity = (size_t)current->count * 4 + 1;
+        size_t capacity = table_capacity((size_t)current->count, change.edit);
         region_table_release();
         region_table_t *fresh = table_alloc(capacity);
         AcquireSRWLockExclusive(&region_lock);
         region_table_t *old = (region_table_t *)(uintptr_t)atomic_load_explicit(&region_current_table, memory_order_relaxed);
-        if (old->count * 4 + 1 > capacity) {
+        if (table_capacity((size_t)old->count, change.edit) > capacity) {
             ReleaseSRWLockExclusive(&region_lock);
             common_free(fresh);
             continue;

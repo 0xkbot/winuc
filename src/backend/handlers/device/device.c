@@ -174,7 +174,7 @@ NTSTATUS device_nt_io_control_file(const api_binding_t *b, HANDLE file, HANDLE e
 #if defined(UC_WIN_NATIVE64)
 NTSTATUS NTAPI device_io_control_entry(HANDLE file, HANDLE event, device_io_apc_t apc, PVOID context, PIO_STATUS_BLOCK status, ULONG control, PVOID input, ULONG input_length, PVOID output, ULONG output_length)
 {
-    return device_nt_io_control_file(&device_native_bindings[0], file, event, apc, context, status, control, input, input_length, output, output_length);
+    return device_nt_io_control_file(&device_native_bindings[0].binding, file, event, apc, context, status, control, input, input_length, output, output_length);
 }
 NTSTATUS NTAPI device_io_control_entry_syscall(SYSCALL_PARAMETERS)
 {
@@ -182,18 +182,19 @@ NTSTATUS NTAPI device_io_control_entry_syscall(SYSCALL_PARAMETERS)
 }
 #elif !defined(_WIN64)
 /* 共享指针和入口在注册时写入，静态存储只做零初始化。 */
-#define DEVICE_NATIVE_METHODS(X) \
+#define DEVICE_NATIVE_EXPORTS(X) \
     X(0, "NtDeviceIoControlFile", device_io_control_entry, device_io_control_entry_syscall_abi64)
-api_binding_t device_native_bindings[1] = {0};
+api_export_t device_native_bindings[1] = {0};
 void device_register_native(void)
 {
-#define METHOD_BINDING(index, symbol, entry, syscall_entry) \
-    device_native_bindings[index].name = symbol; \
-    device_native_bindings[index].hook = (uintptr_t)entry##_abi64; \
-    device_native_bindings[index].syscall_hook = (uintptr_t)syscall_entry;
-    DEVICE_NATIVE_METHODS(METHOD_BINDING)
-#undef METHOD_BINDING
-    api_register_native(device_native_bindings, sizeof(device_native_bindings) / sizeof(device_native_bindings[0]));
+#define EXPORT_BINDING(index, symbol, entry, syscall_entry) \
+    device_native_bindings[index].module = "ntdll.dll"; \
+    device_native_bindings[index].binding.name = symbol; \
+    device_native_bindings[index].binding.hook = (uintptr_t)entry##_abi64; \
+    device_native_bindings[index].binding.syscall_hook = (uintptr_t)syscall_entry;
+    DEVICE_NATIVE_EXPORTS(EXPORT_BINDING)
+#undef EXPORT_BINDING
+    api_register_exports(device_native_bindings, sizeof(device_native_bindings) / sizeof(device_native_bindings[0]), true);
 }
-#undef DEVICE_NATIVE_METHODS
+#undef DEVICE_NATIVE_EXPORTS
 #endif

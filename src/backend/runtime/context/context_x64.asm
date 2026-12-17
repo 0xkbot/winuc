@@ -64,6 +64,7 @@ context_return_boundary::
     int 3
 context_exception_boundary::
     call context_capture_public
+public_exception_resume::
     int 3
 context_close_complete::
     cld
@@ -143,11 +144,16 @@ public_fx:
     mov [r10+98h], rax
     mov eax, [rbp+410h]
     mov [r10+44h], eax
-    ; 两个完成入口都以5字节near call进入；从真实返回地址还原本次入口PC。
-    mov rax, [rbp+418h]
-    sub rax, 5
+    ; The two actual call sites select their explicit public completion PC.
+    lea rax, context_return_boundary
+    lea rdx, public_exception_resume
+    cmp [rbp+418h], rdx
+    jne public_pc_ready
+    lea rax, context_exception_boundary
+public_pc_ready:
     mov [r10+0F8h], rax
     mov rcx, r10
+    xor edx, edx
     call context_public_return
     int 3
 context_capture_public endp
@@ -241,19 +247,8 @@ context_trap_raise_resume::
 context_trap_leaf endp
 
 ; ---------------------------------------------------------------- syscall 门返回桩（docs/design/syscall.md#门帧与适配）
-; 入口 SP 为门帧 S：S+0x90 起为 machine frame（RIP=续行 PC、CS、RFLAGS=入口 flags、RSP=原 SP、SS）。
-; 恢复 RCX=续行 PC、R11=入口 flags，iretq 原子恢复 RIP / RFLAGS / RSP；RAX 为 NTSTATUS。
-; unwind 元数据（.pushframe 后 .allocstack 90h，序言长度 0）使 NT HOOK 内的异常经本帧展开回 guest 调用方。
-syscall_gate_return proc frame
-    .pushframe
-    .allocstack 90h
-    .endprolog
-    mov rcx, [rsp+90h]
-    mov r11, [rsp+0A0h]
-    lea rsp, [rsp+90h]
-    iretq
-syscall_gate_return endp
-; 自定义handler只接收一个原参数视图，home区与该指针按16字节对齐占30h。
+; 自定义handler返回桩：S+30h为机器帧，保存guest续行、CS、flags、原SP及SS。
+; 系统真实展开按PUSHFRAME/ALLOCSTACK 30h回到guest调用方。
 syscall_handler_return proc frame
     .pushframe
     .allocstack 30h

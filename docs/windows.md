@@ -1,10 +1,10 @@
 # Windows 执行与异常机制
 
-本文独立说明 x64 Windows 中的 CPU 执行模式、WoW64 系统服务转换，以及异常的投递、分派、搜索、展开、恢复与终止。Heaven’s Gate（天堂之门）指同一用户线程在 x86 与 x64 之间跨模式执行的能力；WoW64 还承担装载、参数转换、线程现场、异常、APC 和系统回调。
+本文独立说明 x64 Windows 中的 CPU 执行模式、WoW64 系统服务转换，静态 TLS 表的结构与所有权，以及异常的投递、分派、搜索、展开、恢复与终止。Heaven’s Gate（天堂之门）指同一用户线程在 x86 与 x64 之间跨模式执行的能力；WoW64 还承担装载、参数转换、线程现场、异常、APC 和系统回调。
 
 本参考资料保留指定平台与版本的系统模块观察，不定义 WinUc 的支持范围或后端接口。WinUc 的执行交接与异常契约分别见[执行设计](design/runtime.md)和[异常设计](design/exception.md)。
 
-[平台依据](#平台与版本依据) · [跨模式执行](#跨模式执行与-wow64) · [异常主线](#异常处理主线) · [异常记录](#异常记录与现场) · [分派](#异常投递与分派) · [搜索](#异常帧搜索) · [展开与恢复](#展开与恢复) · [未处理异常](#未处理异常与终止) · [WoW64 异常往返](#wow64-异常的跨架构往返) · [特殊边界](#特殊分支与语言边界) · [模块位置](#模块定位索引)
+[平台依据](#平台与版本依据) · [静态 TLS](#静态-tls-表与所有权) · [跨模式执行](#跨模式执行与-wow64) · [异常主线](#异常处理主线) · [异常记录](#异常记录与现场) · [分派](#异常投递与分派) · [搜索](#异常帧搜索) · [展开与恢复](#展开与恢复) · [未处理异常](#未处理异常与终止) · [WoW64 异常往返](#wow64-异常的跨架构往返) · [特殊边界](#特殊分支与语言边界) · [模块位置](#模块定位索引)
 
 下文的“调用帧”（frame）指一次函数调用在栈上保留的返回关系和局部存储；scope 指函数内部受异常处理保护的代码作用域。语言处理器根据编译器元数据解释这些作用域。UEF 是顶层异常过滤逻辑（Unhandled Exception Filter）；PC 和 SP 分别指当前架构的指令指针与栈指针。
 
@@ -22,6 +22,16 @@ Microsoft 文档定义公开语义；内部调用关系、栈布局和分支由�
 OS build 与单个 DLL 的文件版本分别记录，不能互相替代。异常处理各节使用上表的模块标识，其结论只覆盖注明的架构与版本；Wine、ARM64 和历史 Windows 的内部实现不由这些观察推导。
 
 跨模式执行与系统服务转换还参考 [WoW64 internals](https://wbenny.github.io/2018/11/04/wow64-internals.html) 的 Windows 10 build 18247 模块观察，以及 [Mandiant 的 WoW64 模块分析](https://cloud.google.com/blog/topics/threat-intelligence/wow64-subsystem-internals-and-hooking-techniques/)。公开语义引用 Microsoft 文档，指令语义引用 Intel 手册。内部函数名、段选择子数值、TLS 槽位、偏移和服务号均不作为跨版本 ABI。
+
+## 静态 TLS 表与所有权
+
+PE 静态 TLS 通过模块的 `AddressOfIndex` 位置取得 loader 分配的索引，再以该索引访问本线程的指针表，得到模块数据块。模板、索引地址和 callback 数组的 PE 字段语义见 [Microsoft PE TLS 规范](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-directory)。这套表与 `TlsAlloc` 使用的动态 TLS 槽不同；Microsoft 公开的 [TEB 定义](https://learn.microsoft.com/en-us/windows/win32/api/winternl/ns-winternl-teb)分别列出动态槽及扩展槽，并注明内部布局可能变化。
+
+N26 的 `LdrpAllocateTls` RVA `0x1ab50` 为各模块分配对齐数据块并复制模板，将表指针写入 TEB `+0x58`。`LdrpGetNewTlsVector` RVA `0x62d6c` 取得 `count * 8 + 0x10` 字节，在分配起点写入 32 位表项数，返回分配起点 `+0x10` 作为指针表。因而本版本原表的表项数位于 `root-0x10`。`LdrpFreeTls` RVA `0xca390` 从该位置取数量；每个非空表项的 `block-8` 保存实际分配地址，释放完数据块后再释放 `root-0x10`。这说明裸数组和别名表不能直接视为 Windows loader 拥有的 TLS vector，也不能通过重复表项把同一块转交 loader 多次释放。以上是该文件版本的布局观察，不定义其他架构和 Windows 版本的公开 ABI。
+
+N23-64 的线程退出路径调用 RVA `0x7088c` 的 TLS 释放例程，`0x708dd` 取得 `root-0x10`，`0x708e6` 从中读取 32 位表项数。N23-32 对应例程 RVA `0x6ad7e` 从 TEB `+0x2c` 取得原表，`0x6adba` 取得 `root-8`，`0x6adbf` 从中读取 32 位表项数。另查看文件版本 `10.0.26100.9974` 的 x86 ntdll：`LdrShutdownThread` RVA `0x37c6c` 调用 RVA `0x6aafe` 的释放例程，`0x6ab3a` / `0x6ab3f` 同样取得 `root-8` 并读取数量。x86 的表项宽度为 4 字节，不能沿用 x64 的表前偏移和宽度。
+
+Wine 12.0-rc2 固定提交 `ebef8a7e271b403529f7f757c1e3e9e699165ff9` 的 [ntdll loader.c](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/ntdll/loader.c)以进程堆分配 `tls_module_count * sizeof(void *)` 的表，模块数增加时沿其装载流程扩展表；没有上述 N26 表前布局。该分配的实际字节数由 [HeapSize](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsize)按同一堆和原分配地址取得。该接口失败返回 `(SIZE_T)-1`，不提供 LastError；后端诊断不读取未定义的错误值。Wine 的分配方式不能用来推导 Windows 的内部布局。
 
 ## 跨模式执行与 WoW64
 

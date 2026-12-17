@@ -1,27 +1,125 @@
 diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
 --- a/dlls/ntdll/unix/unix_private.h
 +++ b/dlls/ntdll/unix/unix_private.h
-@@ -101,10 +101,13 @@
+@@ -101,10 +101,10 @@
              main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64);
  }
  
-+extern PEB *peb;
-+
- static inline ULONG_PTR get_system_affinity_mask(void)
- {
+-static inline ULONG_PTR get_system_affinity_mask(void)
+-{
 -    if (cpu_count >= sizeof(ULONG_PTR) * 8) return ~(ULONG_PTR)0;
 -    return ((ULONG_PTR)1 << cpu_count) - 1;
-+    ULONG num_cpus = peb->NumberOfProcessors;
++static inline ULONG_PTR get_system_affinity_mask( ULONG num_cpus )
++{
 +    if (num_cpus >= sizeof(ULONG_PTR) * 8) return ~(ULONG_PTR)0;
 +    return ((ULONG_PTR)1 << num_cpus) - 1;
  }
  
  
-@@ -212,7 +215,6 @@
- extern const char *user_name;
- extern const char **dll_paths;
- extern const char **system_dll_paths;
--extern PEB *peb;
- extern DWORD pid;
- extern USHORT *uctable;
- extern USHORT *lctable;
+@@ -307,7 +307,6 @@
+ extern void *anon_mmap_fixed( void *start, size_t size, int prot, int flags );
+ extern void *anon_mmap_alloc( size_t size, int prot );
+ extern void virtual_init(void);
+-extern ULONG_PTR get_system_affinity_mask(void);
+ extern UINT_PTR get_host_page_size(void);
+ extern void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 );
+ extern NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size,
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -1116,7 +1116,7 @@
+     case ProcessBasicInformation:
+         {
+             PROCESS_BASIC_INFORMATION pbi;
+-            const ULONG_PTR affinity_mask = get_system_affinity_mask();
++            const ULONG_PTR affinity_mask = get_system_affinity_mask( peb->NumberOfProcessors );
+ 
+             if (size >= sizeof(PROCESS_BASIC_INFORMATION))
+             {
+@@ -1395,7 +1395,7 @@
+         len = sizeof(ULONG_PTR);
+         if (size == len)
+         {
+-            const ULONG_PTR system_mask = get_system_affinity_mask();
++            const ULONG_PTR system_mask = get_system_affinity_mask( peb->NumberOfProcessors );
+ 
+             SERVER_START_REQ(get_process_info)
+             {
+@@ -1616,7 +1616,7 @@
+     case ProcessBasicInformation:
+         {
+             PROCESS_BASIC_INFORMATION64 pbi;
+-            const ULONG_PTR affinity_mask = get_system_affinity_mask();
++            const ULONG_PTR affinity_mask = get_system_affinity_mask( peb->NumberOfProcessors );
+ 
+             if (size >= sizeof(PROCESS_BASIC_INFORMATION64))
+             {
+@@ -1694,7 +1694,7 @@
+ 
+     case ProcessAffinityMask:
+     {
+-        const ULONG_PTR system_mask = get_system_affinity_mask();
++        const ULONG_PTR system_mask = get_system_affinity_mask( peb->NumberOfProcessors );
+ 
+         if (size != sizeof(DWORD_PTR)) return STATUS_INVALID_PARAMETER;
+         if (*(PDWORD_PTR)info & ~system_mask)
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -2225,7 +2225,7 @@
+     case ThreadBasicInformation:
+     {
+         THREAD_BASIC_INFORMATION info;
+-        const ULONG_PTR affinity_mask = get_system_affinity_mask();
++        const ULONG_PTR affinity_mask = get_system_affinity_mask( peb->NumberOfProcessors );
+ 
+         SERVER_START_REQ( get_thread_info )
+         {
+@@ -2258,7 +2258,7 @@
+ 
+     case ThreadAffinityMask:
+     {
+-        const ULONG_PTR affinity_mask = get_system_affinity_mask();
++        const ULONG_PTR affinity_mask = get_system_affinity_mask( peb->NumberOfProcessors );
+         ULONG_PTR affinity = 0;
+ 
+         SERVER_START_REQ( get_thread_info )
+@@ -2360,7 +2360,7 @@
+ 
+     case ThreadGroupInformation:
+     {
+-        const ULONG_PTR affinity_mask = get_system_affinity_mask();
++        const ULONG_PTR affinity_mask = get_system_affinity_mask( peb->NumberOfProcessors );
+         GROUP_AFFINITY affinity;
+ 
+         memset( &affinity, 0, sizeof(affinity) );
+@@ -2598,7 +2598,7 @@
+         {
+             req->handle   = wine_server_obj_handle( handle );
+             req->affinity = req_aff;
+-            req->system_affinity = get_system_affinity_mask();
++            req->system_affinity = get_system_affinity_mask( peb->NumberOfProcessors );
+             req->mask     = SET_THREAD_INFO_AFFINITY;
+             status = wine_server_call( req );
+         }
+@@ -2652,7 +2652,7 @@
+         {
+             req->handle   = wine_server_obj_handle( handle );
+             req->affinity = affinity_mask;
+-            req->system_affinity = get_system_affinity_mask();
++            req->system_affinity = get_system_affinity_mask( peb->NumberOfProcessors );
+             req->mask     = SET_THREAD_INFO_GROUP_AFFINITY;
+             status = wine_server_call( req );
+         }
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3583,7 +3583,7 @@
+     info->MmNumberOfPhysicalPages = info->MmHighestPhysicalPage - info->MmLowestPhysicalPage;
+     info->AllocationGranularity   = granularity_mask + 1;
+     info->LowestUserAddress       = (void *)0x10000;
+-    info->ActiveProcessorsAffinityMask = get_system_affinity_mask();
++    info->ActiveProcessorsAffinityMask = get_system_affinity_mask( cpu_count );
+     info->NumberOfProcessors      = cpu_count;
+     if (wow64) info->HighestUserAddress = (char *)get_wow_user_space_limit() - 1;
+     else info->HighestUserAddress = (char *)user_space_limit - 1;

@@ -41,46 +41,43 @@ void common_errors_restore(common_errors_t saved)
 
 #if !defined(_WIN64)
 typedef struct common_native_call {
-    uint64_t target, arguments[17];
+    uint64_t target, registers[4];
+    uint32_t stack, stack_count;
     uint16_t selector;
+    uint32_t frame; /* 当前 C32 调用方拥有的公共桥保存区地址。 */
 } common_native_call_t;
-extern uint16_t common_native_code_selector;
 uint64_t common_native_call64_asm(const common_native_call_t *call);
 bool common_copy_guest_abi64(gaddr_t destination, gaddr_t source, size_t size, common_copy_fault_t *fault);
-#endif
 
-uint64_t common_native_call64(gaddr_t target, const uint64_t arguments[17])
+uint64_t common_native_call64(gaddr_t target, const uint64_t *arguments, size_t count,
+    common_native_call_frame_t *frame)
 {
-#if defined(_WIN64)
-    typedef uint64_t (*call_t)(uint64_t, uint64_t, uint64_t, uint64_t,
-        uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
-        uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-    return ((call_t)(uintptr_t)target)(arguments[0], arguments[1], arguments[2], arguments[3],
-        arguments[4], arguments[5], arguments[6], arguments[7], arguments[8], arguments[9],
-        arguments[10], arguments[11], arguments[12], arguments[13], arguments[14],
-        arguments[15], arguments[16]);
-#else
-    common_native_call_t call = {.target = target, .selector = common_native_code_selector};
-    __movsb((BYTE *)call.arguments, (const BYTE *)arguments, sizeof(call.arguments));
+    common_native_call_t call = {.target = target, .selector = common_native_code_selector,
+        .frame = (uintptr_t)frame};
+    for (size_t i = 0; i < count && i < 4; i++)
+        call.registers[i] = arguments[i];
+    if (count > 4) {
+        call.stack = (uintptr_t)(arguments + 4);
+        call.stack_count = (uint32_t)(count - 4);
+    }
     return common_native_call64_asm(&call);
+}
 #endif
-}
-
-static void clear_arguments(uint64_t arguments[17])
-{
-    volatile uint64_t *slots = arguments;
-    for (unsigned i = 0; i < 17; i++) slots[i] = 0;
-}
 
 NTSTATUS common_query_guest(gaddr_t address, MEMORY_BASIC_INFORMATION64 *info)
 {
     common_errors_t saved = common_errors_save();
     uint64_t returned = 0;
-    uint64_t arguments[17];
-    clear_arguments(arguments);
-    arguments[0] = UINT64_MAX; arguments[1] = address; arguments[2] = MemoryBasicInformation;
-    arguments[3] = (uintptr_t)info; arguments[4] = sizeof(*info); arguments[5] = (uintptr_t)&returned;
-    NTSTATUS status = (NTSTATUS)common_native_call64(g_native_nt.query, arguments);
+#if defined(_WIN64)
+    typedef NTSTATUS (NTAPI *query_t)(HANDLE, PVOID, MEMORY_INFORMATION_CLASS, void *, SIZE_T, PSIZE_T);
+    NTSTATUS status = ((query_t)(uintptr_t)g_native_nt.query)((HANDLE)-1, (void *)(uintptr_t)address,
+        MemoryBasicInformation, info, sizeof(*info), (PSIZE_T)&returned);
+#else
+    const uint64_t arguments[] = {UINT64_MAX, address, MemoryBasicInformation,
+        (uintptr_t)info, sizeof(*info), (uintptr_t)&returned};
+    common_native_call_frame_t frame = {0};
+    NTSTATUS status = (NTSTATUS)common_native_call64(g_native_nt.query, arguments, 6, &frame);
+#endif
     common_errors_restore(saved);
     return status;
 }
@@ -88,11 +85,15 @@ NTSTATUS common_query_guest(gaddr_t address, MEMORY_BASIC_INFORMATION64 *info)
 NTSTATUS common_allocate_guest(gaddr_t *address, uint64_t *size, ULONG type, ULONG protection)
 {
     common_errors_t saved = common_errors_save();
-    uint64_t arguments[17];
-    clear_arguments(arguments);
-    arguments[0] = UINT64_MAX; arguments[1] = (uintptr_t)address;
-    arguments[3] = (uintptr_t)size; arguments[4] = type; arguments[5] = protection;
-    NTSTATUS status = (NTSTATUS)common_native_call64(g_native_nt.allocate, arguments);
+#if defined(_WIN64)
+    typedef NTSTATUS (NTAPI *allocate_t)(HANDLE, PVOID *, ULONG_PTR, PSIZE_T, ULONG, ULONG);
+    NTSTATUS status = ((allocate_t)(uintptr_t)g_native_nt.allocate)((HANDLE)-1, (PVOID *)address,
+        0, (PSIZE_T)size, type, protection);
+#else
+    const uint64_t arguments[] = {UINT64_MAX, (uintptr_t)address, 0, (uintptr_t)size, type, protection};
+    common_native_call_frame_t frame = {0};
+    NTSTATUS status = (NTSTATUS)common_native_call64(g_native_nt.allocate, arguments, 6, &frame);
+#endif
     common_errors_restore(saved);
     return status;
 }
@@ -100,11 +101,14 @@ NTSTATUS common_allocate_guest(gaddr_t *address, uint64_t *size, ULONG type, ULO
 NTSTATUS common_free_guest(gaddr_t *address, uint64_t *size, ULONG type)
 {
     common_errors_t saved = common_errors_save();
-    uint64_t arguments[17];
-    clear_arguments(arguments);
-    arguments[0] = UINT64_MAX; arguments[1] = (uintptr_t)address;
-    arguments[2] = (uintptr_t)size; arguments[3] = type;
-    NTSTATUS status = (NTSTATUS)common_native_call64(g_native_nt.release, arguments);
+#if defined(_WIN64)
+    typedef NTSTATUS (NTAPI *free_t)(HANDLE, PVOID *, PSIZE_T, ULONG);
+    NTSTATUS status = ((free_t)(uintptr_t)g_native_nt.release)((HANDLE)-1, (PVOID *)address, (PSIZE_T)size, type);
+#else
+    const uint64_t arguments[] = {UINT64_MAX, (uintptr_t)address, (uintptr_t)size, type};
+    common_native_call_frame_t frame = {0};
+    NTSTATUS status = (NTSTATUS)common_native_call64(g_native_nt.release, arguments, 4, &frame);
+#endif
     common_errors_restore(saved);
     return status;
 }
@@ -112,11 +116,15 @@ NTSTATUS common_free_guest(gaddr_t *address, uint64_t *size, ULONG type)
 NTSTATUS common_protect_guest(gaddr_t *address, uint64_t *size, ULONG protection, ULONG *previous)
 {
     common_errors_t saved = common_errors_save();
-    uint64_t arguments[17];
-    clear_arguments(arguments);
-    arguments[0] = UINT64_MAX; arguments[1] = (uintptr_t)address; arguments[2] = (uintptr_t)size;
-    arguments[3] = protection; arguments[4] = (uintptr_t)previous;
-    NTSTATUS status = (NTSTATUS)common_native_call64(g_native_nt.protect, arguments);
+#if defined(_WIN64)
+    typedef NTSTATUS (NTAPI *protect_t)(HANDLE, PVOID *, PSIZE_T, ULONG, PULONG);
+    NTSTATUS status = ((protect_t)(uintptr_t)g_native_nt.protect)((HANDLE)-1, (PVOID *)address,
+        (PSIZE_T)size, protection, previous);
+#else
+    const uint64_t arguments[] = {UINT64_MAX, (uintptr_t)address, (uintptr_t)size, protection, (uintptr_t)previous};
+    common_native_call_frame_t frame = {0};
+    NTSTATUS status = (NTSTATUS)common_native_call64(g_native_nt.protect, arguments, 5, &frame);
+#endif
     common_errors_restore(saved);
     return status;
 }
@@ -132,8 +140,9 @@ bool common_copy_guest(gaddr_t destination, gaddr_t source, size_t size, common_
 #if !defined(_WIN64)
     if (destination > UINT32_MAX || source > UINT32_MAX ||
         size > UINT32_MAX - destination + 1 || size > UINT32_MAX - source + 1) {
-        const uint64_t arguments[17] = {destination, source, size, (uintptr_t)fault};
-        return (uint8_t)common_native_call64((uintptr_t)common_copy_guest_abi64, arguments) != 0;
+        const uint64_t arguments[] = {destination, source, size, (uintptr_t)fault};
+        common_native_call_frame_t frame = {0};
+        return (uint8_t)common_native_call64((uintptr_t)common_copy_guest_abi64, arguments, 4, &frame) != 0;
     }
 #endif
     common_errors_t saved = common_errors_save();
@@ -260,10 +269,15 @@ bool common_same_object(HANDLE first, HANDLE second)
 bool common_same_object64(uint64_t first, uint64_t second)
 {
     common_errors_t saved = common_errors_save();
-    uint64_t args[17];
-    clear_arguments(args);
-    args[0] = first; args[1] = second;
-    bool same = (NTSTATUS)common_native_call64(g_native_nt.compare_objects, args) == 0;
+#if defined(_WIN64)
+    typedef NTSTATUS (NTAPI *compare_t)(HANDLE, HANDLE);
+    bool same = ((compare_t)(uintptr_t)g_native_nt.compare_objects)(
+        (HANDLE)(uintptr_t)first, (HANDLE)(uintptr_t)second) == 0;
+#else
+    const uint64_t args[] = {first, second};
+    common_native_call_frame_t frame = {0};
+    bool same = (NTSTATUS)common_native_call64(g_native_nt.compare_objects, args, 2, &frame) == 0;
+#endif
     common_errors_restore(saved);
     return same;
 }

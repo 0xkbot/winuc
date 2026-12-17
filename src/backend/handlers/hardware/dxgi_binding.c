@@ -40,6 +40,6 @@ void dxgi_init(void)
         adapter->lpVtbl->Release(adapter);
     }
     factory->lpVtbl->Release(factory);
-    api_register_methods(dxgi_bindings, DXGI_BINDING_COUNT, sizeof(void *) == 8);
+    api_register_methods(dxgi_bindings, DXGI_BINDING_COUNT);
     common_errors_restore(saved);
 }

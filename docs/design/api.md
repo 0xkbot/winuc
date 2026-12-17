@@ -22,7 +22,7 @@
 
 ## 注册与填表
 
-`api_exports.c` 定义唯一的内置 `api_exports` 数组、同原型入口及其初始化函数 `void api_exports_init(void)`；数组及函数只经 `api_int.h` 在 api 模块内共享。`api_init` 在登记模块通知及遍历模块前调用该函数，填写名称、HOOK、syscall 入口及签名；后续 target 的发布与清除仍由 `api.c` 负责。所有模块通知及初始模块登记均消费同一数组，绑定优先级与锁边界见下文。
+`api_exports.c` 定义唯一的内置 `api_exports` 数组、同原型入口及其初始化函数 `void api_exports_init(void)`；数组及函数只经 `api_int.h` 在 api 模块内共享。`api_init` 在登记模块通知及遍历模块前调用该函数，填写名称、HOOK 和 syscall 入口；后续 target 的发布与清除仍由 `api.c` 负责。普通内置数组与 WoW64 原生 NT 数组均经 api_register_exports 登记为静态导出集合；模块通知与初始登记按所属 ABI、模块名和导出名消费同一流程，不预先逐名解析原生 NT 地址。绑定优先级与锁边界见下文。
 
 ```c
 typedef struct api_binding {
@@ -33,7 +33,7 @@ typedef struct api_binding {
     uint64_t syscall_hook;              // 固定自定义 syscall 封装；0 表示按真实 NT 入口转交；发布后只读
 } api_binding_t;
 typedef struct api_export {
-    const char *module;                  // 静态小写模块名
+    const char * __ptr64 module;         // 静态小写模块名，两种ABI共用固定地址槽
     api_binding_t binding;               // handler 薄包装直接借用此记录取得原函数
 } api_export_t;
 
@@ -57,9 +57,14 @@ static struct {
     api_binding_t *methods;             // 所属专项持有的静态数组
     api_method_location_t *locations;   // api 一次分配 count 项，进程期持有
     size_t count;
-    bool code64;                       // 此集合所属 ABI，不在每条签名中重复存储
-} api_method_sets[11]; // WMI、DXGI、memory、context 及七个原生策略模块
+} api_method_sets[2]; // WMI、DXGI；实际方法属于承载ABI
 static size_t api_method_set_count;
+static struct {
+    api_export_t *exports;              // 所属模块持有静态导出数组
+    size_t count;
+    bool code64;                       // 同一数组所属ABI
+} api_export_sets[10];                  // 普通内置导出及九组WoW64原生导出
+static size_t api_export_set_count;
 ```
 
 模块内符号数组在模块登记时一次构造，count 表示有效项数；只有动态装卸的模块表保留 capacity 管理扩容。索引只保存 binding 指针，不复制实际地址、名称、handler 或签名。模块范围来自 Windows 的装载信息，仅用于本后端符号索引，不建立模块引用或替代 Windows 模块生命周期。
@@ -88,13 +93,14 @@ Windows loader 的进程级串行化见 [DllMain 的 loader lock 说明](https:/
 
 ```c
 /* 后端初始化，guest 执行前单线程；实际方法地址已由所属模块取得，
- * 关联指定 ABI 签名，借用静态模板至进程结束。 */
-void api_register_methods(api_binding_t *methods, size_t count, bool code64);
+ * 关联承载 ABI 签名，借用静态模板至进程结束。 */
+void api_register_methods(api_binding_t *methods, size_t count);
 /* 任意线程，内部共享锁；返回稳定只读借用，未登记返回 NULL。 */
 const api_binding_t *api_match(gaddr_t target);
 void api_init(void);
-/* HOST32 初始化期解析同进程 AMD64 ntdll 的既定名称并登记同一绑定数组。 */
-void api_register_native(api_binding_t *bindings, size_t count);
+/* guest前、单线程、无项目锁/VEH；借用所属模块的静态数组至进程结束。
+ * 关联指定ABI签名；实际target只由模块的导出遍历发布或卸载清零。 */
+void api_register_exports(api_export_t *exports, size_t count, bool code64);
 ```
 
 `api_match` 先二分定位 base 不大于目标地址的最后一个模块，以 `target - base < size` 判断归属，再二分匹配模块内的精确 target。无模块或无符号返回 NULL，不执行内存归属查询、导出读取或 `sigdb_find`。
@@ -103,13 +109,13 @@ void api_register_native(api_binding_t *bindings, size_t count);
 
 方法的名称、签名、handler 以及所属代码位置在初始化时确定。对象实例的创建、销毁不修改登记，api 不持有 COM 对象。
 
-临时真实接口释放前，api 登记非导出方法的模块名与 RVA 为只读位置；WoW64 原生 NT 模板沿首次模块登记取得完整地址归属。模块名及 RVA 只用于模块重载时恢复实际 target，target 仍是执行入口的唯一权威值。位置数组由 `api_register_methods` 按模板数量一次取得，进程期持有；模块名首次归属时复制并持有。
+临时真实接口释放前，api 登记非导出方法的模块名与 RVA 为只读位置。模块名及 RVA 只用于模块重载时恢复实际 target，target 仍是执行入口的唯一权威值。位置数组由 `api_register_methods` 按模板数量一次取得，进程期持有；模块名首次归属时复制并持有。
 
 HOST 方法登记通过 [GetModuleHandleExW](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getmodulehandleexw) 的 FROM_ADDRESS | UNCHANGED_REFCOUNT 与 [K32GetModuleBaseNameW](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getmodulebasenamew) 取得代码模块名，不增加模块引用；这两项实际失败同样经 common 固定通道终止。
 
-方法集合保留所属 ABI，以区分 WoW64 的同名 x86/x64 模块。后续模块加载按模块名、ABI 和固定 RVA 恢复 target，卸载清零 target；普通导出仍按新映像导出表解析。
+方法集合只属于承载 ABI。后续该 ABI 模块加载按模块名和固定 RVA 恢复方法 target，卸载清零 target；所有导出集合均按所属 ABI 和新映像导出表解析，原生 NT 不取得方法位置资源。
 
-方法只在初始化时登记，运行时不追加方法地址、扩容模块内符号数组，也不为登记建立重试、查重、别名链或空记录。静态方法数组和只读位置共同提供初始化与重载所需信息，不保存对象身份或 vtable 实例副本。WoW64 原生 NT 模板以 code64=true 登记，其余模板按宿主 ABI 登记。
+方法只在初始化时登记，运行时不追加方法地址、扩容模块内符号数组，也不为登记建立重试、查重、别名链或空记录。静态方法数组和只读位置共同提供初始化与重载所需信息，不保存对象身份或 vtable 实例副本。同址导出按所属 ABI 的静态集合登记顺序保留优先级；WMI / DXGI 方法仍优先于普通无 handler 导出。
 
 系统调用服务号表在上述索引完成后建立，只借用稳定 binding；syscall_hook 的调用规范、参数视图及封装归 [syscall](syscall.md#自定义入口与参数宏)，普通 hook 原型保持不变。
 

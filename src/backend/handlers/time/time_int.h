@@ -15,7 +15,7 @@ extern time_state_t g_time_state;
 #include "h_time.h"
 #include "backend/runtime/syscall.h"
 #if defined(UC_WIN_NATIVE64)
-extern api_binding_t time_native_bindings[4];
+extern api_export_t time_native_bindings[4];
 NTSTATUS NTAPI time_delay_entry(BOOLEAN alertable, PLARGE_INTEGER interval) UC_ABI(time_delay_entry);
 NTSTATUS NTAPI time_system_time_entry(PLARGE_INTEGER time) UC_ABI(time_system_time_entry);
 NTSTATUS NTAPI time_qpc_entry(PLARGE_INTEGER counter, PLARGE_INTEGER frequency) UC_ABI(time_qpc_entry);

@@ -43,8 +43,15 @@ void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buffer,
     if (!pe_export_lookup(common_ntdll(true), "NtQueryInformationProcess", &query))
         common_failure_fatal(&(common_failure_t){.operation = "native_export", .status = 0,
             .reason = "NtQueryInformationProcess"});
-    const uint64_t arguments[17] = {process, 27, (uintptr_t)name, sizeof(*name) + NAME_BYTES, 0};
-    NTSTATUS status = (NTSTATUS)common_native_call64(query, arguments);
+#if defined(_WIN64)
+    typedef NTSTATUS (NTAPI *query_t)(HANDLE, PROCESSINFOCLASS, void *, ULONG, ULONG *);
+    NTSTATUS status = ((query_t)(uintptr_t)query)((HANDLE)(uintptr_t)process,
+        (PROCESSINFOCLASS)27, name, sizeof(*name) + NAME_BYTES, NULL);
+#else
+    const uint64_t arguments[] = {process, 27, (uintptr_t)name, sizeof(*name) + NAME_BYTES, 0};
+    common_native_call_frame_t bridge = {0};
+    NTSTATUS status = (NTSTATUS)common_native_call64(query, arguments, 5, &bridge);
+#endif
     if (status < 0)
         common_failure_fatal(&(common_failure_t){.operation = "NtQueryInformationProcess", .status = (uint32_t)status,
             .reason = "write_archive_image"});

@@ -1,4 +1,6 @@
 ; Synchronous Win64-to-cdecl32 call using the current real HOST stack.
+extern context_native_call32_host_enter:proc
+extern context_native_call32_host_leave:proc
 .code
 context_native_call32_entry proc frame
     push rbx
@@ -42,6 +44,24 @@ context_native_call32_entry proc frame
     .endprolog
     stmxcsr [rsp+0C0h]
     fnstcw [rsp+0C4h]
+    ; Explicit borrowed layouts: common frame@arg6, original GUEST64 fields@arg7.
+    mov rax, [rsp+158h]
+    mov [rsp+0C8h], rax
+    mov rax, [rsp+160h]
+    mov [rsp+0D0h], rax
+    ; The two concrete domain transitions may install legacy FP state. Protect
+    ; this caller's ABI state above, and retain the actual arguments across them.
+    mov rbx, rcx
+    mov rsi, rdx
+    mov rdi, r8
+    mov rbp, r9
+    mov [rsp+0D8h], r9
+    mov rcx, r9
+    call context_native_call32_host_enter
+    mov rcx, rbx
+    mov rdx, rsi
+    mov r8, rdi
+    mov r9, rbp
     mov r10, r9
     mov r9, [r10]
     mov esi, [r9+98h]
@@ -70,6 +90,17 @@ context_native_call32_entry proc frame
     db 48h, 8Dh, 15h         ; lea rdx,[rip+call32_enter]
 call32_enter_displacement:
     dd call32_enter - call32_enter_displacement - 4
+    ; Pair Windows' conversion stack with the HOST conversion registers.
+    ; No C call or stack probe runs between installing this view and switching SP.
+    mov r10, [rsp+0C8h]
+    mov r11, [r10]
+    mov qword ptr gs:[8h], r11
+    mov r11, [r10+8]
+    mov qword ptr gs:[10h], r11
+    mov r11, [r10+10h]
+    mov qword ptr gs:[1478h], r11
+    mov r11d, [r10+18h]
+    mov dword ptr gs:[1748h], r11d
     mov rsp, rbx
     push rax
     push rdx
@@ -88,6 +119,28 @@ call32_enter:
     db 0CBh
 call32_return64:
     mov rsp, [rsi]
+    ; This actual HOST exit updates the same entering common frame.
+    mov r10, [rsp+0C8h]
+    mov r11, qword ptr gs:[8h]
+    mov [r10], r11
+    mov r11, qword ptr gs:[10h]
+    mov [r10+8], r11
+    mov r11, qword ptr gs:[1478h]
+    mov [r10+10h], r11
+    mov r11d, dword ptr gs:[1748h]
+    mov [r10+18h], r11d
+    ; Return to this entry's original GUEST64 stack view before any C continuation.
+    mov r10, [rsp+0D0h]
+    mov r11, [r10]
+    mov qword ptr gs:[8h], r11
+    mov r11, [r10+8]
+    mov qword ptr gs:[10h], r11
+    mov r11, [r10+10h]
+    mov qword ptr gs:[1478h], r11
+    mov r11d, [r10+18h]
+    mov dword ptr gs:[1748h], r11d
+    mov rcx, [rsp+0D8h]
+    call context_native_call32_host_leave
     mov rax, [rsi+16]
     ldmxcsr [rsp+0C0h]
     fldcw [rsp+0C4h]

@@ -14,6 +14,9 @@ uc_err loader_image_init(struct runtime_instance *owner, const wchar_t *path, ui
                          uc_win_info *info, bool *pe);
 /* 初始化实例关闭时恢复借用的主模块身份；映像引用保留至进程结束。 */
 void loader_image_detach(void);
+/* Main EXE registration fact, borrowed through image lifetime; zero for DLL/raw/no TLS.
+ * Current HOST, no lock/API/allocation; Windows writes the index at this address. */
+gaddr_t loader_tls_index_address(void);
 HMODULE loader_module(void);
 const wchar_t *loader_path(void);
 #endif

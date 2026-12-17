@@ -27,9 +27,6 @@ set(UC_WIN_BACKEND_SOURCES
 
 add_library(ucwin_backend OBJECT ${UC_WIN_BACKEND_SOURCES})
 target_compile_options(ucwin_backend PRIVATE ${UC_WIN_C_FLAGS})
-# 保留实际 C 拷贝调用，让 x64 / WoW64 的实际访存异常沿 Windows 调用帧进入局部 SEH。
-set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/common_access.c APPEND PROPERTY
-  COMPILE_OPTIONS /clang:-fno-builtin-memcpy)
 target_include_directories(ucwin_backend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 # ---- Unicorn 2.1.4（外部克隆，已打补丁）与后端同一 unicorn 目标 ----
@@ -160,6 +157,7 @@ else()
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/*.h)
   set(UC_WIN_NATIVE64_ASM ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_native_x64.asm
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_native_call_x64.asm
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_native_return_x64.asm
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_native_probe_x64.asm)
   set(UC_WIN_NATIVE64_OBJECTS)
   foreach(native_source IN LISTS UC_WIN_NATIVE64_C UC_WIN_NATIVE64_ASM)

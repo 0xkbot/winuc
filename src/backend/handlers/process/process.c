@@ -187,7 +187,7 @@ BOOL process_get_process_affinity_mask(const api_binding_t *b, HANDLE process, P
 #if defined(UC_WIN_NATIVE64)
 NTSTATUS NTAPI process_query_information_entry(HANDLE process, PROCESSINFOCLASS info_class, PVOID info, ULONG length, PULONG returned)
 {
-    return process_nt_query_information_process(&process_native_bindings[0], process, info_class, info, length, returned);
+    return process_nt_query_information_process(&process_native_bindings[0].binding, process, info_class, info, length, returned);
 }
 NTSTATUS NTAPI process_query_information_entry_syscall(SYSCALL_PARAMETERS)
 {
@@ -195,20 +195,21 @@ NTSTATUS NTAPI process_query_information_entry_syscall(SYSCALL_PARAMETERS)
 }
 #elif !defined(_WIN64)
 /* 共享指针和入口在注册时写入，静态存储只做零初始化。 */
-#define PROCESS_NATIVE_METHODS(X) \
+#define PROCESS_NATIVE_EXPORTS(X) \
     X(0, "NtQueryInformationProcess", process_query_information_entry, process_query_information_entry_syscall_abi64)
-api_binding_t process_native_bindings[1] = {0};
+api_export_t process_native_bindings[1] = {0};
 void process_register_native(void)
 {
-    const uint64_t args[17] = {0};
-    common_native_call64((uintptr_t)process_init_abi64, args);
-#define METHOD_BINDING(index, symbol, entry, syscall_entry) \
-    process_native_bindings[index].name = symbol; \
-    process_native_bindings[index].hook = (uintptr_t)entry##_abi64; \
-    process_native_bindings[index].syscall_hook = (uintptr_t)syscall_entry;
-    PROCESS_NATIVE_METHODS(METHOD_BINDING)
-#undef METHOD_BINDING
-    api_register_native(process_native_bindings, sizeof(process_native_bindings) / sizeof(process_native_bindings[0]));
+    common_native_call_frame_t bridge = {0};
+    common_native_call64((uintptr_t)process_init_abi64, NULL, 0, &bridge);
+#define EXPORT_BINDING(index, symbol, entry, syscall_entry) \
+    process_native_bindings[index].module = "ntdll.dll"; \
+    process_native_bindings[index].binding.name = symbol; \
+    process_native_bindings[index].binding.hook = (uintptr_t)entry##_abi64; \
+    process_native_bindings[index].binding.syscall_hook = (uintptr_t)syscall_entry;
+    PROCESS_NATIVE_EXPORTS(EXPORT_BINDING)
+#undef EXPORT_BINDING
+    api_register_exports(process_native_bindings, sizeof(process_native_bindings) / sizeof(process_native_bindings[0]), true);
 }
-#undef PROCESS_NATIVE_METHODS
+#undef PROCESS_NATIVE_EXPORTS
 #endif

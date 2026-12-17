@@ -28,16 +28,18 @@ typedef const uintptr_t *syscall_args_t;
 
 /* 后端初始化：API索引及两种ABI绑定完成后，guest执行前单线程调用一次。 */
 void syscall_init(void);
-/* CPU已停、当前承载线程、无项目锁/VEH。arguments返回原栈参数视图；
- * 收录时返回稳定binding借用并设置最终PC/SP；未收录返回NULL并设置
- * STATUS_INVALID_SYSTEM_SERVICE与返回桩。门帧实际写入失败沿common致命路径。 */
-const struct api_binding *syscall_prepare(runtime_cpu_state_t *context,
+struct runtime_instance;
+/* 实例关闭已经完成真实在途收尾后，释放其原生系统门代码。 */
+void syscall_close(struct runtime_instance *owner);
+/* CPU已停、HOST本线程、无项目锁/VEH；返回只读binding或NULL。
+ * 日志arguments始终为原参数区；AMD64无handler保持原SP和门寄存器进入系统门，
+ * 返回代码归owner。x86无handler直接借用原参数区进入WoW64门；未收录同样交系统处理。
+ * handler/x86适配仅构造各自必要控制帧，失败沿原边界处理。 */
+const struct api_binding *syscall_prepare(struct runtime_instance *owner, runtime_cpu_state_t *context,
     gaddr_t continuation, runtime_syscall_gate_t gate, gaddr_t *arguments);
 
 /* GUEST门返回桩，按实际门帧恢复原SP、续行及ABI寄存器；不由C调用。 */
-void syscall_gate_return(void);
-#if defined(_WIN64)
 void syscall_handler_return(void);
-#endif
+
 
 #endif

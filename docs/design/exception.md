@@ -227,6 +227,7 @@ HOST 捕获范围与 NT 安装窗口见 [common](context.md#现场安装与续�
 | `dlls/ntdll/unix/signal_x86_64.c` 的 `call_user_exception_dispatcher` | 给用户处理器的异常栈保留原 CONTEXT（含 TF）；重定向至 KiUserExceptionDispatcher 后，仅清实际分派执行现场的 TF、DF、AC，与同文件硬件异常运输路径一致，避免调试 ntdll 自身的分派指令 |
 | `dlls/ntdll/unix/signal_x86_64.c` 的 `set_thread_wow64_context` | EXTENDED_REGISTERS 写入 FXSAVE 后，将 syscall frame 的 `xstate.Mask` 置入 legacy x87/SSE 有效位；FLOATING_POINT 随后只覆盖 x87 数据并置 x87 位。两组同时请求时，x87 取 FLOAT、SSE 取 EXTENDED。有效位随该系统调用帧由 XRSTOR 消费，不增加后端状态；未请求组件保持原值 |
 | `dlls/wow64/syscall.c` 的 `call_user_exception_dispatcher` | 有 `ctx32_ptr` 时，分派帧的请求 legacy 浮点组取原始输入；组复制复用 RtlCopyContext，FLOAT/EXTENDED 两种表示保持一致，同时请求时按相同的 FLOAT x87 / EXTENDED SSE 规则合并。扩展 XSTATE 继续沿原系统布局复制；没有 `ctx32_ptr` 的硬件异常继续使用系统取得的现场 |
+| `dlls/wow64cpu/cpu.c` 的 `BTCpuResetToConsistentState` | 在本次 AMD64→x86 转换调用处按原始 AMD64 `ContextFlags` 选择 CONTROL、INTEGER、SEGMENTS、DEBUG_REGISTERS、FLOATING_POINT 有效组；浮点组同时产生 x86 FLOATING_POINT 与 EXTENDED_REGISTERS。未有效的 DEBUG 不进入 `BTCpuSetContext`，不把未定义字节作为调试寄存器请求。栈上基础 `I386_CONTEXT` 不携带 XSTATE 标志；扩展状态继续由原系统异常布局传递 |
 
 ```mermaid
 sequenceDiagram
@@ -247,8 +248,6 @@ sequenceDiagram
 
 FLOAT/EXTENDED 同时请求时，补丁按 x87 取 FLOAT、SSE 取 EXTENDED 合并两种表示；未请求的组件保持原值，不据此增加易失 XMM 的 API 返回保证。原生接口与后端状态所有权不改变。
 
-### Wine AMD64 展开栈槽读取
+### Wine AMD64 展开失败边界
 
-当前 [wine-amd64-unwind.patch](../../patches/wine-amd64-unwind.patch)在 AMD64 `RtlVirtualUnwind2` 的 `UWOP_PUSH_NONVOL` 恢复寄存器前，用 `NtQueryVirtualMemory(MemoryBasicInformation)` 判定该栈槽的 8 字节是否处于已提交、可读且无 guard 的内存。
-
-可读时沿原实现读取并推进工作 RSP。查询失败或地址不可读时返回 `STATUS_ACCESS_VIOLATION`，本次搜索不消费该帧的展开输出。AMD64 搜索入口将这个 PE 虚拟展开结果作为 `STATUS_UNHANDLED_EXCEPTION` 返回，`dispatch_exception` 用原异常记录和分派现场调用 `NtRaiseException(..., FALSE)`。同一读取发生在真实展开时，错误沿 `RtlUnwindEx` 原有失败路径交付。
+AMD64 搜索和真实展开沿固定 Wine 的 RtlVirtualUnwind2 / RtlUnwindEx 原流程执行。后端不在 UWOP_PUSH_NONVOL 读取前查询栈槽页面，不将预检结果改写为第二次机会，也不修复 guest 栈或展开数据。展开中实际访问产生的异常与终止仍交系统处理，遵守[异常归属](#异常归属与执行边界)。

@@ -112,14 +112,14 @@ C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`
 
 | 范围 | 选项 | 作用 |
 |---|---|---|
-| `src/backend/common/common_access.c`、`src/backend/handlers/thread/thread.c` | `/clang:-fno-builtin-memcpy` | 禁止将显式 `memcpy` 调用作为内建函数展开；线程 CONTEXT 访问借此保留实际被调函数帧，让访存异常进入调用方的局部 SEH |
+| `src/backend/handlers/thread/thread.c` | `/clang:-fno-builtin-memcpy` | 禁止将显式 `memcpy` 调用作为内建函数展开；线程 CONTEXT 访问借此保留实际被调函数帧，让访存异常进入调用方的局部 SEH |
 | `src/backend/runtime/memory.c` | `/clang:-fno-builtin-memcmp` | 保留标准 `memcmp` 的实际调用，让代码页比较的实际访存异常进入所属局部 SEH |
 | PE32 内嵌的 AMD64 C 源文件 | `/clang:-fno-builtin` | 由根目录的自定义命令单独编译，生成 AMD64 对象 |
 | 上述共源编译及真实 WoW64 适配的 AMD64 C 源文件 | `/EHa` | 启用异步异常处理；嵌入 AMD64 编译统一定义 `UC_WIN_NATIVE64`，同源接口以对应 ABI 的内部链接名调用 |
 | 链接 | `/INCREMENTAL:NO` | 禁用增量链接，汇编导出的陷阱桩与探测指令标号必须指向真实指令，不能由 ILT 跳板替代 |
 | x86 的 `common/common_native_x86.asm`、`runtime/context/context_x86.asm` | `/safeseh` | 生成与 x86 SafeSEH 兼容的汇编对象 |
 
-`common_access.c` 当前通过独立的 `copy_bytes` 函数执行字节拷贝，函数内部使用 `__movsb`；其实际调用帧由 `noinline` 保留，不依赖标准 `memcpy` 调用。上表仍列出 CMake 对该文件配置的选项。
+`common_access.c` 通过独立的 `copy_bytes` 函数执行字节拷贝，函数内部使用 `__movsb`；其实际调用帧由 `noinline` 保留，不需要 `-fno-builtin-memcpy`。
 
 `-fno-builtin-memcpy` / `-fno-builtin-memcmp` 只用于表内文件，不关闭整个后端的优化。访存结果的处理边界见 [common](design/common.md#访存与参数)。选项定义见 [Clang 内建函数选项](https://clang.llvm.org/docs/ClangCommandLineReference.html#cmdoption-clang-fno-builtin)、[MSVC 增量链接](https://learn.microsoft.com/en-us/cpp/build/reference/incremental-link-incrementally?view=msvc-170)与 [SafeSEH](https://learn.microsoft.com/en-us/cpp/build/reference/safeseh-image-has-safe-exception-handlers?view=msvc-170)。
 
@@ -217,7 +217,7 @@ bash scripts/fetch-wine.sh
 bash scripts/build-wine.sh
 ```
 
-fetch 脚本并行下载官方 12.0-rc2 xz 源码包，应用 rc2 到该固定 master 提交的上游增量，再应用 `wine-wow64-context.patch`、`wine-amd64-unwind.patch`、`wine-registry-output.patch` 与 `wine-peb-affinity.patch`。已有源码由调用方管理替换，`WINE_SOURCE_URL` 可指定同一 rc2 源码包的镜像 URL。下载目录由本次 fetch 调用取得并在退出时释放。默认提交只在明确升级时更新，不跟随浮动 master 自动变化。
+fetch 脚本并行下载官方 12.0-rc2 xz 源码包，应用 rc2 到该固定 master 提交的上游增量，再应用下表中的项目补丁。已有源码由调用方管理替换，`WINE_SOURCE_URL` 可指定同一 rc2 源码包的镜像 URL。下载目录由本次 fetch 调用取得并在退出时释放。默认提交只在明确升级时更新，不跟随浮动 master 自动变化。
 
 build 脚本完整编译同一份源码的 Unix 运行组件、wineserver 和两种 PE 模块，再安装到 `build/wine-context/install`。当前 Linux x86-64 平台的可选运行功能通过显式 with 选项启用，包括 X11/Wayland、OpenGL/Vulkan/OpenCL、ALSA/PulseAudio/OSS、VA-API/FFmpeg/GStreamer、打印、摄像与扫描、USB、智能卡、网络认证和 Win16；构建机提供对应开发依赖，镜像提供对应运行库。测试目标独立于运行功能，继续按需回归。当前固定源码配套 Wine Mono 11.3.0 和 Wine Gecko 2.47.4；build 脚本按源码中的配套版本下载两种 Gecko 架构和 Mono 的官方安装包，保存在正式运行目录的 share/wine/mono、share/wine/gecko，供干净前缀离线初始化和实际加载使用。运行组件均来自本次固定源码构建，不混装其它版本的 ntdll、wow64 或 server。替换旧版本时，先结束使用该目录的 Wine 进程并移除旧 obj、install，再从新源码构建；构建与安装期间不从该输出目录启动 Wine。
 
@@ -227,7 +227,14 @@ build 脚本完整编译同一份源码的 Unix 运行组件、wineserver 和两
 bash scripts/build-wine.sh src/third_party/wine build/wine-context
 ```
 
-四份补丁在当前固定源码中的职责分别见[现场安装与异常桥](design/exception.md#wine-现场安装与异常桥)、[AMD64 展开栈槽读取](design/exception.md#wine-amd64-展开栈槽读取)、[注册表失败输出](handlers.md#输出与编码)和[Wine 亲和性兼容](handlers.md#wine-亲和性兼容)。后端使用相同的系统现场、异常、注册表与亲和性接口，修补运行目录由上述构建统一取得。
+| 补丁 | 当前固定源码中的职责 |
+|---|---|
+| `wine-wow64-context.patch` | [现场安装与异常桥](design/exception.md#wine-现场安装与异常桥)中的 FP/XSTATE 和异常交接 |
+| `wine-amd64-continue-segments.patch` | [原生完整现场恢复](design/context.md#现场安装与续行原语)安装请求的 CS/SS，由既有系统返回恢复执行模式 |
+| `wine-registry-output.patch` | [注册表失败输出](handlers.md#输出与编码) |
+| `wine-peb-affinity.patch` | [Wine 亲和性兼容](handlers.md#wine-亲和性兼容) |
+
+后端使用相同的系统现场、异常、注册表与亲和性接口，修补运行目录由上述构建统一取得。
 
 ### 启动 Windows Python
 

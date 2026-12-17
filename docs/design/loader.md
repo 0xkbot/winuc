@@ -1,6 +1,6 @@
 # 样本装载与 TLS
 
-通过原 UC 控制接口初始化，契约见 [runtime](runtime.md#c-控制接口)。loader 根据文件开头的 MZ 标记选择 PE 或原始二进制装载；PE 路径负责请求 Windows 映射、原文件重定位、绑定导入、登记 TLS 数据及受管页，原始二进制路径直接分配受管内存并读入字节，均返回实际装载地址。它不创建样本主线程，也不调用入口、初始 TLS callback 或 DllMain。Python 脚本通过 Uc 使用执行能力，可选择 run 完整启动或手动 emu_start。
+通过原 UC 控制接口初始化，契约见 [runtime](runtime.md#c-控制接口)。loader 根据文件开头的 MZ 标记选择 PE 或原始二进制装载；PE 路径负责请求 Windows 映射、必要的 EXE 补充重定位、绑定导入、登记 TLS 数据及受管页，原始二进制路径直接分配受管内存并读入字节，均返回实际装载地址。它不创建样本主线程，也不调用入口、初始 TLS callback 或 DllMain。Python 脚本通过 Uc 使用执行能力，可选择 run 完整启动或手动 emu_start。
 
 阅读顺序：[职责](#职责) → [装载接口](#接口)与[系统装载结果](#装载) → [启动 CONTEXT](#启动-dll-的-context)、[TLS 通知](#静态-tls-与真实线程通知)与[指定基址](#指定基址) → [状态及回调接口](#状态)。
 
@@ -19,6 +19,9 @@ uc_err loader_image_init(struct runtime_instance *owner, const wchar_t *path,
 void loader_image_detach(void); /* 关闭初始化实例时恢复借用的主模块身份 */
 HMODULE loader_module(void);
 const wchar_t *loader_path(void);
+/* 当前进程，无锁、无分配；借用存活主 EXE 的 AddressOfIndex VA。
+ * 没有主 EXE 静态 TLS 时返回 0；不读取或改写该地址中的 Windows 索引。 */
+gaddr_t loader_tls_index_address(void);
 ```
 
 ## 装载
@@ -40,10 +43,12 @@ allocation 一经取得就由 memory 的唯一 owner 记录持有；文件读取
 | 装载职责 | 当前 loader 的处理 |
 |---|---|
 | 映像映射、页面保护及系统模块登记 | 调用 `LoadLibraryExW(映射文件, NULL, DONT_RESOLVE_DLL_REFERENCES)`，复用 Windows 的装载结果；`base` 为 0 时使用 `path`，否则先用[指定基址](#指定基址)副本请求首选地址，实际装载失败后改用原文件 |
-| 原文件路径的重定位 | 按实际基址与内存头部 ImageBase 的差值应用重定位并更新 ImageBase；空目录没有转换项，不据此拒绝。`info`、主模块身份及受管范围均使用实际 `HMODULE` |
+| 系统映射后的重定位 | 原文件与首选地址副本装载成功后汇合：DLL 使用系统已完成的重定位，不再次改写重定位目标；作为分析映像装载的 EXE 按实际基址与映射头部 ImageBase 的差值补充重定位。两者将头部 ImageBase 更新为实际地址；空目录没有转换项，不据此拒绝。`info`、主模块身份及受管范围均使用实际 `HMODULE` |
 | 导入绑定 | 按导入描述符逐项调用 `LoadLibraryA` 装载依赖，再以 `GetProcAddress`（名称或序号）填写 IAT。Windows 负责依赖的初始化、转发与 API set 解析。依赖按 [region 的取指归属判定](memory.md#取指归属判定)属于普通模块，采用原生执行 |
 | 静态 TLS 数据 | 样本带 TLS directory 时正常装载真实 DLL 载体，由 Windows 注册同一 TLS 模板与索引，见[静态 TLS 与真实线程通知](#静态-tls-与真实线程通知) |
 | 样本执行 | 构造不调用样本入口或初始 TLS；`run(init=True)` 或脚本手动执行承担初始化，见[执行职责边界](#执行职责边界) |
+
+DLL 的系统重定位与 EXE 的补充重定位采用不同职责：固定 Wine 12.0-rc2 源码的 [perform_relocations / build_module](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/ntdll/loader.c)先处理 DLL 重定位，再判断是否解析导入；非主模块 EXE 不由该系统路径重定位。不能从 DONT_RESOLVE_DLL_REFERENCES 推导系统没有重定位 DLL。
 
 映像重定位完成后、装载依赖前，loader 通过 memory 的构造准备接口按 Windows 实际保护撤 X，暂不发布 region；本次准备记录只保存实际段范围与原保护。如果依赖 DLL 在初始化期间回调样本，目标取指引发的 NX 不属于尚未发布的接管范围。Windows 继续处理该异常及依赖装载结果；装载实际失败时，loader 回收本次资源并返回 `UC_ERR_MAP`。
 
@@ -59,7 +64,7 @@ WinUc 的样本映像保持 DONT_RESOLVE_DLL_REFERENCES 分析装载，run 为�
 
 ### 静态 TLS 与真实线程通知
 
-TLS 数据由 Windows 拥有，后端不管理 guest 的 TLS/FLS 槽与 TEB TLS 数组。[PE 格式的 TLS directory](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-directory)将模板起止、索引地址及回调数组定义为 VA；[DLL 数据](https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-data)明确说明，Windows Vista 起支持动态装载 DLL 的静态 TLS。
+TLS 数据块、动态 TLS/FLS 槽和真实 TEB 的系统 TLS 数组由 Windows 拥有。带静态 TLS 的主 EXE 另由 runtime 提供受管仿真的[静态 TLS 寻址视图](runtime.md#静态-tls-寻址视图)，借用同一数据块，不改写真实系统表。[PE 格式的 TLS directory](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-directory)将模板起止、索引地址及回调数组定义为 VA；[DLL 数据](https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-data)明确说明，Windows Vista 起支持动态装载 DLL 的静态 TLS。
 
 `loader_image_init` 在 Windows 映射与导入绑定完成后，为带 TLS directory 的样本写入 `%TEMP%\uc-tls-<pid>.dll`，再正常调用 `LoadLibraryW` 装载该载体。载体是同架构的真实 PE DLL，只包含原生返回 TRUE 的 DllMain、TLS directory、一个后端原生回调、空导入描述符和内部地址的重定位。
 
@@ -81,16 +86,16 @@ flowchart TD
     copy --> preferred[LoadLibraryExW 副本]
     preferred -->|成功| accepted[使用实际 HMODULE]
     preferred -->|实际失败| original
-    original -->|成功| relocate[保留既有映像重定位]
-    relocate --> accepted
+    original -->|成功| accepted
     original -->|Windows 返回失败| failed[按实际调用失败返回]
-    accepted --> bind[绑定导入 / 登记 TLS / 登记实际受管范围]
+    accepted --> relocate[EXE 补充实际地址差值 / DLL 保留系统重定位]
+    relocate --> bind[绑定导入 / 登记 TLS / 登记实际受管范围]
     bind --> info[返回实际 image_base / 入口 / TLS 地址]
 ```
 
 首选请求使用既有文件副本转换：按文件中的重定位项对 `HIGHLOW` / `DIR64` 加地址差值，跳过 `ABSOLUTE`；目录为空时没有转换项，不拒绝。副本头部 `ImageBase` 写为请求地址，清除 `DYNAMIC_BASE`（0x40）与 `FORCE_INTEGRITY`（0x80），使 Windows 按该首选地址装载；副本中的签名不再成立。副本写入 `%TEMP%\uc-<pid>\<原文件名>`，通过 `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)` 交 Windows。
 
-副本 IO 或 Windows 装载实际失败后，直接用原文件交 Windows 装载；Windows 成功返回任何地址都接受。成功装载副本后，在实际映像中恢复原 `DllCharacteristics`，不按请求地址访问映像，也不在装载后再次重定位。原文件装载路径保留既有映像重定位及 `ImageBase` 更新，空目录不构成失败。实际地址通过 `uc_win_info.image_base` 返回，entry 与 TLS 数组地址取自该实际映像并保持 VA；RUN 的显式 entry 则按 [runtime](runtime.md#c-控制接口) 接收相对实际 image_base 的 RVA。无 PE 入口的映像返回 entry=0。PE32 无法表示的首选地址直接由 Windows 使用原文件选址。
+副本 IO 或 Windows 装载实际失败后，直接用原文件交 Windows 装载；Windows 成功返回任何地址都接受。成功装载副本后，在实际映像中恢复原 `DllCharacteristics`，不按请求地址访问映像。两种文件来源随后共用映像收尾：DLL 保留系统重定位结果，EXE 按实际地址与映射头部 `ImageBase` 的差值补充重定位；副本已按请求地址转换，系统装载后仍有实际地址差值时也由此步骤补齐。两者将头部 `ImageBase` 更新为实际地址，空目录不构成失败。固定 Wine 12.0-rc2 的 [map_image_view](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/ntdll/unix/virtual.c#L2945) 在首选地址被占用后继续选择其它地址，成功并不保证实际地址等于请求。装载日志合并本次成功来源的文件转换和映像地址差值，不计入已失败副本的转换。实际地址通过 `uc_win_info.image_base` 返回，entry 与 TLS 数组地址取自该实际映像并保持 VA；RUN 的显式 entry 则按 [runtime](runtime.md#c-控制接口) 接收相对实际 image_base 的 RVA。无 PE 入口的映像返回 entry=0。PE32 无法表示的首选地址直接由 Windows 使用原文件选址。
 
 文件副本及取得的映像引用保留至进程结束。目录通过 `GetTempPathW` 与 `CreateDirectoryW` 取得，`ERROR_ALREADY_EXISTS` 沿用已存在目录，文件以 `CREATE_ALWAYS` 写入。资源、IO 和 Windows 调用的实际失败沿既有失败边界处理，不增加 PE 格式判定。
 
@@ -102,6 +107,6 @@ runtime 与原 Unicorn 生命周期负责停止、继续及公开 Uc 资源，�
 
 ## 状态
 
-loader 的 PE 路径保存已装载样本映像、原路径与 TLS 载体；它们服务原生模块身份、线程通知和装载资源生命周期。原始二进制 allocation 属于 memory 的实例归属记录，不作为 PE 模块保存。TLS 数据归 Windows，后端不分配或切换 guest TLS/FLS 槽。
+loader 的 PE 路径保存已装载样本映像、原路径与 TLS 载体；它们服务原生模块身份、线程通知和装载资源生命周期。原始二进制 allocation 属于 memory 的实例归属记录，不作为 PE 模块保存。TLS 数据归 Windows，后端不分配或切换 guest 的动态 TLS/FLS 槽。主 EXE 的映像与索引位置保持有效，供真实线程在公开 Uc 关闭后的 TLS 通知和 CRT 析构回调中继续定位同一数据块；runtime 拥有的寻址表不归 loader 或公开 Uc 回收。
 
 真实线程通知按 `PIMAGE_TLS_CALLBACK` 原型直接调用样本 callback，不打印 TLS 回调日志，也不建立返回值采集或结果消费调用桩。正常返回、异常与展开沿 Windows 真实调用帧执行；TLS 内普通 API 的通用日志归 dispatch，尾调用 API 不在 TLS 返回处补记结果。

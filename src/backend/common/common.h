@@ -59,12 +59,13 @@ typedef VOID (NTAPI *common_io_apc_t)(PVOID context, PIO_STATUS_BLOCK status, UL
 typedef struct common_nt {
     NTSTATUS (NTAPI *query_virtual_memory)(HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class,
                                            PVOID info, SIZE_T length, PSIZE_T returned);
+#if defined(_WIN64)
     NTSTATUS (NTAPI *continue_context)(PCONTEXT context, BOOLEAN test_alert);       /* NtContinue */
+#endif
     NTSTATUS (NTAPI *raise_exception)(PEXCEPTION_RECORD record, PCONTEXT context,
                                       BOOLEAN first_chance);                         /* NtRaiseException */
     NTSTATUS (NTAPI *write_file)(HANDLE file, HANDLE event, common_io_apc_t apc, PVOID context,
         PIO_STATUS_BLOCK status, PVOID bytes, ULONG size, PLARGE_INTEGER offset, PULONG key);
-    NTSTATUS (NTAPI *compare_objects)(HANDLE first, HANDLE second);
     NTSTATUS (NTAPI *terminate_process)(HANDLE process, NTSTATUS status);           /* 内部致命路径 */
 } common_nt_t;
 extern common_nt_t g_nt;
@@ -74,6 +75,7 @@ extern common_nt_t g_nt;
 typedef struct common_native_nt {
     gaddr_t query, allocate, release, protect, flush;
     gaddr_t compare_objects, write_file, terminate_process, query_key;
+    gaddr_t continue_context, raise_exception; /* PE32 carrier's native AMD64 context installation. */
 } common_native_nt_t;
 extern common_native_nt_t g_native_nt;
 
@@ -119,7 +121,7 @@ bool common_copy_guest(gaddr_t destination, gaddr_t source, size_t size, common_
 void common_copy_from_guest_required(void *destination, gaddr_t source, size_t size) UC_ABI(common_copy_from_guest_required);
 void common_copy_to_guest_required(gaddr_t destination, const void *source, size_t size) UC_ABI(common_copy_to_guest_required);
 /* 本进程必要拷贝：现场交接、门帧、代码副本及既定干预收束；非 VEH、无分配/项目锁。
- * 直接 memcpy；本次实际访存异常记录 memory_copy 与系统异常码后终止。
+ * 直接字节拷贝；本次实际访存异常记录 memory_copy 与系统异常码后终止。
  * 不用于日志观察、原 API 普通参数或 UC 公开读写；两个地址只借用至返回。 */
 void common_copy_required(void *destination, const void *source, size_t size) UC_ABI(common_copy_required);
 
@@ -128,11 +130,26 @@ void common_copy_required(void *destination, const void *source, size_t size) UC
 NTSTATUS common_query_memory(const void *address, MEMORY_BASIC_INFORMATION *info) UC_ABI(common_query_memory);
 /* common初始化写一次；真实系统模块基址，无额外模块生命周期；未装载架构返回0。 */
 gaddr_t common_ntdll(bool code64);
-/* 后端自身NT辅助调用，仅整数/指针参数17槽；当前线程，不进入GUEST或回调guest。
+/* 当前 common 跨模式调用帧；汇编入口保存真实 HOST64 工作栈，call32
+ * 返回更新同一保存区，汇编最终恢复最新值。存储由该调用方持有。 */
+typedef struct common_native_stack {
+    uint64_t stack_base, stack_limit, deallocation;
+    uint32_t guaranteed_stack_bytes;
+} common_native_stack_t;
+typedef struct common_native_call_frame {
+    common_native_stack_t native_stack;
+} common_native_call_frame_t;
+#if !defined(_WIN64)
+/* HOST32跨ABI的自身NT辅助调用，借用count个实际整数/指针参数；不进入GUEST或回调guest。
  * 对象身份比较允许持既定元数据叶锁，其余调用遵守所属接口的锁约束。
  * 原生返回值64位；实际调用帧由本调用方持有，保留WoW64扩展寄存器。
- * PE32入口在目标C序言前用当前TEB32栈字段安装TEB64视图，返回时反馈增长并恢复原视图。 */
-uint64_t common_native_call64(gaddr_t target, const uint64_t arguments[17]) UC_ABI(common_native_call64);
+ * PE32入口在目标C序言前用当前TEB32栈字段安装TEB64视图，返回时反馈增长并恢复原视图。
+ * frame 由本次 HOST 调用栈持有，目标及同步 call32 只借用至返回；无分配。 */
+uint64_t common_native_call64(gaddr_t target, const uint64_t *arguments, size_t count,
+    common_native_call_frame_t *frame);
+/* HOST32 初始化写入后只读；原生薄桩早期采集借用该实际用户代码选择子。 */
+extern uint16_t common_native_code_selector;
+#endif
 /* 通过 NtCompareObjects 判断实际对象。 */
 bool common_same_object(HANDLE first, HANDLE second) UC_ABI(common_same_object);
 /* 完整native句柄；实际私有NtCompareObjects，不截断非法句柄。仅在HOST切机器模式，

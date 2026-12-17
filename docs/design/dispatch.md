@@ -40,7 +40,7 @@ WMI / DXGI 在后端初始化时取得固定方法地址，详见[专项方法�
  * target 为实际原目标。选择绑定、记录参数及待返回项后仅修改入口 PC。 */
 void call_prepare(call_scope_t *scope, runtime_cpu_state_t *context, gaddr_t target);
 /* 本承载线程、CPU已停、无项目锁/VEH。只观察已准备的系统调用。
- * binding 来自服务号表，arguments 为原始栈参数视图，context 的 SP 为实际封装 / NT 入口 SP。
+ * binding 来自服务号表，arguments 为原始栈参数视图，context 的 SP 为实际封装 / 系统门入口 SP。
  * 不选择普通 hook，不修改 PC；按门寄存器与原参数区格式化并登记实际返回边界。 */
 void call_log_syscall(call_scope_t *scope, const runtime_cpu_state_t *context,
                      const api_binding_t *binding, gaddr_t arguments, gaddr_t continuation);
@@ -132,6 +132,7 @@ typedef struct call_pending {
     gaddr_t result_address;          /* 间接返回入口读取的隐藏缓冲区地址 */
     uint8_t reported;                 /* HOOK 已在干预行中打印返回值 */
     uint8_t code64;                   /* 本次调用 ABI；只与相同 ABI 的返回现场比较 SP */
+    uint8_t direct_syscall;          /* 无handler系统门返回时SP不变，只在PC等于续行时完成 */
     uint8_t result_address_read;      /* 仅间接返回有效，表示实际读取隐藏指针成功 */
 } call_pending_t;
 ```
@@ -188,7 +189,7 @@ sequenceDiagram
 |---|---|
 | 写入 | g_log_calls 开启时，dispatch 在打印参数行后、进入 HOOK 或原目标前压入一条记录；HOOK 路径即使没有签名也压入（签名为 NULL，只用于标记），使 HOOK 执行期间栈顶就是本次调用 |
 | 返回 PC / 入口 SP | 普通调用为入口栈顶返回地址与入口 SP；syscall 为门续行与适配后临时帧的入口 SP |
-| 消费 | runtime 在原生交接返回后调用 `call_return`，仅消费当前帧 `calls.base` 以上的记录。范围内的记录若入口 SP 不低于当前 SP，表示调用仍在进行（如原 API 内回调），予以保留 |
+| 消费 | runtime 在原生交接返回后调用 `call_return`，仅消费当前帧 `calls.base` 以上的记录。范围内普通调用若入口 SP 不低于当前 SP，表示调用仍在进行（如原 API 内回调），予以保留；AMD64 直接系统门在 SP 等于入场值且 PC 等于门续行时消费结果 |
 | 放弃 | 调用帧已弹出但 PC 与返回 PC 不符时，只移除该条记录。到达公开异常完成落点或[实例关闭](runtime.md#实例关闭)完成落点时，记录数退回本范围基线，余项不打印结果。嵌套执行返回和分析暂停均保留在途记录，包括展开期间的暂停 |
 | HOOK 结果 | `call_log_result` 只标记当前层范围内的栈顶；已在干预行表达返回值时不再打印结果行，未产生干预、沿原调用返回时照常打印；无活动层或本层没有记录时只写干预行 |
 | 回收 | 所属 Uc 实例关闭时释放记录数组 |

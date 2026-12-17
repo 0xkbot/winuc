@@ -144,7 +144,7 @@ void wbem_init(void)
     WBEM_SERVICE_METHODS(SERVICE_INIT)
 #undef SERVICE_INIT
 #undef WBEM_SERVICE_METHODS
-    api_register_methods(wbem_bindings, WBEM_BINDING_COUNT, sizeof(void *) == 8);
+    api_register_methods(wbem_bindings, WBEM_BINDING_COUNT);
     services->lpVtbl->Release(services);
     SysFreeString(name);
     locator->lpVtbl->Release(locator);

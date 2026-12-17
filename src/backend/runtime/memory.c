@@ -161,8 +161,14 @@ uc_err runtime_mem_access(uc_engine *uc, uint64_t address, uint32_t prot, void *
             }
         }
         if (write && status == 0) {
-            const uint64_t flush[17] = {UINT64_MAX, address + done, part};
-            status = (NTSTATUS)common_native_call64(g_native_nt.flush, flush);
+#if defined(_WIN64)
+            typedef NTSTATUS (NTAPI *flush_t)(HANDLE, PVOID, SIZE_T);
+            status = ((flush_t)(uintptr_t)g_native_nt.flush)((HANDLE)-1, (PVOID)(uintptr_t)(address + done), part);
+#else
+            const uint64_t flush[] = {UINT64_MAX, address + done, part};
+            common_native_call_frame_t bridge = {0};
+            status = (NTSTATUS)common_native_call64(g_native_nt.flush, flush, 3, &bridge);
+#endif
         }
         if (status != 0)
             break;

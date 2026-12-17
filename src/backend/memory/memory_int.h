@@ -49,7 +49,7 @@ typedef enum memory_binding_index {
 } memory_binding_index_t;
 
 #if defined(UC_WIN_NATIVE64)
-extern api_binding_t memory_nt_bindings[MEMORY_BINDING_COUNT];
+extern api_export_t memory_nt_bindings[MEMORY_BINDING_COUNT];
 #define MEMORY_ENTRY(id, symbol, name, implementation, parameters, arguments) \
     NTSTATUS NTAPI memory_entry_##symbol parameters UC_ABI(memory_entry_##symbol); \
     NTSTATUS NTAPI memory_entry_##symbol##_syscall(SYSCALL_PARAMETERS) UC_ABI(memory_entry_##symbol##_syscall);

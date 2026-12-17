@@ -64,6 +64,7 @@ bool memory_commit_protection(gaddr_t base, uint64_t size, DWORD protection)
 {
     bool x = memory_has_x(protection), removed = false;
     gaddr_t end = base + size;
+    region_protect(base, size, x);
     for (gaddr_t p = base; p < end;) {
         region_info_t region = {0};
         gaddr_t next = 0;
@@ -75,7 +76,6 @@ bool memory_commit_protection(gaddr_t base, uint64_t size, DWORD protection)
                 memory_protect_host(p, next - p, memory_host_protection(protection));
                 removed = true;
             }
-            region_protect(p, next - p, x);
         } else {
             next = p + g_page_size;
             while (next < end && !region_lookup(next, &region))

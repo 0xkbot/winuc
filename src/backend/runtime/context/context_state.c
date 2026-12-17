@@ -55,14 +55,14 @@ static void context_xstate_enable(CONTEXT *context)
 #endif
 }
 
-void context_state_export(const runtime_cpu_state_t *state, CONTEXT *context)
+static void context_state_export_range(const runtime_cpu_state_t *state, CONTEXT *context, unsigned gpr_count)
 {
     common_errors_t saved = common_errors_save();
 #if !defined(UC_WIN_NATIVE64)
     context->ContextFlags = g_context_flags;
 #endif
 #if defined(_WIN64)
-    context_amd64_export_base(state, context);
+    context_amd64_export_base(state, context, gpr_count);
 #else
     context->SegEs = state->segment[0].selector;
     context->SegCs = state->segment[1].selector;
@@ -90,6 +90,18 @@ void context_state_export(const runtime_cpu_state_t *state, CONTEXT *context)
     }
     common_errors_restore(saved);
 }
+
+void context_state_export(const runtime_cpu_state_t *state, CONTEXT *context)
+{
+    context_state_export_range(state, context, 16);
+}
+#if defined(UC_WIN_NATIVE64)
+/* The target already holds the matching GUEST Windows exit fields. */
+void context_state_export_compatibility(const runtime_cpu_state_t *state, CONTEXT *context)
+{
+    context_state_export_range(state, context, 12);
+}
+#endif
 
 void context_state_import(runtime_cpu_state_t *state, const CONTEXT *context)
 {
@@ -128,7 +140,12 @@ void context_state_import(runtime_cpu_state_t *state, const CONTEXT *context)
         if ((mask & XSTATE_MASK_AVX) != 0) {
             DWORD length = 0;
             BYTE *avx = context_avx((CONTEXT *)context, &length);
+#if defined(_WIN64)
             memcpy(state->ymmh, avx, length);
+#else
+            /* CONTEXT32 does not represent YMM8-YMM15. */
+            memcpy(state->ymmh, avx, 128);
+#endif
         } else {
 #if defined(_WIN64)
             memset(state->ymmh, 0, sizeof(state->ymmh));

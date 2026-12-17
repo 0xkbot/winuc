@@ -61,13 +61,15 @@ flowchart TB
 
 ## 执行边界
 
+线程上下文只有 HOST 和 GUEST 两种。寄存器、TEB 栈与错误字段，以及 Windows 为当前执行保存的 WoW64 转换值，均属于这两端现场的组成部分；系统调用在所属端内部保存和恢复，不建立第三种线程上下文、调度层或返回协议。每次跨域进入保留对应的真实 HOST 调用帧，退出时保存 GUEST 即时现场并恢复该 HOST 帧；嵌套各自配对。Uc 逻辑 CPU 与 Windows 传输格式是 GUEST 状态的不同表示，不能据此建立另一份权威 CPU。
+
 | 职责 | 所有者 |
 |---|---|
 | Python 执行与分析入口、需要适配的方法 | WinUc 封装；通过同一对象访问 UC 能力，见 [Python 绑定](../python.md#平台与对象) |
 | guest 指令、寄存器、翻译缓存、原有 hooks | Unicorn，由 WinUc 调用；执行协作见 [runtime](runtime.md#执行入口与宿主续行) |
 | 执行域切换、每层宿主续行、TEB 与错误值交接 | Windows 后端 env；Windows 回调共用当前层内部执行循环 |
 | guest 执行权限与我方 NX 对应关系 | Windows 后端 region；提交、R/W 和 guard 由 Windows 提供 |
-| 普通 API、模块装载、资源、TLS/FLS、调度及异常分派 | Windows；固定画像查询与回调按[硬件画像直接应答](../handlers.md#固定画像直接应答)处理 |
+| 普通 API、模块装载、资源、系统 TLS 表与数据块、FLS、调度及异常分派 | Windows；固定画像查询与回调按[硬件画像直接应答](../handlers.md#固定画像直接应答)处理 |
 | 内存与线程控制、反调试、时间与硬件画像 | 内置同原型 handler |
 | WMI、DXGI、传感器及一致硬件画像 | 内置 handler 与 API/COM 绑定 |
 | 普通 API 名称识别、参数格式化及我方干预记录 | api 在模块登记时关联名称、handler 和签名；dispatch 按实际地址查两级索引并格式化，trace 写文本 |
@@ -130,7 +132,8 @@ handler 的内部声明用 `UC_ABI` 标记链接名；原生直接入口只将�
 | 公开执行调用、CPU、翻译缓存、用户 hooks | Unicorn 实例，见 [runtime](runtime.md#执行入口与宿主续行) |
 | 样本映像、原路径与 TLS 载体 | [loader 状态](loader.md#状态) |
 | 脚本真实 reservation 的基址、范围与实例归属 | memory 唯一记录，见 [脚本分配归属](memory.md#脚本分配归属)；提交和保护归 Windows |
-| 执行帧、线程资源、TLS 定位与终止回收 | [runtime 线程状态](runtime.md#线程状态与交接接口)与[登记回收](runtime.md#线程登记与回收) |
+| 执行帧、线程资源、静态 TLS 寻址视图与终止回收 | [runtime 线程状态](runtime.md#线程状态与交接接口)与[登记回收](runtime.md#线程登记与回收) |
+| 主 EXE 的静态 TLS 寻址别名 | runtime 的真实线程记录持有自有指针表，借用 Windows 数据块；跨公开 Uc 关闭保留，见 [静态 TLS 寻址视图](runtime.md#静态-tls-寻址视图) |
 | HOST 续行、GUEST 安装现场、NX 输入与样本 TEB 视图 | [runtime 现场存储](runtime.md#现场存储)、[环境切换](runtime.md#环境切换)及 [NX 交接](runtime.md#nx-交接) |
 | 线程 Get/Set 的临时转换 | [thread](../handlers.md#控制流操作时序)；权威状态为目标 Uc CPU |
 | Windows/Wine 平台事实 g_platform_wine | [common 初始化](common.md#后端生命周期)；第 3 步唯一写入，exception 与 crypto 只读借用 |
@@ -143,6 +146,7 @@ handler 的内部声明用 `UC_ABI` 标记链接名；原生直接入口只将�
 | UI 模态调用帧、原回调和确认请求 | [ui 的调用与状态](../handlers.md#dialogbox-调用与状态)；当前真实 C 帧拥有，线程私有定位，Windows 管理窗口 |
 | 每实例待返回日志记录 | [dispatch 日志记录](dispatch.md#日志解析与签名) |
 | 后端初始化编排、系统调用服务号表 | runtime 的唯一 InitOnce 回调，见[初始化顺序](common.md#后端生命周期)；[syscall](syscall.md#服务号表) |
+| 每实例直接系统门续行代码 | [syscall](syscall.md#门帧与适配)；仅固化系统门续行及必要 ABI 恢复常量，原参数仍在原地址，真实在途调用收尾后由uc_close释放 |
 | 系统地址空间元数据、时间视图与硬件画像 | [system](../handlers.md#系统信息与处理器查询) / [time](../handlers.md#时间接口) / [hardware](../handlers.md#必需硬件画像) |
 | 日志目录与最小故障通道 | [trace](trace.md#职责与输出) |
 | 每线程参数日志文件句柄 | [runtime 取得和回收](runtime.md#线程登记与回收)，trace 借用写入 |

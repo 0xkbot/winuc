@@ -112,3 +112,36 @@ diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
      frame->restore_flags |= CONTEXT_CONTROL;
      return status;
  }
+diff --git a/dlls/wow64cpu/cpu.c b/dlls/wow64cpu/cpu.c
+--- a/dlls/wow64cpu/cpu.c
++++ b/dlls/wow64cpu/cpu.c
+@@ -409,6 +409,7 @@
+ {
+     CONTEXT *context = ptrs->ContextRecord;
+     I386_CONTEXT wow_context;
++    DWORD flags = CONTEXT_i386;
+     struct machine_frame
+     {
+         ULONG64 rip;
+@@ -420,8 +421,19 @@
+ 
+     if (context->SegCs == cs64_sel) return STATUS_SUCCESS;  /* exception in 64-bit code, nothing to do */
+ 
+-    copy_context_64to32( &wow_context, CONTEXT_I386_ALL, context );
+-    wow_context.EFlags &= ~(0x100|0x40000);
++    if ((context->ContextFlags & CONTEXT_AMD64_CONTROL) == CONTEXT_AMD64_CONTROL)
++        flags |= CONTEXT_I386_CONTROL;
++    if ((context->ContextFlags & CONTEXT_AMD64_INTEGER) == CONTEXT_AMD64_INTEGER)
++        flags |= CONTEXT_I386_INTEGER;
++    if ((context->ContextFlags & CONTEXT_AMD64_SEGMENTS) == CONTEXT_AMD64_SEGMENTS)
++        flags |= CONTEXT_I386_SEGMENTS;
++    if ((context->ContextFlags & CONTEXT_AMD64_DEBUG_REGISTERS) == CONTEXT_AMD64_DEBUG_REGISTERS)
++        flags |= CONTEXT_I386_DEBUG_REGISTERS;
++    if ((context->ContextFlags & CONTEXT_AMD64_FLOATING_POINT) == CONTEXT_AMD64_FLOATING_POINT)
++        flags |= CONTEXT_I386_FLOATING_POINT | CONTEXT_I386_EXTENDED_REGISTERS;
++    copy_context_64to32( &wow_context, flags, context );
++    if ((flags & CONTEXT_I386_CONTROL) == CONTEXT_I386_CONTROL)
++        wow_context.EFlags &= ~(0x100|0x40000);
+     BTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &wow_context );
+ 
+     /* fixup context to pretend that we jumped to 64-bit mode */

@@ -55,18 +55,19 @@ extern bool g_log_calls;
 
 /* 后端自身内部调用的私有 NT 入口：第 1 步从当前 ntdll 取得各函数的系统调用门，
  * 建立只含自身门及必要引用的私有桩，进程期只读；不经 guest 安装的 API hook。
- * 读者：common_query_memory / common_same_object、
+ * 读者：common_query_memory、
  * 现场安装（continue_context / raise_exception）及内部致命路径；memory 撤 X 使用下表 g_native_nt.protect。 */
 typedef VOID (NTAPI *common_io_apc_t)(PVOID context, PIO_STATUS_BLOCK status, ULONG reserved);
 typedef struct common_nt {
     NTSTATUS (NTAPI *query_virtual_memory)(HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class,
                                            PVOID info, SIZE_T length, PSIZE_T returned);
-    NTSTATUS (NTAPI *continue_context)(PCONTEXT context, BOOLEAN test_alert);       /* NtContinue */
+#if defined(_WIN64)
+    NTSTATUS (NTAPI *continue_context)(PCONTEXT context, BOOLEAN test_alert);       /* x64 NtContinue */
+#endif
     NTSTATUS (NTAPI *raise_exception)(PEXCEPTION_RECORD record, PCONTEXT context,
                                       BOOLEAN first_chance);                         /* NtRaiseException */
     NTSTATUS (NTAPI *write_file)(HANDLE file, HANDLE event, common_io_apc_t apc, PVOID apc_context,
         PIO_STATUS_BLOCK iosb, PVOID bytes, ULONG size, PLARGE_INTEGER offset, PULONG key); /* 最小故障通道 */
-    NTSTATUS (NTAPI *compare_objects)(HANDLE first, HANDLE second);
     NTSTATUS (NTAPI *terminate_process)(HANDLE process, NTSTATUS status);           /* 内部致命路径 */
 } common_nt_t;
 extern common_nt_t g_nt;
@@ -76,6 +77,7 @@ extern common_nt_t g_nt;
 typedef struct common_native_nt {
     gaddr_t query, allocate, release, protect, flush;
     gaddr_t compare_objects, write_file, terminate_process, query_key;
+    gaddr_t continue_context, raise_exception; /* PE32承载的原生AMD64现场安装；x64直接使用g_nt。 */
 } common_native_nt_t;
 extern common_native_nt_t g_native_nt;
 ```
@@ -140,8 +142,16 @@ guest 地址使用固定 64 位表示，宿主指针继续使用宿主类型。�
 gaddr_t common_ntdll(bool code64);
 /* 本承载线程；仅供后端自身整数/指针参数的原生NT辅助调用，不用于guest API分派。
  * 不进入 GUEST 或回调 guest；对象身份比较可在既定元数据叶锁内调用，页面与拷贝操作遵守各自锁约束。
- * arguments有17个64位槽；原生返回值保持64位。调用帧归当前调用方，WoW64扩展寄存器跨调用保留。 */
-uint64_t common_native_call64(gaddr_t target, const uint64_t arguments[17]);
+ * 仅HOST32跨ABI使用；arguments借用count个实际64位参数，原生返回值保持64位。调用帧归当前调用方，WoW64扩展寄存器跨调用保留。 */
+typedef struct common_native_stack {
+    uint64_t stack_base, stack_limit, deallocation;
+    uint32_t guaranteed_stack_bytes;
+} common_native_stack_t;
+typedef struct common_native_call_frame {
+    common_native_stack_t native_stack;
+} common_native_call_frame_t;
+uint64_t common_native_call64(gaddr_t target, const uint64_t *arguments, size_t count,
+    common_native_call_frame_t *frame);
 /* 返回 Windows 实际 NT 状态；查询输出采用 64 位系统布局。 */
 NTSTATUS common_query_guest(gaddr_t address, MEMORY_BASIC_INFORMATION64 *info);
 NTSTATUS common_allocate_guest(gaddr_t *address, uint64_t *size, ULONG type, ULONG protection);
@@ -165,6 +175,10 @@ void common_copy_from_guest_required(void *destination, gaddr_t source, size_t s
 /* 同样直接写入；失败在本次HOST调用方经memory_copy记录实际异常与故障地址并终止。 */
 void common_copy_to_guest_required(gaddr_t destination, const void *source, size_t size);
 ```
+
+`frame` 由本次调用方的真实 HOST 栈持有，借用至 common 调用返回。`native_stack` 是 8 字节对齐的唯一四字段保存区：三个 64 位字段位于偏移 0、8、16，32 位 GuaranteedStackBytes 位于偏移 24，整体 32 字节。common 汇编入口写入真实 HOST64 栈视图后，临时以当前 HOST32 栈字段安装 TEB64；runtime 只借用同一个 frame 地址。同步 call32 在切到 HOST32 前使用该 HOST64 视图，返回时将 Windows 的即时四字段写回同一保存区。common 最终从此处读取最新值恢复 TEB64，不另留私有旧副本，不根据字段是否变化回滚。临时低地址栈的即时更新仍写回 TEB32。嵌套调用各自持有真实帧；这些帧不取得 Windows 栈的所有权，不分配长期状态，不增加锁。
+
+AMD64 编译版本的内部 NT 辅助操作按真实函数原型直接调用私有入口；PE32 内原生 context 的现场安装、异常投递和 NX 页面查询直接读取同一表中的 `continue_context`、`raise_exception` 和 `query`，不通过 context 配置保存系统 NT 导出。PE32 的 x86 目标、辅助操作和 HOST 续行同样使用原生安装，不调用 WoW64 的 x86 `NtContinue` 改变真实 APC 返回关系。x64 承载的现场安装使用 `g_nt`，不另外生成这两个原生安装存根。只有 HOST32 跨 ABI 调用按实际参数数量使用桥，不在同 ABI 中构造通用参数帧。
 
 查询、分配、释放、改权和复制接口在各自内部保护当前错误值，不取得项目锁，也不执行 guest 指令。`common_native_call64` 只完成本次 HOST 内部调用，错误值由使用它的具体辅助操作保护。普通参数访问与 guest 指令探测仍由所属路径处理；观察读取未取得完整内容时不消费输出，必要拷贝实际失败进入既有 `memory_copy` 致命边界。WoW64 的 x86 辅助调用与原生 AMD64 调用使用各自系统 ABI，64 位适配代码位于后端自身的 `.text`，不装载额外的 64 位 DLL，也不建立 RPC、会话或替代调度。
 

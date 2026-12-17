@@ -8,7 +8,7 @@ typedef struct call_pending {
     _Alignas(8) uint64_t signature_address;
     gaddr_t return_pc, entry_sp;
     gaddr_t result_address; /* 仅间接返回有效；入口读取、真实返回消费，随本条记录失效。 */
-    uint8_t reported, code64, result_address_read;
+    uint8_t reported, code64, result_address_read, direct_syscall;
 } call_pending_t;
 struct call_state {
     _Alignas(8) uint64_t pending_address;

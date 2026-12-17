@@ -12,7 +12,7 @@ void thread_cpu_write_owner(uint64_t handle, uint64_t input, uint32_t flags);
 
 #include "backend/runtime/syscall.h"
 #if defined(UC_WIN_NATIVE64)
-extern api_binding_t thread_native_bindings[3];
+extern api_export_t thread_native_bindings[3];
 NTSTATUS NTAPI thread_create_entry(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes, HANDLE process, thread_start_t start, PVOID parameter, ULONG flags, SIZE_T zero_bits, SIZE_T commit, SIZE_T reserve, struct _PS_ATTRIBUTE_LIST *parameters) UC_ABI(thread_create_entry);
 NTSTATUS NTAPI thread_get_context_entry(HANDLE handle, CONTEXT *context) UC_ABI(thread_get_context_entry);
 NTSTATUS NTAPI thread_set_context_entry(HANDLE handle, CONTEXT *context) UC_ABI(thread_set_context_entry);

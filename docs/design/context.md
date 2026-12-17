@@ -109,13 +109,15 @@ x64 顶层 `CONTEXT.MxCsr` 同样属于 FLOATING_POINT 组的实际内容，不�
 
 ### 现场安装与续行原语
 
-`NtContinue(context, FALSE)` 在本线程安装指定现场；`NtRaiseException(record, context, TRUE)` 以指定现场进行首次机会分派。真实 API、callback 和正式异常投递的 GUEST 输入使用实际 HOST 调用帧上的系统扩展布局，HOST 续行使用基础 CONTEXT。现场所有权与接口见 [runtime](runtime.md#现场存储)，异常记录有效期见[异常投递](exception.md#仿真指令故障向-windows-投递)。
+原生 `NtContinue(context, FALSE)` 在本线程安装指定现场；原生 `NtRaiseException(record, context, TRUE)` 以指定现场进行首次机会分派。PE32 承载的 x86 和 AMD64 输入均由同一次实际 C64 调用帧使用原生 AMD64 CONTEXT 安装；目标 CS 决定恢复后的执行模式。真实 API、callback 和正式异常投递的 GUEST 输入使用交接调用帧上的系统扩展布局，HOST 续行使用基础 CONTEXT。现场所有权与接口见 [runtime](runtime.md#现场存储)，异常记录有效期见[异常投递](exception.md#仿真指令故障向-windows-投递)。
+
+后端交接不调用 WoW64 的 x86 `NtContinue`，避免把 HOST/GUEST 的现场安装当作样本的 WoW64 APC 或异常返回。项目固定 Wine 12.0-rc2（`ebef8a7e271b403529f7f757c1e3e9e699165ff9`）的 `dlls/wow64/syscall.c` 中，`wow64_NtContinueEx` 按传入 CONTEXT 指针查找真实 APC 帧并更新 `WOW64_TLS_APCLIST`；后端的临时现场不是该帧的原 CONTEXT。样本自身的继续请求仍执行 Windows 原流程。Windows/WoW64 继续机制见[WoW64 异常往返](../windows.md#wow64-异常的跨架构往返)。
 
 页面访问权限探测、整数值读写及原子比较交换（CAS）的辅助指令只借用本次 Uc 的 SP、EFLAGS 和实际执行 ABI，以基础 CONTEXT 安装 CONTROL、INTEGER、SEGMENTS 所需字段及本次操作数，不建立扩展布局或导出、安装 guest FP/XSTATE。辅助异常只返回真实异常事实与整数结果，完成边界采集即时 TEB 后恢复 HOST；不把辅助 CPU 导回 Uc。
 
 未被用户 hook 消费的故障，由正式投递路径重新读取完整 guest CPU。辅助安装、真实 guest 安装和 HOST ABI 续行的范围各由其实际消费者决定；探测的 TF、线性地址和系统段要求归 [runtime 的真实地址访存模型](memory.md#真实地址访存模型)。
 
-HOST 续行使用本层调用帧中的基础 `CONTEXT`，按 C ABI 的续行需求捕获寄存器、栈和浮点环境，不建立扩展布局，也不采集 AVX。基础捕获接口可能同时写入其它基础字段，这不扩大 HOST 的保存义务。系统 `RtlCaptureContext` 保存基础现场，薄入口修正 PC/SP、x86 BP 及恢复时的返回值。x86 只补充系统 Capture 未保存的 x87 控制字与 MXCSR，将它们写入基础 CONTEXT 的 ExtendedRegisters。其余易失浮点组使用该调用帧经清零构造的空 x87 / 易失寄存器表示，不采集整份硬件 FXSAVE。
+HOST 续行使用本层调用帧中的基础 AMD64 `CONTEXT`，按 C ABI 的续行需求捕获寄存器、栈和浮点环境，不建立扩展布局，也不采集 AVX。基础捕获接口可能同时写入其它基础字段，这不扩大 HOST 的保存义务。系统 `RtlCaptureContext` 保存基础现场，薄入口修正 PC/SP 及恢复时的返回值。PE32 的 HOST32 继续由原生 C64 调用返回及原跨模式桥完成，不另捕获或安装一份 CONTEXT32。
 
 x64 的易失组、YMM 上半部及 MXCSR 状态位不属于 HOST 跨调用保存义务，依据为 [x64 调用约定](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention#callercallee-saved-registers)；x86 非易失通用寄存器的要求见[参数传递约定](https://learn.microsoft.com/en-us/cpp/cpp/argument-passing-and-naming-conventions)。guest CPU 的完整 FP/XSTATE 安装与导入保持原契约，不能将 HOST 保存范围的收窄应用于 guest。
 
@@ -127,6 +129,10 @@ x64 的易失组、YMM 上半部及 MXCSR 状态位不属于 HOST 跨调用保�
 
 项目修补版 Wine 的 FP 现场处理见 [Wine 现场安装与异常桥](exception.md#wine-现场安装与异常桥)。
 
+WoW64 异常桥的 `BTCpuResetToConsistentState` 仅转换来源 AMD64 CONTEXT 的有效基础组，未选择的调试组不读取、不安装。AMD64 浮点组映射为 x86 的 FLOATING_POINT 与 EXTENDED_REGISTERS 两种表示；本次栈上基础 WOW64_CONTEXT 不表示扩展布局，因此不直接传入 XSTATE 标志。该转换在 Wine 的实际异常桥中完成，后端的正式投递仍只提供既定有效组，不为系统转换扩大调试现场的保存或安装范围。
+
+固定 Wine 的 `dlls/ntdll/unix/signal_x86_64.c` 中，原生 `NtContinueEx` 经 `signal_set_full_context` 恢复现场。上游 `NtSetContextThread` 的 CONTROL 分支不复制 CS/SS，syscall frame 仍保存原生入口的 CS64；因此只设置目标 RIP/RSP 会让 x86 代码在 AMD64 模式运行。项目的 `wine-amd64-continue-segments.patch` 在完整恢复成功且 CONTROL 有效时，将请求的 SegCs/SegSs 写入该 frame 的既有 cs/ss 槽，由原有 `iretq` 恢复目标模式。INTEGER 组的恢复标志沿原流程处理；通用 SetContext 和异常分派准备不改变。观察依据为上述固定提交的 `NtContinueEx`、`signal_set_full_context`、`NtSetContextThread` 与 `__wine_syscall_dispatcher` 实现。
+
 原生 NX landing 恢复 HOST 和首次原生 landing 安装新 HOST 栈时，来源 TEB32/TEB64 字段由本次真实 C64 帧的局部存储持有。切换目标字段前先读取当前来源视图；NtContinue 若实际返回，先以直接字段写回恢复两种来源视图，再运行原生故障行构造与终止。来源副本仅用于该次失败返回，不发布、不修改目标续行字段；正常安装仍由 Windows 直接恢复目标现场。
 
 ### 后端执行栈
@@ -137,7 +143,7 @@ Windows 维护实际栈增长与 StackLimit。runtime 切出时保存其即时�
 
 栈入口按实际 ABI 取得，不固定系统模块 RVA。执行期间的样本 guard、栈增长及 TEB 交接按[异常交接](exception.md#栈增长与栈溢出)执行。
 
-后端不采用 Fiber：[Microsoft Fibers](https://learn.microsoft.com/en-us/windows/win32/procthread/fibers) 定义 FLS 随 Fiber 切换，不能代替本项目共用 TLS/FLS 与激活上下文的环境交接。
+后端不采用 Fiber：[Microsoft Fibers](https://learn.microsoft.com/en-us/windows/win32/procthread/fibers) 定义 FLS 随 Fiber 切换，不能代替本项目的环境交接。系统 TLS 数据块、动态 TLS/FLS 与激活上下文仍由真实线程持有；受管主 EXE 的静态 TLS 寻址视图由 [runtime](runtime.md#静态-tls-寻址视图)定义，仿真读取经 TEB 改道，真实 TEB 不安装该视图。
 
 ## 共源编译与共享对象
 
@@ -154,6 +160,14 @@ common_alloc / common_free 仍由取得私有堆的 HOST 实现调用；共源�
 ## WoW64 原生 AMD64 适配契约
 
 本节定义原生 AMD64 接入的 ABI、状态和执行边界。原生 AMD64 代码由后端自身的 PE32 映像承载，其非叶函数的展开表交原生 `RtlAddFunctionTable` 登记；不另装载样本或后端 PE64 DLL。函数表描述真实调用帧，Windows 执行搜索、展开和现场恢复。[RtlAddFunctionTable](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtladdfunctiontable)。
+
+Windows 系统暂停32保存区与 Uc 逻辑 CPU 分别消费。`native_wow64_state_t` 以 179 个 `uint32_t` 保存系统 `WOW64_CONTEXT` 的 716 字节布局，4 字节对齐；只请求 CONTROL、INTEGER、SEGMENTS、EXTENDED_REGISTERS，以 EXTENDED 作为唯一 legacy 表示。GUEST 保存值由所属实例唯一持有，首次 NX 尚无实例时由 TLS 引导值暂存并转交；HOST 保存值由本次实际 C64 进入帧持有。首次建立 HOST32 根、写入 HOST 初态前先保存原系统暂停32值。每次切入 GUEST 保存当前 HOST 值并安装 GUEST 保存值；每次切出保存 GUEST 即时值并安装同次 HOST 值。最后安装完整 GUEST64 CPU，不能把系统暂停32 legacy 当作 GUEST64 硬件 FP 快照。暂停保留保存区，嵌套各自读取所属实例和进入帧，不用线程单槽覆盖外层。原生 RtlWow64Get/Set 的实际失败在发现处沿 common 唯一故障通道记录并终止。
+
+```c
+typedef struct native_wow64_state {
+    uint32_t data[179];
+} native_wow64_state_t;
+```
 
 每次原生交接仍由当前真实 C 执行帧持有续行。AMD64 薄入口先捕获本帧 HOST AMD64 现场，再安装 GUEST。原生 NX VEH 认领后，把实际 CPU 和 TEB32/TEB64 字段写入本次输入，只重定向至原生 landing，保持 SP 并清 TF。Windows 恢复至 landing 后，由 VEH 外的 landing 安装 HOST 环境并立即调用原生 NtContinue 恢复本次 HOST AMD64 现场，薄入口再沿原调用帧返回 PE32。恢复范围包括 WoW64 转换所需的原生寄存器，不只改变 CS。
 
@@ -180,15 +194,19 @@ typedef struct runtime_native_frame {
     uint64_t cpu_output;   /* runtime_cpu_state_t, written by native NX. */
     uint64_t host_env32, sample_env32, sample_env64;
     native_fields64_t host_env64;
-    uint32_t install_status;
     uint64_t call_scope, log_file; /* 本次真实 HOST 帧/线程借出的日志范围与句柄。 */
     uint32_t log_tid;
+    uint64_t guest32; /* 本次x86整数辅助操作借出的CONTEXT32；返回后失效。 */
+    uint64_t common_frame; /* 借用同一次 common_native_call64 的唯一桥保存区。 */
+    uint64_t guest_wow64; /* 真实GUEST CPU交接借用实例内Windows保存值；整数helper为0。 */
+    uint64_t host_wow64_context; /* 借用本次C64帧的HOST Windows保存值。 */
+    uint64_t guest_conversion; /* 借用GUEST离开时保存的物理R12–R15。 */
 } runtime_native_frame_t;
 typedef struct runtime_native_config {
     uint64_t tls_index_address; /* Windows-owned PE32 module static TLS index. */
     uint32_t frame_pointer_offset; /* uint64_t frame address within the TLS block. */
     uint32_t compatibility_cs;
-    uint64_t capture_context, continue_context, raise_exception, query_memory;
+    uint64_t capture_context;
     uint64_t locate_xstate, get_xstate_mask;
     uint64_t initialize_context, locate_legacy, set_xstate_mask, xstate_mask;
     uint32_t context_flags;
@@ -205,6 +223,9 @@ typedef struct runtime_native_config {
     uint64_t unicode_to_multibyte, multibyte_to_unicode; /* 固定画像 ACP 转换的原生 Rtl 入口。 */
     uint64_t query_performance_counter; /* 原生 RtlQueryPerformanceCounter，时间视图的真实读数来源。 */
     uint64_t lookup_function, virtual_unwind, unwind_ex; /* 真实RtlLookupFunctionEntry/RtlVirtualUnwind/RtlUnwindEx。 */
+    uint64_t get_wow64_context; /* 原生RtlWow64GetThreadContext入口。 */
+    uint32_t first_wow64_offset; /* 静态TLS首次GUEST Windows保存值。 */
+    uint32_t first_conversion_offset; /* 静态TLS首次GUEST物理转换字段。 */
 } runtime_native_config_t;
 ```
 
@@ -214,13 +235,25 @@ typedef struct runtime_native_config {
 
 probe 非零时，只借用本次 `native_probe_t`，在真实 C64 帧内建立基础 CONTEXT，不取得 guest_storage、cpu_output 或日志范围；helper 入口与精确异常指令身份分开持有，CAS 的寄存器准备不改变故障归属。帧由真实交接调用持有，Windows 返回该 HOST 续行后失效。
 
-sample_env32/64 直接读写实例保存区，不经 TLS 搬运；TLS sample32_offset/sample64_offset 仅服务尚无实例的首次 NX。sample64_target_offset 定位当前 resume 实例保存区的借用地址，兼容模式 NX 的原生 VEH 用它采集实际 TEB64；嵌套只恢复外层地址，不复制字段。install_status 仅消费安装系统调用的实际返回。
+guest32 非零时，只借用本次 x86 辅助操作的 CONTEXT32，在 C64 帧内将 CONTROL、INTEGER、SEGMENTS 映射为基础 AMD64 CONTEXT，不取得扩展布局、不安装 FP/XSTATE、不改写 Uc。x86 NX、公开返回和探测完成均先采集实际 TEB64，再通过本次 native_frame 恢复 C64 HOST 续行。首次 x86 NX 沿相同的首次原生 landing 建立 HOST32/HOST64 执行栈和系统 CPU 根。
+
+Windows 在 HOST 或 GUEST 内部完成 WoW64 转换。后端只在两端切换时保存退出现场、恢复对应进入现场，不重演内部转换。GUEST32 离开时的物理 R12–R15 保存在实例 `guest_conversion[4]`，与同次 `sample64` 栈字段配对；进入 GUEST32 时，NT 安装 CONTEXT 使用这组 GUEST 保存值，再合入 GUEST R0–R11、控制、段及既定向量组，不能混入 HOST 帧。Uc 逻辑 R12–R15 仍由其 CPU 保存，不从内部转换字段回写；CS64 安装完整导出 GUEST CPU。首次 CS32 NX 在建立后端 HOST 根前保存退出字段并转交实例，公开 Uc 初态从当前实际 Windows 承载现场取得。之后只在实际 CS32 离开边界更新物理字段，CS64 逻辑 GPR 不覆盖它。目标 ESP 只覆盖 TEB32 栈视图，TEB64 读取对应 GUEST 保存区；AMD64 目标仍按 RSP 准备 TEB64 栈视图。HOST 续行和 call32 只读取同次 HOST 进入帧；不建立新的转换根、线程上下文或返回协议。
+
+两端借用同一原生栈 reservation 时，Windows 栈增长的实际结果属于同一个资源。compatibility 退出后只按即时 `sample64.deallocation` 与 HOST 桥保存区的 reservation 身份决定是否同步这份实际四字段；资源不同则各自保存。该分流不比较字段是否发生修改，不查询、预检或回滚。首次真实子线程的原 Windows 栈生命周期仍交 Windows，后端只回收自己取得的 HOST 栈，不互换 `DeallocationStack`。[Microsoft 线程栈契约](https://learn.microsoft.com/en-us/windows/win32/procthread/thread-stack-size)明确正常线程退出释放系统栈；Wine 12.0-rc2 固定提交的 [virtual_free_thread_data](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/ntdll/unix/virtual.c)分别消费 TEB64/TEB32 的 DeallocationStack。后端的自有栈释放仍由 runtime 在线程终止后执行。
+
+sample_env32/64 直接读写实例保存区，不经 TLS 搬运；TLS sample32_offset/sample64_offset 仅服务尚无实例的首次 NX。sample64_target_offset 定位当前 resume 实例保存区的借用地址，兼容模式 NX 的原生 VEH 用它采集实际 TEB64；嵌套只恢复外层地址，不复制字段。原生现场安装、异常投递及 NX 页面查询直接使用 common 持有的私有 AMD64 NT 入口，不在配置中保存另一份入口。系统布局、栈查询及安装调用的实际失败在原生发现处记录并终止；安装调用若实际返回，先恢复 HOST32/64 环境，再写唯一故障通道，不向 C32 交付失败状态。
+
+初始化先建立 common 私有 NT 入口和唯一故障文件，再登记原生展开表并调用 `context_native_configure`。配置函数先复制包含故障句柄的配置、接通原生栈探测与异常处理入口，再取得 WoW64 模块和导出；实际 Ldr 调用失败时在 C64 发现处记录操作名、模块或导出名及 NTSTATUS，并终止，不向 C32 回传失败。
 
 `call_scope`、`log_file` 和 `log_tid` 由 PE32 交接调用从本次真实 HOST 帧及其所属线程记录写入，原生干预日志只借用至该帧结束，不取得句柄所有权或另建日志记录。`call_scope` 指向同一 dispatch 范围；报告时读取该范围当前 pending 根，不能跨回调缓存其中字段地址。转换及性能计数器入口由原生初始化定位一次写入配置，之后只读；时间与画像消费者不另存第二份地址。
 
 ```c
-/* Win64 ABI；初始化写入进程期配置，之后只读；无guest执行。 */
-uint32_t context_native_configure(const runtime_native_config_t *config);
+/* Win64 ABI；初始化写入进程期配置，之后只读；无guest执行。实际失败在本ABI记录并终止。 */
+void context_native_configure(const runtime_native_config_t *config);
+/* HOST32公开实例初态；调用方拥有两项GUEST保存区。
+ * 原生窄叶在C序言前采物理R12–R15，再读取Windows保存值；实际失败在发现处终止。 */
+void context_native_wow64_initialize(native_wow64_state_t *state,
+    uint64_t conversion[4]);
 /* Win64 ABI；实际承载线程、无锁/分配；只定位本模块静态TLS中的本次帧。 */
 runtime_native_frame_t *context_native_current_frame(void);
 /* Win64 ABI；借用唯一初始化配置，只读，生命周期与后端模块相同。 */
@@ -231,13 +264,23 @@ uint32_t context_native_context_init(void *storage, struct _CONTEXT **context);
 /* Win64 ABI；仅转换调用方借用的CPU/系统布局，不访问Uc、不安装硬件调试寄存器。
  * export填写受支持组；import按源有效组合入，未包含的组保留调用方原值。 */
 void context_state_export(const runtime_cpu_state_t *cpu, struct _CONTEXT *context) UC_ABI(context_state_export);
+/* 同一FP/XSTATE及字段映射，compatibility NT转接只合入R0–R11；
+ * context的R12–R15已由本次HOST ABI进入帧定义，不读取CPU隐藏槽。 */
+void context_state_export_compatibility(const runtime_cpu_state_t *cpu,
+    struct _CONTEXT *context) UC_ABI(context_state_export_compatibility);
 void context_state_import(runtime_cpu_state_t *cpu, const struct _CONTEXT *context) UC_ABI(context_state_import);
 /* Win64 ABI；在真实原生handler帧中同步调用C32，使用本次HOST栈和环境，
  * 完成后返回原生调用方；参数按cdecl32排列，不保存跨调用记录。 */
 uint64_t context_native_call32(uint32_t function, const void *arguments, uint32_t stack_bytes);
-/* Win64 ABI；true表示Windows已恢复本HOST帧，false表示安装调用实际返回，
- * 由PE32调用方消费install_status并沿既有致命边界处理。 */
-bool context_native_execute(runtime_native_frame_t *frame);
+/* Win64 ABI；只有Windows恢复本HOST帧后才沿原调用返回。
+ * 实际内部失败在本ABI发现处经common固定通道记录并终止，不交付跨ABI错误状态。 */
+void context_native_execute(runtime_native_frame_t *frame);
+/* Win64 ABI；本次GUEST公开完成栈、无锁/非VEH。context为入口早采的基础AMD64现场，
+ * state借用本次64字节对齐的832字节标准硬件保存区：legacy[0,512)、header[512,576)、
+ * AVX[576,832)。启用AVX时先XSAVE64，再FXSAVE64；header预先清零。
+ * 直接合入本次cpu_output并采集即时TEB，随后沿既有landing恢复同次HOST，不返回GUEST。 */
+__declspec(noreturn) void context_native_public_return(struct _CONTEXT *context,
+    const BYTE *state);
 /* Win64 ABI，原线程 GUEST 栈。只在实例关闭或新 RUN 放弃旧调用的真实收尾期间借用实例的入场数据，
  * 在局部基础 CONTEXT 中求取目标并发起 RtlUnwindEx，不请求扩展/浮点布局。
  * 返回槽读取及虚拟展开的实际异常交 GUEST 系统分派；continuation 为同位数完成落点。 */
@@ -269,7 +312,7 @@ AMD64 `.text` / `.xdata` / `.pdata` 分别并入 `.hgtext` / `.hgxda$M` / `.hgpd
 
 `context_native_call32` 在当前真实原生 handler 帧内同步调用后端 C32 策略。参数由调用方按 cdecl32 排列；桥从当前 `runtime_native_frame_t.host_context` 取得实际 HOST32 栈顶、BP 与返回 CS，从该帧真实 ABI 入口保存的 `host_wow64` 取得 Windows 转换所需的原生非易失寄存器。
 
-在 HOST32 栈顶下方放置本次控制槽与参数，使用 HOST32/64 TEB 环境调用 C32，随后回到原64位帧。目标和参数只借用本次调用，返回值为 EDX:EAX 合成的64位整数。桥保留 Win64 ABI 所要求的非易失寄存器，取得 HOST 环境的实际栈变化后恢复原 GUEST 环境，不保存跨调用记录。
+在 HOST32 栈顶下方放置本次控制槽与参数，使用本次 HOST32 环境及 `common_frame.native_stack` 对应的真实 HOST64 转换工作栈视图调用 C32，随后回到原64位帧。`host_env64` 的四个栈字段只用于恢复低地址 HOST32 栈上的 C64 helper，不能作为 call32 的 HOST64 工作栈视图。call32 的 TEB64 四字段安装、返回采集和 GUEST 栈视图恢复紧邻汇编中的 SP/模式转换完成；返回时无条件更新同一个 common 桥保存区。C wrapper 保存/恢复本次 GUEST 字段，采集 HOST32 和 HOST 错误值，不用 call32 的栈字段覆盖 helper 保存区。目标和参数只借用本次调用，返回值为 EDX:EAX 合成的64位整数。桥保留 Win64 ABI 所要求的非易失寄存器及浮点控制，不保存跨调用记录。
 
 两种真实 ABI 的 VEH 登记与链首维护由 context_veh.c 共用算法，各自持有对应 Windows 链的句柄和叶锁。guest 调用 RtlAddVectoredExceptionHandler 成功且 First 非零时，在本次 ABI 内调用 void runtime_veh_rehead(void)，以真实 Add / Remove 更新所属系统链，不建立 guest 链。
 
@@ -281,15 +324,17 @@ AMD64 `.text` / `.xdata` / `.pdata` 分别并入 `.hgtext` / `.hgxda$M` / `.hgpd
 
 依赖 C32 所有者的固定布局临时数据只借用实际调用帧；`common_copy_to_guest_required(gaddr_t, const void *, size_t)` 写回必要临时输出，实际失败经 memory_copy 终止，不用于替代普通 API 参数访问。
 
-`native_probe_t` 由本次 GUEST 辅助访问的调用栈持有。Windows 的实际异常写入 exception，精确访问完成入口写入 result，instruction 标识 VEH 可以认领的访问指令。CPU 故障记录仍由原生产处的事实转换，不借用可执行槽。host_wow64 保存 C 序言前、Windows 转换所需的 R12–R15，供同步 call32 使用；实际 HOST 续行由 host_context 持有。
+`native_probe_t` 由本次 GUEST 辅助访问的调用栈持有。Windows 的实际异常写入 exception，精确访问完成入口写入 result，instruction 标识 VEH 可以认领的访问指令。CPU 故障记录仍由原生产处的事实转换，不借用可执行槽。host_wow64 保存 C 序言前的 HOST R12–R15，只供同步 call32 的 HOST 进入使用；实际 HOST 续行由 host_context 持有。GUEST 字段由其退出边界保存到 guest_conversion，与 sample64 一起由下一次进入读取。
 
-首次 AMD64 NX 将 CPU、两个 TEB 视图和 runtime_first_input_t 写入同一模块静态 TLS。在 VEH 外分别取得 HOST32/HOST64 栈，再通过真实 RtlWow64SetThreadContext 和 BTCpuSimulate 建立 HOST32 根。异常过滤 scope 调用系统 Wow64PassExceptionToGuest，随后由 Windows 执行真实展开。C32 线程根接手两份栈资源，待真实线程终止后释放。首次交接两端直接使用同一 `runtime_first_input_t`，不按另一种结构布局解释。`input` 借用本次静态 NX 输入；`host_stack_base` 供首次 HOST32 入口设置 SP；两个 allocation 在根入口转交线程记录，只用于真实线程结束后的释放。HOST64 的安装视图留在首次 landing 的局部帧中。普通 x86/x64 首次 NX 使用同一交接类型，系统返回的 INITIAL_TEB 仅在 landing 本次取得栈和安装 TEB 时消费，根入口不保存已消费的栈界限。资源取得实际失败时，借用 trace 唯一预开故障句柄写入一次诊断，再由系统终止，不创建第二通道。
+PE32 首次 x86 或 AMD64 NX 将 CPU、两个 TEB 视图和 runtime_first_input_t 写入同一模块静态 TLS。在 VEH 外分别取得 HOST32/HOST64 栈，再通过真实 RtlWow64SetThreadContext 和 BTCpuSimulate 建立 HOST32 根。异常过滤 scope 调用系统 Wow64PassExceptionToGuest，随后由 Windows 执行真实展开。C32 线程根接手两份栈资源，待真实线程终止后释放。首次交接两端直接使用同一 `runtime_first_input_t`，不按另一种结构布局解释。`input` 借用本次静态 NX 输入；`host_stack_base` 供首次 HOST32 入口设置 SP；两个 allocation 在根入口转交线程记录，只用于真实线程结束后的释放。HOST64 的安装视图留在首次 landing 的局部帧中。PE64 首次 NX 使用同一交接类型，只取得本ABI的HOST栈。系统返回的 INITIAL_TEB 仅在 landing 本次取得栈和安装 TEB 时消费，根入口不保存已消费的栈界限。资源取得实际失败时，借用 trace 唯一预开故障句柄写入一次诊断，再由系统终止，不创建第二通道。
 
 PE32 的 common_native_call64 是 HOST 内部调用。在目标 AMD64 C 序言执行前，薄入口使用当前 TEB32 的 StackBase、StackLimit、DeallocationStack、GuaranteedStackBytes，临时设置 TEB64 对应字段，使本次低地址 HOST 栈能够供 Windows 进行真实 64 位搜索和探栈。
 
-目标返回后，薄入口将临时视图的实际更新写回 TEB32，再恢复 TEB64 原有的四个栈字段。原 TEB64 值只在本次汇编调用帧中保存；该入口不另存错误字段、guest 环境或 R12–R15。GUEST64 安装仍由 runtime 的实际原生帧完成。
+目标返回后，薄入口将临时视图的实际更新写回 TEB32，再从调用方提供的 `common_native_call_frame_t.native_stack` 读取最新 HOST64 四字段。其唯一存储、公开布局及所有权见 [common 桥保存区](common.md#完整-guest-地址与原生-nt-辅助调用)。该入口不另存错误字段或 guest 环境；Windows 转换寄存器只服务 HOST ABI 返回。GUEST64 安装仍由 runtime 的实际原生帧完成。
 
-PE32 公开返回边界直接进入自有模块，不经过 NX。其可见现场仍由既有 `CONTEXT32` 和 FPU 捕获持有；隐藏组由本次 `context_native_hidden` 原生叶入口读取真实 R8–R15、XMM8–15，以及启用 AVX 时的 YMM8–15 上半部，直接写入唯一 CPU 输入，再合并可见现场。入口不调用系统函数、不改变 TEB 或原生扩展寄存器。以下参数结构只在该次 C32 调用期间借用目标缓冲：
+PE32 公开返回边界直接进入自有模块，不经过 NX。唯一地址先保存 A 寄存器和 flags，再按实际模式进入对应采集桩。C64 路径在任何 C helper/API 前保存实际 GPR 和受支持 FP/XSTATE，直接交 `context_native_public_return` 消费。共享入口及 C64 采集桩的真实栈变化纳入已登记原生函数表；该正常返回入口不扩大原有 x86 SEH 终结边界。
+
+C32 的可见现场由 `CONTEXT32` 和入口 FPU 捕获持有；隐藏组必须在任何 C helper/API 前由 `context_native_hidden` 原生叶入口读取，写入本次采集栈上的 320 字节 `runtime_hidden_state_t`。`context_public_return` 先导入可见现场，再将前4项 GPR 和隐藏 XMM/YMM 合入唯一 CPU 输入，后4项 GPR 只写所属实例的 GUEST 物理转换字段。Uc 逻辑 R12–R15 保留已有输入，首次接入没有旧 Uc 时由真实进入现场初始化。叶入口不调用系统函数、不改变 TEB 或原生扩展寄存器；其参数结构只在该次汇编调用期间借用目标缓冲：
 
 ```c
 typedef struct native_hidden_output {

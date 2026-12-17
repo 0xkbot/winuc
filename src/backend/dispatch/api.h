@@ -15,6 +15,12 @@ typedef struct api_binding {
     uint64_t syscall_hook;   /* 固定自定义系统调用封装；零按真实NT入口转交。 */
 } api_binding_t;
 
+/* 静态导出模板，两种 ABI 共用固定布局；api 只发布 binding.target。 */
+typedef struct api_export {
+    const char * __ptr64 module;
+    api_binding_t binding;
+} api_export_t;
+
 /* 共享槽中的 x86 地址按原宽度取回；本 ABI 消费指针，不增加校验。 */
 static inline const char *api_binding_name(const api_binding_t *binding)
 {
@@ -35,11 +41,12 @@ typedef void (*pe_export_read_t)(void *destination, gaddr_t source, size_t size)
 bool pe_export_lookup_with_reader(gaddr_t base, const char *name, gaddr_t *out, pe_export_read_t read);
 /* 初始化第 8 步：登记 DLL 通知，再遍历已装载模块填写导出绑定。 */
 void api_init(void);
-/* guest 执行前单线程登记并关联指定 ABI 签名；借用静态数组至进程结束。
+/* guest 执行前单线程登记并关联承载 ABI 签名；借用静态数组至进程结束。
  * 实际 target 随所属模块登记进入索引，固定位置供模块重载恢复。 */
-void api_register_methods(api_binding_t *methods, size_t count, bool code64);
-/* HOST32 初始化期，解析 AMD64 ntdll 直接导出并登记同一静态数组。 */
-void api_register_native(api_binding_t *bindings, size_t count);
+void api_register_methods(api_binding_t *methods, size_t count);
+/* guest前、单线程、无项目锁/VEH；借用所属模块的静态数组至进程结束。
+ * 关联所属ABI签名，实际target只由模块导出遍历及卸载发布，不预先解析。 */
+void api_register_exports(api_export_t *exports, size_t count, bool code64);
 /* 内部共享叶锁：先二分模块范围，再二分精确符号地址。
  * 返回进程期稳定记录的只读借用，未登记返回 NULL；不访问 guest、不解析签名。 */
 const api_binding_t *api_match(gaddr_t target);

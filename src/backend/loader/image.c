@@ -8,6 +8,9 @@
 static HMODULE image_module;
 static wchar_t *image_path;
 static HMODULE image_previous_main;
+static gaddr_t image_tls_index_address;
+
+gaddr_t loader_tls_index_address(void) { return image_tls_index_address; }
 
 static HMODULE *image_peb_base(void)
 {
@@ -98,19 +101,20 @@ static void reloc_apply(const reloc_target_t *target, const IMAGE_DATA_DIRECTORY
     }
 }
 
-/* 原文件装载：保留既有映像重定位及 ImageBase 更新；空目录没有转换项，不拒绝装载。 */
-static void image_relocate(uintptr_t base, bool *relocated)
+/* DLL 已由系统重定位；分析装载的 EXE 才补充重定位。头部记录实际地址。 */
+static bool image_relocate(uintptr_t base)
 {
     IMAGE_NT_HEADERS *nt = image_nt(base);
     uintptr_t preferred = (uintptr_t)nt->OptionalHeader.ImageBase;
-    *relocated = false;
     if (preferred == base)
-        return;
-    IMAGE_DATA_DIRECTORY *dir = image_dir(base, IMAGE_DIRECTORY_ENTRY_BASERELOC);
-    reloc_target_t target = {(BYTE *)base, NULL};
-    reloc_apply(&target, dir, base - preferred);
+        return false;
+    if ((nt->FileHeader.Characteristics & IMAGE_FILE_DLL) == 0) {
+        IMAGE_DATA_DIRECTORY *dir = image_dir(base, IMAGE_DIRECTORY_ENTRY_BASERELOC);
+        reloc_target_t target = {(BYTE *)base, NULL};
+        reloc_apply(&target, dir, base - preferred);
+    }
     image_write(&nt->OptionalHeader.ImageBase, &base, sizeof(nt->OptionalHeader.ImageBase));
-    *relocated = true;
+    return true;
 }
 
 /* 导入绑定：逐描述符 LoadLibraryA 依赖并以 GetProcAddress 填写 IAT。取得的依赖按顺序写入 deps（容量为描述符数），
@@ -332,8 +336,7 @@ static HMODULE load_preferred(const wchar_t *path, uintptr_t base, bool *relocat
 
     IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(data + ((IMAGE_DOS_HEADER *)data)->e_lfanew);
     uintptr_t preferred = (uintptr_t)nt->OptionalHeader.ImageBase;
-    *relocated = preferred != base;
-    if (*relocated) {
+    if (preferred != base) {
         const IMAGE_DATA_DIRECTORY *dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
         reloc_target_t target = {data, nt};
         reloc_apply(&target, dir, base - preferred);
@@ -395,6 +398,7 @@ static HMODULE load_preferred(const wchar_t *path, uintptr_t base, bool *relocat
         return NULL;
     }
     image_write(&image_nt((uintptr_t)module)->OptionalHeader.DllCharacteristics, &characteristics, sizeof(characteristics));
+    *relocated = preferred != base;
     return module;
 }
 
@@ -411,9 +415,9 @@ static uc_err image_pe_init(const wchar_t *path, uint64_t base, uc_win_info *inf
             common_failure_record(&(common_failure_t){.operation = "LoadLibraryExW", .status = GetLastError()});
             return UC_ERR_MAP;
         }
-        image_relocate((uintptr_t)module, &relocated);
     }
     uintptr_t b = (uintptr_t)module;
+    relocated |= image_relocate(b);
     IMAGE_NT_HEADERS *nt = image_nt(b);
     memory_mapping_t *mapping = memory_mapping_prepare(b, nt->OptionalHeader.SizeOfImage);
     HMODULE *deps = common_alloc((import_count(b) + 1) * sizeof(HMODULE));
@@ -438,6 +442,9 @@ static uc_err image_pe_init(const wchar_t *path, uint64_t base, uc_win_info *inf
             IMAGE_DATA_DIRECTORY *directory = image_dir(b, IMAGE_DIRECTORY_ENTRY_TLS);
             if (directory->Size != 0)
                 info->tls_callbacks = ((IMAGE_TLS_DIRECTORY *)(b + directory->VirtualAddress))->AddressOfCallBacks;
+            image_tls_index_address = 0;
+            if (directory->Size != 0 && !(nt->FileHeader.Characteristics & IMAGE_FILE_DLL))
+                image_tls_index_address = ((IMAGE_TLS_DIRECTORY *)(b + directory->VirtualAddress))->AddressOfIndex;
             trace_log("样本装载：基址=0x%zx，入口=0x%zx，首选基址请求=%s，重定位=%s", (size_t)b, (size_t)info->entry,
                       base != 0 ? "是" : "否", relocated ? "是" : "否");
             result = UC_ERR_OK;

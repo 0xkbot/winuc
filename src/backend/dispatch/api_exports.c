@@ -1432,22 +1432,17 @@ static NTSTATUS NTAPI hook_ntdll_nt_query_volume_information_file_syscall(SYSCAL
     X(API_COMCTL32_TASK_DIALOG_INDIRECT, "comctl32.dll", "TaskDialogIndirect", hook_comctl32_task_dialog_indirect, 0) \
     X(API_ADVAPI32_SYSTEM_FUNCTION033, "advapi32.dll", "SystemFunction033", hook_advapi32_system_function033, 0) \
     X(API_CRYPTSP_SYSTEM_FUNCTION033, "cryptsp.dll", "SystemFunction033", hook_cryptsp_system_function033, 0)
-api_export_t api_exports[API_EXPORT_COUNT] = {
-#define EXPORT_BINDING(index, module, name, hook, syscall_entry) [index] = {module, {0}},
-    API_EXPORT_BINDINGS(EXPORT_BINDING)
-#undef EXPORT_BINDING
-};
+api_export_t api_exports[API_EXPORT_COUNT];
 
-/* 初始化期、无 guest 执行；只填写唯一静态表的名称、入口和签名。 */
+/* 初始化期、无 guest 执行；只填写唯一静态表的名称和入口；签名由导出集合登记关联。 */
 void api_exports_init(void)
 {
-#define EXPORT_HOOK(index, module, label, entry, syscall_entry) \
+#define EXPORT_HOOK(index, library, label, entry, syscall_entry) \
+    api_exports[index].module = library; \
     api_exports[index].binding.name = label; \
     api_exports[index].binding.hook = (uintptr_t)entry; \
     api_exports[index].binding.syscall_hook = (uintptr_t)syscall_entry;
     API_EXPORT_BINDINGS(EXPORT_HOOK)
 #undef EXPORT_HOOK
 #undef API_EXPORT_BINDINGS
-    for (size_t i = 0; i < API_EXPORT_COUNT; i++)
-        api_exports[i].binding.signature = sigdb_find(api_exports[i].binding.name, sizeof(void *) == 8);
 }

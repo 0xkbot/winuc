@@ -5,7 +5,7 @@
 
 #include "backend/runtime/syscall.h"
 #if defined(UC_WIN_NATIVE64)
-extern api_binding_t device_native_bindings[1];
+extern api_export_t device_native_bindings[1];
 NTSTATUS NTAPI device_io_control_entry(HANDLE file, HANDLE event, device_io_apc_t apc, PVOID context, PIO_STATUS_BLOCK status, ULONG control, PVOID input, ULONG input_length, PVOID output, ULONG output_length) UC_ABI(device_io_control_entry);
 NTSTATUS NTAPI device_io_control_entry_syscall(SYSCALL_PARAMETERS) UC_ABI(device_io_control_entry_syscall);
 #elif !defined(_WIN64)

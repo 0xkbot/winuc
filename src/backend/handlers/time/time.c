@@ -426,19 +426,19 @@ clock_t time_crt_clock(const api_binding_t *b)
 #if defined(UC_WIN_NATIVE64)
 NTSTATUS NTAPI time_delay_entry(BOOLEAN alertable, PLARGE_INTEGER interval)
 {
-    return time_nt_delay_execution(&time_native_bindings[0], alertable, interval);
+    return time_nt_delay_execution(&time_native_bindings[0].binding, alertable, interval);
 }
 NTSTATUS NTAPI time_system_time_entry(PLARGE_INTEGER time)
 {
-    return time_nt_query_system_time(&time_native_bindings[1], time);
+    return time_nt_query_system_time(&time_native_bindings[1].binding, time);
 }
 NTSTATUS NTAPI time_qpc_entry(PLARGE_INTEGER counter, PLARGE_INTEGER frequency)
 {
-    return time_nt_query_performance_counter(&time_native_bindings[2], counter, frequency);
+    return time_nt_query_performance_counter(&time_native_bindings[2].binding, counter, frequency);
 }
 BOOL NTAPI time_rtl_qpc_entry(LARGE_INTEGER *counter)
 {
-    return time_query_performance_counter(&time_native_bindings[3], counter);
+    return time_query_performance_counter(&time_native_bindings[3].binding, counter);
 }
 NTSTATUS NTAPI time_delay_entry_syscall(SYSCALL_PARAMETERS)
 {
@@ -454,21 +454,22 @@ NTSTATUS NTAPI time_qpc_entry_syscall(SYSCALL_PARAMETERS)
 }
 #elif !defined(_WIN64)
 /* 共享指针和入口在注册时写入，静态存储只做零初始化。 */
-#define TIME_NATIVE_METHODS(X) \
+#define TIME_NATIVE_EXPORTS(X) \
     X(0, "NtDelayExecution", time_delay_entry, time_delay_entry_syscall_abi64) \
     X(1, "NtQuerySystemTime", time_system_time_entry, time_system_time_entry_syscall_abi64) \
     X(2, "NtQueryPerformanceCounter", time_qpc_entry, time_qpc_entry_syscall_abi64) \
     X(3, "RtlQueryPerformanceCounter", time_rtl_qpc_entry, 0)
-api_binding_t time_native_bindings[4] = {0};
+api_export_t time_native_bindings[4] = {0};
 void time_register_native(void)
 {
-#define METHOD_BINDING(index, symbol, entry, syscall_entry) \
-    time_native_bindings[index].name = symbol; \
-    time_native_bindings[index].hook = (uintptr_t)entry##_abi64; \
-    time_native_bindings[index].syscall_hook = (uintptr_t)syscall_entry;
-    TIME_NATIVE_METHODS(METHOD_BINDING)
-#undef METHOD_BINDING
-    api_register_native(time_native_bindings, sizeof(time_native_bindings) / sizeof(time_native_bindings[0]));
+#define EXPORT_BINDING(index, symbol, entry, syscall_entry) \
+    time_native_bindings[index].module = "ntdll.dll"; \
+    time_native_bindings[index].binding.name = symbol; \
+    time_native_bindings[index].binding.hook = (uintptr_t)entry##_abi64; \
+    time_native_bindings[index].binding.syscall_hook = (uintptr_t)syscall_entry;
+    TIME_NATIVE_EXPORTS(EXPORT_BINDING)
+#undef EXPORT_BINDING
+    api_register_exports(time_native_bindings, sizeof(time_native_bindings) / sizeof(time_native_bindings[0]), true);
 }
-#undef TIME_NATIVE_METHODS
+#undef TIME_NATIVE_EXPORTS
 #endif

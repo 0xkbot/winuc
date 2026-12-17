@@ -31,6 +31,10 @@ typedef struct runtime_instance {
     void * __ptr64 guest_allocation; /* Owned GUEST stack reservation, released by uc_close. */
     runtime_fields_t sample; /* 当前实例离开实际执行帧后保存的 guest 环境。 */
     native_fields64_t sample64; /* 同一实例的真实 TEB64 样本字段视图。 */
+#if !defined(_WIN64)
+    native_wow64_state_t guest_wow64; /* Windows pause32 state, independent of Uc CPU. */
+    uint64_t guest_conversion[4]; /* GUEST exit R12-R15 used by Windows internally. */
+#endif
     gaddr_t initial_sp; /* Installed once by lazy CPU initialization. */
     void * __ptr64 startup_storage; /* Independent guest-derived DllMain startup CONTEXT; next setup overwrites, uc_close frees. */
     struct runtime_startup * __ptr64 startup; /* Instance-owned TLS/DllMain/automatic stage; retained on pause, uc_close frees. */
@@ -46,6 +50,7 @@ typedef struct runtime_instance {
     runtime_memory_exception_t exception;
     runtime_exception_facts_t cpu_fault;
     runtime_exit_t exit;
+    struct syscall_code * __ptr64 syscall_code; /* Instance-owned direct syscall gate continuations for both ABIs. */
     gaddr_t syscall_continuation;
     runtime_syscall_gate_t syscall_gate;
     uint64_t region_version;
@@ -61,12 +66,18 @@ typedef struct runtime_nx_input {
     uint64_t sample64_target;        /* Borrowed current resume instance's sample64 address, or zero. */
     uint64_t native_frame;           /* Current actual native C frame; restored on nested return. */
     runtime_first_input_t first;
+#if !defined(_WIN64)
+    native_wow64_state_t first_wow64; /* First NX bootstrap; transferred to instance. */
+    uint64_t first_conversion[4]; /* Original GUEST fields before a HOST root exists. */
+#endif
 } runtime_nx_input_t;
 
 struct runtime_frame {
     runtime_thread_t *thread;
     uc_engine *uc;
+#if defined(_WIN64)
     CONTEXT *host_context;
+#endif
     runtime_fields_t host_env;
     call_scope_t calls;              /* This actual execution frame borrows the dispatch-owned pending range. */
 };
@@ -83,6 +94,12 @@ typedef struct runtime_identity {
     HANDLE trace_file;
 } runtime_identity_t;
 
+typedef struct runtime_tls_view {
+    void * __ptr64 allocation; /* Latest self-owned allocation header; previous tables retained until thread exit. */
+    uint64_t root;             /* Guest-visible pointer; explicit guest writes persist. */
+    uint64_t capacity;         /* Allocated bytes, not the Windows vector length. */
+} runtime_tls_view_t;
+
 struct runtime_thread {
     runtime_frame_t *resume;          /* Actual NtContinue continuation; never Uc access permission. */
     runtime_frame_t *active;          /* HOST Uc accessor, published under threads_lock by runtime. */
@@ -91,6 +108,7 @@ struct runtime_thread {
     gaddr_t host_native_allocation;   /* Actual first native HOST stack, reclaimed after thread termination. */
     runtime_nx_input_t *nx_input;      /* NULL before runtime resources; then borrows static handoff storage. */
     runtime_identity_t identity;
+    runtime_tls_view_t tls_view;
     struct runtime_probe *probe;
 
     runtime_thread_t *next; /* Private resource index, protected by threads_lock. */
@@ -104,6 +122,9 @@ void runtime_cpu_leave(runtime_frame_t *frame);
 void runtime_thread_init(void);
 /* First sample NX joins the sample index and acquires this thread's resources once. */
 runtime_thread_t *runtime_thread_register(void);
+/* Current HOST thread, no locks/VEH; refresh before each VM entry.
+ * Borrows Windows blocks; actual allocation/query failure is fatal via common. */
+void runtime_tls_prepare(runtime_thread_t *thread);
 runtime_nx_input_t *runtime_input(void); /* Windows-owned static thread storage. */
 
 
@@ -113,6 +134,12 @@ void context_state_export(const runtime_cpu_state_t *state, CONTEXT *context);
 #if !defined(_WIN64)
 void context_native_init(void);
 void context_native_fields_read(native_fields64_t *fields);
+/* HOST32 caller; initializes an instance from the current Windows pause32 area. */
+void context_native_wow64_initialize(native_wow64_state_t *state, uint64_t conversion[4]);
+/* Current HOST32 frame; borrows the integer helper CONTEXT32 until return. */
+void context_native_enter32(runtime_frame_t *frame, const CONTEXT *guest);
+/* First x86 NX, before a runtime frame exists; uses the native first landing. */
+__declspec(noreturn) void context_native_first32(runtime_nx_input_t *input);
 #endif
 /* Stopped CPU, original HOST thread, no locks/VEH. Only arrange the close entry;
  * entry is borrowed from the instance until real GUEST unwind completion. */
@@ -123,11 +150,17 @@ void context_native_stack_free(gaddr_t allocation);
 __declspec(noreturn) void context_native_resume32(runtime_nx_input_t *input);
 void context_enter_guest_cpu(runtime_frame_t *frame, const runtime_cpu_state_t *guest,
     const runtime_memory_exception_t *exception);
+#if defined(_WIN64)
 /* This thread, no project locks. Does not touch Uc; caller owns acquisition before and after. */
 void context_enter_guest(runtime_frame_t *frame, const CONTEXT *guest, const EXCEPTION_RECORD *record, bool second_chance);
 bool context_capture_host(CONTEXT *context) __attribute__((returns_twice));
+#endif
 void context_capture_finish(CONTEXT *context, const BYTE *state);
-__declspec(noreturn) void context_public_return(CONTEXT *context);
+typedef struct runtime_hidden_state {
+    uint64_t gpr[8];
+    BYTE xmm[128], ymmh[128];
+} runtime_hidden_state_t;
+__declspec(noreturn) void context_public_return(CONTEXT *context, const runtime_hidden_state_t *hidden);
 __declspec(noreturn) void context_probe_complete(void);
 __declspec(noreturn) void context_landing_c(runtime_nx_input_t *input);
 __declspec(noreturn) void context_first_landing(const runtime_first_input_t *input);

@@ -12,6 +12,8 @@ extern context_probe_complete:proc
 extern common_context_init:proc
 extern g_context_xstate:qword
 extern g_context_size:dword
+extern common_native_code_selector:word
+extern context_return_boundary:proc
 extern _chkstk:proc
 RtlUnwind PROTO STDCALL :DWORD, :DWORD, :DWORD, :DWORD
 RtlCaptureContext PROTO STDCALL :DWORD
@@ -55,12 +57,15 @@ context_native_hidden proc
     push offset native_hidden64
     retf
 native_hidden64:
-    ; Read real R8-R15 and XMM8-15. AVX extracts store to memory without
+    ; R8-R11 are logical CPU output; R12-R15 are the separate GUEST conversion
+    ; frame output. Neither group is obtained from a HOST frame.
+    ; AVX extracts store to memory without
     ; changing the source registers or clearing any YMM upper halves.
     db 089h,0EDh,08Bh,04Dh,008h,08Bh,001h,04Ch,089h,000h,04Ch,089h
-    db 048h,008h,04Ch,089h,050h,010h,04Ch,089h,058h,018h,04Ch,089h
-    db 060h,020h,04Ch,089h,068h,028h,04Ch,089h,070h,030h,04Ch,089h
-    db 078h,038h,08Bh,041h,004h,0F3h,044h,00Fh,07Fh,000h,0F3h,044h
+    db 048h,008h,04Ch,089h,050h,010h,04Ch,089h,058h,018h
+    db 04Ch,089h,060h,020h,04Ch,089h,068h,028h
+    db 04Ch,089h,070h,030h,04Ch,089h,078h,038h
+    db 08Bh,041h,004h,0F3h,044h,00Fh,07Fh,000h,0F3h,044h
     db 00Fh,07Fh,048h,010h,0F3h,044h,00Fh,07Fh,050h,020h,0F3h,044h
     db 00Fh,07Fh,058h,030h,0F3h,044h,00Fh,07Fh,060h,040h,0F3h,044h
     db 00Fh,07Fh,068h,050h,0F3h,044h,00Fh,07Fh,070h,060h,0F3h,044h
@@ -79,29 +84,6 @@ native_hidden32:
     pop ebp
     ret
 context_native_hidden endp
-
-; 系统Capture不含PE32浮点。HOST仅保存C ABI要求的控制环境，不采整份XSTATE。
-context_capture_host proc
-    push ebp
-    mov ebp, esp
-    sub esp, 12
-    push dword ptr [ebp+8]
-    call RtlCaptureContext
-    add esp, 12
-    mov ecx, [ebp+8]
-    fnstcw word ptr [ecx+0CCh]
-    stmxcsr dword ptr [ecx+0E4h]
-    mov dword ptr [ecx], 10027h
-    mov eax, [ebp+4]
-    mov [ecx+0B8h], eax
-    lea eax, [ebp+8]
-    mov [ecx+0C4h], eax
-    mov eax, [ebp]
-    mov [ecx+0B4h], eax
-    xor eax, eax
-    pop ebp
-    ret
-context_capture_host endp
 
 context_landing proc
     cld
@@ -123,12 +105,14 @@ context_first_entry endp
 
 
 ; 公开返回才需要全部实际CPU结果；普通callback不经过这里。
-context_return_boundary proc
+context_return_boundary32 proc
+    push offset context_return_boundary
     call context_capture_public
     int 3
-context_return_boundary endp
+context_return_boundary32 endp
 
 context_exception_boundary proc
+    push offset context_exception_boundary
     call context_capture_public
     int 3
 context_exception_boundary endp
@@ -144,7 +128,7 @@ context_capture_public proc
     pushfd
     push ebp
     mov ebp, esp
-    sub esp, 440h
+    sub esp, 600h
     and esp, -64
     mov [ebp-4], eax
     mov [ebp-8], ecx
@@ -163,6 +147,26 @@ context_capture_public proc
     xsave [ecx]
 public_fx:
     fxsave [ecx]
+    ; Capture the hidden groups before layout/capture helpers can change them.
+    ; hidden@esp+400h: R8-R15, XMM8-XMM15, YMM8-YMM15 high halves.
+    lea eax, [esp+400h]
+    mov [ebp-24], eax
+    mov [ebp-64], eax
+    lea eax, [esp+440h]
+    mov [ebp-60], eax
+    lea eax, [esp+4C0h]
+    mov [ebp-56], eax
+    mov eax, dword ptr g_context_xstate
+    mov [ebp-52], eax
+    mov ax, common_native_code_selector
+    mov [ebp-48], ax
+    mov ax, cs
+    mov [ebp-46], ax
+    lea eax, [ebp-64]
+    sub esp, 12
+    push eax
+    call context_native_hidden
+    add esp, 16
     mov eax, g_context_size
     add eax, 15
     and eax, -16
@@ -192,15 +196,15 @@ public_fx:
     mov [ecx+0A8h], eax
     mov eax, [ebp]
     mov [ecx+0B4h], eax
-    lea eax, [ebp+12]
+    lea eax, [ebp+16]
     mov [ecx+0C4h], eax
     mov eax, [ebp+4]
     mov [ecx+0C0h], eax
-    ; 两个完成入口都以5字节near call进入；保存实际入口，交HOST消费。
-    mov eax, [ebp+8]
-    sub eax, 5
+    ; Each private entry supplies its explicit public completion PC.
+    mov eax, [ebp+12]
     mov [ecx+0B8h], eax
-    sub esp, 12
+    sub esp, 8
+    push dword ptr [ebp-24]
     push ecx
     call context_public_return
     int 3
@@ -276,11 +280,11 @@ context_trap_raise_resume::
 context_trap_raise endp
 
 ; ---------------------------------------------------------------- syscall 门返回桩（docs/design/syscall.md#门帧与适配）
-; 入口 ESP 为门帧 F：[F] 入口 flags、[F+4] 续行 PC；NT 目标已以 ret N 弹出参数。EAX 为 NTSTATUS。
-syscall_gate_return proc
+; 入口 ESP 为门帧 F：[F] 入口 flags、[F+4] 续行 PC；handler 已以 ret 4 弹出视图。EAX 为 NTSTATUS。
+syscall_handler_return proc
     popfd
     ret
-syscall_gate_return endp
+syscall_handler_return endp
 
 
 ; 真实SEH链末处理器，Windows展开后直接到.text完成目标。

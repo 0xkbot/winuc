@@ -54,7 +54,7 @@ api 的同原型薄入口将本次静态 binding 交给 memory_hook.c 的共享�
 
 memory_hook.c 的分配、改权、查询、映射、释放和解除映射策略，以及 memory.c 的保护转换、真实范围查询和 NX 策略，按两种 ABI 共源编译。原生 AMD64 NT 入口使用真实 AMD64 原型；参数结构、指针和 SIZE_T 按实际调用 ABI 解释，内部地址与范围使用 gaddr_t / uint64_t，不能以 x86 NT 入口替代原生调用。
 
-PE32 memory 模块唯一持有十项原生 NT binding，通过 memory_register_native / api_register_native 在初始化时登记；共享布局在两种 ABI 下相同。binding 不保存 binding_address / target_address 转发描述；原请求、旧保护和结果只在真实调用栈有效，不建立 prepare / committed 回传或通用收尾协议。
+PE32 memory 模块唯一持有十项原生 NT 导出，通过 memory_register_native / api_register_exports 在初始化时登记；共享布局在两种 ABI 下相同。binding 不保存 binding_address / target_address 转发描述；原请求、旧保护和结果只在真实调用栈有效，不建立 prepare / committed 回传或通用收尾协议。
 
 region 表发布与脚本 reservation 由取得私有堆和关联 Uc 的 HOST 实现唯一写入；原生读者直接读取同一固定宽度表，写入只在这些所有权边界同步桥接本次固定宽度参数。桥不复制 region 表、锁、归属或实例。loader 临时映射链及 UC 脚本接口只编译 HOST 版本。
 
@@ -79,7 +79,7 @@ Zw* 与 Nt* 为 ntdll 同址别名，经 [api_match](design/api.md#注册与填�
 | 含 `MEM_COMMIT`，原保护不含 X | 原请求 | 登记实际范围，不改保护或 CFG |
 | 含 `MEM_COMMIT`，原保护含 X | 原请求，包括 CFG 标志 | 成功后仅撤 X，再登记实际范围 |
 
-登记 region 时，实际范围中尚未登记的页调用 `region_add(范围, memory_has_x(protect))`；已在 region 内的页（此前保留后提交）调用 `region_protect(范围, memory_has_x(protect))`，只更新当前 X。原调用失败时，将原返回值交给样本，不提交变更。
+登记 region 时，含 `MEM_RESERVE` 的新保留范围直接调用 `region_add(实际范围, memory_has_x(protect))`。仅提交路径先对完整实际范围调用一次 `region_protect`，只更新既有块的当前 X、保留 `allocation_x` 和 `host_x`；随后遍历跳过既有块，仅对尚未登记的缺口调用 `region_add`。原调用失败时，将原返回值交给样本，不提交变更。
 
 分配撤 X 时，在本次提交后经 [call_log_result](design/trace.md#干预行为记录) 打印原请求保护、撤 X 后的实际保护与返回值，例如 `VirtualAlloc 保护改写：请求=0x40，实际=0x4，返回=0x1c9c06d0000`；Nt 入口的返回值为 NTSTATUS。
 
@@ -191,12 +191,12 @@ NTSTATUS memory_nt_unmap_view_of_section_ex(const api_binding_t *b, HANDLE proce
 
 调用前，HOOK 用 `region_lookup` 读取首页状态。如果首页在 region 内且 `host_x` 为 false，HOOK 会在本次调用栈上保存该块的 `current_x`，用于在成功后修正旧保护输出。
 
-原 Windows 调用成功后，`memory_commit_protection` 再遍历本次实际生效范围，分别处理非 `host_x` 的已登记块、`host_x` 块和未登记的页。Win32 入口根据原请求对齐范围；NT 入口读取系统回写的基址和长度。
+原 Windows 调用成功后，`memory_commit_protection` 先对完整实际生效范围调用一次 `region_protect`，更新既有块的当前 X、保留 `allocation_x` 和 `host_x`，再遍历处理各块撤 X 与缺口登记。Win32 入口根据原请求对齐范围；NT 入口读取系统回写的基址和长度。
 
 | 请求 | 原调用 | 成功后 |
 |---|---|---|
-| 含 X | 原请求（第一次调用） | region 内非 `host_x` 块以 `memory_host_protection(protect)` 撤 X，并 `region_protect(块, true)`；不在 region 内的页经 `memory_track_code`（`MEM_IMAGE` 页置 `host_x` 保留宿主 X，其余页撤 X 并登记）；`host_x` 块保留宿主 X，仍以 region_protect 更新当前逻辑 X |
-| 不含 X | 原请求 | region 内的块 `region_protect(块, false)` |
+| 含 X | 原请求（第一次调用） | 完整范围的 `region_protect(范围, true)` 已更新既有块；非 `host_x` 块以 `memory_host_protection(protect)` 撤 X，`host_x` 块保留宿主 X；不在 region 内的页经 `memory_track_code`（`MEM_IMAGE` 页置 `host_x` 保留宿主 X，其余页撤 X 并登记） |
+| 不含 X | 原请求 | 完整范围的 `region_protect(范围, false)` 更新既有块，不登记缺口 |
 
 旧保护输出取 Windows 回报的首页旧保护。首页属于 region 内非 `host_x` 块时，HOOK 将其修正为 `memory_guest_protection(旧保护, 调用前 current_x)`；否则保持原样。第一次调用失败时，HOOK 将原返回值交给样本，不提交变更，也不修正输出。
 
@@ -560,9 +560,9 @@ BOOL process_get_process_affinity_mask(const api_binding_t *b, HANDLE process, P
 
 ### Wine 亲和性兼容
 
-项目固定的 Wine 12.0-rc2 使用 `wine-peb-affinity.patch`，恢复 Wine 11.0 的系统亲和性掩码来源：`get_system_affinity_mask()` 从本进程 `PEB.NumberOfProcessors` 生成指针宽度内的掩码，不再从 Unix 侧独立 `cpu_count` 生成。WinUc 初始化仍按硬件画像设置 PEB32/64 为 24；本进程的亲和性查询和合法位判断因而使用同一画像范围。
+项目固定的 Wine 12.0-rc2 使用 `wine-peb-affinity.patch`，恢复 Wine 11.0 的进程、线程亲和性掩码来源：这些接口将本进程 `PEB.NumberOfProcessors` 交给 `get_system_affinity_mask(ULONG num_cpus)`，生成指针宽度内的掩码。WinUc 初始化仍按硬件画像设置 PEB32/64 为 24；本进程的亲和性查询和合法位判断因而使用同一画像范围。
 
-依据是 [Wine 11.0 的 virtual.c](https://github.com/wine-mirror/wine/blob/wine-11.0/dlls/ntdll/unix/virtual.c) 与当前固定 Wine 12.0-rc2 的 `ntdll/unix/unix_private.h`、`process.c`、`thread.c` 源码观察。该 helper 同时服务进程和线程亲和性的查询、设置，不只作用于 `NtSetInformationProcess` 的一次调用。
+依据是 [Wine 11.0 的 virtual.c](https://github.com/wine-mirror/wine/blob/wine-11.0/dlls/ntdll/unix/virtual.c) 与当前固定 Wine 12.0-rc2 的 `ntdll/unix/unix_private.h`、`process.c`、`thread.c`、`env.c` 源码观察。该算法同时服务进程和线程亲和性的查询、设置，不只作用于 `NtSetInformationProcess` 的一次调用。Wine 12 在创建 PEB 前通过 `virtual_get_system_info` 初始化共享页，该函数继续传入 Unix `cpu_count`，保持 Wine 原有的启动及基础系统信息行为；不从尚未创建的 PEB 取值。WinUc 的固定系统信息仍由硬件画像策略应答。
 
 后端仍将原始 NT 请求交给 Wine；兼容补丁不裁剪请求、不在 WinUc 中生成成功结果，也不更改 Wine 的线程创建和调度流程。实际线程继续由 Linux 调度。该兼容只恢复旧版的可见掩码来源，不增加 Linux 在线 CPU，也不提供 24 个独立 vCPU；亲和性投递到 Linux 后的结果沿原平台实现处理。
 

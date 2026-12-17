@@ -15,6 +15,15 @@ context_native_first_landing proc frame
     call context_native_first_landing_c
     int 3
 context_native_first_landing endp
+extern context_native_wow64_read:proc
+; Capture the entering domain's actual Windows fields before a C prolog.
+context_native_wow64_initialize_entry proc
+    mov [rdx], r12
+    mov [rdx+8], r13
+    mov [rdx+10h], r14
+    mov [rdx+18h], r15
+    jmp context_native_wow64_read
+context_native_wow64_initialize_entry endp
 extern context_native_execute_c:proc
 extern context_native_chkstk:qword
 extern context_native_c_specific_handler:qword
@@ -59,16 +68,8 @@ context_native_capture_host proc frame
     add rsp, 28h
     ret
 context_native_capture_host endp
-; Same machine frame as the native x64 backend syscall gate (K=90h).
-context_native_syscall_return proc frame
-    .pushframe
-    .allocstack 90h
-    .endprolog
-    mov rcx, [rsp+90h]
-    mov r11, [rsp+0A0h]
-    lea rsp, [rsp+90h]
-    iretq
-context_native_syscall_return endp
+; Same handler machine frame as the native x64 backend (K=30h).
+
 context_native_syscall_handler_return proc frame
     .pushframe
     .allocstack 30h

@@ -55,8 +55,9 @@ void system_init(void)
     gaddr_t query = 0;
     if (!pe_export_lookup(common_ntdll(true), "NtQuerySystemInformation", &query))
         common_failure_fatal(&(common_failure_t){.operation = "GetProcAddress", .status = 0, .reason = "NtQuerySystemInformation"});
-    const uint64_t args[17] = {0, (uintptr_t)&basic, sizeof(basic), 0};
-    NTSTATUS status = (NTSTATUS)common_native_call64(query, args);
+    const uint64_t args[] = {0, (uintptr_t)&basic, sizeof(basic), 0};
+    common_native_call_frame_t bridge = {0};
+    NTSTATUS status = (NTSTATUS)common_native_call64(query, args, 4, &bridge);
     if (status != 0)
         common_failure_fatal(&(common_failure_t){.operation = "NtQuerySystemInformation", .status = (uint32_t)status});
     system_platform.minimum_address[1] = basic.minimum;
@@ -283,11 +284,11 @@ BOOL system_is_processor_feature_present(const api_binding_t *b, DWORD feature)
 #if defined(UC_WIN_NATIVE64)
 NTSTATUS NTAPI system_query_information_entry(SYSTEM_INFORMATION_CLASS info_class, PVOID info, ULONG length, PULONG returned)
 {
-    return system_nt_query_system_information(&system_native_bindings[0], info_class, info, length, returned);
+    return system_nt_query_system_information(&system_native_bindings[0].binding, info_class, info, length, returned);
 }
 NTSTATUS NTAPI system_query_information_ex_entry(SYSTEM_INFORMATION_CLASS info_class, PVOID input, ULONG input_length, PVOID info, ULONG length, PULONG returned)
 {
-    return system_nt_query_system_information_ex(&system_native_bindings[1], info_class, input, input_length, info, length, returned);
+    return system_nt_query_system_information_ex(&system_native_bindings[1].binding, info_class, input, input_length, info, length, returned);
 }
 NTSTATUS NTAPI system_query_information_entry_syscall(SYSCALL_PARAMETERS)
 {
@@ -299,19 +300,20 @@ NTSTATUS NTAPI system_query_information_ex_entry_syscall(SYSCALL_PARAMETERS)
 }
 #elif !defined(_WIN64)
 /* 共享指针和入口在注册时写入，静态存储只做零初始化。 */
-#define SYSTEM_NATIVE_METHODS(X) \
+#define SYSTEM_NATIVE_EXPORTS(X) \
     X(0, "NtQuerySystemInformation", system_query_information_entry, system_query_information_entry_syscall_abi64) \
     X(1, "NtQuerySystemInformationEx", system_query_information_ex_entry, system_query_information_ex_entry_syscall_abi64)
-api_binding_t system_native_bindings[2] = {0};
+api_export_t system_native_bindings[2] = {0};
 void system_register_native(void)
 {
-#define METHOD_BINDING(index, symbol, entry, syscall_entry) \
-    system_native_bindings[index].name = symbol; \
-    system_native_bindings[index].hook = (uintptr_t)entry##_abi64; \
-    system_native_bindings[index].syscall_hook = (uintptr_t)syscall_entry;
-    SYSTEM_NATIVE_METHODS(METHOD_BINDING)
-#undef METHOD_BINDING
-    api_register_native(system_native_bindings, sizeof(system_native_bindings) / sizeof(system_native_bindings[0]));
+#define EXPORT_BINDING(index, symbol, entry, syscall_entry) \
+    system_native_bindings[index].module = "ntdll.dll"; \
+    system_native_bindings[index].binding.name = symbol; \
+    system_native_bindings[index].binding.hook = (uintptr_t)entry##_abi64; \
+    system_native_bindings[index].binding.syscall_hook = (uintptr_t)syscall_entry;
+    SYSTEM_NATIVE_EXPORTS(EXPORT_BINDING)
+#undef EXPORT_BINDING
+    api_register_exports(system_native_bindings, sizeof(system_native_bindings) / sizeof(system_native_bindings[0]), true);
 }
-#undef SYSTEM_NATIVE_METHODS
+#undef SYSTEM_NATIVE_EXPORTS
 #endif

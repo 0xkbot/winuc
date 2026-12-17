@@ -13,8 +13,9 @@ extern DWORD _tls_index;
 extern const BYTE __ImageBase;
 bool context_veh_register_abi64(void);
 intptr_t context_native_measure_breakpoint(void);
-void context_native_resume_callback(void);
-bool context_native_execute(runtime_native_frame_t *frame);
+__declspec(noreturn) void context_native_landing_c(runtime_native_frame_t *frame);
+void context_native_execute(runtime_native_frame_t *frame);
+__declspec(noreturn) void context_native_first_landing_c(runtime_first_input_t *first);
 #pragma section(".hgpda$A", read)
 #pragma section(".hgpda$Z", read)
 __declspec(allocate(".hgpda$A")) const DWORD context_native_functions_begin = 0;
@@ -28,28 +29,27 @@ static gaddr_t native_bootstrap_export(const char *name)
         common_failure_fatal(&(common_failure_t){.operation="native_export",.status=0,.reason=name});
     return address;
 }
-static void native_status(const char *operation, const uint64_t arguments[17], gaddr_t target)
+static void native_status(const char *operation, const uint64_t *arguments, size_t count, gaddr_t target)
 {
-    NTSTATUS status = (NTSTATUS)common_native_call64(target, arguments);
+    common_native_call_frame_t bridge = {0};
+    NTSTATUS status = (NTSTATUS)common_native_call64(target, arguments, count, &bridge);
     if (status != 0)
         common_failure_fatal(&(common_failure_t){.operation=operation,.status=(uint32_t)status});
 }
 void context_native_init(void)
 {
+    common_native_call_frame_t bridge = {0};
     DWORD native_context_flags = 0x10000fu;
     if ((g_context_xstate & XSTATE_MASK_AVX) != 0) native_context_flags |= 0x40;
     gaddr_t native_context_length = native_bootstrap_export("RtlGetExtendedContextLength2");
-    uint64_t length_args[17] = {native_context_flags | 0x10u,(uintptr_t)&native_context_size,g_context_xstate};
-    native_status("RtlGetExtendedContextLength2",length_args,native_context_length);
+    uint64_t length_args[] = {native_context_flags | 0x10u,(uintptr_t)&native_context_size,g_context_xstate};
+    native_status("RtlGetExtendedContextLength2",length_args,3,native_context_length);
     runtime_nx_input_t *input = runtime_input();
     BYTE **tls = *(BYTE ***)((BYTE *)NtCurrentTeb()+0x2c);
     runtime_native_config_t config = {
         .tls_index_address=(uintptr_t)&_tls_index,
         .frame_pointer_offset=(uint32_t)((BYTE *)&input->native_frame-tls[_tls_index]),
         .capture_context=native_bootstrap_export("RtlCaptureContext"),
-        .continue_context=native_bootstrap_export("NtContinue"),
-        .raise_exception=native_bootstrap_export("NtRaiseException"),
-        .query_memory=native_bootstrap_export("NtQueryVirtualMemory"),
         .locate_xstate=native_bootstrap_export("RtlLocateExtendedFeature"),
         .get_xstate_mask=native_bootstrap_export("RtlGetExtendedFeaturesMask"),
         .initialize_context=native_bootstrap_export("RtlInitializeExtendedContext2"),
@@ -70,6 +70,9 @@ void context_native_init(void)
         .first_offset=(uint32_t)((BYTE *)&input->first-tls[_tls_index]),
         .create_user_stack=native_bootstrap_export("RtlCreateUserStack"),
         .set_wow64_context=native_bootstrap_export("RtlWow64SetThreadContext"),
+        .get_wow64_context=native_bootstrap_export("RtlWow64GetThreadContext"),
+        .first_wow64_offset=(uint32_t)((BYTE *)&input->first_wow64-tls[_tls_index]),
+        .first_conversion_offset=(uint32_t)((BYTE *)&input->first_conversion-tls[_tls_index]),
         .get_dll_handle=native_bootstrap_export("LdrGetDllHandle"),
         .get_procedure=native_bootstrap_export("LdrGetProcedureAddress"),
         .first_entry32=(uintptr_t)context_first_entry,
@@ -88,16 +91,22 @@ void context_native_init(void)
     __asm__ volatile("mov %%fs,%0" : "=m"(config.compatibility_fs));
     uintptr_t begin=(uintptr_t)&context_native_functions_begin+4;
     uintptr_t end=(uintptr_t)&context_native_functions_end;
-    uint64_t functions[17]={begin,(end-begin)/12,(uintptr_t)&__ImageBase};
-    if (!(uint32_t)common_native_call64(native_bootstrap_export("RtlAddFunctionTable"),functions))
+    uint64_t functions[]={begin,(end-begin)/12,(uintptr_t)&__ImageBase};
+    if (!(uint32_t)common_native_call64(native_bootstrap_export("RtlAddFunctionTable"),functions,3, &bridge))
         common_failure_fatal(&(common_failure_t){.operation="RtlAddFunctionTable",.status=0});
-    uint64_t configure[17]={(uintptr_t)&config};
-    native_status("context_native_configure",configure,(uintptr_t)context_native_configure);
+    uint64_t configure[]={(uintptr_t)&config};
+    common_native_call64((uintptr_t)context_native_configure,configure,1, &bridge);
     common_bootstrap_read_close();
-    uint64_t veh[17]={0};
-    if (!(uint8_t)common_native_call64((uintptr_t)context_veh_register_abi64,veh))
+    if (!(uint8_t)common_native_call64((uintptr_t)context_veh_register_abi64,NULL,0, &bridge))
         common_failure_fatal(&(common_failure_t){.operation="RtlAddVectoredExceptionHandler",.status=0});
-    native_delta64=(intptr_t)common_native_call64((uintptr_t)context_native_measure_breakpoint,veh);
+    native_delta64=(intptr_t)common_native_call64((uintptr_t)context_native_measure_breakpoint,NULL,0, &bridge);
+}
+void context_native_wow64_initialize_entry(native_wow64_state_t *state, uint64_t conversion[4]);
+void context_native_wow64_initialize(native_wow64_state_t *state, uint64_t conversion[4])
+{
+    common_native_call_frame_t bridge = {0};
+    uint64_t arguments[] = {(uintptr_t)state, (uintptr_t)conversion};
+    common_native_call64((uintptr_t)context_native_wow64_initialize_entry, arguments, 2, &bridge);
 }
 void context_native_fields_read(native_fields64_t *fields)
 {
@@ -114,15 +123,16 @@ void context_native_fields_read(native_fields64_t *fields)
 /* The current actual call owns both native continuation and environment storage. */
 static void native_execute(runtime_frame_t *frame, runtime_native_frame_t *native)
 {
+    common_native_call_frame_t bridge = {0};
     runtime_nx_input_t *input = frame->thread->nx_input;
     context_fields_read(&frame->host_env);
+    native->common_frame = (uintptr_t)&bridge;
+    native->guest_conversion = (uintptr_t)frame->uc->win->guest_conversion;
     uint64_t outer = input->native_frame;
     input->native_frame = (uintptr_t)native;
-    uint64_t arguments[17] = {(uintptr_t)native};
-    bool restored = (uint8_t)common_native_call64((uintptr_t)context_native_execute, arguments) != 0;
+    uint64_t arguments[] = {(uintptr_t)native};
+    common_native_call64((uintptr_t)context_native_execute, arguments, 1, &bridge);
     input->native_frame = outer;
-    if (!restored)
-        common_failure_fatal(&(common_failure_t){.operation = "context_install", .status = native->install_status});
 }
 
 static void native_enter_cpu(runtime_frame_t *frame, const runtime_cpu_state_t *guest,
@@ -132,6 +142,7 @@ static void native_enter_cpu(runtime_frame_t *frame, const runtime_cpu_state_t *
     void *storage = __builtin_alloca(native_context_size);
     input->cpu = *guest;
     runtime_native_frame_t native = {.guest_storage = (uintptr_t)storage,
+        .guest_wow64 = (uintptr_t)&frame->uc->win->guest_wow64,
         .exception = exception != NULL ? (uintptr_t)exception : 0,
         .cpu_output = (uintptr_t)&input->cpu,
         .host_env32 = (uintptr_t)&frame->host_env, .sample_env32 = (uintptr_t)&frame->uc->win->sample,
@@ -150,16 +161,32 @@ void context_native_enter_probe(runtime_frame_t *frame, native_probe_t *probe)
     native_execute(frame, &native);
 }
 
+void context_native_enter32(runtime_frame_t *frame, const CONTEXT *guest)
+{
+    runtime_native_frame_t native = {.guest32 = (uintptr_t)guest,
+        .host_env32 = (uintptr_t)&frame->host_env, .sample_env32 = (uintptr_t)&frame->uc->win->sample,
+        .sample_env64 = (uintptr_t)&frame->uc->win->sample64};
+    native_execute(frame, &native);
+}
+
+__declspec(noreturn) void context_native_first32(runtime_nx_input_t *input)
+{
+    common_native_call_frame_t bridge = {0};
+    context_native_fields_read(&input->sample64);
+    runtime_first_input_t *first = &input->first;
+    first->input = (uintptr_t)input;
+    uint64_t arguments[] = {(uintptr_t)first};
+    common_native_call64((uintptr_t)context_native_first_landing_c, arguments, 1, &bridge);
+    __builtin_unreachable();
+}
+
 #endif
 void context_enter_guest_cpu(runtime_frame_t *frame,const runtime_cpu_state_t *guest,
     const runtime_memory_exception_t *exception)
 {
 #if !defined(_WIN64)
-    if ((guest->segment[1].flags & (1u<<21))!=0) {
-        native_enter_cpu(frame,guest,exception);
-        return;
-    }
-#endif
+    native_enter_cpu(frame,guest,exception);
+#else
     CONTEXT *context=common_context_init(__builtin_alloca(g_context_size));
     frame->thread->nx_input->cpu=*guest;
     context_state_export(guest,context);
@@ -171,23 +198,26 @@ void context_enter_guest_cpu(runtime_frame_t *frame,const runtime_cpu_state_t *g
         for (uint32_t i=0;i<exception->nparams;i++) record.ExceptionInformation[i]=(ULONG_PTR)exception->information[i];
     }
     context_enter_guest(frame,context,exception!=NULL?&record:NULL, exception != NULL && exception->second_chance);
+#endif
 }
 #if !defined(_WIN64)
 __declspec(noreturn) void context_native_resume32(runtime_nx_input_t *input)
 {
-    uint64_t arguments[17]={input->native_frame};
-    common_native_call64((uintptr_t)context_native_resume_callback,arguments);
+    common_native_call_frame_t bridge = {0};
+    uint64_t arguments[]={input->native_frame};
+    common_native_call64((uintptr_t)context_native_landing_c,arguments,1, &bridge);
     __builtin_unreachable();
 }
 #endif
 void context_native_stack_free(gaddr_t allocation)
 {
 #if !defined(_WIN64)
-    uint64_t arguments[17]={allocation};
+    common_native_call_frame_t bridge = {0};
+    uint64_t arguments[]={allocation};
     gaddr_t target = 0;
     if (!pe_export_lookup(common_ntdll(true), "RtlFreeUserStack", &target))
         common_failure_fatal(&(common_failure_t){.operation = "native_export", .reason = "RtlFreeUserStack"});
-    common_native_call64(target,arguments);
+    common_native_call64(target,arguments,1, &bridge);
 #else
     RtlFreeUserStack((void *)(uintptr_t)allocation);
 #endif

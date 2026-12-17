@@ -11,6 +11,7 @@ WinUc 用 Unicorn 仿真样本指令，在同一进程中复用真实 Windows/Wi
 | [项目介绍与快速开始](../README.md) | 能做什么、怎样运行第一个函数、执行原理是什么 |
 | [Python 接口与示例](python.md) | 如何装载、调用函数、传参、读写状态、使用 hooks、停止继续与关闭 |
 | [构建、部署与运行指南](guide.md) | 源码与 wheel 构建、Windows/Wine 安装、任务启动、日志归档及 Docker 部署 |
+| [已知问题](known-issues.md) | 不修复的问题描述与样本 hash |
 
 ## 内部设计
 

@@ -69,23 +69,24 @@ void runtime_veh_rehead(void)
 }
 
 #if defined(UC_WIN_NATIVE64)
-extern api_binding_t context_native_bindings[1];
+extern api_export_t context_native_bindings[1];
 PVOID NTAPI context_add_veh_entry(ULONG first, PVECTORED_EXCEPTION_HANDLER handler) UC_ABI(context_add_veh_entry);
 PVOID NTAPI context_add_veh_entry(ULONG first, PVECTORED_EXCEPTION_HANDLER handler)
 {
     typedef PVOID (NTAPI *add_t)(ULONG, PVECTORED_EXCEPTION_HANDLER);
-    PVOID result = API_ORIGINAL(&context_native_bindings[0], add_t)(first, handler);
+    PVOID result = API_ORIGINAL(&context_native_bindings[0].binding, add_t)(first, handler);
     if (result != NULL && first != 0)
         runtime_veh_rehead();
     return result;
 }
 #elif !defined(_WIN64)
 void context_add_veh_entry_abi64(void);
-api_binding_t context_native_bindings[1];
+api_export_t context_native_bindings[1];
 void context_register_native(void)
 {
-    context_native_bindings[0].name = "RtlAddVectoredExceptionHandler";
-    context_native_bindings[0].hook = (uintptr_t)context_add_veh_entry_abi64;
-    api_register_native(context_native_bindings, 1);
+    context_native_bindings[0].module = "ntdll.dll";
+    context_native_bindings[0].binding.name = "RtlAddVectoredExceptionHandler";
+    context_native_bindings[0].binding.hook = (uintptr_t)context_add_veh_entry_abi64;
+    api_register_exports(context_native_bindings, 1, true);
 }
 #endif

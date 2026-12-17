@@ -16,6 +16,8 @@ guest 地址与范围长度不随后端 PE 位数收窄：地址使用 `gaddr_t`
 
 **访存：**仿真读写与取指字节按[真实地址访存模型](#真实地址访存模型)访问真实页：普通页直通，KUSER_SHARED_DATA 与本线程 TEB 环境字段改道，其余页经 GUEST 探测由 Windows 决定结果；原生代码直接访问真实页。
 
+**静态 TLS：**受管主 EXE 的仿真指令读取本线程 TEB 中的静态 TLS 表指针时，按 [runtime 静态 TLS 寻址视图](runtime.md#静态-tls-寻址视图)取得当前线程的 GUEST 表。真实 TEB、原生 API 和 Windows loader 保持系统原表。公开 `uc.mem_read` / `uc.mem_write` 仍访问指定地址的实际进程内存，不经仿真 TEB 字节改道；直接读取真实 TEB 的 TLS 指针得到系统原表地址，读取已取得的 GUEST 表地址则得到后端实际分配的指针表。系统 TLS 数据块本身仍是真实共享地址，仿真和原生代码对同一数据块的读写不另复制。
+
 **共享页：**guest 仿真读取 KUSER_SHARED_DATA（`0x7FFE0000` 页）经改道调用 [time_shared_read](../handlers.md#时间接口)，按时间视图及画像字段返回，其余字节为真实页内容，见 [时间与共享页](../handlers.md#时间与共享页)；该页只读，仿真写入经探测得到 Windows 的 AV。
 
 ## 归属与登记
@@ -346,6 +348,10 @@ region 只发布拓扑与权限版本，字节变化由 [runtime 代码一致性
 bool memory_track_code(gaddr_t p, uint64_t n);
 ```
 
+Protect 原请求完整成功后，memory_commit_protection 先对完整结果范围调用一次 region_protect，统一提交既有块的 current_x，再按块和缺口执行各自的撤 X 与登记。region_protect 保留 allocation_x / host_x 且不填缺口；逐段处理不重复发布相同请求的既有块。R/W 改变仍通过本次版本推进使 TLB 同步，不能仅以 X 未变省略发布。
+
+分配 HOOK 的仅提交路径同样先对完整实际范围调用一次 region_protect，只更新既有块的 current_x；随后遍历跳过既有块，仅对缺口调用 region_add。含 MEM_RESERVE 的新保留范围仍直接 region_add，现有块的 allocation_x / host_x 不由仅提交路径覆盖。撤 X、CFG 与原调用失败边界见 [分配](../handlers.md#分配)。
+
 返回值只表示本次是否真实执行撤 X。仅登记保留宿主 X 的映像页、跳过已登记块或没有可执行缺口时返回 false；Protect 完成点合并该实际结果决定撤 X 诊断。页面分类、保护策略与 region 发布不由该返回值改变。
 
 ```mermaid
@@ -472,7 +478,7 @@ flowchart LR
     decommit[实际 decommit] --> cacheonly[只原子递增全局 region_version]
 ```
 
-拓扑更新按实际范围拆分块并补齐缺口；容量分配在锁外完成。锁内不访问 guest、不运行 Unicorn，也不调用可回调的 API。region 不建立第二份当前块表、页内容副本或写事务。
+拓扑更新按实际连续范围拆分块并补齐缺口；ADD / PROTECT 至多增加两个端点边界，REMOVE 至多增加一个，TRACK 至多填 N+1 个缺口。容量按这些算法上界在锁外分配，不按每个旧块独立切三段估计。锁内不访问 guest、不运行 Unicorn，也不调用可回调的 API。region 不建立第二份当前块表、页内容副本或写事务。
 
 新表中的所有保留段、交集段和新增缺口都经同一追加动作写入。只有相邻段的 `current_x`、`allocation_x`、`host_x` 全部相同时才合并；缺口或任一 X 值不同都会保留边界。`region_snapshot` 返回合并后的当前块。
 

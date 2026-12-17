@@ -120,6 +120,7 @@ uc_err runtime_init(uc_engine *instance, const wchar_t *path, uint64_t base, uc_
     context_fields_read(&win->sample);
 #if !defined(_WIN64)
     context_native_fields_read(&win->sample64);
+    context_native_wow64_initialize(&win->guest_wow64, win->guest_conversion);
 #endif
     win->sample.stack_base = (uintptr_t)guest_stack.StackBase;
     win->sample.stack_limit = (uintptr_t)guest_stack.StackLimit;
@@ -163,6 +164,7 @@ void runtime_instance_free(struct runtime_instance *win)
     common_free(win->startup);
     common_free(win->startup_storage);
     call_state_destroy(win->calls);
+    syscall_close(win);
     memory_script_close(win);
     switch (win->image_kind) {
     case RUNTIME_IMAGE_NONE:
@@ -607,7 +609,7 @@ void runtime_exit_request(uc_engine *uc)
 }
 
 static void native_transfer(runtime_frame_t *frame, const runtime_cpu_state_t *guest,
-    const runtime_memory_exception_t *record)
+    const runtime_memory_exception_t *record, bool call)
 {
     runtime_instance_t *win = frame->uc->win;
     if (win->native_owner == NULL) {
@@ -621,9 +623,9 @@ static void native_transfer(runtime_frame_t *frame, const runtime_cpu_state_t *g
         runtime_native_entry_t *entry = &win->native_entry;
         entry->sp = guest->gpr[4];
         entry->code64 = (guest->segment[1].flags & (1u << 21)) != 0;
-        entry->call = record == NULL;
+        entry->call = call;
         if (entry->code64) {
-            entry->amd64.fault_pc = entry->call ? 0 : guest->pc;
+            entry->amd64.fault_pc = entry->call ? 0 : (record != NULL ? guest->pc : win->syscall_continuation);
             entry->amd64.rbx = guest->gpr[3];
             entry->amd64.rbp = guest->gpr[5];
             entry->amd64.rsi = guest->gpr[6];
@@ -680,6 +682,8 @@ static void execute_loop(uc_engine *uc)
             win->region_version = version;
         }
         win->exit = RUNTIME_EXIT_NONE;
+        if (win->image_kind != RUNTIME_IMAGE_BINARY)
+            runtime_tls_prepare(thread);
         uc->vm_start(uc);
         uc->win_exit = false;
         if (execution_complete(frame))
@@ -692,7 +696,7 @@ static void execute_loop(uc_engine *uc)
             runtime_cpu_state_t input = {0};
             uc_win_x86_state_get(uc, &input);
             call_prepare(&frame->calls, &input, cpu_pc(uc));
-            native_transfer(frame, &input, NULL);
+            native_transfer(frame, &input, NULL, true);
             break;
         }
         case RUNTIME_EXIT_SYSCALL:
@@ -706,10 +710,11 @@ static void execute_loop(uc_engine *uc)
                     .present = COMMON_FAILURE_PC, .pc = win->syscall_continuation});
             gaddr_t arguments = 0;
             const api_binding_t *binding = syscall_prepare(
-                &input, win->syscall_continuation, win->syscall_gate, &arguments);
+                win, &input, win->syscall_continuation, win->syscall_gate, &arguments);
             if (binding != NULL)
                 call_log_syscall(&frame->calls, &input, binding, arguments, win->syscall_continuation);
-            native_transfer(frame, &input, NULL);
+            bool handler = binding != NULL && binding->syscall_hook != 0;
+            native_transfer(frame, &input, NULL, handler);
             break;
         }
         case RUNTIME_EXIT_FAULT: {
@@ -717,14 +722,14 @@ static void execute_loop(uc_engine *uc)
             fault.address = cpu_pc(uc);
             runtime_cpu_state_t input = {0};
             uc_win_x86_state_get(uc, &input);
-            native_transfer(frame, &input, &fault);
+            native_transfer(frame, &input, &fault, false);
             break;
         }
         case RUNTIME_EXIT_EXCEPTION: {
             runtime_memory_exception_t exception = {0};
             runtime_cpu_state_t cpu = {0};
             if (runtime_exception_convert(frame, &win->cpu_fault, &exception, &cpu))
-                native_transfer(frame, &cpu, &exception);
+                native_transfer(frame, &cpu, &exception, false);
             else
                 uc_win_x86_state_set(uc, &cpu);
             break;
@@ -745,9 +750,13 @@ bool runtime_execute(uc_engine *uc)
     runtime_frame_t *previous = outer_active != NULL ? outer_active : outer_resume;
     bool pause_threads = outer_active == NULL &&
         !(thread->root != NULL && previous == thread->root && previous->uc == uc);
+#if defined(_WIN64)
     CONTEXT host = {0};
+#endif
     runtime_frame_t frame = {.thread = thread, .uc = uc,
+#if defined(_WIN64)
         .host_context = &host,
+#endif
         .calls = call_scope_begin(uc->win->calls, previous != NULL && previous->uc == uc)};
     thread->resume = &frame;
 #if !defined(_WIN64)

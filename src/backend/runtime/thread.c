@@ -2,6 +2,7 @@
 #include "runtime_int.h"
 #include "backend/memory/region.h"
 #include "backend/trace/trace.h"
+#include "backend/loader/loader.h"
 #include <string.h>
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Weverything"
@@ -19,6 +20,54 @@ static __declspec(thread) runtime_thread_t *current_thread;
 
 runtime_nx_input_t *runtime_input(void) { return &nx_input; }
 runtime_thread_t *runtime_current_thread(void) { return current_thread; }
+
+/* Cached TLS array pointers can outlive a native call: retain replaced tables
+ * until real thread exit, like the loader's deferred TLS-vector reclaim. */
+typedef struct runtime_tls_allocation {
+    struct runtime_tls_allocation * __ptr64 previous;
+    uintptr_t entries[];
+} runtime_tls_allocation_t;
+
+/* Windows 11 ntdll LdrpGetNewTlsVector/LdrpFreeTls: DWORD count at
+ * vector - 2 pointer widths. Fixed Wine loader.c allocates the entire vector
+ * from GetProcessHeap; its allocation size supplies the complete byte extent. */
+void runtime_tls_prepare(runtime_thread_t *thread)
+{
+    gaddr_t index_address = loader_tls_index_address();
+    if (index_address == 0)
+        return;
+    runtime_tls_view_t *view = &thread->tls_view;
+    runtime_tls_allocation_t *allocation = view->allocation;
+    if (allocation != NULL && view->root != (uintptr_t)allocation->entries)
+        return; /* Preserve an explicit guest replacement, including NULL. */
+    common_errors_t saved = common_errors_save();
+#if defined(_WIN64)
+    uintptr_t *source = (uintptr_t *)__readgsqword(0x58);
+#else
+    uintptr_t *source = (uintptr_t *)(uintptr_t)__readfsdword(0x2c);
+#endif
+    size_t bytes = 0;
+    if (g_platform_wine) {
+        bytes = HeapSize(GetProcessHeap(), 0, source);
+        if (bytes == (SIZE_T)-1)
+            common_failure_fatal(&(common_failure_t){.operation = "HeapSize", .status = 0,
+                .reason = "tls_vector"});
+    } else {
+        bytes = (size_t)*(const DWORD *)((const BYTE *)source - 2 * sizeof(uintptr_t)) * sizeof(uintptr_t);
+    }
+    if (view->capacity < bytes) {
+        runtime_tls_allocation_t *expanded = common_alloc(sizeof(*expanded) + bytes);
+        expanded->previous = allocation;
+        allocation = expanded;
+        view->allocation = allocation;
+        view->capacity = bytes;
+    }
+    memcpy(allocation->entries, source, bytes);
+    DWORD index = *(const DWORD *)(uintptr_t)index_address;
+    allocation->entries[0] = source[index];
+    view->root = (uintptr_t)allocation->entries;
+    common_errors_restore(saved);
+}
 
 static size_t decimal(wchar_t *out, DWORD value)
 {
@@ -92,6 +141,12 @@ static void reclaim_threads(void)
             CloseHandle(thread->identity.trace_file);
         }
         CloseHandle(thread->identity.handle);
+        runtime_tls_allocation_t *allocation = thread->tls_view.allocation;
+        while (allocation != NULL) {
+            runtime_tls_allocation_t *previous = allocation->previous;
+            common_free(allocation);
+            allocation = previous;
+        }
         common_free(thread);
     }
 }

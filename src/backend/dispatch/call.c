@@ -733,6 +733,7 @@ static void log_call(call_scope_t *scope, const api_binding_t *b, const abi_sour
         call->return_pc = return_pc;
         call->result_address = result_address;
         call->result_address_read = result_address_read;
+        call->direct_syscall = source->syscall && b->syscall_hook == 0;
         call->reported = false;
         call->code64 = context_code64(c);
     }
@@ -770,7 +771,8 @@ void call_return(call_scope_t *scope, const runtime_cpu_state_t *returned)
     abi_source_t source = {.cpu = returned};
     while (thread->pending_count > scope->base) {
         const call_pending_t *top = &call_state_pending(thread)[thread->pending_count - 1];
-        if (top->code64 != code64 || top->entry_sp >= sp)
+        if (top->code64 != code64 || top->entry_sp > sp ||
+            (top->entry_sp == sp && !(top->direct_syscall && pc == top->return_pc)))
             break;
         thread->pending_count--;
         const api_signature_t *signature = (const api_signature_t *)(uintptr_t)top->signature_address;

@@ -25,7 +25,7 @@ static inline void context_amd64_close_context(const runtime_native_entry_t *ent
     }
 }
 
-static inline void context_amd64_export_base(const runtime_cpu_state_t *cpu, CONTEXT *context)
+static inline void context_amd64_export_base(const runtime_cpu_state_t *cpu, CONTEXT *context, unsigned gpr_count)
 {
     context->SegEs = cpu->segment[0].selector;
     context->SegCs = cpu->segment[1].selector;
@@ -35,7 +35,7 @@ static inline void context_amd64_export_base(const runtime_cpu_state_t *cpu, CON
     context->SegGs = cpu->segment[5].selector;
     context->Rip = cpu->pc;
     context->EFlags = cpu->eflags;
-    CONTEXT_AMD64_COPY(&context->Rax, cpu->gpr, sizeof(cpu->gpr));
+    CONTEXT_AMD64_COPY(&context->Rax, cpu->gpr, gpr_count * sizeof(uint64_t));
     CONTEXT_AMD64_COPY(&context->FltSave, cpu->fx, sizeof(cpu->fx));
     CONTEXT_AMD64_COPY(&context->MxCsr, cpu->fx + 24, sizeof(context->MxCsr));
 }

@@ -84,9 +84,14 @@ static struct {
     api_binding_t *methods;
     api_method_location_t *locations;
     size_t count;
-    bool code64;
-} api_method_sets[11]; /* WMI、DXGI、memory、context 及七个原生策略模块。 */
+} api_method_sets[2]; /* WMI、DXGI，方法属于承载 ABI。 */
 static size_t api_method_set_count;
+static struct {
+    api_export_t *exports;
+    size_t count;
+    bool code64;
+} api_export_sets[10]; /* 普通内置导出及九组 WoW64 原生导出。 */
+static size_t api_export_set_count;
 
 /* 记录和名称进程期稳定；next 只用于所属模块的取得链或卸载后的空记录池。 */
 typedef struct api_owned_binding {
@@ -146,10 +151,13 @@ static gaddr_t binding_target(const api_binding_t *binding)
 /* 同址查询维持原内置导出、方法模板登记顺序；普通导出在最后。 */
 static size_t binding_priority(const api_binding_t *binding)
 {
-    for (size_t i = 0; i < API_EXPORT_COUNT; i++)
-        if (binding == &api_exports[i].binding)
-            return i;
-    size_t priority = API_EXPORT_COUNT;
+    size_t priority = 0;
+    for (size_t s = 0; s < api_export_set_count; s++) {
+        for (size_t i = 0; i < api_export_sets[s].count; i++)
+            if (binding == &api_export_sets[s].exports[i].binding)
+                return priority + i;
+        priority += api_export_sets[s].count;
+    }
     for (size_t s = 0; s < api_method_set_count; s++) {
         for (size_t i = 0; i < api_method_sets[s].count; i++)
             if (binding == &api_method_sets[s].methods[i])
@@ -215,31 +223,29 @@ static void method_location(api_method_location_t *location, gaddr_t target)
     location->rva = (DWORD)(target - (uintptr_t)module);
 }
 
-void api_register_methods(api_binding_t *methods, size_t count, bool code64)
+void api_register_methods(api_binding_t *methods, size_t count)
 {
     for (size_t i = 0; i < count; i++)
-        methods[i].signature = sigdb_find(methods[i].name, code64);
+        methods[i].signature = sigdb_find(methods[i].name, sizeof(void *) == 8);
     api_method_sets[api_method_set_count].methods = methods;
     api_method_sets[api_method_set_count].locations = common_alloc(count * sizeof(api_method_location_t));
     api_method_sets[api_method_set_count].count = count;
-    api_method_sets[api_method_set_count].code64 = code64;
-    if (code64 == (sizeof(void *) == 8))
-        for (size_t i = 0; i < count; i++) {
-            gaddr_t target = binding_target(&methods[i]);
-            if (target != 0)
-                method_location(&api_method_sets[api_method_set_count].locations[i], target);
-        }
+    for (size_t i = 0; i < count; i++) {
+        gaddr_t target = binding_target(&methods[i]);
+        if (target != 0)
+            method_location(&api_method_sets[api_method_set_count].locations[i], target);
+    }
     api_method_set_count++;
 }
 
-void api_register_native(api_binding_t *bindings, size_t count)
+void api_register_exports(api_export_t *exports, size_t count, bool code64)
 {
-    for (size_t i = 0; i < count; i++) {
-        gaddr_t target = 0;
-        if (pe_export_lookup(common_ntdll(true), api_binding_name(&bindings[i]), &target))
-            atomic_store_explicit(&bindings[i].target, target, memory_order_release);
-    }
-    api_register_methods(bindings, count, true);
+    for (size_t i = 0; i < count; i++)
+        exports[i].binding.signature = sigdb_find(api_binding_name(&exports[i].binding), code64);
+    api_export_sets[api_export_set_count].exports = exports;
+    api_export_sets[api_export_set_count].count = count;
+    api_export_sets[api_export_set_count].code64 = code64;
+    api_export_set_count++;
 }
 
 static api_owned_binding_t *binding_take(const char *name, const api_signature_t *signature)
@@ -329,25 +335,15 @@ static char *export_name(gaddr_t address)
     return name;
 }
 
-/* 模块登记阶段取得一次方法归属；后续重载只按固定模块内位置恢复 target。 */
+/* 真实接口已交付方法位置；只在所属承载 ABI 的模块重载时恢复 target。 */
 static void module_methods(api_module_t *module, const UNICODE_STRING *name, bool code64)
 {
+    if (code64 != (sizeof(void *) == 8))
+        return;
     for (size_t s = 0; s < api_method_set_count; s++) {
-        if (api_method_sets[s].code64 != code64)
-            continue;
         for (size_t i = 0; i < api_method_sets[s].count; i++) {
             api_binding_t *binding = &api_method_sets[s].methods[i];
             api_method_location_t *location = &api_method_sets[s].locations[i];
-            if (location->module.Buffer == NULL) {
-                gaddr_t target = binding_target(binding);
-                if (target == 0 || target - module->base >= module->size)
-                    continue;
-                location->module.Length = name->Length;
-                location->module.MaximumLength = name->Length + sizeof(WCHAR);
-                location->module.Buffer = common_alloc(location->module.MaximumLength);
-                memcpy(location->module.Buffer, name->Buffer, name->Length);
-                location->rva = (DWORD)(target - module->base);
-            }
             if (location->module.Length == name->Length &&
                 _wcsnicmp(location->module.Buffer, name->Buffer, name->Length / sizeof(WCHAR)) == 0)
                 atomic_store_explicit(&binding->target, module->base + location->rva, memory_order_release);
@@ -388,14 +384,17 @@ static void module_symbols(api_module_t *module, const UNICODE_STRING *base_name
         export_read(&name_rva, module->base + exports.AddressOfNames + i * sizeof(DWORD), sizeof(name_rva));
         char *name = export_name(module->base + name_rva);
         api_binding_t *hook = NULL;
-        if (code64 == (sizeof(void *) == 8)) {
-            for (size_t k = 0; k < API_EXPORT_COUNT; k++)
-                if (module_name_equal(api_exports[k].module, base_name) &&
-                    strcmp(api_exports[k].binding.name, name) == 0 &&
-                    binding_target(&api_exports[k].binding) == 0) {
-                    hook = &api_exports[k].binding;
+        for (size_t s = 0; s < api_export_set_count && hook == NULL; s++) {
+            if (api_export_sets[s].code64 != code64)
+                continue;
+            for (size_t k = 0; k < api_export_sets[s].count; k++) {
+                api_export_t *item = &api_export_sets[s].exports[k];
+                if (module_name_equal((const char *)(uintptr_t)(uint64_t)item->module, base_name) &&
+                    strcmp(api_binding_name(&item->binding), name) == 0 && binding_target(&item->binding) == 0) {
+                    hook = &item->binding;
                     break;
                 }
+            }
         }
         names[count++] = (api_export_name_t){module->base + rva, name, sigdb_find(name, code64), hook, i};
     }
@@ -433,7 +432,7 @@ static void module_symbols(api_module_t *module, const UNICODE_STRING *base_name
         first = end;
     }
     common_free(names);
-    /* 本地 WMI 方法及原生 AMD64 NT 模板可在模块登记前已有实际 target。 */
+    /* 本地 WMI / DXGI 方法可在模块登记前已有实际 target。 */
     for (size_t s = 0; s < api_method_set_count; s++)
         for (size_t i = 0; i < api_method_sets[s].count; i++) {
             api_binding_t *binding = &api_method_sets[s].methods[i];
@@ -531,6 +530,7 @@ void api_init(void)
 {
     common_errors_t saved = common_errors_save();
     api_exports_init();
+    api_register_exports(api_exports, API_EXPORT_COUNT, sizeof(void *) == 8);
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     api_loader_lock_t lock = (api_loader_lock_t)(void *)GetProcAddress(ntdll, "LdrLockLoaderLock");
     api_loader_unlock_t unlock = (api_loader_unlock_t)(void *)GetProcAddress(ntdll, "LdrUnlockLoaderLock");

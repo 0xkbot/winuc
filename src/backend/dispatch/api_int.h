@@ -207,11 +207,6 @@ typedef enum api_export_index {
 
 /* 后端登记的全部内置导出 HOOK；api_exports.c 定义，以 api_export_index_t 为下标静态初始化。module / binding.name /
  * binding.hook 只读，binding.signature 初始化时关联，binding.target 由模块登记与卸载通知发布。薄包装按下标借用 &api_exports[i].binding。 */
-typedef struct api_export {
-    const char *module;       /* 静态模块名（小写，含扩展名） */
-    api_binding_t binding;
-} api_export_t;
-
 /* 模块内唯一数组；初始化填写固定入口与签名，api.c 发布/清除 target。 */
 extern api_export_t api_exports[API_EXPORT_COUNT];
 /* 初始化期、无锁/VEH、guest 前调用；不登记模块，不改变原初始化顺序。 */

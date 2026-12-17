@@ -23,7 +23,7 @@ static void (NTAPI *native_pass_exception)(EXCEPTION_POINTERS *);
 void context_native_landing(void);
 void context_native_first_landing(void);
 
-uint32_t context_native_configure(const runtime_native_config_t *config)
+void context_native_configure(const runtime_native_config_t *config)
 {
     copy_bytes(&native_config, config, sizeof(native_config));
     context_native_chkstk = config->chkstk;
@@ -35,21 +35,26 @@ uint32_t context_native_configure(const runtime_native_config_t *config)
     void *module = NULL;
     NTSTATUS status = ((module_t)(uintptr_t)config->get_dll_handle)(NULL, 0, &module_string, &module);
     if (status != 0)
-        return (uint32_t)status;
+        common_failure_fatal(&(common_failure_t){.operation = "LdrGetDllHandle", .status = (uint32_t)status,
+            .reason = "wow64cpu.dll"});
     char name[] = "BTCpuSimulate";
     ANSI_STRING procedure = {sizeof(name)-1, sizeof(name), name};
     status = ((procedure_t)(uintptr_t)config->get_procedure)(module, &procedure, 0, (void **)&native_simulate);
     if (status != 0)
-        return (uint32_t)status;
+        common_failure_fatal(&(common_failure_t){.operation = "LdrGetProcedureAddress", .status = (uint32_t)status,
+            .reason = "BTCpuSimulate"});
     WCHAR wow64_name[] = L"wow64.dll";
     UNICODE_STRING wow64_string = {sizeof(wow64_name)-sizeof(WCHAR), sizeof(wow64_name), wow64_name};
     status = ((module_t)(uintptr_t)config->get_dll_handle)(NULL, 0, &wow64_string, &module);
     if (status != 0)
-        return (uint32_t)status;
+        common_failure_fatal(&(common_failure_t){.operation = "LdrGetDllHandle", .status = (uint32_t)status,
+            .reason = "wow64.dll"});
     char pass_name[] = "Wow64PassExceptionToGuest";
     ANSI_STRING pass_procedure = {sizeof(pass_name)-1, sizeof(pass_name), pass_name};
     status = ((procedure_t)(uintptr_t)config->get_procedure)(module, &pass_procedure, 0, (void **)&native_pass_exception);
-    return (uint32_t)status;
+    if (status != 0)
+        common_failure_fatal(&(common_failure_t){.operation = "LdrGetProcedureAddress", .status = (uint32_t)status,
+            .reason = "Wow64PassExceptionToGuest"});
 }
 
 static BYTE *teb32_current(void)
@@ -118,9 +123,30 @@ static void fields32_write(const native_fields32_t *in)
     *(int32_t *)(teb + 0xbf4) = in->last_status;
 }
 
+/* Each snapshot is the Windows system pause32 area, never a CPU replacement. */
+void context_native_wow64_read(native_wow64_state_t *state)
+{
+    WOW64_CONTEXT *context = (WOW64_CONTEXT *)(void *)state;
+    zero_bytes(context, sizeof(*context));
+    context->ContextFlags = WOW64_CONTEXT_CONTROL | WOW64_CONTEXT_INTEGER |
+        WOW64_CONTEXT_SEGMENTS | WOW64_CONTEXT_EXTENDED_REGISTERS;
+    typedef NTSTATUS (NTAPI *get_t)(HANDLE, WOW64_CONTEXT *);
+    NTSTATUS status = ((get_t)(uintptr_t)native_config.get_wow64_context)((HANDLE)-2, context);
+    if (status != 0)
+        common_failure_fatal(&(common_failure_t){.operation = "RtlWow64GetThreadContext", .status = (uint32_t)status});
+}
+static void native_wow64_install(const native_wow64_state_t *state)
+{
+    typedef NTSTATUS (NTAPI *set_t)(HANDLE, const WOW64_CONTEXT *);
+    NTSTATUS status = ((set_t)(uintptr_t)native_config.set_wow64_context)(
+        (HANDLE)-2, (const WOW64_CONTEXT *)(const void *)state);
+    if (status != 0)
+        common_failure_fatal(&(common_failure_t){.operation = "RtlWow64SetThreadContext", .status = (uint32_t)status});
+}
+
 static void native_hidden_capture(runtime_cpu_state_t *out,const CONTEXT *context)
 {
-    copy_bytes(out->gpr+8,&context->R8,8*sizeof(uint64_t));
+    copy_bytes(out->gpr+8,&context->R8,4*sizeof(uint64_t));
     if ((context->ContextFlags & CONTEXT_FLOATING_POINT)==CONTEXT_FLOATING_POINT)
         copy_bytes(out->fx+288,context->FltSave.XmmRegisters+8,128);
     if ((context->ContextFlags & CONTEXT_XSTATE)==CONTEXT_XSTATE) {
@@ -134,6 +160,23 @@ static void native_hidden_capture(runtime_cpu_state_t *out,const CONTEXT *contex
             copy_bytes(out->ymmh+128,avx+128,128);
         } else for (unsigned i=128;i<256;i++) out->ymmh[i]=0;
     }
+}
+
+static void native_cpu_capture(runtime_cpu_state_t *cpu, const CONTEXT *context, bool existing)
+{
+    uint64_t wow64[4] = {cpu->gpr[12], cpu->gpr[13], cpu->gpr[14], cpu->gpr[15]};
+    context_state_capture(cpu, context);
+    if (existing && context->SegCs == native_config.compatibility_cs)
+        copy_bytes(cpu->gpr + 12, wow64, sizeof(wow64));
+}
+
+/* The Windows exit record is authoritative for these GUEST fields. */
+static void native_conversion_capture(runtime_native_frame_t *frame, const CONTEXT *context)
+{
+    uint64_t *conversion = frame != NULL
+        ? (uint64_t *)(uintptr_t)frame->guest_conversion
+        : (uint64_t *)(void *)(native_tls_block() + native_config.first_conversion_offset);
+    copy_bytes(conversion, &context->R12, 4 * sizeof(uint64_t));
 }
 
 LONG NTAPI context_veh(EXCEPTION_POINTERS *exception)
@@ -168,7 +211,11 @@ LONG NTAPI context_veh(EXCEPTION_POINTERS *exception)
     if (record->ExceptionInformation[1]!=context->Rip) {
         if ((uintptr_t)record->ExceptionAddress==record->ExceptionInformation[1]) {
             BYTE *tls=native_tls_block();
-            native_hidden_capture((runtime_cpu_state_t *)(void *)(tls+native_config.cpu_offset),context);
+            runtime_cpu_state_t *cpu = (runtime_cpu_state_t *)(void *)(tls+native_config.cpu_offset);
+            native_hidden_capture(cpu, context);
+            native_conversion_capture(frame, context);
+            if (frame == NULL)
+                copy_bytes(cpu->gpr + 12, &context->R12, 4 * sizeof(uint64_t));
             uint64_t target = *(const uint64_t *)(const void *)(tls + native_config.sample64_target_offset);
             native_fields64_t *sample = target != 0 ? (native_fields64_t *)(uintptr_t)target
                 : (native_fields64_t *)(void *)(tls + native_config.sample64_offset);
@@ -180,16 +227,18 @@ LONG NTAPI context_veh(EXCEPTION_POINTERS *exception)
     MEMORY_BASIC_INFORMATION info;
     zero_bytes(&info, sizeof(info));
     SIZE_T returned = 0;
-    NTSTATUS status = ((query_t)(uintptr_t)native_config.query_memory)((HANDLE)-1,
+    NTSTATUS status = ((query_t)(uintptr_t)g_native_nt.query)((HANDLE)-1,
         (void *)(uintptr_t)context->Rip, 0, &info, sizeof(info), &returned);
     DWORD protection = info.Protect & 0xff;
     bool executable = protection == PAGE_EXECUTE || protection == PAGE_EXECUTE_READ ||
         protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
     if (status != 0 || info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD) || executable)
         return EXCEPTION_CONTINUE_SEARCH;
+    if (context->SegCs == native_config.compatibility_cs)
+        native_conversion_capture(frame, context);
     if (frame == NULL) {
         BYTE *tls = native_tls_block();
-        context_state_capture((runtime_cpu_state_t *)(void *)(tls + native_config.cpu_offset), context);
+        native_cpu_capture((runtime_cpu_state_t *)(void *)(tls + native_config.cpu_offset), context, false);
         fields32_read((native_fields32_t *)(void *)(tls + native_config.sample32_offset));
         fields64_read((native_fields64_t *)(void *)(tls + native_config.sample64_offset));
         runtime_first_input_t *first = (runtime_first_input_t *)(void *)(tls + native_config.first_offset);
@@ -200,7 +249,7 @@ LONG NTAPI context_veh(EXCEPTION_POINTERS *exception)
         context->ContextFlags &= ~0x10u;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    context_state_capture((runtime_cpu_state_t *)(uintptr_t)frame->cpu_output, context);
+    native_cpu_capture((runtime_cpu_state_t *)(uintptr_t)frame->cpu_output, context, true);
     fields32_read((native_fields32_t *)(uintptr_t)frame->sample_env32);
     fields64_read((native_fields64_t *)(uintptr_t)frame->sample_env64);
     context->Rip = (uintptr_t)context_native_landing;
@@ -214,6 +263,10 @@ __declspec(noreturn) void context_native_landing_c(runtime_native_frame_t *frame
 {
     typedef NTSTATUS (NTAPI *continue_t)(CONTEXT *, BOOLEAN);
     CONTEXT *host = (CONTEXT *)(uintptr_t)frame->host_context;
+    if (frame->guest_wow64 != 0) {
+        context_native_wow64_read((native_wow64_state_t *)(uintptr_t)frame->guest_wow64);
+        native_wow64_install((const native_wow64_state_t *)(uintptr_t)frame->host_wow64_context);
+    }
     host->Rax = 1;
     native_fields32_t source32;
     native_fields64_t source64;
@@ -221,17 +274,25 @@ __declspec(noreturn) void context_native_landing_c(runtime_native_frame_t *frame
     fields64_read(&source64);
     fields32_write((const native_fields32_t *)(uintptr_t)frame->host_env32);
     fields64_write(&frame->host_env64);
-    NTSTATUS status = ((continue_t)(uintptr_t)native_config.continue_context)(host, FALSE);
+    NTSTATUS status = ((continue_t)(uintptr_t)g_native_nt.continue_context)(host, FALSE);
     fields32_write(&source32);
     fields64_write(&source64);
-    frame->install_status = (uint32_t)status;
     common_failure_fatal(&(common_failure_t){.operation = "context_install", .status = (uint32_t)status});
 }
 
-/* A real Windows x86 callback reached its x86 landing while this same native
- * frame was paused. Its CPU32 input has already been captured by the x86 VEH. */
-__declspec(noreturn) void context_native_resume_callback(runtime_native_frame_t *frame)
+__declspec(noreturn) void context_native_public_return(CONTEXT *context, const BYTE *state)
 {
+    runtime_native_frame_t *frame = context_native_current_frame();
+    runtime_cpu_state_t *cpu = (runtime_cpu_state_t *)(uintptr_t)frame->cpu_output;
+    copy_bytes(&context->FltSave, state, 512);
+    copy_bytes(&context->MxCsr, state + 24, sizeof(context->MxCsr));
+    native_cpu_capture(cpu, context, true);
+    if ((native_config.xstate_mask & 4) != 0 && (*(const uint64_t *)(const void *)(state + 512) & 4) != 0)
+        copy_bytes(cpu->ymmh, state + 576, sizeof(cpu->ymmh));
+    else
+        zero_bytes(cpu->ymmh, sizeof(cpu->ymmh));
+    fields32_read((native_fields32_t *)(uintptr_t)frame->sample_env32);
+    fields64_read((native_fields64_t *)(uintptr_t)frame->sample_env64);
     context_native_landing_c(frame);
 }
 
@@ -278,11 +339,38 @@ static void native_probe_context(const native_probe_t *probe, CONTEXT *guest)
           "=m"(guest->SegEs), "=m"(guest->SegFs), "=m"(guest->SegGs));
 }
 
+/* This borrowed CONTEXT32 belongs to an x86 integer helper, not a guest CPU. */
+static void native_context32(const WOW64_CONTEXT *source, CONTEXT *guest)
+{
+    guest->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS;
+    guest->Rip = source->Eip;
+    guest->Rsp = source->Esp;
+    guest->EFlags = source->EFlags;
+    guest->Rax = source->Eax;
+    guest->Rcx = source->Ecx;
+    guest->Rdx = source->Edx;
+    guest->Rbx = source->Ebx;
+    guest->Rbp = source->Ebp;
+    guest->Rsi = source->Esi;
+    guest->Rdi = source->Edi;
+    guest->SegEs = (WORD)source->SegEs;
+    guest->SegCs = (WORD)source->SegCs;
+    guest->SegSs = (WORD)source->SegSs;
+    guest->SegDs = (WORD)source->SegDs;
+    guest->SegFs = (WORD)source->SegFs;
+    guest->SegGs = (WORD)source->SegGs;
+}
+
 /* The basic HOST context and exception record belong to this actual C64 frame. */
-bool context_native_execute_c(runtime_native_frame_t *frame)
+void context_native_execute_c(runtime_native_frame_t *frame)
 {
     CONTEXT host;
     zero_bytes(&host, sizeof(host));
+    native_wow64_state_t host_wow64;
+    if (frame->guest_wow64 != 0) {
+        context_native_wow64_read(&host_wow64);
+        frame->host_wow64_context = (uintptr_t)&host_wow64;
+    }
     EXCEPTION_RECORD record;
     zero_bytes(&record, sizeof(record));
     CONTEXT probe_context;
@@ -291,13 +379,25 @@ bool context_native_execute_c(runtime_native_frame_t *frame)
         zero_bytes(&probe_context, sizeof(probe_context));
         guest = &probe_context;
         native_probe_context((const native_probe_t *)(uintptr_t)frame->probe, guest);
+    } else if (frame->guest32 != 0) {
+        zero_bytes(&probe_context, sizeof(probe_context));
+        guest = &probe_context;
+        copy_bytes(&guest->R12, (const void *)(uintptr_t)frame->guest_conversion, 4 * sizeof(uint64_t));
+        native_context32((const WOW64_CONTEXT *)(uintptr_t)frame->guest32, guest);
     } else {
-        frame->install_status = context_native_context_init((void *)(uintptr_t)frame->guest_storage, &guest);
-        if (frame->install_status != 0)
-            return false;
-        context_state_export((const runtime_cpu_state_t *)(uintptr_t)frame->cpu_output, guest);
+        uint32_t status = context_native_context_init((void *)(uintptr_t)frame->guest_storage, &guest);
+        if (status != 0)
+            common_failure_fatal(&(common_failure_t){.operation = "RtlInitializeExtendedContext2", .status = status});
+        const runtime_cpu_state_t *cpu = (const runtime_cpu_state_t *)(uintptr_t)frame->cpu_output;
+        if (cpu->segment[1].selector == native_config.compatibility_cs) {
+            copy_bytes(&guest->R12, (const void *)(uintptr_t)frame->guest_conversion, 4 * sizeof(uint64_t));
+            context_state_export_compatibility(cpu, guest);
+        } else {
+            context_state_export(cpu, guest);
+        }
         guest->ContextFlags = native_config.context_flags;
     }
+    bool compatibility = guest->SegCs == native_config.compatibility_cs;
     if (frame->exception != 0) {
         const runtime_memory_exception_t *fact = (const runtime_memory_exception_t *)(uintptr_t)frame->exception;
         record.ExceptionCode = fact->code;
@@ -308,11 +408,27 @@ bool context_native_execute_c(runtime_native_frame_t *frame)
             record.ExceptionInformation[i] = fact->information[i];
     }
     native_fields64_t *sample64 = (native_fields64_t *)(uintptr_t)frame->sample_env64;
-    const native_fields32_t *sample32 = (const native_fields32_t *)(uintptr_t)frame->sample_env32;
-    native_fields64_t original, installed;
-    copy_bytes(&original, sample64, sizeof(original));
+    native_fields32_t *sample32 = (native_fields32_t *)(uintptr_t)frame->sample_env32;
+    native_fields32_t installed32;
+    copy_bytes(&installed32, sample32, sizeof(installed32));
+    native_fields64_t installed;
     copy_bytes(&installed, sample64, sizeof(installed));
-    bool covered = guest->Rsp < installed.stack_limit || guest->Rsp >= installed.stack_base;
+    common_native_call_frame_t *common_frame = (common_native_call_frame_t *)(uintptr_t)frame->common_frame;
+    bool covered32 = compatibility &&
+        (guest->Rsp < installed32.stack_limit || guest->Rsp >= installed32.stack_base);
+    if (covered32) {
+        if (guest->Rsp >= installed32.deallocation && guest->Rsp < installed32.stack_base) {
+            installed32.stack_limit = installed32.deallocation;
+        } else {
+            NTSTATUS queried = context_stack_query(guest->Rsp, &installed32.stack_base,
+                &installed32.stack_limit, &installed32.deallocation);
+            if (queried != 0)
+                common_failure_fatal(&(common_failure_t){.operation = "NtQueryVirtualMemory", .status = (uint32_t)queried,
+                    .present = COMMON_FAILURE_SP, .sp = guest->Rsp});
+        }
+    }
+    bool covered = !compatibility &&
+        (guest->Rsp < installed.stack_limit || guest->Rsp >= installed.stack_base);
     if (covered) {
         if (guest->Rsp >= sample32->deallocation && guest->Rsp < sample32->stack_base) {
             installed.stack_base = sample32->stack_base;
@@ -322,42 +438,59 @@ bool context_native_execute_c(runtime_native_frame_t *frame)
             NTSTATUS queried = context_stack_query(guest->Rsp, &installed.stack_base,
                 &installed.stack_limit, &installed.deallocation);
             if (queried != 0) {
-                frame->install_status = (uint32_t)queried;
-                return false;
+                common_failure_fatal(&(common_failure_t){.operation = "NtQueryVirtualMemory", .status = (uint32_t)queried,
+                    .present = COMMON_FAILURE_SP, .sp = guest->Rsp});
             }
         }
     }
     frame->host_context = (uintptr_t)&host;
     fields64_read(&frame->host_env64);
     if (context_native_capture_host(&host, native_config.capture_context)) {
-        if (covered && sample64->stack_base == installed.stack_base &&
-            sample64->stack_limit == installed.stack_limit && sample64->deallocation == installed.deallocation) {
-            sample64->stack_base = original.stack_base;
-            sample64->stack_limit = original.stack_limit;
-            sample64->deallocation = original.deallocation;
+        if (compatibility && sample64->deallocation == common_frame->native_stack.deallocation) {
+            common_frame->native_stack.stack_base = sample64->stack_base;
+            common_frame->native_stack.stack_limit = sample64->stack_limit;
+            common_frame->native_stack.deallocation = sample64->deallocation;
+            common_frame->native_stack.guaranteed_stack_bytes = sample64->guaranteed_stack_bytes;
         }
-        return true;
+        return;
     }
-    fields32_write(sample32);
+    if (frame->guest_wow64 != 0)
+        native_wow64_install((const native_wow64_state_t *)(uintptr_t)frame->guest_wow64);
+    fields32_write(&installed32);
     fields64_write(&installed);
     NTSTATUS status = 0;
     if (frame->exception != 0) {
         typedef NTSTATUS (NTAPI *raise_t)(EXCEPTION_RECORD *, CONTEXT *, BOOLEAN);
         const runtime_memory_exception_t *fact = (const runtime_memory_exception_t *)(uintptr_t)frame->exception;
-        status = ((raise_t)(uintptr_t)native_config.raise_exception)(&record, guest, !fact->second_chance);
+        status = ((raise_t)(uintptr_t)g_native_nt.raise_exception)(&record, guest, !fact->second_chance);
     } else {
         typedef NTSTATUS (NTAPI *continue_t)(CONTEXT *, BOOLEAN);
-        status = ((continue_t)(uintptr_t)native_config.continue_context)(guest, FALSE);
+        status = ((continue_t)(uintptr_t)g_native_nt.continue_context)(guest, FALSE);
     }
-    frame->install_status = (uint32_t)status;
+    if (frame->guest_wow64 != 0)
+        native_wow64_install(&host_wow64);
     fields32_write((const native_fields32_t *)(uintptr_t)frame->host_env32);
     fields64_write(&frame->host_env64);
-    return false;
+    common_failure_fatal(&(common_failure_t){.operation = "context_install", .status = (uint32_t)status});
 }
 
 
+/* Called inside the call32 assembly frame after ABI state has been saved.
+ * System Set may replace FP state; the assembly epilogue restores its caller. */
+void context_native_call32_host_enter(runtime_native_frame_t *frame)
+{
+    context_native_wow64_read((native_wow64_state_t *)(uintptr_t)frame->guest_wow64);
+    native_wow64_install((const native_wow64_state_t *)(uintptr_t)frame->host_wow64_context);
+}
+void context_native_call32_host_leave(runtime_native_frame_t *frame)
+{
+    context_native_wow64_read((native_wow64_state_t *)(uintptr_t)frame->host_wow64_context);
+    native_wow64_install((const native_wow64_state_t *)(uintptr_t)frame->guest_wow64);
+}
+
 uint64_t context_native_call32_entry(uint32_t function, const void *arguments,
-    uint32_t stack_bytes, runtime_native_frame_t *frame, uint32_t compatibility_cs);
+    uint32_t stack_bytes, runtime_native_frame_t *frame, uint32_t compatibility_cs,
+    common_native_call_frame_t *common_frame, const native_fields64_t *guest64);
 
 uint64_t context_native_call32(uint32_t function, const void *arguments, uint32_t stack_bytes)
 {
@@ -367,13 +500,18 @@ uint64_t context_native_call32(uint32_t function, const void *arguments, uint32_
     fields32_read(&guest32);
     fields64_read(&guest64);
     fields32_write((const native_fields32_t *)(uintptr_t)frame->host_env32);
-    fields64_write(&frame->host_env64);
+    BYTE *teb = (BYTE *)NtCurrentTeb();
+    *(uint32_t *)(teb + 0x68) = frame->host_env64.last_error;
+    *(int32_t *)(teb + 0x1250) = frame->host_env64.last_status;
     uint64_t result = context_native_call32_entry(function, arguments, stack_bytes,
-        frame, native_config.compatibility_cs);
+        frame, native_config.compatibility_cs,
+        (common_native_call_frame_t *)(uintptr_t)frame->common_frame, &guest64);
     fields32_read((native_fields32_t *)(uintptr_t)frame->host_env32);
-    fields64_read(&frame->host_env64);
+    frame->host_env64.last_error = *(uint32_t *)(teb + 0x68);
+    frame->host_env64.last_status = *(int32_t *)(teb + 0x1250);
     fields32_write(&guest32);
-    fields64_write(&guest64);
+    *(uint32_t *)(teb + 0x68) = guest64.last_error;
+    *(int32_t *)(teb + 0x1250) = guest64.last_status;
     return result;
 }
 
@@ -421,6 +559,9 @@ static __declspec(noreturn) void context_native_first_host64(runtime_first_input
 
 __declspec(noreturn) void context_native_first_landing_c(runtime_first_input_t *first)
 {
+    native_wow64_state_t *first_wow64 = (native_wow64_state_t *)(void *)(
+        native_tls_block() + native_config.first_wow64_offset);
+    context_native_wow64_read(first_wow64);
     native_initial_teb_t host32, host64;
     zero_bytes(&host32, sizeof(host32));
     zero_bytes(&host64, sizeof(host64));
@@ -457,7 +598,7 @@ __declspec(noreturn) void context_native_first_landing_c(runtime_first_input_t *
     fields32_write(&host_fields32);
     fields64_write(&host_fields64);
     typedef NTSTATUS (NTAPI *continue_t)(CONTEXT *, BOOLEAN);
-    NTSTATUS status = ((continue_t)(uintptr_t)native_config.continue_context)(&entry, FALSE);
+    NTSTATUS status = ((continue_t)(uintptr_t)g_native_nt.continue_context)(&entry, FALSE);
     fields32_write(&source32);
     fields64_write(&source64);
     common_failure_fatal(&(common_failure_t){.operation = "context_install", .status = (uint32_t)status});
@@ -495,7 +636,7 @@ intptr_t context_native_measure_breakpoint(void)
     record.ExceptionAddress = (void *)context_native_trap_resume;
     NTSTATUS status = 0;
     __try {
-        status = context_native_trap_raise(native_config.raise_exception, &record, &context, native_config.capture_context);
+        status = context_native_trap_raise(g_native_nt.raise_exception, &record, &context, native_config.capture_context);
     } __except (native_measure_filter(GetExceptionInformation())) {
         __builtin_unreachable();
     }

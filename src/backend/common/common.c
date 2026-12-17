@@ -62,12 +62,14 @@ static void nt_init(void)
     if (page == NULL)
         __fastfail(FAST_FAIL_FATAL_APP_EXIT); /* 终止存根尚未建立：第 1 步没有记录目的地与私有终止路径。 */
     /* 全部存根写入完成并授予执行权限后，私有终止入口才可用。 */
-    g_nt.terminate_process = nt_stub(page, 0, ntdll, "NtTerminateProcess");
-    g_nt.query_virtual_memory = nt_stub(page, 1, ntdll, "NtQueryVirtualMemory");
-    g_nt.continue_context = nt_stub(page, 2, ntdll, "NtContinue");
-    g_nt.raise_exception = nt_stub(page, 3, ntdll, "NtRaiseException");
-    g_nt.compare_objects = nt_stub(page, 4, ntdll, "NtCompareObjects");
-    g_nt.write_file = nt_stub(page, 5, ntdll, "NtWriteFile");
+    unsigned next = 0;
+    g_nt.terminate_process = nt_stub(page, next++, ntdll, "NtTerminateProcess");
+    g_nt.query_virtual_memory = nt_stub(page, next++, ntdll, "NtQueryVirtualMemory");
+#if defined(_WIN64)
+    g_nt.continue_context = nt_stub(page, next++, ntdll, "NtContinue");
+#endif
+    g_nt.raise_exception = nt_stub(page, next++, ntdll, "NtRaiseException");
+    g_nt.write_file = nt_stub(page, next++, ntdll, "NtWriteFile");
     DWORD old = 0;
     if (!VirtualProtect(page, g_page_size, PAGE_EXECUTE_READ, &old))
         __fastfail(FAST_FAIL_FATAL_APP_EXIT);
@@ -186,11 +188,19 @@ static void native_nt_init(void)
         __fastfail(FAST_FAIL_FATAL_APP_EXIT);
     static const char *const names[] = {"NtQueryVirtualMemory", "NtAllocateVirtualMemory",
         "NtFreeVirtualMemory", "NtProtectVirtualMemory",
-        "NtFlushInstructionCache", "NtCompareObjects", "NtWriteFile", "NtTerminateProcess", "NtQueryKey"};
+        "NtFlushInstructionCache", "NtCompareObjects", "NtWriteFile", "NtTerminateProcess", "NtQueryKey",
+#if !defined(_WIN64)
+        "NtContinue", "NtRaiseException",
+#endif
+    };
     gaddr_t *slots[] = {&g_native_nt.query, &g_native_nt.allocate, &g_native_nt.release,
         &g_native_nt.protect, &g_native_nt.flush,
         &g_native_nt.compare_objects, &g_native_nt.write_file, &g_native_nt.terminate_process,
-        &g_native_nt.query_key};
+        &g_native_nt.query_key,
+#if !defined(_WIN64)
+        &g_native_nt.continue_context, &g_native_nt.raise_exception,
+#endif
+    };
     for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         gaddr_t source = 0;
         if (!pe_export_lookup_with_reader(ntdll64_base, names[i], &source, native_initial_read))

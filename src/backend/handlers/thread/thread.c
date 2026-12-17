@@ -476,15 +476,15 @@ void thread_cpu_write_owner(uint64_t handle, uint64_t input, uint32_t flags)
 #if defined(UC_WIN_NATIVE64)
 NTSTATUS NTAPI thread_create_entry(PHANDLE handle, ACCESS_MASK access, POBJECT_ATTRIBUTES attributes, HANDLE process, thread_start_t start, PVOID parameter, ULONG flags, SIZE_T zero_bits, SIZE_T commit, SIZE_T reserve, struct _PS_ATTRIBUTE_LIST *parameters)
 {
-    return thread_nt_create_ex(&thread_native_bindings[0], handle, access, attributes, process, start, parameter, flags, zero_bits, commit, reserve, parameters);
+    return thread_nt_create_ex(&thread_native_bindings[0].binding, handle, access, attributes, process, start, parameter, flags, zero_bits, commit, reserve, parameters);
 }
 NTSTATUS NTAPI thread_get_context_entry(HANDLE handle, CONTEXT *context)
 {
-    return thread_nt_get_context_thread(&thread_native_bindings[1], handle, context);
+    return thread_nt_get_context_thread(&thread_native_bindings[1].binding, handle, context);
 }
 NTSTATUS NTAPI thread_set_context_entry(HANDLE handle, CONTEXT *context)
 {
-    return thread_nt_set_context_thread(&thread_native_bindings[2], handle, context);
+    return thread_nt_set_context_thread(&thread_native_bindings[2].binding, handle, context);
 }
 NTSTATUS NTAPI thread_create_entry_syscall(SYSCALL_PARAMETERS)
 {
@@ -500,20 +500,21 @@ NTSTATUS NTAPI thread_set_context_entry_syscall(SYSCALL_PARAMETERS)
 }
 #elif !defined(_WIN64)
 /* 共享指针和入口在注册时写入，静态存储只做零初始化。 */
-#define THREAD_NATIVE_METHODS(X) \
+#define THREAD_NATIVE_EXPORTS(X) \
     X(0, "NtCreateThreadEx", thread_create_entry, thread_create_entry_syscall_abi64) \
     X(1, "NtGetContextThread", thread_get_context_entry, thread_get_context_entry_syscall_abi64) \
     X(2, "NtSetContextThread", thread_set_context_entry, thread_set_context_entry_syscall_abi64)
-api_binding_t thread_native_bindings[3] = {0};
+api_export_t thread_native_bindings[3] = {0};
 void thread_register_native(void)
 {
-#define METHOD_BINDING(index, symbol, entry, syscall_entry) \
-    thread_native_bindings[index].name = symbol; \
-    thread_native_bindings[index].hook = (uintptr_t)entry##_abi64; \
-    thread_native_bindings[index].syscall_hook = (uintptr_t)syscall_entry;
-    THREAD_NATIVE_METHODS(METHOD_BINDING)
-#undef METHOD_BINDING
-    api_register_native(thread_native_bindings, sizeof(thread_native_bindings) / sizeof(thread_native_bindings[0]));
+#define EXPORT_BINDING(index, symbol, entry, syscall_entry) \
+    thread_native_bindings[index].module = "ntdll.dll"; \
+    thread_native_bindings[index].binding.name = symbol; \
+    thread_native_bindings[index].binding.hook = (uintptr_t)entry##_abi64; \
+    thread_native_bindings[index].binding.syscall_hook = (uintptr_t)syscall_entry;
+    THREAD_NATIVE_EXPORTS(EXPORT_BINDING)
+#undef EXPORT_BINDING
+    api_register_exports(thread_native_bindings, sizeof(thread_native_bindings) / sizeof(thread_native_bindings[0]), true);
 }
-#undef THREAD_NATIVE_METHODS
+#undef THREAD_NATIVE_EXPORTS
 #endif

@@ -68,12 +68,12 @@ static bool alloc_commit(DWORD type, DWORD protect, gaddr_t base, uint64_t n)
         return removed;
     }
     gaddr_t end = base + n;
+    region_protect(base, n, x);
     for (gaddr_t p = base; p < end;) {
         region_info_t r;
         gaddr_t e = 0;
         if (region_lookup(p, &r)) {
             e = block_end(&r, end);
-            region_protect(p, e - p, x);
         } else {
             e = outside_end(p, end);
             region_add(p, e - p, x);
@@ -660,7 +660,7 @@ NTSTATUS memory_nt_write_virtual_memory(const api_binding_t *b, HANDLE process, 
 #define MEMORY_ENTRY(id, symbol, name, implementation, parameters, arguments) \
     NTSTATUS NTAPI memory_entry_##symbol parameters \
     { \
-        return implementation(&memory_nt_bindings[MEMORY_BINDING_##id], MEMORY_ARGUMENTS arguments); \
+        return implementation(&memory_nt_bindings[MEMORY_BINDING_##id].binding, MEMORY_ARGUMENTS arguments); \
     }
 MEMORY_NT_BINDINGS(MEMORY_ENTRY)
 #undef MEMORY_ENTRY
@@ -708,16 +708,17 @@ NTSTATUS NTAPI memory_entry_write_syscall(SYSCALL_PARAMETERS)
 #undef MEMORY_ARGUMENTS
 #elif !defined(_WIN64)
 /* HOST32 唯一定义；原生入口读取同一固定布局，不保存地址引用转发表。 */
-api_binding_t memory_nt_bindings[MEMORY_BINDING_COUNT];
+api_export_t memory_nt_bindings[MEMORY_BINDING_COUNT];
 
 void memory_register_native(void)
 {
 #define MEMORY_HOOK(id, symbol, export_name, implementation, parameters, arguments) \
-    memory_nt_bindings[MEMORY_BINDING_##id].name = export_name; \
-    memory_nt_bindings[MEMORY_BINDING_##id].hook = (uintptr_t)memory_entry_##symbol##_abi64; \
-    memory_nt_bindings[MEMORY_BINDING_##id].syscall_hook = (uintptr_t)memory_entry_##symbol##_syscall_abi64;
+    memory_nt_bindings[MEMORY_BINDING_##id].module = "ntdll.dll"; \
+    memory_nt_bindings[MEMORY_BINDING_##id].binding.name = export_name; \
+    memory_nt_bindings[MEMORY_BINDING_##id].binding.hook = (uintptr_t)memory_entry_##symbol##_abi64; \
+    memory_nt_bindings[MEMORY_BINDING_##id].binding.syscall_hook = (uintptr_t)memory_entry_##symbol##_syscall_abi64;
     MEMORY_NT_BINDINGS(MEMORY_HOOK)
 #undef MEMORY_HOOK
-    api_register_native(memory_nt_bindings, MEMORY_BINDING_COUNT);
+    api_register_exports(memory_nt_bindings, MEMORY_BINDING_COUNT, true);
 }
 #endif
