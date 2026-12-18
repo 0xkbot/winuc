@@ -8,27 +8,37 @@
 
 ## 运行环境
 
-Unicorn 固定为 **2.1.4**。构建得到的后端是 Windows DLL，在 Windows 或 Wine 中，由与它同位数的 Windows Python 加载。
+执行控制只作用于当前 `Uc`：`emu_stop`、执行限制或 `run` 返回不自动挂起其它真实线程，继续执行也不更改它们的状态。其它线程按 Windows 调度，样本及分析脚本负责共享数据和 Windows 对象的同步；显式 SuspendThread/ResumeThread 仍按原 API 执行。
+
+Unicorn 固定为 **2.1.4**。构建得到的后端是 Windows DLL，在 Windows 或 Wine 中，由与它同位数的 Windows Python 加载。后端内部统一使用 64 位结构和指针；PE32/PE64 的部署选择不产生两套内部数据模型，外部系统调用与回调在实际调用位置采用对应 ABI。
 
 | 目标 | Python 宿主 | 后端产物 | 初始化模式 |
 |---|---|---|---|
 | Windows / Wine x64 | x64 Windows Python | x64 `unicorn.dll` | `UC_MODE_64` |
 | Windows WoW64 / Wine 新 WoW64 x86 | x86 Windows `python-host.exe` | x86 `unicorn.dll` | `UC_MODE_32` |
 
-x86 Python 宿主按 [Windows 安装指南](#x86-python-宿主)生成。宿主在 DEP、异常分派和 CET 方面的要求见[平台约束](design/exception.md#平台约束)。Wine 环境使用项目固定提交构建的修补版 12.0-rc2，具体提交及补丁见 [Wine 构建与部署](#wine-构建与运行)。x64 和新 WoW64 x86 任务使用同一套 Wine 安装目录；其中的 Unix 组件为 x64，Windows 组件同时包含两种位数。
+x86 Python 宿主按 [Windows 安装指南](#x86-python-宿主)生成。宿主在 DEP、异常分派和 CET 方面的要求见[平台约束](modules/L2-runtime/exception.md#平台约束)。Wine 环境使用项目固定提交构建的修补版 12.0-rc2，具体提交及补丁见 [Wine 构建与部署](#wine-构建与运行)。x64 和新 WoW64 x86 任务使用同一套 Wine 安装目录；其中的 Unix 组件为 x64，Windows 组件同时包含两种位数。
 
 运行机需要所构建 DLL 使用的 Visual C++ Runtime 和 UCRT，按目标位数部署。版本要求见 [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)。
 
 ## 构建 DLL 与 Python wheel
 
+```mermaid
+flowchart LR
+    TOOL["构建机工具与 Windows Python"] --> FETCH["首次检出：fetch-unicorn.ps1<br/>获取并应用补丁"]
+    FETCH --> BUILD["build.ps1 -Arch x64 / x86<br/>生成对应位数 unicorn.dll"]
+    BUILD --> PACKAGE["package-python.ps1<br/>构建 wheel → dist"]
+    PACKAGE --> INSTALL["同位数 Windows Python 安装 wheel"]
+```
+
 ### 构建环境
 
-构建机需要准备以下工具和运行文件：
-
-- Git、CMake 3.20 或以上、Ninja，以及 Windows PowerShell。
-- MSVC x64/x86 工具、MASM 和 Windows SDK。
-- 同一套 LLVM 中的 `bin/clang-cl.exe` 和 `bin/libclang.dll`。签名生成器通过 64 位 PowerShell 加载 x64 libclang，目标位数由构建参数选择。
-- 带 pip 的 Windows Python，用于构建和安装 wheel。运行时保留 Windows Python 的完整目录；嵌入式发行按 [Windows 安装](#嵌入式-python)配置 `._pth` 文件。
+| 构建依赖 | 用途与约束 |
+|---|---|
+| Git、CMake ≥3.20、Ninja、Windows PowerShell | 获取、配置与执行构建 |
+| MSVC x64/x86 工具、MASM、Windows SDK | 两种目标位数的编译、汇编与链接 |
+| 同一套 LLVM 的 `bin/clang-cl.exe` / `bin/libclang.dll` | 签名生成器由 64 位 PowerShell 加载 x64 libclang，目标位数由构建参数选择 |
+| 带 pip 的 Windows Python | 构建和安装 wheel；运行时保留完整目录，嵌入式发行按 [Windows 安装](#嵌入式-python)配置 `._pth` |
 
 ### Windows 构建
 
@@ -99,7 +109,7 @@ PowerShell 脚本保存为带 BOM 的 UTF-8，使 Windows PowerShell 5.1 按 UTF
 
 [`scripts/build.ps1`](../scripts/build.ps1) 使用 Ninja 单配置生成器，固定设置 `CMAKE_BUILD_TYPE=RelWithDebInfo`，生成带调试信息的优化构建。构建和 wheel 打包共用此配置；脚本没有单独选择 Debug / Release 的参数。配置含义见 [CMake 构建类型](https://cmake.org/cmake/help/latest/variable/CMAKE_BUILD_TYPE.html)。
 
-C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`。clang-cl 的 `returns_twice` 属性参与 Unicorn 执行循环的寄存器分配，原因见 [runtime 的专用跳转](design/translation.md#x64-跳转缓冲区)；本项目不支持改用 MSVC cl 构建。
+C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`。clang-cl 的 `returns_twice` 属性参与 Unicorn 执行循环的寄存器分配，原因见 [runtime 的专用跳转](modules/L2-runtime/execute.md#x64-跳转缓冲区)；本项目不支持改用 MSVC cl 构建。
 
 | `-Arch` | `vcvarsall.bat` 参数 | C 目标选项 | 汇编器 | 构建目录 |
 |---|---|---|---|---|
@@ -112,18 +122,16 @@ C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`
 
 | 范围 | 选项 | 作用 |
 |---|---|---|
-| `src/backend/handlers/thread/thread.c` | `/clang:-fno-builtin-memcpy` | 禁止将显式 `memcpy` 调用作为内建函数展开；线程 CONTEXT 访问借此保留实际被调函数帧，让访存异常进入调用方的局部 SEH |
-| `src/backend/runtime/memory.c` | `/clang:-fno-builtin-memcmp` | 保留标准 `memcmp` 的实际调用，让代码页比较的实际访存异常进入所属局部 SEH |
 | PE32 内嵌的 AMD64 C 源文件 | `/clang:-fno-builtin` | 由根目录的自定义命令单独编译，生成 AMD64 对象 |
 | 上述共源编译及真实 WoW64 适配的 AMD64 C 源文件 | `/EHa` | 启用异步异常处理；嵌入 AMD64 编译统一定义 `UC_WIN_NATIVE64`，同源接口以对应 ABI 的内部链接名调用 |
 | 链接 | `/INCREMENTAL:NO` | 禁用增量链接，汇编导出的陷阱桩与探测指令标号必须指向真实指令，不能由 ILT 跳板替代 |
-| x86 的 `common/common_native_x86.asm`、`runtime/context/context_x86.asm` | `/safeseh` | 生成与 x86 SafeSEH 兼容的汇编对象 |
+| x86 的 `runtime/context/context_x86.asm` | `/safeseh` | 生成与 x86 SafeSEH 兼容的汇编对象 |
 
-`common_access.c` 通过独立的 `copy_bytes` 函数执行字节拷贝，函数内部使用 `__movsb`；其实际调用帧由 `noinline` 保留，不需要 `-fno-builtin-memcpy`。
+普通内部复制统一使用完整 64 位指针和 `memcpy`，初始化与运行期相同，不捕获内部取址错误或为它保留专用编译选项。公开脚本内存与真实 Windows CONTEXT 参数只在各自既定接口边界处理实际异常；不将这些边界扩展为普通读取的观察或恢复协议。
 
-`-fno-builtin-memcpy` / `-fno-builtin-memcmp` 只用于表内文件，不关闭整个后端的优化。访存结果的处理边界见 [common](design/common.md#访存与参数)。选项定义见 [Clang 内建函数选项](https://clang.llvm.org/docs/ClangCommandLineReference.html#cmdoption-clang-fno-builtin)、[MSVC 增量链接](https://learn.microsoft.com/en-us/cpp/build/reference/incremental-link-incrementally?view=msvc-170)与 [SafeSEH](https://learn.microsoft.com/en-us/cpp/build/reference/safeseh-image-has-safe-exception-handlers?view=msvc-170)。
+与外部 CONTEXT 参数实际异常有关的编译约束只作用于对应参数访问，不关闭整个后端的优化。访存结果的处理边界见 [common](modules/L1-common/core.md#访存与参数)。选项定义见 [Clang 内建函数选项](https://clang.llvm.org/docs/ClangCommandLineReference.html#cmdoption-clang-fno-builtin)、[MSVC 增量链接](https://learn.microsoft.com/en-us/cpp/build/reference/incremental-link-incrementally?view=msvc-170)与 [SafeSEH](https://learn.microsoft.com/en-us/cpp/build/reference/safeseh-image-has-safe-exception-handlers?view=msvc-170)。
 
-表内的 `common_access.c` 由根目录的 `ucwin_backend` 编译，`handlers/thread/thread.c` 和 `runtime/memory.c` 由 Unicorn 子目录的 `unicorn` 与 `unicorn_static` 目标编译。构建 PE32 时，根目录的自定义命令先编译内嵌的 AMD64 源文件，再用 `scripts/pack-native-object.ps1` 将每个 `.amd64.obj` 打包成 `.native.obj`。`ucwin_native64` 汇集这些外部对象，两个 Unicorn 目标将它们纳入构建。
+后端目标源码统一归 `src/backend/common/`、`src/backend/runtime/` 和 `src/backend/loader/`；动态 API handler 是 runtime 的内部能力，与执行、内存和异常使用同一内部数据模型。构建 PE32 时，根目录的自定义命令先编译内嵌的 AMD64 源文件，再用 `scripts/pack-native-object.ps1` 将每个 `.amd64.obj` 打包成 `.native.obj`。`ucwin_native64` 汇集这些外部对象，两个 Unicorn 目标将它们纳入构建。
 
 ## Windows 安装
 
@@ -138,7 +146,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/make-x86-host.ps1 `
     -PythonDir 'C:\Python-x86'
 ```
 
-脚本在同目录生成 `python-host.exe`，清除该副本的 `IMAGE_DLLCHARACTERISTICS_NX_COMPAT`；其余 Python 文件继续使用原目录内容。Windows WoW64 和 Wine 新 WoW64 的 x86 启动命令均使用这个宿主。机制依据见[平台约束](design/exception.md#平台约束)。
+脚本在同目录生成 `python-host.exe`，清除该副本的 `IMAGE_DLLCHARACTERISTICS_NX_COMPAT`；其余 Python 文件继续使用原目录内容。Windows WoW64 和 Wine 新 WoW64 的 x86 启动命令均使用这个宿主。机制依据见[平台约束](modules/L2-runtime/exception.md#平台约束)。
 
 ### 部署文件与 Windows 启动
 
@@ -229,10 +237,10 @@ bash scripts/build-wine.sh src/third_party/wine build/wine-context
 
 | 补丁 | 当前固定源码中的职责 |
 |---|---|
-| `wine-wow64-context.patch` | [现场安装与异常桥](design/exception.md#wine-现场安装与异常桥)中的 FP/XSTATE 和异常交接 |
-| `wine-amd64-continue-segments.patch` | [原生完整现场恢复](design/context.md#现场安装与续行原语)安装请求的 CS/SS，由既有系统返回恢复执行模式 |
-| `wine-registry-output.patch` | [注册表失败输出](handlers.md#输出与编码) |
-| `wine-peb-affinity.patch` | [Wine 亲和性兼容](handlers.md#wine-亲和性兼容) |
+| `wine-wow64-context.patch` | [现场安装与异常桥](modules/L2-runtime/exception.md#wine-现场安装与异常桥)中的 FP/XSTATE 和异常交接 |
+| `wine-amd64-continue-segments.patch` | [原生完整现场恢复](modules/L2-runtime/context/context.md#现场安装与续行原语)安装请求的 CS/SS，由既有系统返回恢复执行模式 |
+| `wine-registry-output.patch` | [注册表失败输出](modules/L2-runtime/handler/registry.md#输出与编码) |
+| `wine-peb-affinity.patch` | [Wine 亲和性兼容](modules/L2-runtime/handler/process.md#执行策略边界) |
 
 后端使用相同的系统现场、异常、注册表与亲和性接口，修补运行目录由上述构建统一取得。
 
@@ -286,7 +294,7 @@ cd "$runtime_root"
 
 ### API 调用与返回值
 
-WinUc 根据内置的 API 函数声明解析参数和返回值，并默认记录这些内容。日志会直接显示字符串内容和结构体成员；句柄及无法展开内容的指针则显示为数值。下面展示日志格式，这些行不是实际运行记录，[快速开始](../README.md#运行第一个函数)中的加法示例也不会产生这些 API 调用：
+WinUc 根据内置的 API 函数声明解析参数和返回值，并始终记录这些内容。日志会直接显示字符串内容和结构体成员；句柄及无法展开内容的指针则显示为数值。下面展示日志格式，这些行不是实际运行记录：
 
 ```text
 [tid=4812 t=48213377190] LoadLibraryW(L"KERNEL32.DLL")
@@ -299,7 +307,13 @@ WinUc 根据内置的 API 函数声明解析参数和返回值，并默认记录
 
 `tid` 是真实线程 ID。`t` 是系统真实高精度性能计数器（QPC）的计数值，可用于对齐同一进程中各线程的日志；它不是毫秒，也不受样本时间改写影响。不同线程的时间戳若相差不超过一个计数刻度，不能据此确定先后，见 [Microsoft 的 QPC 时间戳说明](https://learn.microsoft.com/en-us/windows/win32/sysinfo/acquiring-high-resolution-time-stamps#guidance-for-acquiring-time-stamps)。
 
-WinUc 在 API 调用前写入参数行，在 API 返回样本代码后写入结果行。结果行只显示返回值，不显示输出参数；没有返回值的 void 函数不输出结果行。如果已经识别某个 API 的名称，但日志签名表中没有收录其函数声明，调用前只打印函数名，不带括号，也不打印参数和普通返回值。完整格式见 [API 日志](design/trace.md#调用时记录)。
+| 调用情况 | 日志输出 |
+|---|---|
+| 有签名的 API 调用前 | 参数行 |
+| API 返回样本代码后 | 结果行只显示返回值，不显示输出参数；void 函数不输出结果行 |
+| 已识别名称、未收录声明 | 调用前只打印函数名，不带括号，不打印参数和普通返回值 |
+
+完整格式见 [API 日志](modules/L2-runtime/api/call.md#调用时记录)。
 
 ### 装载与干预行为
 
@@ -312,39 +326,30 @@ WinUc 在 API 调用前写入参数行，在 API 返回样本代码后写入结�
 [tid=4812 t=48213382505] IsDebuggerPresent 模拟返回：0
 ```
 
-运行时，WinUc 在完成相应动作后写入这些记录。如果某条干预记录已经包含该调用的返回值，就不会再为它重复输出普通结果行。详细定义见[干预行为记录](design/trace.md#干预行为记录)。
+运行时，WinUc 在完成相应动作后写入这些记录。如果某条干预记录已经包含该调用的返回值，就不会再为它重复输出普通结果行。详细定义见[干预行为记录](modules/L1-common/trace.md#干预行为记录)。
 
 ### 后端故障
 
-`runtime-fault.log` 用于定位后端自身的实际失败，记录失败的操作、状态码和该处需要的地址或长度。例如：
+日志按可用的基础设施使用，不设计自身失败处理或备用输出。`runtime-fault.log` 用于定位后端自身的实际失败，记录失败的操作、状态码和该处需要的地址或长度。例如：
 
 ```text
 runtime_failure operation=NtRaiseException status=0x00000000c000000d
-runtime_failure operation=memory_copy status=0x00000000c0000005 address=0x0000000140001000 size=0x0000000000000010
 ```
 
-上述故障行同样只是格式示例。后端自身失败按所属接口返回错误或终止进程。故障通道已建立时，后端在发现处写入诊断；通道建立前的初始化失败，以及故障通道自身的写入失败，直接按对应边界终止，不再向该通道写入。具体规则见[后端故障处理](design/common.md#致命终止)。
+上述内容只是格式示例。
 
-样本调用普通 Windows API 时产生的失败，仍由 API 返回值或 Windows 异常表示。样本运行中的异常也由 Windows 分派给相应处理器，不作为上述后端故障记录。
+| 失败来源或时点 | 处理边界 |
+|---|---|
+| 后端自身失败 | 按所属接口返回错误或终止；故障通道已建立时在发现处写入诊断 |
+| 通道建立前的初始化失败 | 直接按对应边界终止，不向尚未建立的通道写入 |
+| 普通 Windows API 失败 | 保留 API 返回值或 Windows 异常 |
+| 样本异常 | Windows 分派给相应处理器，不记为后端故障 |
 
-### 日志开关与保存
+具体规则见[后端故障处理](modules/L1-common/trace.md#致命终止)。
 
-在启动 Python 前设置环境变量 `UNICORN_WIN_LOG_CALLS=0`，即可关闭 API 调用名称、参数和结果日志。WinUc 仍会记录样本装载、干预行为和后端自身失败。这个变量只在后端初始化时读取一次，运行中修改不会改变当前设置。
+### 日志记录与保存
 
-以下命令沿用 [Windows 安装](#部署文件与-windows-启动)或 [Wine 启动](#启动-windows-python)中的目录与变量，工作目录仍为各自部署目录。
-
-```powershell
-$env:UNICORN_WIN_LOG_CALLS = '0'
-& "$runtimeRoot\python-x64\python.exe" app/basic.py
-```
-
-Wine 启动时同样在启动前设置：
-
-```sh
-UNICORN_WIN_LOG_CALLS=0 "$wine_root/bin/wine" "$runtime_root/python-x64/python.exe" app/basic.py
-```
-
-未设置该变量或值不为 `0` 时，API 参数和结果日志开启。
+Windows 接管下，API 调用名称、参数、结果、干预行为和后端失败日志始终记录。已识别调用没有签名时只记录名称，不推测参数或返回类型。
 
 每个线程第一次进入 WinUc 后端时，后端会创建该线程的日志文件，并清空同名旧文件。一次 `emu_start` 返回后，日志文件仍保持打开；再次执行时会继续向其中写入。`runtime-fault.log` 则保留原有内容，并在文件末尾追加新记录。
 
@@ -352,7 +357,7 @@ UNICORN_WIN_LOG_CALLS=0 "$wine_root/bin/wine" "$runtime_root/python-x64/python.e
 
 ### 跨进程写入归档
 
-样本调用 `WriteProcessMemory` / `NtWriteVirtualMemory` 时，如果请求大小大于 `0x100` 且目标不是本进程，后端会在原调用正常返回后，将完整的请求源数据保存到归档时进程当前工作目录的 `dumps` 子目录。目录和文件使用相对路径创建，不保存调用开始时的工作目录。原调用成功或失败都执行归档；调用抛出异常而未正常返回时不归档。文件名为 `进程名_0x地址_0x请求大小_True或False.bin`；如果已有同名文件，本次归档会覆盖它。完整范围与失败行为见 [memory](handlers.md#跨进程写入归档)。
+样本调用 `WriteProcessMemory` / `NtWriteVirtualMemory` 时，如果请求大小大于 `0x100` 且目标不是本进程，后端会在原调用正常返回后，将完整的请求源数据保存到归档时进程当前工作目录的 `dumps` 子目录。目录和文件使用相对路径创建，不保存调用开始时的工作目录。原调用成功或失败都执行归档；调用抛出异常而未正常返回时不归档。文件名为 `进程名_0x地址_0x请求大小_True或False.bin`；如果已有同名文件，本次归档会覆盖它。完整范围与失败行为见 [memory](modules/L2-runtime/handler/memory_hook.md#跨进程写入归档)。
 
 ## Docker 部署约定
 
@@ -414,4 +419,4 @@ Python 返回后，入口保存其退出状态，按 [Wine 进程结束命令](#
 
 创建阶段收到人工取消时，调用方等待当前 Docker 资源操作返回，再回收本任务已取得的资源，以取消状态返回；运行阶段的取消先停止容器，再导出文件和回收资源。容器启动前，任务尚未产生运行日志，调用方不在该阶段读取运行日志。
 
-容器停止后，部署方导出 `/work/run/trace`、本次生成的 `/work/run/dumps`、`/work/out` 和容器日志，再删除本任务容器及命名卷。跨进程写入归档使用[归档时的当前工作目录](handlers.md#跨进程写入归档)；任务改变工作目录时，外部分析脚本负责将对应 `dumps` 归集到 `/work/out`，随产物导出。`docker cp` 支持从已停止容器导出文件，见 [Docker container cp](https://docs.docker.com/reference/cli/docker/container/cp/)。实际导出失败时保留容器和卷，向调用方返回失败。
+容器停止后，部署方导出 `/work/run/trace`、本次生成的 `/work/run/dumps`、`/work/out` 和容器日志，再删除本任务容器及命名卷。跨进程写入归档使用[归档时的当前工作目录](modules/L2-runtime/handler/memory_hook.md#跨进程写入归档)；任务改变工作目录时，外部分析脚本负责将对应 `dumps` 归集到 `/work/out`，随产物导出。`docker cp` 支持从已停止容器导出文件，见 [Docker container cp](https://docs.docker.com/reference/cli/docker/container/cp/)。实际导出失败时保留容器和卷，向调用方返回失败。

@@ -1,8 +1,8 @@
 # Windows 执行与异常机制
 
-本文独立说明 x64 Windows 中的 CPU 执行模式、WoW64 系统服务转换，静态 TLS 表的结构与所有权，以及异常的投递、分派、搜索、展开、恢复与终止。Heaven’s Gate（天堂之门）指同一用户线程在 x86 与 x64 之间跨模式执行的能力；WoW64 还承担装载、参数转换、线程现场、异常、APC 和系统回调。
+本文独立说明 x64 Windows 中的 CPU 执行模式、WoW64 系统服务转换，静态 TLS 表的结构与所有权，动态代码的指令缓存责任，以及异常的投递、分派、搜索、展开、恢复与终止。Heaven’s Gate（天堂之门）指同一用户线程在 x86 与 x64 之间跨模式执行的能力；WoW64 还承担装载、参数转换、线程现场、异常、APC 和系统回调。
 
-本参考资料保留指定平台与版本的系统模块观察，不定义 WinUc 的支持范围或后端接口。WinUc 的执行交接与异常契约分别见[执行设计](design/runtime.md)和[异常设计](design/exception.md)。
+本参考资料保留指定平台与版本的系统模块观察，不定义 WinUc 的支持范围或后端接口。文中的 x86/x64 系统视图、WoW64 工作栈和系统现场转换均属于 Windows 本身，不能据此另建 WinUc 的线程上下文、内部结构版本或函数桥。WinUc 的执行交接与异常契约分别见[执行设计](modules/L2-runtime/execute.md)和[异常设计](modules/L2-runtime/exception.md)。
 
 [平台依据](#平台与版本依据) · [静态 TLS](#静态-tls-表与所有权) · [跨模式执行](#跨模式执行与-wow64) · [异常主线](#异常处理主线) · [异常记录](#异常记录与现场) · [分派](#异常投递与分派) · [搜索](#异常帧搜索) · [展开与恢复](#展开与恢复) · [未处理异常](#未处理异常与终止) · [WoW64 异常往返](#wow64-异常的跨架构往返) · [特殊边界](#特殊分支与语言边界) · [模块位置](#模块定位索引)
 
@@ -31,7 +31,35 @@ N26 的 `LdrpAllocateTls` RVA `0x1ab50` 为各模块分配对齐数据块并复�
 
 N23-64 的线程退出路径调用 RVA `0x7088c` 的 TLS 释放例程，`0x708dd` 取得 `root-0x10`，`0x708e6` 从中读取 32 位表项数。N23-32 对应例程 RVA `0x6ad7e` 从 TEB `+0x2c` 取得原表，`0x6adba` 取得 `root-8`，`0x6adbf` 从中读取 32 位表项数。另查看文件版本 `10.0.26100.9974` 的 x86 ntdll：`LdrShutdownThread` RVA `0x37c6c` 调用 RVA `0x6aafe` 的释放例程，`0x6ab3a` / `0x6ab3f` 同样取得 `root-8` 并读取数量。x86 的表项宽度为 4 字节，不能沿用 x64 的表前偏移和宽度。
 
-Wine 12.0-rc2 固定提交 `ebef8a7e271b403529f7f757c1e3e9e699165ff9` 的 [ntdll loader.c](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/ntdll/loader.c)以进程堆分配 `tls_module_count * sizeof(void *)` 的表，模块数增加时沿其装载流程扩展表；没有上述 N26 表前布局。该分配的实际字节数由 [HeapSize](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsize)按同一堆和原分配地址取得。该接口失败返回 `(SIZE_T)-1`，不提供 LastError；后端诊断不读取未定义的错误值。Wine 的分配方式不能用来推导 Windows 的内部布局。
+Wine 12.0-rc2 固定提交 `ebef8a7e271b403529f7f757c1e3e9e699165ff9` 的 [ntdll loader.c](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/ntdll/loader.c)以进程堆分配 `tls_module_count * sizeof(void *)` 的表，模块数增加时沿其装载流程扩展表；没有上述 N26 表前布局。该分配的实际字节数由 [HeapSize](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsize)按同一堆和原分配地址取得。该接口失败返回 `(SIZE_T)-1`，不提供 LastError。Wine 的分配方式不能用来推导 Windows 的内部布局。
+
+## 动态 TLS、FLS 与线程对象身份
+
+### 动态 TLS 与 FLS 的系统存储
+
+Microsoft 的 [TEB 声明](https://learn.microsoft.com/en-us/windows/win32/api/winternl/ns-winternl-teb)将 `TlsSlots[64]` 定义为内联值数组，将 `TlsExpansionSlots` 定义为另外的定位字段。[TlsSetValue](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-tlssetvalue)和 [TlsGetValue](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-tlsgetvalue)操作当前线程的对应槽；静态模块 TLS vector 与这两类动态槽分别处理。官方同时注明 TEB 结构可能随版本变化，并要求应用使用访问 API，因此不能仅由公开结构推导当前各平台的硬编码偏移。
+
+FLS 的 [分配](https://learn.microsoft.com/en-us/windows/win32/api/fibersapi/nf-fibersapi-flsalloc)、[写入](https://learn.microsoft.com/en-us/windows/win32/api/fibersapi/nf-fibersapi-flssetvalue)和 [读取](https://learn.microsoft.com/en-us/windows/win32/api/fibersapi/nf-fibersapi-flsgetvalue)针对系统索引及当前 fiber 的槽值；没有 fiber 切换时使用当前线程的状态，见 [Fibers](https://learn.microsoft.com/en-us/windows/win32/procthread/fibers)。[FLS callback](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nc-winnt-pfls_callback_function)的触发包括 fiber 删除、线程退出和索引释放；[FlsFree](https://learn.microsoft.com/en-us/windows/win32/api/fibersapi/nf-fibersapi-flsfree)释放索引并按系统条件调用 callback，不替用户释放槽中地址所指的数据。这些公开接口不提供直接安装内部 FLS 根的接口或完整内部表布局。
+
+### 线程句柄与对象身份
+
+| 接口 | 官方访问权及用途 |
+|---|---|
+| [GetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadcontext) | 线程句柄需 THREAD_GET_CONTEXT |
+| [SetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadcontext) | 线程句柄需 THREAD_SET_CONTEXT |
+| [GetThreadId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadid) | 需 THREAD_QUERY_INFORMATION 或 THREAD_QUERY_LIMITED_INFORMATION，不能由 Get/Set 权限推导具备 |
+| [CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles) | 判断两个句柄是否指向同一内核对象，不要求特定对象访问权；这个公开 BOOL 接口的说明不定义私有 NT 接口的 NTSTATUS 分类 |
+| [DuplicateHandle](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-duplicatehandle) | 可将 GetCurrentThread 伪句柄转为真实线程句柄，副本指向同一对象；取得的真实句柄由使用者结束后关闭 |
+
+## 动态代码与指令缓存
+
+生成或修改内存中的代码后，调用方应调用 [FlushInstructionCache](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-flushinstructioncache) 同步指定进程的指令缓存。该接口接受范围；`lpBaseAddress == NULL` 时不限定局部范围。成功返回非零，失败返回零并通过 `GetLastError` 提供错误。它不负责第三方仿真器的翻译缓存。
+
+[VirtualProtect](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualprotect) 明确要求程序在代码就位后适当刷新指令缓存；不能把改成可执行保护本身当作 Windows 已承诺完成的指令缓存刷新。未履行这项缓存一致性责任时，系统文档不保证代码执行结果。
+
+[PAGE_GUARD](https://learn.microsoft.com/en-us/windows/win32/memory/creating-guard-pages) 是一次性访问通知：首次访问产生 `STATUS_GUARD_PAGE_VIOLATION` 的同时，系统清除该标志。系统服务中的访问也可能消费它；读取代码不是无副作用的权限查询，不能先在宿主读取后假设 guest 仍能收到原 guard。
+
+Wine 12.0-rc2 固定源码观察：[`kernelbase!FlushInstructionCache`](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/kernelbase/memory.c#L123) 调用 `NtFlushInstructionCache`；该版本的 [x86/x64 NT 实现](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/ntdll/unix/virtual.c#L6393) 不另行执行硬件缓存清除并返回成功。这个实现事实不表示其它翻译引擎的缓存也已经同步。
 
 ## 跨模式执行与 WoW64
 
@@ -241,17 +269,17 @@ flowchart TD
 
 ```c
 typedef struct _EXCEPTION_RECORD {
-    DWORD ExceptionCode;
-    DWORD ExceptionFlags;
-    struct _EXCEPTION_RECORD *ExceptionRecord;
-    PVOID ExceptionAddress;
-    DWORD NumberParameters;
-    ULONG_PTR ExceptionInformation[EXCEPTION_MAXIMUM_PARAMETERS]; /* 15 项容量 */
+    DWORD ExceptionCode;             /* 硬件/系统或抛出方给出的本次异常码，处理器据此识别异常。 */
+    DWORD ExceptionFlags;            /* 分派或展开阶段的标志，由实际异常/展开流程维护。 */
+    struct _EXCEPTION_RECORD *ExceptionRecord; /* 关联的异常记录链；借用，不转移记录存储所有权。 */
+    PVOID ExceptionAddress;          /* 本次异常发生位置；不等同于恢复 CONTEXT 中的 PC。 */
+    DWORD NumberParameters;         /* 本次有效参数个数，由异常生产者填写。 */
+    ULONG_PTR ExceptionInformation[EXCEPTION_MAXIMUM_PARAMETERS]; /* 15 项容量，仅前 NumberParameters 项有效，含义由异常码决定。 */
 } EXCEPTION_RECORD;
 
 typedef struct _EXCEPTION_POINTERS {
-    PEXCEPTION_RECORD ExceptionRecord;
-    PCONTEXT ContextRecord;
+    PEXCEPTION_RECORD ExceptionRecord; /* 借用本次异常事实，过滤器/处理器不因收到指针而取得存储。 */
+    PCONTEXT ContextRecord;            /* 借用本次架构现场；允许的现场修改由后续系统继续流程消费。 */
 } EXCEPTION_POINTERS;
 ```
 
@@ -327,9 +355,14 @@ K23 定位：`KiPageFault` RVA `0x42f100`，`0x42f479` 调用 `MmAccessFault`，
 #### 软件抛出有两条入口
 
 ```c
+/* 当前线程的软件抛出入口；arguments 借用 count 个参数，本次抛出复制为异常记录参数。
+ * 不交付资源所有权；异常搜索、处理器调用、继续或终止由实际系统流程完成。 */
 VOID WINAPI RaiseException(DWORD code, DWORD flags,
                           DWORD count, const ULONG_PTR *arguments);
+/* record 由调用方提供，实际入口取得本次现场并发起分派；不是错误值转换接口。 */
 VOID NTAPI RtlRaiseException(PEXCEPTION_RECORD record);
+/* record/context 借用至本次系统投递或控制转移；first_chance 选择投递机会。
+ * 成功的控制转移未必回到调用点，实际返回的 NTSTATUS 由原调用方消费。 */
 NTSTATUS NTAPI NtRaiseException(PEXCEPTION_RECORD record,
                                PCONTEXT context, BOOLEAN first_chance);
 ```
@@ -400,7 +433,11 @@ XSTATE 的空间与对齐由系统现场布局决定，不能只按 `sizeof(CONT
 /* 内部入口；不是供应用按普通 C ABI 调用的分派函数。 */
 /* KiUserExceptionDispatcher：由内核或 WoW64 准备架构对应的输入帧。 */
 
+/* 在本线程用户态分派链中借用记录与工作现场，搜索会调用应用处理器。
+ * 返回 TRUE 请求继续、FALSE 表示未处理；处理器发起真实展开时可不经此处返回。 */
 BOOLEAN NTAPI RtlDispatchException(PEXCEPTION_RECORD record, PCONTEXT context);
+/* 当前线程安装调用方提供的实际架构现场；test_alert 为系统 alert 参数。
+ * 不取得现场存储所有权；实际恢复转移控制，实际返回失败由调用方消费。 */
 NTSTATUS NTAPI NtContinue(PCONTEXT context, BOOLEAN test_alert);
 ```
 
@@ -419,9 +456,14 @@ N23-64 `KiUserExceptionDispatcher` RVA `0xa4e70`：`0xa4e99` 分派，`0xa4ea7` 
 #### 进程级向量链
 
 ```c
+/* 由本线程的异常/继续分派链同步调用，information 仅借用本次记录和现场。
+ * 返回值由所属向量链消费；回调登记不取得 EXCEPTION_POINTERS 存储所有权。 */
 LONG CALLBACK vectored_handler(PEXCEPTION_POINTERS information);
+/* 登记进程级回调，first 决定插入位置；返回系统登记句柄，失败为 NULL。
+ * 句柄与应用处理器代码的有效期由登记方维护，系统调用回调时沿实际线程执行。 */
 PVOID WINAPI AddVectoredExceptionHandler(ULONG first,
                                         PVECTORED_EXCEPTION_HANDLER handler);
+/* 同上登记资源约束，作用于继续处理链；不是所有控制转移的共同完成回调。 */
 PVOID WINAPI AddVectoredContinueHandler(ULONG first,
                                        PVECTORED_EXCEPTION_HANDLER handler);
 ```
@@ -468,10 +510,13 @@ N23-32 的共同 VCH 调用为 RVA `0x6d3fe`，随后同样以保存的 `bl` 返
 
 ```c
 typedef struct _EXCEPTION_REGISTRATION_RECORD {
-    struct _EXCEPTION_REGISTRATION_RECORD *Next;
-    PEXCEPTION_ROUTINE Handler;
+    struct _EXCEPTION_REGISTRATION_RECORD *Next; /* 真实 x86 栈帧建立的前一注册节点，系统搜索时沿链借用。 */
+    PEXCEPTION_ROUTINE Handler;                 /* 本帧语言处理器入口；代码与节点由真实帧及其模块维持有效。 */
 } EXCEPTION_REGISTRATION_RECORD;
 
+/* 系统在搜索/展开当前帧时同步调用；参数均借用本次分派现场。
+ * establisher_frame 标识该候选帧，dispatcher_context 按实际架构解释；
+ * 返回 EXCEPTION_DISPOSITION 交系统消费，真实展开可直接转移控制。 */
 EXCEPTION_DISPOSITION NTAPI language_handler(
     PEXCEPTION_RECORD record, PVOID establisher_frame,
     PCONTEXT context, PVOID dispatcher_context);
@@ -503,24 +548,24 @@ flowchart TD
 ```c
 /* x64 PE 函数表条目；三个地址均为相对映像基址的 RVA。 */
 typedef struct _RUNTIME_FUNCTION {
-    DWORD BeginAddress;
-    DWORD EndAddress;
-    DWORD UnwindData;
+    DWORD BeginAddress; /* 编译/登记方给出的代码范围起点 RVA，系统查找函数时读取。 */
+    DWORD EndAddress;   /* 代码范围的排他末尾 RVA，与 BeginAddress 一同限定所属函数。 */
+    DWORD UnwindData;   /* 系统据此定位展开元数据；随所属映像或动态函数表保持有效。 */
 } RUNTIME_FUNCTION;
 
 /* x64 Windows SDK 的分派数据；分派器写，当前语言处理器读取和更新。 */
 typedef struct _DISPATCHER_CONTEXT {
-    DWORD64 ControlPc;
-    DWORD64 ImageBase;
-    PRUNTIME_FUNCTION FunctionEntry;
-    DWORD64 EstablisherFrame;
-    DWORD64 TargetIp;
+    DWORD64 ControlPc;                /* 本次正在搜索/展开的位置，语言处理器据此选择作用域。 */
+    DWORD64 ImageBase;                /* 当前函数所属映像基址，用于解释函数表与 handler 数据中的 RVA。 */
+    PRUNTIME_FUNCTION FunctionEntry;  /* 借用当前函数表条目，不转移函数表资源。 */
+    DWORD64 EstablisherFrame;         /* 当前候选函数帧的固定栈区域基址，供语言处理器定位帧数据。 */
+    DWORD64 TargetIp;                 /* 本次展开的目标位置，按分派/展开阶段的实际用途消费。 */
     PCONTEXT ContextRecord;           /* 当前搜索或展开使用的工作现场 */
-    PEXCEPTION_ROUTINE LanguageHandler;
-    PVOID HandlerData;
-    PUNWIND_HISTORY_TABLE HistoryTable;
-    DWORD ScopeIndex;
-    DWORD Fill0;
+    PEXCEPTION_ROUTINE LanguageHandler; /* 本次由展开信息取得的语言处理器，系统同步调用。 */
+    PVOID HandlerData;                /* 借用语言处理器的私有元数据，具体布局由该处理器解释。 */
+    PUNWIND_HISTORY_TABLE HistoryTable; /* 借用本次查找/展开使用的历史表，不构成新的模块索引所有者。 */
+    DWORD ScopeIndex;                 /* 本次作用域搜索/展开位置，由对应系统与语言处理器流程维护。 */
+    DWORD Fill0;                      /* 系统布局中的填充字段，无独立业务状态。 */
 } DISPATCHER_CONTEXT;
 ```
 
@@ -561,12 +606,12 @@ MSVC x64 的 `__C_specific_handler` 解释 scope 表：
 ```c
 /* SCOPE_TABLE_AMD64 的记录形状；ScopeRecord 的项数由 Count 指定。 */
 typedef struct _SCOPE_TABLE_AMD64 {
-    DWORD Count;
+    DWORD Count;                      /* 编译器给出的有效 ScopeRecord 项数，语言处理器读取。 */
     struct {
-        DWORD BeginAddress;
-        DWORD EndAddress;
-        DWORD HandlerAddress;
-        DWORD JumpTarget;
+        DWORD BeginAddress;           /* 本作用域起点 RVA，用于匹配当前 ControlPc。 */
+        DWORD EndAddress;             /* 本作用域排他末尾 RVA。 */
+        DWORD HandlerAddress;         /* filter/finally 的地址编码；1 为正文所述直接选择处理块的特殊值。 */
+        DWORD JumpTarget;             /* 处理块目标 RVA；0 表示终结处理项，展开时执行相应 finally。 */
     } ScopeRecord[1];
 } SCOPE_TABLE_AMD64;
 ```
@@ -580,8 +625,13 @@ typedef struct _SCOPE_TABLE_AMD64 {
 ### 真实展开与清理
 
 ```c
+/* 在当前线程发起真实展开；target_frame/target_ip 指定目标帧与续行，
+ * record 为关联异常，return_value 交目标返回值现场消费；不接手记录存储。
+ * 展开会调用语言处理器和终结处理，成功控制转移不按普通函数返回理解。 */
 VOID NTAPI RtlUnwind(PVOID target_frame, PVOID target_ip,
                     PEXCEPTION_RECORD record, PVOID return_value);
+/* 同上展开用途，context/history 为本次系统展开借用的工作存储，
+ * 不代表调用方另行拥有 Windows 在途帧或可以跳过系统清理。 */
 VOID NTAPI RtlUnwindEx(PVOID target_frame, PVOID target_ip,
                       PEXCEPTION_RECORD record, PVOID return_value,
                       PCONTEXT context, PUNWIND_HISTORY_TABLE history);
@@ -685,8 +735,11 @@ N23-32 的 `RtlInitializeExceptionChain` 建立线程根注册链，`___RtlUserT
 ### 应用顶层过滤器与系统默认处理
 
 ```c
+/* 设置进程顶层过滤器并返回此前入口；不提供可靠的全局异常收尾或展开完成通知。 */
 LPTOP_LEVEL_EXCEPTION_FILTER WINAPI SetUnhandledExceptionFilter(
     LPTOP_LEVEL_EXCEPTION_FILTER filter);
+/* 借用当前分派调用提供的异常事实与现场，返回本次过滤结果供调用方消费。
+ * 可触发系统默认处理；到达时机及调试器分支按正文的平台依据解释。 */
 LONG WINAPI UnhandledExceptionFilter(PEXCEPTION_POINTERS information);
 ```
 

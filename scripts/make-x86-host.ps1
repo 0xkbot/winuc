@@ -1,6 +1,6 @@
 ﻿# 生成 WoW64 x86 承载宿主：在 32 位 Python 目录内复制 python.exe 为 python-host.exe，
 # 并清除 PE 可选头 DllCharacteristics 的 IMAGE_DLLCHARACTERISTICS_NX_COMPAT（0x0100）。
-# 依据见 docs/design/exception.md#平台约束。用法：scripts\make-x86-host.ps1 -PythonDir <32 位 Python 目录>
+# 依据见 docs/design/runtime/exception.md#平台约束。用法：scripts\make-x86-host.ps1 -PythonDir <32 位 Python 目录>
 param([Parameter(Mandatory = $true)][string]$PythonDir)
 $ErrorActionPreference = 'Stop'
 

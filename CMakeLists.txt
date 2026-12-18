@@ -39,7 +39,7 @@ set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
 add_link_options(/INCREMENTAL:NO)
 add_subdirectory(src/third_party/unicorn)
 # 后端直接编入 Unicorn：动态库 unicorn 与静态库 unicorn_static 都含 uc.c，二者同样加入后端。
-# 日志签名表（docs/design/trace.md#签名生成器）：构建期以所选 LLVM 的 libclang 按目标位数生成，不入库。
+# 日志签名表（docs/design/trace/signature.md#签名生成器）：构建期以所选 LLVM 的 libclang 按目标位数生成，不入库。
 # 生成规则所在目录与使用它的 Unicorn 目标不同：经 sigdb_generate 目标排序，并在 Unicorn 目录标记为生成文件。
 file(GLOB UC_WIN_SIGDB_GROUPS CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb/*.c
@@ -208,7 +208,7 @@ target_include_directories(ucwin_backend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
 foreach(uc_target unicorn unicorn_static)
   target_sources(${uc_target} PRIVATE ${UC_WIN_RUNTIME_SOURCES})
   target_include_directories(${uc_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  # COM / DXGI 主动初始化及 GUID；oleaut32 在 WMI 创建后使用（docs/handlers.md#专项方法绑定）。
+  # COM / DXGI 主动初始化及 GUID；oleaut32 在 WMI 创建后使用（docs/handlers/hardware/hardware.md#专项方法绑定）。
   # UI 的窗口确认消息使用 user32；comctl32 原入口由实际导出绑定借用。
   target_link_libraries(${uc_target} PRIVATE ucwin_backend ntdll synchronization wbemuuid dxgi dxguid uuid ole32 oleaut32 advapi32 user32)
   add_dependencies(${uc_target} sigdb_generate)

@@ -1,0 +1,97 @@
+/* Actual-width GUEST accesses. Auxiliary contexts never become Uc CPU state. */
+#include "backend/runtime/runtime_int.h"
+
+#if !defined(_WIN64)
+#define PROBE_WIDTHS(X) X(1) X(2) X(4) X(8)
+#define DECLARE_VALUE(n) \
+    extern const uint8_t context_native_probe_read_##n[], context_native_probe_write_##n[];
+PROBE_WIDTHS(DECLARE_VALUE)
+#undef DECLARE_VALUE
+#define DECLARE_CAS(n) \
+    extern const uint8_t context_native_probe_cas_##n[], context_native_probe_cas_##n##_insn[];
+PROBE_WIDTHS(DECLARE_CAS)
+DECLARE_CAS(16)
+#undef DECLARE_CAS
+extern const uint8_t context_native_probe_touch_read[], context_native_probe_touch_write[];
+
+static const uint8_t *native_value_instruction(unsigned size, bool write)
+{
+    switch (size) {
+#define SELECT_VALUE(n) case n: return write ? context_native_probe_write_##n : context_native_probe_read_##n;
+    PROBE_WIDTHS(SELECT_VALUE)
+#undef SELECT_VALUE
+    }
+    __builtin_unreachable(); /* TCG loads/stores are 1,2,4,8 bytes. */
+}
+
+static bool native_value_access(uint64_t address, unsigned size, bool write,
+    uint64_t *value, runtime_memory_exception_t *exception)
+{
+    runtime_execution_t *execution = runtime_current_execution;
+    const uint8_t *instruction = native_value_instruction(size, write);
+    native_probe_t probe = {.instruction = (uintptr_t)instruction,
+        .entry = (uintptr_t)instruction, .address = address, .r8 = write ? *value : 0};
+    uc_win_x86_probe_cpu(execution->uc, &probe.cpu);
+    context_native_enter_probe(execution, &probe);
+    if (probe.exception.code != 0) {
+        *exception = probe.exception;
+        return false;
+    }
+    if (!write)
+        *value = probe.result[0];
+    return true;
+}
+
+bool context_native_permission_probe(const runtime_probe_cpu_t *source, uint64_t address,
+    bool write, runtime_memory_exception_t *out)
+{
+    runtime_execution_t *execution = runtime_current_execution;
+    uint64_t instruction = (uintptr_t)(write ? context_native_probe_touch_write : context_native_probe_touch_read);
+    native_probe_t probe = {.instruction = instruction, .entry = instruction,
+        .address = address, .cpu = *source};
+    context_native_enter_probe(execution, &probe);
+    if (probe.exception.code != 0) {
+        *out = probe.exception;
+        return false;
+    }
+    return true;
+}
+
+bool context_native_atomic_probe(const runtime_probe_cpu_t *source, uint64_t address, unsigned size,
+    const runtime_atomic_value_t *compare, const runtime_atomic_value_t *value,
+    runtime_atomic_value_t *observed, runtime_memory_fault_t *fault)
+{
+    const uint8_t *entry = NULL, *instruction = NULL;
+    switch (size) {
+#define SELECT_CAS(n) case n: entry = context_native_probe_cas_##n; instruction = context_native_probe_cas_##n##_insn; break;
+    PROBE_WIDTHS(SELECT_CAS)
+    SELECT_CAS(16)
+#undef SELECT_CAS
+    }
+    native_probe_t probe = {.instruction = (uintptr_t)instruction, .entry = (uintptr_t)entry,
+        .address = address, .cpu = *source, .r8 = compare->lo, .r9 = compare->hi,
+        .r10 = value->lo, .r11 = value->hi};
+    context_native_enter_probe(runtime_current_execution, &probe);
+    if (probe.exception.code != 0) {
+        fault->exception = probe.exception;
+        runtime_memory_fault_classify(fault, RUNTIME_ACCESS_WRITE, address, true);
+        return false;
+    }
+    observed->lo = probe.result[0];
+    observed->hi = size == 16 ? probe.result[1] : 0;
+    return true;
+}
+
+bool runtime_probe_read(uint64_t address, unsigned size, uint64_t *value,
+    runtime_memory_exception_t *exception)
+{
+    return native_value_access(address, size, false, value, exception);
+}
+
+bool runtime_probe_write(uint64_t address, unsigned size, uint64_t value,
+    runtime_memory_exception_t *exception)
+{
+    return native_value_access(address, size, true, &value, exception);
+}
+
+#endif

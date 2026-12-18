@@ -1,5 +1,5 @@
 diff --git a/bindings/python/unicorn/unicorn_const.py b/bindings/python/unicorn/unicorn_const.py
-index 82476d20a8a5acd1112f4101f4b0e316944fdef3..ae25f897854a2e922c45a3ccb06821edc78f666c 100644
+index 82476d2..ae25f89 100644
 --- a/bindings/python/unicorn/unicorn_const.py
 +++ b/bindings/python/unicorn/unicorn_const.py
 @@ -145,5 +145,7 @@ UC_CTL_TLB_FLUSH = 11
@@ -11,7 +11,7 @@ index 82476d20a8a5acd1112f4101f4b0e316944fdef3..ae25f897854a2e922c45a3ccb06821ed
  UC_CTL_CONTEXT_CPU = 1
  UC_CTL_CONTEXT_MEMORY = 2
 diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
-index 6f50eab8a023eab0ac30bf186d4ba1d8b51b411b..d9aff6a4409190a1a4582042950cf4c0a0988d1d 100644
+index 6f50eab..207b53b 100644
 --- a/bindings/python/unicorn/unicorn_py3/unicorn.py
 +++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
 @@ -7,6 +7,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Generic, Iterable, Iterat
@@ -161,9 +161,19 @@ index 6f50eab8a023eab0ac30bf186d4ba1d8b51b411b..d9aff6a4409190a1a4582042950cf4c0
  
          Raises:
 diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 0be8bcf..6422e8b 100644
 --- a/include/uc_priv.h
 +++ b/include/uc_priv.h
-@@ -269,8 +269,26 @@
+@@ -147,7 +147,7 @@ typedef void (*uc_tcg_flush_tlb)(struct uc_struct *uc);
+ 
+ // Invalidate the TB at given address
+ typedef void (*uc_invalidate_tb_t)(struct uc_struct *uc, uint64_t start,
+-                                   size_t len);
++                                   uint64_t len);
+ 
+ // Request generating TB at given address
+ typedef uc_err (*uc_gen_tb_t)(struct uc_struct *uc, uint64_t pc, uc_tb *out_tb);
+@@ -269,8 +269,27 @@ static inline bool _hook_exists_bounded(struct list_item *cur, uint64_t addr)
  typedef struct TargetPageBits TargetPageBits;
  typedef struct TCGContext TCGContext;
  
@@ -174,7 +184,8 @@ diff --git a/include/uc_priv.h b/include/uc_priv.h
 +
 +/* 集成补丁：后端（src/backend）直接使用的 Unicorn 内部函数。 */
 +uc_err uc_win_x86_context_restore(struct uc_struct *uc, uc_context *context);
-+void uc_win_x86_attach(struct uc_struct *uc, uint64_t teb); /* runtime平台初态、段与CPL3；teb保留调用ABI */
++uc_err uc_destroy(struct uc_struct *uc); /* Internal resource-only destruction. */
++void uc_win_x86_attach(struct uc_struct *uc); /* runtime平台初态、段与CPL3 */
 +struct runtime_cpu_state;
 +/* 接管实例 CPU 状态整体读写：通用寄存器、PC、EFLAGS、x87/SSE（FXSAVE 映像）与 YMM 上半部（env 的 CONTEXT 导出/导入） */
 +void uc_win_x86_cpuid(struct uc_struct *uc, unsigned leaf, unsigned sub, unsigned regs[4]);
@@ -190,7 +201,7 @@ diff --git a/include/uc_priv.h b/include/uc_priv.h
      uc_mode mode;
      uc_err errnum; // qemu/cpu-exec.c
      AddressSpace address_space_memory;
-@@ -430,6 +448,12 @@
+@@ -430,6 +449,12 @@ struct uc_struct {
      bool skip_sync_pc_on_exit;
  };
  
@@ -203,19 +214,18 @@ diff --git a/include/uc_priv.h b/include/uc_priv.h
  // Metadata stub for the variable-size cpu context used with uc_context_*()
  struct uc_context {
      size_t context_size;  // size of the real internal context structure
-@@ -573,5 +597,10 @@
+@@ -573,5 +598,9 @@ void trace_end(uc_tracer *tracer, trace_loc loc, const char *fmt, ...);
  #define UC_TRACE_END(loc, fmt, ...)
  #endif
  
-+/* Internal execution core. The caller owns the final public pause boundary;
-+ * runtime execution alone updates analysis_pause, pre-execution errors retain it. */
++/* Internal execution core, including the original setup and timer-thread join. */
 +uc_err uc_emu_start_internal(uc_engine *uc, uint64_t begin, uint64_t until,
-+                           uint64_t timeout, size_t count, bool *analysis_pause);
++                           uint64_t timeout, size_t count);
 +
  #endif
  /* vim: set ts=4 noet:  */
 diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
-index b4ffc6bc75ff865f04fa8cfc12b6743404599ecf..60f01dee89c36f3e0f26fb657de9afb400cd4f9a 100644
+index b4ffc6b..60f01de 100644
 --- a/include/unicorn/unicorn.h
 +++ b/include/unicorn/unicorn.h
 @@ -605,6 +605,12 @@ typedef enum uc_control_type {
@@ -248,7 +258,7 @@ index b4ffc6bc75ff865f04fa8cfc12b6743404599ecf..60f01dee89c36f3e0f26fb657de9afb4
  }
  #endif
 diff --git a/qemu/accel/tcg/atomic_template.h b/qemu/accel/tcg/atomic_template.h
-index 1b70aa4673d04a0e5ba434f3079df192543a059c..0981c14ed0924586d745ee2d26f8677aaae95d5a 100644
+index 1b70aa4..0981c14 100644
 --- a/qemu/accel/tcg/atomic_template.h
 +++ b/qemu/accel/tcg/atomic_template.h
 @@ -57,6 +57,23 @@
@@ -517,30 +527,16 @@ index 1b70aa4673d04a0e5ba434f3079df192543a059c..0981c14ed0924586d745ee2d26f8677a
  #undef ABI_TYPE
  #undef DATA_TYPE
 diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
-index 77168f35a7bba4aac1cdb6681a6c77501cec5b1a..712b420ca299080ef32e59748a7b83008a7a8c39 100644
+index 77168f3..87e586c 100644
 --- a/qemu/accel/tcg/cpu-exec.c
 +++ b/qemu/accel/tcg/cpu-exec.c
-@@ -27,7 +27,67 @@
+@@ -27,7 +27,54 @@
  #include "exec/tb-hash.h"
  #include "exec/tb-lookup.h"
  #include "sysemu/cpus.h"
 +#include "translate-all.h"
  #include "uc_priv.h"
 +#include "backend/runtime/runtime.h"
-+
-+/* Compare only this TB's decoded bytes and actual execution eligibility. */
-+bool win_tb_stale(CPUState *cpu, TranslationBlock *tb)
-+{
-+    struct uc_struct *uc = cpu->uc;
-+    if (tb_cflags(tb) & CF_INVALID) {
-+        return true;
-+    }
-+    if (!runtime_code_matches(tb->pc, tb->win_source, tb->size)) {
-+        tb_invalidate_phys_range(uc, tb->pc, tb->pc + tb->size);
-+        return true;
-+    }
-+    return false;
-+}
 +
 +unsigned uc_win_tb_flush_count(uc_engine *uc)
 +{
@@ -552,13 +548,14 @@ index 77168f35a7bba4aac1cdb6681a6c77501cec5b1a..712b420ca299080ef32e59748a7b8300
 +void uc_win_hook_return(uc_engine *uc, uintptr_t jit_return,
 +                        unsigned flush_count, bool counted)
 +{
-+    if (uc->stop_request || uc->win_exit || uc->invalid_error != UC_ERR_OK || uc->quit_request) {
++    runtime_cache_sync(uc);
++    if (uc->stop_request || uc->win_exit || uc->invalid_error != UC_ERR_OK) {
 +        return;
 +    }
 +    bool stale = flush_count != uc->tcg_ctx->tb_ctx.tb_flush_count;
 +    if (!stale) {
 +        TranslationBlock *tb = tcg_tb_lookup(uc->tcg_ctx, jit_return - GETPC_ADJ);
-+        stale = win_tb_stale(uc->cpu, tb);
++        stale = (tb_cflags(tb) & CF_INVALID) != 0;
 +    }
 +    if (stale) {
 +        /* The current instruction has not completed. BLOCK callbacks precede
@@ -578,7 +575,7 @@ index 77168f35a7bba4aac1cdb6681a6c77501cec5b1a..712b420ca299080ef32e59748a7b8300
 +    CPUX86State *env = cpu->env_ptr;
 +    runtime_exception_facts_t facts = {
 +        .pc = pc, .next_pc = next_pc, .vector = vector,
-+        .error_code = env->error_code, .software_interrupt = software,
++        .software_interrupt = software,
 +        .cause = (runtime_exception_cause_t)env->win_exception_cause,
 +        .simd_cause = env->win_simd_cause,
 +    };
@@ -588,7 +585,7 @@ index 77168f35a7bba4aac1cdb6681a6c77501cec5b1a..712b420ca299080ef32e59748a7b8300
  
  /* -icount align implementation. */
  
-@@ -112,7 +172,7 @@ static void cpu_exec_nocache(CPUState *cpu, int max_cycles,
+@@ -112,7 +159,7 @@ static void cpu_exec_nocache(CPUState *cpu, int max_cycles,
                               TranslationBlock *orig_tb, bool ignore_icount)
  {
      TranslationBlock *tb;
@@ -597,7 +594,7 @@ index 77168f35a7bba4aac1cdb6681a6c77501cec5b1a..712b420ca299080ef32e59748a7b8300
  
      if (ignore_icount) {
          cflags &= ~CF_USE_ICOUNT;
-@@ -354,6 +414,17 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+@@ -354,6 +401,17 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
                  break;
              }
          }
@@ -615,7 +612,7 @@ index 77168f35a7bba4aac1cdb6681a6c77501cec5b1a..712b420ca299080ef32e59748a7b8300
          if (!catched) {
              uc->invalid_error = UC_ERR_INSN_INVALID;
              // we want to stop emulation
-@@ -380,10 +451,16 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+@@ -380,10 +438,16 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
      } else {
  #if defined(TARGET_X86_64)
          CPUArchState *env = cpu->env_ptr;
@@ -632,7 +629,7 @@ index 77168f35a7bba4aac1cdb6681a6c77501cec5b1a..712b420ca299080ef32e59748a7b8300
  #endif
  #if defined(TARGET_MIPS) || defined(TARGET_MIPS64)
          // Unicorn: Imported from https://github.com/unicorn-engine/unicorn/pull/1098
-@@ -412,6 +489,17 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+@@ -412,6 +476,17 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
              JIT_CALLBACK_GUARD(((uc_cb_hookintr_t)hook->callback)(uc, cpu->exception_index, hook->user_data));
              catched = true;
          }
@@ -650,7 +647,7 @@ index 77168f35a7bba4aac1cdb6681a6c77501cec5b1a..712b420ca299080ef32e59748a7b8300
          // Unicorn: If un-catched interrupt, stop executions.
          if (!catched) {
              // printf("AAAAAAAAAAAA\n"); qq
-@@ -605,11 +693,32 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
+@@ -605,11 +680,32 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
                 have CF_INVALID set, -1 is a convenient invalid value that
                 does not require tcg headers for cpu_common_reset.  */
              if (cflags == -1) {
@@ -685,7 +682,7 @@ index 77168f35a7bba4aac1cdb6681a6c77501cec5b1a..712b420ca299080ef32e59748a7b8300
              if (unlikely(cpu->exit_request)) {
                  continue;
 diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
-index 3d0bebd33ef98a7dbab6ce5c21d9996ced1c83ed..979c44275cfeccee6fb933ebdee4ff4fbad99e21 100644
+index 3d0bebd..979c442 100644
 --- a/qemu/accel/tcg/cputlb.c
 +++ b/qemu/accel/tcg/cputlb.c
 @@ -36,6 +36,7 @@
@@ -732,7 +729,7 @@ index 3d0bebd33ef98a7dbab6ce5c21d9996ced1c83ed..979c44275cfeccee6fb933ebdee4ff4f
      paddr_page = paddr & TARGET_PAGE_MASK;
  
 +    if (uc->win) {
-+        /* 接管实例：guest 地址即真实地址，按 Windows 页状态与 region 建直接项（docs/design/memory.md#真实地址访存模型）。 */
++        /* 接管实例：guest 地址即真实地址，按 Windows 页状态与 region 建直接项（docs/runtime.md#真实地址访存模型）。 */
 +        bool redirect = false;
 +        prot = runtime_tlb_page(vaddr_page, &redirect);
 +        bool code_page = uc_win_page_has_code(uc, vaddr_page);
@@ -1336,14 +1333,14 @@ index 3d0bebd33ef98a7dbab6ce5c21d9996ced1c83ed..979c44275cfeccee6fb933ebdee4ff4f
  #include "atomic_template.h"
  #endif
 diff --git a/qemu/accel/tcg/tcg-runtime.c b/qemu/accel/tcg/tcg-runtime.c
-index 777287abb9570f29d229f8559c4fde81e26590e2..da4fe412281956a2f028b36dda8f6df9411c69ab 100644
+index 777287a..1f8bd79 100644
 --- a/qemu/accel/tcg/tcg-runtime.c
 +++ b/qemu/accel/tcg/tcg-runtime.c
-@@ -32,6 +32,28 @@
+@@ -32,6 +32,27 @@
  
  #include <uc_priv.h>
  
-+/* Direct links enter here too; stopping must precede any code observation. */
++/* Direct links retain the current execution limits and asynchronous exit. */
 +void HELPER(win_tb_entry)(void *opaque, void *block)
 +{
 +    uc_engine *uc = opaque;
@@ -1358,8 +1355,7 @@ index 777287abb9570f29d229f8559c4fde81e26590e2..da4fe412281956a2f028b36dda8f6df9
 +    }
 +    if (cpu_loop_exit_requested(cpu) ||
 +        (uc->count_hook && uc->emu_count &&
-+         tb->icount > uc->emu_count - uc->emu_counter) ||
-+        win_tb_stale(cpu, tb)) {
++         tb->icount > uc->emu_count - uc->emu_counter)) {
 +        cc->set_pc(cpu, tb->pc);
 +        cpu_loop_exit(cpu);
 +    }
@@ -1368,7 +1364,7 @@ index 777287abb9570f29d229f8559c4fde81e26590e2..da4fe412281956a2f028b36dda8f6df9
  /* 32-bit helpers */
  
  int32_t HELPER(div_i32)(int32_t arg1, int32_t arg2)
-@@ -153,7 +175,7 @@ void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+@@ -153,7 +174,7 @@ void *HELPER(lookup_tb_ptr)(CPUArchState *env)
      uint32_t flags;
      struct uc_struct *uc = (struct uc_struct *)cpu->uc;
  
@@ -1377,7 +1373,7 @@ index 777287abb9570f29d229f8559c4fde81e26590e2..da4fe412281956a2f028b36dda8f6df9
      if (tb == NULL) {
          return uc->tcg_ctx->code_gen_epilogue;
      }
-@@ -185,4 +207,4 @@ void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
+@@ -185,4 +206,4 @@ void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
              cpu_loop_exit_restore(uc->cpu, GETPC());
          }
      }
@@ -1385,7 +1381,7 @@ index 777287abb9570f29d229f8559c4fde81e26590e2..da4fe412281956a2f028b36dda8f6df9
 \ No newline at end of file
 +}
 diff --git a/qemu/accel/tcg/tcg-runtime.h b/qemu/accel/tcg/tcg-runtime.h
-index 8ba10e1835612ac73f1b9d0602e4f00e1cff7659..4f57966d2750d45a1d769f34947beb90fb6bde30 100644
+index 8ba10e1..4f57966 100644
 --- a/qemu/accel/tcg/tcg-runtime.h
 +++ b/qemu/accel/tcg/tcg-runtime.h
 @@ -28,51 +28,51 @@ DEF_HELPER_FLAGS_1(lookup_tb_ptr, TCG_CALL_NO_WG_SE, ptr, env)
@@ -1470,10 +1466,10 @@ index 8ba10e1835612ac73f1b9d0602e4f00e1cff7659..4f57966d2750d45a1d769f34947beb90
 +DEF_HELPER_2(check_exit_request, void, ptr, i32)
 +DEF_HELPER_2(win_tb_entry, void, ptr, ptr)
 diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
-index ee1ea595ff890b60d8a7c1ea950ff13e481b5848..05fd92bd2b2396a9170312d35324eca1250a1710 100644
+index 0214d6b..3562f6a 100644
 --- a/qemu/accel/tcg/translate-all.c
 +++ b/qemu/accel/tcg/translate-all.c
-@@ -29,6 +29,7 @@
+@@ -29,12 +29,14 @@
  
  #include "exec/cputlb.h"
  #include "exec/tb-hash.h"
@@ -1481,7 +1477,14 @@ index ee1ea595ff890b60d8a7c1ea950ff13e481b5848..05fd92bd2b2396a9170312d35324eca1
  #include "translate-all.h"
  #include "qemu/bitmap.h"
  #include "qemu/timer.h"
-@@ -142,7 +143,9 @@ struct page_collection {
+ #include "sysemu/cpus.h"
+ #include "sysemu/tcg.h"
+ #include "uc_priv.h"
++#include "backend/runtime/runtime.h"
+ 
+ static bool tb_exec_is_locked(struct uc_struct*);
+ static void tb_exec_change(struct uc_struct*, bool locked);
+@@ -142,7 +144,9 @@ struct page_collection {
  
  /* In system mode we want L1_MAP to be based on ram offsets,
     while in user mode we want it to be based on virtual addresses.  */
@@ -1492,25 +1495,46 @@ index ee1ea595ff890b60d8a7c1ea950ff13e481b5848..05fd92bd2b2396a9170312d35324eca1
  # define L1_MAP_ADDR_SPACE_BITS  HOST_LONG_BITS
  #else
  # define L1_MAP_ADDR_SPACE_BITS  TARGET_PHYS_ADDR_SPACE_BITS
-@@ -864,7 +867,7 @@ static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
+@@ -864,7 +868,7 @@ static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
  }
  #elif defined(_WIN32)
  /* Windows 后端：代码缓冲区整体提交，不注册按需提交的 VEH。我方 VEH 只认领已确认的我方异常
 - * （docs/design/runtime.md#nx-交接），且 VEH 内不分配运行资源；按需提交会在任意线程的异常分派中提交内存。 */
-+ * （docs/design/runtime.md#nx-交接），且 VEH 内不分配运行资源；按需提交会在任意线程的异常分派中提交内存。 */
++ * （docs/runtime.md#nx-交接），且 VEH 内不分配运行资源；按需提交会在任意线程的异常分派中提交内存。 */
  static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
  {
      TCGContext *tcg_ctx = uc->tcg_ctx;
-@@ -1031,7 +1034,7 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
+@@ -987,10 +991,15 @@ static void uc_tb_flush(struct uc_struct *uc) {
+     tb_exec_lock(uc);
+ }
+ 
+-static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start_addr, size_t len) 
++static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start_addr, uint64_t len) 
+ {
+     tb_page_addr_t start, end;
+ 
++    if (uc->win) {
++        tb_invalidate_phys_range(uc, start_addr, start_addr + len);
++        return;
++    }
++
+     uc->nested_level++;
+     if (sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0) != 0) {
+         // We a get cpu fault in get_page_addr_code, ignore it.
+@@ -1030,8 +1039,11 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
+     uint32_t hash;
      uint32_t cflags = cpu->cflags_next_tb;
  
++    if (uc->win) {
++        runtime_cache_sync(uc);
++    }
      if (cflags == -1) {
 -        cflags = curr_cflags();
 +        cflags = curr_cflags(cpu->uc->win != NULL);
      }
  
      cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
-@@ -1053,17 +1056,18 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
+@@ -1053,17 +1065,15 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
                     (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cflags))) {
  
          tb = tb_htable_lookup(cpu, pc, cs_base, flags, cflags);
@@ -1525,9 +1549,6 @@ index ee1ea595ff890b60d8a7c1ea950ff13e481b5848..05fd92bd2b2396a9170312d35324eca1
 -        }
      }
  
-+    if (tb != NULL && uc->win && win_tb_stale(cpu, tb)) {
-+        tb = NULL;
-+    }
 +    if (tb == NULL) {
 +        mmap_lock();
 +        tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
@@ -1538,7 +1559,7 @@ index ee1ea595ff890b60d8a7c1ea950ff13e481b5848..05fd92bd2b2396a9170312d35324eca1
      // If we still couldn't generate a TB, it must be out of memory.
      if (tb == NULL) {
          return UC_ERR_NOMEM;
-@@ -1460,6 +1464,12 @@ static void build_page_bitmap(struct uc_struct *uc, PageDesc *p)
+@@ -1460,6 +1470,12 @@ static void build_page_bitmap(struct uc_struct *uc, PageDesc *p)
      }
  }
  
@@ -1551,43 +1572,7 @@ index ee1ea595ff890b60d8a7c1ea950ff13e481b5848..05fd92bd2b2396a9170312d35324eca1
  /* add the tb in the target page and protect it if necessary
   *
   * Called with mmap_lock held for user-mode emulation.
-@@ -1577,6 +1587,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
-     target_ulong virt_page2;
-     tcg_insn_unit *gen_code_buf;
-     int gen_code_size, search_size, max_insns;
-+    uint8_t win_source[TARGET_PAGE_SIZE + 16];
- 
-     assert_memory_lock();
- #ifdef HAVE_PTHREAD_JIT_PROTECT
-@@ -1629,7 +1640,10 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
- 
-     tcg_ctx->cpu = env_cpu(env);
-     UC_TRACE_START(UC_TRACE_TB_TRANS);
-+    tb->win_source = cpu->uc->win ? win_source : NULL;
-+    tcg_ctx->win_translation_tb = cpu->uc->win ? tb : NULL;
-     gen_intermediate_code(cpu, tb, max_insns);
-+    tcg_ctx->win_translation_tb = NULL;
-     UC_TRACE_END(UC_TRACE_TB_TRANS, "[uc] translate tb 0x%" PRIx64 ": ", tb->pc);
-     tcg_ctx->cpu = NULL;
- 
-@@ -1689,6 +1703,16 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
-         ROUND_UP((uintptr_t)gen_code_buf + gen_code_size + search_size,
-                  CODE_GEN_ALIGN);
- 
-+    if (cpu->uc->win) {
-+        uint8_t *copy = tcg_ctx->code_gen_ptr;
-+        if (copy + tb->size > (uint8_t *)tcg_ctx->code_gen_highwater) {
-+            goto buffer_overflow;
-+        }
-+        memcpy(copy, win_source, tb->size);
-+        tb->win_source = copy;
-+        tcg_ctx->code_gen_ptr = (void *)ROUND_UP((uintptr_t)copy + tb->size, CODE_GEN_ALIGN);
-+    }
-+
-     /* init jump list */
-     tb->jmp_list_head = (uintptr_t)NULL;
-     tb->jmp_list_next[0] = (uintptr_t)NULL;
-@@ -1819,7 +1843,12 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
+@@ -1819,7 +1835,12 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
      if (current_tb_modified) {
          page_collection_unlock(pages);
          /* Force execution of one insn next time.  */
@@ -1601,7 +1586,37 @@ index ee1ea595ff890b60d8a7c1ea950ff13e481b5848..05fd92bd2b2396a9170312d35324eca1
          mmap_unlock();
          cpu_loop_exit_noexc(cpu);
      }
-@@ -1997,7 +2026,7 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
+@@ -1868,17 +1889,20 @@ void tb_invalidate_phys_range(struct uc_struct *uc, ram_addr_t start, ram_addr_t
+     assert_memory_lock();
+ 
+     pages = page_collection_lock(uc, start, end);
+-    for (next = (start & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE;
+-         //start < end; Unicorn: Fix possible wrap around
+-         (intptr_t)(end - start) > 0;
+-         start = next, next += TARGET_PAGE_SIZE) {
++    next = (start & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE;
++    while (uc->win ? start < end : (intptr_t)(end - start) > 0) {
+         PageDesc *pd = page_find(uc, start >> TARGET_PAGE_BITS);
+-        tb_page_addr_t bound = MIN(next, end);
+-
+-        if (pd == NULL) {
+-            continue;
++        /* Advance by the covered part of this page. The last guest page has
++         * no representable following page; its actual bound is still end. */
++        tb_page_addr_t bound = uc->win
++            ? start + MIN(end - start, TARGET_PAGE_SIZE - (start & ~TARGET_PAGE_MASK))
++            : MIN(next, end);
++
++        if (pd != NULL) {
++            tb_invalidate_phys_page_range__locked(uc, pages, pd, start, bound, 0);
+         }
+-        tb_invalidate_phys_page_range__locked(uc, pages, pd, start, bound, 0);
++        start = uc->win ? bound : next;
++        next += TARGET_PAGE_SIZE;
+     }
+     page_collection_unlock(pages);
+ }
+@@ -1997,7 +2021,7 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
  #endif
  
      /* Generate a new TB executing the I/O insn.  */
@@ -1611,7 +1626,7 @@ index ee1ea595ff890b60d8a7c1ea950ff13e481b5848..05fd92bd2b2396a9170312d35324eca1
      if (tb_cflags(tb) & CF_NOCACHE) {
          if (tb->orig_tb) {
 diff --git a/qemu/accel/tcg/translator.c b/qemu/accel/tcg/translator.c
-index 72f21c410cbda3a19f1bc932c50f445eabafc328..7f4d1041cf6bb4d90111f4ae62c0fee0e822e370 100644
+index 72f21c4..7f4d104 100644
 --- a/qemu/accel/tcg/translator.c
 +++ b/qemu/accel/tcg/translator.c
 @@ -55,6 +55,13 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
@@ -1629,7 +1644,7 @@ index 72f21c410cbda3a19f1bc932c50f445eabafc328..7f4d1041cf6bb4d90111f4ae62c0fee0
      /* Unicorn: early check to see if the address of this block is
       * the "run until" address. */
 diff --git a/qemu/fpu/softfloat.c b/qemu/fpu/softfloat.c
-index 0e7938dc1c1cdf62a80030d420dc1fba49341073..f7a8e6df286c6585b2effdf3b3224112c1163da2 100644
+index 0e7938d..f7a8e6d 100644
 --- a/qemu/fpu/softfloat.c
 +++ b/qemu/fpu/softfloat.c
 @@ -684,6 +684,9 @@ static FloatParts sf_canonicalize(FloatParts part, const FloatFmt *parm,
@@ -1667,7 +1682,7 @@ index 0e7938dc1c1cdf62a80030d420dc1fba49341073..f7a8e6df286c6585b2effdf3b3224112
          }
      }
 diff --git a/qemu/include/exec/cpu-common.h b/qemu/include/exec/cpu-common.h
-index 28ba0e0e220f586ab7fece446cba034125c10632..b31e86f4feee08fa4f6966e9ec366652ee63827d 100644
+index 28ba0e0..b31e86f 100644
 --- a/qemu/include/exec/cpu-common.h
 +++ b/qemu/include/exec/cpu-common.h
 @@ -25,9 +25,18 @@ enum device_endian {
@@ -1690,7 +1705,7 @@ index 28ba0e0e220f586ab7fece446cba034125c10632..b31e86f4feee08fa4f6966e9ec366652
  /* memory API */
  
 diff --git a/qemu/include/exec/cpu_ldst.h b/qemu/include/exec/cpu_ldst.h
-index 3f504bd2b7342c15964d2abdf52d8657e37f744c..2cffec2524c1c6a1a69f404f4e2edda9d2651ca1 100644
+index 3f504bd..2cffec2 100644
 --- a/qemu/include/exec/cpu_ldst.h
 +++ b/qemu/include/exec/cpu_ldst.h
 @@ -54,6 +54,12 @@
@@ -1707,18 +1722,10 @@ index 3f504bd2b7342c15964d2abdf52d8657e37f744c..2cffec2524c1c6a1a69f404f4e2edda9
  typedef target_ulong abi_ptr;
  #define TARGET_ABI_FMT_ptr TARGET_ABI_FMT_lx
 diff --git a/qemu/include/exec/exec-all.h b/qemu/include/exec/exec-all.h
-index 68c656787fca1c454439fa9a2736e65ac9446aaa..d0654f1081d7afcc63f895474b68ebbb6dee2018 100644
+index 68c6567..29e190b 100644
 --- a/qemu/include/exec/exec-all.h
 +++ b/qemu/include/exec/exec-all.h
-@@ -300,6 +300,7 @@ struct tb_tc {
- };
- 
- struct TranslationBlock {
-+    uint8_t *win_source; /* Exact decoded bytes, owned by this TB's JIT allocation. */
-     target_ulong pc;   /* simulated PC corresponding to this block (EIP + CS base) */
-     target_ulong cs_base; /* CS base for this block */
-     uint32_t flags; /* flags defining in which context the code was generated */
-@@ -375,14 +376,15 @@ static inline uint32_t tb_cflags(const TranslationBlock *tb)
+@@ -375,14 +375,15 @@ static inline uint32_t tb_cflags(const TranslationBlock *tb)
  }
  
  /* current cflags for hashing/comparison */
@@ -1736,37 +1743,8 @@ index 68c656787fca1c454439fa9a2736e65ac9446aaa..d0654f1081d7afcc63f895474b68ebbb
  void tb_phys_invalidate(TCGContext *tcg_ctx, TranslationBlock *tb, tb_page_addr_t page_addr);
  TranslationBlock *tb_htable_lookup(CPUState *cpu, target_ulong pc,
                                     target_ulong cs_base, uint32_t flags,
-diff --git a/qemu/include/exec/tb-lookup.h b/qemu/include/exec/tb-lookup.h
-index 685217dce70425d519cdd1079501e3cf88bb1301..9085f5f29064323cfc146b072eb6efeae8155174 100644
---- a/qemu/include/exec/tb-lookup.h
-+++ b/qemu/include/exec/tb-lookup.h
-@@ -16,6 +16,9 @@
- #include "exec/exec-all.h"
- #include "exec/tb-hash.h"
- 
-+/* 接管实例：块已失效，或覆盖页的内容/执行资格变化时失效并返回 true。 */
-+bool win_tb_stale(CPUState *cpu, TranslationBlock *tb);
-+
- /* Might cause an exception, so have a longjmp destination ready */
- static inline TranslationBlock *
- tb_lookup__cpu_state(CPUState *cpu, target_ulong *pc, target_ulong *cs_base,
-diff --git a/qemu/include/exec/translator.h b/qemu/include/exec/translator.h
-index a86cd75977adc3b5295a5d3180f4b0c66be873ae..466cd705fbe7d437c99af08e68cc233d8862946c 100644
---- a/qemu/include/exec/translator.h
-+++ b/qemu/include/exec/translator.h
-@@ -159,6 +159,10 @@ void translator_loop_temp_check(DisasContextBase *db);
-     fullname ## _swap(TCGContext *tcg_ctx, CPUArchState *env, abi_ptr pc, bool do_swap)      \
-     {                                                                   \
-         type ret = load_fn(env, pc);                                    \
-+        if (tcg_ctx->win_translation_tb) {                              \
-+            TranslationBlock *tb = tcg_ctx->win_translation_tb;          \
-+            memcpy(tb->win_source + (pc - tb->pc), &ret, sizeof(ret));   \
-+        }                                                               \
-         if (do_swap) {                                                  \
-             ret = swap_fn(ret);                                         \
-         }                                                               \
 diff --git a/qemu/include/fpu/softfloat-types.h b/qemu/include/fpu/softfloat-types.h
-index 565dced55926f753f7c17e4b76d36c9838b6c552..851c3eaa2fcd8e1a8f52ba5cad93c37355084b08 100644
+index 565dced..851c3ea 100644
 --- a/qemu/include/fpu/softfloat-types.h
 +++ b/qemu/include/fpu/softfloat-types.h
 @@ -174,6 +174,8 @@ typedef struct float_status {
@@ -1779,7 +1757,7 @@ index 565dced55926f753f7c17e4b76d36c9838b6c552..851c3eaa2fcd8e1a8f52ba5cad93c373
      /* not always used -- see snan_bit_is_one() in softfloat-specialize.h */
      flag snan_bit_is_one;
 diff --git a/qemu/include/sysemu/os-win32.h b/qemu/include/sysemu/os-win32.h
-index d77d0fbaea9f00e7a394e12cb4ee82036d764c96..3fb1d2663feaa9aaf263384c427ba7b0f06c0d18 100644
+index d77d0fb..3fb1d26 100644
 --- a/qemu/include/sysemu/os-win32.h
 +++ b/qemu/include/sysemu/os-win32.h
 @@ -31,33 +31,42 @@
@@ -1843,7 +1821,7 @@ index d77d0fbaea9f00e7a394e12cb4ee82036d764c96..3fb1d2663feaa9aaf263384c427ba7b0
  int getpagesize(void);
  
 diff --git a/qemu/include/tcg/tcg-op.h b/qemu/include/tcg/tcg-op.h
-index 93026d1d51d4b3617345d9aa78f207f0a78973a0..208218c0670607b5dd8bef3aa14c82a0789e109f 100644
+index 93026d1..208218c 100644
 --- a/qemu/include/tcg/tcg-op.h
 +++ b/qemu/include/tcg/tcg-op.h
 @@ -47,7 +47,7 @@ static inline void gen_uc_tracecode(TCGContext *tcg_ctx, int32_t size, int32_t t
@@ -1856,18 +1834,10 @@ index 93026d1d51d4b3617345d9aa78f207f0a78973a0..208218c0670607b5dd8bef3aa14c82a0
          
          while (cur) {
 diff --git a/qemu/include/tcg/tcg.h b/qemu/include/tcg/tcg.h
-index bbeb4b9afddd6945866e4e971f5bdeceba34ca11..e0ad27adaa782e58240f1e17efb308be5f3b7c21 100644
+index bbeb4b9..daba512 100644
 --- a/qemu/include/tcg/tcg.h
 +++ b/qemu/include/tcg/tcg.h
-@@ -613,6 +613,7 @@ struct tcg_region_state {
- };
- 
- struct TCGContext {
-+    void *win_translation_tb; /* Borrowed TB while translation records fetched bytes. */
-     uint8_t *pool_cur, *pool_end;
-     TCGPool *pool_first, *pool_current, *pool_first_large;
-     int nb_labels;
-@@ -1488,7 +1489,7 @@ TYPE helper_atomic_ ## NAME ## SUFFIX ## _mmu         \
+@@ -1488,7 +1488,7 @@ TYPE helper_atomic_ ## NAME ## SUFFIX ## _mmu         \
      (CPUArchState *env, target_ulong addr, TYPE val,  \
       TCGMemOpIdx oi, uintptr_t retaddr);
  
@@ -1877,7 +1847,7 @@ index bbeb4b9afddd6945866e4e971f5bdeceba34ca11..e0ad27adaa782e58240f1e17efb308be
      GEN_ATOMIC_HELPER(NAME, uint32_t, b)     \
      GEN_ATOMIC_HELPER(NAME, uint32_t, w_le)  \
 diff --git a/qemu/softmmu/cpus.c b/qemu/softmmu/cpus.c
-index afb8bbedffd51fa7f8841c4f99cfeebb538aeb43..500b27860dd2d8e97b4c4230f22d59bdb8f98381 100644
+index afb8bbe..500b278 100644
 --- a/qemu/softmmu/cpus.c
 +++ b/qemu/softmmu/cpus.c
 @@ -30,6 +30,7 @@
@@ -1950,7 +1920,7 @@ index afb8bbedffd51fa7f8841c4f99cfeebb538aeb43..500b27860dd2d8e97b4c4230f22d59bd
      cpu_resume(cpu);
      /* static void qemu_tcg_cpu_loop(struct uc_struct *uc) */
 diff --git a/qemu/target/i386/cpu.h b/qemu/target/i386/cpu.h
-index 10d93b89ac81089615287bca3c75eb29c5a48081..25d46fbc433397cbee812ecd0f5735f0e64fc290 100644
+index 10d93b8..25d46fb 100644
 --- a/qemu/target/i386/cpu.h
 +++ b/qemu/target/i386/cpu.h
 @@ -998,6 +998,7 @@ typedef uint64_t FeatureWordArray[FEATURE_WORDS];
@@ -1981,7 +1951,7 @@ index 10d93b89ac81089615287bca3c75eb29c5a48081..25d46fbc433397cbee812ecd0f5735f0
                                     int error_code, int next_eip_addend);
  
 diff --git a/qemu/target/i386/excp_helper.c b/qemu/target/i386/excp_helper.c
-index d820b180bc08782e37e41667fc4ed6a99395d6c3..4760f2b8be1793edacc8b5d8dc7d812de500114d 100644
+index d820b18..59670be 100644
 --- a/qemu/target/i386/excp_helper.c
 +++ b/qemu/target/i386/excp_helper.c
 @@ -19,6 +19,7 @@
@@ -2069,13 +2039,13 @@ index d820b180bc08782e37e41667fc4ed6a99395d6c3..4760f2b8be1793edacc8b5d8dc7d812d
                  env->error_code = 0;
                  cs->exception_index = EXCP0D_GPF;
 +                env->exception_is_int = 0;
-+                env->win_exception_cause = RUNTIME_EXCEPTION_MEMORY;
++                env->win_exception_cause = RUNTIME_EXCEPTION_ARCHITECTURAL;
 +                env->win_simd_cause = 0;
                  return 1;
              }
  
 diff --git a/qemu/target/i386/fpu_helper.c b/qemu/target/i386/fpu_helper.c
-index b3f537000f5cab6f7591b6c01acf07d831a8c23b..c61f02a8240928064fa4219c81421995d480f261 100644
+index b3f5370..c61f02a 100644
 --- a/qemu/target/i386/fpu_helper.c
 +++ b/qemu/target/i386/fpu_helper.c
 @@ -20,6 +20,7 @@
@@ -2447,7 +2417,7 @@ index b3f537000f5cab6f7591b6c01acf07d831a8c23b..c61f02a8240928064fa4219c81421995
  #include "ops_sse.h"
  
 diff --git a/qemu/target/i386/helper.h b/qemu/target/i386/helper.h
-index 399cc0df99c84f7678582a8a53b78035d082688c..33e323c51d503d92610a0ce315b28cec76133d77 100644
+index 399cc0d..33e323c 100644
 --- a/qemu/target/i386/helper.h
 +++ b/qemu/target/i386/helper.h
 @@ -67,6 +67,7 @@ DEF_HELPER_1(debug, void, env)
@@ -2475,7 +2445,7 @@ index 399cc0df99c84f7678582a8a53b78035d082688c..33e323c51d503d92610a0ce315b28cec
  DEF_HELPER_2(fbld_ST0, void, env, tl)
  DEF_HELPER_2(fbst_ST0, void, env, tl)
 diff --git a/qemu/target/i386/int_helper.c b/qemu/target/i386/int_helper.c
-index 5dea08ab9b23072ecb4ef4312ba10b7ce0d68238..3ffadc8e92e52051c397a8ffc724b6a5f09e5ff0 100644
+index 5dea08a..3ffadc8 100644
 --- a/qemu/target/i386/int_helper.c
 +++ b/qemu/target/i386/int_helper.c
 @@ -19,6 +19,7 @@
@@ -2574,7 +2544,7 @@ index 5dea08ab9b23072ecb4ef4312ba10b7ce0d68238..3ffadc8e92e52051c397a8ffc724b6a5
      env->regs[R_EAX] = r0;
      env->regs[R_EDX] = r1;
 diff --git a/qemu/target/i386/mem_helper.c b/qemu/target/i386/mem_helper.c
-index 3917ee1bd992dd73514f16b778c5d80adcd88e09..150e3e45cfe569ebfc53d552099a505e17ffc475 100644
+index 3917ee1..f11f9f4 100644
 --- a/qemu/target/i386/mem_helper.c
 +++ b/qemu/target/i386/mem_helper.c
 @@ -19,6 +19,7 @@
@@ -2614,23 +2584,21 @@ index 3917ee1bd992dd73514f16b778c5d80adcd88e09..150e3e45cfe569ebfc53d552099a505e
      uint64_t oldv, cmpv, newv;
      int eflags;
  
-@@ -94,7 +108,8 @@ void helper_cmpxchg16b_unlocked(CPUX86State *env, target_ulong a0)
+@@ -94,7 +108,7 @@ void helper_cmpxchg16b_unlocked(CPUX86State *env, target_ulong a0)
      bool success;
  
      if ((a0 & 0xf) != 0) {
 -        raise_exception_ra(env, EXCP0D_GPF, GETPC());
-+        raise_exception_err_ra_cause(env, EXCP0D_GPF, 0, GETPC(),
-+            RUNTIME_EXCEPTION_MEMORY, 0);
++        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
      }
      eflags = cpu_cc_compute_all(env, CC_OP);
  
-@@ -128,18 +143,30 @@ void helper_cmpxchg16b(CPUX86State *env, target_ulong a0)
+@@ -128,18 +142,29 @@ void helper_cmpxchg16b(CPUX86State *env, target_ulong a0)
      uintptr_t ra = GETPC();
  
      if ((a0 & 0xf) != 0) {
 -        raise_exception_ra(env, EXCP0D_GPF, ra);
-+        raise_exception_err_ra_cause(env, EXCP0D_GPF, 0, ra,
-+            RUNTIME_EXCEPTION_MEMORY, 0);
++        raise_exception_err_ra(env, EXCP0D_GPF, 0, ra);
      } else {
 -#if HAVE_CMPXCHG128 == 1
 +#if HAVE_CMPXCHG128 == 1 || defined(CONFIG_WIN32)
@@ -2662,10 +2630,10 @@ index 3917ee1bd992dd73514f16b778c5d80adcd88e09..150e3e45cfe569ebfc53d552099a505e
          if (int128_eq(oldv, cmpv)) {
              eflags |= CC_Z;
 diff --git a/qemu/target/i386/misc_helper.c b/qemu/target/i386/misc_helper.c
-index ccc12c8192e834912f882fad80788dae29b0ede8..0771cb97ccaa9625dc64f47357e7a8145639b3aa 100644
+index ccc12c8..9b28f07 100644
 --- a/qemu/target/i386/misc_helper.c
 +++ b/qemu/target/i386/misc_helper.c
-@@ -25,8 +25,18 @@
+@@ -25,8 +25,17 @@
  #include "exec/ioport.h"
  
  #include "uc_priv.h"
@@ -2676,20 +2644,19 @@ index ccc12c8192e834912f882fad80788dae29b0ede8..0771cb97ccaa9625dc64f47357e7a814
 +void helper_win_sse_align(CPUX86State *env, target_ulong address)
 +{
 +    if (address & 15) {
-+        raise_exception_err_ra_cause(env, EXCP0D_GPF, 0, GETPC(),
-+            RUNTIME_EXCEPTION_MEMORY, 0);
++        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
 +    }
 +}
 +
  void helper_outb(CPUX86State *env, uint32_t port, uint32_t data)
  {
  // #ifdef UNICORN_ARCH_POSTFIX
-@@ -139,6 +149,15 @@ void helper_cpuid(CPUX86State *env)
+@@ -139,6 +148,15 @@ void helper_cpuid(CPUX86State *env)
      if (!skip_cpuid) {
          cpu_x86_cpuid(env, (uint32_t)env->regs[R_EAX], (uint32_t)env->regs[R_ECX],
                      &eax, &ebx, &ecx, &edx);
 +        if (uc->win) {
-+            /* 接管实例：以当前型号的模拟值为输入合成（docs/handlers.md#cpuid）。 */
++            /* 接管实例：以当前型号的模拟值为输入合成（docs/handlers/hardware.md#cpuid）。 */
 +            unsigned regs[4] = {eax, ebx, ecx, edx};
 +            hardware_cpuid((uint32_t)env->regs[R_EAX], (uint32_t)env->regs[R_ECX], regs);
 +            eax = regs[0];
@@ -2700,7 +2667,7 @@ index ccc12c8192e834912f882fad80788dae29b0ede8..0771cb97ccaa9625dc64f47357e7a814
          env->regs[R_EAX] = eax;
          env->regs[R_EBX] = ebx;
          env->regs[R_ECX] = ecx;
-@@ -220,7 +239,8 @@ void helper_rdtsc(CPUX86State *env)
+@@ -220,7 +238,8 @@ void helper_rdtsc(CPUX86State *env)
      bool synced = false;
  
      if ((env->cr[4] & CR4_TSD_MASK) && ((env->hflags & HF_CPL_MASK) != 0)) {
@@ -2710,7 +2677,7 @@ index ccc12c8192e834912f882fad80788dae29b0ede8..0771cb97ccaa9625dc64f47357e7a814
      }
      cpu_svm_check_intercept_param(env, SVM_EXIT_RDTSC, 0, GETPC());
  
-@@ -249,7 +269,7 @@ void helper_rdtsc(CPUX86State *env)
+@@ -249,7 +268,7 @@ void helper_rdtsc(CPUX86State *env)
      }
  
      if (!skip_rdtsc) {
@@ -2719,7 +2686,7 @@ index ccc12c8192e834912f882fad80788dae29b0ede8..0771cb97ccaa9625dc64f47357e7a814
          env->regs[R_EAX] = (uint32_t)(val);
          env->regs[R_EDX] = (uint32_t)(val >> 32);
      }
-@@ -264,7 +284,8 @@ void helper_rdtscp(CPUX86State *env)
+@@ -264,7 +283,8 @@ void helper_rdtscp(CPUX86State *env)
      bool synced = false;
  
      if ((env->cr[4] & CR4_TSD_MASK) && ((env->hflags & HF_CPL_MASK) != 0)) {
@@ -2729,7 +2696,7 @@ index ccc12c8192e834912f882fad80788dae29b0ede8..0771cb97ccaa9625dc64f47357e7a814
      }
      cpu_svm_check_intercept_param(env, SVM_EXIT_RDTSC, 0, GETPC());
  
-@@ -293,7 +314,7 @@ void helper_rdtscp(CPUX86State *env)
+@@ -293,7 +313,7 @@ void helper_rdtscp(CPUX86State *env)
      }
  
      if (!skip_rdtscp) {
@@ -2738,7 +2705,7 @@ index ccc12c8192e834912f882fad80788dae29b0ede8..0771cb97ccaa9625dc64f47357e7a814
          env->regs[R_EAX] = (uint32_t)(val);
          env->regs[R_EDX] = (uint32_t)(val >> 32);
  
-@@ -304,7 +325,8 @@ void helper_rdtscp(CPUX86State *env)
+@@ -304,7 +324,8 @@ void helper_rdtscp(CPUX86State *env)
  void helper_rdpmc(CPUX86State *env)
  {
      if ((env->cr[4] & CR4_PCE_MASK) && ((env->hflags & HF_CPL_MASK) != 0)) {
@@ -2749,7 +2716,7 @@ index ccc12c8192e834912f882fad80788dae29b0ede8..0771cb97ccaa9625dc64f47357e7a814
      cpu_svm_check_intercept_param(env, SVM_EXIT_RDPMC, 0, GETPC());
  
 diff --git a/qemu/target/i386/ops_sse.h b/qemu/target/i386/ops_sse.h
-index ec1ec745d093914c92983befcde1ca3c609f6b69..974a923ee9d1fed7edc3184f5db8a584303cc263 100644
+index ec1ec74..974a923 100644
 --- a/qemu/target/i386/ops_sse.h
 +++ b/qemu/target/i386/ops_sse.h
 @@ -582,26 +582,34 @@ void glue(helper_pshufhw, SUFFIX)(Reg *d, Reg *s, int order)
@@ -3391,7 +3358,7 @@ index ec1ec745d093914c92983befcde1ca3c609f6b69..974a923ee9d1fed7edc3184f5db8a584
  
  void glue(helper_mpsadbw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
 diff --git a/qemu/target/i386/seg_helper.c b/qemu/target/i386/seg_helper.c
-index 97447fee38d16e1b2665dae9141416126fc09698..5c46d0cf1940aae14288f9e6d57351a6ba97e45a 100644
+index 97447fe..5c46d0c 100644
 --- a/qemu/target/i386/seg_helper.c
 +++ b/qemu/target/i386/seg_helper.c
 @@ -26,6 +26,7 @@
@@ -3423,7 +3390,7 @@ index 97447fee38d16e1b2665dae9141416126fc09698..5c46d0cf1940aae14288f9e6d57351a6
      }
  
 +    if (uc->win && !hooked) {
-+        /* 接管实例：无 hook 处理时内层执行完全退出，交 syscall 门路径（docs/design/syscall.md）；不返回。 */
++        /* 接管实例：无 hook 处理时内层执行完全退出，交 syscall 门路径（docs/syscall.md）；不返回。 */
 +        cpu_restore_state(uc->cpu, GETPC(), true);
 +        runtime_syscall_exit(uc, env->eip + next_eip_addend, RUNTIME_GATE_SYSCALL);
 +        uc->win_exit = true;
@@ -3455,7 +3422,7 @@ index 97447fee38d16e1b2665dae9141416126fc09698..5c46d0cf1940aae14288f9e6d57351a6
      }
  
 +    if (uc->win && !hooked) {
-+        /* 接管实例：无 hook 处理时内层执行完全退出，交 syscall 门路径（docs/design/syscall.md）；不返回。 */
++        /* 接管实例：无 hook 处理时内层执行完全退出，交 syscall 门路径（docs/syscall.md）；不返回。 */
 +        cpu_restore_state(uc->cpu, GETPC(), true);
 +        runtime_syscall_exit(uc, env->eip + next_eip_addend, RUNTIME_GATE_SYSENTER);
 +        uc->win_exit = true;
@@ -3477,7 +3444,7 @@ index 97447fee38d16e1b2665dae9141416126fc09698..5c46d0cf1940aae14288f9e6d57351a6
  }
  
 diff --git a/qemu/target/i386/translate.c b/qemu/target/i386/translate.c
-index 67b00d5268f1790b0a8325307fca1dc13f7ce508..1e8429ba3b76b658c334faa5c187da2e2beba951 100644
+index 4608201..1e8429b 100644
 --- a/qemu/target/i386/translate.c
 +++ b/qemu/target/i386/translate.c
 @@ -28,6 +28,7 @@
@@ -3501,7 +3468,7 @@ index 67b00d5268f1790b0a8325307fca1dc13f7ce508..1e8429ba3b76b658c334faa5c187da2e
  {
      // Unicorn: allow all I/O instructions
 -    return;
-+    /* 集成补丁：接管实例按 Windows 用户态恢复 I/O 权限检查（docs/design/exception.md#非访存故障）。CPL 3 且 IOPL 不足时
++    /* 集成补丁：接管实例按 Windows 用户态恢复 I/O 权限检查（docs/exception.md#非访存故障）。CPL 3 且 IOPL 不足时
 +     * helper_check_io 因 TR 非可用 32 位 TSS 按 GETPC 抛带权限原因的 #GP；检查先于 IN/OUT hook。 */
 +    if (s->uc->win == NULL) {
 +        return;
@@ -3728,7 +3695,7 @@ index 67b00d5268f1790b0a8325307fca1dc13f7ce508..1e8429ba3b76b658c334faa5c187da2e
  /* Unicorn: CODE hook 的指令长度在译码结束后回填，替换 gen_uc_tracecode 的占位 0xF1F1F1F1。
 - * 正常返回、超长 #GP（sigsetjmp）、illegal_op 与 unknown_op 各返回路径都回填实际已译码长度。
 + * 正常返回路径回填（原行为）；超长 #GP（sigsetjmp）、illegal_op 与 unknown_op 路径原版不回填，
-+ * 只对接管实例（uc->win 非 NULL）回填，普通实例保持原行为（docs/design/translation.md#指令能力）。
++ * 只对接管实例（uc->win 非 NULL）回填，普通实例保持原行为（docs/runtime.md#emu）。
   * prev_op 为 gen_uc_tracecode 之前的最后一条 op，其后一条即带长度参数的 op；为 NULL 时取队首。 */
  static void patch_code_hook_size(DisasContext *s, TCGContext *tcg_ctx, bool insn_hook, TCGOp *prev_op,
                                   target_ulong pc_start)
@@ -3737,7 +3704,7 @@ index 67b00d5268f1790b0a8325307fca1dc13f7ce508..1e8429ba3b76b658c334faa5c187da2e
  /* Windows 后端：VEX 编码只保留 BMI1 / BMI2 的通用寄存器指令（0F38 F2/F3/F5/F6/F7 与 0F3A F0）。
   * QEMU 5.0.1 的 TCG 不实现 AVX：VEX.L=0 的 SSE 编码会忽略 vvvv 而静默算错，其余编码一律按非法指令处理，
 - * 与 AVX 未启用的处理器对 VEX 指令产生 #UD 一致（docs/design/translation.md#指令能力）。map 为解码得到的 0x1xx 前缀映射。 */
-+ * 与 AVX 未启用的处理器对 VEX 指令产生 #UD 一致（docs/design/translation.md#指令能力）。只对接管实例生效。map 为解码得到的 0x1xx 前缀映射。 */
++ * 与 AVX 未启用的处理器对 VEX 指令产生 #UD 一致（docs/runtime.md#emu）。只对接管实例生效。map 为解码得到的 0x1xx 前缀映射。 */
  static bool vex_is_bmi(int map, int opcode)
  {
      if (map == 0x138) {
@@ -4149,13 +4116,13 @@ index 67b00d5268f1790b0a8325307fca1dc13f7ce508..1e8429ba3b76b658c334faa5c187da2e
 +    } else if (dc->uc->win != NULL && dc->base.is_jmp == DISAS_NEXT &&
 +               (pc_next & TARGET_PAGE_MASK) != (dc->base.pc_first & TARGET_PAGE_MASK)) {
 +        /* 接管实例：下一条指令起于另一页时结束本块，使每页的取指归属与代码一致性在块入口判定
-+         * （docs/design/translation.md#代码一致性）。跨页的单条指令仍属本块。 */
++         * （docs/runtime.md#代码一致性）。跨页的单条指令仍属本块。 */
 +        dc->base.is_jmp = DISAS_TOO_MANY;
      }
  
      dc->base.pc_next = pc_next;
 diff --git a/qemu/target/i386/unicorn.c b/qemu/target/i386/unicorn.c
-index 1e79b948cb590ca683c8f5c2026585deb6dc1fd7..e8dfd6d817bc5cefd39eed23ce646c51911de334 100644
+index 1e79b94..92a0094 100644
 --- a/qemu/target/i386/unicorn.c
 +++ b/qemu/target/i386/unicorn.c
 @@ -8,6 +8,7 @@
@@ -4315,12 +4282,12 @@ index 1e79b948cb590ca683c8f5c2026585deb6dc1fd7..e8dfd6d817bc5cefd39eed23ce646c51
              break;
          case UC_X86_REG_LDTR:
              CHECK_REG_TYPE(uc_x86_mmr);
-@@ -2087,3 +2188,226 @@ void uc_init(struct uc_struct *uc)
+@@ -2087,3 +2188,225 @@ void uc_init(struct uc_struct *uc)
  }
  
  /* vim: set ts=4 sts=4 sw=4 et:  */
 +
-+/* 集成补丁：接管实例的段基址、CPL 与整体 CPU 状态（docs/design/context.md#wow64-cpu-与混合执行、docs/design/context.md#context-访问）。
++/* 集成补丁：接管实例的段基址、CPL 与整体 CPU 状态（docs/runtime.md 接管实例上的接口、docs/common.md CONTEXT 访问）。
 + * 当前模式由段缓存决定，完整映像用于WoW64的混合执行。 */
 +
 +void uc_win_x86_cpuid(struct uc_struct *uc, unsigned leaf, unsigned sub, unsigned regs[4])
@@ -4382,7 +4349,7 @@ index 1e79b948cb590ca683c8f5c2026585deb6dc1fd7..e8dfd6d817bc5cefd39eed23ce646c51
 +    return UC_ERR_OK;
 +}
 +
-+void uc_win_x86_attach(struct uc_struct *uc, uint64_t teb)
++void uc_win_x86_attach(struct uc_struct *uc)
 +{
 +    CPUX86State *env = &((X86CPU *)uc->cpu)->env;
 +    runtime_x86_platform_t platform = {0};
@@ -4423,7 +4390,6 @@ index 1e79b948cb590ca683c8f5c2026585deb6dc1fd7..e8dfd6d817bc5cefd39eed23ce646c51
 +    env->cr[0] |= CR0_NE_MASK;
 +    env->cr[4] |= CR4_OSXMMEXCPT_MASK | CR4_PAE_MASK;
 +    env->sse_status.x86_denormal_operand = true;
-+    (void)teb;
 +}
 +
 +void uc_win_x86_probe_cpu(struct uc_struct *uc, runtime_probe_cpu_t *out)
@@ -4543,7 +4509,7 @@ index 1e79b948cb590ca683c8f5c2026585deb6dc1fd7..e8dfd6d817bc5cefd39eed23ce646c51
 +    }
 +}
 diff --git a/qemu/tcg/tcg-op.c b/qemu/tcg/tcg-op.c
-index d0223ea2943a32124a7bd7330edc026505305d34..1e3ae14405963e40cca008f6c3c082679ceb147d 100644
+index d0223ea..1e3ae14 100644
 --- a/qemu/tcg/tcg-op.c
 +++ b/qemu/tcg/tcg-op.c
 @@ -3115,7 +3115,7 @@ typedef void (*gen_atomic_op_i32)(TCGContext *tcg_ctx, TCGv_i32, TCGv_env, TCGv,
@@ -4574,7 +4540,7 @@ index d0223ea2943a32124a7bd7330edc026505305d34..1e3ae14405963e40cca008f6c3c08267
  
          gen = table[memop & (MO_SIZE | MO_BSWAP)];
 diff --git a/qemu/util/qemu-thread-win32.c b/qemu/util/qemu-thread-win32.c
-index 3a85e6a4d35981ac287e00d32ab438d91377bccb..c078012983ac127959e9adf487907223ab6034f5 100644
+index 3a85e6a..829170b 100644
 --- a/qemu/util/qemu-thread-win32.c
 +++ b/qemu/util/qemu-thread-win32.c
 @@ -148,7 +148,9 @@ HANDLE qemu_thread_get_handle(QemuThread *thread)
@@ -4582,14 +4548,14 @@ index 3a85e6a4d35981ac287e00d32ab438d91377bccb..c078012983ac127959e9adf487907223
      assert(data->mode != QEMU_THREAD_DETACHED);
      EnterCriticalSection(&data->cs);
 -    if (!data->exited) {
-+    /* Managed stop enumerates the process only after the real timer thread ends.
++    /* Managed execution returns only after joining the real timer thread.
 +     * exited marks the routine result before _endthreadex finishes. */
 +    if (!data->exited || data->uc->win) {
          handle = OpenThread(SYNCHRONIZE | THREAD_SUSPEND_RESUME, FALSE,
                              thread->tid);
      } else {
 diff --git a/qemu/util/setjmp-wrapper-win32.asm b/qemu/util/setjmp-wrapper-win32.asm
-index 6e6b6ab9635ee5d6bd10d808ed54b177d57cdb1e..68ff651bc1364c87a5a90979f57f624865c367d0 100644
+index 6e6b6ab..68ff651 100644
 --- a/qemu/util/setjmp-wrapper-win32.asm
 +++ b/qemu/util/setjmp-wrapper-win32.asm
 @@ -1,26 +1,106 @@
@@ -4603,7 +4569,7 @@ index 6e6b6ab9635ee5d6bd10d808ed54b177d57cdb1e..68ff651bc1364c87a5a90979f57f6248
 +; process, fast-fails (FAST_FAIL_INVALID_SET_OF_CONTEXT) on Frame == 0
 +; (crt/src/vcruntime/jbcxrval.c). Frame != 0 makes it unwind through JIT frames
 +; that carry no unwind info, which fails as well.
-+; See the x64 jump buffer section of the Windows backend docs (docs/design/translation.md#x64-跳转缓冲区).
++; See the x64 jump buffer section of the Windows backend docs (docs/runtime.md).
 +;
 +; The buffer keeps the _JUMP_BUFFER layout (jmp_buf, 256 bytes) and the state
 +; restored by the CRT non-unwinding path; the Frame slot holds the shadow stack
@@ -4720,6 +4686,7 @@ index 6e6b6ab9635ee5d6bd10d808ed54b177d57cdb1e..68ff651bc1364c87a5a90979f57f6248
 \ No newline at end of file
 +END
 diff --git a/uc.c b/uc.c
+index 75b89a0..c8f29b2 100644
 --- a/uc.c
 +++ b/uc.c
 @@ -13,8 +13,12 @@
@@ -4735,7 +4702,7 @@ diff --git a/uc.c b/uc.c
  
  // target specific headers
  #include "qemu/target/m68k/unicorn.h"
-@@ -297,6 +301,10 @@
+@@ -297,6 +301,10 @@ static uc_err uc_init_engine(uc_engine *uc)
          uc->reg_reset(uc);
      }
  
@@ -4746,23 +4713,32 @@ diff --git a/uc.c b/uc.c
      uc->context_content = UC_CTL_CONTEXT_CPU;
  
      uc->unmapped_regions = g_array_new(false, false, sizeof(MemoryRegion *));
-@@ -498,6 +506,15 @@
+@@ -495,9 +503,24 @@ uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
+ 
+ UNICORN_EXPORT
+ uc_err uc_close(uc_engine *uc)
++{
++    if (uc->win) {
++        uc_err error = runtime_close(uc);
++        if (error != UC_ERR_OK)
++            return error;
++    }
++    return uc_destroy(uc);
++}
++
++/* Internal resource destruction; the caller has completed or abandoned execution. */
++uc_err uc_destroy(uc_engine *uc)
  {
      int i;
      MemoryRegion *mr;
-+
-+    // 接管实例：另释放 runtime_instance_t 与 guest 栈
 +    if (uc->win) {
-+        uc_err close_error = runtime_close(uc);
-+        if (close_error != UC_ERR_OK)
-+            return close_error;
 +        runtime_instance_free(uc->win);
 +        uc->win = NULL;
 +    }
  
      if (!uc->init_done) {
          free(uc);
-@@ -580,7 +597,7 @@
+@@ -580,7 +603,7 @@ uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
      UC_INIT(uc);
      reg_read_t reg_read = uc->reg_read;
      void *env = uc->cpu->env_ptr;
@@ -4771,7 +4747,7 @@ diff --git a/uc.c b/uc.c
      int i;
  
      for (i = 0; i < count; i++) {
-@@ -605,7 +622,7 @@
+@@ -605,7 +628,7 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
      UC_INIT(uc);
      reg_write_t reg_write = uc->reg_write;
      void *env = uc->cpu->env_ptr;
@@ -4780,7 +4756,7 @@ diff --git a/uc.c b/uc.c
      int setpc = 0;
      int i;
  
-@@ -622,6 +639,9 @@
+@@ -622,6 +645,9 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
      if (setpc) {
          // force to quit execution and flush TB
          uc->quit_request = true;
@@ -4790,7 +4766,7 @@ diff --git a/uc.c b/uc.c
          break_translation_loop(uc);
      }
  
-@@ -636,7 +656,7 @@
+@@ -636,7 +662,7 @@ uc_err uc_reg_read_batch2(uc_engine *uc, int const *regs, void *const *vals,
      UC_INIT(uc);
      reg_read_t reg_read = uc->reg_read;
      void *env = uc->cpu->env_ptr;
@@ -4799,7 +4775,7 @@ diff --git a/uc.c b/uc.c
      int i;
  
      for (i = 0; i < count; i++) {
-@@ -660,7 +680,7 @@
+@@ -660,7 +686,7 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
      UC_INIT(uc);
      reg_write_t reg_write = uc->reg_write;
      void *env = uc->cpu->env_ptr;
@@ -4808,7 +4784,7 @@ diff --git a/uc.c b/uc.c
      int setpc = 0;
      int i;
  
-@@ -676,6 +696,9 @@
+@@ -676,6 +702,9 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
      if (setpc) {
          // force to quit execution and flush TB
          uc->quit_request = true;
@@ -4818,7 +4794,7 @@ diff --git a/uc.c b/uc.c
          break_translation_loop(uc);
      }
  
-@@ -688,7 +711,7 @@
+@@ -688,7 +717,7 @@ uc_err uc_reg_read(uc_engine *uc, int regid, void *value)
  {
      UC_INIT(uc);
      size_t size = (size_t)-1;
@@ -4827,7 +4803,7 @@ diff --git a/uc.c b/uc.c
      restore_jit_state(uc);
      return err;
  }
-@@ -700,7 +723,7 @@
+@@ -700,7 +729,7 @@ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
      int setpc = 0;
      size_t size = (size_t)-1;
      uc_err err =
@@ -4836,7 +4812,7 @@ diff --git a/uc.c b/uc.c
      if (err) {
          restore_jit_state(uc);
          return err;
-@@ -720,7 +743,7 @@
+@@ -720,7 +749,7 @@ UNICORN_EXPORT
  uc_err uc_reg_read2(uc_engine *uc, int regid, void *value, size_t *size)
  {
      UC_INIT(uc);
@@ -4845,7 +4821,7 @@ diff --git a/uc.c b/uc.c
      restore_jit_state(uc);
      return err;
  }
-@@ -731,7 +754,7 @@
+@@ -731,7 +760,7 @@ uc_err uc_reg_write2(uc_engine *uc, int regid, const void *value, size_t *size)
      UC_INIT(uc);
      int setpc = 0;
      uc_err err =
@@ -4854,7 +4830,7 @@ diff --git a/uc.c b/uc.c
      if (err) {
          restore_jit_state(uc);
          return err;
-@@ -739,6 +762,9 @@
+@@ -739,6 +768,9 @@ uc_err uc_reg_write2(uc_engine *uc, int regid, const void *value, size_t *size)
      if (setpc) {
          // force to quit execution and flush TB
          uc->quit_request = true;
@@ -4864,7 +4840,7 @@ diff --git a/uc.c b/uc.c
          break_translation_loop(uc);
      }
  
-@@ -780,6 +806,11 @@
+@@ -780,6 +812,11 @@ static bool check_mem_area(uc_engine *uc, uint64_t address, size_t size)
  uc_err uc_vmem_translate(uc_engine *uc, uint64_t address, uc_prot prot,
                                uint64_t *paddress)
  {
@@ -4876,7 +4852,7 @@ diff --git a/uc.c b/uc.c
      UC_INIT(uc);
  
      if (!(UC_PROT_READ == prot || UC_PROT_WRITE == prot ||
-@@ -816,6 +847,9 @@
+@@ -816,6 +853,9 @@ UNICORN_EXPORT
  uc_err uc_vmem_read(uc_engine *uc, uint64_t address, uc_prot prot,
                             void *_bytes, size_t size)
  {
@@ -4886,7 +4862,7 @@ diff --git a/uc.c b/uc.c
      size_t count = 0, len;
      uint8_t *bytes = _bytes;
      uint64_t align;
-@@ -862,6 +896,9 @@
+@@ -862,6 +902,9 @@ UNICORN_EXPORT
  uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
                             void *_bytes, size_t size)
  {
@@ -4896,7 +4872,7 @@ diff --git a/uc.c b/uc.c
      size_t count = 0, len;
      uint8_t *bytes = _bytes;
      uint64_t align;
-@@ -912,6 +949,9 @@
+@@ -912,6 +955,9 @@ uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
  UNICORN_EXPORT
  uc_err uc_mem_read(uc_engine *uc, uint64_t address, void *_bytes, uint64_t size)
  {
@@ -4906,7 +4882,7 @@ diff --git a/uc.c b/uc.c
      uint64_t count = 0, len;
      uint8_t *bytes = _bytes;
  
-@@ -952,6 +992,9 @@
+@@ -952,6 +998,9 @@ UNICORN_EXPORT
  uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
                      uint64_t size)
  {
@@ -4916,26 +4892,20 @@ diff --git a/uc.c b/uc.c
      uint64_t count = 0, len;
      const uint8_t *bytes = _bytes;
  
-@@ -1076,6 +1119,18 @@
+@@ -1075,6 +1124,12 @@ static void clear_deleted_hooks(uc_engine *uc)
+ UNICORN_EXPORT
  uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
                      uint64_t timeout, size_t count)
- {
-+    bool analysis_pause = false;
-+    uc_err error = uc_emu_start_internal(uc, begin, until, timeout, count,
-+                                        &analysis_pause);
-+    if (analysis_pause) {
-+        runtime_threads_suspend(uc);
-+    }
-+    return error;
++{
++    return uc_emu_start_internal(uc, begin, until, timeout, count);
 +}
 +
 +uc_err uc_emu_start_internal(uc_engine *uc, uint64_t begin, uint64_t until,
-+                           uint64_t timeout, size_t count, bool *analysis_pause)
-+{
++                           uint64_t timeout, size_t count)
+ {
      uc_err err;
  
-     // reset the counter
-@@ -1110,6 +1165,10 @@
+@@ -1110,6 +1165,10 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
  #endif
  #ifdef UNICORN_HAS_X86
      case UC_ARCH_X86:
@@ -4946,28 +4916,20 @@ diff --git a/uc.c b/uc.c
          switch (uc->mode) {
          default:
              break;
-@@ -1221,11 +1280,19 @@
-         uc->exits[uc->nested_level - 1] = until;
-     }
- 
-+    if (uc->win) {
-+        runtime_threads_resume(uc->win);
-+    }
-+
-     if (timeout) {
+@@ -1225,7 +1284,11 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
          enable_emu_timer(uc, timeout * 1000); // microseconds -> nanoseconds
      }
  
 -    uc->vm_start(uc);
 +    if (uc->win) {
-+        *analysis_pause = runtime_execute(uc);
++        runtime_execute(uc);
 +    } else {
 +        uc->vm_start(uc);
 +    }
  
      uc->nested_level--;
  
-@@ -1351,7 +1418,7 @@
+@@ -1351,7 +1414,7 @@ static uc_err mem_map(uc_engine *uc, MemoryRegion *block)
  }
  
  static uc_err mem_map_check(uc_engine *uc, uint64_t address, uint64_t size,
@@ -4976,7 +4938,7 @@ diff --git a/uc.c b/uc.c
  {
      if (size == 0) {
          // invalid memory mapping
-@@ -1390,6 +1457,9 @@
+@@ -1390,6 +1453,9 @@ UNICORN_EXPORT
  uc_err uc_mem_map(uc_engine *uc, uint64_t address, uint64_t size,
                    uint32_t perms)
  {
@@ -4986,7 +4948,7 @@ diff --git a/uc.c b/uc.c
      uc_err res;
  
      UC_INIT(uc);
-@@ -1409,6 +1479,9 @@
+@@ -1409,6 +1475,9 @@ UNICORN_EXPORT
  uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
                        uint32_t perms, void *ptr)
  {
@@ -4996,7 +4958,7 @@ diff --git a/uc.c b/uc.c
      uc_err res;
  
      UC_INIT(uc);
-@@ -1434,6 +1507,9 @@
+@@ -1434,6 +1503,9 @@ uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
                     uc_cb_mmio_read_t read_cb, void *user_data_read,
                     uc_cb_mmio_write_t write_cb, void *user_data_write)
  {
@@ -5006,7 +4968,7 @@ diff --git a/uc.c b/uc.c
      uc_err res;
  
      UC_INIT(uc);
-@@ -1713,6 +1789,9 @@
+@@ -1713,6 +1785,9 @@ UNICORN_EXPORT
  uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
                        uint32_t perms)
  {
@@ -5016,7 +4978,7 @@ diff --git a/uc.c b/uc.c
      MemoryRegion *mr;
      uint64_t addr = address;
      uint64_t pc;
-@@ -1835,6 +1914,9 @@
+@@ -1835,6 +1910,9 @@ static uc_err uc_mem_unmap_snapshot(struct uc_struct *uc, uint64_t address,
  UNICORN_EXPORT
  uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
  {
@@ -5026,7 +4988,7 @@ diff --git a/uc.c b/uc.c
      MemoryRegion *mr;
      uint64_t addr;
      uint64_t count, len;
-@@ -2100,6 +2182,17 @@
+@@ -2100,6 +2178,17 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
                           int64_t address)
  {
      struct uc_struct *uc = handle;
@@ -5044,7 +5006,7 @@ diff --git a/uc.c b/uc.c
      struct list_item *cur;
      struct hook *hook;
      int hook_flags =
-@@ -2146,6 +2239,9 @@
+@@ -2146,8 +2235,19 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
          }
  
          if (HOOK_BOUND_CHECK(hook, (uint64_t)address)) {
@@ -5053,16 +5015,18 @@ diff --git a/uc.c b/uc.c
 +            }
              JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
                  uc, address, size, hook->user_data));
++            if (uc->win) {
++                /* A callback may replace this instruction. Consume its actual
++                 * cache mutation before another callback sees the old size. */
++                uc_win_hook_return(uc, jit_return, flush_count, counted);
++                if (uc->quit_request) {
++                    break;
++                }
++            }
          }
-@@ -2162,11 +2258,17 @@
-             break;
-         }
-     }
-+    if (uc->win) {
-+        uc_win_hook_return(uc, jit_return, flush_count, counted);
-+    }
- }
  
+         // the last callback may already asked to stop emulation
+@@ -2167,6 +2267,9 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
  UNICORN_EXPORT
  uc_err uc_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count)
  {
@@ -5072,7 +5036,7 @@ diff --git a/uc.c b/uc.c
      uint32_t i;
      uc_mem_region *r = NULL;
  
-@@ -2242,7 +2344,7 @@
+@@ -2242,7 +2345,7 @@ uc_err uc_context_alloc(uc_engine *uc, uc_context **context)
      if (*_context) {
          (*_context)->context_size = size - sizeof(uc_context);
          (*_context)->arch = uc->arch;
@@ -5081,7 +5045,7 @@ diff --git a/uc.c b/uc.c
          (*_context)->fv = NULL;
          restore_jit_state(uc);
          return UC_ERR_OK;
-@@ -2581,6 +2683,13 @@
+@@ -2581,6 +2684,13 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
      }
  
      if (uc->context_content & UC_CTL_CONTEXT_CPU) {
@@ -5095,7 +5059,7 @@ diff --git a/uc.c b/uc.c
          if (!uc->context_restore) {
              memcpy(uc->cpu->env_ptr, context->data, context->context_size);
              restore_jit_state(uc);
-@@ -2632,6 +2741,24 @@
+@@ -2632,6 +2742,24 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
      va_start(args, control);
  
      switch (type) {
@@ -5120,7 +5084,7 @@ diff --git a/uc.c b/uc.c
      case UC_CTL_UC_MODE: {
          if (rw == UC_CTL_IO_READ) {
              int *pmode = va_arg(args, int *);
-@@ -2911,6 +3038,11 @@
+@@ -2911,6 +3039,11 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
  
          if (rw == UC_CTL_IO_WRITE) {
              uc->tb_flush(uc);

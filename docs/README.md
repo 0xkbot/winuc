@@ -15,38 +15,51 @@ WinUc 用 Unicorn 仿真样本指令，在同一进程中复用真实 Windows/Wi
 
 ## 内部设计
 
-维护者先读架构的完整执行主线，再按所修改的职责进入相应主题。每篇设计文档在本地完整定义所属接口、状态、时序和失败边界；源码文件名用于定位实现。
+维护者先读 [AGENTS.md 的核心概念](../AGENTS.md#核心概念真实线程上下文与-abi)和[架构中的线程上下文基础](architecture.md#线程上下文基础)，再沿完整执行主线进入所属模块。模块主文档说明职责与协作，具体实现文档给出完整类型、接口、时序和失败边界，并标明声明头文件、实现源文件及实际消费者；文件私有类型也在所属文档中完整定义。
 
-| 主题 | 契约范围 |
+| 审计内容 | 所属主题中的表达要求 |
 |---|---|
-| [架构与状态所有权](design/architecture.md) | 项目边界、执行主线、ABI 分工、平台范围和状态所有者 |
-| [执行交接与线程资源](design/runtime.md) | C 控制接口、HOST/GUEST、NX、callback、停止继续、实例关闭与线程回收 |
-| [CPU 现场与 WoW64](design/context.md) | CPU 表示、CONTEXT/XSTATE、安装原语、原生 AMD64 帧及代码承载 |
-| [初始化、资源与失败处理](design/common.md) | 初始化顺序、私有资源、错误值、完整地址辅助访问与致命终止 |
-| [样本装载](design/loader.md) | PE/raw、基址请求、导入、主模块身份及真实 TLS 通知 |
-| [内存模型与访存](design/memory.md) | region 归属和逻辑 X、脚本内存、元数据发布、GUEST 探测及原子操作 |
-| [代码与翻译缓存](design/translation.md) | 代码变更、TB/TLB、指令能力与执行循环跳转 |
-| [异常交接](design/exception.md) | 仿真故障投递、栈增长、guard、断点单步及平台约束 |
-| [系统调用门](design/syscall.md) | 门种类、真实参数与返回适配、服务号表 |
-| [符号与绑定](design/api.md) | 导出解析、模块通知、符号索引与同原型 HOOK 绑定 |
-| [调用与返回记录](design/dispatch.md) | 调用准备、内存效果完成点、参数观察和待返回记录 |
-| [日志与签名](design/trace.md) | 输出生命周期、可见格式、ABI 取值和 SDK 签名生成 |
+| 调用与交接 | 优先函数控制流图、时序图，标明状态、交接、所有权及实际失败边界 |
+| 结构体、联合体、枚举 | 完整定义；内部、文件私有、临时和跨 ABI 对象均包含在内 |
+| 接口及汇编入口 | 真实原型与必要使用约束，不以概述代替 |
+| 源码归属 | 标明类型定义、接口声明、实现源文件及实际消费者；源码链接用于定位，完整契约仍在文档中定义 |
+
+类型、字段和接口的必要说明写在相应 C 定义或原型的代码注释中，不另列说明表。注释只补充声明看不出的语义；常量的生命周期、普通局部值的回收等显而易见的信息不写。导航、调用流程和场景行为仍用图表组织。
+
+文档按三个完整功能整体组织，职责及服务方向见[架构分层](architecture.md#功能整体与依赖层级)。各层同名文档说明职责与依赖，串联本层模块的功能链路、数据交付及结果消费，并提供实现索引；完整类型和接口在对应实现文档中定义；各实现文件按基本名对应文档，附属脚本随功能说明。
+
+| 层级 | 目标源码归属 | 层内导航 |
+|---|---|---|
+| L1 common（含 trace） | `src/backend/common/` | [common](modules/L1-common/common.md) |
+| L2 runtime（含内存、API 分发及全部 handler） | `src/backend/runtime/` | [runtime](modules/L2-runtime/runtime.md) |
+| L3 loader | `src/backend/loader/` | [loader](modules/L3-loader/loader.md) |
+
+层内按功能目录组织：[现场与交接](modules/L2-runtime/context/context.md)、[内存与缓存](modules/L2-runtime/memory/memory.md)、[API 分发](modules/L2-runtime/api/api.md)、[handler](modules/L2-runtime/handler/handler.md)。handler 总领各具体 API，多文件的[硬件画像](modules/L2-runtime/handler/hardware/hardware.md)和[WMI](modules/L2-runtime/handler/wbem/wbem.md)继续组织为功能目录；单文件主题直接保留。
+
+Python 使用契约归 [python.md](python.md)，不另立后端依赖层。
+
+维护边界以[唯一环境切换契约](modules/L2-runtime/execute.md#唯一环境切换契约)为准：每个真实线程只有一个 Uc，引用与配对的 HOST/GUEST 环境由 TLS 持有；其余动作在所属环境内部完成。沿函数流程从[架构函数总图](architecture.md#函数控制流交接图)进入各模块图；图描述设计接口、所属环境内的普通调用和真实完成边界。
 
 ## handler 契约
 
-所有策略集中在[内置 Windows API 策略](handlers.md)，下表定位同一文档的各章。handler 按真实原型在 Windows 调用帧中完成既定干预、日志及自有资源收尾。具体导出登记由[符号与绑定](design/api.md#内置登记)集中列出，公共调用时序由[调用与返回记录](design/dispatch.md#同原型-hook-完成一次调用)定义。
+共同边界在[handler 整体](modules/L2-runtime/handler/handler.md)，完整契约按策略主题组织，单篇直接放在同层目录中，多篇才保留主题目录。handler 按真实原型在 Windows 调用帧中完成既定干预、日志及自有资源收尾。具体导出登记由[内置导出登记](modules/L2-runtime/handler/api_exports.md#内置登记)集中列出，公共调用时序由[调用与返回记录](modules/L2-runtime/api/call.md#同原型-hook-完成一次调用)定义。
 
 | 主题 | 范围 |
 |---|---|
-| [内存 API 与写入归档](handlers.md#内存-api-与写入归档) | 分配释放、保护查询、映射与跨进程源数据归档 |
-| [线程控制](handlers.md#线程控制) | 创建登记、Suspend/Resume、Get/SetThreadContext |
-| [进程与反调试](handlers.md#进程与反调试) | 主模块身份、进程查询、反调试和退出 |
-| [时间](handlers.md#时间视图与纯延时) | 纯延时、时间查询、CRT 时间与共享页 |
-| [硬件画像](handlers.md#硬件画像与处理器) | 固定字段、处理器拓扑、CPUID、API 输出及专项方法绑定 |
-| [系统与设备查询](handlers.md#系统与设备查询) | system、registry、device、volume、display 的入口和输出协议 |
-| [WMI](handlers.md#wmi-查询与对象) | 查询与回调、枚举和对象、固定属性与传感器 |
-| [系统加密](handlers.md#系统加密) | SystemFunction033 平台适配 |
-| [UI 自动确认](handlers.md#ui-自动确认) | 提示框、模态对话框、原回调与确认策略 |
+| [内存 API 与写入归档](modules/L2-runtime/handler/memory_hook.md#内存-api-与写入归档) | 分配释放、保护查询、映射与跨进程源数据归档 |
+| [线程控制](modules/L2-runtime/handler/thread.md#线程控制) | Windows 线程创建与 Suspend/Resume、Get/SetThreadContext |
+| [进程与反调试](modules/L2-runtime/handler/process.md#进程与反调试) | 主模块身份、进程查询、反调试和退出 |
+| [时间](modules/L2-runtime/handler/time.md#时间视图与纯延时) | 纯延时、时间查询、CRT 时间与共享页 |
+| [硬件画像](modules/L2-runtime/handler/hardware/hardware.md#硬件画像与处理器) | 固定字段、处理器拓扑、CPUID、API 输出及专项方法绑定 |
+| [DXGI](modules/L2-runtime/handler/dxgi.md) | GetDesc 系列同原型方法与固定描述输出 |
+| [系统信息](modules/L2-runtime/handler/system.md) | 系统信息、内存和处理器查询的入口与输出协议 |
+| [注册表](modules/L2-runtime/handler/registry.md) | 注册表路径与画像值输出 |
+| [设备](modules/L2-runtime/handler/device.md) | SetupAPI 与设备 IO |
+| [卷](modules/L2-runtime/handler/volume.md) | 卷信息与磁盘空间 |
+| [显示设备](modules/L2-runtime/handler/display.md) | 显示设备枚举 |
+| [WMI](modules/L2-runtime/handler/wbem/wbem.md#wmi-查询与对象) | 查询与回调、枚举和对象、固定属性与传感器 |
+| [系统加密](modules/L2-runtime/handler/crypto.md#系统加密) | SystemFunction033 平台适配 |
+| [UI 自动确认](modules/L2-runtime/handler/ui.md#ui-自动确认) | 提示框、模态对话框、原回调与确认策略 |
 
 ## Windows 参考资料
 
