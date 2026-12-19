@@ -34,11 +34,11 @@ WinUc 用 Unicorn 仿真样本指令，在同一进程中复用真实 Windows/Wi
 | L2 runtime（含内存、API 分发及全部 handler） | `src/backend/runtime/` | [runtime](modules/L2-runtime/runtime.md) |
 | L3 loader | `src/backend/loader/` | [loader](modules/L3-loader/loader.md) |
 
-层内按功能目录组织：[现场与交接](modules/L2-runtime/context/context.md)、[内存与缓存](modules/L2-runtime/memory/memory.md)、[API 分发](modules/L2-runtime/api/api.md)、[handler](modules/L2-runtime/handler/handler.md)。handler 总领各具体 API，多文件的[硬件画像](modules/L2-runtime/handler/hardware/hardware.md)和[WMI](modules/L2-runtime/handler/wbem/wbem.md)继续组织为功能目录；单文件主题直接保留。
+runtime 按完整模块集中维护：[现场与交接](modules/L2-runtime/context/context.md)、[内存与缓存](modules/L2-runtime/memory/memory.md)、[API 分发](modules/L2-runtime/api/api.md)、[handler](modules/L2-runtime/handler/handler.md)。多文件模块按源码文件拆为同名子目录中的主文档与子文档：[context](modules/L2-runtime/context/context.md) 含 context_carrier；[memory](modules/L2-runtime/memory/memory.md) 含 region、uc_memory、access、atomic、cache；[api](modules/L2-runtime/api/api.md) 含 call、syscall；handler 下 [硬件画像](modules/L2-runtime/handler/hardware/hardware.md) 含 hardware_topology、hardware_query，[WMI](modules/L2-runtime/handler/wbem/wbem.md) 含 wbem_query、wbem_enum、wbem_view。
 
 Python 使用契约归 [python.md](python.md)，不另立后端依赖层。
 
-维护边界以[唯一环境切换契约](modules/L2-runtime/execute.md#唯一环境切换契约)为准：每个真实线程只有一个 Uc，引用与配对的 HOST/GUEST 环境由 TLS 持有；其余动作在所属环境内部完成。沿函数流程从[架构函数总图](architecture.md#函数控制流交接图)进入各模块图；图描述设计接口、所属环境内的普通调用和真实完成边界。
+维护边界以[唯一环境切换契约](modules/L2-runtime/execute.md#唯一环境切换契约)为准：每个真实线程只有一个 Uc，唯一槽在同一全局线程记录中，HOST 后端 TLS 持有记录定位与配对环境；记录期限覆盖配对，Uc 关闭不结束系统 TLS 更新。固定样本静态 TLS 布局、真实系统更新、系统锁及回收归 [context](modules/L2-runtime/context/context.md#配对环境建立与回收)。沿函数流程从[架构函数总图](architecture.md#函数控制流交接图)进入各模块图；图描述设计接口、所属环境内的普通调用和真实完成边界。
 
 ## handler 契约
 
@@ -50,14 +50,14 @@ Python 使用契约归 [python.md](python.md)，不另立后端依赖层。
 | [线程控制](modules/L2-runtime/handler/thread.md#线程控制) | Windows 线程创建与 Suspend/Resume、Get/SetThreadContext |
 | [进程与反调试](modules/L2-runtime/handler/process.md#进程与反调试) | 主模块身份、进程查询、反调试和退出 |
 | [时间](modules/L2-runtime/handler/time.md#时间视图与纯延时) | 纯延时、时间查询、CRT 时间与共享页 |
-| [硬件画像](modules/L2-runtime/handler/hardware/hardware.md#硬件画像与处理器) | 固定字段、处理器拓扑、CPUID、API 输出及专项方法绑定 |
+| [硬件画像](modules/L2-runtime/handler/hardware/hardware.md#硬件画像与处理器) | 固定字段、处理器拓扑、CPUID、API 输出及专项方法登记 |
 | [DXGI](modules/L2-runtime/handler/dxgi.md) | GetDesc 系列同原型方法与固定描述输出 |
 | [系统信息](modules/L2-runtime/handler/system.md) | 系统信息、内存和处理器查询的入口与输出协议 |
 | [注册表](modules/L2-runtime/handler/registry.md) | 注册表路径与画像值输出 |
 | [设备](modules/L2-runtime/handler/device.md) | SetupAPI 与设备 IO |
 | [卷](modules/L2-runtime/handler/volume.md) | 卷信息与磁盘空间 |
 | [显示设备](modules/L2-runtime/handler/display.md) | 显示设备枚举 |
-| [WMI](modules/L2-runtime/handler/wbem/wbem.md#wmi-查询与对象) | 查询与回调、枚举和对象、固定属性与传感器 |
+| [WMI](modules/L2-runtime/handler/wbem/wbem.md) | 查询与回调、枚举和对象、固定属性与传感器 |
 | [系统加密](modules/L2-runtime/handler/crypto.md#系统加密) | SystemFunction033 平台适配 |
 | [UI 自动确认](modules/L2-runtime/handler/ui.md#ui-自动确认) | 提示框、模态对话框、原回调与确认策略 |
 

@@ -36,9 +36,9 @@
 
 WinUc 在承载 Python 的同一进程内装载样本。样本指针就是真实进程地址，Unicorn 与 Windows API 访问同一份内存；后端根据已登记的样本范围及其执行权限，决定当前位置由 Unicorn 仿真，还是进入原生执行。
 
-**样本调用 Windows API 时**，后端从同一 Unicorn CPU 取得必要现场；需要另一 ABI 时先在本端完成切换，再在相同 ABI 下从 HOST 切到 GUEST，恢复 GUEST 的独立栈和线程环境，由当前真实线程普通调用系统函数。普通模块装载、对象操作、同步、调度和异常分派由 Windows/Wine 完成。内置 handler 在真实调用帧中处理反调试、时间、硬件画像等既定策略，并记录 API 参数及干预行为。
+**样本调用 Windows API 时**，后端从同一 Unicorn CPU 取得必要现场，经唯一线程上下文切换安装 GUEST 的实际执行模式、独立栈和线程环境，由当前真实线程按实际绑定调用系统函数。普通模块装载、对象操作、同步、调度和异常分派由 Windows/Wine 完成。内置 handler 在真实调用帧中处理反调试、时间、硬件画像等既定策略，并记录 API 参数及干预行为。
 
-**Windows 返回或回调样本时**，需要接管的样本页已被后端撤去真实执行权限，执行尝试产生 NX 异常。后端只按[既定归属条件](docs/modules/L2-runtime/context/context_veh.md#nx-交接)接管这类异常，将实际 CPU 现场交回同一个 Unicorn 实例执行。回调完成后继续原 Windows 调用帧，API 返回后继续样本指令。
+**Windows 返回或回调样本时**，需要接管的样本页已被后端撤去真实执行权限，执行尝试产生 NX 异常。后端只按[既定归属条件](docs/modules/L2-runtime/context/context.md#nx-交接)接管这类异常，将实际 CPU 现场交回同一个 Unicorn 实例执行。回调完成后继续原 Windows 调用帧，API 返回后继续样本指令。
 
 ```mermaid
 sequenceDiagram
@@ -47,7 +47,7 @@ sequenceDiagram
     participant W as 真实 Windows / Wine
     P->>U: 准备数据和参数，run / emu_start
     U->>U: 仿真样本指令，触发用户 hooks
-    U->>W: 相同 ABI 下 HOST → GUEST，执行 API 或 handler
+    U->>W: 恢复 GUEST 目标现场及独立环境，执行 API 或 handler
     opt 系统 API 回调样本
         W->>U: 样本页 NX，转入回调仿真
         U->>W: 回调返回，继续原系统调用

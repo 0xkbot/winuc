@@ -1,16 +1,16 @@
-# atomic.c：真实原子比较交换
+# atomic：原子读改写
 
-对应目标实现：[src/backend/runtime/memory/atomic.c](../../../../src/backend/runtime/memory/atomic.c)。本文件实现直接CAS与GUEST实际CAS；指令级RMW和hook接线由UC补丁消费这些接口。
+本页是[内存](memory.md)中 `atomic.c` 及其 Unicorn 集成补丁 的完整契约。
 
-## 类型与接口
+对应目标实现：`src/backend/runtime/memory/atomic.c`。本文件实现直接CAS与GUEST实际CAS；指令级RMW和hook接线由UC补丁消费这些接口。
 
-### 原子值与比较交换声明
+## 原子值与比较交换声明
 
 ```c
 typedef struct runtime_atomic_value {
     uint64_t lo, hi; /* CAS的compare/new输入或observed输出；16字节用lo/hi，小宽度只用lo。 */
 } runtime_atomic_value_t;
-/* runtime.h，调用方cputlb；本承载线程、无项目锁、非VEH。直接路径的R/W与对齐由实际TLB语义满足。 */
+/* runtime.h，调用方cputlb；本承载线程、无项目锁、非VEH。直接路径的R/W与对齐由实际TLB语义满足，宽度由当前HOST可执行的原子指令承担；其余使用既有GUEST实际CAS。 */
 /* compare/value 由调用方持有，observed 在正常返回写入真实旧值；不分配或等待。 */
 void runtime_atomic_cmpxchg_direct(uint64_t address, unsigned size,
     const runtime_atomic_value_t * __ptr64 compare, const runtime_atomic_value_t * __ptr64 value, runtime_atomic_value_t * __ptr64 observed);
@@ -20,10 +20,6 @@ void runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
     const runtime_atomic_value_t * __ptr64 compare, const runtime_atomic_value_t * __ptr64 value,
     runtime_atomic_value_t * __ptr64 observed);
 ```
-
-## 声明、实现与消费者
-
-公共声明归 runtime.h，层内共享声明归 runtime_int.h。
 
 ## 原子 RMW
 
@@ -59,21 +55,118 @@ flowchart LR
 | 指令退休（retire） | 已提交操作连同结果寄存器和 flags 全部写回 | 读取既有 cpu_loop_exit_requested，响应 stop、timeout 及实际退出请求；有无 CODE hook 均相同，不通过 GETPC 回到已提交指令 |
 | 普通 Uc / managed 非 RMW | 保持原 hook 时序 | 不采用本表的 RMW 专属时点 |
 
-原子指令的hook与退休接线见 [UC集成补丁](../execute.md#原子-rmw)。
+原子指令的 hook 与退休接线见本节 [Unicorn 集成层原子类型](#unicorn-集成层原子类型)。
 
-对于普通、已提交、可读写且对齐的真实页，后端按主机实际可直接执行的宽度使用主机原子 CAS：直接与慢路径均使用完整 64 位地址，不能因 PE32 或地址高位另设访问路径。1/2/4/8/16 字节操作按实际处理器指令能力执行；需要 AMD64 指令时，先在所属上下文内完成 ABI 切换，再执行该次 CAS。GUEST 慢路径由页面语义和指令行为决定，不能由内部指针宽度决定。
+对于普通、已提交、可读写且对齐的真实页，后端按主机实际可直接执行的宽度使用主机原子 CAS：直接与慢路径均使用完整 64 位地址，不能因 PE32 或地址高位另设访问路径。1/2/4/8/16 字节操作按实际处理器指令能力执行；当前 HOST 不能直接执行的指令宽度使用既有 GUEST 实际 CAS，由 context_transfer 一次安装相应目标现场、执行模式和独立环境，不在 HOST 内单独切换 ABI。GUEST 实际访问由页面语义与真实指令需要决定，不能由内部指针宽度决定。
 
 未对齐、跨页、TEB 环境字段改道，以及 guard、只读或未提交页的访问，由同一承载线程执行 GUEST 探测，交真实处理器和 Windows 决定访问结果与故障。
 
 探测先安装 GUEST 端点的 TEB 字段，再在原真实地址执行；它不拼接两次访问，也不以“不支持”为由拒绝有效的 x86 访问。内部 probe 暂时清除 TF，原 Unicorn CPU 的 TF 与指令退休语义保持不变。原生异常保持系统原记录，由 Windows/Wine 自动分派。
 
-**类型定义位置：** [src/backend/runtime/runtime.h](../../../../src/backend/runtime/runtime.h)（`struct runtime_atomic_value`）。
-
 | CAS 路径 | 正常结果与异常边界 |
 |---|---|
-| 同 ABI | 本次实际调用提供 observed；在寄存器被辅助函数覆盖前取得真实 CAS 结果 |
+| HOST 直接 CAS | 本次实际调用提供 observed；在寄存器被辅助函数覆盖前取得真实 CAS 结果 |
 | PE32 的 AMD64 辅助调用 | 按实际 ABI 传 compare/new 与结果地址；恢复 HOST 后消费 observed，不建立原生辅助调用包装对象 |
 | 比较不匹配 | 本条 CAS 正常完成，仍返回真实 observed，不按访问失败重试 |
 | 原生 #GP、guard、AV、SO | Windows/Wine 原分派，不捕获后改码、改 PC 或另行重投递 |
 | 原 UC 判定的仿真访存故障 | 先交 Python invalid-memory hook；未消费时只作必要 Windows 投递，到达标准未处理入口后切回 HOST 通知 Python |
 | 代码页写入 | 保留原 UC 精确 SMC 失效与跨实例代码一致性，不增加错误修补 |
+
+## Unicorn 集成层原子类型
+
+```c
+/* 第三方 DisasContext 中本项目新增字段；其余未修改字段归 Unicorn。
+ * 仅翻译本条指令期间有效，无共享运行时状态。 */
+bool win_atomic_rmw; /* 原子操作生成点置位；insn_start清除；正常指令末尾消费 */
+/* helper.h / mem_helper.c：只由managed原子指令在结果与flags写回后生成调用。
+ * 有实际退出请求时保留quit_request的PC，否则设置next_eip；清除旧PC同步标记后直接退出。
+ * 无项目锁，不重放指令，不恢复当前helper的GETPC。 */
+void helper_win_atomic_retire(CPUX86State *env, target_ulong next_eip);
+```
+
+这些类型属于集成补丁中的真实共享内存 RMW。operation 由当前指令选择，result 在本次指令调用栈上保存实际 CAS 观察值与待提交值；无独立长期 CPU 或页面状态，指令完成或异常退出后失效。
+
+```c
+typedef enum win_atomic_op {
+    WIN_ATOMIC_CMPXCHG, /* 按原比较值执行一次 CAS；由当前指令选择，仅本次 RMW 使用。 */
+    WIN_ATOMIC_XCHG, /* 无条件交换；由当前指令选择，仅本次 RMW 使用。 */
+    WIN_ATOMIC_ADD, /* 实际宽度加法；由当前指令选择，仅本次 RMW 使用。 */
+    WIN_ATOMIC_AND, /* 按位与；由当前指令选择，仅本次 RMW 使用。 */
+    WIN_ATOMIC_OR, /* 按位或；由当前指令选择，仅本次 RMW 使用。 */
+    WIN_ATOMIC_XOR, /* 按位异或；由当前指令选择，仅本次 RMW 使用。 */
+    WIN_ATOMIC_SMIN, /* 有符号最小值；由当前指令选择，仅本次 RMW 使用。 */
+    WIN_ATOMIC_UMIN, /* 无符号最小值；由当前指令选择，仅本次 RMW 使用。 */
+    WIN_ATOMIC_SMAX, /* 有符号最大值；由当前指令选择，仅本次 RMW 使用。 */
+    WIN_ATOMIC_UMAX, /* 无符号最大值；由当前指令选择，仅本次 RMW 使用。 */
+} win_atomic_op_t;
+typedef struct win_atomic_result {
+    runtime_atomic_value_t old_value, new_value; /* 最终 CAS 提交产生；本条 hook、结果与 flags 写回消费，指令结束即失效。 */
+} win_atomic_result_t;
+```
+
+## Unicorn 真实访存集成接口
+
+这些私有接口由本次 TCG 真实访存或 RMW 路径调用；env、retaddr、MMU 参数及操作数由当前指令执行帧提供。invalid-memory hook、重试、写入失效及实际异常的消费边界沿前文，不对第三方普通实例改变内存模型。
+
+```c
+/* 本条访存的 HOST 执行帧调用，无项目锁；env/retaddr 借用，synced 为本次现场同步输出；返回是否实际调用 hook，回调可停止执行。 */
+static bool win_memory_hook(CPUArchState *env, target_ulong address,
+    unsigned size, int hook_index, uc_mem_type event, uint64_t value,
+    uintptr_t retaddr, bool *synced);
+/* 按 error 选择原 UC 无效访存 hook，返回脚本是否处理；不提前建立 Windows 异常记录。
+ * 地址、宽度和值来自本次真实 UC 访问，synced 只在当前指令帧借用。 */
+static bool win_memory_invalid(CPUArchState *env, target_ulong address,
+    unsigned size, uint64_t value, uintptr_t retaddr,
+    uc_err error, bool *synced);
+/* hook 未处理后，先按 retaddr 同步本条样本 CPU，再以 error、真实故障片段地址
+ * fault_address 和该 Uc 的本次样本 PC 填写 EXCEPTION_RECORD64；
+ * 交 runtime_memory_fault 提交首轮投递并退出内层，不作为普通成功返回。
+ * synced 决定是否还需由 retaddr 恢复本条现场，不保存故障包装或读取失败状态。hook 要求重试时重新读取其修改后的 CPU/地址/页面；
+ * hook 请求停止时沿原 UC 停止分支返回，不投递旧故障记录。 */
+static void win_memory_failure(CPUArchState *env,
+    uintptr_t retaddr, uc_err error, uint64_t fault_address, bool synced);
+/* 本次 invalid hook 处理、停止和未处理故障的实际消费点；可退出内层，不重置公开预算，不建立另一层执行。 */
+static void win_memory_fault_retry(CPUArchState *env, target_ulong address,
+    unsigned size, uint64_t value, uintptr_t retaddr,
+    uc_err error, uint64_t fault_address, bool *synced);
+/* 返回本 Uc 当前 TLB 项借用；oi/type 指定本次访问，hook 可能使旧项失效，借用不跨回调或重填。 */
+static CPUTLBEntry *win_memory_access(CPUArchState *env, target_ulong address,
+    unsigned size, TCGMemOpIdx oi, MMUAccessType type, uint64_t value,
+    uintptr_t retaddr, bool *synced);
+/* 按值比较完整 lo/hi，无锁、分配、状态修改或所有权转移。 */
+static bool win_atomic_equal(runtime_atomic_value_t a, runtime_atomic_value_t b);
+/* 按本条 size/op 转换值的字节序并按值返回，不读写真实 guest 内存。 */
+static runtime_atomic_value_t win_atomic_endian(runtime_atomic_value_t value,
+                                           unsigned size, MemOp op);
+/* operation/old/compare/value 为本条计算输入，按实际宽度返回候选新值；不执行提交或发布长期状态。 */
+static runtime_atomic_value_t win_atomic_new(win_atomic_op_t operation,
+    runtime_atomic_value_t old, runtime_atomic_value_t compare,
+    runtime_atomic_value_t value, unsigned size);
+/* 消费本条地址、宽度、TLB 权限和对齐事实，决定实际 CAS 路径；不建立页副本或替代权限规则。 */
+static bool win_atomic_direct_page(CPUArchState *env, target_ulong address,
+                                   unsigned size);
+/* 本指令提交前按真实页键失效相交 TB，沿 UC 页成员锁完成；不取后端叶锁、不触碰代码字节。 */
+static void win_atomic_invalidate(CPUArchState *env, target_ulong address,
+                                  unsigned size, uintptr_t retaddr);
+/* 本次 HOST RMW 调用，无项目锁；compare/value 借用，observed 仅实际 CAS 正常完成后可消费，异常沿本章实际访问边界。 */
+static bool win_atomic_cas(CPUArchState *env, target_ulong address,
+    unsigned size, uintptr_t retaddr, const runtime_atomic_value_t *compare,
+    const runtime_atomic_value_t *value, runtime_atomic_value_t *observed);
+/* 当前指令 HOST 调用，无项目锁；按值返回最终提交的 old/new，hook 时序和停止沿本章；不回滚已提交结果。 */
+static win_atomic_result_t win_atomic_memory(CPUArchState *env,
+    target_ulong address, unsigned size, win_atomic_op_t operation,
+    runtime_atomic_value_t compare, runtime_atomic_value_t value,
+    TCGMemOpIdx oi, uintptr_t retaddr);
+```
+
+## 原子与访问退出的集成声明
+
+这些内部入口由当前指令真实访存路径调用；地址、操作数与恢复点只在该次指令有效，16 字节 CAS 使用完整 Int128，结果、invalid hook 和异常退出沿本章 RMW/访存契约。
+
+```c
+/* 同一 Uc 的当前 HOST helper；必要时按 retaddr 恢复现场后退出内层，不返回本 helper，不释放调用方数据。 */
+static void win_access_exit(struct uc_struct *uc, uintptr_t retaddr, bool synced);
+/* 本条指令借用 env/retaddr，按完整 128 位比较及替换，返回真实观察旧值；未匹配也是完成，不拆成两次 CAS。 */
+Int128 uc_win_atomic_cmpxchg16(CPUArchState *env, target_ulong address,
+                              Int128 compare, Int128 value, uintptr_t retaddr);
+```

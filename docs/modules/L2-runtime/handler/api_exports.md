@@ -1,20 +1,22 @@
 # 内置导出登记
 
-> 所属：handler；通过 runtime 的既有登记接口提交策略定义。
+> 所属：[handler 共同边界](handler.md)。
 
-本页集中定义内置导出登记清单及实际同原型入口的归属；绑定与模块期限由 api 管理，具体策略由所属 handler 执行。
+## 用途与登记接口
+
+本页集中列出普通函数的内置导出登记候选及实际同原型入口的归属，并定义各实现文件通过宏在编译期静态登记 handler 与签名的方式。导出函数项、模块索引和期限由 [api](../api/api.md) 管理，具体策略由所属 handler 执行（见[实现索引](handler.md#实现索引)）。
+
+普通函数的 handler 与签名由各实现文件按 DLL 模块以 `API_EXPORT_MODULE` / `API_EXPORT` 宏直接静态登记，编译期确认签名；WMI / DXGI 的 COM 方法在 `api_init` 中主动创建真实对象取得方法地址后登记；DLL 装载时 api 按 DLL 名和导出函数名匹配静态 handler 表，并把 `hook`、`signature` 与定义项的 `function` 引用填入实际导出函数项。系统调用槽位在构建期独立确定，不执行运行期登记或建表，见[静态服务槽位声明](../api/syscall.md#静态服务槽位声明)。
+
+静态 handler 表由宏在编译期放入当前 ABI 注册节，内容和顺序固定；DLL 装卸只在 api 的模块登记与卸载路径中回填或清除定义项的 `function` 指针，不修改静态表本身。定义项的 name/hook/signature 只读；handler 从所属定义项的 `function` 取得导出函数项及其准确原 `target`。系统调用则按 ABI 和服务号直接读取独立槽位的 entry/name/signature，不引用普通导出函数项。两种入口调用同一真实原型 handler；handler 对原函数的使用不改变服务号的定位方式。
 
 ## 内置登记
 
-具体策略的初始化由 loader 层的组合初始化流程触发，runtime 基础初始化不固定调用某个 handler。已选择的策略先填写自身静态定义，通过既有 `api_register_handlers` 提交；WMI、DXGI 自行取得真实方法地址后通过 `api_register_methods` 提交。随后组合流程调用 runtime 的 `api_init` 建立实际模块索引，再调用 `syscall_init` 关联服务号表，最后允许样本执行。
-
-这些登记发生在索引和服务号表建立之前；运行期间的 DLL装卸只回写或清除既有静态登记的binding指针，不构成策略热替换。运行时先按 DLL 和实际地址定位其中具体函数记录，再借用该记录绑定的 handler 与所属 ABI 签名。静态登记由各实现文件持有，module/name/hook/syscall_hook只读；api按实际函数地址归并绑定并回写binding指针，原目标与签名归该唯一绑定维护。handler从所属exports[i].binding直接借用唯一绑定并读取binding->target，syscall 表按服务号取得同一 binding 的 syscall_hook 与签名；没有第二份入口副本或就绪状态。
-
-每个登记候选各有一个api_export项；同址导出别名登记相同真实handler，不为每个名称生成不同薄入口；本文件与各 API 实现文件的职责见对应 handler 文档。下表描述组合点装配的静态登记清单，运行时只为当前映像实际存在的直接导出填表，零 RVA、forwarder 及同址别名按[导出解析](../../L1-common/pe.md#导出解析)和[地址查询](../api/api.md#方法绑定与地址查询)处理。
+下表是编译期静态登记的清单：每个登记候选在各 DLL 的静态 handler 表中各有一个 `API_EXPORT` 项，同址导出别名登记相同真实 handler，不为每个名称生成不同入口。装载时只为当前映像实际存在的直接导出填写 hook 与签名，零 RVA、forwarder 及同址别名按[导出解析](../../L1-common/pe.md#导出解析)和[地址查询](../api/api.md#方法绑定与地址查询)处理；表内模块未装载时由 DLL 装载通知填表，不存在的直接导出保留函数项但不建立 hook。Zw* 不另列静态登记项，与 Nt* 同址时经实际地址命中同一导出函数项。
 
 线程创建 API 和 CRT 创建入口不建立仅为预登记服务的 HOOK。它们的实际调用、句柄、调度和生命周期交 Windows/CRT；名称、参数和返回值仍沿普通导出识别及通用日志路径处理。线程只有实际接入执行或首次 NX 时才取得后端资源。
 
-GetModuleHandle 系列和资源查询沿 Windows 原流程消费主模块身份，不登记替代处理。GetModuleFileNameA/W、K32/psapi GetModuleFileNameExA/W 则按 [process 的主模块身份与原路径契约](process.md#初始化样本的主模块身份)登记 handler：请求指向样本模块时返回装载时保存的原文件完整路径，其余请求交原函数。路径 handler 与普通导出共用名称识别、参数及返回日志。
+GetModuleHandle 系列和资源查询沿 Windows 原流程消费主模块身份，不登记替代处理。模块路径查询只在请求指向样本模块时返回装载时保存的原文件完整路径，其余请求交原函数；对象范围、参数与输出规则见 [process 的主模块身份与原路径契约](process.md#初始化样本的主模块身份)。
 
 | HOOK | 登记候选模块 | 未列入静态登记的入口 |
 |---|---|---|
@@ -71,18 +73,20 @@ GetModuleHandle 系列和资源查询沿 Windows 原流程消费主模块身份�
 | DeviceIoControl（device） | kernel32、kernelbase | — |
 | NtDeviceIoControlFile（device）、NtQueryVolumeInformationFile（volume） | ntdll | — |
 
-UI 与 crypto 行按实际装载模块导出登记；Timeout 原型与行为边界见 [UI](ui.md#ui-自动确认)。Zw* 不另列静态登记项，与 Nt* 同址时经实际地址命中同一绑定。表内模块未装载时，由 DLL 装载通知填表；不存在的直接导出不建立绑定。
+UI 与 crypto 行按实际装载模块导出登记；Timeout 原型与行为边界见 [UI](ui.md#ui-自动确认)。表内模块未装载时，由 DLL 装载通知按导出函数名匹配静态 handler 表；不存在的直接导出不建立 hook。
 
-## 既有登记数组装配
+## 静态登记宏
 
-实际同原型入口与静态登记数组归各 API 的实现文件，完整声明分别见 [memory](memory_hook.md#实际同原型-api-入口)、[thread](thread.md#实际同原型-api-入口)、[process](process.md#实际同原型-api-入口)、[crypto](crypto.md#实际同原型-api-入口)、[ui](ui.md#实际同原型-api-入口)及各画像/时间实现文档。api_exports.c 不持有集中薄入口、同名策略转发或全局 API 索引枚举。
+实际同原型入口与各 DLL 静态 handler 表归各 API 的实现文件，完整声明分别见 [memory](memory_hook.md#实际同原型-api-入口)、[thread](thread.md#实际同原型-api-入口)、[process](process.md#实际同原型-api-入口)、[crypto](crypto.md#实际同原型-api-入口)、[ui](ui.md#实际同原型-api-入口)及各画像/时间实现文档。各实现文件以 `API_EXPORT_MODULE` 给出所属 DLL 的表、以 `API_EXPORT` 列出该 DLL 的导出函数项，不设集中装配入口或全局 API 索引枚举；本页只作清单说明。
 
 ```c
-/* loader 组合初始化线程，HOST，无项目锁、非VEH。
- * 直接以各实现文件提供的数组与sizeof推导项数调用既有 api_register_handlers；
- * code64 表示本次数组中真实入口的 ABI，不解释系统模块或另建注册状态。
- * 登记数组由各实现文件定义；api回写/清除binding指针，原target由实际地址的唯一binding保存。 */
-void api_exports_init(void);
+kernel32.dll, VirtualAlloc, hook_kernel32_virtual_alloc);"kernel32.dll", "VirtualAlloc", hook_kernel32_virtual_alloc);
 ```
 
-api_exports_init 按本页静态候选范围装配 memory、thread、process、time、system、registry、device、volume、display、crypto 和 ui 的已有登记数组。WoW64 原生 NT 数组沿各所属文件的既有原生登记入口提交；不新增回调表、策略框架或运行期热替换协议。一个真实 API 的全部干预仍在其所属的同一个 handler 内完成。
+WoW64 所需 x64 handler 来自各所属文件共源编译的 x64 代码，对应宏在 AMD64 编译单元展开为 x64 注册节项，按实际 x64 导出建立函数项并关联 x64 handler；x86 同名函数项仍指向 x86 handler，原有 x86 函数项保持原状。实际 x64 目标是新的地址函数项；handler 内部只处理真实外部布局和必要策略差异。一个真实 API 的全部干预仍在其所属的同一个 handler 内完成。
+
+## 失败边界
+
+本页的静态登记只描述候选，不产生单独的错误结果：表内模块未装载或直接导出实际不存在时不建立 hook，由 DLL 装载通知在模块实际装载时匹配填表；零 RVA、forwarder 及同址别名按[导出解析](../../L1-common/pe.md#导出解析)和[地址查询](../api/api.md#方法绑定与地址查询)处理。线程创建 API、CRT 创建入口、GetModuleHandle 系列与资源查询、本进程退出与子进程入口不登记 HOOK，其请求的结果与错误值沿 Windows/CRT 原调用返回。
+
+静态登记宏的签名缺失或 ABI 不符为编译期错误，不产生运行期登记失败；模块登记及初始化的实际失败边界归 [api](../api/api.md#注册与填表)。

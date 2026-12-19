@@ -1,16 +1,23 @@
-# init.c：接管构造、启动与整体关闭
+# init：接管构造、启动与整体关闭
 
-本页对应 `src/backend/loader/init.c`，定义进程期初始化、接管构造、同一真实 GUEST 帧中的 RUN 启动和整体关闭。共享接口声明归 `loader.h`，本文件负责的完整类型、原型与使用约束在本页定义。目标源码为 `src/backend/loader/init.c`，它使用已有 InitOnce、控制入口和模块登记函数，不建立另一套执行对象。runtime 的具体 API handler 通过已有注册接口接入；没有相应动态绑定时仍直接调用原 Windows 目标。
+init 是 L3 loader 的控制入口，完成原 Uc 的 Windows 接管构造（`loader_init`）、进程期后端的一次性初始化、同一个真实 GUEST 启动帧中的 RUN 启动（`loader_run`）与整体关闭（`loader_close`）。它解释 path、首选基址、入口 RVA 和初始化请求，把准备好的现场交给 runtime；映像装载归 [image](image.md)。
 
-## 类型与接口
+## 用途
 
-### C 控制接口
+接管沿用已有 InitOnce、控制入口和模块登记函数，不建立另一套执行对象；runtime 的具体 API handler 通过已有注册接口接入，没有相应动态绑定时仍直接调用原 Windows 目标。构造只准备环境和装载映像，不调用样本入口、初始 TLS callback 或 DllMain；普通依赖 DLL 的初始化由 Windows 装载流程完成。
 
 | 接入条件 | 行为 |
 |---|---|
 | Windows/Wine Windows Python，`UC_ARCH_X86` | 原 `uc_open` 后经 `UC_CTL_WIN_INIT` 接管同一对象；mode 与解释器位数一致 |
 | 其它宿主或架构 | 原 UC 路径；不依赖 Wine 环境变量、发行版或 DLL 符号选择后端 |
-| 导出边界 | 复用 `uc_open` / `uc_ctl`，不新增公开 C 导出；Python 契约见 [接口文档](../../python.md) |
+| 导出边界 | 复用 `uc_open` / `uc_ctl`，不新增公开 C 导出；Python 契约见 [Python 接口](../../python.md) |
+
+| 声明或存储 | 声明与实现 | 用途与消费者 |
+|---|---|---|
+| `loader_init`、`loader_run`、`loader_close` | `src/backend/loader/loader.h` 声明，`src/backend/loader/init.c` 实现 | 接管构造、RUN 启动与整体关闭；`uc_open` / `UC_CTL_WIN_INIT` / `UC_CTL_WIN_RUN` / `uc_close` 的 Windows 接管分支消费 |
+| `loader_once`、`loader_backend_init` | `src/backend/loader/init.c` 文件私有 | 进程期唯一 InitOnce 及其回调，由 `loader_init` 使用 |
+
+## C 控制接口
 
 ```c
 /* loader_init 成功才填写；未装载映像时各项均为 0。 */
@@ -47,11 +54,9 @@ uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_RUN, 7),
 | Python hook 自身异常 | 原绑定的异常返回 | 重新抛回脚本 |
 | ExitProcess | Windows 结束进程 | 不转换为库调用返回 |
 
-进程期初始化及唯一 InitOnce 存储由[进程期初始化入口](#进程期初始化入口)定义。整体初始化在实例资源取得和映像装载前完成，执行核心不包含具体策略的固定登记。
+## 接管构造
 
-### 接管构造声明
-
-本声明由 loader.h 提供，实现位于 `src/backend/loader/init.c`。path、base 和 info 沿[既有 C 控制接口](#c-控制接口)解释；本页完整保留 INIT 的真实原型和借用边界。
+`loader_init` 由 `UC_CTL_WIN_INIT` 消费，path、base 和 info 沿 [C 控制接口](#c-控制接口)解释。当前线程 HOST 中，它在[后端生命周期](#后端生命周期)的唯一进程期初始化完成后调用 `runtime_init(uc)` 取得本实例执行资源；`path` 非空时再调用 [loader_image_init](image.md#映像接口) 装载，成功才填写 `info`；`path == NULL` 只准备实例，CPU 保持 lazy 初始化，首次操作前可选型号。
 
 ```c
 /* uc_open 后、首次 CPU 操作前，在当前线程 HOST 中调用；不持项目锁，不在 VEH 中。
@@ -65,9 +70,58 @@ uc_err loader_init(uc_engine * __ptr64 uc, const wchar_t * __ptr64 path,
     uint64_t base, uc_win_info * __ptr64 info);
 ```
 
+## 后端生命周期
+
+后端的生命周期与进程相同。进程内首次调用 [C 控制接口](#c-控制接口) 的 `UC_CTL_WIN_INIT` 时，后端通过 `InitOnceExecuteOnce` 调用 loader 的唯一初始化回调，完成一次初始化。此后，只有 `UC_CTL_WIN_INIT` 接管的实例与后端自建的内部实例使用 Windows 后端。`uc_open` 打开的实例保持原 Unicorn 行为，不接入后端，也不触发初始化。
+
+后端不提供进程期的整体销毁入口。样本运行后，PEB、已装载模块和真实线程均已改变进程状态，因此一个进程只服务一个样本。进程期后端资源由 Windows 在进程结束时回收；实例资源仍由调用方通过 `uc_close` 释放，已结束线程的资源按 runtime 契约回收。释放实例不结束后端的生命周期。
+
+### 进程期初始化入口
+
+`loader_once` 与 `loader_backend_init` 是 `src/backend/loader/init.c` 的文件私有声明；`loader_init` 在取得实例资源前调用系统 InitOnce 使用它们，普通 `uc_open` 不进入此路径。初始化顺序归本节，不在各 ABI 或 Uc 中复制一次性状态。
+
+```c
+/* 承载模块唯一的 InitOnce，供 loader_init 在取得实例资源前完成后端初始化。 */
+static INIT_ONCE loader_once = INIT_ONCE_STATIC_INIT;
+/* Windows InitOnce 回调：初始化线程 HOST、无项目锁、非 VEH。
+ * parameter/context 不交付业务数据，调用点均传 NULL。
+ * 按本节初始化顺序取得进程期资源，可同步等待实际系统操作。
+ * 成功返回 TRUE；实际初始化失败沿 diagnostic 已定义的通道可用边界终止，
+ * 不返回 FALSE 建立重试。 */
+static BOOL CALLBACK loader_backend_init(PINIT_ONCE once, PVOID parameter, PVOID *context);
+```
+
+`loader_init` 的系统调用为 `InitOnceExecuteOnce(&loader_once, loader_backend_init, NULL, NULL)`；一次性初始化完成后，loader_init 调用 runtime_init(uc) 取得本实例执行资源，再按 path 调用 loader_image_init；未传 path 时只准备实例。首次真实线程 NX 由 runtime 自己建立唯一 Uc 并进入执行核心，不经过整体构造，不再次初始化 handler 或装载映像。该调用本身沿 Windows InitOnce 的同步机制完成，不增加后端锁、ready 标志或执行期发布动作。系统接口与回调原型依据 [InitOnceExecuteOnce](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-initonceexecuteonce) 和 [INIT_ONCE_FN](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nc-synchapi-pinit_once_fn)。
+
+### 初始化顺序
+
+```mermaid
+flowchart TD
+    INIT["首次 UC_CTL_WIN_INIT：InitOnceExecuteOnce"] --> BASE["native_ntdll = common_init()<br/>trace_init → common_platform_init"]
+    BASE --> STATE["region 与线程基础；context_init(native_ntdll)、环境和异常交接初始化"]
+    STATE --> VIEW["system_init(native_ntdll)、统一时间、硬件画像与策略资源"]
+    VIEW --> API["api_init(native_ntdll)：DLL 通知、已有模块登记、WoW64 原生 ntdll 与 WMI / DXGI COM 方法主动获取"]
+    API --> INSTANCE["runtime_init 取得当前实例与线程资源，再调用 loader_image_init"]
+```
+
+| 部分 | 所属职责与顺序 |
+|---|---|
+| 系统入口与失败通道 | common_init 取得系统入口与私有堆，并返回原生 ntdll 基址；loader_backend_init 以局部 gaddr_t 值直接交付 context_init、system_init 和 api_init；trace_init 建立诊断日志后 common_platform_init 发布平台事实 |
+| 线程、现场与 NX | 先建立 region、CONTEXT/XSTATE 布局；context_init 绑定实际平台 TLS 锁、分配器及真实更新接线，再建立初始化线程配对及唯一线程记录；随后登记我方 NX 入口（WoW64 同时登记 AMD64 链）。runtime_exception_init 使用唯一上下文切换完成所需 GUEST 测量帧并登记原有异常通知；均先于样本执行，不扩大现场或异常接管范围；TLS 细节归 [context](../L2-runtime/context/context.md#系统-tls-更新接线) |
+| 共用时间与画像 | 初始化 runtime 内直接共用的时间与画像；具体 API 的拦截只由动态绑定决定 |
+| 静态 handler 表 | 普通函数 handler 与生成签名由各实现文件按 DLL 以 `API_EXPORT_MODULE` / `API_EXPORT` 宏在编译期静态登记；api 在模块登记时按 DLL 名和导出函数名匹配并回填定义项的 function，不设运行期登记提交步骤 |
+| 模块索引与静态服务槽位 | api_init 在已有静态登记基础上建立模块地址索引，并按承载 ABI 主动获取 WMI / DXGI COM 方法；syscall 槽位已在构建期确定，不由 loader 创建、不引用普通导出函数项，也不依赖 api_init 的索引发布 |
+| 实例构造 | InitOnce 完成后，当前构造准备既有线程资源，再装载目标；构造不执行样本入口、初始 TLS callback 或 DllMain |
+
+loader 作为最高组合点调用 runtime 各功能的初始化；handler 是 runtime 内的完整动态 API 干预，不另立依赖层。普通函数定义在编译期静态登记；WMI / DXGI 的 COM 方法由 api_init 主动获取；系统调用静态槽位随构建链接，不增加初始化调用、注册回调或 ready 状态。原生模块基址只在本次组合帧按值传给真实初始化消费者，之后由实际模块索引与各模块已取得的入口服务运行期，不建立公共模块选择 getter。
+
+这些动作由实际调用顺序表达，不增加 ready 标志、策略存在标记、初始化回调协议或第二份状态。进程期资源在进程结束时由 Windows 回收；实例和线程资源仍由原取得方按各自期限释放。初始化失败沿 diagnostic 的通道可用边界处理，SetProcessDEPPolicy 的返回值继续按既定契约不作判定。
+
+## RUN 线性启动与 DLL CONTEXT
+
 ### RUN 内部入口
 
-loader_run 解释映像和公开 RUN 参数，在同一个真实 GUEST 启动调用帧中顺序执行初始化及目标。调用帧持有启动 CONTEXT、实际参数与返回关系；runtime 只执行准备好的现场，不按 HOST 阶段反复启动 TLS、DllMain 或目标。停止时该 GUEST 帧保留，后续 emu_start 从当前 CPU 和栈继续，不重新解释已经执行的初始化。
+`loader_run` 解释映像和公开 RUN 参数，在同一个真实 GUEST 启动调用帧中顺序执行初始化及目标。调用帧持有启动 CONTEXT、实际参数与返回关系；runtime 只执行准备好的现场，不按 HOST 阶段反复启动 TLS、DllMain 或目标。停止时该 GUEST 帧保留，后续 emu_start 从当前 CPU 和栈继续，不重新解释已经执行的初始化。
 
 ```c
 /* 当前线程 HOST 调用，不持项目锁，不在 VEH 中；可等待 Windows 调用及 callback。
@@ -81,88 +135,11 @@ loader_run 解释映像和公开 RUN 参数，在同一个真实 GUEST 启动调
  * 展开时随实际帧失效，不留到下次 run。
  * until 是 VA，timeout 是微秒，0 不限对应维度；二者只约束请求目标。
  * RUN 期间停用原分析 exits，公开返回后恢复；completed 只表示正常完成，不是函数返回值。
- * 停止、异常和 Python hook 异常按本页 C 控制接口的结果处理。 */
+ * 停止、异常和 Python hook 异常按 C 控制接口的结果处理。 */
 uc_err loader_run(uc_engine * __ptr64 uc, uint64_t entry,
     const uint64_t * __ptr64 arguments, uint64_t count, bool init,
     uint64_t until, uint64_t timeout, int * __ptr64 completed);
 ```
-
-### 整体关闭接口
-
-原 uc_close 的 Windows 接管分支调用 loader_close。调用方须保证资源已不再被 Windows 调用、callback 或其它线程引用；接口不预检、取消或展开这些调用。完整清理时序见 [init.c 整体关闭](#整体关闭)。
-
-```c
-/* 本线程在 HOST 中调用，调用时不持项目锁，也不在 VEH 中。
- * uc 只借用至本次关闭结束；先消费该 Uc 的 PEB 身份恢复责任，再调用 runtime_close。
- * 不释放进程期样本、依赖、TLS 载体或路径，不执行样本，也不等待其它线程退出。
- * 返回 runtime_close 的实际 uc_err；非 OK 时保留 Uc，由原公开关闭路径报告失败。
- * 已完成的身份恢复和自有资源释放不回滚，不能将失败解释为关闭前快照。
- * 成功后原 Unicorn 销毁路径结束 Uc 生命周期，本接口不另建对象。 */
-uc_err loader_close(uc_engine * __ptr64 uc);
-```
-
-### 装载与启动字段归属
-
-完整字段片段与实际定义位置见 [Unicorn 集成补丁](../L2-runtime/execute.md#装载与启动的实例成员)。loader 建立并消费映像启动及恢复责任，不另建映像状态对象。
-
-## 源文件与消费者
-
-| 声明或存储 | 目标实现源文件 | 用途与消费者 |
-|---|---|---|
-| `loader_init/run/close`、`loader_once`、`loader_backend_init` | `src/backend/loader/init.c` | 一次性进程初始化；UC Windows 接管构造入口消费 |
-
-## 后端生命周期
-
-后端的生命周期与进程相同。进程内首次调用[定制接口](#c-控制接口) `UC_CTL_WIN_INIT` 时，后端通过 `InitOnceExecuteOnce` 调用 loader 的唯一初始化回调，完成一次初始化。此后，只有 `UC_CTL_WIN_INIT` 接管的实例与后端自建的内部实例使用 Windows 后端。`uc_open` 打开的实例保持原 Unicorn 行为，不接入后端，也不触发初始化。
-
-后端不提供进程期的整体销毁入口。样本运行后，PEB、已装载模块和真实线程均已改变进程状态，因此一个进程只服务一个样本。进程期后端资源由 Windows 在进程结束时回收；实例资源仍由调用方通过 `uc_close` 释放，已结束线程的资源按 runtime 契约回收。释放实例不结束后端的生命周期。
-
-```mermaid
-flowchart TD
-    INIT["首次 UC_CTL_WIN_INIT：InitOnceExecuteOnce"] --> BASE["common_init → trace_init → common_platform_init"]
-    BASE --> STATE["region 与线程基础；CONTEXT 布局、环境和异常交接初始化"]
-    STATE --> VIEW["runtime 的统一时间、硬件画像与策略资源"]
-    VIEW --> API["api_init：通知与已有模块符号索引"]
-    POLICY["已接入的 handler：自身初始化及现有登记接口"] -.->|"按既有时序在索引建立前提供定义"| API
-    API --> GATE["syscall_init：关联已有绑定；无 handler 直接进入真实系统门"]
-    GATE --> INSTANCE["runtime_init 取得当前实例与线程资源，再调用 loader_image_init"]
-```
-
-| 部分 | 所属职责与顺序 |
-|---|---|
-| 系统入口与失败通道 | common_init 先取得系统入口与私有堆；trace_init 建立诊断日志；随后 common_platform_init 发布平台事实与既定 DEP 策略 |
-| 线程、现场与 NX | 在 guest 执行前建立 region、CONTEXT/XSTATE 布局及线程定位，并登记原有异常通知与我方 NX 入口；不扩大现场或异常接管范围 |
-| 共用时间与画像 | 初始化 runtime 内直接共用的时间与画像；具体 API 的拦截只由动态绑定决定 |
-| 策略登记 | 已接入策略通过 api_register_handlers / api_register_methods 提供既有定义；WMI、DXGI 的实际方法取得仅由对应策略初始化负责 |
-| 模块索引与服务号表 | api_init 在已有登记基础上建立索引；随后 syscall_init 关联系统模块绑定。没有策略时，两者仍正常建立普通符号和直接门路径 |
-| 实例构造 | InitOnce 完成后，当前构造准备既有线程资源，再装载目标；构造不执行样本入口、初始 TLS callback 或 DllMain |
-
-loader 作为最高组合点调用 runtime 各功能的初始化及已有登记函数；handler 是 runtime 内的完整动态 API 干预，不另立依赖层。已接入策略在 api_init 建立模块索引前提交定义，再由 syscall_init 关联绑定，不增加通用初始化回调。
-
-这些动作由实际调用顺序表达，不增加 ready 标志、策略存在标记、初始化回调协议或第二份状态。进程期资源在进程结束时由 Windows 回收；实例和线程资源仍由原取得方按各自期限释放。初始化失败沿 diagnostic 的通道可用边界处理，SetProcessDEPPolicy 的返回值继续按既定契约不作判定。
-
-## 进程期初始化入口
-
-以下是目标设计的完整声明，声明与唯一存储归 `src/backend/loader/init.c`；`loader_once` 是该目标设计的对象名。`loader_init` 在实例资源取得和 loader 装载前使用它调用系统 InitOnce；普通 `uc_open` 不进入此路径。初始化顺序由本页集中定义，不在各 ABI 或 Uc 中复制一次性状态。
-
-```c
-/* 承载模块唯一的 InitOnce，供 loader_init 在取得实例资源前完成后端初始化。 */
-static INIT_ONCE loader_once = INIT_ONCE_STATIC_INIT;
-/* Windows InitOnce 回调：初始化线程 HOST、无项目锁、非 VEH。
- * parameter/context 不交付业务数据，调用点均传 NULL。
- * 按本页初始化顺序取得进程期资源，可同步等待实际系统操作。
- * 成功返回 TRUE；实际初始化失败沿 diagnostic 已定义的通道可用边界终止，
- * 不返回 FALSE 建立重试。 */
-static BOOL CALLBACK loader_backend_init(PINIT_ONCE once, PVOID parameter, PVOID *context);
-```
-
-`loader_init` 的系统调用为 `InitOnceExecuteOnce(&loader_once, loader_backend_init, NULL, NULL)`；一次性初始化完成后，loader_init 调用 runtime_init(uc) 取得本实例执行资源，再按 path 调用 loader_image_init；未传 path 时只准备实例。首次真实线程 NX 由 runtime 自己建立唯一 Uc 并进入执行核心，不经过本页整体构造，不再次初始化 handler 或装载映像。该调用本身沿 Windows InitOnce 的同步机制完成，不增加后端锁、ready 标志或执行期发布动作。系统接口与回调原型依据 [InitOnceExecuteOnce](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-initonceexecuteonce) 和 [INIT_ONCE_FN](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nc-synchapi-pinit_once_fn)。
-
-## 接管构造入口
-
-`loader_init` 的完整声明、参数、结果与生命周期见 [本页的接管构造声明](#接管构造声明)。本文件在唯一进程期初始化完成后，调用 runtime_init 准备已有 Uc 的执行资源；path 非空时调用 loader_image_init，成功才交付 info。构造不会执行样本入口、初始 TLS 或 DllMain。
-
-## RUN 线性启动与 DLL CONTEXT
 
 | 装载结果 | RUN 的处理 |
 |---|---|
@@ -218,12 +195,11 @@ flowchart TD
 | raw / 无映像 | 无前置初始化；raw 默认调用基址，无映像需提供目标 |
 | 无目标 | 只完成所请求的初始化；没有动作则直接完成 |
 
-callback 的 HOST/GUEST 往返见[runtime 执行图](../L2-runtime/execute.md#函数控制流交接图)；分析停止及继续见[runtime 执行边界](../L2-runtime/execute.md#执行边界)。
-
+callback 的 HOST/GUEST 往返见 [runtime 执行图](../L2-runtime/execute.md#函数控制流交接图)；分析停止及继续见 [runtime 执行边界](../L2-runtime/execute.md#执行边界)。
 
 ## DLL 启动入口改写事件
 
-loader 在 RUN 自动准备 CONTEXT 的 DLL 入口成功返回、消费真实 BOOL 后，发现启动入口字段与调用前不同，即通过 trace_log 在当前线程日志同步记录一次事件，再进入自动续行。x86 / WoW64 的字段名为 EAX，x64 为 RCX。事件只包含所属模块基址、字段名、原入口与新入口；CONTEXT 中的原入口与新入口均为实际 VA，不采用公开 RUN entry 的 RVA 表示。地址采用 0x 十六进制，沿用 tid/t 前缀。下面是格式示例：
+loader 在 RUN 自动准备 CONTEXT 的 DLL 入口成功返回、消费真实 BOOL 后，发现启动入口字段与调用前不同，即通过 trace_log 在当前线程日志同步记录一次事件，再进入自动续行。x86 / WoW64 的字段名为 EAX，x64 为 RCX。事件只包含所属模块基址、字段名、原入口与新入口；CONTEXT 中的原入口与新入口均为实际 VA，不采用公开 RUN entry 的 RVA 表示。地址采用 0x 十六进制，沿用 tid/t 前缀。格式示例：
 
 ```text
 [tid=4812 t=48213383001] 异常事件：DllMain 改写启动入口，模块=0x76320000，字段=EAX，原入口=0x78e1bf28，新入口=0x4e10000
@@ -231,12 +207,23 @@ loader 在 RUN 自动准备 CONTEXT 的 DLL 入口成功返回、消费真实 BO
 
 该事件不依赖 SDK 签名，暂停后继续不重复打印；每次新的 DLL 入口调用可产生自己的事件。它描述样本对启动现场的改写，不投递 Windows exception，不写后端致命故障通道。未改写、DllMain FALSE、手工提供第三参数或纯 emu_start 调用均不补造事件。TLS callback 不产生专用日志。日志设施按既定可用契约使用。
 
+## 主 EXE TLS 寻址发布
+
+主 EXE 装载及 TLS 载体登记成功后，loader 将实际 AddressOfIndex VA 写入 runtime 唯一的 `runtime_main_tls_index_address`。它只发布后续真实线程静态 TLS 寻址所需的地址，具体声明及期限归 [runtime 线程视图](../L2-runtime/thread.md#静态-tls-寻址视图)。DLL、raw 或无静态 TLS 的构造不覆盖存活主 EXE 的该事实，Uc 关闭不清除它；loader 不另存索引地址副本或提供查询 getter。
 
 ## 整体关闭
 
-原 uc_close 的 Windows 接管路径调用 loader_close；Python close 仍返回 None 或抛出原 UcError，不增加公开 C 导出。调用方须保证资源已不再被 Windows 调用、callback 或其它线程引用，后端不为该前提增加预检、取消或展开。
+原 uc_close 的 Windows 接管路径调用 `loader_close`；Python close 仍返回 None 或抛出原 UcError，不增加公开 C 导出。调用方须保证资源已不再被 Windows 调用、callback 或其它线程引用，后端不为该前提增加预检、取消或展开。
 
-完整原型及使用约束见 [本页的整体关闭接口](#整体关闭接口)。
+```c
+/* 本线程在 HOST 中调用，调用时不持项目锁，也不在 VEH 中。
+ * uc 只借用至本次关闭结束；先消费该 Uc 的 PEB 身份恢复责任，再调用 runtime_close。
+ * 不释放进程期样本、依赖、TLS 载体或路径，不执行样本，也不等待其它线程退出。
+ * 返回 runtime_close 的实际 uc_err；非 OK 时保留 Uc，由原公开关闭路径报告失败。
+ * 已完成的身份恢复和自有资源释放不回滚，不能将失败解释为关闭前快照。
+ * 成功后原 Unicorn 销毁路径结束 Uc 生命周期，本接口不另建对象。 */
+uc_err loader_close(uc_engine * __ptr64 uc);
+```
 
 ```mermaid
 flowchart TD
@@ -249,7 +236,36 @@ flowchart TD
 
 INIT 的进程期初始化实际失败沿 common 通道边界终止；runtime 资源取得失败返回 UC_ERR_NOMEM，装载失败返回 UC_ERR_MAP。info 只在构造成功时交付；构造失败不交付 Python 对象，已取得实例由同一公开关闭路径回收。RUN 的错误不隐式关闭实例，停止与未处理异常通知保留 CPU、GUEST 在途帧和 pending；继续执行仍用同一 Uc。
 
+## 装载与启动字段归属
 
-## 主 EXE TLS 寻址发布
+`runtime_image_module` 与 `runtime_image_path` 是 runtime 与 loader 共享的唯一映像事实：由 loader 在 PE 成功装载后唯一写入，process 策略与 loader 的后续调用直接借用同一存储，不复制镜像，也不提供查询 getter。
 
-主 EXE 装载及 TLS 载体登记成功后，loader 将实际 AddressOfIndex VA 写入 runtime 唯一的 `runtime_main_tls_index_address`。它只发布后续真实线程静态 TLS 寻址所需的地址，具体声明及期限归 [runtime 线程视图](../L2-runtime/thread.md#静态-tls-寻址视图)。DLL、raw 或无静态 TLS 的构造不覆盖存活主 EXE 的该事实，Uc 关闭不清除它；loader 不另存索引地址副本或提供查询 getter。
+```c
+/* loader 在 PE 成功装载后唯一写入；handler 与 loader 直接借用同一份事实，
+ * 不复制模块或路径。进程期有效，runtime 实例及线程资源关闭不清除存活映像。 */
+extern gaddr_t runtime_image_module;
+extern const wchar_t * __ptr64 runtime_image_path;
+```
+
+以下字段是既有 Unicorn `uc_struct` 的后端扩展直接成员，由 Unicorn 集成补丁加入原 `uc_struct`，不在 `loader.h` 中另定义结构体。`loader_init` 在本线程 HOST 写出，`loader_run` / `loader_close` 同步消费；loader 建立并消费映像启动及恢复责任，不另建映像状态对象。
+
+```c
+/* uc_struct 的 Windows 后端直接成员；loader_init 在本线程 HOST 建立，
+ * loader_run/close 同步消费，Uc 销毁后失效，不延长进程期映像的所有权。 */
+gaddr_t win_image_base; /* INIT 的实际基址；RUN 将显式 entry RVA 换算为 VA。无映像为 0。 */
+gaddr_t win_entry; /* INIT 的默认入口 VA；RUN entry=0 时消费。无默认入口为 0。 */
+/* 映像判别：loader_init 成功时写，loader_run / loader_close 按它分流；runtime 不读取。 */
+typedef enum uc_win_image_kind {
+    UC_WIN_IMAGE_NONE,      /* path == NULL，未装载 */
+    UC_WIN_IMAGE_PE_EXE,    /* PE 主模块，持有身份恢复责任 */
+    UC_WIN_IMAGE_PE_DLL,    /* PE DLL */
+    UC_WIN_IMAGE_RAW,       /* 原始二进制 */
+} uc_win_image_kind_t;
+uc_win_image_kind_t win_image_kind;
+/* loader 仅在 EXE 构造实际改写本 ABI 的 PEB 主模块字段时建立以下恢复责任。
+ * slot 为实际系统字段地址，original 为改写前值；不保存第二份 owner 或当前 PEB 镜像。
+ * loader_image_detach(uc) 按承载 ABI 的系统槽宽度恢复，随后将 slot 置 0 结束责任。
+ * DLL、raw 及未改写身份的内部 Uc 的 slot 为 0，无恢复动作。 */
+gaddr_t win_image_identity_slot;
+gaddr_t win_image_identity_original;
+```

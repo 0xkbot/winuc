@@ -1,10 +1,10 @@
-# wbem_enum.c：handler 实现
+# wbem_enum：枚举对象
 
-本页对应 `src/backend/runtime/handler/wbem/wbem_enum.c`，属于 runtime 内同一个 handler 模块；按源文件说明流程和完整声明，不另拆 API handler。公共声明归 `runtime.h`，内部共享声明归 `runtime_int.h`；具体消费者和资源期限见下列契约。
+本页是[WMI 查询与对象](wbem.md)中 `wbem_enum.c` 的完整契约。
 
-## 类型与接口
+## 枚举所有权
 
-### 枚举创建与同步交付声明
+枚举对象是调用方持有的 IEnumWbemClassObject 身份，按实际 COM 引用计数存活；枚举器另持一份 query 引用，只保存 Reset/Clone 实际消费的 FORWARD_ONLY 事实。
 
 ```c
 /* 声明位于 runtime_int.h。构造的枚举器另持一份 query 引用。
@@ -21,9 +21,7 @@ IEnumWbemClassObject * __ptr64 wbem_enum_create(wbem_query_t * __ptr64 query, lo
 HRESULT wbem_enum_deliver(wbem_query_t * __ptr64 query, IWbemObjectSink * __ptr64 sink);
 ```
 
-## 枚举所有权
-
-**类型定义位置：** [src/backend/runtime/handler/wbem/wbem_enum.c](../../../../../src/backend/runtime/handler/wbem/wbem_enum.c)（`struct wbem_enum`）。
+**类型定义位置：** `src/backend/runtime/handler/wbem/wbem_enum.c`（`struct wbem_enum`）。
 
 ```c
 /* wbem_enum.c 私有布局；query、cursor 和 COM 身份共用一次分配。 */
@@ -39,8 +37,7 @@ typedef struct wbem_enum {
 
 [FORWARD_ONLY 的接口限制](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemservices-execquery)由原调用标志决定。
 
-## 本文件私有声明
-
+### 枚举对象的私有声明
 
 ```c
 /* runtime/handler/wbem/wbem_enum.c 的文件私有声明。 */
@@ -67,5 +64,3 @@ static HRESULT STDMETHODCALLTYPE enum_clone(IEnumWbemClassObject *self, IEnumWbe
 static HRESULT enum_emit(wbem_enum_t * __ptr64 enumerator, ULONG count, IWbemObjectSink * __ptr64 sink);
 static HRESULT STDMETHODCALLTYPE enum_next_async(IEnumWbemClassObject *self, ULONG count, IWbemObjectSink *sink);
 ```
-
-

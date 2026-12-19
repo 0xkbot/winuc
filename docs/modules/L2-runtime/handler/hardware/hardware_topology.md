@@ -1,10 +1,12 @@
-# hardware_topology.c：handler 实现
+# hardware_topology：处理器拓扑编码
 
-目标实现：`src/backend/runtime/handler/hardware/hardware_topology.c`。
+本页是[硬件画像](hardware.md)中 `hardware_topology.c` 的完整契约。
 
-## 处理器接口
+## 处理器计算与拓扑接口
 
-`hardware_cpuid`、`hardware_query_cpuid` 和 `hardware_processor_feature` 的完整原型与处理器能力契约归 [handler 处理器能力与 CPUID](hardware.md#处理器能力与-cpuid)。API、WMI 以及共享页消费者在当前上下文普通读取同一 Uc 的型号数据和同一画像；不执行用户 hook，不切换 ABI 或 HOST/GUEST。
+### 处理器接口
+
+`hardware_cpuid`、`hardware_query_cpuid` 和 `hardware_processor_feature` 的完整原型与处理器能力契约归 [处理器能力与 CPUID](hardware.md#处理器能力与-cpuid)。API、WMI 以及共享页消费者在当前上下文普通读取同一 Uc 的型号数据和同一画像；不执行用户 hook，不切换 ABI 或 HOST/GUEST。
 
 以下 Windows 拓扑输出接口仍归 runtime.h：
 
@@ -25,40 +27,19 @@ uint64_t hardware_processor_mask(void);
 
 型号原始数据接口的完整声明归 [runtime CPU 数据接口](../../execute.md#unicorn-cpu-数据接口)。handler 的 hardware_query_cpuid 消费该结果并应用一次画像；原始读取不依赖画像实现。
 
-## 拓扑记录
+### 拓扑记录的本次表示
 
-缓存归属的 L2 定位由 handler 的 hardware_scope_l2 唯一实现，CPUID 与本节拓扑输出共用该只读结果；完整声明见 [画像类型与处理器接口](hardware.md#画像类型与处理器接口声明)。
+```c
+typedef struct topo_record {
+    /* topo_build 生成，ex_record/legacy_record 编码为系统输出。 */
+    LOGICAL_PROCESSOR_RELATIONSHIP kind;   /* Core / Module / Cache / Package / Die / NumaNode / Group */
+    uint64_t mask;                        /* 覆盖的逻辑处理器 */
+    BYTE flags, efficiency;                /* Core：LTP_PC_SMT 与效率类；其余为 0 */
+    const hardware_cache_profile_t * __ptr64 cache; /* Cache 记录的规格 */
+} topo_record_t;
+```
 
-拓扑入口共用一套由画像生成的记录。逻辑处理器按以下规则编号：P 核 i（0–7）的两个线程为 2i、2i+1，E 核 j（0–7）为 16+j。所有逻辑处理器均位于处理器组 0，活动掩码为 0xFFFFFF。共享关系由 `caches` 的归属与 `sharing_cores` 决定：P 核缓存各核独占，E 核 L2 每 4 个 E 核共享一份，L3 由全部 16 核共享。模块（`RelationProcessorModule`）按共享 L2 的核心划分：每个 P 核一个模块，每 4 个 E 核一个模块。
-
-Ex 的全量关系包含 Die，与 [GetLogicalProcessorInformationEx](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getlogicalprocessorinformationex) 的 RelationAll 定义一致。下表列出两种记录序列。遍历顺序为核心 0–15，P 核在前；共享记录只在其覆盖的第一个核心处输出，表中称为“首次覆盖”：
-
-| 入口 | 记录顺序 |
-|---|---|
-| Ex（GetLogicalProcessorInformationEx、NtQuerySystemInformationEx 0x6B），`RelationAll` | Package、Die；每个核心依次 Core、该核心首次覆盖的 Module、L1D、L1I、该核心首次覆盖的 L2、该核心首次覆盖的 L3；最后 NumaNode、Group |
-| Ex，单一 Relationship | 上一行序列中该类记录；`RelationProcessorDie` 输出一条覆盖全部处理器的 Die 记录，并包含在 `RelationAll` 中；`RelationNumaNodeEx` 输出与 NumaNode 相同的记录，Relationship 字段为 `RelationNumaNode` |
-| 非 Ex（GetLogicalProcessorInformation、NtQuerySystemInformation 0x49） | 每个核心依次 Core、L1D、L1I、首次覆盖的 L2、首次覆盖的 L3；最后 Package、NumaNode |
-
-字段编码见 ex_record / legacy_record 的声明注释，效率类含义依据 [PROCESSOR_RELATIONSHIP](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-processor_relationship)。
-
-
-实际ABI记录大小（字节）：
-
-| 记录 | x64 | x86 |
-|---|---|---|
-| 非 Ex 每项 | 32 | 24 |
-| Ex Core / Module / Package / Die / NumaNode | 48 | 44 |
-| Ex Cache | 56 | 52 |
-| Ex Group | 80 | 76 |
-
-Win32 入口在长度不足时写出所需长度，返回 FALSE 与 ERROR_INSUFFICIENT_BUFFER，不写输出缓冲；长度足够时写入完整记录并返回 TRUE。NT 入口写出可选的 ReturnLength；长度不足时返回 STATUS_INFO_LENGTH_MISMATCH，足够时写入完整记录并返回成功。这些入口不先调用真实拓扑查询，两种位数都直接生成结果。
-
-## 两种 ABI 的输出布局
-
-拓扑生成算法的私有定义由 PE32 与 native AMD64 共同编译，读取同一固定宽度只读画像；Windows 结构体和亲和掩码按实际输出架构的 ABI 定义，不在两种位数间直接拷贝拓扑字节。
-
-## 本文件私有声明
-
+### 拓扑生成的私有声明
 
 ```c
 /* runtime/handler/hardware/hardware_topology.c 的文件私有声明。 */
@@ -82,14 +63,31 @@ static void ex_record(const topo_record_t * __ptr64 r, SYSTEM_LOGICAL_PROCESSOR_
 static void legacy_record(const topo_record_t * __ptr64 r, SYSTEM_LOGICAL_PROCESSOR_INFORMATION * __ptr64 e);
 ```
 
-## 拓扑记录的本次表示
+## 拓扑记录
 
-```c
-typedef struct topo_record {
-    /* topo_build 生成，ex_record/legacy_record 编码为系统输出。 */
-    LOGICAL_PROCESSOR_RELATIONSHIP kind;   /* Core / Module / Cache / Package / Die / NumaNode / Group */
-    uint64_t mask;                        /* 覆盖的逻辑处理器 */
-    BYTE flags, efficiency;                /* Core：LTP_PC_SMT 与效率类；其余为 0 */
-    const hardware_cache_profile_t * __ptr64 cache; /* Cache 记录的规格 */
-} topo_record_t;
-```
+缓存归属的 L2 定位由 handler 的 hardware_scope_l2 唯一实现，CPUID 与本节拓扑输出共用该只读结果；完整声明见 [画像类型与处理器接口](hardware.md#画像类型与处理器接口声明)。
+
+拓扑入口共用一套由画像生成的记录。逻辑处理器按以下规则编号：P 核 i（0–7）的两个线程为 2i、2i+1，E 核 j（0–7）为 16+j。所有逻辑处理器均位于处理器组 0，活动掩码为 0xFFFFFF。共享关系由 `caches` 的归属与 `sharing_cores` 决定：P 核缓存各核独占，E 核 L2 每 4 个 E 核共享一份，L3 由全部 16 核共享。模块（`RelationProcessorModule`）按共享 L2 的核心划分：每个 P 核一个模块，每 4 个 E 核一个模块。
+
+Ex 的全量关系包含 Die，与 [GetLogicalProcessorInformationEx](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getlogicalprocessorinformationex) 的 RelationAll 定义一致。下表列出两种记录序列。遍历顺序为核心 0–15，P 核在前；共享记录只在其覆盖的第一个核心处输出，表中称为“首次覆盖”：
+
+| 入口 | 记录顺序 |
+|---|---|
+| Ex（GetLogicalProcessorInformationEx、NtQuerySystemInformationEx 0x6B），`RelationAll` | Package、Die；每个核心依次 Core、该核心首次覆盖的 Module、L1D、L1I、该核心首次覆盖的 L2、该核心首次覆盖的 L3；最后 NumaNode、Group |
+| Ex，单一 Relationship | 上一行序列中该类记录；`RelationProcessorDie` 输出一条覆盖全部处理器的 Die 记录，并包含在 `RelationAll` 中；`RelationNumaNodeEx` 输出与 NumaNode 相同的记录，Relationship 字段为 `RelationNumaNode` |
+| 非 Ex（GetLogicalProcessorInformation、NtQuerySystemInformation 0x49） | 每个核心依次 Core、L1D、L1I、首次覆盖的 L2、首次覆盖的 L3；最后 Package、NumaNode |
+
+字段编码见 ex_record / legacy_record 的声明注释，效率类含义依据 [PROCESSOR_RELATIONSHIP](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-processor_relationship)。实际ABI记录大小（字节）：
+
+| 记录 | x64 | x86 |
+|---|---|---|
+| 非 Ex 每项 | 32 | 24 |
+| Ex Core / Module / Package / Die / NumaNode | 48 | 44 |
+| Ex Cache | 56 | 52 |
+| Ex Group | 80 | 76 |
+
+Win32 与 NT 入口的长度协商和长度不足结果见[失败边界](hardware.md#失败边界)；长度足够时按本次 ABI 写入完整记录。这些入口不先调用真实拓扑查询，两种位数都直接生成结果。
+
+## 两种 ABI 的输出布局
+
+拓扑生成算法的私有定义由 PE32 与 native AMD64 共同编译，读取同一固定宽度只读画像；Windows 结构体和亲和掩码按实际输出架构的 ABI 定义，不在两种位数间直接拷贝拓扑字节。拓扑继续使用既有同源算法并按本次 Windows ABI 生成结构。

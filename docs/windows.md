@@ -16,6 +16,7 @@ Microsoft 文档定义公开语义；内部调用关系、栈布局和分支由�
 |---|---|---|
 | K23 | Windows 11 23H2，x64 `ntoskrnl.exe` | `10.0.22621.6199` |
 | N23-64 / N23-32 | Windows 11 23H2，System32 / SysWOW64 `ntdll.dll` | `10.0.22621.6060` |
+| B23-64 / B23-32 | Windows 11 23H2，System32 / SysWOW64 `KernelBase.dll` | 分别为 `10.0.22621.6060` / `10.0.22621.6133` |
 | W23 / C23 | Windows 11 23H2，x64 `wow64.dll` / `wow64cpu.dll` | `10.0.22621.2506` |
 | N26 / B26 / K3226 | Windows 11 build 26300.9974，x64 `ntdll.dll` / `KernelBase.dll` / `kernel32.dll` | 三者均为 `10.0.26100.9974` |
 
@@ -33,11 +34,28 @@ N23-64 的线程退出路径调用 RVA `0x7088c` 的 TLS 释放例程，`0x708dd
 
 Wine 12.0-rc2 固定提交 `ebef8a7e271b403529f7f757c1e3e9e699165ff9` 的 [ntdll loader.c](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/ntdll/loader.c)以进程堆分配 `tls_module_count * sizeof(void *)` 的表，模块数增加时沿其装载流程扩展表；没有上述 N26 表前布局。该分配的实际字节数由 [HeapSize](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsize)按同一堆和原分配地址取得。该接口失败返回 `(SIZE_T)-1`，不提供 LastError。Wine 的分配方式不能用来推导 Windows 的内部布局。
 
+### 静态 TLS 更新与回收边界
+
+本节 Windows 观察的平台为 Windows 11 23H2 OS build `22631.6199`，模块为上表 N23-64 / N23-32。`LdrpHandleTlsData` 分别位于 RVA `0x4528` / `0x41940`，在真实模块 TLS 分配及索引复用时更新已存在的线程。它们取得独立的 `LdrpTlsLock`：分别位于 RVA `0x187ff8` / `0x12f490`，不是 PEB 的普通 loader lock。该平台存在 loader 工作线程，普通装载锁不构成全部 TLS 更新的同步边界。
+
+| 系统动作 | N23 机器代码及匹配符号依据 |
+|---|---|
+| 分配堆 | `LdrpTlsHeap` 全局分别位于 RVA `0x187288` / `0x12ea04`；模块块按实际对齐保存原分配地址，不能交普通私有堆分配后让 loader 释放 |
+| 更新线程 | `LdrpHandleTlsData` 在 RVA `0x487a` / `0x41bcc` 调用 `NtSetInformationProcess(ProcessTlsInformation)`，信息类为 `0x23`；输入、输出承载各条线程的实际替换结果 |
+| 返回旧存储 | 未扩容时返回被替换模块块，扩容时返回旧向量；原调用方继续按其分支释放块或延迟回收向量，不由更新接线统一释放 |
+| 线程最终回收 | `LdrpFreeTls` 分别位于 RVA `0x7088c` / `0x6ad7e`；从当前 TEB 取根，清除真实根，维护物理线程计数，释放当前块与向量并消费系统延迟存储 |
+
+`ProcessTlsInformation` 是版本相关的私有更新边界，不是 Microsoft 承诺的公开缓冲 ABI。必须按实际模块区分替换模块块和替换向量的结果，不能把某个输出辅助字段统一解释为线程 ID，也不能用总体 NTSTATUS 代替逐条已经发生的更新。当前 TEB 才是系统更新的对象，另存的非当前根不会自动得到相同更新；仅收到 DLL 通知不能使两根原子同步。后端目标接线见 [context](modules/L2-runtime/context/context.md#系统-tls-更新接线)，本节不声明跨版本补丁入口。
+
+上述固定 Wine 的 [`alloc_tls_slot`](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/ntdll/loader.c#L1323)在已持 `loader_section` 时枚举真实线程，扩展其当前向量并用新模板块替换对应槽，随后释放该槽旧块；中途失败可以发生在此前线程已经更新之后。旧向量留有延迟释放的 FIXME，不能据此声称 Wine 已完整释放所有旧向量。[`free_tls_slot`](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/ntdll/loader.c#L1416)只清空模块登记，不立即逐线程清除旧槽；下一次复用该 index 才替换旧块。[`LdrShutdownThread`](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/ntdll/loader.c#L3950)沿真实通知帧继续，最后释放当前 TEB 的 TLS。Windows 与 Wine 的回收方式分别使用，不能因配对额外调用一次系统线程 TLS 终结例程。
+
 ## 动态 TLS、FLS 与线程对象身份
 
 ### 动态 TLS 与 FLS 的系统存储
 
 Microsoft 的 [TEB 声明](https://learn.microsoft.com/en-us/windows/win32/api/winternl/ns-winternl-teb)将 `TlsSlots[64]` 定义为内联值数组，将 `TlsExpansionSlots` 定义为另外的定位字段。[TlsSetValue](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-tlssetvalue)和 [TlsGetValue](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-tlsgetvalue)操作当前线程的对应槽；静态模块 TLS vector 与这两类动态槽分别处理。官方同时注明 TEB 结构可能随版本变化，并要求应用使用访问 API，因此不能仅由公开结构推导当前各平台的硬编码偏移。
+
+[TlsAlloc](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-tlsalloc)承诺新分配索引在各线程中的槽值为零；[TlsFree](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-tlsfree)释放索引，不释放槽值指向的应用数据。B23-64 的 `TlsFree` RVA `0x77ac0` 在 PEB 锁保护下调用 `NtSetInformationThread` 的 `ThreadZeroTlsCell`（类 `0x0a`），再完成位图更新。固定 Wine 的 [`TlsFree`](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/kernelbase/thread.c#L735)也持 PEB 锁执行清槽，但位图更新和系统调用的先后次序不同。两者都不能清除仅保存在后端隐藏环境字段中的旧内联值；后端须在真实清槽点同步保存值，而不是复制系统索引位图或释放业务对象。
 
 FLS 的 [分配](https://learn.microsoft.com/en-us/windows/win32/api/fibersapi/nf-fibersapi-flsalloc)、[写入](https://learn.microsoft.com/en-us/windows/win32/api/fibersapi/nf-fibersapi-flssetvalue)和 [读取](https://learn.microsoft.com/en-us/windows/win32/api/fibersapi/nf-fibersapi-flsgetvalue)针对系统索引及当前 fiber 的槽值；没有 fiber 切换时使用当前线程的状态，见 [Fibers](https://learn.microsoft.com/en-us/windows/win32/procthread/fibers)。[FLS callback](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nc-winnt-pfls_callback_function)的触发包括 fiber 删除、线程退出和索引释放；[FlsFree](https://learn.microsoft.com/en-us/windows/win32/api/fibersapi/nf-fibersapi-flsfree)释放索引并按系统条件调用 callback，不替用户释放槽中地址所指的数据。这些公开接口不提供直接安装内部 FLS 根的接口或完整内部表布局。
 

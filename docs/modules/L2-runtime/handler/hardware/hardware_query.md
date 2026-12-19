@@ -1,15 +1,23 @@
-# hardware_query.c：handler 实现
+# hardware_query：注册表目录、字段与 SetupAPI 画像
 
-目标实现：`src/backend/runtime/handler/hardware/hardware_query.c`。
+本页是[硬件画像](hardware.md)中 `hardware_query.c` 的完整契约。
 
-## 类型与接口
+## SetupAPI 画像生成接口
+
+```c
+/* runtime.h：无项目锁、非VEH；class_id/property来自本次SetupAPI请求；true 才交付固定值，false 交原 API。
+ * 不接管设备集合或缓冲，不在返回后保存 class_id/value。 */
+bool hardware_device_value(const GUID * __ptr64 class_id, DWORD property, hardware_value_t * __ptr64 value);
+bool hardware_device_instance(const GUID * __ptr64 class_id, hardware_value_t * __ptr64 value);
+```
+
+## 注册表目录与字段接口
 
 ### 目录与注册表文本共享类型
 
-**类型定义位置：** [src/backend/runtime/runtime_int.h](../../../../../src/backend/runtime/runtime_int.h)（`enum hardware_directory`）。
+**类型定义位置：** `src/backend/runtime/runtime_int.h`（`enum hardware_directory`）。
 
 ```c
-
 typedef enum hardware_directory {
     /* 注册表路径分类和固定值枚举使用的目录索引。 */
     HARDWARE_DIRECTORY_CPU, HARDWARE_DIRECTORY_BIOS, HARDWARE_DIRECTORY_GPU_DRIVER,
@@ -17,7 +25,7 @@ typedef enum hardware_directory {
 } hardware_directory_t;
 ```
 
-## 固定注册表目录
+### 固定注册表目录
 
 hardware_query 的私有静态只读目录同时用于路径分类、命名查询和按 index 枚举；目录不复制宿主键或值。路径按 ASCII 不区分大小写匹配；SYSTEM 下的 CurrentControlSet 与 ControlSet 加三位十进制数字使用相同目录，不查询当前控制集。
 
@@ -35,7 +43,13 @@ hardware_query 的私有静态只读目录同时用于路径分类、命名查�
 
 目录内未定义的命名值返回 ERROR_FILE_NOT_FOUND / STATUS_OBJECT_NAME_NOT_FOUND，不从真实键补充字段；index 到达目录条数时返回 ERROR_NO_MORE_ITEMS。值名、类型、长度和内容全部由本项固定定义生成，A/W 编码及 NT 信息类 1/2/3/4 仍按对应输出协议交付。
 
-**类型定义位置：** [src/backend/runtime/runtime_int.h](../../../../../src/backend/runtime/runtime_int.h)（`enum hardware_value_kind`、`struct registry_field`、`struct hardware_registry_directory`）。
+RegGetValue 未指定子键视图时，HKLM + subkey 形式直接定位目录，真实子键和值不存在不影响应答。显式指定视图时，由 [registry](../registry.md#输出与编码) 先按该视图打开子键，使用其实际路径。只接收 HKEY 的接口仍使用调用方已有键；NtQueryKey 仅取得该键的路径，不读取设备分类或画像内容。真实键的打开、关闭和表外查询沿 Windows，不维护键句柄寿命状态。
+
+GUID 直接按系统比较操作处理；名称比较直接使用标准字符串函数，不保留同参包装。身份文本直接使用标准格式化，路径与固定值名按 ASCII 大小写规则比较。拓扑继续使用既有同源算法并按本次 Windows ABI 生成结构。
+
+### 值类型与字段定义
+
+**类型定义位置：** `src/backend/runtime/runtime_int.h`（`enum hardware_value_kind`、`struct registry_field`、`struct hardware_registry_directory`）。
 
 ```c
 typedef enum hardware_value_kind {
@@ -52,20 +66,12 @@ typedef struct registry_field {
 struct hardware_registry_directory {
     uint64_t first, count; /* 静态字段数组的起点和数量，供命名查询和按 index 枚举。 */
 };
+typedef struct hardware_registry_directory hardware_registry_directory_t;
 ```
 
-设备/注册表字段、目录选择与 PCI/磁盘/CPU 固定身份的生成算法同源编译为普通版本及 PE32 承载的 AMD64 版本。公共接口只暴露目录的不透明类型，调用方通过查询函数读取内容；原生接口只消费共享目录和本次调用帧的输出，内部目录使用统一 64 位指针和结构，不再区分 PE32/AMD64 数据版本。身份文本直接使用标准格式化，路径与固定值名按 ASCII 大小写规则比较。拓扑继续使用既有同源算法并按本次 Windows ABI 生成结构。
+公共接口只暴露目录的不透明类型，调用方通过查询函数读取内容；原生接口只消费共享目录和本次调用帧的输出。
 
-固定画像的原生 Windows ANSI 代码页（ACP）转换通过 native ntdll 的 RtlMultiByteToUnicodeN / RtlUnicodeToMultiByteN 接受显式源长度和目标容量，包含终止符时显式计入源长度；它不替代普通 A/W API 的通用编码行为。
-
-RTL 使用系统启动时的 ACP，且容量截断不以失败状态表达，见 [MultiByteToUnicodeN](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlmultibytetounicoden) 和 [UnicodeToMultiByteN](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlunicodetomultibyten)。
-
-RegGetValue 未指定子键视图时，HKLM + subkey 形式直接定位目录，真实子键和值不存在不影响应答。显式指定视图时，由 [registry](../registry.md#输出与编码) 先按该视图打开子键，使用其实际路径。只接收 HKEY 的接口仍使用调用方已有键；NtQueryKey 仅取得该键的路径，不读取设备分类或画像内容。真实键的打开、关闭和表外查询沿 Windows，不维护键句柄寿命状态。
-
-GUID 直接按系统比较操作处理；名称比较直接使用标准字符串函数，不保留同参包装。
-
-## 本文件私有声明
-
+### 注册表查询的私有声明
 
 ```c
 /* runtime/handler/hardware/hardware_query.c 的文件私有声明。 */
@@ -77,7 +83,7 @@ static bool single_component(const wchar_t * __ptr64 path);
 static void registry_field_value(const registry_field_t * __ptr64 field, hardware_value_t * __ptr64 value);
 ```
 
-## 注册表字段数组的目录偏移
+### 注册表字段数组的目录偏移
 
 ```c
 /* 各固定目录在hardware_registry_fields中的起始下标。 */
@@ -90,10 +96,9 @@ enum {
 };
 ```
 
-## 注册表画像生成接口
+### 注册表画像生成接口
 
 ```c
-typedef struct hardware_registry_directory hardware_registry_directory_t;
 /* runtime.h：无项目锁、非VEH；path为终止UTF-16路径；返回静态目录借用，表外为 NULL。
  * 以下目录操作无项目锁、无系统等待，调用方不释放目录或枚举名称。 */
 const hardware_registry_directory_t * __ptr64 hardware_registry_find(const wchar_t * __ptr64 path) UC_ABI(hardware_registry_find);

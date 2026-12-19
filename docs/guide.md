@@ -107,7 +107,7 @@ PowerShell 脚本保存为带 BOM 的 UTF-8，使 Windows PowerShell 5.1 按 UTF
 
 ### 编译模式与关键选项
 
-[`scripts/build.ps1`](../scripts/build.ps1) 使用 Ninja 单配置生成器，固定设置 `CMAKE_BUILD_TYPE=RelWithDebInfo`，生成带调试信息的优化构建。构建和 wheel 打包共用此配置；脚本没有单独选择 Debug / Release 的参数。配置含义见 [CMake 构建类型](https://cmake.org/cmake/help/latest/variable/CMAKE_BUILD_TYPE.html)。
+`scripts/build.ps1` 使用 Ninja 单配置生成器，固定设置 `CMAKE_BUILD_TYPE=RelWithDebInfo`，生成带调试信息的优化构建。构建和 wheel 打包共用此配置；脚本没有单独选择 Debug / Release 的参数。配置含义见 [CMake 构建类型](https://cmake.org/cmake/help/latest/variable/CMAKE_BUILD_TYPE.html)。
 
 C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`。clang-cl 的 `returns_twice` 属性参与 Unicorn 执行循环的寄存器分配，原因见 [runtime 的专用跳转](modules/L2-runtime/execute.md#x64-跳转缓冲区)；本项目不支持改用 MSVC cl 构建。
 
@@ -116,7 +116,7 @@ C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`
 | `x64` | `x64` | 使用 x64 工具链默认目标 | `ml64.exe` | `build/x64` |
 | `x86` | `x64_x86` | `-m32` | `ml.exe` | `build/x86` |
 
-两种目标共用根目录 [`CMakeLists.txt`](../CMakeLists.txt) 中的后端选项。二开 C 源码使用 `/clang:-std=gnu11`；`/W4 -Wswitch-enum -Werror` 将告警和闭集枚举遗漏作为编译错误，`-Wno-unused-parameter` 允许同原型 handler 保留未使用的形参。Windows 目标宏为 `_WIN32_WINNT=0x0A00`、`WIN32_LEAN_AND_MEAN`、`UNICODE` 和 `_UNICODE`。这些语言和告警选项不扩大到第三方未修改源码。
+两种目标共用根目录 CMakeLists.txt 中的后端选项。二开 C 源码使用 `/clang:-std=gnu11`；`/W4 -Wswitch-enum -Werror` 将告警和闭集枚举遗漏作为编译错误，`-Wno-unused-parameter` 允许同原型 handler 保留未使用的形参。Windows 目标宏为 `_WIN32_WINNT=0x0A00`、`WIN32_LEAN_AND_MEAN`、`UNICODE` 和 `_UNICODE`。这些语言和告警选项不扩大到第三方未修改源码。
 
 以下选项参与执行与异常契约，均由 CMake 自动设置：
 
@@ -125,7 +125,7 @@ C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`
 | PE32 内嵌的 AMD64 C 源文件 | `/clang:-fno-builtin` | 由根目录的自定义命令单独编译，生成 AMD64 对象 |
 | 上述共源编译及真实 WoW64 适配的 AMD64 C 源文件 | `/EHa` | 启用异步异常处理；嵌入 AMD64 编译统一定义 `UC_WIN_NATIVE64`，同源接口以对应 ABI 的内部链接名调用 |
 | 链接 | `/INCREMENTAL:NO` | 禁用增量链接，汇编导出的陷阱桩与探测指令标号必须指向真实指令，不能由 ILT 跳板替代 |
-| x86 的 `runtime/context/context_x86.asm` | `/safeseh` | 生成与 x86 SafeSEH 兼容的汇编对象 |
+
 
 普通内部复制统一使用完整 64 位指针和 `memcpy`，初始化与运行期相同，不捕获内部取址错误或为它保留专用编译选项。公开脚本内存与真实 Windows CONTEXT 参数只在各自既定接口边界处理实际异常；不将这些边界扩展为普通读取的观察或恢复协议。
 
@@ -240,7 +240,7 @@ bash scripts/build-wine.sh src/third_party/wine build/wine-context
 | `wine-wow64-context.patch` | [现场安装与异常桥](modules/L2-runtime/exception.md#wine-现场安装与异常桥)中的 FP/XSTATE 和异常交接 |
 | `wine-amd64-continue-segments.patch` | [原生完整现场恢复](modules/L2-runtime/context/context.md#现场安装与续行原语)安装请求的 CS/SS，由既有系统返回恢复执行模式 |
 | `wine-registry-output.patch` | [注册表失败输出](modules/L2-runtime/handler/registry.md#输出与编码) |
-| `wine-peb-affinity.patch` | [Wine 亲和性兼容](modules/L2-runtime/handler/process.md#执行策略边界) |
+| `wine-peb-affinity.patch` | [Wine 亲和性兼容](modules/L2-runtime/handler/process.md#wine-亲和性兼容) |
 
 后端使用相同的系统现场、异常、注册表与亲和性接口，修补运行目录由上述构建统一取得。
 
@@ -321,12 +321,12 @@ WinUc 根据内置的 API 函数声明解析参数和返回值，并始终记录
 
 ```text
 [tid=4812 t=48213376000] 样本装载：基址=0x180000000，入口=0x180001000，首选基址请求=否，重定位=否
-[tid=4812 t=48213382002] VirtualProtect 保护改写：请求=0x40，实际=0x4，可见旧保护=0x20，返回=1
+[tid=4812 t=48213382002] VirtualProtect 保护改写：请求=0x40，实际=0x4，可见旧保护=0x20
 [tid=4812 t=48213382404] Sleep 延时改写：1000ms 改为 50ms
-[tid=4812 t=48213382505] IsDebuggerPresent 模拟返回：0
+[tid=4812 t=48213382505] IsDebuggerPresent 模拟
 ```
 
-运行时，WinUc 在完成相应动作后写入这些记录。如果某条干预记录已经包含该调用的返回值，就不会再为它重复输出普通结果行。详细定义见[干预行为记录](modules/L1-common/trace.md#干预行为记录)。
+运行时，WinUc 在完成相应动作后写入这些记录。干预记录只写动作和前后值，本次调用的返回值由真实返回后的普通结果行给出。详细定义见[干预行为日志的输出约定](modules/L2-runtime/api/call.md#干预行为日志的输出约定)。
 
 ### 后端故障
 
