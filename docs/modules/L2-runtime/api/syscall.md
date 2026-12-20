@@ -16,11 +16,13 @@
 
 ## 系统调用控制流
 
-服务槽位在编译期从项目附带的固定 Wine 12 环境生成，具体来源见[构建期槽位数据](#构建期槽位数据)。运行期只按实际 ABI 和 EAX 直接取槽；不读取 ntdll 导出或入口指令，不分配、排序或建立服务索引。
+服务槽位在编译期分别生成 Wine 与 Windows 两个平台版本，每个平台再按实际 ABI 分表，具体来源见[构建期槽位数据](#构建期槽位数据)。运行期只读借用 common 的既有 `g_platform_wine` 选择平台表，再按实际 ABI 和 EAX 直接取槽；不读取 ntdll 导出或入口指令，不分配、排序或建立服务索引，也不保存另一份平台标识或选表状态。
 
 ```mermaid
 flowchart TD
-    SLOTS["编译期从附带 Wine 12 环境生成静态服务槽位<br/>名称、签名、syscall handler 入口"] -.-> SLOT["按实际 ABI 选择数组<br/>按 EAX 直接读取槽位"]
+    WINE["构建期：固定 Wine 12 的各 ABI 服务号"] -.-> SLOTS["分别生成 Wine / Windows 静态槽位<br/>共用同 ABI 的名称、签名与 syscall handler"]
+    WINDOWS_DATA["构建期：测试机提取或微软官方下载的<br/>对应版本 x86/x64 ntdll.dll 服务号"] -.-> SLOTS
+    SLOTS -.-> SLOT["按 g_platform_wine 和实际 ABI 选择数组<br/>按 EAX 直接读取槽位"]
     INSN["Unicorn：SYSCALL / SYSENTER / INT 2Eh<br/>用户 hook 未消费"] --> EXIT["runtime_syscall_exit<br/>或 runtime_cpu_exception 的 INT 2Eh 路由<br/>写入门种类与返回地址（下一条指令）"]
     EXIT --> LOOP["退出内层 → runtime_execute 内部循环<br/>uc_win_x86_state_get"]
     LOOP --> PREP["syscall_prepare<br/>按门 ABI 取得原参数区地址"]
@@ -75,18 +77,22 @@ typedef struct syscall_state {
 
 ```c
 /* runtime_int.h；syscall 所有，构建时生成并链接，进程期只读。
- * 所属数组确定实际 ABI，数组下标就是服务号；不保存普通导出函数项或目标地址。 */
+ * 所属数组确定平台与实际 ABI，数组下标就是该平台的服务号；不保存普通导出函数项或目标地址。 */
 typedef struct syscall_slot {
     const char * __ptr64 name; /* 静态服务名称；本次入口日志消费。 */
     const api_signature_t * __ptr64 signature; /* 同 ABI 生成签名图的只读借用；参数和结果日志消费。 */
     gaddr_t entry; /* 本 ABI 的 syscall handler 入口；0 表示不干预，经原生门入口进入真实系统服务。 */
 } syscall_slot_t;
-/* 由现有签名生成流程输出；服务号取自编译期附带的固定 Wine 12 环境，按各 ABI 生成 NT 槽位。
- * 名称、签名和入口随映像存活，不分配、不登记，也不依赖 DLL 导出索引发布。 */
+/* 由现有签名生成流程分别输出 Windows / Wine NT 槽位，具体编号来源归构建期槽位数据。
+ * syscall_prepare 只读 g_platform_wine 选平台，再按实际门 ABI 选数组。
+ * 两个平台数组引用同 ABI 的既有签名和 handler，名称、签名和入口随映像存活，
+ * 不分配、不登记，也不依赖 DLL 导出索引发布。 */
 #if !defined(_WIN64)
-extern const syscall_slot_t syscall_slots_x86[];
+extern const syscall_slot_t syscall_slots_windows_x86[];
+extern const syscall_slot_t syscall_slots_wine_x86[];
 #endif
-extern const syscall_slot_t syscall_slots_x64[];
+extern const syscall_slot_t syscall_slots_windows_x64[];
+extern const syscall_slot_t syscall_slots_wine_x64[];
 ```
 
 ## 门种类
@@ -106,7 +112,7 @@ void runtime_syscall_exit(uc_engine * __ptr64 uc, runtime_syscall_gate_t gate);
 
 **类型定义位置：** `src/backend/runtime/runtime.h`（`enum runtime_syscall_gate`）。
 
-服务号取 EAX。实际 CS 决定本次 ABI：AMD64 使用 SYSCALL，x86 使用 SYSENTER / INT 2E；两种 ABI 的静态服务槽位互不混用，后端编译位数不参与选择。下表只说明门指令处参数的原始位置，即 handler 与日志读取参数的位置；原 `UC_HOOK_INSN` 及其它中断仍按其既定语义消费。
+服务号取 EAX。`g_platform_wine` 决定使用 Wine 还是 Windows 编号，实际 CS 决定本次 ABI：AMD64 使用 SYSCALL，x86 使用 SYSENTER / INT 2E；不同平台、不同 ABI 的静态服务槽位互不混用，后端编译位数不参与运行期选表。下表只说明门指令处参数的原始位置，即 handler 与日志读取参数的位置；原 `UC_HOOK_INSN` 及其它中断仍按其既定语义消费。
 
 | 门 | 前四参数 | 原参数区起点 |
 |---|---|---|
@@ -142,7 +148,7 @@ typedef struct runtime_syscall_gate_stack {
 | x86 门入口 `context_syscall_gate_sysenter` | 按 Windows 快速系统调用约定以 EDX=ESP 执行 `sysenter`；返回后用门约定允许破坏的寄存器走同一出口 |
 | x86 门入口 `context_syscall_gate_int2e` | 按 Windows `INT 2Eh` 约定执行真实 `int 2eh`；返回经同一出口 |
 | 返回出口 `context_syscall_exit_tail_x64` / `context_syscall_exit_tail_x86` | 每 ABI 一段；handler 主体以 NTSTATUS 返回后进入，按当前 SP 匹配门帧栈并跳到 `next_pc`；只使用该 ABI 门约定允许破坏的寄存器 |
-| HOST 后端块定位 | 与 `common_thread_tls()` 相同的 TLS 访问路径读取本模块的 `common_host_tls_slot`，其值即 HOST 后端块地址，再按固定偏移读门帧栈：原生 x64 经 TEB64 TLS vector 本模块槽；WoW64 的 PE32 内嵌 AMD64 代码经 TEB64 与 TEB32 的实际关系读 TEB32 TLS vector 本模块槽（[WoW64 关系](../../../windows.md#跨模式执行与-wow64)）；x86 经 TEB32 槽 |
+| HOST 后端块定位 | 与 `common_thread_tls()` 相同的 TLS 访问路径读取本模块的 `common_host_tls_slot`，其值即 HOST 后端块地址，再按固定偏移读门帧栈：原生 x64 经 TEB64 TLS vector 本模块槽；WoW64 的 PE32 内嵌 AMD64 代码经 TEB64 与 TEB32 的实际关系读 TEB32 TLS vector 本模块槽（[WoW64 关系](../../../windows/wow64.md#跨模式执行与-wow64)）；x86 经 TEB32 槽 |
 | 受管返回 | `next_pc` 位于受管页，到达时按我方 NX 交回 HOST，`syscall_return` 按返回 PC 匹配 |
 
 x86 门在 WoW64 下的语义：门入口按原样执行该 ABI 的门指令，指令在兼容模式下的实际效果、故障与异常由处理器及 Windows/Wine 如实处理；后端不做 32→64 位转换，不替样本生成 `Wow64Transition` 路径，也不改写指令。样本按真实 Windows 方式经其他转换入口进入系统的代码不经过本模块。
@@ -180,14 +186,14 @@ syscall handler 按系统调用惯例进入，不是带 C 形参的函数调用�
 
 各模块的 syscall handler 用 `SYSCALL_ARG` 读取参数后，普通调用同一同原型 handler 主体；需要原函数时由所属模块已有的普通导出关联提供原目标，不从服务号反查地址。无 handler 的服务不增加逐服务入口，也不转调普通 NT 导出。原参数区借用至调用返回或 Windows 展开，不存入 TLS、实例或全局对象；读取的实际异常沿 Windows 分派与展开，不作预检，不转为后端致命失败。
 
-普通 NT 导出按函数地址取得导出函数项的 `hook`；系统调用按实际 ABI 和服务号直接取得 `slot.entry`，两者没有槽位到导出函数项的引用。
+普通 NT 导出按函数地址取得导出函数项的 `hook`；系统调用按 Windows/Wine 平台、实际 ABI 和服务号直接取得 `slot.entry`，两者没有槽位到导出函数项的引用。
 
 ## 门准备接口
 
 ```c
 /* 内层 CPU 已经停止，由本线程在 HOST 中调用；调用方不持项目锁，不能位于 VEH 中。
  * context 是本次交接 CPU，gate 来自本次门指令退出。arguments 返回原参数区的完整地址，供日志取值。
- * NT 服务按实际 ABI 与 EAX 直接读取静态槽位并返回只读借用；非 NT 服务返回 NULL。
+ * NT 服务按 g_platform_wine、实际 ABI 与 EAX 直接读取对应平台静态槽位并返回只读借用；非 NT 服务返回 NULL。
  * slot.entry 非零时把 context 的 PC 设为 slot.entry；否则设为本 ABI 该门的原生门入口
  * （见原生门代码与返回出口）。两种情况都按 context 的 SP 与 PC（门指令下一条）压入
  * runtime_host_tls_t.syscall_gates 一帧；门帧栈满沿 common 致命边界处理。
@@ -216,9 +222,18 @@ void syscall_return(syscall_state_t * __ptr64 state, const runtime_cpu_state_t *
 
 ## 构建期槽位数据
 
-完整布局与数组声明见[静态服务槽位声明](#静态服务槽位声明)。服务号的具体构建来源为项目附带的固定 Wine 12.0-rc2 环境；固定源码提交与项目补丁随 [Wine 构建与运行](../../../guide.md#wine-构建与运行)确定。编译期从该环境取得各实际 ABI 的 NT 服务号并生成静态槽位，同一构建产物用于项目既定的 Windows 10/11 与固定 Wine 平台范围。运行期按实际 ABI 和原服务号直接读取槽位，不探测系统版本、遍历 ntdll 或从入口指令提取编号，也不另建按 Windows build 选择的服务表。
+完整布局与数组声明见[静态服务槽位声明](#静态服务槽位声明)。服务号是构建输入，Wine 与 Windows 分别采集、生成，不能共用一套编号：
 
-现有签名生成流程输出实际消费者需要的 syscall 槽位及对应签名引用：WoW64 生成 x86/x64 槽位，原生 x64 只生成 x64 槽位；生成定义按 HOST 数据布局编译，不在内嵌 AMD64 单元重复定义。数组下标直接编码服务号；handler 所属模块的 syscall handler 入口作为 runtime 内部链接符号供生成数组引用，按目标 ABI 选择实际链接版本，不新增发布地址函数、注册回调或第二份策略实现。未干预的 NT 服务仍保留名称及已知签名，`entry` 为 0；没有 SDK 签名时按既有名称日志契约处理。
+| 平台版本 | 构建数据来源 | 按 ABI 生成的槽位 |
+|---|---|---|
+| Wine | 项目附带的固定 Wine 12.0-rc2，使用项目补丁后的实际系统模块；固定提交与补丁归 [Wine 构建与运行](../../../guide.md#wine-构建与运行) | `syscall_slots_wine_x86` / `syscall_slots_wine_x64` |
+| Windows | 从 Windows 测试机器提取的实际 x86/x64 `ntdll.dll`，或从微软官方取得的对应版本 DLL 映像 | `syscall_slots_windows_x86` / `syscall_slots_windows_x64` |
+
+从测试机器提取时，使用 64 位采集工具读取 `System32` 的 x64 模块与 `SysWOW64` 的 x86 模块，以实际映像的架构和版本确定构建来源。也可从微软官方符号服务器取得对应版本的 DLL 二进制，支持依据见 [Microsoft Debugging with Symbols](https://learn.microsoft.com/en-us/windows/win32/dxtecharts/debugging-with-symbols#symbol-servers)。构建期解析这些实际映像的 NT 导出与服务入口编号，再以服务名关联既有签名及 syscall handler；这项离线采集不改变运行期按编号直接取槽的契约。Windows 表的编号对应所采集的 Windows 系统版本，不由 Wine 编号推导，也不将单个版本的编号视为全部 Windows 10/11 版本的共同编号。
+
+现有签名生成流程输出实际消费者需要的两个平台版本的 syscall 槽位及对应签名引用：WoW64 为 Wine、Windows 各生成 x86/x64 槽位，原生 x64 为两平台各生成 x64 槽位；生成定义按 HOST 数据布局编译，不在内嵌 AMD64 单元重复定义。同 ABI 的名称、签名及 handler 在两个平台表间共用，平台差异只体现在编号到槽位的映射。数组下标直接编码所属平台的服务号；handler 所属模块的 syscall handler 入口作为 runtime 内部链接符号供生成数组引用，按目标 ABI 选择实际链接版本，不新增发布地址函数、注册回调或第二份策略实现。未干预的 NT 服务仍保留名称及已知签名，`entry` 为 0；没有 SDK 签名时按既有名称日志契约处理。
+
+运行期只读取初始化已发布的 `g_platform_wine`，按平台、实际 ABI 和原服务号直接取槽，不探测系统版本、遍历 ntdll 或从入口指令提取编号，也不另建按 Windows build 选择的运行期服务表。
 
 普通 API 地址登记、DLL 装卸、别名归并和 `api_match` 不写入、不清除这些槽位。日志参数里的真实函数指针仍可按既有规则识别名称；待返回记录只保存返回实际需要的签名和边界，不保存槽位或普通导出函数项副本。
 

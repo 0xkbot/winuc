@@ -253,9 +253,12 @@ flowchart LR
 |---|---|---|
 | Win32 `MEM_RELEASE`，长度为零 | 调用前通过本次实际 ABI 的私有 `NtQueryVirtualMemory` 取得请求地址所在分配的 AllocationBase，再从该基址累加 AllocationBase 相同的连续区段，将范围保存在本次调用栈；请求地址为 `MEM_FREE`（不在任何分配内）时范围为空，原调用按 Windows 返回失败 | 成功时由 `memory_release` 撤销归属、移除 region 并发布失效 |
 | Win32 `MEM_RELEASE`，长度非零（占位符拆分） | 实际范围 | `memory_release` 撤销归属、移除 region 并发布失效 |
-| Win32 `MEM_DECOMMIT` | 后端不查询分配范围；Windows 按原请求处理 | `runtime_cache_invalidate(请求范围)`，不改变 region 表 |
+| Win32 `MEM_DECOMMIT`，长度非零 | Windows 按原请求处理；取请求实际覆盖的页对齐范围 | `runtime_cache_invalidate(实际范围)`，不改变 region 表 |
+| Win32 `MEM_DECOMMIT`，长度为零 | 原调用成功后，复用 `allocation_range`，通过本次实际 ABI 的私有 `NtQueryVirtualMemory` 取得仍保留的分配基址，并累加 AllocationBase 相同的连续区段 | `runtime_cache_invalidate(完整分配范围)`，不改变 region 表 |
 | Nt，FreeType 含 `MEM_RELEASE` | 系统回写范围 | `memory_release` 撤销归属、移除 region 并发布失效 |
 | Nt，FreeType 含 `MEM_DECOMMIT` | 系统回写范围 | `runtime_cache_invalidate(回写范围)`，不改变 region 表 |
+
+`VirtualFree` 及目标为本进程的 `VirtualFreeEx` 按原实参调用本次绑定的原函数。地址为原分配基址且长度为零的 `MEM_DECOMMIT` 会取消提交整个原分配范围；成功后 reservation 仍存在，因此范围查询在原调用成功后完成，不提前查询或保存范围。`allocation_range` 以 Windows 的真实 AllocationBase 为依据，覆盖同一分配内原有不同提交状态或保护的区段；不从 region 或脚本归属记录推算长度。本次 handler 仅用 `gaddr_t` 基址和 `uint64_t` 长度局部值向 `runtime_cache_invalidate` 发布一次范围失效，由各 Uc 的既有 HOST 同步边界清理相交 TB 与对应 TLB。decommit 保留 region、逻辑 X 及 reservation 归属。原调用失败或异常时，不执行该完成查询，也不发布失效。零长度的系统语义见 [VirtualFree](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualfree)。
 
 内部查询失败（而非 `MEM_FREE`）属于后端缺陷，沿来源修复，不转换为“范围为空”或默认值。原生 AMD64 `NtFreeVirtualMemory` 同样消费成功后的系统回写范围，不在调用前查询整个 reservation。原 NT 调用在真实 AMD64 帧中返回 STATUS_SUCCESS 后，共源策略在本帧按 AMD64 指针和 SIZE_T 宽度读取两个输出槽，再按该模块的权威布局直接更新同一份元数据；不传递原参数槽，也不按承载位数收窄实际 guest 范围。
 
@@ -336,7 +339,7 @@ x64 CFG 宿主中的 Unicorn 执行循环使用[自有跳转实现](../execute.m
 
 ## 指令缓存同步
 
-生成或修改代码后，样本沿 Windows 的[指令缓存一致性契约](../../../windows.md#动态代码与指令缓存)同步。内存模块接管原型如下；Win32 入口登记在 kernel32/kernelbase，NT 入口登记在 ntdll，并沿原 syscall 路径处理：
+生成或修改代码后，样本沿 Windows 的[指令缓存一致性契约](../../../windows/memory.md#动态代码与指令缓存)同步。内存模块接管原型如下；Win32 入口登记在 kernel32/kernelbase，NT 入口登记在 ntdll，并沿原 syscall 路径处理：
 
 handler 在 GUEST 的真实调用帧调用原目标，不改参数、返回值或失败语义。本进程请求成功后，在当前 GUEST 帧发布 UC 翻译失效事件：HOOK 以请求范围的实际映射类型判断，整进程请求（`lpBaseAddress == NULL`）或范围含 `MEM_IMAGE` / `MEM_MAPPED` 区段（存在同一 section 的执行别名）时发布明确全清事件，各接管实例在自身 HOST 执行边界清除全部 TB；其余普通私有内存按请求范围发布范围事件，超过页数上限时由 cache 升级为全清。所属 Uc 在原 HOST 执行边界消费；其它进程请求仍由 Windows 完成，不修改本进程 UC。消费、线程归属和生命周期由[跨实例变更与所有权](../memory/cache.md#跨实例变更与所有权)定义；系统缓存刷新不能替代 UC 缓存失效。
 
@@ -381,7 +384,10 @@ static bool alloc_commit(DWORD type, DWORD protect, gaddr_t base, uint64_t n); /
  * previous/address/size 槽均为本次借用，不保存；我方撤 X 系统调用失败沿本章边界终止。 */
 static void protect_finish(const api_export_t *function, bool fix, bool previous_x, bool removed, DWORD protect,
                            DWORD *previous, bool nt, uint32_t result);
-static void allocation_range(gaddr_t address, gaddr_t *base, uint64_t *n); /* 查询同一 AllocationBase 的连续区段，定义本次基址/长度，不建立分配副本。 */
+/* 在当前 GUEST handler 帧查询同一 AllocationBase 的完整连续范围，不持项目锁、非 VEH。
+ * release / 解除映射在原调用前使用；Win32 零长度 decommit 在原调用成功后使用仍保留的 reservation。
+ * base/n 仅借用本次调用栈的输出槽，不取得分配所有权、不建立分配副本；查询失败沿本章内部失败边界。 */
+static void allocation_range(gaddr_t address, gaddr_t *base, uint64_t *n);
 static void query_view(MEMORY_BASIC_INFORMATION64 * __ptr64 info); /* 统一64位内部查询值修正；外部32位输出仅在实际API交付处转换，不改系统查询结果状态。 */
 ```
 
@@ -394,10 +400,10 @@ enum { NAME_BYTES = 0x10000, WRITE_CHUNK = 0x10000 };
 
 | 实际失败 | 处理与边界 |
 |---|---|
-| Windows 原调用失败（分配、改权、释放、映射、查询） | 原返回值、错误值或异常沿 Windows 调用帧交样本；不提交 region、NX 或脚本归属，不修正输出 |
+| Windows 原调用失败（分配、改权、释放、映射、查询） | 原返回值、错误值或异常沿 Windows 调用帧交样本；不提交 region、NX 或脚本归属，不修正输出；零长度 decommit 不查询完成范围、不发布缓存失效 |
 | 我方撤 X 或恢复保护实际失败 | 按 [common 致命终止](../../L1-common/trace.md#致命终止)记录 `operation=NtProtectVirtualMemory`、实际状态、地址与长度后终止，不伪装为样本失败 |
 | 本进程写入后需要发布失效 | 成功与失败可能已有部分效果相同，均按实际尝试范围发布；不读取系统未承诺的完成量 |
 | 归档查询、目录/文件创建、写入或关闭的实际系统调用失败 | 在发现处写入 `trace/runtime-fault.log` 后按 common 致命终止；部分文件保留；不改变原 API 返回值 |
-| 内部查询或读取失败（包括 release/解除映射前的分配范围查询、页状态查询） | 后端缺陷，沿来源修复；不转换为“范围为空”、默认值或不缓存结论（真实的 `MEM_FREE` 页面语义仍按 Windows 结果处理） |
+| 内部查询或读取失败（包括 release/解除映射前、零长度 decommit 成功后的分配范围查询及页状态查询） | 后端缺陷，沿来源修复；不转换为“范围为空”、默认值或不缓存结论（真实的 `MEM_FREE` 页面语义仍按 Windows 结果处理） |
 | 原调用抛出异常而未正常返回 | 沿 Windows 原帧分派与展开；不归档该次调用，不提交元数据 |
 | 归档以外的普通跨进程请求 | 只执行原 Windows 调用，不提交 region、不打印干预行 |

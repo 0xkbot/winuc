@@ -17,7 +17,7 @@ execute 是公开执行入口与宿主续行的权威处。`uc_emu_start` 经原
 ```c
 /* 本线程在 HOST 中准备已有 uc 的执行资源，调用时不持项目锁，也不在 VEH 中。
  * uc 仅本次借用；取得自有样本栈及必要线程资源，写入唯一 Uc 槽并登记身份。
- * 本线程尚无配对时调用 context_env_open(CONTEXT_ENV_ORIGIN_HOST)：Windows 原 vector 归 HOST，合成 GUEST 环境。
+ * 本线程尚无配对时调用 context_env_open(CONTEXT_ENV_ORIGIN_HOST)：保存 HOST 当前非 TLS 环境，建立 GUEST 必要初值和线程身份记录，保持系统 TLS 原表。
  * 不接收映像路径、RVA、init 或 loader 输出，不运行目标入口、TLS 或 DllMain。
  * 首次真实线程 NX 直接使用 runtime 的线程接入路径，不调用最高层 loader 构造。
  * 自有栈分配失败返回 UC_ERR_NOMEM；其它不可继续的实际内部资源失败沿 common 处理。
@@ -193,7 +193,7 @@ flowchart TD
 | 通知日志 | 系统异常码、地址及实际参数沿 [现有线程日志](exception.md#未处理异常通知日志)输出；不新增 Python 异常对象或专用通道 |
 | 禁止额外协议 | 不主动 RtlUnwind/RtlUnwindEx，不创建公共完成入口、完成 PC、异常包或回调收尾状态机；标准系统回调只承担必要交接 |
 
-系统机制依据：[Windows 未处理异常与终止](../../windows.md#未处理异常与终止)、[SetUnhandledExceptionFilter](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setunhandledexceptionfilter)。
+系统机制依据：[Windows 未处理异常与终止](../../windows/termination.md#未处理异常与终止)、[SetUnhandledExceptionFilter](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setunhandledexceptionfilter)。
 
 ### 事件处理
 
@@ -270,7 +270,7 @@ runtime_exit_input_t win_exit;
 
 `win_stack_allocation_base` 只回答分配归属和释放地址。首次真实线程接入取得的 HOST 栈由 [thread 模块 TLS](thread.md#线程状态与交接接口)直接持有，不写入这个 Uc 字段；Windows 原 GUEST 栈不由后端释放。
 
-配对建立时已发布线程身份记录；公开构造和首次受管线程建立唯一 Uc 后，调用 [runtime_thread_register(uc)](thread.md#线程身份索引)写入该记录的唯一 Uc 槽。停止、继续、真实 callback 与公开执行返回均不改变槽值；实例销毁前先注销 Uc。记录和身份句柄继续服务系统 TLS 更新，到线程解除配对才结束有效期。
+配对建立时已发布线程身份记录；公开构造和首次受管线程建立唯一 Uc 后，调用 [runtime_thread_register(uc)](thread.md#线程身份索引)写入该记录的唯一 Uc 槽。停止、继续、真实 callback 与公开执行返回均不改变槽值；实例销毁前先注销 Uc。记录和身份句柄按线程配对期限保留，不承担系统 TLS 更新，到解除配对才结束有效期。
 
 ## 实例关闭
 
@@ -278,7 +278,7 @@ runtime_exit_input_t win_exit;
 
 | 动作 | Uc 与自有资源 | 线程及 Windows 状态 |
 |---|---|---|
-| runtime_close 成功 | 清除记录 Uc 槽及缓存登记，释放自有实例栈、pending 和脚本内存 | 配对记录、身份句柄、线程日志和 TLS 环境保留，原生 TLS 更新继续覆盖隐藏端 |
+| runtime_close 成功 | 清除记录 Uc 槽及缓存登记，释放自有实例栈、pending 和脚本内存 | 配对记录、身份句柄、线程日志和固定样本表保留；系统 TLS 原表及模块块仍由 Windows 维护 |
 | uc.close 失败 | 返回实际 uc_err；Python 抛 UcError | 不报告关闭成功 |
 | Python close 成功 | 返回 None，对象随后不可执行 | 不运行 finally、不修复样本、不回滚对象或真实内存 |
 | 自动资源释放 | 只处理自有资源 | 不执行样本或取消 Windows 操作 |

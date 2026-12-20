@@ -8,7 +8,7 @@
 
 普通函数的 handler 与签名由各实现文件按 DLL 模块以 `API_EXPORT_MODULE` / `API_EXPORT` 宏直接静态登记，编译期确认签名；WMI / DXGI 的 COM 方法在 `api_init` 中主动创建真实对象取得方法地址后登记；DLL 装载时 api 按 DLL 名和导出函数名匹配静态 handler 表，并把 `hook`、`signature` 与定义项的 `function` 引用填入实际导出函数项。系统调用槽位在构建期独立确定，不执行运行期登记或建表，见[静态服务槽位声明](../api/syscall.md#静态服务槽位声明)。
 
-静态 handler 表由宏在编译期放入当前 ABI 注册节，内容和顺序固定；DLL 装卸只在 api 的模块登记与卸载路径中回填或清除定义项的 `function` 指针，不修改静态表本身。定义项的 name/hook/signature 只读；handler 从所属定义项的 `function` 取得导出函数项及其准确原 `target`。系统调用则按 ABI 和服务号直接读取独立槽位的 entry/name/signature，不引用普通导出函数项。两种入口调用同一真实原型 handler；handler 对原函数的使用不改变服务号的定位方式。
+静态 handler 表由宏在编译期放入当前 ABI 注册节，内容和顺序固定；DLL 装卸只在 api 的模块登记与卸载路径中回填或清除定义项的 `function` 指针，不修改静态表本身。定义项的 name/hook/signature 只读；handler 从所属定义项的 `function` 取得导出函数项及其准确原 `target`。系统调用则按 Windows/Wine 平台、实际 ABI 和服务号直接读取独立槽位的 entry/name/signature，不引用普通导出函数项。两种入口调用同一真实原型 handler；handler 对原函数的使用不改变服务号的定位方式。
 
 ## 内置登记
 

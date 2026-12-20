@@ -7,16 +7,16 @@ context 统一定义 HOST/GUEST 的唯一线程上下文切换、必要 CPU/系�
 | 目标实现 | 本模块内的职责 |
 |---|---|
 | context/context_state.c | Uc CPU、系统现场格式及平台初态 |
-| context/context.c | 配对环境、真实 TLS 更新接线、HOST 续行与唯一 context_transfer |
+| context/context.c | 配对非 TLS 环境、HOST 续行与唯一 context_transfer |
 | context/context_veh.c | 保存 NX 必要输入，VEH 外恢复 HOST |
 | context/context_probe.c | GUEST 实际辅助访问及原生结果 |
 | context/context_carrier.c | PE32 内 AMD64 代码与真实展开信息的承载 |
 
-context 是跨端交接中现场与线程环境的承接处：跨端只经 `context_transfer` 这一个入口，CPU 现场、系统布局、TEB/TLS 保存值、HOST 续行、NX 输入与辅助访存指令都在本篇定义。当前真实线程已建立配对的 HOST/GUEST 后端环境（尚无配对时由[首次线程接入](../thread.md#首次线程接入与资源回收)在 VEH 外建立），系统布局与入口在 guest 执行前由 `context_init` 准备完成。
+context 是跨端交接中现场与线程环境的承接处：跨端只经 `context_transfer` 这一个入口，CPU 现场、系统布局、必要 TEB 保存值、HOST 续行、NX 输入与辅助访存指令都在本篇定义。当前真实线程已建立配对的 HOST/GUEST 后端环境（尚无配对时由[首次线程接入](../thread.md#首次线程接入与资源回收)在 VEH 外建立），系统布局与入口在 guest 执行前由 `context_init` 准备完成。
 
 本页与 [execute](../execute.md#唯一环境切换契约) 的边界：execute 定义公开执行入口、宿主续行由哪个真实调用帧持有、停止继续与实例资源期限；context 定义切换顺序、现场存储与安装、完成边界及线程环境字段。上下文基础见[线程上下文基础](../../../architecture.md#线程上下文基础)；后端 TLS 定位见 [thread](../thread.md#后端-tls-定位)。
 
-导航：[配对环境](#配对环境建立与回收) · [TLS 更新接线](#系统-tls-更新接线) · [线程上下文切换](#线程上下文切换) · [CPU 与平台声明](#cpu-与平台声明) · [NX 交接](#nx-交接) · [GUEST 辅助访问](#guest-辅助访问) · [WoW64 原生 AMD64 适配契约](context_carrier.md#wow64-原生-amd64-适配契约) · [状态、所有权与期限](#状态所有权与期限) · [失败边界](#失败边界)
+导航：[配对环境](#配对环境建立与回收) · [线程上下文切换](#线程上下文切换) · [CPU 与平台声明](#cpu-与平台声明) · [NX 交接](#nx-交接) · [GUEST 辅助访问](#guest-辅助访问) · [WoW64 原生 AMD64 适配契约](context_carrier.md#wow64-原生-amd64-适配契约) · [状态、所有权与期限](#状态所有权与期限) · [失败边界](#失败边界)
 
 ### 子文档索引
 
@@ -35,15 +35,15 @@ context 是跨端交接中现场与线程环境的承接处：跨端只经 `cont
  * WoW64 HOST 只需要 x86 续行，不采集或保存完整 x64 HOST 状态。
  * GUEST 安装现场从唯一 Uc 导出，包含实际需要的整数、段、x87/SSE/AVX 组；
  * NX 原输入在临时落点改写前保存，TF 随 GUEST 恢复，Dr0–Dr7 只留虚拟 CPU。
- * 两端栈、TLS、LastError/LastStatusValue 与实际 x86 SEH 链分别保存安装；
+ * 两端栈、LastError/LastStatusValue 与实际 x86 SEH 链分别保存安装；系统 TLS 根保持原样。
  * 不保存 PEB、激活上下文或 CRT errno 镜像，Windows 转换工作栈沿本端真实帧。
  * API pending 只关联日志，不参与切换；DLL 启动 CONTEXT 由本次 GUEST 启动帧持有。
  * next 是目标实际 ABI 的系统 CONTEXT，调用方持有，借用至安装消费完成。
  * 来源现场由其实际生产者保存，本函数只采集来源 TEB 字段、安装目标 TEB 字段及 next。
  * next 按目标线程上下文的真实系统布局消费，不按调用者当前 ABI 重解释。
  * 同一次安装恢复目标执行模式、独立栈和环境，不要求来源与目标 ABI 相同。
- * 按本页 TLS 同步规则取得系统 TLS 锁及 PEB 锁，采集来源、安装目标后逆序释放，随后安装 CPU；
- * 不持后端数据叶锁进入，不跨目标续行持系统锁；取得系统锁可能等待。
+ * 不持后端数据叶锁进入；采集来源、安装目标的非 TLS 字段后直接安装 CPU，
+ * 不取得系统 TLS 锁，不在切换中维护系统表或样本寻址表。
  * 不分配资源、不补齐模块、不访问 Uc，不解释业务参数，不调用业务函数。
  * 安装成功不沿本次 C 调用返回；安装实际返回时恢复来源环境，按 common 致命边界终止。 */
 __declspec(noreturn) void context_transfer(bool to_guest, const struct _CONTEXT * __ptr64 next);
@@ -51,45 +51,30 @@ __declspec(noreturn) void context_transfer(bool to_guest, const struct _CONTEXT 
 
 ### 配对环境建立与回收
 
-Windows 每个真实线程只有一套实际安装的系统环境。context 为 HOST/GUEST 保存独立 TLS；当前端以真实 TEB 为权威，隐藏端以 HOST 后端块中的保存字段为权威。系统可以替换当前向量，切出必须采集实际根，不能把之前保存的地址当作当前值。
+context 配对 HOST/GUEST 的栈、错误值、x86 SEH 链和续行。Windows 维护本真实线程的系统 TLS 原表及所有模块数据块；样本、Python 和后端模块按各自系统索引访问不同数据块，其他 DLL 继续使用共享系统环境。配对不构造另一套系统 TLS，不更换真实 TEB 的静态 TLS 根，不绑定系统 TLS 锁、分配器或私有更新入口。
 
-静态 TLS 布局由样本 PE 固定：PE32 使用其 4 字节表项与对应 TEB 字段，PE64 使用其 8 字节表项。样本切入 AMD64 不新增一套静态 TLS，也不按当前 CS 选择另一张静态表。内部地址统一为 64 位，系统表项仍按固定外部布局读写；每个退休向量不保存位数标记。
+主 EXE 的槽 0 寻址由 thread 的[固定样本寻址表](../thread.md#静态-tls-寻址视图)承担，仅仿真 TEB 读取返回该表。真实 Windows 装载、扩容、模块通知和最终回收沿系统流程；系统机制依据见 [Windows TLS](../../../windows/thread.md#静态-tls-表与所有权)。后端自有状态不使用 FLS，其存储、API 和回调生命周期沿系统原流程。
 
-建立时，`origin` 指定哪端采用 Windows 原环境；另一端按系统当前有效 TLS 登记及模板建立独立块，遵守该系统实际模板范围、清零、对齐和分配前缀，不克隆来源端已经运行的 TLS 数据。两端共用系统模块 index，不复制索引分配器。合成端动态 TLS 内联槽清零、扩展槽置空，由实际系统 API 按需分配扩展表。`origin` 只在本次建立调用中消费，不存为长期状态。
-
-静态向量和模块块使用系统能够继续替换、释放的分配方式：Windows 使用实际 TLS 堆及其布局，Wine 使用对应进程堆布局；common 私有堆只取得后端元数据。动态更新在[真实系统更新点](#系统-tls-更新接线)补齐隐藏端，不在 `context_transfer` 中按 origin 扫描或延迟补建。
-
-后端自有状态不使用 FLS；FLS 不纳入 HOST/GUEST 隔离，不保存、安装或改道系统 FLS 根，也不接管其回调和存储释放。FLS API 与生命周期沿 Windows 原流程执行，系统语义见 [Windows FLS 参考](../../../windows.md#动态-tls-与-fls-的系统存储)。
-
-"是否已配对"只看 `common_host_tls_slot` 是否为 0（[common TLS 定位声明](../../L1-common/core.md#tls-定位声明)），不另设标志。
+`origin` 只说明建立配对时实际栈、错误值和异常环境属于哪端，供另一端取得必要初值；不保留为长期状态，也不改变系统 TLS 归属。“是否已配对”仍只看 `common_host_tls_slot` 是否为 0（[common TLS 定位声明](../../L1-common/core.md#tls-定位声明)）。
 
 ```c
 /* context_env_open 的本次输入，不在配对状态中保存。 */
 typedef enum context_env_origin {
-    CONTEXT_ENV_ORIGIN_HOST,   /* Windows 原生环境属 HOST：初始化线程与公开构造线程 */
-    CONTEXT_ENV_ORIGIN_GUEST,  /* Windows 原生环境属 GUEST：首个受管 NX 的真实线程 */
+    CONTEXT_ENV_ORIGIN_HOST,   /* 初始化线程与公开构造线程，当前实际环境属 HOST。 */
+    CONTEXT_ENV_ORIGIN_GUEST,  /* 首个受管 NX，当前实际环境属 GUEST。 */
 } context_env_origin_t;
 
-/* runtime_int.h；唯一链头在 runtime_host_tls_t.context_tls_retired_vectors。
- * 隐藏端扩容后由更新接线加入；线程回收释放节点与对应旧向量。
- * 只拥有向量存储，不拥有其中仍由新表引用的模块数据块。
- * 节点来自 common 私有堆，allocation 按样本固定布局交对应系统 TLS 分配器释放。 */
-typedef struct context_tls_retired_vector {
-    _Alignas(8) struct context_tls_retired_vector * __ptr64 next;
-    gaddr_t allocation; /* 旧向量的实际分配基址，不是调整后的 entries 地址 */
-} context_tls_retired_vector_t;
 /* context.c；当前真实线程、VEH 外、无项目锁；仅在 common_host_tls_slot 为 0 时调用。
- * 按 TLS 锁→PEB 锁同步建立；来源端采用原值，另一端按当前有效系统登记和模板初始化。
- * 动态槽清零、扩展槽置空；两端 common_host_tls_slot 均指向唯一 HOST 后端块。
- * 发布线程记录的 host_tls/teb 及配对关系；不取得另一份 Uc。
- * 实际分配失败释放本次取得的资源，沿 common 致命边界，不发布部分配对。 */
+ * 保存来源端非 TLS 环境，建立另一端实际需要的栈边界、错误值和异常环境初值。
+ * 在 Windows 已创建的唯一后端模块块中取得 runtime_host_tls_block，
+ * 将其完整地址写入本线程唯一 common_host_tls_slot，建立并发布线程身份记录。
+ * 首次 NX 输入仍位于同一模块块，不搬移、不复制整个 TLS 块，不取得另一份 Uc。
+ * 记录及身份句柄实际取得失败沿 common 致命边界，不交付不完整配对。 */
 void context_env_open(context_env_origin_t origin);
-/* context.c；本线程 DLL_THREAD_DETACH 调用（thread 的 runtime_thread_detach），VEH 外、无项目锁。
- * 调用前结束 Uc、日志、别名表及自有栈的实际消费者。
- * 按 TLS 锁→PEB 锁撤销配对及线程记录，释放隐藏端模块块、向量、动态扩展表和退休向量；
- * 不释放动态槽值指向的对象。清除定位借用，HOST 块属于隐藏端时最后释放。
- * 保持当前安装端不变，交 Windows 后续通知及唯一一次系统 TLS 释放；不恢复 origin。
- * 摘链记录所持身份句柄与后端元数据在系统锁、身份叶锁外释放。 */
+/* context.c；runtime_thread_detach 在自有资源消费者结束后调用，VEH 外、无项目锁。
+ * 身份叶锁内摘除线程记录；锁外关闭自有身份句柄并释放记录，最后清除 common 定位槽。
+ * 不释放系统 TLS 表、模块数据块或 guest 自有指针，不恢复 origin。
+ * Windows 继续原通知和系统 TLS 最终回收；实际自有资源失败沿 common 致命边界。 */
 void context_env_close(void);
 ```
 
@@ -98,60 +83,16 @@ void context_env_close(void);
 | 后端初始化线程 | InitOnce 中 runtime 基础初始化（早于 `runtime_exception_init`） | `CONTEXT_ENV_ORIGIN_HOST` |
 | 其它线程公开构造 | `runtime_init`（`common_host_tls_slot` 为 0 时） | `CONTEXT_ENV_ORIGIN_HOST` |
 | 首次受管 NX | `context_first_landing` → `runtime_thread_open` | `CONTEXT_ENV_ORIGIN_GUEST` |
-| 线程退出 | 后端镜像 DllMain 的 `DLL_THREAD_DETACH` → `runtime_thread_detach` 末尾 | 现状回收 |
+| 线程退出 | 后端镜像 DllMain 的 `DLL_THREAD_DETACH` → `runtime_thread_detach` 末尾 | 结束配对 |
 
 ```mermaid
 flowchart TD
-    OPEN["context_env_open(origin)"] --> LOCK["TLS 锁 → PEB 锁"]
-    LOCK --> BUILD["保留来源端真实 TLS<br/>按有效系统登记建立另一端独立块"]
-    BUILD --> PUBLISH["写双端定位槽及线程记录<br/>逆序释放系统锁"]
-    CLOSE["DLL_THREAD_DETACH<br/>实际消费者已结束"] --> UNPAIR["TLS 锁 → PEB 锁<br/>撤销配对，清定位借用"]
-    UNPAIR --> HIDDEN["释放隐藏端及后端退休向量<br/>不释放槽值所指对象"]
-    HIDDEN --> SYSTEM["保留当前根，逆序释放锁<br/>Windows 继续通知及最终释放"]
+    OPEN["context_env_open(origin)"] --> ENV["保存来源非 TLS 环境<br/>建立目标端必要初值"]
+    ENV --> PUBLISH["写本线程唯一 common 定位槽<br/>发布身份记录，不改真实 TLS 根"]
+    CLOSE["DLL_THREAD_DETACH<br/>样本通知及自有资源消费者结束"] --> UNPAIR["身份叶锁内摘除记录"]
+    UNPAIR --> RELEASE["锁外关闭身份句柄、释放记录<br/>清 common 定位槽"]
+    RELEASE --> SYSTEM["Windows 继续原通知及系统 TLS 回收"]
 ```
-
-### 系统 TLS 更新接线
-
-本节定义目标系统接线，归 `context.c`；Windows 私有入口及缓冲布局须按实际平台绑定，不能把单个版本的 RVA 或缓冲声明当作通用接口。系统机制及版本依据见 [TLS 更新与回收](../../../windows.md#静态-tls-更新与回收边界)。接线必须覆盖 HOST 原生调用、GUEST 和系统加载工作线程；仅在 GUEST API 分发中增加 handler 不能承担这个范围。普通入口和直接 syscall 复用同一处理主体，原请求只执行一次，不复制策略。
-
-| 动作 | 系统原流程 | context 补齐的动作 |
-|---|---|---|
-| 新模块、槽复用 | 更新各真实线程当时安装的槽，释放替换出的旧块 | 在同次更新的同步边界内替换已配对线程隐藏端同槽，按新模板初始化，释放隐藏端旧块 |
-| 当前端扩容 | 替换真实 TEB 根，按系统原机制回收旧向量 | 扩容隐藏端；旧隐藏向量进入本线程退休链，只保留表存储 |
-| 未配对线程 | 系统按原方式初始化和更新 | 不建立后端环境；首次配对再按当前有效登记建立另一端 |
-| 卸载 | 沿系统原生命周期；旧槽可以保留到下一次复用 | 同样保留旧槽；下一次真实更新复用 index 时替换，不按基址、非空槽或世代推测 |
-| 动态清槽 | `ThreadZeroTlsCell` 清理各真实 TEB 的对应槽 | 在同一清槽边界内清理所有配对线程保存的对应内联值或扩展表项，不释放值所指对象 |
-
-Windows 静态更新在实际 `ProcessTlsInformation` 路径完成时补齐隐藏端；Wine 在已持 `loader_section` 的真实 TLS 分配和复用路径补齐。系统成功替换的当前块、当前旧向量继续由原调用方释放或延迟回收，后端不将它们加入自有退休链。每条已经生效的更新均须消费；整体调用返回失败不能抹去此前已经发生的部分更新，原返回结果保持不变。
-
-模块装卸通知继续只负责 api 导出索引，不作为 TLS 更新的原子边界。初始化使用系统当前有效 TLS 登记，而非把表中所有非空旧槽当作仍存活模块；运行期不在每次切换扫描 api 表补齐 TLS，不增加模块世代或待补队列。
-
-### TLS 同步与分配责任
-
-静态向量和模块槽使用真实系统 TLS 锁，动态槽及扩展定位使用系统 PEB 锁。建立、切换和关闭固定按 TLS 锁→PEB 锁取得，逆序释放；Windows loader 接线借用原更新点已经持有的非递归 TLS 锁，不重复取得。动态清槽只使用 PEB 锁，不反向取得 TLS 锁。Wine 静态路径复用实际 `loader_section`，不另建替代 loader 锁。
-
-线程记录的配对发布、移除及 `host_tls` 借用结束同时受上述系统锁保护；身份叶锁只用于节点和 Uc 槽的短暂操作，不跨映像读取、系统调用或现场恢复持有。原生静态更新持 TLS 锁、动态清槽持 PEB 锁期间，可借用既有记录访问配对存储；Uc 是否存活不改变配对期限。它们只取得自身动作需要的根、TEB 或槽，不运行 Uc。
-
-```c
-/* context.c 文件私有；context_init 按样本固定目标取得实际平台绑定，之后只读。
- * Windows 分别为实际 TLS 锁地址和 TLS heap 句柄；Wine 为 loader_section 与进程堆。
- * 仅借用系统资源，后端不创建或销毁它们；不按 GUEST 当前执行模式另存一套。 */
-static gaddr_t context_tls_lock;
-static gaddr_t context_tls_heap;
-```
-
-| 存储 | 分配、移交与最终释放 |
-|---|---|
-| 当前端被系统替换的模块块 | 交原系统路径按对应 TLS 分配器释放，后端不再持有回收责任 |
-| 当前端被系统替换的旧向量 | 交系统既有延迟回收，不混入后端退休链 |
-| 隐藏端被替换的模块块 | 后端按同一系统 TLS 分配器释放，不保留到 close 再释放一次 |
-| 隐藏端被替换的旧向量 | 后端退休链保留至线程回收，只释放向量，不释放仍被当前隐藏表引用的模块块 |
-| 线程退出时当前端的模块块和向量 | 保持真实根，交系统唯一一次线程 TLS 释放；不重复维护系统线程计数或延迟表 |
-| 线程退出时隐藏端的模块块和向量 | 后端按当前隐藏表逐项释放，再释放向量；HOST 权威块最后释放 |
-| 隐藏端动态扩展槽表 | 从实际系统进程堆取得，配对关闭时补充释放；不释放槽值指向对象 |
-| 退休链节点 | common 私有堆取得，向量释放后归还 common；不能把节点或 common 块交系统 TLS heap |
-
-进程退出沿系统通知和地址空间回收，不为释放齐全提前拆除仍有消费者的环境；强制终止不补造线程通知或析构。FLS 始终沿前述系统原流程，不进入本节分配和回收表。
 
 ### 线程环境保存值声明
 
@@ -163,8 +104,8 @@ static gaddr_t context_tls_heap;
 /* context.c 中 runtime_host_tls_t.context 字段的类型（runtime_int.h 引用，runtime_host_tls_t 定义见 [thread 的后端线程 TLS 统一布局](../thread.md#后端线程-tls-统一布局)）；HOST 承载版本随唯一块定义。
  * 配对环境建立时取得各端初值；来源端切出时采集即时值，目标端切入时读取并安装。
  * context_transfer 消费；数据跨公开停止及 Uc 关闭保留，随本线程环境回收。
- * 根和扩展表同时定位所属端存储，回收责任见 TLS 同步与分配责任；槽内对象仅借用。
- * 字段采集/安装使用系统 TLS/PEB 同步，不持项目叶锁、不分配，不增加空值兜底或可读性预检。 */
+ * 不保存系统静态 TLS 根；系统表及模块块沿 Windows 原流程，样本表归 thread。
+ * 栈地址仅借用；采集与安装不持项目叶锁、不分配，不增加空值兜底或可读性预检。 */
 typedef struct context_thread_env {
     /* StackBase/Limit 为系统当前边界，DeallocationStack 仅用于该端环境安装，
      * 自有 reservation 的释放地址仍由实际取得方唯一持有。 */
@@ -177,24 +118,6 @@ typedef struct context_thread_env {
     uint32_t host_last_status[2], guest_last_status[2];
     /* 仅真实 x86 SEH 链；不保存或改道 x64 ExceptionList。 */
     gaddr_t host_exception_list, guest_exception_list;
-    /* 按样本 PE 固定布局保存一对根，不按当前执行模式增加另一套静态 TLS。
-     * 当前端以真实 TEB 为准，切出采集实际值；隐藏端保存值由系统更新接线维护。
-     * 仿真主 EXE 别名只借用 GUEST 数据，不安装为任一端系统原表。 */
-    gaddr_t host_static_tls_vector;
-    gaddr_t guest_static_tls_vector;
-    /* 来源端切出逐槽采集实际值，目标端切入写回，不复制值所指对象或动态索引分配状态。 */
-    uint64_t host_teb64_tls_slots[64];
-    uint64_t guest_teb64_tls_slots[64];
-    /* 切出采集本端当前扩展表定位，切入恢复；不复制槽内对象，配对关闭释放隐藏端表。 */
-    gaddr_t host_teb64_tls_expansion_slots;
-    gaddr_t guest_teb64_tls_expansion_slots;
-#if UC_WIN_PE32_HOST
-    /* PE32 承载（含内嵌 AMD64 单元）的 TEB32 视图；原生 x64 无此视图。 */
-    uint64_t host_teb32_tls_slots[64];
-    uint64_t guest_teb32_tls_slots[64];
-    gaddr_t host_teb32_tls_expansion_slots;
-    gaddr_t guest_teb32_tls_expansion_slots;
-#endif
     /* HOST 续行地址槽；本次实际 HOST 帧完成续行捕获后写入，NX landing、实际交回及
      * 标准未处理回调读取；NULL 表示没有可恢复的 HOST 调用帧，只借用不取得所有权。 */
     const void * __ptr64 context_host_continuation;
@@ -205,19 +128,17 @@ typedef struct context_thread_env {
 } context_thread_env_t;
 ```
 
-context_transfer 在来源端环境仍安装时采集真实值，再安装目标端保存值；静态 TLS 只有样本固定布局的一对根。原生系统更新在同一同步边界维护隐藏端，不能将 active 字段的旧快照当成真实 TEB。仿真 TEB 的 TLS 指针读取仍经线程 TLS 寻址视图的 `runtime_tls_view.root`（[thread](../thread.md#静态-tls-寻址视图)），不把系统根当作别名根。业务函数不逐次保存恢复 LastError 或 LastStatusValue。字段访问不分配、不运行样本，内部错误不包装为环境读取失败。
+context_transfer 在来源端环境仍安装时采集实际需要的非 TLS 字段，再安装目标端对应值与 CPU 现场。系统静态 TLS 根始终由 Windows 维护，不保存根快照，也不在切换时更换。仿真 TEB 的样本寻址和显式根写入归 [thread](../thread.md#静态-tls-寻址视图)。业务函数不逐次保存恢复 LastError 或 LastStatusValue；字段访问不分配、不运行样本，内部取址错误不包装为环境读取失败。
 
-#### 系统 TLS 的保存与安装
+#### 系统 TLS 的寻址边界
 
-HOST/GUEST 轮流在实际 TEB 字段中安装各自的环境。静态 TLS vector、动态 TLS 内联槽及扩展槽定位分别保存，不能以一个根地址替代。Microsoft 的 [TEB 声明](https://learn.microsoft.com/en-us/windows/win32/api/winternl/ns-winternl-teb)明确列出 `PVOID TlsSlots[64]` 与独立的 `TlsExpansionSlots`；[TlsSetValue](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-tlssetvalue)写当前线程槽值，[TlsGetValue](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-tlsgetvalue)读取同一槽。因此轮换同一 TEB 内联字段时，两端各自的 64 个实际值都是必要环境数据，不是代码核对镜像，也不复制这些值指向的对象。
+HOST、GUEST 原生 API、loader 和异常分派使用真实系统 TLS 表；样本与宿主模块的数据块由系统模块索引区分。仿真主 EXE 通过固定样本表访问同一个系统样本块，别名表不安装到真实 TEB。系统后续更换原表时，样本表所借用的样本块保持其原模块及线程生命周期；context 不介入更新、锁、分配或回收。
 
-保存和安装沿同一次上下文交接执行：取得系统 TLS 锁及 PEB 锁，在来源端仍安装时采集即时字段，安装目标端对应字段，逆序释放系统锁，最后以目标系统 CONTEXT 安装目标端 SP/PC。锁内不补模块、不分配、不执行样本；不跨 CPU 续行持锁。从开始安装目标端 TEB 字段，到完成目标 CPU 现场安装之间，只执行释放上述系统锁及[现场恢复所需的指令和系统入口](../thread.md#线程自有-host-栈)，不运行普通业务函数。两端使用各自独立栈和 TLS；静态 TLS 的外部布局固定，模式差异不增加另一套表或保存层。字段定位和宽度按[Windows 布局依据](../../../windows.md#静态-tls-表与所有权)及[线程环境字段](#线程环境字段)处理；官方 TEB 页面不承诺结构跨版本稳定。
-
-首次 NX 的输入来自当时实际安装的 GUEST 环境。在安装 HOST 前保留 GUEST 所需当前值，VEH 外建立配对环境后由最终 HOST 权威字段接手；不把 HOST 已安装后的字段反当作 GUEST 初值。HOST/GUEST 的定位由同一个 `common_host_tls_slot` 指向 HOST 后端块，不替代系统 TLS 保存值，也不将 HOST 系统 vector 安装到 GUEST。已有现场采集、首次接入及切换失败边界不因此新增协议。
+首次 NX 的输入在改写恢复现场前保存到当前已加载后端模块的唯一 TLS 块；VEH 外建立配对后继续消费同一存储。`common_host_tls_slot` 只提供该后端元数据地址，不表示另一套系统 TLS，也不要求移动 NX 输入。来源端其他 TEB 初值须在安装 HOST 前取得，不能把 HOST 安装后的值反当作 GUEST 初值。
 
 ## 线程上下文切换
 
-按[线程上下文基础](../../../architecture.md#线程上下文基础)，ABI、异常环境、栈及 TLS 属于各自 HOST/GUEST 上下文。HOST 与 GUEST 是同一真实线程上两套独立线程上下文。后端只提供 context_transfer 这一套环境切换：保存来源端实际需要的现场及线程环境，安装目标端的独立栈、寄存器、线程环境和执行模式。两端不需要先处于相同 ABI；目标现场决定恢复后在哪里、按什么执行模式继续；两端可以具有不同执行模式，不能混用两端栈与环境。
+按[线程上下文基础](../../../architecture.md#线程上下文基础)，ABI、异常环境及栈按实际 HOST/GUEST 续行保存，系统 TLS 使用共享原表和独立模块数据块。HOST 与 GUEST 是同一真实线程上两套独立线程上下文。后端只提供 context_transfer 这一套环境切换：保存来源端实际需要的现场及线程环境，安装目标端的独立栈、寄存器、线程环境和执行模式。两端不需要先处于相同 ABI；目标现场决定恢复后在哪里、按什么执行模式继续；两端可以具有不同执行模式，不能混用两端栈与环境。
 
 WoW64 HOST 始终执行 x86 后端、Unicorn 和 Python。GUEST 可以处于 x86 或 x64；交回 HOST 时直接恢复原 x86 HOST 续行，不先切到 GUEST x86，不建立临时 HOST64 帧。样本自身的天堂之门指令由 Unicorn 按 CPU 语义执行，不成为后端独立的转换接口。
 
@@ -246,7 +167,7 @@ flowchart LR
 
 目标现场及线程环境安装完成、到达目标续行即完成切换。系统恢复所需的模式处理属于此次现场安装，不另暴露 to32/to64 跳转入口、远指针操作数包、业务目标、参数数组、返回槽或完成状态。函数调用帧、参数、对齐、shadow space 和返回值由恢复后的普通调用点处理，函数返回不自动切回另一端。
 
-仿真中取指离开受管范围时，原生续行的目标端由当前 Uc CPU 的 SP 落在哪一端已保存的栈范围（`context_thread_env_t` 的 host/guest `stack_base`/`stack_limit`）决定：落在 GUEST 栈即 `context_transfer(true, …)` 继续原 Windows 调用帧；落在 HOST 栈说明调用方在 HOST 环境下调用样本回调，已在 HOST 环境，直接原生继续，不切换。不另存"callback 来源端"标记。
+仿真中取指离开受管范围时，经 `context_transfer(true, …)` 恢复 GUEST 的实际模式、现场、独立栈和线程环境，继续真实原生目标或原 Windows 调用帧。样本 callback 的原生调用及返回同属 GUEST，沿相同交接路径执行。
 
 WoW64 HOST 只保存 x86 续行所需状态。GUEST 的逻辑 CPU 唯一归 Uc；原 Windows 现场只提供实际有效组，交接不另存完整 x64 CPU 镜像。不同系统 CONTEXT 能表达的字段不同，恢复入口必须使用真实布局；这一格式边界不扩大现场范围，也不构成第二套转换逻辑。系统状态的归属不增加后端保存范围：Windows 已持有的异常分派、展开及 WoW64 系统转换状态继续由原系统流程维护；具体保存值由真实交接消费者决定，不建立完整 TEB、异常或系统转换状态的后端镜像。
 
@@ -296,13 +217,13 @@ HOST 切出前在实际调用帧捕获续行；恢复时安装同一份现场，
 
 HOST 续行与 GUEST 现场的保存范围及 ABI 依据见[现场范围](#现场范围)。
 
-系统 CONTEXT 按目标端的真实格式消费，实际恢复入口在同一次 context_transfer 内安装目标模式及 PC/SP，不以调用者当前 ABI 重解释目标记录，也不先运行独立 ABI 转换。Windows 的 WoW64 服务工作栈及返回根仍沿原系统流程，不伪造 TEB 或物理寄存器根，见[WoW64 系统边界](../../../windows.md#跨模式执行与-wow64)。恢复接口与系统布局约束依据见[实际恢复边界](../../../windows.md#恢复执行的实际边界)。
+系统 CONTEXT 按目标端的真实格式消费，实际恢复入口在同一次 context_transfer 内安装目标模式及 PC/SP，不以调用者当前 ABI 重解释目标记录，也不先运行独立 ABI 转换。Windows 的 WoW64 服务工作栈及返回根仍沿原系统流程，不伪造 TEB 或物理寄存器根，见[WoW64 系统边界](../../../windows/wow64.md#跨模式执行与-wow64)。恢复接口与系统布局约束依据见[实际恢复边界](../../../windows/unwind.md#恢复执行的实际边界)。
 
 ### CONTEXT 访问
 
 WoW64 的初始 CPU 环境由当前真实线程提供：TEB32、TEB64、用户段选择子、段限长与访问属性进入一次性的 `runtime_x86_platform_t`，由 Unicorn 的首次 CPU 初始化消费。平台值不构成第二份执行现场。x86 承载程序中的原生身份采集入口只读取当前原生 TEB 与选择子，返回原调用帧；不调用样本，不改变系统模块。
 
-Uc CPU 是公开寄存器、hook 修改、线程 Get/Set 及实际执行的唯一权威来源。Windows CONTEXT 用于实际安装、HOST 续行和线程 handler 的临时转换。NX 在原系统记录借用期内，将 HOST 实际需要的有效组读入[单次输入槽](#nx-输入的保存与移交)；HOST 恢复后按原有效组事实合入 Uc，导入结束即结束该次输入的有效期，不保存另一份长期 CPU 或原异常记录指针。线程 Set 在本次 handler 内将请求组写入目标 Uc，不保留已发布副本或待应用状态；完整时序见[线程控制](../handler/thread.md#控制流操作时序)。
+Uc CPU 是公开寄存器、hook 修改、线程 Get/Set 及实际执行的唯一权威来源。Windows CONTEXT 用于实际安装、HOST 续行和线程 handler 的临时转换。NX 在原系统记录借用期内，将 HOST 实际需要的有效组读入[单次输入槽](#nx-输入的保存与消费)；HOST 恢复后按原有效组事实合入 Uc，导入结束即结束该次输入的有效期，不保存另一份长期 CPU 或原异常记录指针。线程 Set 在本次 handler 内将请求组写入目标 Uc，不保留已发布副本或待应用状态；完整时序见[线程控制](../handler/thread.md#控制流操作时序)。
 
 ```mermaid
 flowchart LR
@@ -323,7 +244,7 @@ flowchart LR
 
 #### GUEST 交回现场
 
-来源现场由实际生产者提供：NX 保存有效组的完整槽声明、首次移交及有效期归 [NX 输入的保存与移交](#nx-输入的保存与移交)；其它实际交接位置在本次真实调用帧取得必要结果。不新增返回包装、隐藏组参数包或长期 CPU 镜像。
+来源现场由实际生产者提供：NX 保存有效组的完整槽声明、首次消费及有效期归 [NX 输入的保存与消费](#nx-输入的保存与消费)；其它实际交接位置在本次真实调用帧取得必要结果。不新增返回包装、隐藏组参数包或长期 CPU 镜像。
 
 完整 CPU 定义的注释区分 Windows CONTEXT 提供的值与此前实际交接位置已取得的逻辑 guest 值。WoW64 转换过程临时使用的物理寄存器不是逻辑 guest 寄存器来源，不能用来填补 CONTEXT32 未表示的组。`runtime_cpu_state_t` 能表达完整受支持状态，不表示每个生产位置都应采集全部字段；本节不增加额外采集、参数包或来源状态。
 
@@ -342,20 +263,20 @@ CPU 与系统格式的转换规则在完整 CPU 类型的注释中定义。系�
 
 ### 线程环境字段
 
-CPU 寄存器现场直接使用系统 CONTEXT；TEB 描述线程状态，两者不是同一对象。字段分别见 Microsoft [CONTEXT](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-context) 与 [TEB](https://learn.microsoft.com/en-us/windows/win32/api/winternl/ns-winternl-teb)。不建立包裹 CONTEXT 的自有执行结构。系统 CONTEXT 没有提供的、且两端实际不同的 TEB 值（栈边界、LastError/LastStatusValue、x86 SEH 链、系统 TLS vector/槽定位），由本线程 TLS 的 HOST/GUEST 两端直接保存，完整声明见[非 TLS 线程环境的直接保存值](#非-tls-线程环境的直接保存值)与[系统 TLS 的保存与安装](#系统-tls-的保存与安装)。
+CPU 寄存器现场直接使用系统 CONTEXT；TEB 描述线程状态，两者不是同一对象。字段分别见 Microsoft [CONTEXT](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-context) 与 [TEB](https://learn.microsoft.com/en-us/windows/win32/api/winternl/ns-winternl-teb)。不建立包裹 CONTEXT 的自有执行结构。系统 CONTEXT 没有提供的、且两端实际不同的 TEB 值（栈边界、LastError/LastStatusValue、x86 SEH 链），由本线程 TLS 的 HOST/GUEST 两端直接保存，完整声明见[非 TLS 线程环境的直接保存值](#非-tls-线程环境的直接保存值)；系统 TLS 归[寻址边界](#系统-tls-的寻址边界)。
 
 ```mermaid
 flowchart LR
-    H["HOST 环境"] --> HT["HOST 系统 TLS 数据块"]
-    H --> HD["HOST 动态 TLS 槽"]
-    G["GUEST 环境"] --> GT["GUEST 系统 TLS 数据块"]
-    G --> GD["GUEST 动态 TLS 槽"]
+    H["HOST 环境"] --> ST["Windows 系统 TLS 原表"]
+    G["GUEST 原生环境"] --> ST
+    ST --> HT["Python、后端及共享 DLL 模块块"]
+    ST --> GT["样本模块块"]
     H <-->|context_transfer：安装目标端环境| G
 ```
 
-TEB32/TEB64 是本端的系统视图；按实际字段宽度访问，不扩展为两套环境。HOST/GUEST 的系统 TLS 数据块、动态 TLS 已隔离；切换使用所属端状态，不把数据块作为 CPU 现场再复制。不建立激活上下文、系统 CPU area 或整个 TEB 镜像。平台字段偏移、guard 及系统恢复约束见 [memory 真实地址访存模型](../memory/uc_memory.md#真实地址访存模型)与 [exception 平台约束](../exception.md#平台约束)。
+TEB32/TEB64 是本端的系统视图；按实际字段宽度访问，不扩展为两套环境。样本与宿主模块使用各自系统数据块，其他 DLL 共用系统环境；切换不复制数据块或改写系统 TLS 根。不建立激活上下文、系统 CPU area 或整个 TEB 镜像。平台字段偏移、guard 及系统恢复约束见 [memory 真实地址访存模型](../memory/uc_memory.md#真实地址访存模型)与 [exception 平台约束](../exception.md#平台约束)。
 
-GUEST 仿真访问所用的状态、别名表准备及回收集中在[线程 TLS 寻址](../thread.md#静态-tls-寻址视图)，同属 runtime；该机制使用上层直接交付的主 EXE 索引地址。系统环境切换只保存和安装两端自己的系统 TLS 字段，不调用 loader，也不将仿真别名表当作系统原表。
+GUEST 仿真访问所用的状态、别名表准备及回收集中在[线程 TLS 寻址](../thread.md#静态-tls-寻址视图)，同属 runtime；该机制使用上层直接交付的主 EXE 索引地址。系统环境切换不保存或安装 TLS 根，不调用 loader，也不将仿真样本表当作系统原表。
 
 #### 栈视图
 
@@ -432,8 +353,7 @@ extern uint64_t g_context_xstate;
  * 初始化线程 HOST、无项目锁、非 VEH；先建立本 ABI 布局，
  * WoW64 再准备所需 AMD64 布局及既有环境入口，之后才可分配现场和执行 guest。
  * native_ntdll 是 common_init 交付的系统映像借用，仅本次入口解析消费，不复制模块基址状态。
- * 取得实际平台 TLS 锁及分配器，接入真实静态更新与动态清槽；随后建立初始化线程配对和记录。
- * 系统入口与私有缓冲布局按实际平台绑定，不能以通用声明代替该边界。
+ * 建立初始化线程的非 TLS 配对环境及身份记录；不绑定 TLS 私有入口、锁或分配器。
  * 可同步进入系统布局和入口准备流程，不交付业务对象；状态由 context 唯一持有。
  * trace 已建立，实际失败在发现处经后端诊断日志记录并终止。 */
 void context_init(gaddr_t native_ntdll);
@@ -518,7 +438,7 @@ WINBASEAPI BOOL WINAPI InitializeContext2(PVOID buffer, DWORD flags, PCONTEXT *c
 
 系统 API 的公开定义见 [InitializeContext2](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-initializecontext2)、[GetEnabledXStateFeatures](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getenabledxstatefeatures)、[SetXStateFeaturesMask](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setxstatefeaturesmask)、[LocateXStateFeature](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-locatexstatefeature) 和 [GetXStateFeaturesMask](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getxstatefeaturesmask)。
 
-调用方在需要实际 Windows CONTEXT 的位置直接读取 `g_context_size[code64]`，取得本次真实调用帧的存储并调用 InitializeContext2；SetXStateFeaturesMask 只选择本次消费者需要的组。容量查询时的 ERROR_INSUFFICIENT_BUFFER 是系统给出大小的正常结果，其余实际系统失败在发现处记录并按原失败边界终止。不存在另一个容量 getter、存储初始化包装或跨 ABI 存储服务；系统 CONTEXT 的大小和字段在这个外部边界解释，内部仍使用统一 64 位数据。现场安装经 `NtContinue` 由系统恢复，见 [NtContinue 与系统返回](../../../windows.md#ntcontinue-与系统返回)。
+调用方在需要实际 Windows CONTEXT 的位置直接读取 `g_context_size[code64]`，取得本次真实调用帧的存储并调用 InitializeContext2；SetXStateFeaturesMask 只选择本次消费者需要的组。容量查询时的 ERROR_INSUFFICIENT_BUFFER 是系统给出大小的正常结果，其余实际系统失败在发现处记录并按原失败边界终止。不存在另一个容量 getter、存储初始化包装或跨 ABI 存储服务；系统 CONTEXT 的大小和字段在这个外部边界解释，内部仍使用统一 64 位数据。现场安装经 `NtContinue` 由系统恢复，见 [NtContinue 与系统返回](../../../windows/unwind.md#ntcontinue-与系统返回)。
 
 ### 现场导出、导入与 HOST 续行捕获
 
@@ -572,6 +492,10 @@ extern const uint8_t context_trap_raise_resume[];
 
 NX 由 Windows 在真实执行访问违例时进入后端 VEH；VEH 只认领满足归属条件的我方 NX，保存实际输入并改写恢复落点，VEH 外的 landing 经同一 context_transfer 恢复 HOST（[去 X](../../../architecture.md#术语)与[我方 NX](../../../architecture.md#术语)的定义见架构术语）。实现归 `src/backend/runtime/context/context_veh.c`。
 
+Windows 调用样本 callback 时，其调用帧、栈、TLS、错误值及异常现场均属于 GUEST。受管入口触发我方 NX 后，保存该 GUEST 现场，经 landing 恢复 HOST，由同一 Uc 仿真 callback；callback 需要原生续行或返回 Windows 时恢复 GUEST，沿原调用帧继续。HOST 执行仿真器不改变 callback 的环境归属。
+
+VCH 与 NX 交接的专项适配及审计范围见 [exception 的 VCH 适用边界](../exception.md#vch-适用边界)，遇到实际样本后再分析，不作为当前设计缺陷。
+
 ```c
 /* context_veh.c 文件私有；Windows 的实际 VEH 回调，本线程、实际系统 ABI。
  * info 及其记录为本次系统回调借用，不接手系统存储所有权。
@@ -584,14 +508,14 @@ NX 由 Windows 在真实执行访问违例时进入后端 VEH；VEH 只认领满
 static LONG CALLBACK context_veh(EXCEPTION_POINTERS *info);
 ```
 
-### NX 输入的保存与移交
+### NX 输入的保存与消费
 
 VEH 在改写系统安装记录的 PC、SP 或标志前，按原 Windows CONTEXT 的有效组取得 HOST 随后实际导入所需的值。输入存储复用 `runtime_cpu_state_t`，只在这次交回中有效，不是第二份逻辑 CPU；完整 CPU 权威仍是 Uc。原 `ContextFlags` 与 XSTATE 有效 mask 是原输入的组选择事实，不表示执行阶段或完成状态。
 
 ```c
 /* runtime_host_tls_t.context 的 context_nx_cpu / context_nx_flags / context_nx_xstate，列于 context_thread_env_t。
  * 配对环境建立后两端消费者直接访问同一块；GUEST 经 common_thread_tls() 与 offsetof 访问，不运行 Uc。
- * 首次 NX 尚未配对时，临时使用当前已加载后端模块 TLS 的同布局槽；VEH 外配对后把必要输入移交最终块。
+ * 首次 NX 尚未配对时，写当前已加载后端模块的同一块；VEH 外配对后原地消费，不搬移。
  * VEH按来源有效组填值，原CS/段已在CPU表示中，不另存ABI状态。
  * 已配对的GUEST直接写HOST权威块，不能在VEH调用非VEH的uc_win_x86_state_get/set。
  * VEH返回后不再借用原EXCEPTION_POINTERS/CONTEXT；landing只消费已保存值。
@@ -611,7 +535,7 @@ flowchart TD
     SAVE --> HOST{"已有 HOST 续行？"}
     HOST -->|是| TRANSFER["context_transfer：直接恢复 HOST<br/>安装原 HOST 执行模式、独立环境和续行"]
     HOST -->|否| FRAME["建立本次真实 HOST 调用帧<br/>已有 Uc 时复用线程资源和唯一 Uc<br/>尚无 Uc 才按首次接入取得资源"]
-    FRAME --> FIRST["恢复首次 HOST 现场并进入入口<br/>必要输入移交 HOST 权威槽"]
+    FRAME --> FIRST["恢复首次 HOST 现场并进入入口<br/>原地消费同一后端模块块中的必要输入"]
     TRANSFER --> IMPORT["HOST：实际现场导入同一 Uc<br/>继续仿真 callback / 样本代码"]
     FIRST --> IMPORT
 ```
@@ -619,8 +543,7 @@ flowchart TD
 | 位置 | 允许动作 / 边界 |
 |---|---|
 | VEH | 只保存本次现场并改写恢复落点；不分配、不持项目锁、不运行 Uc、不分派业务；始终写入本线程后端模块 TLS 的 `context_nx_*` 槽 |
-| landing（安装端 GUEST） | 消费已保存来源输入；已有 HOST 续行时由 context_transfer 直接安装其现场及独立环境，不先改变 GUEST ABI。无 HOST 帧时建立本次真实帧；唯一 Uc 槽为空才按[首次线程接入图](../thread.md#首次线程接入与资源回收)取得资源，已有 Uc 则复用；不重新捕获 landing 自身现场 |
-| landing（安装端 HOST） | Python 线程在 HOST 环境中由 Windows 回调样本代码（如进程/线程退出通知触发的样本回调）：环境已安装为 HOST，不做切换，直接由已有 Uc 进入 HOST 执行循环；有续行恢复续行，无则建立本次 HOST 调用帧 |
+| landing | 消费已保存的 GUEST 输入；已有 HOST 续行时由 context_transfer 直接安装其现场及独立环境，不先改变 GUEST ABI。无 HOST 帧时建立本次真实帧；唯一 Uc 槽为空才按[首次线程接入图](../thread.md#首次线程接入与资源回收)取得资源，已有 Uc 则复用；不重新捕获 landing 自身现场 |
 | guest 自改系统模块 / 权限 | Windows 与 guest 处理；后端不恢复字节或保护 |
 
 ### NX 落点
@@ -630,11 +553,10 @@ VEH 将系统安装记录的 PC 改写为 VEH 外的落点入口 `context_landin
 ```c
 /* runtime_int.h；VEH 将系统安装记录的 PC 改写为本落点入口，SP 保持本次 GUEST 栈。
  * 在 VEH 外运行，只消费 context_nx_* 已保存输入，不借用原 EXCEPTION_POINTERS。
- * 按当前 TEB vector 判断安装端：GUEST 时已有 HOST 续行调用 context_transfer(false, 该续行)，
- * 无 HOST 续行进入 context_first_landing；HOST 时（Python 线程中 Windows 回调样本代码）不切换，
- * 直接由已有 Uc 进入 HOST 执行循环：有续行恢复该续行，无则建立本次 HOST 调用帧。 */
+ * 已有 HOST 续行时调用 context_transfer(false, 该续行)，恢复 HOST 环境及现场；
+ * 无 HOST 续行时进入 context_first_landing，建立本次真实 HOST 调用帧。 */
 void context_landing(void);
-/* runtime_int.h；由 context_landing 在安装端为 GUEST 且没有 HOST 续行时进入，
+/* runtime_int.h；由 context_landing 在没有 HOST 续行时进入，
  * 当前为 GUEST 栈、VEH 外、无项目锁。
  * 唯一 Uc 槽为空时调用 runtime_thread_open 取得 HOST 栈、配对环境（origin 为 GUEST）和定位槽，
  * 已有 Uc 时复用既有线程资源。直接消费 context_nx_*，准备首次 HOST 现场后调用
@@ -754,12 +676,10 @@ void uc_win_x86_probe_cpu(uc_engine * __ptr64 uc, gaddr_t * __ptr64 sp,
 
 | 状态 / 对象 | 权威存储与写者 | 消费者与期限 |
 |---|---|---|
-| `context_tls_retired_vector_t` 链 | `runtime_host_tls_t.context_tls_retired_vectors` 唯一链头；隐藏端换表时加入，解除配对时释放 | 仅保留旧向量存储；不拥有模块块，不记录 origin 或另一套静态 TLS 位数 |
-| `context_tls_lock` / `context_tls_heap` | `context_init` 绑定系统资源，之后只读 | 建立、切换、原生更新及关闭使用；不取得锁或堆的销毁责任 |
 | `g_context_size` / `g_context_flags` / `g_context_xstate` | HOST 承载版本的 `context_init` 唯一写入；common 不保存副本 | 现场分配与安装按实际调用 ABI 读取；进程期有效 |
-| 线程环境保存值（栈边界、LastError/LastStatusValue、x86 SEH 链、系统 TLS vector/槽/扩展表） | `runtime_host_tls_t.context`；切出采集真实 TEB、切入安装；原生更新同步维护隐藏端 | 跨公开停止及 Uc 关闭保留；TLS 根定位并承担本页规定的隐藏端回收，栈及槽内对象只借用 |
+| 线程环境保存值（栈边界、LastError/LastStatusValue、x86 SEH 链） | `runtime_host_tls_t.context`；切出采集真实 TEB、切入安装 | 跨公开停止及 Uc 关闭保留，栈地址只借用；不拥有系统 TLS |
 | `context_host_continuation` | `runtime_host_tls_t.context.context_host_continuation` 字段；本次 HOST 调用帧捕获后写入，公开执行返回前置 NULL | NX landing、实际交回与未处理回调读取；只借用，不取得 CONTEXT 或栈所有权 |
-| `context_nx_cpu` / `context_nx_flags` / `context_nx_xstate` | `runtime_host_tls_t.context`（`context_thread_env_t`）字段；首次 NX 临时写当前模块 TLS 内同布局槽，VEH 外配对后移交 HOST 块 | HOST 导入同一 Uc 时按来源有效组消费；单次交接有效，导入后结束 |
+| `context_nx_cpu` / `context_nx_flags` / `context_nx_xstate` | `runtime_host_tls_t.context`（`context_thread_env_t`）字段；首次 NX 即写本线程唯一后端模块块，VEH 外配对后原地消费 | HOST 导入同一 Uc 时按来源有效组消费；单次交接有效，导入后结束 |
 | VEH 链句柄与叶锁 | 各实际 ABI 分别持有（`context_veh.c` 共用算法） | 登记、链首维护与分派；随所属 ABI 在后端映像期有效 |
 | `runtime_cpu_state_t`、`runtime_x86_platform_t`、系统 CONTEXT | 实际调用帧、环境模块单次输入槽或调用方持有 | 借用至本次交接完成；不成为长期 CPU 镜像或第二份执行现场 |
 | 辅助访问指令表（`context_atomic_cas_*`、`context_native_probe_*`） | 后端映像只读数据 | 按本次 ABI 与宽度选择指令；期限随后端映像 |
@@ -771,14 +691,11 @@ context 状态均按所属字段和线程期限保存；`context_transfer` 不�
 | 条件 | 处理与边界 |
 |---|---|
 | `context_init` 布局或入口准备失败 | 在发现处经后端诊断日志记录并终止（见 [common 致命终止](../../L1-common/trace.md#致命终止)） |
-| `context_env_open` 合成端存储或配对记录取得失败 | 释放本次已取得资源，在发现处经后端诊断日志记录并终止，不交付不完整配对 |
-| 原生 TLS 更新中后端隐藏端存储分配失败 | 释放已取得系统锁，在发现处经后端诊断日志记录并终止；不能沿不完整配对继续执行 |
-| 系统 TLS 原请求实际失败 | 保留原系统结果；按每条已经生效的更新同步隐藏端，不把整体失败当作没有更新 |
+| `context_env_open` 配对记录或身份句柄取得失败 | 释放本次已取得资源，在发现处经后端诊断日志记录并终止，不交付不完整配对 |
 | `InitializeContext2` 容量查询 | `ERROR_INSUFFICIENT_BUFFER` 是系统给出大小的正常结果；其余实际系统失败在发现处记录并按原失败边界终止 |
 | `context_transfer` 安装后返回 | 安装实际返回时恢复来源环境，在发现处写后端诊断日志并终止 |
 | VEH 遇到非我方 NX | 返回 `EXCEPTION_CONTINUE_SEARCH`，交 Windows 搜索；不恢复 guest 修改的字节或权限 |
 | VEH 登记或摘除（Add/Remove）失败 | 先释放叶锁，再经后端诊断日志记录并终止，不发布部分登记 |
-| 系统 TLS 字段采集或安装 | 无项目锁、分配或独立失败结果；不增加空值兜底或可读性预检，内部取址错误不包装为环境读取失败 |
 | 辅助访问原生异常 | 由 Windows 保留现场与参数并分派，可进入样本处理流程；不捕获、不缓存辅助异常或指令身份 |
 | 辅助访问 CPU 输入读取 | 只读当前 SP/flags/ABI；不补采全量 CPU 或 Windows CONTEXT，不产生额外失败结果 |
 | 构建转换遇到当前承载格式不能表达的重定位 | 构建按未实现的重定位类型失败，不生成可被误用的对象 |

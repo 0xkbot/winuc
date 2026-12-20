@@ -10,13 +10,13 @@ flowchart TD
     hit -->|是| executable{current_x 为真？}
     executable -->|是| exec[按页面语义读取当前页指令字节]
     executable -->|否| fault[报告 guest 取指 AV，ExceptionInformation 第 0 项为 8<br/>不登记、不执行该页，交既有环境切换后的系统入口投递]
-    hit -->|否：普通模块| native[当前 Uc CPU 的 SP 落在哪一端栈范围：GUEST 栈 → context_transfer(true) 继续原 Windows 调用帧；<br/>HOST 栈（HOST 环境下的样本回调返回）→ 已在 HOST 环境，直接原生继续]
+    hit -->|否：普通模块| native[按当前 Uc CPU 准备原生续行<br/>context_transfer(true) 恢复 GUEST 现场及环境<br/>继续真实目标或原 Windows 调用帧]
     exec --> cache[交原 UC 翻译与执行<br/>缓存失效由实际变更触发]
 ```
 
 判定点在读取指令字节处。Unicorn 在执行前先检查 `until` / exits 并停止，取代码页阶段只填充 TLB，不读取指令字节，因此终点判断先于归属判定生效，见[执行主线](../../../architecture.md#执行主线)。真实返回与展开入口按普通原生目标执行；仿真 store 不触发登记，每次实际访问仍遵循[页面语义](#页面语义)。
 
-非受管取指的续行属于当前栈所属的自然环境：SP 落在 GUEST 栈时经 `context_transfer(true, …)` 进入 GUEST 执行真实 Windows 目标；SP 落在 HOST 栈时说明是 HOST 环境下的 Windows 调用回调样本返回，当前已是 HOST，直接原生继续，不切换。栈边界取自 `context_thread_env_t` 保存的当前栈视图（[context](../context/context.md#切换完成边界)）；不另存来源端标记。
+非受管取指经 `context_transfer(true, …)` 恢复 GUEST 的实际模式、CPU 现场、独立栈和线程环境，再执行真实 Windows 目标。样本 callback 由 NX 接管后使用同一 Uc 仿真，其原生调用和返回仍恢复 GUEST，沿原 Windows 调用帧继续；交接边界见 [context](../context/context.md#切换完成边界)。
 
 ## 页面语义
 

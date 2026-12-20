@@ -131,7 +131,7 @@ void common_free(void * __ptr64 p);
 
 HeapAlloc 实际失败以 operation=HeapAlloc、STATUS_NO_MEMORY 记录并终止；普通错误值不逐函数保存恢复，HOST/GUEST 错误值只随环境交接。完整资源及错误值边界见 [资源与错误值](#资源与错误值)。
 
-common 私有堆只承担后端自有存储。需要交系统继续替换和释放的静态 TLS 向量、模块数据块使用实际平台 TLS 分配器，不从 common 堆取得；退休向量链节点及仿真别名表才归 common。分配和移交边界见 [context TLS 同步与分配责任](../L2-runtime/context/context.md#tls-同步与分配责任)。
+common 私有堆只承担后端自有存储，包括 thread 的固定样本寻址数组。Windows 自行分配和释放系统 TLS 表及模块块，后端不取得系统 TLS 分配器或回收责任，见 [固定样本表](../L2-runtime/thread.md#静态-tls-寻址视图)。
 
 ### TLS 定位声明
 
@@ -145,17 +145,18 @@ typedef struct common_host_tls {
 } common_host_tls_t;
 /* common 的 TLS 定位槽（common 自有变量）：保存本线程 HOST 后端块地址。
  * 0 表示本线程尚未建立配对，是"是否已配对"的唯一依据。
- * 只有 context_env_open / context_env_close 经实际 TLS 布局写入或清除，其余消费者只读；
- * 不增加公开 C 导出或单独的槽设置接口。 */
+ * context_env_open 把 &runtime_host_tls_block 的完整地址写入唯一真实模块槽；
+ * 全部自有消费者结束后 context_env_close 清除，其余消费者只读。
+ * common 不依赖 L2 对象布局；不增加另一端槽、公开 C 导出或单独的设置接口。 */
 extern __declspec(thread) uint64_t common_host_tls_slot;
 /* 本真实线程 HOST/GUEST 均可调用，入口按实际 ABI 编译。
- * 返回本编译版本定位槽（common_host_tls_slot）保存的 HOST 后端块地址；
- * GUEST 侧定位槽由 context_env_open 按实际 TEB TLS vector 的本模块索引项写入。
+ * 按后端承载 PE 对应的系统 TLS 布局，从真实 TEB 当前原表定位本模块的同一槽，
+ * 返回 common_host_tls_slot 保存的 HOST 后端元数据地址，不读取仿真样本表。
  * 不取锁、不分配、不阻塞、不切换上下文，借用至配对环境回收，不转移所有权。 */
 void * __ptr64 common_thread_tls(void) UC_ABI(common_thread_tls);
 ```
 
-以下定位能力只返回当前真实线程 HOST 后端模块 TLS 块的地址，不解释 Uc、执行阶段或业务字段，因此归 common；各消费者读取自身字段。两端系统 TLS 仍分别属于 HOST 和 GUEST，common 不共享或复制这些系统状态。配对环境的建立、回收及时序由 [runtime 线程环境](../L2-runtime/thread.md#后端-tls-定位)定义，各模块直接读取自身字段。
+以下定位能力只返回当前真实线程 HOST 后端模块 TLS 块的地址，不解释 Uc、执行阶段或业务字段，因此归 common；各消费者读取自身字段。系统原表共用，样本与宿主模块的数据块由 Windows 模块索引区分；common 不复制系统表或数据块。配对环境的建立、回收及时序由 [runtime 线程环境](../L2-runtime/thread.md#后端-tls-定位)定义，各模块直接读取自身字段。
 
 ## 初始化与状态
 
@@ -302,4 +303,4 @@ handler 内的查询、转换、日志和资源收尾属于对应 API 的处理�
 
 ### 初始化失败
 
-诊断日志尚未建立时，common 系统入口或私有资源的实际初始化失败不尝试写日志：私有终止入口已取得则直接调用该 ABI 的 NtTerminateProcess，以 STATUS_UNSUCCESSFUL 终止；尚未取得时直接 fast-fail（[系统终止机制](../../windows.md#noncontinuable-与-fast-fail)）。此时不增加备用目的地或日志建立协议。样本显式调用系统接口的错误和普通读取异常沿 Windows 原流程，内部 bug 不包装成样本错误或成功。
+诊断日志尚未建立时，common 系统入口或私有资源的实际初始化失败不尝试写日志：私有终止入口已取得则直接调用该 ABI 的 NtTerminateProcess，以 STATUS_UNSUCCESSFUL 终止；尚未取得时直接 fast-fail（[系统终止机制](../../windows/termination.md#fast-fail)）。此时不增加备用目的地或日志建立协议。样本显式调用系统接口的错误和普通读取异常沿 Windows 原流程，内部 bug 不包装成样本错误或成功。

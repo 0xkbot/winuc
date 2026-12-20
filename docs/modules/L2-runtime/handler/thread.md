@@ -146,6 +146,8 @@ RtlAddVectoredExceptionHandler 在真实注册成功且 First 非零后，由本
 
 AddVectoredExceptionHandler 的真实登记和我方 NX 链首维护由 runtime 的同原型入口完成，RemoveVectoredExceptionHandler 与 VCH 交 Windows；不改变既定异常认领范围。Windows 对非零 First 及实际返回值的定义见 [AddVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-addvectoredexceptionhandler) 和 [RemoveVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-removevectoredexceptionhandler)。
 
+VCH 专项适配暂不纳入当前设计和审计范围，实际样本触发后的分析条件见 [exception 的 VCH 适用边界](../exception.md#vch-适用边界)。
+
 ## 状态、所有权与期限
 
 本模块不持有运行期可变状态。临时 CPU 值使用已有 `runtime_cpu_state_t`，虚拟调试寄存器直接在目标 Uc 与本帧 CONTEXT 之间转换；不建立 CPU/debug 中转包、参数包、found 输出槽或 read/write owner 入口。`runtime_thread_cpu` 返回统一 64 位的 Uc 借用指针，直接决定受管/原 Windows 路径；本次消费者不经宿主宽度收窄，不重复定位同一目标，也不保存第二份 CPU。临时 CPU 和 CONTEXT 由本次调用帧持有，系统 CONTEXT 仅作为本次调用栈上的输入输出格式，后端不保存线程期镜像。

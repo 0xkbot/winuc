@@ -38,7 +38,7 @@ runtime 按完整模块集中维护：[现场与交接](modules/L2-runtime/conte
 
 Python 使用契约归 [python.md](python.md)，不另立后端依赖层。
 
-维护边界以[唯一环境切换契约](modules/L2-runtime/execute.md#唯一环境切换契约)为准：每个真实线程只有一个 Uc，唯一槽在同一全局线程记录中，HOST 后端 TLS 持有记录定位与配对环境；记录期限覆盖配对，Uc 关闭不结束系统 TLS 更新。固定样本静态 TLS 布局、真实系统更新、系统锁及回收归 [context](modules/L2-runtime/context/context.md#配对环境建立与回收)。沿函数流程从[架构函数总图](architecture.md#函数控制流交接图)进入各模块图；图描述设计接口、所属环境内的普通调用和真实完成边界。
+维护边界以[唯一环境切换契约](modules/L2-runtime/execute.md#唯一环境切换契约)为准：每个真实线程只有一个 Uc，唯一槽在同一全局线程记录中，HOST 后端 TLS 持有记录定位与配对环境；记录期限覆盖配对，Uc 关闭保留线程环境及固定样本寻址表。系统 TLS 交 Windows 维护；固定样本表的结构、寻址和回收归 [thread](modules/L2-runtime/thread.md#静态-tls-寻址视图)，非 TLS 环境交接归 [context](modules/L2-runtime/context/context.md#配对环境建立与回收)。沿函数流程从[架构函数总图](architecture.md#函数控制流交接图)进入各模块图；图描述设计接口、所属环境内的普通调用和真实完成边界。
 
 ## handler 契约
 
@@ -63,10 +63,16 @@ Python 使用契约归 [python.md](python.md)，不另立后端依赖层。
 
 ## Windows 参考资料
 
-Windows 机制集中在一篇参考文档中，独立于 WinUc 设计，并保留注明的平台与版本观察依据。WinUc 当前实现的行为以内部设计文档为准。
+Windows 机制分析独立于 WinUc 设计，以总览串联按系统机制组织的子文档，并保留注明的平台与版本观察依据。WinUc 当前实现的行为以内部设计文档为准。
 
 | 文档 | 范围 |
 |---|---|
-| [Windows 执行与异常机制](windows.md) | 天堂之门、WoW64 系统服务、APC 与回调，以及异常投递、搜索、展开、恢复与终止 |
+| [Windows 系统机制总览](windows.md) | 术语、平台与版本依据、机制关系及子文档导航 |
+| [线程环境、TLS 与对象身份](windows/thread.md) | 静态与动态 TLS、FLS、系统更新和回收、线程句柄 |
+| [内存访问与动态代码](windows/memory.md) | 页故障、栈增长、guard 页与指令缓存 |
+| [WoW64 执行与架构转换](windows/wow64.md) | 跨模式执行、系统服务、APC、回调及异常往返 |
+| [异常投递、分派与搜索](windows/exception.md) | 异常记录、调试机会、向量链与帧搜索 |
+| [异常展开与现场恢复](windows/unwind.md) | 清理、嵌套与碰撞展开、现场安装 |
+| [未处理异常、错误报告与终止](windows/termination.md) | UEF、WER、fast-fail 与进程终止 |
 
 协作、编码与文档维护要求见 [AGENTS.md](../AGENTS.md)。

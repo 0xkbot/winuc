@@ -128,7 +128,7 @@ runtime 在用户 hook 返回、Unicorn 仿真循环退出后，把当前 Uc CPU
 | 原目标定位 | 从所属静态 handler 定义的 `function` 取得函数项，再从 `function->target` 取得准确类型原函数指针；同址导出/转发别名指向同一实际地址的函数项，规则见[同址导出与转发别名规则](api.md#同址导出与转发别名规则)；不从改写后 PC 或线程 active-binding 猜测目标 |
 | `call_prepare` 命中 | 仅将本次交接 CPU 的 PC 改为 `function->hook`；参数及返回地址留在样本原帧 |
 | 包装执行与返回 | 在 GUEST 样本栈执行；返回受管代码时经 NX / landing 恢复 HOST |
-| syscall | 系统调用不走本模块；[syscall](syscall.md#系统调用门与静态服务槽位)按实际 ABI 和服务号直接读取槽位，只把 PC 指向 syscall handler 或原生门入口，并使用独立的[系统调用记录](syscall.md#系统调用记录) |
+| syscall | 系统调用不走本模块；[syscall](syscall.md#系统调用门与静态服务槽位)按 Windows/Wine 平台、实际 ABI 和服务号直接读取槽位，只把 PC 指向 syscall handler 或原生门入口，并使用独立的[系统调用记录](syscall.md#系统调用记录) |
 
 ### 调用记录职责
 

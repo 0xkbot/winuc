@@ -12,6 +12,12 @@ GUEST 异常环境及其处理流程由 Windows/Wine 管理；后端不依据异
 - 最终未处理异常的返回、Windows 调用返回及线程资源收尾见 [runtime 的真实调用返回与异常](execute.md#真实调用返回与异常)；现场安装窗口及恢复入口归 [context](context/context.md#现场安装与续行原语) 与 [转移入口声明](context/context.md#转移入口声明)。
 - 平台选择只读 [common](../L1-common/core.md#平台事实声明)发布的 `g_platform_wine`，不重复识别 Wine、不保存第二份平台状态。
 
+### VCH 适用边界
+
+VCH（Vectored Continue Handler，向量继续处理器）的专项适配暂不纳入当前设计和审计范围，登记、移除及分派沿 Windows 原流程执行。没有实际样本触发并体现行为影响时，不将受管 VCH 入口取指与我方 NX 交接之间的理论交互列为当前设计缺陷或待办，也不为此增加 handler、状态或切换协议。
+
+遇到实际样本后，再依据其系统版本、VCH 登记、真实异常分派调用链和行为结果分析处理需求。[Windows 的 VCH 调用条件](../../windows/exception.md#vch-的实际调用条件)是平台机制观察，不据此推导当前必须增加 VCH 专项适配。
+
 ## 类型与接口
 
 ### CPU 异常事实与退出接口
@@ -121,7 +127,7 @@ flowchart TD
 
 样本故障 PC/SP 的投递契约只用于 Unicorn 明确产生并由 hook 未消费的故障。实际 GUEST 辅助指令发生原生异常时，ExceptionAddress、PC、SP 和异常参数来自 Windows 的真实捕获，不承诺把辅助指令位置替换成原仿真指令位置；不通过截获、修改或重新投递来制造这种等价。
 
-后端 VEH 只认领已定义归属的我方 NX；辅助访问和门指令的原生异常均交系统，不增加指令身份匹配或异常 PC 修补。Windows 展开期间的受管代码可以被分析停止，再次执行从当前 CPU 继续；样本处理器或系统仍在处理时不提前返回错误。Windows 机制依据见[真实展开与清理](../../windows.md#真实展开与清理)。
+后端 VEH 只认领已定义归属的我方 NX；辅助访问和门指令的原生异常均交系统，不增加指令身份匹配或异常 PC 修补。Windows 展开期间的受管代码可以被分析停止，再次执行从当前 CPU 继续；样本处理器或系统仍在处理时不提前返回错误。Windows 机制依据见[真实展开与清理](../../windows/unwind.md#真实展开与清理)。
 
 ## 仿真指令故障向 Windows 投递
 
@@ -147,7 +153,7 @@ sequenceDiagram
     E->>U: 保存本次 NX 输入；landing 直接恢复 HOST，由原循环导入有效组并继续
 ```
 
-内部 `EXCEPTION_RECORD64` 和原始 fault CONTEXT 在系统调用边界转换为实际 ABI 布局。GUEST 薄入口的安装输入与原始 fault CONTEXT 分开，不能回写 Uc；薄入口只使用实际 ABI 所需帧，不建立局部 CONTEXT 或额外异常栈。Windows 交付后，由系统分派帧持有处理器消费的副本，处理器修改由系统恢复。安装窗口见 [context](context/context.md#现场安装与续行原语)，系统交付见[首次机会](../../windows.md#首次机会如何交付用户态)，Wine 浮点输入见[异常桥](#wine-现场安装与异常桥)。
+内部 `EXCEPTION_RECORD64` 和原始 fault CONTEXT 在系统调用边界转换为实际 ABI 布局。GUEST 薄入口的安装输入与原始 fault CONTEXT 分开，不能回写 Uc；薄入口只使用实际 ABI 所需帧，不建立局部 CONTEXT 或额外异常栈。Windows 交付后，由系统分派帧持有处理器消费的副本，处理器修改由系统恢复。安装窗口见 [context](context/context.md#现场安装与续行原语)，系统交付见[首次机会](../../windows/exception.md#首次机会如何交付用户态)，Wine 浮点输入见[异常桥](#wine-现场安装与异常桥)。
 
 **投递原语对 `STATUS_BREAKPOINT` 的 PC 调整**：后端初始化时测出当前实际 ABI 的分派 PC 调整量，投递时补偿，使处理器取得故障事实定义的提交 PC；Windows 和 Wine 使用同一测量，不按位数硬编码。测量、存储和补偿分别在 `runtime_exception_init`、`runtime_breakpoint_delta` 和 `runtime_exception_convert` 的声明注释中定义。
 
@@ -172,7 +178,7 @@ sequenceDiagram
 | 栈界限或 SP 被样本改变 | 按实际线程环境处理 | 只维护 [栈视图](context/context.md#栈视图)所需环境转换，不改 Windows 转换工作栈 |
 | 系统无法交付异常或实际终止 | 系统原失败路径 | 不承诺返回 Python 或写后端日志，不另建异常栈、增长策略或终止协议 |
 
-默认样本栈与真实 Windows 线程栈仍按各自取得路径管理；系统依据见 [Windows 异常投递](../../windows.md#首次机会如何交付用户态)。
+默认样本栈与真实 Windows 线程栈仍按各自取得路径管理；系统依据见 [Windows 异常投递](../../windows/exception.md#首次机会如何交付用户态)。
 
 ### 一次性 PAGE_GUARD
 
@@ -296,7 +302,7 @@ flowchart TD
 
 该回调是必要的系统入口接线，不接管 VEH/SEH 搜索、系统展开或其它终止路径。它不等于在 GUEST 栈底加入一层自有 `__except`。WoW64 按系统实际交付的回调 ABI 和 CONTEXT 处理，不把 C32 注册写成自动覆盖 C64 故障的保证。HOST 续行地址由 context 模块在本次仍活跃的调用帧中持有，见 [HOST 续行定位槽](context/context.md#host-续行定位)。
 
-机制依据：[SetUnhandledExceptionFilter](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setunhandledexceptionfilter)（进程范围登记、原地址及故障线程回调）、[Windows 未处理异常与终止](../../windows.md#未处理异常与终止)。
+机制依据：[SetUnhandledExceptionFilter](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setunhandledexceptionfilter)（进程范围登记、原地址及故障线程回调）、[Windows 未处理异常与终止](../../windows/termination.md#未处理异常与终止)。
 
 ### 未处理异常通知日志
 
@@ -332,7 +338,7 @@ GUEST 异常在实际 GUEST 栈上由系统搜索与展开；HOST 续行由本�
 
 x64 使用本架构的现场。WoW64 x86 的接管在执行 guest 前启用 DEP、关闭 ATL thunk 仿真。Windows 宿主还需保留 `IMAGE_DISPATCH_ENABLE | EXECUTE_DISPATCH_ENABLE`（`ProcessExecuteFlags` 的 0x30 位），使去 X 页或非映像内存中的 SEH 处理器仍能进入分派。
 
-x86 宿主使用 `/NXCOMPAT:NO`，且不带 DEP creation policy 启动。SafeSEH 与异常链的有效性仍由系统处理；后端不能假定被系统拒绝的处理器还会产生可接管的 NX。系统搜索边界见 [x86 异常注册链](../../windows.md#x86teb32-的异常注册链)。
+x86 宿主使用 `/NXCOMPAT:NO`，且不带 DEP creation policy 启动。SafeSEH 与异常链的有效性仍由系统处理；后端不能假定被系统拒绝的处理器还会产生可接管的 NX。系统搜索边界见 [x86 异常注册链](../../windows/exception.md#x86teb32-的异常注册链)。
 
 后端初始化时调用一次 `SetProcessDEPPolicy(PROCESS_DEP_ENABLE | PROCESS_DEP_DISABLE_ATL_THUNK_EMULATION)`，不预查执行标志，也不修改系统分派器。
 
@@ -346,13 +352,13 @@ WoW64 x86 承载宿主不以 NX 兼容方式启动。`scripts/make-x86-host.ps1`
 
 我方去 X 的页须先按原请求的可执行保护建立或更新 CFG，再撤 X，非 X 请求不预先建立有效目标，规则见 [CFG 有效调用目标](handler/memory_hook.md#cfg-有效调用目标)。Unicorn 的 x64 执行循环使用不经 CRT、不执行系统展开的[自有跳转实现](execute.md#x64-跳转缓冲区)。
 
-转移入口在安装 CONTEXT 前，使目标域的实际栈视图覆盖目标 SP；栈增长仍交 Windows。目标现场是否被接受由系统决定，安装调用实际返回时沿 common 的致命边界处理，不为不同系统结果建立额外恢复协议。系统现场恢复边界见 [恢复执行](../../windows.md#恢复执行的实际边界)。
+转移入口在安装 CONTEXT 前，使目标域的实际栈视图覆盖目标 SP；栈增长仍交 Windows。目标现场是否被接受由系统决定，安装调用实际返回时沿 common 的致命边界处理，不为不同系统结果建立额外恢复协议。系统现场恢复边界见 [恢复执行](../../windows/unwind.md#恢复执行的实际边界)。
 
 HOST 捕获范围与 NT 安装窗口见 [context](context/context.md#现场安装与续行原语)；系统未处理回调和普通 callback 入口保留 Windows 要求的 x86 SEH 链与 x64 unwind 信息。
 
 ### Wine 现场安装与异常桥
 
-项目固定 Wine 12.0-rc2 使用修补版 `patches/wine-wow64-context.patch`（部署见 [Wine 构建与运行](../../guide.md#wine-构建与运行)）：补丁使 `NtContinue` 与 `NtRaiseException` 按请求的浮点 / XSTATE 有效组同步并安装实际上下文，保留原 CONTEXT 进入用户分派，并在 WoW64 异常桥中按原始 AMD64 `ContextFlags` 转换有效组；同时请求时 x87 取 FLOAT、SSE 取 EXTENDED，未请求组件保持原值。后端继续使用系统 CONTEXT、`NtContinue` 与 `NtRaiseException`，不增加浮点现场副本或替代分派；Wine 侧系统路径见 [Windows 参考资料](../../windows.md#wow64-异常的跨架构往返)。
+项目固定 Wine 12.0-rc2 使用修补版 `patches/wine-wow64-context.patch`（部署见 [Wine 构建与运行](../../guide.md#wine-构建与运行)）：补丁使 `NtContinue` 与 `NtRaiseException` 按请求的浮点 / XSTATE 有效组同步并安装实际上下文，保留原 CONTEXT 进入用户分派，并在 WoW64 异常桥中按原始 AMD64 `ContextFlags` 转换有效组；同时请求时 x87 取 FLOAT、SSE 取 EXTENDED，未请求组件保持原值。后端继续使用系统 CONTEXT、`NtContinue` 与 `NtRaiseException`，不增加浮点现场副本或替代分派；Wine 侧系统路径见 [Windows 参考资料](../../windows/wow64.md#wow64-异常的跨架构往返)。
 
 ### Wine AMD64 展开失败边界
 

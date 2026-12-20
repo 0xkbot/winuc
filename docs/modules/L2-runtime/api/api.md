@@ -1,6 +1,6 @@
 # API 分发：导出索引、调用记录与系统调用门
 
-API 模块把普通函数的实际地址、SDK 签名、调用与返回日志以及独立的系统服务号槽位组织成一次 Windows 调用所需的记录与入口。普通函数按真实地址匹配，系统调用按实际 ABI 和服务号直接读取静态槽位；两者共用实际 handler 与只读签名图，不共享入口匹配。执行现场与线程上下文切换归 [context](../context/context.md)，各具体 API 的完整处理归 [handler](../handler/handler.md)，PE32 内的原生代码承载见 [context](../context/context_carrier.md#pe32-内的原生代码承载)。
+API 模块把普通函数的实际地址、SDK 签名、调用与返回日志以及独立的系统服务号槽位组织成一次 Windows 调用所需的记录与入口。普通函数按真实地址匹配，系统调用按 Windows/Wine 平台、实际 ABI 和服务号直接读取静态槽位；两者共用实际 handler 与只读签名图，不共享入口匹配。执行现场与线程上下文切换归 [context](../context/context.md)，各具体 API 的完整处理归 [handler](../handler/handler.md)，PE32 内的原生代码承载见 [context](../context/context_carrier.md#pe32-内的原生代码承载)。
 
 API 模块按源码文件分为三篇：本页对应 `src/backend/runtime/api/api.c`，维护 DLL 导出表与函数项、系统装载通知及只读签名图；[调用记录与日志](call.md)对应 `src/backend/runtime/api/call.c`；[系统调用门](syscall.md)对应 `src/backend/runtime/api/syscall.c`。三部分在同一次调用中首尾相接：导出表给出实际地址对应的函数项、handler 与签名，call 在真实调用前后记录与消费，系统门按服务号独立定位并复用同一调用记录。
 
@@ -12,7 +12,7 @@ api.c 维护全部已装载 DLL 的导出表、每个导出函数项（实际地
 - 后续加载、卸载由 Windows loader 的通知回调按实际装卸更新同一导出索引，每次实际装载只登记一次；不建立运行期补登记路径，不替代 loader，不取得模块引用。
 - 模块使用与卸载的同步由样本负责；后端不为未同步使用已卸载模块提供保护。
 - 查询在任意线程持共享叶锁进行；发布和移除持独占叶锁。锁内不读取映像、分配或调用系统。
-- 普通函数按真实地址匹配；系统调用按实际 ABI 和服务号直接读取[静态槽位](syscall.md#静态服务槽位声明)，不经过本索引。
+- 普通函数按真实地址匹配；系统调用按 Windows/Wine 平台、实际 ABI 和服务号直接读取[静态槽位](syscall.md#静态服务槽位声明)，不经过本索引。
 
 ## 函数控制流交接图
 
@@ -190,13 +190,13 @@ flowchart LR
 
 方法只在 `api_init` 中主动获取，运行时不追加方法地址、扩容模块内符号数组，也不为获取建立重试、查重、别名链或空记录。只读方法静态定义和代码位置共同提供初始化与重载所需信息，不保存对象身份或 vtable 实例副本。WMI / DXGI 方法仍优先于普通无 handler 导出。
 
-系统调用按实际 ABI 和服务号直接读取[静态槽位](syscall.md#静态服务槽位声明)，不经过本索引，也不依赖本索引初始化或 DLL 装卸。普通函数和系统调用可共用 handler 主体及只读签名图；导出函数项只保存普通 hook 和原 target。
+系统调用按 Windows/Wine 平台、实际 ABI 和服务号直接读取[静态槽位](syscall.md#静态服务槽位声明)，不经过本索引，也不依赖本索引初始化或 DLL 装卸。普通函数和系统调用可共用 handler 主体及只读签名图；导出函数项只保存普通 hook 和原 target。
 
 导出读取的完整接口与失败边界归 [common 的 PE 读取](../../L1-common/pe.md#导出解析)。api 消费查询结果建立索引，不再定义另一份读取实现。模块内再跳向其它模块的直接跳转桩仍独立登记，不按指令字节合并。模块及名称的实际分配失败沿 common 私有堆失败边界处理，不改变 guest API 参数行为。
 
 ## 系统装载通知
 
-本通知只维护模块、导出及方法索引，不承担 TLS 配对更新。静态 TLS 的隐藏端同步在真实系统更新点完成，包含 HOST 原生调用和系统加载工作线程；不能等到 DLL 通知才补齐。接线及部分更新语义归 [context](../context/context.md#系统-tls-更新接线)。
+本通知只维护模块、导出及方法索引。系统 TLS 原表及模块块的初始化、扩容和回收由 Windows/Wine 维护，不在通知中复制或补表；仿真固定样本表归 [thread](../thread.md#静态-tls-寻址视图)。
 
 `api_init` 通过 `LdrRegisterDllNotification` 登记进程期回调。返回的 cookie 没有后续使用者，只保存在初始化局部变量中。装载通知提供 `DllBase`、`SizeOfImage` 和 `BaseDllName`；索引按真实模块装卸建立或移除，卸载时移除所属模块的导出函数项与方法记录，并清空静态 handler 定义回填的 `function` 引用，不修改其它 DLL 的同名函数或只读静态表。通知原因、基址与大小见 [Windows 通知契约](https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrdllnotification)。`FreeLibrary` 成功不代表模块已实际卸载。
 
@@ -391,14 +391,14 @@ GPR（通用寄存器）的编号由生成格式约定，消费者将自己的 `
 
 | 项 | 规则 |
 |---|---|
-| 输入 | `scripts/sigdb` 的 C/C++ SDK 采集组、编译期从项目附带的固定 Wine 12 环境取得的各 ABI 服务号，以及各模块 syscall handler 入口声明；Wine 的固定版本及服务号生成范围见 [构建期槽位数据](syscall.md#构建期槽位数据)。编号是构建数据，不来自运行进程的导出扫描或版本探测 |
+| 输入 | `scripts/sigdb` 的 C/C++ SDK 采集组、Wine 与 Windows 分别采集的各 ABI 服务号，以及各模块 syscall handler 入口声明。Wine 取项目附带的固定环境，Windows 取测试机器提取或微软官方下载的对应版本 x86/x64 ntdll.dll；完整来源见 [构建期槽位数据](syscall.md#构建期槽位数据)。编号在构建期从实际映像取得，不来自运行进程的导出扫描或版本探测 |
 | 解析 | 同一构建的 MSVC / Windows SDK INCLUDE、所选 LLVM 的资源头；Clang 资源头优先于 MSVC intrinsic 头。目标为 i686 / x86_64-pc-windows-msvc；C/C++ 按入口扩展名选择 |
 | 遍历 | 收录无定义的外部函数声明，递归 namespace 与 extern C；排除 builtin、Clang intrinsic 及 inline 定义，不要求 dllimport |
 | ABI | 将 x86 cdecl/stdcall/fastcall/thiscall/vectorcall、x64 默认/vectorcall 降为位置描述；覆盖可确定布局的按值聚合、间接参数、隐藏返回指针及 SSE/AVX 分片。不猜测变参尾部或尚无确定 ABI 的声明，它们不生成可解码签名，已识别名称仍打印 |
 | 身份 | 类型按目标、声明身份与解析配置区分，不以结构体拼写作为唯一键。各组聚合为同一目标表；每份签名由当前声明生成，C++ 函数按实际修饰名关联，不发布跨重载或命名空间共用的裸名称。C 导出保留裸名称及对应修饰名，两者只关联同一声明生成的签名；同一导出键的重复声明收录首项。当前声明不支持解码时不登记其签名，也不借用其它同名声明。COM 接口方法继续使用接口名与方法名组成的键 |
 | COM | 使用 Vtbl 固定方法签名，This 按对象身份地址输出；WMI / DXGI 的实际方法地址由 api_init 主动获取，不由签名采集器识别 |
 | 内容类别 | 沿原 typedef 规则识别 HANDLE/HFILE、NTSTATUS/HRESULT、ANSI/UTF16、计数字符串和函数指针；void 与不完整目标只打印地址。向量内容沿数组布局，结构体、匿名成员与位域使用目标布局。联合体单独生成 API_VALUE_UNION，size 为目标 ABI 的完整对象大小，element / fields 为 NULL、count 为 0，不生成其成员内容图；实际 ABI 位置仍按原声明降低，不因日志不展开成员改变传参或返回布局 |
-| 输出 | 所有组完成后生成 `sigdb_<arch>.c`，含类型、成员、位置、参数、按名称排序的普通签名表（各签名对象同时以具名符号供静态登记宏引用），以及按固定服务号直接索引的 syscall 静态槽位；槽位直接引用同 ABI 签名和各模块既有 syscall handler 入口。签名保留既有两种 ABI 输出；服务槽位只为实际消费者生成，WoW64 为 x86/x64，原生 x64 仅为 x64；不运行期建表 |
+| 输出 | 所有组完成后生成 `sigdb_<arch>.c`，含类型、成员、位置、参数、按名称排序的普通签名表（各签名对象同时以具名符号供静态登记宏引用），以及 Windows / Wine 各自按服务号直接索引的 syscall 静态槽位；两平台表引用同 ABI 签名和各模块既有 syscall handler 入口，不重复生成策略或签名。签名保留既有两种 ABI 输出；服务槽位只为实际消费者生成，WoW64 为两平台各生成 x86/x64，原生 x64 为两平台各生成 x64；不运行期建表 |
 | 失败 | 任一组解析错误或脚本异常使构建非零退出，不跳组或输出部分表；实际分配和读取异常沿所属模块的既定边界处理，日志设施按可用契约使用 |
 
 ## 协作索引

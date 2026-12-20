@@ -107,7 +107,7 @@ flowchart TD
 | 部分 | 所属职责与顺序 |
 |---|---|
 | 系统入口与失败通道 | common_init 取得系统入口与私有堆，并返回原生 ntdll 基址；loader_backend_init 以局部 gaddr_t 值直接交付 context_init、system_init 和 api_init；trace_init 建立诊断日志后 common_platform_init 发布平台事实 |
-| 线程、现场与 NX | 先建立 region、CONTEXT/XSTATE 布局；context_init 绑定实际平台 TLS 锁、分配器及真实更新接线，再建立初始化线程配对及唯一线程记录；随后登记我方 NX 入口（WoW64 同时登记 AMD64 链）。runtime_exception_init 使用唯一上下文切换完成所需 GUEST 测量帧并登记原有异常通知；均先于样本执行，不扩大现场或异常接管范围；TLS 细节归 [context](../L2-runtime/context/context.md#系统-tls-更新接线) |
+| 线程、现场与 NX | 先建立 region、CONTEXT/XSTATE 布局；context_init 建立平台现场布局、初始化线程非 TLS 配对及唯一线程记录，保持系统 TLS 原表；随后登记我方 NX 入口（WoW64 同时登记 AMD64 链）。runtime_exception_init 使用唯一上下文切换完成所需 GUEST 测量帧并登记原有异常通知；均先于样本执行，不扩大现场或异常接管范围；固定样本 TLS 寻址归 [thread](../L2-runtime/thread.md#静态-tls-寻址视图) |
 | 共用时间与画像 | 初始化 runtime 内直接共用的时间与画像；具体 API 的拦截只由动态绑定决定 |
 | 静态 handler 表 | 普通函数 handler 与生成签名由各实现文件按 DLL 以 `API_EXPORT_MODULE` / `API_EXPORT` 宏在编译期静态登记；api 在模块登记时按 DLL 名和导出函数名匹配并回填定义项的 function，不设运行期登记提交步骤 |
 | 模块索引与静态服务槽位 | api_init 在已有静态登记基础上建立模块地址索引，并按承载 ABI 主动获取 WMI / DXGI COM 方法；syscall 槽位已在构建期确定，不由 loader 创建、不引用普通导出函数项，也不依赖 api_init 的索引发布 |
@@ -209,7 +209,7 @@ loader 在 RUN 自动准备 CONTEXT 的 DLL 入口成功返回、消费真实 BO
 
 ## 主 EXE TLS 寻址发布
 
-主 EXE 装载及 TLS 载体登记成功后，loader 将实际 AddressOfIndex VA 写入 runtime 唯一的 `runtime_main_tls_index_address`。它只发布后续真实线程静态 TLS 寻址所需的地址，具体声明及期限归 [runtime 线程视图](../L2-runtime/thread.md#静态-tls-寻址视图)。DLL、raw 或无静态 TLS 的构造不覆盖存活主 EXE 的该事实，Uc 关闭不清除它；loader 不另存索引地址副本或提供查询 getter。
+主 EXE 装载及 TLS 载体登记成功后，loader 将实际 AddressOfIndex VA 写入 runtime 唯一的 `runtime_main_tls_index_address`。它只发布后续真实线程一次建立固定样本表所需的地址，不发布系统表容量或原根快照；具体声明及期限归 [runtime 线程视图](../L2-runtime/thread.md#静态-tls-寻址视图)。DLL、raw 或无静态 TLS 的构造不覆盖存活主 EXE 的该事实，Uc 关闭不清除它；loader 不另存索引地址副本或提供查询 getter。
 
 ## 整体关闭
 

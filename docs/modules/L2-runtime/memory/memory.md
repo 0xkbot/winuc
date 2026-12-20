@@ -154,7 +154,7 @@ loader 构造映像使用以下一次性准备接口；不用于普通 API 的�
 | Protect / 脚本 `uc_mem_protect` | `memory_commit_protection`（含 `memory_track_code` 的缺口登记） | 系统实际完成范围 |
 | 分配 / 提交、映射 / 脚本 map | 分配与映射 HOOK 完成点（`region_allocate`、`memory_add_mapped` 之后）与 `runtime_mem_map` | 系统实际完成范围 |
 | release / 解除映射 / 脚本 unmap | `memory_release`、解除映射 HOOK 完成点与 `runtime_mem_unmap` | 系统实际完成范围 |
-| decommit | 释放 HOOK 完成点与 `runtime_mem_unmap` | 系统实际完成范围；不改变 region 表 |
+| decommit | 释放 HOOK 完成点与 `runtime_mem_unmap` | 系统实际完成范围；Win32 零长度请求成功后查询并发布完整分配范围，见[释放范围](../handler/memory_hook.md#释放)；不改变 region 表 |
 | 显式写入与指令缓存刷新 | 写入与刷新完成点 | 写入或尝试范围，见[代码一致性](cache.md#代码一致性) |
 
 样本仿真 store 与原子写沿 UC 精确 SMC 失效路径，不发布全局失效事件，见[代码一致性](cache.md#代码一致性)。完成点只在系统操作成功后发布，不因失败或未完成部分发布。

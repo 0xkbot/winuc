@@ -100,21 +100,21 @@ flowchart TD
 
 ## 静态 TLS 与真实线程通知
 
-HOST/GUEST 的系统 TLS 数据块、动态 TLS 已隔离，环境交接归 context。loader 仍沿 Windows 的 TLS 装载及通知流程执行；带静态 TLS 的主 EXE 由 runtime 在 GUEST 端提供[仿真寻址视图](../L2-runtime/thread.md#静态-tls-寻址视图)，只借用 GUEST 数据块，不改写两端原表。[PE 格式的 TLS directory](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-directory)将模板起止、索引地址及回调数组定义为 VA；[DLL 数据](https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-data)明确说明，Windows Vista 起支持动态装载 DLL 的静态 TLS。
+样本、Python 和后端模块通过 Windows 的不同模块索引使用各自数据块，其他 DLL 共用系统环境。loader 沿 Windows 的 TLS 装载及通知流程执行；主 EXE 由 runtime 提供[固定仿真样本表](../L2-runtime/thread.md#静态-tls-寻址视图)，仅槽 0 和样本实际索引借用同一个系统样本块，不改写真实 TEB 或系统原表。[PE 格式的 TLS directory](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-directory)将模板起止、索引地址及回调数组定义为 VA；[DLL 数据](https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-data)明确说明，Windows Vista 起支持动态装载 DLL 的静态 TLS。
 
-静态 TLS 的外部布局由样本 PE 固定，PE32 切入 AMD64 不另建静态 TLS。Windows 装载载体时更新各真实线程当前安装的系统环境；context 在[真实系统 TLS 更新边界](../L2-runtime/context/context.md#系统-tls-更新接线)同步隐藏端，loader 不在 DLL 通知中补表，也不重放全部 DLL 的线程初始化。两端共用 Windows 分配的同一模块 index，数据块独立。
+静态 TLS 的外部布局由样本 PE 固定，PE32 切入 AMD64 不另建静态 TLS。Windows 装载载体时登记样本模块索引，并为各真实线程初始化模块块，后续新线程沿系统流程初始化。后来 DLL 的系统表扩容和生命周期继续由 Windows 维护，不重建固定样本表，不在 DLL 通知中补表或重放其他模块的线程初始化。
 
 `loader_image_init` 在 Windows 映射与导入绑定完成后，为带 TLS directory 的样本写入 `%TEMP%\uc-tls-<pid>.dll`，再正常调用 `LoadLibraryW` 装载该载体。载体是同架构的真实 PE DLL，只包含原生返回 TRUE 的 DllMain、TLS directory、一个后端原生回调、空导入描述符和内部地址的重定位。
 
 载体的模板起止、`AddressOfIndex`、`SizeOfZeroFill` 与 `Characteristics` 取自原样本，外部 VA 不参加载体重定位。模板仍使用原样本数据，索引仍写回原样本 `_tls_index`。Windows 负责为载入前已存在的线程及后续新线程分配 TLS 数据；载体与样本、依赖一起保留至进程结束。文件 IO 或 `LoadLibraryW` 实际失败时，loader 沿 `loader_image_init` 的 `UC_ERR_MAP` 路径释放已取得的依赖与样本。
 
-载体使用上述空导入描述符和非零 DllMain 入口，TLS 模板及索引继续指向原样本。当前安装端的 TLS 分配、模板处理、通知及回收沿系统真实装载流程；context 的隐藏端按同平台实际分配语义建立和更新，承担其自有回收。loader 不另建零填充、索引分配或线程通知协议。
+载体使用上述空导入描述符和非零 DllMain 入口，TLS 模板及索引继续指向原样本。系统 TLS 分配、模板处理、通知及回收沿真实装载流程；context 不构造另一套表或模块块。loader 不另建零填充、索引分配或线程通知协议。
 
 初始化完成前，loader 不转交样本 callback。C 初始化输出的 `uc_win_info.tls_callbacks` 是样本当前回调数组的真实 VA。Python 绑定在构造时提取该数组中的回调函数实际地址，以 `win_info.tls_callbacks` 元组供脚本手动调用初始通知；`run` 按实际 PE 数组顺序执行初始回调及 `init=False` 的契约见 [Python 运行接口](../../python.md#run)。后续真实线程通知仍读取样本当前数组，由 Windows loader 桥按原 reason 传给样本，不改成初始进程通知。该桥不建立固定运行状态或 callback 取消协议。
 
 ## 状态
 
-loader 的 PE 路径将已装载样本映像地址和原文件的完整 Win32 路径写入 runtime 的唯一共享事实，并保留 TLS 载体的系统装载引用；路径由装载时的 Windows 解析结果复制取得，loader 是唯一写者，process 只读借用，映像保留期间不受后续当前目录变化影响。它们服务原生模块身份、线程通知和装载资源生命周期。原始二进制 allocation 属于 memory 的实例归属记录，不作为 PE 模块保存。两端 TLS 隔离归环境切换；槽 API、装载和通知保持 Windows 语义，loader 不承担环境切换。主 EXE 的映像与索引位置保持有效，供真实线程在公开 Uc 关闭后的 TLS 通知和 CRT 析构回调中继续定位同一数据块；runtime 拥有的寻址表不归 loader 或公开 Uc 回收。
+loader 的 PE 路径将已装载样本映像地址和原文件的完整 Win32 路径写入 runtime 的唯一共享事实，并保留 TLS 载体的系统装载引用；路径由装载时的 Windows 解析结果复制取得，loader 是唯一写者，process 只读借用，映像保留期间不受后续当前目录变化影响。它们服务原生模块身份、线程通知和装载资源生命周期。原始二进制 allocation 属于 memory 的实例归属记录，不作为 PE 模块保存。系统 TLS 原表和共享 DLL 环境始终由 Windows 维护；非 TLS 环境交接归 context，loader 不承担环境切换。主 EXE 的映像与索引位置保持有效，供真实线程在公开 Uc 关闭后的 TLS 通知和 CRT 析构回调中继续定位同一数据块；runtime 拥有的寻址表不归 loader 或公开 Uc 回收。
 
 样本模块地址和原路径只保留 runtime 的 `runtime_image_module`、`runtime_image_path` 两个唯一共享事实，完整声明及字段期限见[装载与启动字段归属](init.md#装载与启动字段归属)。loader 在 PE 构造及 TLS 载体装载成功后写入，process 策略和 loader 的后续调用直接读取同一事实；不保存 image.c 私有镜像或跨层转发 getter。模块地址保持 gaddr_t，原路径借用 const wchar_t * __ptr64；仅在真实外部 Windows 调用边界转换为系统类型。尚无成功 PE 时模块地址为 0；raw 不发布另一份 PE 模块身份。
 
@@ -175,10 +175,12 @@ static bool image_relocate(gaddr_t base);
  * deps/count 为调用帧提供的引用数组及已取得项数；导入描述符数量在同一装载帧直接取得，成功引用保留进程期，失败由外层帧归还。 */
 static bool image_bind(gaddr_t base, gaddr_t * __ptr64 deps, uint64_t * __ptr64 count);
 /* Windows 真实 TLS 通知帧调用，module/reason/reserved 来自该通知；不持项目锁。
+ * 不转交初始 PROCESS_ATTACH，初始样本 callback 仍由 run 控制。
  * 按本节规则转交样本回调，可运行样本并阻塞；返回、异常和展开沿系统帧，不接手参数所有权。 */
 static void NTAPI image_tls_bridge(PVOID module, DWORD reason, PVOID reserved);
 /* HOST 装载帧同步创建并装载本 ABI TLS 载体，可阻塞；无后端锁、非 VEH。
- * 成功载体引用保留进程期；实际 IO/装载失败返回 false，外层处理本次构造资源。 */
+ * 模板和 AddressOfIndex 使用原样本地址，系统取得表及模块块的分配、更新和回收责任。
+ * 成功载体引用保留进程期；实际 IO/装载失败返回 false，外层按 UC_ERR_MAP 处理本次资源。 */
 static bool image_tls_register(gaddr_t base);
 /* base 是首选地址请求；文件转换和同步装载可以阻塞。
  * 成功返回取得的映像完整地址，并由 relocated 写出文件转换事实；失败返回 0，
