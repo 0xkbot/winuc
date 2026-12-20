@@ -6,7 +6,7 @@
 
 ### 处理器接口
 
-`hardware_cpuid`、`hardware_query_cpuid` 和 `hardware_processor_feature` 的完整原型与处理器能力契约归 [处理器能力与 CPUID](hardware.md#处理器能力与-cpuid)。API、WMI 以及共享页消费者在当前上下文普通读取同一 Uc 的型号数据和同一画像；不执行用户 hook，不切换 ABI 或 HOST/GUEST。
+`hardware_cpuid`、`hardware_query_cpuid` 和 `hardware_processor_feature` 的完整原型与处理器能力契约归 [处理器能力与 CPUID](hardware.md#处理器能力与-cpuid)。API、WMI 以及共享页消费者在当前所属端普通读取同一 Uc 的型号数据和同一画像；访问遵守实际寻址模式及统一布局，不执行用户 hook，也不因画像的初始化归属恢复另一端环境。
 
 以下 Windows 拓扑输出接口仍归 runtime.h：
 

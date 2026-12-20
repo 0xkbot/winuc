@@ -4,6 +4,8 @@
 
 模块标识、平台与版本边界见[Windows 机制总览](../windows.md#平台与版本依据)。本页保留对应系统模块观察和公开接口依据。
 
+TEB32 与 TEB64 是同一真实线程的不同架构视图；静态 TLS 表项宽度、模块索引及访问方式按各自系统 ABI 解释。执行代码改变模式不会自动复制这些视图或把线程数据分成两个所有者；跨模式执行的具体影响见[天堂之门的影响与调用责任](wow64.md#天堂之门的影响与调用责任)。
+
 ## 静态 TLS 表与所有权
 
 PE 静态 TLS 通过模块的 `AddressOfIndex` 位置取得 loader 分配的索引，再以该索引访问本线程的指针表，得到模块数据块。模板、索引地址和 callback 数组的 PE 字段语义见 [Microsoft PE TLS 规范](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-directory)。这套表与 `TlsAlloc` 使用的动态 TLS 槽不同；Microsoft 公开的 [TEB 定义](https://learn.microsoft.com/en-us/windows/win32/api/winternl/ns-winternl-teb)分别列出动态槽及扩展槽，并注明内部布局可能变化。

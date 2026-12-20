@@ -197,7 +197,7 @@ Windows 接管实例不支持在 Unicorn hook 内再次调用 `emu_start` 或 `r
 - **初始化与执行分开**：创建 `Uc` 对象时可以装载 EXE/DLL，但不会调用目标映像的入口、初始 TLS 回调或 DllMain；普通依赖 DLL 的装载初始化由 Windows 处理。脚本可调用 `run()` 执行默认启动流程，也可用 `emu_start` 自行安排调用。
 - **地址属于真实进程**：样本中的指针就是真实进程指针，已有数据缓冲区无需再次映射。调用 `mem_map` 时，应使用本进程可以分配的地址。内存接口的适配遵循 [UC 能力边界](docs/architecture.md#项目定位)。
 - **停止后继续当前调用**：继续同一次函数调用时，保留停止时的寄存器和栈，并将当前指令地址作为下一次执行的起点。`win_info` 保存的是创建对象时的初始化结果，不会随执行过程更新。
-- **线程调度**：`emu_stop`、执行限制和公开调用返回只影响当前 `Uc`；其它真实线程继续由 Windows 调度。线程同步由样本和脚本安排，显式 SuspendThread/ResumeThread 保留 Windows 原行为。
+- **线程调度**：`emu_stop`、执行限制和公开调用返回只影响当前 `Uc`；其它真实线程继续由 Windows 调度。线程同步和 Get/SetContext 的调用时机及使用由样本和脚本安排。显式 SuspendThread/ResumeThread 的挂起计数、调度和结果由 Windows 决定；后端在暂停后保存 HOST 现场并安装 GUEST，恢复前还原 HOST，包含硬件调试寄存器，见[线程控制](docs/modules/L2-runtime/handler/thread.md#线程职责)。
 - **hooks 和指令计数的范围**：CODE/MEM hooks 观察 Unicorn 仿真执行的指令和内存访问，`count` 也只统计仿真指令。`timeout` 以微秒为单位；如果 Windows API 正在阻塞，后端会在该调用交回控制权后处理停止请求。
 - **CPU context 的恢复范围**：`context_restore` 只恢复 CPU 状态，不会恢复真实内存、Windows 对象或正在进行的 Windows 调用。`mem_unmap` 撤销页面提交，但地址空间仍保留到实例释放；`mem_regions` 只列出后端登记管理的样本内存范围。
 - **实例和资源的释放**：停止执行会保留 `Uc` 实例。使用 `uc.close()` 显式释放实例。脚本负责在资源不再被真实 Windows 调用、callback 或其它线程引用后释放实例；关闭不取消或展开 Windows 调用。实际关闭失败时 Python 抛出 `UcError`。详见[实例关闭](docs/modules/L2-runtime/execute.md#实例关闭)。

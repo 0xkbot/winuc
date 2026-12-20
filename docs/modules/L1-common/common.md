@@ -43,7 +43,7 @@ flowchart TD
 ## 跨模块约定
 
 - 初始化顺序：loader 的唯一 InitOnce 回调依次调用 `common_init`、`trace_init`、`common_platform_init`；`common_init` 返回的原生 ntdll 基址只作为 loader 的局部值交给 context、system 与 api 的初始化，common 不保存运行期模块基址副本。
-- 统一内部表示：自有结构统一使用 64 位版本，普通内存读取使用完整 64 位指针和 memcpy，不因 HOST/GUEST、位数或初始化阶段切 ABI；规则与消费者表见 [core 访存与参数](core.md#访存与参数)。
+- 统一内部表示：自有结构统一使用 64 位版本，普通读取使用完整 64 位指针和 memcpy，在实际地址所需的模式中执行；本端进入 x64 保持原归属，数据所有权不要求 HOST/GUEST 交接；规则与消费者表见 [core 访存与参数](core.md#访存与参数)。
 - TLS 定位：`common_host_tls_slot` / `common_thread_tls` 只提供 HOST 后端模块 TLS 块的借用地址，不解释 Uc 或执行阶段；配对环境与字段归 runtime，系统原表及模块块由 Windows 维护，见 [core TLS 定位声明](core.md#tls-定位声明)。
 - 平台事实：`g_platform_wine` 由 `common_platform_init` 唯一写入，之后进程期只读，exception、syscall、thread 与 crypto 只读借用，见 [core 平台事实声明](core.md#平台事实声明)。
 - 日志：调用方形成文本并决定记录时点，trace 只加前缀、格式化并同步写入；后端实际失败在发现处记录一次，可返回者沿原接口返回，不能继续者终止，见 [trace 致命终止](trace.md#致命终止)。

@@ -8,7 +8,7 @@
 
 登记与入口：`memory_hook.c` 直接持有本页完整同原型入口和所属 DLL 的静态 handler 表，在原线程、GUEST 环境和样本栈中完成原 Windows 调用、NX 干预、结果消费与日志；期间不持项目锁，也不在 VEH 中运行。原函数从所属静态 handler 定义项的 `function->target` 按真实原型取得，不经另一层同名 API 策略转发。本文件以 `API_EXPORT` 宏按所属 DLL 静态登记实际 ABI 对应的 handler 与生成签名（见[实际同原型 API 入口](#实际同原型-api-入口)）；DLL 装载由 `api_register_module` 遍历原生模块并建立导出函数项，按 DLL 名和导出函数名匹配静态表并回填定义项的 `function` 指针，卸载时清除。共享布局在两种 ABI 下相同；导出函数项不保存 `binding_address` / `target_address` 转发描述，原请求、旧保护和结果只在真实调用栈有效，不建立 prepare / committed 回传或通用收尾协议。
 
-kernel32 与 kernelbase 的同名导出在本环境解析到同一实际函数地址，因此对应同一导出函数项并共用本页一个 handler；两份导出名称记录各自保留（见[导出名称记录](#导出名称记录)），不是两个独立处理函数。Zw* 与 Nt* 为 ntdll 同址别名，经 [api_match](../api/api.md#注册与填表) 命中同一导出函数项；[syscall handler](../api/syscall.md#syscall-handler-入口与参数宏)按固定服务号槽位进入，读取参数后普通调用同一 handler；不以函数地址匹配服务号。
+kernel32 与 kernelbase 的同名导出各自保留名称记录，共用本页的 handler 处理逻辑（见[导出名称记录](#导出名称记录)）。函数项按[实际地址绑定规则](../api/api.md#同址导出与转发别名规则)关联：同址时共用函数项，异址时分别建立函数项并保留各自原目标。导出入口为跳转桩时，仍以该入口地址绑定，原生执行沿其真实跳转继续；共用处理逻辑不以导出入口同址为前提。Zw* 与 Nt* 为 ntdll 同址别名，经 [api_match](../api/api.md#注册与填表) 命中同一导出函数项；[syscall handler](../api/syscall.md#syscall-handler-入口与参数宏)按固定服务号槽位进入，读取参数后普通调用同一 handler；不以函数地址匹配服务号。
 
 memory_hook.c 的分配、改权、查询、映射、释放和解除映射策略，以及 memory.c 的保护转换、真实范围查询和 NX 策略，按两种 ABI 共源编译。原生 AMD64 NT 入口使用真实 AMD64 原型；参数结构、指针和 SIZE_T 按实际调用 ABI 解释，内部地址与范围使用 `gaddr_t` / `uint64_t`，不能以 x86 NT 入口替代原生调用。WoW64 的 AMD64 NT 入口直接按本页完整 hook 原型编译并登记；syscall handler 以 `SYSCALL_ARG` 从入口寄存器和原参数区读取参数，再普通调用同一 hook 主体，不再另设 memory_entry 别名、索引枚举或 NT 策略层。导出函数项只保存实际入口、签名与原 target，同一 API 的分配、NX、输出、日志及归档仍由一个完整 handler 处理。各操作的成功、部分完成、Windows 错误与异常按下文处理。
 
@@ -30,12 +30,12 @@ flowchart LR
 ```c
 /* src/backend/runtime/handler/memory_hook.c：实际同原型API入口，调用方为runtime分发，当前真实线程的GUEST帧。
  * 调用时无项目锁、非VEH；形参、系统输出及回调按实际外部ABI处理。
- * 入口从所属静态 handler 定义的 function 取得导出函数项，再取其 target；定义项的 function 在模块装载匹配时回填、卸载时清除。
+ * 普通入口从所属静态定义的 function 取得导出函数项，再取其 target；定义项的 function 在模块装载匹配时回填、卸载时清除。
  * 同址别名各登记名称并引用同一 handler，不注入函数项、不取定义项地址，不猜改后 PC 或保存 active 槽。
  * 原调用、全部干预、结果日志和自有资源收尾由同一handler完成；Windows处理正常返回和展开。
  * Windows操作失败保留原结果；成功后在返回前提交实际范围、NX和region/缓存效果。
  * 跨进程写入正常返回后按归档契约保存原请求数据，输出完成量仍由Windows填写。
- * kernel32 与 kernelbase 的同名导出解析到同一导出函数项，共用下列一个声明，不是两个独立处理函数。
+ * kernel32 与 kernelbase 的同名导出按实际入口地址关联函数项，共用下列 handler 处理逻辑声明；各自原目标按所属绑定保留。
  */
 static LPVOID WINAPI hook_kernel32_virtual_alloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect);
 static LPVOID WINAPI hook_kernel32_virtual_alloc_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect);
@@ -75,7 +75,7 @@ static BOOL WINAPI hook_kernel32_write_process_memory(HANDLE process, LPVOID add
     LPCVOID buffer, SIZE_T size, SIZE_T *written);
 static NTSTATUS NTAPI hook_ntdll_nt_write_virtual_memory(HANDLE process, PVOID address,
     PVOID buffer, SIZE_T size, PSIZE_T written);
-/* runtime_int.h；构建期静态服务槽位直接引用以下 syscall handler 入口。
+/* runtime_int.h；API_SYSCALL 静态定义按名称引用以下 syscall handler 入口，编号在实际 ntdll 登记时解析。
  * 按系统调用入口惯例进入（GUEST、无项目锁、非 VEH）；以 SYSCALL_ARG 读取本次参数并调用同一同原型 handler，完成后回到返回地址。
  * 按 UC_ABI 关联实际 ABI 的链接版本，不增加导出地址发布或注册函数。 */
 NTSTATUS SYSCALL_HANDLER(memory_syscall_nt_write_virtual_memory) UC_ABI(memory_syscall_nt_write_virtual_memory);
@@ -91,11 +91,11 @@ NTSTATUS SYSCALL_HANDLER(memory_syscall_nt_unmap_view_of_section) UC_ABI(memory_
 NTSTATUS SYSCALL_HANDLER(memory_syscall_nt_unmap_view_of_section_ex) UC_ABI(memory_syscall_nt_unmap_view_of_section_ex);
 ```
 
-本页各同原型入口由 `memory_hook.c` 以 [API_EXPORT 与 API_EXPORT_MODULE](../api/api.md#函数项与静态登记接口) 宏直接静态登记：`API_EXPORT_MODULE` 把 DLL 名、项数及本文件由 `API_EXPORT` 生成的 `api_export_define_t` 项放入当前 ABI 注册节；`name` 为导出函数名、`hook` 为对应 handler，生成器按当前 ABI 生成签名对象并在 `API_EXPORT` 中静态引用。装载时 api 按 DLL 名和导出函数名匹配并回填定义项的 `function` 指针，实际卸载时清除；不设运行期导出登记数组或项数。
+本页普通入口由 `memory_hook.c` 以 `API_EXPORT` / `API_EXPORT_MODULE` 登记，syscall 参数入口以 `API_SYSCALL` / `API_SYSCALL_MODULE` 登记；两类定义复用原有布局和同 ABI 签名，`function` 分别指向本模式函数项。实际服务号在 ntdll 登记时解析，原函数地址继续从普通定义取得。完整结构和时序见 [api](../api/api.md#函数项与静态登记接口)及[静态登记宏](api_exports.md#静态登记宏)。
 
 ### 导出名称记录
 
-同一实际 API 的 kernel32 与 kernelbase 导出名各保留一条导出名称记录，两条记录解析到同一导出函数项并共用右侧的 handler。kernelbase 独有的导出（VirtualAlloc2、VirtualAllocFromApp、VirtualAlloc2FromApp、VirtualProtectFromApp、MapViewOfFile3、MapViewOfFile3FromApp、MapViewOfFileFromApp、MapViewOfFileNuma2、UnmapViewOfFile2、UnmapViewOfFileEx）以及 ntdll 的 Nt*/Zw* 导出各由本页同名 handler 处理。
+kernel32 与 kernelbase 的同名导出各保留一条导出名称记录，下表列出其共用的 handler 处理逻辑；函数项与原目标按各自实际入口地址关联。kernelbase 独有的导出（VirtualAlloc2、VirtualAllocFromApp、VirtualAlloc2FromApp、VirtualProtectFromApp、MapViewOfFile3、MapViewOfFile3FromApp、MapViewOfFileFromApp、MapViewOfFileNuma2、UnmapViewOfFile2、UnmapViewOfFileEx）以及 ntdll 的 Nt*/Zw* 导出各由本页同名 handler 处理。
 
 | 导出名称记录（两模块） | 共用 handler |
 |---|---|
@@ -245,7 +245,7 @@ flowchart LR
 
 登记 region 时，HOOK 在本次调用中直接调用 [region_allocate](../memory/region.md#写参数与登记接口)`(实际范围, type, memory_has_x(protect))`；该接口按分配类型处理：含 `MEM_RESERVE` 的新保留范围直接登记，仅提交路径先对完整实际范围更新既有块的当前 X（保留 `allocation_x` 和 `host_x`），再遍历跳过既有块、仅对尚未登记的缺口登记。原调用失败时，将原返回值交给样本，不提交变更。登记范围与保护/去 X 的分步规则归 [memory 受管范围与发布](../memory/region.md)。
 
-分配撤 X 时，在本次提交后经 `trace_log`（格式见[干预行为日志的输出约定](../api/call.md#干预行为日志的输出约定)）打印原请求保护与撤 X 后的实际保护，例如 `VirtualAlloc 保护改写：请求=0x40，实际=0x4`；返回值由真实返回后的结果行记录。
+分配撤 X 时，在本次提交后经 `trace_log`（格式见[干预行为日志的输出约定](../api/call.md#干预行为日志的输出约定)）打印原请求保护与撤 X 后的实际保护，例如 `VirtualAlloc 保护改写：请求=0x40，实际=0x4`；返回值由真实返回后的统一 API 日志记录。
 
 ### 释放
 
@@ -295,7 +295,7 @@ Win32 原调用返回非 NULL，或 Nt 原调用满足 `NT_SUCCESS`（含 `STATU
 
 旧保护输出取 Windows 回报的首页旧保护。首页属于 region 内非 `host_x` 块时，HOOK 将其修正为 `memory_guest_protection(旧保护, 调用前 current_x)`；否则保持原样。第一次调用失败时，HOOK 将原返回值交给样本，不提交变更，也不修正输出。
 
-撤 X 或修正旧保护时，在本次提交后经 `trace_log`（格式见[干预行为日志的输出约定](../api/call.md#干预行为日志的输出约定)）打印本次请求保护、最终宿主保护与样本可见旧保护，例如 `VirtualProtect 保护改写：请求=0x40，实际=0x04，可见旧保护=0x20`；返回值由真实返回后的结果行记录。本次调用既未撤 X、也未修正旧保护输出时，不打印干预行，结果仍由参数日志的结果行记录。
+撤 X 或修正旧保护时，在本次提交后经 `trace_log`（格式见[干预行为日志的输出约定](../api/call.md#干预行为日志的输出约定)）打印本次请求保护、最终宿主保护与样本可见旧保护，例如 `VirtualProtect 保护改写：请求=0x40，实际=0x04，可见旧保护=0x20`；返回值由真实返回后的统一 API 日志记录。本次调用既未撤 X、也未修正旧保护输出时，不打印干预行，结果仍由统一 API 日志记录。
 
 `memory_track_code` 的 bool 结果只表示本次真实撤 X，Protect 完成处理把各段是否真实撤 X 合并为 `removed`，据此决定是否打印干预行。仅登记 `MEM_IMAGE` 并保留宿主 X 时，不按撤 X 打印保护改写；旧保护确有修正时仍沿原规则报告。
 
@@ -347,7 +347,7 @@ handler 在 GUEST 的真实调用帧调用原目标，不改参数、返回值�
 
 ## 跨进程写入归档
 
-`WriteProcessMemory`（kernel32 / kernelbase 的真实直接导出，两条导出名称记录解析到同一导出函数项，共用 `hook_kernel32_write_process_memory`）与 `NtWriteVirtualMemory` 共用归档规则，NT 入口同时覆盖 Zw 同址别名、syscall 门及 WoW64 原生 AMD64。先按原参数完成真实 Windows 调用，包括原完成量指针及 NULL；随后只在请求大小严格大于 `0x100` 且进程对象不是本进程时归档。Win32 返回非零对应 `True`，NT 使用 `NT_SUCCESS(status)` 对应 `True`，其余对应 `False`；失败和部分完成的失败状态同样保存全部请求数据，不根据完成量裁剪。
+`WriteProcessMemory`（kernel32 / kernelbase 的导出分别按实际入口地址绑定，共用 `hook_kernel32_write_process_memory` 处理逻辑）与 `NtWriteVirtualMemory` 共用归档规则，NT 入口同时覆盖 Zw 同址别名、syscall 门及 WoW64 原生 AMD64。先按原参数完成真实 Windows 调用，包括原完成量指针及 NULL；随后只在请求大小严格大于 `0x100` 且进程对象不是本进程时归档。Win32 返回非零对应 `True`，NT 使用 `NT_SUCCESS(status)` 对应 `True`，其余对应 `False`；失败和部分完成的失败状态同样保存全部请求数据，不根据完成量裁剪。
 
 归档内容为本次源缓冲区 `[buffer, buffer + size)`，不回读目标进程，不替换、读取或补写完成量输出。调用抛出异常而未正常返回时，沿 Windows 原帧分派与展开，没有返回状态，不归档该次调用。源缓冲区和目标句柄在 handler 返回前的寿命、同步由样本维持。
 

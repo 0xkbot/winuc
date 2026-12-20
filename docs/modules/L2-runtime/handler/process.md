@@ -33,7 +33,7 @@ WinUc 仍将原 NT 请求交给修补后的 Wine，不在 handler 中裁剪请�
 ```c
 /* src/backend/runtime/handler/process.c：实际同原型API入口，调用方为runtime分发，当前真实线程的GUEST帧。
  * 调用时无项目锁、非VEH；形参、系统输出及回调按实际外部ABI处理。
- * 入口从所属静态 handler 定义的 function 取得导出函数项，再取其 target；定义项的 function 在模块装载匹配时回填、卸载时清除。
+ * 普通入口从所属静态定义的 function 取得导出函数项，再取其 target；定义项的 function 在模块装载匹配时回填、卸载时清除。
  * 同址别名各登记名称并引用同一 handler，不注入函数项、不取定义项地址，不猜改后 PC 或保存 active 槽。
  * 原调用、全部干预、结果日志和自有资源收尾由同一handler完成；Windows处理正常返回和展开。
  * 模块路径和样本身份来自runtime已发布事实；仅对既定对象范围改写查询。
@@ -58,13 +58,13 @@ static BOOL WINAPI hook_kernel32_get_process_affinity_mask(HANDLE process, PDWOR
                                        PDWORD_PTR system_mask);
 static BOOL WINAPI hook_kernelbase_get_process_affinity_mask(HANDLE process, PDWORD_PTR process_mask,
                                        PDWORD_PTR system_mask);
-/* runtime_int.h；构建期静态服务槽位直接引用以下 syscall handler 入口。
+/* runtime_int.h；API_SYSCALL 静态定义按名称引用以下 syscall handler 入口，编号在实际 ntdll 登记时解析。
  * 按系统调用入口惯例进入（GUEST、无项目锁、非 VEH）；以 SYSCALL_ARG 读取本次参数并调用同一同原型 handler，完成后回到返回地址。
  * 按 UC_ABI 关联实际 ABI 的链接版本，不增加导出地址发布或注册函数。 */
 NTSTATUS SYSCALL_HANDLER(process_syscall_nt_query_information_process) UC_ABI(process_syscall_nt_query_information_process);
 ```
 
-本页各同原型入口由 `process.c` 以 [API_EXPORT 与 API_EXPORT_MODULE](../api/api.md#函数项与静态登记接口) 宏直接静态登记：`API_EXPORT_MODULE` 把 DLL 名、项数及本文件由 `API_EXPORT` 生成的 `api_export_define_t` 项放入当前 ABI 注册节；`name` 为导出函数名、`hook` 为对应 handler，生成器按当前 ABI 生成签名对象并在 `API_EXPORT` 中静态引用。装载时 api 按 DLL 名和导出函数名匹配并回填定义项的 `function` 指针，实际卸载时清除；不设运行期导出登记数组或项数。
+本页普通入口由 `process.c` 以 `API_EXPORT` / `API_EXPORT_MODULE` 登记，syscall 参数入口以 `API_SYSCALL` / `API_SYSCALL_MODULE` 登记；两类定义复用原有布局和同 ABI 签名，`function` 分别指向本模式函数项。实际服务号在 ntdll 登记时解析，原函数地址继续从普通定义取得。完整结构和时序见 [api](../api/api.md#函数项与静态登记接口)及[静态登记宏](api_exports.md#静态登记宏)。
 
 ### 进程初始化声明
 
@@ -163,7 +163,7 @@ ProcessDebugPort输出零，ProcessDebugFlags输出非调试值1；ProcessDebugO
 
 ### 子进程
 
-样本创建子进程的入口（CreateProcess 系列、ShellExecute(Ex)、WinExec、CRT system / _spawn / _exec 等）不注册 HOOK，交 Windows 原样执行；子进程真实运行、不受仿真，其句柄与生命周期归 Windows。调用参数与结果按 [trace](../api/call.md#调用时记录) 记录。
+样本创建子进程的入口（CreateProcess 系列、ShellExecute(Ex)、WinExec、CRT system / _spawn / _exec 等）不注册 HOOK，交 Windows 原样执行；子进程真实运行、不受仿真，其句柄与生命周期归 Windows。调用参数与结果按 [trace](../api/call.md#返回时统一打印) 记录。
 
 ### 执行策略边界
 

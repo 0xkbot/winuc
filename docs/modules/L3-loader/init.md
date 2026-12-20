@@ -110,14 +110,16 @@ flowchart TD
 | 线程、现场与 NX | 先建立 region、CONTEXT/XSTATE 布局；context_init 建立平台现场布局、初始化线程非 TLS 配对及唯一线程记录，保持系统 TLS 原表；随后登记我方 NX 入口（WoW64 同时登记 AMD64 链）。runtime_exception_init 使用唯一上下文切换完成所需 GUEST 测量帧并登记原有异常通知；均先于样本执行，不扩大现场或异常接管范围；固定样本 TLS 寻址归 [thread](../L2-runtime/thread.md#静态-tls-寻址视图) |
 | 共用时间与画像 | 初始化 runtime 内直接共用的时间与画像；具体 API 的拦截只由动态绑定决定 |
 | 静态 handler 表 | 普通函数 handler 与生成签名由各实现文件按 DLL 以 `API_EXPORT_MODULE` / `API_EXPORT` 宏在编译期静态登记；api 在模块登记时按 DLL 名和导出函数名匹配并回填定义项的 function，不设运行期登记提交步骤 |
-| 模块索引与静态服务槽位 | api_init 在已有静态登记基础上建立模块地址索引，并按承载 ABI 主动获取 WMI / DXGI COM 方法；syscall 槽位已在构建期确定，不由 loader 创建、不引用普通导出函数项，也不依赖 api_init 的索引发布 |
+| 模块地址与服务号索引 | api_init 按两类静态登记建立普通函数地址索引；实际 ntdll 登记复用导出枚举，按名称关联 syscall 定义、解析真实服务号，建立各 ABI 的编号索引。之后按承载 ABI 主动获取 WMI / DXGI COM 方法；loader 只组合初始化，不维护编号副本或版本选择 |
 | 实例构造 | InitOnce 完成后，当前构造准备既有线程资源，再装载目标；构造不执行样本入口、初始 TLS callback 或 DllMain |
 
-loader 作为最高组合点调用 runtime 各功能的初始化；handler 是 runtime 内的完整动态 API 干预，不另立依赖层。普通函数定义在编译期静态登记；WMI / DXGI 的 COM 方法由 api_init 主动获取；系统调用静态槽位随构建链接，不增加初始化调用、注册回调或 ready 状态。原生模块基址只在本次组合帧按值传给真实初始化消费者，之后由实际模块索引与各模块已取得的入口服务运行期，不建立公共模块选择 getter。
+loader 作为最高组合点调用 runtime 各功能的初始化；handler 是 runtime 内的完整动态 API 干预，不另立依赖层。普通及 syscall 定义按名称静态登记，复用原有结构和同 ABI 签名；实际服务号索引随 api_init 的 ntdll 登记建立，不增加独立初始化回调或 ready 状态。WMI / DXGI 的 COM 方法由 api_init 主动获取。原生模块基址只在本次组合帧按值传给真实初始化消费者，之后由实际模块索引与各模块已取得的入口服务运行期，不建立公共模块选择 getter。
 
 这些动作由实际调用顺序表达，不增加 ready 标志、策略存在标记、初始化回调协议或第二份状态。进程期资源在进程结束时由 Windows 回收；实例和线程资源仍由原取得方按各自期限释放。初始化失败沿 diagnostic 的通道可用边界处理，SetProcessDEPPolicy 的返回值继续按既定契约不作判定。
 
 ## RUN 线性启动与 DLL CONTEXT
+
+构造阶段在 HOST 准备映像和资源；RUN 才安装样本 GUEST 现场并执行初始化及目标。映像架构确定初始 PE 入口和 TLS 调用的外部约定，之后样本的模式变化由同一 Uc 表示；准备某次目标调用时消费其实际模式与调用布局，不能用承载 Python 的位数替代该目标现场。
 
 ### RUN 内部入口
 

@@ -8,7 +8,7 @@
 
 ## 运行环境
 
-执行控制只作用于当前 `Uc`：`emu_stop`、执行限制或 `run` 返回不自动挂起其它真实线程，继续执行也不更改它们的状态。其它线程按 Windows 调度，样本及分析脚本负责共享数据和 Windows 对象的同步；显式 SuspendThread/ResumeThread 仍按原 API 执行。
+执行控制只作用于当前 `Uc`：`emu_stop`、执行限制或 `run` 返回不自动挂起其它真实线程，继续执行也不更改它们的状态。其它线程按 Windows 调度，样本及分析脚本负责共享数据和 Windows 对象的同步；显式 SuspendThread/ResumeThread 的挂起计数和实际结果仍按原 API 执行，目标 HOST CONTEXT 由 [thread handler](modules/L2-runtime/handler/thread.md#线程职责) 在暂停后保存到身份记录、恢复前还原，交接覆盖硬件调试组。Get/SetContext 的调用时机、同步及使用由样本负责，包括目标正在执行原生 Windows 调用的情况。
 
 Unicorn 固定为 **2.1.4**。构建得到的后端是 Windows DLL，在 Windows 或 Wine 中，由与它同位数的 Windows Python 加载。后端内部统一使用 64 位结构和指针；PE32/PE64 的部署选择不产生两套内部数据模型，外部系统调用与回调在实际调用位置采用对应 ABI。
 
@@ -123,7 +123,7 @@ C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`
 | 范围 | 选项 | 作用 |
 |---|---|---|
 | PE32 内嵌的 AMD64 C 源文件 | `/clang:-fno-builtin` | 由根目录的自定义命令单独编译，生成 AMD64 对象 |
-| 上述共源编译及真实 WoW64 适配的 AMD64 C 源文件 | `/EHa` | 启用异步异常处理；嵌入 AMD64 编译统一定义 `UC_WIN_NATIVE64`，同源接口以对应 ABI 的内部链接名调用 |
+| 上述共源编译及真实 WoW64 适配的 AMD64 C 源文件 | `/EHa` | 启用异步异常处理；PE32 承载及其内嵌单元均定义 `UC_WIN_PE32_HOST=1`，内嵌 AMD64 单元另定义 `UC_WIN_EMBED_X64=1`，同源接口选择对应内部链接名 |
 | 链接 | `/INCREMENTAL:NO` | 禁用增量链接，汇编导出的陷阱桩与探测指令标号必须指向真实指令，不能由 ILT 跳板替代 |
 
 
@@ -294,26 +294,26 @@ cd "$runtime_root"
 
 ### API 调用与返回值
 
-WinUc 根据内置的 API 函数声明解析参数和返回值，并始终记录这些内容。日志会直接显示字符串内容和结构体成员；句柄及无法展开内容的指针则显示为数值。下面展示日志格式，这些行不是实际运行记录：
+WinUc 在 API 入口保存实参值与返回边界，在实际返回后统一打印参数和返回值。指针参数在入口只保存地址，返回时按 API 实际语义显示可观察的字符串、结构体或有效输出；句柄及不展开内容的指针显示为数值。下面展示日志格式，这些行不是实际运行记录：
 
 ```text
-[tid=4812 t=48213377190] LoadLibraryW(L"KERNEL32.DLL")
-[tid=4812 t=48213377412] GetProcAddress(0x7ffb5a2a0000, "VirtualProtect")
-[tid=4812 t=48213378001] VirtualAlloc(NULL, 0x1000, 0x3000, 0x40)
-[tid=4812 t=48213378122] VirtualAlloc 返回=0x1f0000
-[tid=4812 t=48213380410] NtClose(0x9c)
-[tid=4812 t=48213380475] NtClose 返回=0xc0000008
+[tid=4812 t=48213377190] LoadLibraryW(L"KERNEL32.DLL") 返回=0x7ffb5a2a0000
+[tid=4812 t=48213377412] GetProcAddress(0x7ffb5a2a0000, "VirtualProtect") 返回=0x7ffb5a2c0000
+[tid=4812 t=48213378122] VirtualAlloc(NULL, 0x1000, 0x3000, 0x40) 返回=0x1f0000
+[tid=4812 t=48213380475] NtClose(0x9c) 返回=0xc0000008
 ```
 
-`tid` 是真实线程 ID。`t` 是系统真实高精度性能计数器（QPC）的计数值，可用于对齐同一进程中各线程的日志；它不是毫秒，也不受样本时间改写影响。不同线程的时间戳若相差不超过一个计数刻度，不能据此确定先后，见 [Microsoft 的 QPC 时间戳说明](https://learn.microsoft.com/en-us/windows/win32/sysinfo/acquiring-high-resolution-time-stamps#guidance-for-acquiring-time-stamps)。
+`tid` 是真实线程 ID。`t` 是打印时的系统真实高精度性能计数器（QPC）计数值，API 统一行对应其实际返回后的写入时刻，可用于对齐同一进程中各线程的日志；它不是毫秒，也不受样本时间改写影响。不同线程的时间戳若相差不超过一个计数刻度，不能据此确定先后，见 [Microsoft 的 QPC 时间戳说明](https://learn.microsoft.com/en-us/windows/win32/sysinfo/acquiring-high-resolution-time-stamps#guidance-for-acquiring-time-stamps)。
 
 | 调用情况 | 日志输出 |
 |---|---|
-| 有签名的 API 调用前 | 参数行 |
-| API 返回样本代码后 | 结果行只显示返回值，不显示输出参数；void 函数不输出结果行 |
-| 已识别名称、未收录声明 | 调用前只打印函数名，不带括号，不打印参数和普通返回值 |
+| API 调用前 | 仅在线程 TLS 队列保存名称、入口实参值及返回边界，不打印参数 |
+| API 返回样本代码后 | 保存的入口实参及实际返回值统一一行打印，输出内容按本次 API 返回语义读取 |
+| void 返回 | 实际返回后打印名称与参数，不追加返回值 |
+| 已识别名称、未收录声明 | 保存名称和返回边界，实际返回后只打印名称，不猜参数或返回类型 |
+| 调用未返回 | 保留在途记录；不打印一条虚构的返回日志 |
 
-完整格式见 [API 日志](modules/L2-runtime/api/call.md#调用时记录)。
+完整格式见 [API 日志](modules/L2-runtime/api/call.md#返回时统一打印)。
 
 ### 装载与干预行为
 
@@ -326,7 +326,7 @@ WinUc 根据内置的 API 函数声明解析参数和返回值，并始终记录
 [tid=4812 t=48213382505] IsDebuggerPresent 模拟
 ```
 
-运行时，WinUc 在完成相应动作后写入这些记录。干预记录只写动作和前后值，本次调用的返回值由真实返回后的普通结果行给出。详细定义见[干预行为日志的输出约定](modules/L2-runtime/api/call.md#干预行为日志的输出约定)。
+运行时，WinUc 在完成相应动作后写入这些记录。干预记录只写动作和前后值，本次调用的返回值由真实返回后的统一 API 日志给出。详细定义见[干预行为日志的输出约定](modules/L2-runtime/api/call.md#干预行为日志的输出约定)。
 
 ### 后端故障
 

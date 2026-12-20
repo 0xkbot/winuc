@@ -24,7 +24,7 @@ API 时间输出与仿真 TSC、KUSER_SHARED_DATA 读取使用同一 runtime 时
 
 ```c
 /* time.c：真实同原型 handler，在 GUEST 中调用，无项目锁、非 VEH。
- * 原函数取自所属静态 handler 定义项 function 指向的导出函数项 target；定义项的 function 由 api 在模块装载匹配时回填、卸载时清除。
+ * 原函数取自所属普通调用静态定义项 function 指向的导出函数项 target；定义项的 function 由 api 在模块装载匹配时回填、卸载时清除。
  * 同址导出及转发别名共用同一导出函数项的目标、handler 和签名；不同地址不因同名合并。
  * Windows 负责等待、异常和真实对象生命周期；syscall 入口仅解码门参数后调用同一 handler。 */
 /* 只缩短既定有限纯延时；原调用正常完成后才补足虚拟经过时间。 */
@@ -63,7 +63,7 @@ static __time32_t __cdecl hook_msvcrt__time32(__time32_t *out);
 static __time64_t __cdecl hook_msvcrt__time64(__time64_t *out);
 static clock_t __cdecl hook_msvcrt_clock(void);
 static time_t __cdecl hook_msvcrt_time(time_t *out);
-/* runtime_int.h；构建期静态服务槽位直接引用以下 syscall handler 入口。
+/* runtime_int.h；API_SYSCALL 静态定义按名称引用以下 syscall handler 入口，编号在实际 ntdll 登记时解析。
  * 按系统调用入口惯例进入（GUEST、无项目锁、非 VEH）；以 SYSCALL_ARG 读取本次参数并调用同一同原型 handler，完成后回到返回地址。
  * 按 UC_ABI 关联实际 ABI 的链接版本，不增加导出地址发布或注册函数。 */
 NTSTATUS SYSCALL_HANDLER(time_syscall_nt_delay_execution) UC_ABI(time_syscall_nt_delay_execution);
@@ -71,7 +71,7 @@ NTSTATUS SYSCALL_HANDLER(time_syscall_nt_query_system_time) UC_ABI(time_syscall_
 NTSTATUS SYSCALL_HANDLER(time_syscall_nt_query_performance_counter) UC_ABI(time_syscall_nt_query_performance_counter);
 ```
 
-本页各同原型入口由 `time.c` 以 [API_EXPORT 与 API_EXPORT_MODULE](../api/api.md#函数项与静态登记接口) 宏直接静态登记：`API_EXPORT_MODULE` 把 DLL 名、项数及本文件由 `API_EXPORT` 生成的 `api_export_define_t` 项放入当前 ABI 注册节；`name` 为导出函数名、`hook` 为对应 handler，生成器按当前 ABI 生成签名对象并在 `API_EXPORT` 中静态引用。装载时 api 按 DLL 名和导出函数名匹配并回填定义项的 `function` 指针，实际卸载时清除；不设运行期导出登记数组或项数。
+本页普通入口由 `time.c` 以 `API_EXPORT` / `API_EXPORT_MODULE` 登记，syscall 参数入口以 `API_SYSCALL` / `API_SYSCALL_MODULE` 登记；两类定义复用原有布局和同 ABI 签名，`function` 分别指向本模式函数项。实际服务号在 ntdll 登记时解析，原函数地址继续从普通定义取得。完整结构和时序见 [api](../api/api.md#函数项与静态登记接口)及[静态登记宏](api_exports.md#静态登记宏)。
 
 ### 时间接口
 
@@ -180,7 +180,7 @@ CRT 入口按以下方式修正时间。`_time32` / `_time64` / `time` 返回墙
 
 #### 干预日志
 
-实际缩短纯延时或改写时间查询输出时，具体 HOOK 在本次原调用和结果处理完成后，根据本次调用的局部值用 `trace_log` 打印实际改写内容；不打印本次返回值，返回值由真实返回后的结果行给出，void 接口没有结果行。下列为格式示例，不是运行证据：
+实际缩短纯延时或改写时间查询输出时，具体 HOOK 在本次原调用和结果处理完成后，根据本次调用的局部值用 `trace_log` 打印实际改写内容；不打印本次返回值，返回值由真实返回后的统一 API 日志给出，void 接口仍在返回时打印名称与参数，仅省略返回值。下列为格式示例，不是运行证据：
 
 ```text
 Sleep 延时改写：1000ms 改为 50ms
@@ -199,7 +199,7 @@ clock 时间改写
 
 ### 时间的 WoW64 原生入口
 
-原生 NtDelayExecution、NtQuerySystemTime、NtQueryPerformanceCounter 和 RtlQueryPerformanceCounter 保留真实同原型 AMD64 调用帧，按原原型进入同一个时间 API handler；syscall 版本只适配真实门参数，原返回及错误按本章定义。handler 在当前 ABI 普通调用 runtime 的五项共享时间能力，不直接访问共享时间状态，也不调用 C32 时间辅助函数。原请求、替代 interval 和开始时点均由本次真实 GUEST 调用帧持有；原生入口已按本次实际 ABI 进入，interval 按该原型直接读取。真实计数器在实际消费点直接调用本 ABI 的 QueryPerformanceCounter，不增加计数器包装或由 context 中转系统入口，规则见 [common 真实计数器读取](../../L1-common/core.md#真实计数器读取)；不复制时间基准，也不另设 elapsed/wall/qpc 包装或完成回调协议。所属 ABI 代码地址直接记入登记数组，不另设发布地址的函数声明；调用时不持有项目锁，也不在 VEH 中执行。正常缩短延时完成后本地补时；查询在实际输出写入后经 `trace_log` 记录改写动作，返回值由真实返回后的结果行记录。
+原生 NtDelayExecution、NtQuerySystemTime、NtQueryPerformanceCounter 和 RtlQueryPerformanceCounter 保留真实同原型 AMD64 调用帧，按原原型进入同一个时间 API handler；syscall 版本只适配真实门参数，原返回及错误按本章定义。handler 在当前 ABI 普通调用 runtime 的五项共享时间能力，不直接访问共享时间状态，也不调用 C32 时间辅助函数。原请求、替代 interval 和开始时点均由本次真实 GUEST 调用帧持有；原生入口已按本次实际 ABI 进入，interval 按该原型直接读取。真实计数器在实际消费点直接调用本 ABI 的 QueryPerformanceCounter，不增加计数器包装或由 context 中转系统入口，规则见 [common 真实计数器读取](../../L1-common/core.md#真实计数器读取)；不复制时间基准，也不另设 elapsed/wall/qpc 包装或完成回调协议。所属 ABI 代码地址直接记入登记数组，不另设发布地址的函数声明；调用时不持有项目锁，也不在 VEH 中执行。正常缩短延时完成后本地补时；查询在实际输出写入后经 `trace_log` 记录改写动作，返回值由真实返回后的统一 API 日志记录。
 
 ## 状态、所有权与期限
 

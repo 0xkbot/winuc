@@ -8,7 +8,7 @@ trace 是 L1 common 的日志与后端诊断实现，向调用方提供本线程
 
 主线：loader 的初始化在 core 的系统入口与私有堆建立后调用 `trace_init`，形成初始化 cwd 下的 trace 目录并预开 `runtime-fault.log`；runtime 线程首次登记时取得本线程日志文件，dispatch 与具体 handler 在完成动作后形成文本并调用日志接口；后端实际失败在发现处记录一次，可返回的沿原接口返回错误，不能继续的终止进程。
 
-common 不查询 Uc、签名、pending 或具体策略，也不读取 guest 内容。日志内容与记录时点由调用方决定。使用与保存方法见[阅读日志](../../guide.md#日志与跨进程写入归档)。
+common 不查询 Uc、签名、pending 或具体策略，也不读取 guest 内容。API 参数和返回值由 runtime 在实际返回匹配后形成同一行文本；入口的实参保存属于 runtime 的线程 TLS 待返回队列，trace 不持有参数副本。干预文本及其它事件按各自完成点交付。使用与保存方法见[阅读日志](../../guide.md#日志与跨进程写入归档)。
 
 <a id="通道与目录接口"></a>
 

@@ -28,10 +28,12 @@ class Uc:
 | 参数 | 含义 |
 |---|---|
 | `arch` | Windows 接管使用 `UC_ARCH_X86`，同时覆盖 x86 和 x64 |
-| `mode` | 与承载 Windows Python 的位数匹配：x86 用 `UC_MODE_32`，x64 用 `UC_MODE_64` |
+| `mode` | 构造初态与承载 Windows Python 匹配：x86 用 `UC_MODE_32`，x64 用 `UC_MODE_64`；运行中的 GUEST 模式由同一 Uc 的实际 CS 状态决定 |
 | `cpu` | 可选的 Unicorn CPU 型号；省略时使用默认型号，也可在首次 CPU 操作前用 `ctl_set_cpu_model` 设置 |
 | `path` | 字符串或 PathLike，可指向 EXE、DLL 或非 PE 原始二进制；相对路径由 Windows 按构造时的当前目录解析为完整路径，PE 的模块路径查询返回该原文件完整路径。省略时只准备实例和栈，由脚本分配并写入代码 |
 | `base` | `0` 由 Windows 选址；非零为 PE/raw 首选地址请求，实际地址读取 `uc.win_info.image_base`。PE 首选副本装载失败可按原文件装载；raw 首选地址不能取得时交 Windows 选址，实际分配失败才报错 |
+
+这里的 mode 说明构造初态。WoW64 样本后续通过天堂之门进入 x64 时仍使用同一 Uc、同一真实线程，实际模式由该逻辑 CPU 的 CS 状态继续表达。GUEST 模式、真实 HOST 代码的当前模式和被调用 Windows 函数的 ABI 分别沿[架构基础](architecture.md#线程上下文基础)处理。
 
 构造只装载文件、准备环境，不调用目标映像的入口、初始 TLS callback 或 DllMain；普通依赖 DLL 的装载初始化由 Windows 处理，见[装载职责](modules/L3-loader/image.md#执行职责边界)。文件以 MZ 开头时交 PE 装载路径，其余按原始字节装载；PE 装载失败不会退回 raw。初始化输出见下节 win_info。
 
@@ -71,7 +73,7 @@ def run(self, entry=None, args=None, *, init=True, until=None, timeout=None) -> 
 | `until` | 目标执行到该 VA、尚未执行该位置指令时停止；`None` 或 `0` 不限地址 |
 | `timeout` | 目标执行的真实时间上限，单位为微秒；`None` 或 `0` 不限时。前置初始化及 DLL 启动入口改写后的自动续行不受这份地址、时间限制 |
 
-`args` 按当前 CPU 实际执行 ABI 的机器字传值：x86 采用 cdecl/stdcall 栈布局，64 位按值整数须拆为两个栈字；x64 使用 Windows x64 的参数寄存器和栈布局。字符串、缓冲区和结构体由脚本持有并传地址，直到本次目标调用结束。浮点、向量或特殊调用约定用 `emu_start` 手动准备寄存器及栈。
+`args` 按当前 GUEST 逻辑模式所对应的本接口调用布局，以机器字传值：x86 采用 cdecl/stdcall 栈布局，64 位按值整数须拆为两个栈字；x64 使用 Windows x64 的参数寄存器和栈布局。字符串、缓冲区和结构体由脚本持有并传地址，直到本次目标调用结束。浮点、向量或特殊调用约定用 `emu_start` 手动准备寄存器及栈。
 
 没有默认入口且未指定非零 `entry` 时，`run` 只执行所请求的前置初始化；没有前置动作时直接完成。
 
@@ -131,7 +133,7 @@ uc.emu_start(uc.reg_read(UC_X86_REG_RIP), until_va)
 
 `until` 在仿真到达该地址时停止，`count` 只统计该实例的仿真指令。`timeout` 从本次公开 emu_start 调用开始计时，原生 API 执行期间也计时；Windows 调用阻塞时，停止请求保留至控制返回后端后处理，不强行中断原 API。
 
-`emu_stop`、地址退出、指令数和超时只控制当前 Uc 的执行。公开 `emu_start` 或 `run` 返回后，其它真实线程仍按 Windows 调度运行；继续当前 Uc 不改变其它线程的挂起状态。样本显式调用 SuspendThread/ResumeThread 时仍按 Windows 原契约执行，线程和共享数据的同步由样本及脚本负责。内部线程 Uc 没有用户 hook，公开实例的 hooks、until 和 count 只覆盖该实例的仿真执行。
+`emu_stop`、地址退出、指令数和超时只控制当前 Uc 的执行。公开 `emu_start` 或 `run` 返回后，其它真实线程仍按 Windows 调度运行；继续当前 Uc 不改变其它线程的挂起状态。样本显式调用 SuspendThread/ResumeThread 时，挂起计数、调度和实际结果仍按 Windows 原契约执行，目标上下文的交接顺序见 [thread handler](modules/L2-runtime/handler/thread.md#线程职责)；线程和共享数据的同步由样本及脚本负责，Get/SetContext 的调用时机和具体使用也属于样本；目标在原生 Windows 调用中时同样如此。内部线程 Uc 没有用户 hook，公开实例的 hooks、until 和 count 只覆盖该实例的仿真执行。
 
 ## 内存、寄存器与 CPU context
 

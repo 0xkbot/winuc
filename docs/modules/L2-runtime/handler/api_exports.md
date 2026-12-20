@@ -6,9 +6,9 @@
 
 本页集中列出普通函数的内置导出登记候选及实际同原型入口的归属，并定义各实现文件通过宏在编译期静态登记 handler 与签名的方式。导出函数项、模块索引和期限由 [api](../api/api.md) 管理，具体策略由所属 handler 执行（见[实现索引](handler.md#实现索引)）。
 
-普通函数的 handler 与签名由各实现文件按 DLL 模块以 `API_EXPORT_MODULE` / `API_EXPORT` 宏直接静态登记，编译期确认签名；WMI / DXGI 的 COM 方法在 `api_init` 中主动创建真实对象取得方法地址后登记；DLL 装载时 api 按 DLL 名和导出函数名匹配静态 handler 表，并把 `hook`、`signature` 与定义项的 `function` 引用填入实际导出函数项。系统调用槽位在构建期独立确定，不执行运行期登记或建表，见[静态服务槽位声明](../api/syscall.md#静态服务槽位声明)。
+普通函数的 handler 与签名由各实现文件按 DLL 模块以 `API_EXPORT_MODULE` / `API_EXPORT` 宏静态登记；直接系统调用以 `API_SYSCALL_MODULE` / `API_SYSCALL` 放入另一类注册节，复用同一结构布局及同 ABI 的生成签名。WMI / DXGI 的 COM 方法仍在 `api_init` 中主动取得。实际 ntdll 登记时，api 复用导出枚举按函数名匹配 syscall 定义，从真实入口解析编号并建立服务号索引，见[系统调用索引与登记](../api/api.md#系统调用索引与登记)。
 
-静态 handler 表由宏在编译期放入当前 ABI 注册节，内容和顺序固定；DLL 装卸只在 api 的模块登记与卸载路径中回填或清除定义项的 `function` 指针，不修改静态表本身。定义项的 name/hook/signature 只读；handler 从所属定义项的 `function` 取得导出函数项及其准确原 `target`。系统调用则按 Windows/Wine 平台、实际 ABI 和服务号直接读取独立槽位的 entry/name/signature，不引用普通导出函数项。两种入口调用同一真实原型 handler；handler 对原函数的使用不改变服务号的定位方式。
+两类静态表的 name/hook/signature 及顺序在构建期固定，DLL 登记和移除只回填或清除本模式的 `function` 引用。普通项的 `target` 为真实地址，syscall 项的 `target` 为服务号；两类项的 `hook` 分别是同原型入口和已有门参数入口，二者进入同一 handler 主体。原函数调用继续从普通静态定义的 `function->target` 取得真实地址。执行时普通调用按地址匹配，直接门指令按实际 ABI 和完整服务号查询。
 
 ## 内置登记
 
@@ -43,8 +43,8 @@ GetModuleHandle 系列和资源查询沿 Windows 原流程消费主模块身份�
 | UnmapViewOfFileEx（memory 解除映射） | kernelbase | kernel32 同名入口 |
 | NtUnmapViewOfSection、NtUnmapViewOfSectionEx（memory 解除映射） | ntdll | — |
 | RtlAddVectoredExceptionHandler（runtime：原调用后 VEH 链首维护） | ntdll | kernel32、kernelbase 的 AddVectoredExceptionHandler |
-| GetThreadContext、SetThreadContext（thread 控制，见 [thread 接口](thread.md#线程接口)） | kernel32、kernelbase | SuspendThread、ResumeThread、CreateThread、CreateRemoteThread、CreateRemoteThreadEx 直接交 Windows；Wow64SuspendThread、Wow64GetThreadContext、Wow64SetThreadContext 不在 thread 契约内 |
-| NtGetContextThread、NtSetContextThread（thread 控制） | ntdll | NtSuspendThread、NtResumeThread、NtCreateThreadEx 直接交 Windows |
+| SuspendThread、ResumeThread、GetThreadContext、SetThreadContext（thread 控制，见 [thread 接口](thread.md#线程接口)） | kernel32、kernelbase | CreateThread、CreateRemoteThread、CreateRemoteThreadEx 直接交 Windows；Wow64SuspendThread、Wow64GetThreadContext、Wow64SetThreadContext 不在 thread 契约内 |
+| NtSuspendThread、NtResumeThread、NtGetContextThread、NtSetContextThread（thread 控制） | ntdll | NtCreateThreadEx 直接交 Windows |
 | GetModuleFileNameA、GetModuleFileNameW（process 主模块身份，见 [process 初始化样本的主模块身份](process.md#初始化样本的主模块身份)） | kernel32、kernelbase | — |
 | K32GetModuleFileNameExA、K32GetModuleFileNameExW（process 主模块身份） | kernel32、kernelbase | kernel32、kernelbase 的 `GetModuleFileNameExA/W`；同址别名按实际地址匹配 |
 | GetModuleFileNameExA、GetModuleFileNameExW（process 主模块身份） | psapi | — |
@@ -77,13 +77,32 @@ UI 与 crypto 行按实际装载模块导出登记；Timeout 原型与行为边�
 
 ## 静态登记宏
 
-实际同原型入口与各 DLL 静态 handler 表归各 API 的实现文件，完整声明分别见 [memory](memory_hook.md#实际同原型-api-入口)、[thread](thread.md#实际同原型-api-入口)、[process](process.md#实际同原型-api-入口)、[crypto](crypto.md#实际同原型-api-入口)、[ui](ui.md#实际同原型-api-入口)及各画像/时间实现文档。各实现文件以 `API_EXPORT_MODULE` 给出所属 DLL 的表、以 `API_EXPORT` 列出该 DLL 的导出函数项，不设集中装配入口或全局 API 索引枚举；本页只作清单说明。
+实际同原型入口、syscall 参数入口及静态定义归各 API 的实现文件，完整声明分别见 [memory](memory_hook.md#实际同原型-api-入口)、[thread](thread.md#实际同原型-api-入口)、[process](process.md#实际同原型-api-入口)、[crypto](crypto.md#实际同原型-api-入口)、[ui](ui.md#实际同原型-api-入口)及各画像/时间实现文档。普通模式用 `API_EXPORT_MODULE` / `API_EXPORT`，syscall 模式用 `API_SYSCALL_MODULE` / `API_SYSCALL`；均按导出标识符形成名称并引用同 ABI 的具名签名，不设集中装配入口或全局 API 索引枚举。完整结构与宏声明见 [api](../api/api.md#函数项与静态登记接口)。
 
 ```c
-kernel32.dll, VirtualAlloc, hook_kernel32_virtual_alloc);"kernel32.dll", "VirtualAlloc", hook_kernel32_virtual_alloc);
+static api_export_define_t kernel32_exports[] = {
+    API_EXPORT(VirtualAlloc, hook_kernel32_virtual_alloc),
+};
+API_EXPORT_MODULE(L"kernel32.dll", kernel32_exports);
+
+static api_export_define_t ntdll_exports[] = {
+    API_EXPORT(NtSuspendThread, hook_ntdll_nt_suspend_thread),
+};
+API_EXPORT_MODULE(L"ntdll.dll", ntdll_exports);
+
+static api_export_define_t ntdll_syscalls[] = {
+    API_SYSCALL(NtSuspendThread,
+        UC_ABI(thread_syscall_nt_suspend_thread)),
+    API_SYSCALL(NtReadFile, 0),
+};
+API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);
 ```
 
+`NtSuspendThread` 的两个入口分别消费普通函数 ABI 和门参数约定，再进入同一个线程 handler。`NtReadFile` 示例只登记签名，直接执行原生门并记录日志。系统调用覆盖以本模式定义的 hook 或 signature 是否非空表达；普通导出的自动签名关联不扩大 syscall 覆盖，冷门未登记服务保留原服务号执行且不打印 syscall 日志。
+
 WoW64 所需 x64 handler 来自各所属文件共源编译的 x64 代码，对应宏在 AMD64 编译单元展开为 x64 注册节项，按实际 x64 导出建立函数项并关联 x64 handler；x86 同名函数项仍指向 x86 handler，原有 x86 函数项保持原状。实际 x64 目标是新的地址函数项；handler 内部只处理真实外部布局和必要策略差异。一个真实 API 的全部干预仍在其所属的同一个 handler 内完成。
+
+这里的 x64 登记说明 handler 与签名的实际 ABI；PE32 承载中的静态符号地址仍是构建期确定的 32 位来源，零扩展存入统一 64 位槽位，机制见 [PE32 内的原生代码承载](../context/context_carrier.md#pe32-内的原生代码承载)。
 
 ## 失败边界
 

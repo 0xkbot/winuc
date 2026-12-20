@@ -1,6 +1,6 @@
 # 线程上下文与现场交接
 
-context 统一定义 HOST/GUEST 的唯一线程上下文切换、必要 CPU/系统现场转换、NX 交接及真实辅助访问。WoW64 HOST 保持 x86；跨端直接安装目标模式、独立栈和环境，不增加独立 ABI 转换层。本页维护 `context.c`、`context_state.c`、`context_veh.c` 和 `context_probe.c` 的完整契约；`context_carrier.c` 的内容在 [context_carrier](context_carrier.md) 中维护。
+context 统一定义 HOST/GUEST 的唯一线程上下文切换、必要 CPU/系统现场转换、NX 交接及真实辅助访问。WoW64 HOST 保留原 x86 调用链，本端可经天堂之门进入 x64 模式；跨端直接安装目标模式、独立栈和环境，不增加独立 ABI 转换层。本页维护 `context.c`、`context_state.c`、`context_veh.c` 和 `context_probe.c` 的完整契约；`context_carrier.c` 的内容在 [context_carrier](context_carrier.md) 中维护。
 
 ## 用途
 
@@ -12,7 +12,7 @@ context 统一定义 HOST/GUEST 的唯一线程上下文切换、必要 CPU/系�
 | context/context_probe.c | GUEST 实际辅助访问及原生结果 |
 | context/context_carrier.c | PE32 内 AMD64 代码与真实展开信息的承载 |
 
-context 是跨端交接中现场与线程环境的承接处：跨端只经 `context_transfer` 这一个入口，CPU 现场、系统布局、必要 TEB 保存值、HOST 续行、NX 输入与辅助访存指令都在本篇定义。当前真实线程已建立配对的 HOST/GUEST 后端环境（尚无配对时由[首次线程接入](../thread.md#首次线程接入与资源回收)在 VEH 外建立），系统布局与入口在 guest 执行前由 `context_init` 准备完成。
+context 承接当前真实线程的现场与线程环境：正在执行的 HOST/GUEST 续行通过 `context_transfer` 交接，CPU 现场、系统布局、必要 TEB 保存值、HOST 续行、NX 输入与辅助访存指令都在本篇定义。当前真实线程已建立配对的 HOST/GUEST 后端环境（尚无配对时由[首次线程接入](../thread.md#首次线程接入与资源回收)在 VEH 外建立），系统布局与入口在 guest 执行前由 `context_init` 准备完成。
 
 本页与 [execute](../execute.md#唯一环境切换契约) 的边界：execute 定义公开执行入口、宿主续行由哪个真实调用帧持有、停止继续与实例资源期限；context 定义切换顺序、现场存储与安装、完成边界及线程环境字段。上下文基础见[线程上下文基础](../../../architecture.md#线程上下文基础)；后端 TLS 定位见 [thread](../thread.md#后端-tls-定位)。
 
@@ -32,15 +32,17 @@ context 是跨端交接中现场与线程环境的承接处：跨端只经 `cont
 ```c
 /* 当前真实线程；无项目锁，非 VEH。to_guest=true 进入 GUEST，false 进入 HOST。
  * HOST 续行来自实际 HOST 帧，只恢复其 ABI 非易失寄存器、PC/SP 和浮点控制；
- * WoW64 HOST 只需要 x86 续行，不采集或保存完整 x64 HOST 状态。
+ * WoW64 本次 HOST 续行的消费者是原 x86 帧；域内 x64 片段及系统转换沿其真实帧继续，
+ * 此处按目标 x86 ABI 保存续行所需状态，不采集另一份完整 x64 HOST 状态。
  * GUEST 安装现场从唯一 Uc 导出，包含实际需要的整数、段、x87/SSE/AVX 组；
- * NX 原输入在临时落点改写前保存，TF 随 GUEST 恢复，Dr0–Dr7 只留虚拟 CPU。
+ * NX 原输入在临时落点改写前保存，TF 随 GUEST 恢复；本入口的普通 GUEST 安装不含调试组。
+ * Suspend 对已暂停目标另按系统线程现场接口保存、安装及恢复调试组，见线程 handler。
  * 两端栈、LastError/LastStatusValue 与实际 x86 SEH 链分别保存安装；系统 TLS 根保持原样。
  * 不保存 PEB、激活上下文或 CRT errno 镜像，Windows 转换工作栈沿本端真实帧。
  * API pending 只关联日志，不参与切换；DLL 启动 CONTEXT 由本次 GUEST 启动帧持有。
- * next 是目标实际 ABI 的系统 CONTEXT，调用方持有，借用至安装消费完成。
+ * next 使用目标 CPU 架构的 Windows CONTEXT 布局，调用方持有，借用至安装消费完成；函数 ABI 由目标续行后的调用点处理。
  * 来源现场由其实际生产者保存，本函数只采集来源 TEB 字段、安装目标 TEB 字段及 next。
- * next 按目标线程上下文的真实系统布局消费，不按调用者当前 ABI 重解释。
+ * next 按目标 CPU 架构的真实系统布局消费，不按调用者当前编译目标重解释。
  * 同一次安装恢复目标执行模式、独立栈和环境，不要求来源与目标 ABI 相同。
  * 不持后端数据叶锁进入；采集来源、安装目标的非 TLS 字段后直接安装 CPU，
  * 不取得系统 TLS 锁，不在切换中维护系统表或样本寻址表。
@@ -72,7 +74,8 @@ typedef enum context_env_origin {
  * 记录及身份句柄实际取得失败沿 common 致命边界，不交付不完整配对。 */
 void context_env_open(context_env_origin_t origin);
 /* context.c；runtime_thread_detach 在自有资源消费者结束后调用，VEH 外、无项目锁。
- * 身份叶锁内摘除线程记录；锁外关闭自有身份句柄并释放记录，最后清除 common 定位槽。
+ * 身份叶锁内摘除线程记录；锁外释放记录拥有的暂停 HOST 现场存储、关闭自有身份句柄
+ * 并释放记录，最后清除 common 定位槽。
  * 不释放系统 TLS 表、模块数据块或 guest 自有指针，不恢复 origin。
  * Windows 继续原通知和系统 TLS 最终回收；实际自有资源失败沿 common 致命边界。 */
 void context_env_close(void);
@@ -103,7 +106,8 @@ flowchart TD
 ```c
 /* context.c 中 runtime_host_tls_t.context 字段的类型（runtime_int.h 引用，runtime_host_tls_t 定义见 [thread 的后端线程 TLS 统一布局](../thread.md#后端线程-tls-统一布局)）；HOST 承载版本随唯一块定义。
  * 配对环境建立时取得各端初值；来源端切出时采集即时值，目标端切入时读取并安装。
- * context_transfer 消费；数据跨公开停止及 Uc 关闭保留，随本线程环境回收。
+ * context_transfer 消费；Suspend/Resume handler 借用同一目标模块块处理已暂停线程的环境。
+ * 数据跨公开停止及 Uc 关闭保留，随本线程环境回收。
  * 不保存系统静态 TLS 根；系统表及模块块沿 Windows 原流程，样本表归 thread。
  * 栈地址仅借用；采集与安装不持项目叶锁、不分配，不增加空值兜底或可读性预检。 */
 typedef struct context_thread_env {
@@ -130,6 +134,8 @@ typedef struct context_thread_env {
 
 context_transfer 在来源端环境仍安装时采集实际需要的非 TLS 字段，再安装目标端对应值与 CPU 现场。系统静态 TLS 根始终由 Windows 维护，不保存根快照，也不在切换时更换。仿真 TEB 的样本寻址和显式根写入归 [thread](../thread.md#静态-tls-寻址视图)。业务函数不逐次保存恢复 LastError 或 LastStatusValue；字段访问不分配、不运行样本，内部取址错误不包装为环境读取失败。
 
+上述当前线程续行切换与对另一线程的上下文安装须区分执行对象：Suspend handler 先调用原 Windows 入口，成功后采集已暂停目标的真实 HOST CONTEXT，保存到[线程身份记录](../thread.md#线程资源与身份公共声明)，再安装 Uc 表示的 GUEST 现场及环境；Resume handler 从同一记录恢复 HOST CONTEXT，再调用原入口。暂停前即时非 CPU 环境保存在目标既有 context 字段中，不另复制。暂停现场覆盖恢复被中断指令所需的寄存器组（包括硬件调试组），不能用普通调用帧的 `context_host_continuation` 替代。handler 对目标使用实际系统线程现场接口，复用本模块的格式转换及环境字段；不在调用线程上运行目标的 context_transfer 或 Uc，完整时序见[线程职责](../handler/thread.md#线程职责)。
+
 #### 系统 TLS 的寻址边界
 
 HOST、GUEST 原生 API、loader 和异常分派使用真实系统 TLS 表；样本与宿主模块的数据块由系统模块索引区分。仿真主 EXE 通过固定样本表访问同一个系统样本块，别名表不安装到真实 TEB。系统后续更换原表时，样本表所借用的样本块保持其原模块及线程生命周期；context 不介入更新、锁、分配或回收。
@@ -138,17 +144,19 @@ HOST、GUEST 原生 API、loader 和异常分派使用真实系统 TLS 表；样
 
 ## 线程上下文切换
 
-按[线程上下文基础](../../../architecture.md#线程上下文基础)，ABI、异常环境及栈按实际 HOST/GUEST 续行保存，系统 TLS 使用共享原表和独立模块数据块。HOST 与 GUEST 是同一真实线程上两套独立线程上下文。后端只提供 context_transfer 这一套环境切换：保存来源端实际需要的现场及线程环境，安装目标端的独立栈、寄存器、线程环境和执行模式。两端不需要先处于相同 ABI；目标现场决定恢复后在哪里、按什么执行模式继续；两端可以具有不同执行模式，不能混用两端栈与环境。
+按[线程上下文基础](../../../architecture.md#线程上下文基础)，CPU 现场、异常环境及栈按实际 HOST/GUEST 续行保存，系统 TLS 使用共享原表和独立模块数据块。HOST 与 GUEST 是同一真实线程上两套独立线程上下文。正在执行的本线程通过 context_transfer 完成环境切换：保存来源端实际需要的现场及线程环境，安装目标端的独立栈、寄存器、线程环境和执行模式。目标现场决定恢复后在哪里、按什么处理器模式继续；安装现场使用该目标架构的系统格式，之后的函数调用采用实际目标 ABI。两端可以具有不同执行模式，不能混用两端栈与环境。
 
-WoW64 HOST 始终执行 x86 后端、Unicorn 和 Python。GUEST 可以处于 x86 或 x64；交回 HOST 时直接恢复原 x86 HOST 续行，不先切到 GUEST x86，不建立临时 HOST64 帧。样本自身的天堂之门指令由 Unicorn 按 CPU 语义执行，不成为后端独立的转换接口。
+WoW64 HOST 保留原 x86 后端、Unicorn 和 Python 调用链，本端可经天堂之门进入 x64 模式，原 x86 API 和服务继续沿 WoW64 原流程使用。该模式变化保持 HOST 归属；GUEST 的 x86/x64 模式变化同样保持 GUEST 归属。WoW64 下的 GUEST 交回时直接恢复原 x86 HOST 续行，不先切到 GUEST x86，不建立临时 HOST64 帧。样本自身的天堂之门指令由 Unicorn 按 CPU 语义执行，不成为后端独立的转换接口。
+
+天堂之门只改变同一真实线程的执行子模式，当前端的栈、线程环境和调用关系不会由这一指令自动复制。域内片段使用哪些寄存器、怎样安排栈以及如何返回，由实际代码和本端调用帧承担；原 x86 系统服务的转换工作帧由 WoW64 维护。context_transfer 的职责则是保存来源端环境，并安装另一端已经准备好的现场、独立栈与环境。这两类动作的状态消费者不同，机制依据见[天堂之门的影响与调用责任](../../../windows/wow64.md#天堂之门的影响与调用责任)。
 
 ### 统一内部接口与外部调用边界
 
-内部自有结构、地址与指针采用统一 64 位表示，32 位外部地址进入内部时直接扩展。普通读取直接使用完整指针和 memcpy，不为读取或资源归属转换位数、切换 HOST/GUEST。
+内部自有结构、地址与指针采用统一 64 位表示，32 位来源在进入该表示时零扩展，包括 PE32 静态登记和外部 x86 地址。WoW64 的高地址寻址能力由实际访问时是否已经天堂之门进入 x64 模式决定；函数原型只规定参数传递与外部布局。普通读取在已有实际执行模式中使用完整指针和 memcpy，高地址读取发生于 x64 模式，不为读取或资源归属另建 ABI 调用接口、切换 HOST/GUEST。
 
 | 边界 | 处理内容 |
 |---|---|
-| HOST 内部与系统调用 | 使用原承载 ABI 和当前代码版本；WoW64 为 x86 |
+| HOST 内部与系统调用 | 保留原承载 ABI 的调用关系，WoW64 原 x86 API 和服务照常使用；本端经天堂之门进入 x64 模式时仍属 HOST |
 | GUEST API / handler | 按实际目标地址关联同 ABI handler 和签名，直接使用该版本的真实原型 |
 | Windows、CRT、COM 参数 | 按真实外部布局转换字段；原 x86 导入地址不能作为 x64 入口执行 |
 | HOST/GUEST 交接 | 在 context_transfer 内保存来源并恢复目标的实际模式、独立栈与环境 |
@@ -160,7 +168,7 @@ WoW64 HOST 始终执行 x86 后端、Unicorn 和 Python。GUEST 可以处于 x86
 
 ```mermaid
 flowchart LR
-    H["HOST x86：原调用续行与独立环境"] <-->|"context_transfer：一次保存来源并恢复目标"| G["GUEST：实际 x86/x64 现场与独立环境"]
+    H["HOST：原 x86 调用续行与独立环境<br/>本端可进入 x64 模式"] <-->|"context_transfer：一次保存来源并恢复目标"| G["GUEST：实际 x86/x64 现场与独立环境"]
     G --> CALL["按实际地址绑定执行目标或 handler"]
     CALL --> RET["真实调用帧正常返回或 Windows 异常流程"]
 ```
@@ -169,7 +177,7 @@ flowchart LR
 
 仿真中取指离开受管范围时，经 `context_transfer(true, …)` 恢复 GUEST 的实际模式、现场、独立栈和线程环境，继续真实原生目标或原 Windows 调用帧。样本 callback 的原生调用及返回同属 GUEST，沿相同交接路径执行。
 
-WoW64 HOST 只保存 x86 续行所需状态。GUEST 的逻辑 CPU 唯一归 Uc；原 Windows 现场只提供实际有效组，交接不另存完整 x64 CPU 镜像。不同系统 CONTEXT 能表达的字段不同，恢复入口必须使用真实布局；这一格式边界不扩大现场范围，也不构成第二套转换逻辑。系统状态的归属不增加后端保存范围：Windows 已持有的异常分派、展开及 WoW64 系统转换状态继续由原系统流程维护；具体保存值由真实交接消费者决定，不建立完整 TEB、异常或系统转换状态的后端镜像。
+WoW64 下这里捕获的 HOST 续行来自原 x86 调用帧，恢复后由该帧按 x86 ABI 消费；其保存范围因此是该续行所需的非易失状态、PC/SP 和浮点控制。HOST 本端曾进入 x64 模式不改变这个交回目标，域内片段的实际返回关系及 Windows 已保存的转换状态继续由各自真实帧消费。GUEST 的逻辑 CPU 唯一归 Uc，原 Windows 现场则只提供实际有效组。不同系统 CONTEXT 能表达的字段不同，恢复入口使用真实布局；该格式差异本身没有增加全量 CPU、TEB 或系统转换状态副本的消费者。
 
 ### 现场存储
 
@@ -181,7 +189,9 @@ WoW64 HOST 只保存 x86 续行所需状态。GUEST 的逻辑 CPU 唯一归 Uc�
 
 #### 现场范围
 
-现场保存与恢复范围由实际消费者和 ABI 要求决定，不因选用了某种数据结构或交接协议而扩大。HOST 续行按非易失寄存器、PC/SP 和浮点控制保存；基础捕获接口写入更多字段不扩大保存义务，不为普通 ABI 续行取得全量 AVX 镜像。GUEST 安装和异常现场只选择各自实际需要的支持组，不要求额外保存完整 x64 镜像；NX 输入按原 Windows CONTEXT 的有效组、ContextFlags 与 XSTATE mask 采集，恢复 HOST 后才合入 Uc。未处理异常通知只消费系统交付的有效组，不为通知补采无人使用的全量快照。系统 CONTEXT 能表达的字段差异留在实际安装边界，不等同于第二套转换逻辑。原系统指针只在本次调用借用期内使用，不在交接后保留。ABI 依据：[x64 调用约定](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)、[x86 参数传递约定](https://learn.microsoft.com/en-us/cpp/cpp/argument-passing-and-naming-conventions)。
+现场保存与恢复范围由实际消费者和 ABI 要求决定，不因选用了某种数据结构或交接协议而扩大。普通函数调用的 HOST 续行按非易失寄存器、PC/SP 和浮点控制保存；基础捕获接口写入更多字段不扩大保存义务，不为普通 ABI 续行取得全量 AVX 镜像。Suspend 保存的 HOST CONTEXT 则用于恢复被暂停的实际指令，包含易失寄存器、控制与段状态、实际需要的浮点/XSTATE 和硬件调试寄存器；保存到身份记录，Resume 安装消费，不能套用函数调用 ABI 的缩减范围。其格式由实际目标及系统恢复消费者决定，不因调用方为 AMD64 或系统缓冲区容量较大就另存无人消费的完整 x64 HOST 镜像。
+
+GUEST 安装和异常现场只选择各自实际需要的支持组；普通 context_transfer 的 GUEST 安装不含调试组，Suspend 对已暂停线程的 GUEST 安装包含调试组。NX 输入按原 Windows CONTEXT 的有效组、ContextFlags 与 XSTATE mask 采集，恢复 HOST 后才合入 Uc，不覆盖 Uc 的虚拟调试寄存器。未处理异常通知只消费系统交付的有效组，不为通知补采无人使用的全量快照。系统 CONTEXT 能表达的字段差异留在实际安装边界，不等同于第二套转换逻辑。原系统异常指针只在本次调用借用期内使用，不在交接后保留；身份记录拥有的暂停现场是另一份具有明确 Resume 消费者的存储。ABI 依据：[x64 调用约定](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)、[x86 参数传递约定](https://learn.microsoft.com/en-us/cpp/cpp/argument-passing-and-naming-conventions)。
 
 ### HOST 续行定位
 
@@ -191,6 +201,7 @@ WoW64 HOST 只保存 x86 续行所需状态。GUEST 的逻辑 CPU 唯一归 Uc�
 /* runtime_host_tls_t.context.context_host_continuation，context.c 随唯一块取得，地址槽固定 64 位。
  * 本次实际 HOST 帧完成续行捕获后写入，NX landing、实际交回及标准未处理回调读取。
  * NULL 表示没有可恢复的 HOST 调用帧；不取得 CONTEXT 或栈所有权。
+ * 本槽只供普通调用帧续行，不能保存或替代身份记录拥有的暂停 HOST CONTEXT。
  * CONTEXT 按该 HOST 帧的真实 ABI 解释，不能按读取者当前 ABI 重解释。
  * HOST 捕获后在进入 GUEST 前写入，NX landing/实际交回/未处理回调读取；
  * 真实 callback 复用仍存活的续行，不形成续行链。
@@ -217,13 +228,15 @@ HOST 切出前在实际调用帧捕获续行；恢复时安装同一份现场，
 
 HOST 续行与 GUEST 现场的保存范围及 ABI 依据见[现场范围](#现场范围)。
 
-系统 CONTEXT 按目标端的真实格式消费，实际恢复入口在同一次 context_transfer 内安装目标模式及 PC/SP，不以调用者当前 ABI 重解释目标记录，也不先运行独立 ABI 转换。Windows 的 WoW64 服务工作栈及返回根仍沿原系统流程，不伪造 TEB 或物理寄存器根，见[WoW64 系统边界](../../../windows/wow64.md#跨模式执行与-wow64)。恢复接口与系统布局约束依据见[实际恢复边界](../../../windows/unwind.md#恢复执行的实际边界)。
+系统 CONTEXT 按目标 CPU 架构的真实格式消费，实际恢复入口在同一次 context_transfer 内安装目标模式及 PC/SP，不以调用者当前 ABI 重解释目标记录，也不先运行独立 ABI 转换。Windows 的 WoW64 服务工作栈及返回根仍沿原系统流程，不伪造 TEB 或物理寄存器根，见[WoW64 系统边界](../../../windows/wow64.md#跨模式执行与-wow64)。恢复接口与系统布局约束依据见[实际恢复边界](../../../windows/unwind.md#恢复执行的实际边界)。
 
 ### CONTEXT 访问
 
 WoW64 的初始 CPU 环境由当前真实线程提供：TEB32、TEB64、用户段选择子、段限长与访问属性进入一次性的 `runtime_x86_platform_t`，由 Unicorn 的首次 CPU 初始化消费。平台值不构成第二份执行现场。x86 承载程序中的原生身份采集入口只读取当前原生 TEB 与选择子，返回原调用帧；不调用样本，不改变系统模块。
 
-Uc CPU 是公开寄存器、hook 修改、线程 Get/Set 及实际执行的唯一权威来源。Windows CONTEXT 用于实际安装、HOST 续行和线程 handler 的临时转换。NX 在原系统记录借用期内，将 HOST 实际需要的有效组读入[单次输入槽](#nx-输入的保存与消费)；HOST 恢复后按原有效组事实合入 Uc，导入结束即结束该次输入的有效期，不保存另一份长期 CPU 或原异常记录指针。线程 Set 在本次 handler 内将请求组写入目标 Uc，不保留已发布副本或待应用状态；完整时序见[线程控制](../handler/thread.md#控制流操作时序)。
+Uc 是 GUEST 唯一的逻辑 CPU 存储：HOST 仿真样本时由 Unicorn 更新它，GUEST 原生执行时由真实 CPU 推进现场，交回后才按有效组合回同一 Uc。它不是 HOST 硬件寄存器的镜像，也不要求原生执行期间保留另一份逐指令同步的 GUEST CPU。公开寄存器、hook 修改和线程 Get/Set 的自定义 CPU 任务使用该逻辑状态。Windows CONTEXT 用于实际安装、普通 HOST 调用帧续行、身份记录拥有的暂停 HOST 现场，以及线程 Get/Set handler 的临时转换。NX 在原系统记录借用期内，将 HOST 实际需要的有效组读入[单次输入槽](#nx-输入的保存与消费)；HOST 恢复后按原有效组事实合入 Uc，导入结束即结束该次输入的有效期，不保存另一份长期 CPU 或原异常记录指针。线程 Set 保留原调用，成功后才在本次 handler 内将请求组写入目标 Uc，失败时不提交，不保留已发布副本或待应用状态；完整时序见[线程控制](../handler/thread.md#控制流操作时序)。
+
+外部线程句柄定位的是真实 Windows 线程，后者执行 HOST 仿真器时，其真实寄存器不等于 Uc 中的样本寄存器。Suspend 原调用成功后，先将真实 HOST CONTEXT 保存到身份记录，再安装 GUEST 上下文，线程仍保持挂起；Get/Set handler 的逻辑 CPU 消费对象仍是 Uc。Resume 从记录恢复 HOST CONTEXT（包括硬件调试组）及既有 HOST 环境，再调用原 Windows 入口，实际恢复后继续仿真；不将 GUEST 安装值反向导入 Uc，因此保留 Set 已提交的样本 PC 或寄存器。具体系统现场格式在实际边界解释；样本负责调用时机、同步及上下文使用，不要求对在途 Windows 调用另建同步协议。
 
 ```mermaid
 flowchart LR
@@ -231,7 +244,7 @@ flowchart LR
     nx[Windows 本次 NX 原始 CONTEXT] --> replace[在借用期内按有效组取得输入，再依本章规则合并]
     replace --> cpu
     cpu --> local[Get/Set 调用栈临时 CONTEXT]
-    set[线程 Set 的所选组] --> local
+    set[原 Set 成功后的自定义所选组] --> local
     local --> cpu
     export --> transfer[纯上下文切换 / 安装目标续行]
     transfer --> native[GUEST 本地 Windows 执行]
@@ -290,7 +303,7 @@ GUEST 仿真访问所用的状态、别名表准备及回收集中在[线程 TLS
 
 ### 执行帧与交接状态
 
-HOST续行和GUEST安装现场的保存范围在context_transfer声明旁定义；实际CPU及系统记录仍由各自生产者提供。API与系统调用的待返回记录仅关联日志，不参与环境切换；DLL启动记录归实际GUEST调用帧。
+普通 HOST 续行和 GUEST 安装现场的保存范围在 context_transfer 声明旁定义；已暂停目标的 HOST 现场及调试组范围见[现场范围](#现场范围)；实际CPU及系统记录仍由各自生产者提供。API与系统调用的待返回记录仅关联日志，不参与环境切换；DLL启动记录归实际GUEST调用帧。
 
 ### 函数级现场交接图
 
@@ -333,7 +346,7 @@ sequenceDiagram
 
 ## CPU 与系统现场
 
-本节的 `context_state.c` 定义 CPU 现场与平台类型、系统 CONTEXT 布局与复制、x87 系统格式转换，以及 `context_init` 与 `runtime_x86_platform` 接口。Uc CPU 是唯一权威 CPU 现场，这些类型只在本次调用帧或环境模块单次输入槽中借用至交接完成；系统布局差异只在实际外部调用边界解释。文中 C32/C64 指所属端内部使用 x86 C ABI / Windows AMD64 ABI 的代码（见[架构术语](../../../architecture.md#术语)）。
+本节的 `context_state.c` 定义 CPU 现场与平台类型、系统 CONTEXT 布局与复制、x87 系统格式转换，以及 `context_init` 与 `runtime_x86_platform` 接口。Uc 是 GUEST 逻辑 CPU 的权威存储；CPU 传输值和平台值按本次调用帧或环境模块单次输入槽的期限消费，暂停 HOST 系统现场另由线程身份记录拥有。系统布局差异只在实际外部调用边界解释。文中 C32/C64 指所属端内部使用 x86 C ABI / Windows AMD64 ABI 的代码（见[架构术语](../../../architecture.md#术语)）。
 
 ### 现场布局声明
 
@@ -341,7 +354,7 @@ sequenceDiagram
 /* context_init 唯一写入以下外部布局事实；common 不保存副本。
  * size 由 InitializeContext2 计算，调用方据此取得系统对齐布局，不推算 CONTEXT_EX 偏移。
  * flags 选 CONTROL/INTEGER/SEGMENTS/XSTATE；AMD64 加 FLOATING_POINT，
- * x86 加 EXTENDED_REGISTERS。Get/Set 存储初始化还需可容纳 FLOATING_POINT/DEBUG_REGISTERS，
+ * x86 加 EXTENDED_REGISTERS。Get/Set 与暂停 HOST 存储初始化还需可容纳 FLOATING_POINT/DEBUG_REGISTERS，
  * 最终安装只保留实际消费者请求的组，不扩大现场保存范围。
  * xstate = GetEnabledXStateFeatures() & (XSTATE_MASK_LEGACY | XSTATE_MASK_AVX)。 */
 /* HOST 承载版本唯一定义；下标 0=x86、1=AMD64，内嵌代码只借用。
@@ -438,7 +451,7 @@ WINBASEAPI BOOL WINAPI InitializeContext2(PVOID buffer, DWORD flags, PCONTEXT *c
 
 系统 API 的公开定义见 [InitializeContext2](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-initializecontext2)、[GetEnabledXStateFeatures](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getenabledxstatefeatures)、[SetXStateFeaturesMask](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setxstatefeaturesmask)、[LocateXStateFeature](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-locatexstatefeature) 和 [GetXStateFeaturesMask](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getxstatefeaturesmask)。
 
-调用方在需要实际 Windows CONTEXT 的位置直接读取 `g_context_size[code64]`，取得本次真实调用帧的存储并调用 InitializeContext2；SetXStateFeaturesMask 只选择本次消费者需要的组。容量查询时的 ERROR_INSUFFICIENT_BUFFER 是系统给出大小的正常结果，其余实际系统失败在发现处记录并按原失败边界终止。不存在另一个容量 getter、存储初始化包装或跨 ABI 存储服务；系统 CONTEXT 的大小和字段在这个外部边界解释，内部仍使用统一 64 位数据。现场安装经 `NtContinue` 由系统恢复，见 [NtContinue 与系统返回](../../../windows/unwind.md#ntcontinue-与系统返回)。
+调用方在需要实际 Windows CONTEXT 的位置直接读取 `g_context_size[code64]`，取得本次真实调用帧的存储并调用 InitializeContext2；暂停 HOST 现场使用线程身份记录拥有的堆存储，按实际目标系统格式初始化；SetXStateFeaturesMask 只选择本次消费者需要的组。容量查询时的 ERROR_INSUFFICIENT_BUFFER 是系统给出大小的正常结果，其余实际系统失败在发现处记录并按原失败边界终止。不存在另一个容量 getter、存储初始化包装或跨 ABI 存储服务；系统 CONTEXT 的大小和字段在这个外部边界解释，内部仍使用统一 64 位数据。当前线程现场安装经 `NtContinue` 由系统恢复，见 [NtContinue 与系统返回](../../../windows/unwind.md#ntcontinue-与系统返回)；已暂停目标的采集和安装按[线程 handler](../handler/thread.md#线程职责)使用实际目标的原系统线程现场入口。
 
 ### 现场导出、导入与 HOST 续行捕获
 
@@ -446,8 +459,10 @@ WINBASEAPI BOOL WINAPI InitializeContext2(PVOID buffer, DWORD flags, PCONTEXT *c
 /* context_state.c；当前 HOST 调用帧，按承载 ABI，无项目锁、非 VEH。
  * 捕获本次 HOST 续行写入调用方持有的系统 CONTEXT，不取得 CONTEXT 或栈所有权。 */
 void context_host_capture(CONTEXT * __ptr64 out);
-/* context_state.c；当前真实线程 HOST，无项目锁、非 VEH。
- * 从唯一 Uc 导出目标 ABI（code64）的安装 CONTEXT，按实际需要的有效组填写。 */
+/* context_state.c；当前调用帧 HOST/GUEST，无项目锁、非 VEH。
+ * 从唯一 Uc 导出目标 ABI（code64）的安装 CONTEXT，按实际需要的有效组填写。
+ * Suspend handler 跨线程导出时，目标已由 Windows 暂停；只读取逻辑 CPU，不运行目标。
+ * 本接口映射普通安装组；暂停目标安装另从同一 Uc 读取虚拟调试寄存器并填入调试组。 */
 void context_guest_export(uc_engine * __ptr64 uc, bool code64, CONTEXT * __ptr64 out);
 /* context_state.c；当前真实线程 HOST，无项目锁、非 VEH。
  * 按来源有效组（flags/xstate 为来源事实：NX 保存值或未处理回调的系统交付）合入同一 Uc；
@@ -679,9 +694,10 @@ void uc_win_x86_probe_cpu(uc_engine * __ptr64 uc, gaddr_t * __ptr64 sp,
 | `g_context_size` / `g_context_flags` / `g_context_xstate` | HOST 承载版本的 `context_init` 唯一写入；common 不保存副本 | 现场分配与安装按实际调用 ABI 读取；进程期有效 |
 | 线程环境保存值（栈边界、LastError/LastStatusValue、x86 SEH 链） | `runtime_host_tls_t.context`；切出采集真实 TEB、切入安装 | 跨公开停止及 Uc 关闭保留，栈地址只借用；不拥有系统 TLS |
 | `context_host_continuation` | `runtime_host_tls_t.context.context_host_continuation` 字段；本次 HOST 调用帧捕获后写入，公开执行返回前置 NULL | NX landing、实际交回与未处理回调读取；只借用，不取得 CONTEXT 或栈所有权 |
+| 暂停 HOST CONTEXT | [线程身份记录](../thread.md#线程资源与身份公共声明)拥有存储，Suspend 在目标暂停后采集；非 CPU 环境仍使用本模块既有字段 | Resume 按实际目标系统格式恢复，包括硬件调试组；内容从捕获到安装消费有效，存储解除配对释放，不使用 `context_host_continuation` |
 | `context_nx_cpu` / `context_nx_flags` / `context_nx_xstate` | `runtime_host_tls_t.context`（`context_thread_env_t`）字段；首次 NX 即写本线程唯一后端模块块，VEH 外配对后原地消费 | HOST 导入同一 Uc 时按来源有效组消费；单次交接有效，导入后结束 |
 | VEH 链句柄与叶锁 | 各实际 ABI 分别持有（`context_veh.c` 共用算法） | 登记、链首维护与分派；随所属 ABI 在后端映像期有效 |
-| `runtime_cpu_state_t`、`runtime_x86_platform_t`、系统 CONTEXT | 实际调用帧、环境模块单次输入槽或调用方持有 | 借用至本次交接完成；不成为长期 CPU 镜像或第二份执行现场 |
+| `runtime_cpu_state_t`、`runtime_x86_platform_t`、本次交接的临时系统 CONTEXT | 实际调用帧、环境模块单次输入槽或调用方持有 | 借用至本次交接完成；不成为长期 CPU 镜像或第二份执行现场 |
 | 辅助访问指令表（`context_atomic_cas_*`、`context_native_probe_*`） | 后端映像只读数据 | 按本次 ABI 与宽度选择指令；期限随后端映像 |
 
 context 状态均按所属字段和线程期限保存；`context_transfer` 不持有资源所有权、不分配，失败边界见[失败边界](#失败边界)。

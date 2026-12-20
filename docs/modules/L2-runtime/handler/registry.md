@@ -4,7 +4,7 @@
 
 ## 1 用途
 
-本模块负责注册表路径定位、A/W 编码、Win32/NT 输出布局与原 API 分派；命中固定画像目录后的应答范围见[固定画像直接应答](hardware/hardware.md#固定画像直接应答)。共享实现在 `src/backend/runtime/handler/registry.c`，声明位于 `src/backend/runtime/runtime.h`，由本文件实际同原型 handler 直接处理，原目标取自所属静态 handler 定义项的 function->target。
+本模块负责注册表路径定位、A/W 编码、Win32/NT 输出布局与原 API 分派；命中固定画像目录后的应答范围见[固定画像直接应答](hardware/hardware.md#固定画像直接应答)。共享实现在 `src/backend/runtime/handler/registry.c`，声明位于 `src/backend/runtime/runtime.h`，由本文件实际同原型 handler 直接处理，原目标取自所属普通调用静态定义项的 function->target。
 
 handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、非 VEH；正常返回、异常和真实对象生命周期交 Windows，不建立通用 callback leave/post/abandon 协议。线程、栈、错误值与日志边界见 [dispatch](../api/call.md#同原型-hook-完成一次调用)。
 
@@ -18,7 +18,7 @@ handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、
 
 ```c
 /* registry.c：真实同原型 handler，在 GUEST 中调用，无项目锁、非 VEH。
- * 原函数取自所属静态 handler 定义项 function 指向的导出函数项 target；定义项的 function 由 api 在模块装载匹配时回填、卸载时清除。
+ * 原函数取自所属普通调用静态定义项 function 指向的导出函数项 target；定义项的 function 由 api 在模块装载匹配时回填、卸载时清除。
  * 同址导出及转发别名共用同一导出函数项的目标、handler 和签名；不同地址不因同名合并。
  * Windows 负责等待、异常和真实对象生命周期；syscall 入口仅解码门参数后调用同一 handler。 */
 static LSTATUS WINAPI hook_advapi32_reg_query_value_ex_w(HKEY key, LPCWSTR name, LPDWORD reserved,
@@ -48,13 +48,13 @@ static LSTATUS WINAPI hook_kernelbase_reg_enum_value_a(HKEY key, DWORD index, LP
 /* name按真实ABI的UNICODE_STRING读取；路径命中画像目录才生成值，其余调用原目标。 */
 static NTSTATUS NTAPI hook_ntdll_nt_query_value_key(HANDLE key, PUNICODE_STRING name,
     ULONG info_class, PVOID output, ULONG length, PULONG returned);
-/* runtime_int.h；构建期静态服务槽位直接引用以下 syscall handler 入口。
+/* runtime_int.h；API_SYSCALL 静态定义按名称引用以下 syscall handler 入口，编号在实际 ntdll 登记时解析。
  * 按系统调用入口惯例进入（GUEST、无项目锁、非 VEH）；以 SYSCALL_ARG 读取本次参数并调用同一同原型 handler，完成后回到返回地址。
  * 按 UC_ABI 关联实际 ABI 的链接版本，不增加导出地址发布或注册函数。 */
 NTSTATUS SYSCALL_HANDLER(registry_syscall_nt_query_value_key) UC_ABI(registry_syscall_nt_query_value_key);
 ```
 
-本页各同原型入口由 `registry.c` 以 [API_EXPORT 与 API_EXPORT_MODULE](../api/api.md#函数项与静态登记接口) 宏直接静态登记：`API_EXPORT_MODULE` 把 DLL 名、项数及本文件由 `API_EXPORT` 生成的 `api_export_define_t` 项放入当前 ABI 注册节；`name` 为导出函数名、`hook` 为对应 handler，生成器按当前 ABI 生成签名对象并在 `API_EXPORT` 中静态引用。装载时 api 按 DLL 名和导出函数名匹配并回填定义项的 `function` 指针，实际卸载时清除；不设运行期导出登记数组或项数。
+本页普通入口由 `registry.c` 以 `API_EXPORT` / `API_EXPORT_MODULE` 登记，syscall 参数入口以 `API_SYSCALL` / `API_SYSCALL_MODULE` 登记；两类定义复用原有布局和同 ABI 签名，`function` 分别指向本模式函数项。实际服务号在 ntdll 登记时解析，原函数地址继续从普通定义取得。完整结构和时序见 [api](../api/api.md#函数项与静态登记接口)及[静态登记宏](api_exports.md#静态登记宏)。
 
 ### 注册表输出的内部声明
 

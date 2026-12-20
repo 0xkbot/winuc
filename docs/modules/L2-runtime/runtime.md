@@ -44,13 +44,15 @@ flowchart TD
 
 ## 协作链
 
-execute 维护本次 HOST 执行续行，thread 定位该真实线程唯一 Uc。HOST 与 GUEST 各自使用独立栈和环境；唯一上下文切换按目标实际现场恢复执行模式，不要求两端 ABI 相同。WoW64 HOST 保持 x86，GUEST x64 交回时不经过 x86 中间续行。context_state 只做实际消费者需要的系统现场格式转换，context_veh 只接收所属契约明确的 NX 交接。
+execute 维护本次 HOST 执行续行，thread 定位该真实线程唯一 Uc。HOST 与 GUEST 各自使用独立栈和环境；唯一上下文切换按目标实际现场恢复执行模式，不要求两端 ABI 相同。WoW64 HOST 保留原 x86 调用链，本端可经天堂之门进入 x64 模式且保持 HOST 归属；GUEST x64 交回原 HOST 续行时不经过 GUEST x86 中间续行。context_state 只做实际消费者需要的系统现场格式转换，context_veh 只接收所属契约明确的 NX 交接。
+
+跨线程控制区分真实目标和其逻辑 CPU：Suspend handler 先调用原 Windows 入口，成功后采集目标真实 HOST CONTEXT，保存到线程身份记录，再安装 Uc 表示的 GUEST 现场及环境；Resume 从该记录恢复 HOST CONTEXT 及既有 HOST 环境，再调用原入口。暂停交接覆盖硬件调试组，非 CPU 环境复用既有 context 字段，不维护另一套挂起计数或调度。Windows 实际恢复后，目标继续 HOST 中的后端和 Unicorn 执行。Get/SetContext handler 读写目标唯一 Uc 的 GUEST 逻辑 CPU，Resume 保留这些修改；调用时机、同步及上下文使用由样本负责，见[线程职责](handler/thread.md#线程职责)。
 
 Windows 维护真实系统 TLS 原表、模块索引、数据块初始化、扩容及回收。thread 只为主 EXE 建立每线程一次的固定样本寻址表，供仿真槽 0 和实际模块索引访问同一个系统样本块；context 不更换系统 TLS 根，Uc 关闭保留线程样本表，见 [TLS 契约](thread.md#静态-tls-寻址视图)。
 
 访存由 uc_memory 接入，access 按真实页面和执行归属判断本次结果。memory 在 Windows 操作实际完成后更新 region 并发布缓存变更；region_read 为取指、NX 和查询提供读侧结果，cache 由所属 HOST 在执行边界消费。原子访问归 atomic，必要的 GUEST 辅助访问归 context_probe；两者沿同一环境与异常边界执行。
 
-api 提供模块符号、签名及已登记入口。call 在进入真实调用前记录参数和待返回记录，在实际返回现场按返回 PC 匹配并打印结果；停止及系统未处理异常通知保留在途记录。syscall 按 Windows/Wine 平台、实际 ABI 和服务号直接读取静态槽位，准备系统门并使用独立的系统调用记录，不依赖普通函数地址索引。没有 handler 时直接调用原目标或真实系统门；Windows 负责真实调用、callback、异常分派与展开。exception 只补齐仿真故障投递和系统未处理通知所需的转换与交接。
+api 提供两种模式的函数项、签名及入口：普通函数按真实地址查询，直接系统调用按实际 ABI 和服务号查询；编号在实际 ntdll 登记时从真实入口解析，两类项复用原有结构。call 在进入真实调用前保存名称、实参值及返回边界，在实际返回现场按返回 PC 匹配后统一打印参数与结果；syscall 使用独立的日志记录，未覆盖服务保持原号执行原生门、不打印 syscall 日志，但保留门返回匹配。停止及系统未处理异常通知保留在途记录。两类 hook 分别消费函数 ABI 和门参数约定，再进入同一 handler 主体；Windows 负责真实调用、callback、异常分派与展开。exception 只补齐仿真故障投递和系统未处理通知所需的转换与交接。
 
 停止、继续与关闭的边界：停止保留 TLS Uc、当前 CPU、GUEST 在途帧与 pending，继续从当前 PC 与栈经同一执行入口恢复；关闭由 execute 的 `runtime_close` 释放实例自有资源，loader 负责整体关闭编排（[执行入口与宿主续行](execute.md#执行入口与宿主续行)、[停止与继续](execute.md#停止与继续)、[实例关闭](execute.md#实例关闭)）。
 
@@ -67,7 +69,7 @@ api 提供模块符号、签名及已登记入口。call 在进入真实调用�
 | [thread](thread.md) | 唯一 Uc、线程身份、独立栈和 TLS 视图 |
 | [context](context/context.md) | 唯一上下文切换、配对非 TLS 环境、CPU/系统现场、NX 交接、GUEST 辅助访问与原生代码承载；原生代码承载见 [context_carrier](context/context_carrier.md) |
 | [memory](memory/memory.md) | 分配归属、范围发布与读取、UC 访存、原子操作和缓存同步；范围发布见 [region](memory/region.md)，UC 访存见 [uc_memory](memory/uc_memory.md)，取指与访问结果见 [access](memory/access.md)，原子见 [atomic](memory/atomic.md)，缓存同步见 [cache](memory/cache.md) |
-| [api](api/api.md) | 普通导出函数项与地址索引、模块装卸通知与签名图；调用日志见 [call](api/call.md)，静态服务槽位与真实系统门见 [syscall](api/syscall.md) |
+| [api](api/api.md) | 普通地址及系统调用号两种模式的函数项、模块装卸通知与签名图；普通日志见 [call](api/call.md)，服务入口编号解析、真实系统门及 syscall 日志见 [syscall](api/syscall.md) |
 | [exception](exception.md) | 仿真故障转换、系统投递及未处理通知 |
 | [time](time.md) | 统一时间视图和共享页 |
 

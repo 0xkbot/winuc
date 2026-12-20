@@ -85,7 +85,7 @@ typedef struct common_nt {
 } common_nt_t;
 /* core.c 的承载版本唯一持有，初始化后进程期只读；AMD64 入口。 */
 extern common_nt_t g_nt64;
-#if !defined(_WIN64) || defined(UC_WIN_NATIVE64)
+#if UC_WIN_PE32_HOST
 /* WoW64 额外持有实际 x86 入口，使用同一类型、布局和字段名。
  * 内嵌 AMD64 编译版本只借用这两个实体，不另定义表副本。 */
 extern common_nt_t g_nt32;
@@ -164,9 +164,9 @@ void * __ptr64 common_thread_tls(void) UC_ABI(common_thread_tls);
 
 系统入口只使用 common_nt_t 一种 64 位结构，字段不随构建位数增减。core.c 的承载版本唯一持有 g_nt64；WoW64 还持有同类型的 g_nt32。common_init 从对应 ntdll 填写实际入口，内嵌 AMD64 代码借用同一实体，不保存另一份入口或结构。原生 x64 后端只持有 g_nt64，不建立不存在消费者的 x86 表。
 
-表中地址按实际入口 ABI 消费：x86 入口属于 g_nt32，AMD64 入口属于 g_nt64；统一字段名和 64 位地址槽不使两者可以互换，也不要求每个调用方都使用这张表。WoW64 HOST 的普通系统功能继续使用原 x86 Win32 调用链，不能为统一入口表而先切到 x64。GUEST x64 的实际调用点只消费其职责所需入口，Windows 参数、CONTEXT 及输出槽仍按真实外部原型处理，不重解释另一 ABI 的布局。私有入口不替代 Windows 的模式转换、异常或系统保存状态流程。
+表中地址按实际入口 ABI 消费：x86 入口属于 g_nt32，AMD64 入口属于 g_nt64；统一字段名和 64 位地址槽不使两者可以互换，也不要求每个调用方都使用这张表。WoW64 HOST 的普通系统功能继续使用原 x86 Win32 调用链；WoW64 在服务边界进入原生执行并恢复原续行，HOST 本端的天堂之门执行也保持原调用归属。模式与调用帧的关系见[线程上下文基础](../../architecture.md#线程上下文基础)。GUEST x64 的实际调用点只消费其职责所需入口，Windows 参数、CONTEXT 及输出槽仍按真实外部原型处理，不重解释另一 ABI 的布局。私有入口不替代 Windows 的模式转换、异常或系统保存状态流程。
 
-HOST 可由承载 ABI 表达的同步文件输出、基本页查询、改权、分配释放、指令缓存刷新、对象比较和进程终止分别直接使用 WriteFile、VirtualQuery、VirtualProtect、VirtualAlloc / VirtualFree、FlushInstructionCache、CompareObjectHandles 和 TerminateProcess，不经过原生函数地址与参数数组包装。SDK 原型的指针和长度宽度属于实际外部边界，不能因内部统一为 64 位就将任意高地址传给 x86 原型；原生地址范围的系统操作仍由实际调用点按完整参数处理，不能以入口表代替该职责。现场安装、故障投递及键路径定位也不能仅凭存在 Win32 同类名称而改变语义。对应系统能力见 [WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile)、[VirtualQuery](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualquery)、[VirtualProtect](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualprotect)、[内存分配](https://learn.microsoft.com/en-us/windows/win32/memory/reserving-and-committing-memory)、[FlushInstructionCache](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-flushinstructioncache)、[CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles) 和 [TerminateProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess)。
+HOST 可由承载 ABI 表达的同步文件输出、基本页查询、改权、分配释放、指令缓存刷新、对象比较和进程终止分别直接使用 WriteFile、VirtualQuery、VirtualProtect、VirtualAlloc / VirtualFree、FlushInstructionCache、CompareObjectHandles 和 TerminateProcess，不经过原生函数地址与参数数组包装。CPU 的高地址寻址能力来自实际进入的 x64 模式。SDK 原型的指针和长度宽度用于分析参数能否无损交付及输出布局，两者分别沿执行路径与调用边界判断；原生地址范围的系统操作仍由实际调用点按完整参数处理。现场安装、故障投递及键路径定位也不能仅凭存在 Win32 同类名称而改变语义。对应系统能力见 [WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile)、[VirtualQuery](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualquery)、[VirtualProtect](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualprotect)、[内存分配](https://learn.microsoft.com/en-us/windows/win32/memory/reserving-and-committing-memory)、[FlushInstructionCache](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-flushinstructioncache)、[CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles) 和 [TerminateProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess)。
 
 这些字段只由 common 初始化线程填写，初始化完成后各消费者只读，存根存储随后端映像的进程期资源存活；不另建入口副本、重试、备用表或统一调用调度。完整原型见[系统入口与粒度声明](#系统入口与粒度声明)，每个调用点只按当前外部 ABI 消费所需参数与输出。
 
@@ -181,6 +181,8 @@ common_init 在当前初始化帧定位实际系统模块，按显式基址取�
 ### Windows/Wine 平台事实
 
 core.c 唯一持有 bool g_platform_wine。loader 的唯一 InitOnce 回调在 common_platform_init 中，以当前 ntdll 是否导出 wine_get_version 取得平台事实。此后直到进程退出只读，exception、syscall 和 thread 消费它选择既定平台路径，crypto 消费它选择原 033 或真实 032；各消费者不保存副本，不重复探测，不增加初始化步骤。common.h 公开只读借用约束，Windows 在进程结束时回收全局存储。
+
+common 的系统调用属于实际调用方：HOST 初始化、Python/后端服务及其本端支持代码使用 HOST 的原调用关系；样本 handler 内使用的是 GUEST 调用关系。g_nt32/g_nt64 只按本次真实入口 ABI 消费，HOST/GUEST 名称和对象所有者都不代替目标 ABI 选择。字段统一为 64 位是共享布局约定，函数参数中的系统类型仍按实际外部原型解释。
 
 ### 系统入口与对象身份
 
@@ -209,11 +211,13 @@ static void * __ptr64 nt_stub(BYTE * __ptr64 page, unsigned index,
     gaddr_t ntdll, const char * __ptr64 name);
 /* ntdll 是 common_init 本帧已取得的实际系统映像；code64 选择对应存根指令和 g_nt32 / g_nt64。
  * common_init 在初始化线程调用；只取得所选 ABI 的私有入口资源，不调用这些入口，
- * 不切换 ABI 或 HOST/GUEST。资源随后端进程期持有，实际取得失败沿 common_init 边界。 */
+ * 高地址读取在本端已进入的 x64 模式中进行，保持原调用归属。
+ * 资源随后端进程期持有，实际取得失败沿 common_init 边界。 */
 static void nt_init(bool code64, gaddr_t ntdll);
 #if !defined(_WIN64)
 /* 以完整 64 位指针读取真实 PEB64 模块链，返回原生 ntdll 的借用基址；
- * 不取得模块引用或读取句柄，不改变 ABI 或 HOST/GUEST。 */
+ * 高地址读取在天堂之门已切入的 x64 模式中进行，原 HOST 调用帧保留续行。
+ * 不取得模块引用或读取句柄。 */
 static gaddr_t native_ntdll_base(void);
 #endif
 ```
@@ -248,17 +252,17 @@ flowchart TD
 
 ## 访存与参数
 
-后端内部结构统一采用 64 位版本，内部指针及地址槽保持 64 位；32 位地址进入内部时直接扩展，不建立两份结构或按位数选择读取接口。HOST/GUEST 共用同一进程地址空间，guest 地址不是另一类需要复制协议的对象。普通内存读取统一使用完整 64 位源、目标指针和 memcpy，初始化和运行期相同，不依赖 HOST/GUEST、原生入口、展开表或 SEH 是否已接通；不按当前 ABI 选择另一套读取函数，不取得自进程读取句柄，也没有读取后的关闭流程。外部系统函数的参数和结构才在实际调用边界按真实 ABI 处理，不因此改变位数或线程上下文。
+后端内部结构统一采用 64 位版本，内部指针及地址槽保持 64 位；32 位地址进入内部时直接扩展，不建立两份结构或按位数选择读取接口。HOST/GUEST 共用同一进程地址空间，guest 地址不是另一类需要复制协议的对象。普通内存读取统一使用完整 64 位源、目标指针和 memcpy，初始化和运行期相同，不依赖 HOST/GUEST、原生入口、展开表或 SEH 是否已接通；不按当前 ABI 选择另一套读取函数，不取得自进程读取句柄，也没有读取后的关闭流程。外部系统函数的参数和结构在实际调用边界按真实 ABI 处理；这项布局责任与下文实际访存的模式要求分别判断。
 
-普通内存读取直接使用 memcpy，不再提供按环境、位数或初始化阶段区分的读取和复制封装。源地址由 gaddr_t 转为完整 64 位指针，目标指针同样保持 64 位；转换过程不经过 uintptr_t 或外部 32 位指针类型。调用方保留原有长度、对象有效期和结果用途，读取不取得句柄，不切换 ABI 或 HOST/GUEST，也不增加错误返回协议或复制完成协议。
+普通内存读取直接使用 memcpy，不再提供按环境、位数或初始化阶段区分的读取和复制封装。源地址由 gaddr_t 转为完整 64 位指针，目标指针同样保持 64 位；转换过程不经过 uintptr_t 或外部 32 位指针类型。WoW64 高地址读取发生于天堂之门已切入的 x64 模式，原调用帧仍保留后续返回关系。调用方保留原有长度、对象有效期和结果用途，读取不取得句柄，也不增加错误返回协议或复制完成协议。
 
-common_init 读取 PEB64、原生 ntdll 及其存根，context 初始化解析原生导出，都直接使用完整 64 位指针和 memcpy。实际内存异常沿原 Windows 调用帧处理，内部错误不得转换成读取失败结果、默认值或致命复制协议。
+common_init 读取 PEB64、原生 ntdll 及其存根，context 初始化解析原生导出，都在实际访问模式中直接使用完整 64 位指针和 memcpy；其中高地址读取在本端已进入的 x64 模式中执行。该寻址能力来自真实 CPU，与 Uc、展开表或异常环境是否已建立无关；初始化阶段仍使用同一进程的实际映射和原调用关系。实际内存异常沿原 Windows 调用帧处理，内部错误不得转换成读取失败结果、默认值或致命复制协议。
 
 原生 ntdll 基址来自 Windows 进程环境，仅作为初始化值直接交付实际消费者，不保存运行期模块选择器，也不登记另一套模块生命周期。
 
 | 执行场景 | 所在调用环境 | 随后执行及边界 |
 |---|---|---|
-| WoW64 HOST 普通系统调用 | 保持原 x86 调用链 | 按原 Win32 原型直接调用，不为 GUEST 曾进入 x64 而转换 HOST |
+| WoW64 HOST 普通系统调用 | 保留原 x86 调用帧 | 原 API 和服务沿 WoW64 系统转换及返回流程使用；HOST 本端的天堂之门执行保持调用归属 |
 | GUEST x64 handler | 实际 x64 目标已关联同 ABI handler | 直接执行该版本及其支持代码，外部调用按真实原型处理，不重新解释原 x86 绑定 |
 | GUEST 的普通数据处理 | 当前执行环境保持不变，使用统一内部接口与 64 位指针 | 直接更新唯一元数据、读取既有 CPU；外部 IO 按真实原型处理，不切 HOST，不建立参数包与 owner 入口 |
 | WoW64 x64 GUEST 交回 x86 HOST | 保存实际来源所需的样本值 | context_transfer 直接恢复 HOST 原 x86 续行、独立栈和环境，不先进入 GUEST32；见[切换边界](../L2-runtime/context/context.md#线程上下文切换) |
@@ -267,12 +271,12 @@ common_init 读取 PEB64、原生 ntdll 及其存根，context 初始化解析�
 | 共同边界 | 约束 |
 |---|---|
 | 调用与环境 | 后端仅经一次线程上下文切换恢复目标模式与环境；函数调用按实际绑定 ABI 执行，不建立独立位数转换 |
-| 现场范围 | 按实际消费者决定采集与恢复字段；HOST 只保存其续行所需状态，不为 GUEST x64 增加 HOST x64 快照；见[context](../L2-runtime/context/context.md#现场范围) |
+| 现场范围 | 函数级 HOST 交回按真实续行 ABI 保存，NX 输入按系统实际有效组消费；Suspend 将被中断 HOST 的实际 CONTEXT（含硬件调试组）保存到线程身份记录，Resume 从记录恢复；非 CPU 环境复用既有 context 字段，见[context](../L2-runtime/context/context.md#现场范围)与[线程职责](../L2-runtime/handler/thread.md#线程职责) |
 | 调用与错误值 | 查询、分配、释放、改权、复制均不取项目锁、不执行 guest 指令；错误值只随环境切换交接，不另设逐调用保护 |
 | 代码承载 | WoW64 两种 ABI 各用实际系统原型。AMD64 代码位于后端既有的 [PE32 原生代码承载节](../L2-runtime/context/context_carrier.md#pe32-内的原生代码承载)，不另载 64 位 DLL，也不建立 RPC、会话或替代调度 |
 | 普通参数与探测 | 原 API 参数、guest 指令访存沿所属路径；内部数据直接访问，不建立失败观察或代读协议 |
 
-调用方沿地址的真实来源、有效期和实际访问宽度执行，内部读取不因地址或资源归属切位数、切 HOST/GUEST，或请求另一端代读。外部系统调用使用实际入口的真实原型和参数宽度，不将访问内部对象包装成另一 ABI 的函数调用。
+调用方先沿天堂之门的切入和返回位置确认实际访问模式，再追踪完整地址的传递、来源与有效期。本端高地址读取在 x64 模式中直接消费同一进程映射，保留所属 HOST/GUEST 的调用关系；其机制见[天堂之门的影响与调用责任](../../windows/wow64.md#天堂之门的影响与调用责任)。外部系统调用使用实际入口的真实原型和参数宽度，不将访问内部对象包装成另一 ABI 的函数调用。
 
 | 实际消费者 | 数据来源与动作 | 边界 |
 |---|---|---|

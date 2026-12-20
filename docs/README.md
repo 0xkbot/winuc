@@ -40,6 +40,20 @@ Python 使用契约归 [python.md](python.md)，不另立后端依赖层。
 
 维护边界以[唯一环境切换契约](modules/L2-runtime/execute.md#唯一环境切换契约)为准：每个真实线程只有一个 Uc，唯一槽在同一全局线程记录中，HOST 后端 TLS 持有记录定位与配对环境；记录期限覆盖配对，Uc 关闭保留线程环境及固定样本寻址表。系统 TLS 交 Windows 维护；固定样本表的结构、寻址和回收归 [thread](modules/L2-runtime/thread.md#静态-tls-寻址视图)，非 TLS 环境交接归 [context](modules/L2-runtime/context/context.md#配对环境建立与回收)。沿函数流程从[架构函数总图](architecture.md#函数控制流交接图)进入各模块图；图描述设计接口、所属环境内的普通调用和真实完成边界。
 
+### 执行机制阅读路径
+
+位数、API、HOST/GUEST 和数据布局沿不同机制起作用。先从架构中的[执行要素及其消费者](architecture.md#执行要素及其消费者)和[一次 API 往返](architecture.md#wow64-样本-api-调用的实际往返)建立执行关系，再进入所属模块；下面的“返回”和“模式变化”均按真实控制流解释。
+
+| 要理解的关系 | 连续阅读 |
+|---|---|
+| HOST/GUEST、真实 CPU 与 Uc 逻辑 CPU | [架构基础](architecture.md#线程上下文基础) → [执行边界](modules/L2-runtime/execute.md#唯一环境切换契约) → [现场交接](modules/L2-runtime/context/context.md#线程上下文切换) |
+| 天堂之门与 WoW64 原 x86 服务 | [模式影响](windows/wow64.md#天堂之门的影响与调用责任) → [系统服务往返](windows/wow64.md#一次-x86-系统服务的完整往返) → [内部与外部调用边界](modules/L2-runtime/context/context.md#统一内部接口与外部调用边界) |
+| 实际地址、handler ABI 与静态登记 | [API 绑定](modules/L2-runtime/api/api.md#注册与填表) → [静态登记](modules/L2-runtime/handler/api_exports.md#静态登记宏) → [PE32 承载](modules/L2-runtime/context/context_carrier.md#pe32-内的原生代码承载) |
+| NT 函数指针调用与直接系统调用 | [两类登记与服务号索引](modules/L2-runtime/api/api.md#系统调用索引与登记) → [实际 ntdll 编号解析](modules/L2-runtime/api/syscall.md#服务号解析接口) → [门准备与覆盖范围](modules/L2-runtime/api/syscall.md#运行期编号来源与覆盖范围) |
+| 暂停恢复时的真实线程上下文与 Uc 逻辑 CPU | [线程身份](modules/L2-runtime/thread.md#线程身份索引) → [线程 handler](modules/L2-runtime/handler/thread.md#线程职责) → [系统现场](modules/L2-runtime/context/context.md#context-访问) |
+| 原参数、TLS 匹配数据与返回日志 | [调用记录](modules/L2-runtime/api/call.md#待返回记录与范围) → [返回打印](modules/L2-runtime/api/call.md#返回时统一打印) → [系统调用门](modules/L2-runtime/api/syscall.md#原生门代码与返回出口) |
+| callback、异常和实际续行 | [真实调用](modules/L2-runtime/execute.md#真实调用返回与异常) → [NX 交接](modules/L2-runtime/context/context.md#nx-交接) → [异常投递与通知](modules/L2-runtime/exception.md#函数控制流交接图) |
+
 ## handler 契约
 
 共同边界在[handler 整体](modules/L2-runtime/handler/handler.md)，完整契约按策略主题组织，单篇直接放在同层目录中，多篇才保留主题目录。handler 按真实原型在 Windows 调用帧中完成既定干预、日志及自有资源收尾。具体导出登记由[内置导出登记](modules/L2-runtime/handler/api_exports.md#内置登记)集中列出，公共调用时序由[调用与返回记录](modules/L2-runtime/api/call.md#同原型-hook-完成一次调用)定义。
@@ -47,7 +61,7 @@ Python 使用契约归 [python.md](python.md)，不另立后端依赖层。
 | 主题 | 范围 |
 |---|---|
 | [内存 API 与写入归档](modules/L2-runtime/handler/memory_hook.md#内存-api-与写入归档) | 分配释放、保护查询、映射与跨进程源数据归档 |
-| [线程控制](modules/L2-runtime/handler/thread.md#线程控制) | Windows 线程创建与 Suspend/Resume、Get/SetThreadContext |
+| [线程控制](modules/L2-runtime/handler/thread.md#线程控制) | Windows 线程创建、Suspend/Resume 的 HOST 现场保存恢复（含硬件调试组）、Get/SetThreadContext |
 | [进程与反调试](modules/L2-runtime/handler/process.md#进程与反调试) | 主模块身份、进程查询、反调试和退出 |
 | [时间](modules/L2-runtime/handler/time.md#时间视图与纯延时) | 纯延时、时间查询、CRT 时间与共享页 |
 | [硬件画像](modules/L2-runtime/handler/hardware/hardware.md#硬件画像与处理器) | 固定字段、处理器拓扑、CPUID、API 输出及专项方法登记 |

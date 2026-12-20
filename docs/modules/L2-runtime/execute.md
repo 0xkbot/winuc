@@ -6,7 +6,7 @@ execute 是公开执行入口与宿主续行的权威处。`uc_emu_start` 经原
 
 当前真实线程已持有唯一 Uc（定位见 [thread](thread.md#线程状态与交接接口)）；执行面向 Windows 接管实例，接管实例不支持在 Unicorn 用户 hook 内直接或间接再次调用 `emu_start` 或 `run`（见[架构执行边界](../../architecture.md#执行边界)与[执行入口与宿主续行](#执行入口与宿主续行)）。HOST/GUEST 两套线程上下文的基础见[线程上下文基础](../../architecture.md#线程上下文基础)，两者的切换归 [context](context/context.md#线程上下文切换)。
 
-相关实现文档：[context](context/context.md)、[thread](thread.md)、[exception](exception.md)、[系统调用](api/syscall.md#系统调用门与静态服务槽位)、[cache](memory/cache.md)。
+相关实现文档：[context](context/context.md)、[thread](thread.md)、[exception](exception.md)、[系统调用](api/syscall.md#系统调用门与服务号索引)、[cache](memory/cache.md)。
 
 ## 类型与接口
 
@@ -37,7 +37,7 @@ void runtime_exit_request(uc_engine * __ptr64 uc);
 /* 所属线程 HOST；调用方已保证 Windows/其它线程不再使用该实例资源。
  * 同步释放本实例拥有的资源，不执行 guest 或取消 Windows 调用；具体关闭顺序见实例关闭。
  * 返回实际uc_err，非OK保留实例；成功后原UC销毁调用方结束uc的生命周期。
- * 直接调用各资源所属实现回收：撤线程/缓存登记，释放pending、脚本reservation
+ * 直接调用各资源所属实现回收：撤线程/缓存登记，逐条释放 pending 的自有名称/实参存储，再释放 pending 数组、脚本 reservation
  * 和本实例取得的样本栈。首次NX的HOST栈归thread TLS，不并入Uc栈所有权。
  * 线程日志、配对环境和静态TLS视图继续按线程期限存活；进程期映像事实不随Uc关闭清除。 */
 uc_err runtime_close(uc_engine * __ptr64 uc);
@@ -134,12 +134,12 @@ CPU 传输类型 `struct runtime_cpu_segment`、`struct runtime_cpu_state` 定�
 
 | 边界 | 执行内容 | 交接规则 |
 |---|---|---|
-| HOST | Unicorn 与 Python hooks 的实际执行 | 切出前捕获本次 HOST 续行 |
-| GUEST | Windows API、handler、实际辅助指令、异常处理 | 受管取指经 NX 交回 HOST；普通返回使用同一环境切换 |
-| 同一端内部 | 初始化、日志、访存及 handler 普通调用 | 使用当前代码 ABI 和统一内部数据；不为普通内部调用增加位数转换或跨端服务 |
-| 跨 HOST/GUEST | 来源环境保存、目标环境安装、现场恢复 | 只经 `context_transfer`，安装目标模式、PC/SP、独立栈和线程环境后继续，不要求两端 ABI 相同 |
+| HOST | Unicorn、Python hooks、后端自身系统调用和本端支持代码 | 切出前捕获本次 HOST 续行 |
+| GUEST | 样本 Windows API、handler、实际辅助指令及其异常处理 | 受管取指经 NX 交回 HOST；普通返回使用同一环境切换 |
+| 同一端内部 | 初始化、日志、访存及 handler 普通调用 | 函数按本处实际 ABI 使用统一内部数据；天堂之门改变执行模式，相关调用帧承担寄存器、栈及返回责任，所属端保持不变 |
+| 当前线程跨 HOST/GUEST | 来源环境保存、目标环境安装、现场恢复 | 经 `context_transfer` 安装目标模式、PC/SP、独立栈和线程环境，到达续行后按实际目标 ABI 继续普通调用 |
 
-x64 GUEST 返回 x86 HOST 时直接安装 HOST 原 x86 续行和独立环境，不先在 GUEST 内切回 x86；WoW64 的 HOST 按原 x86 调用链继续执行，GUEST 的模式变化不替换 HOST 系统入口或既有 API 绑定。进入 handler 使用 api 按实际目标地址关联的同 ABI 版本；runtime 不以通用函数包切换位数、调用 handler 再自动切回，也不建立临时 HOST64 续行。目标现场及环境安装完成、到达目标续行即完成上下文切换，其后的函数调用和返回属于目标真实调用帧，不形成自动回切协议（[切换完成边界](context/context.md#切换完成边界)）。
+WoW64 x64 GUEST 交回时，仍存活的 HOST 原 x86 调用帧就是续行消费者；直接安装其现场和独立环境即可沿原调用继续，不需要先在 GUEST 内切回 x86。HOST 本端的天堂之门执行和原 x86 API 的 WoW64 转换沿各自调用、返回关系完成，因此保留原 x86 续行不表示 HOST 的全部执行都限定在 x86 模式。机制与保存范围见[线程上下文切换](context/context.md#线程上下文切换)。进入 handler 使用 api 按实际目标地址关联的同 ABI 版本，既有绑定保留。目标现场及环境安装完成、到达目标续行即完成上下文切换，其后的函数调用和返回属于目标真实调用帧（[切换完成边界](context/context.md#切换完成边界)）。
 
 execute 一侧的边界：[执行入口与宿主续行](#执行入口与宿主续行)定义谁可以进入执行、宿主续行由哪个真实调用帧持有；[公开执行与返回](#公开执行与返回)定义正常返回、异常与停止条件的结果通道；[停止与继续](#停止与继续)定义停止后保留的现场及再次执行入口；[实例状态](#实例状态)与[实例关闭](#实例关闭)定义 Uc 自有资源的期限。现场采集、系统布局转换、续行槽存储、线程环境字段、NX 与辅助访问归 context。
 
@@ -151,7 +151,7 @@ execute 一侧的边界：[执行入口与宿主续行](#执行入口与宿主�
 | hook 内 emu_stop | 只是停止请求，不产生重入入口；不增加预检、拒绝码或外层执行保存恢复 |
 | Windows 真实 callback | Windows 调用受管代码时，经同一上下文切换恢复 HOST 并使用同一 Uc 仿真；回调离开受管代码后恢复 GUEST，继续原 Windows 调用帧 |
 | 原生交接 | 沿同一循环继续，不重新初始化执行限制 |
-| 调度 | 只控制当前 Uc；其它线程交 Windows，样本/脚本负责同步，显式 Suspend/Resume 保持原行为 |
+| 调度 | 只控制当前 Uc；其它线程交 Windows，样本/脚本负责同步；Suspend 原调用成功后将 HOST CONTEXT 保存到身份记录，再安装目标 GUEST 上下文；Resume 从记录恢复 HOST（含硬件调试组）及既有环境，再调用原入口，见 [线程职责](handler/thread.md#线程职责) |
 
 上层已准备的普通函数调用与 `uc_emu_start` 共用该执行核心；begin/until/count/timeout、hook 异常及 uc_err 沿原 UC 契约。
 
@@ -278,7 +278,7 @@ runtime_exit_input_t win_exit;
 
 | 动作 | Uc 与自有资源 | 线程及 Windows 状态 |
 |---|---|---|
-| runtime_close 成功 | 清除记录 Uc 槽及缓存登记，释放自有实例栈、pending 和脚本内存 | 配对记录、身份句柄、线程日志和固定样本表保留；系统 TLS 原表及模块块仍由 Windows 维护 |
+| runtime_close 成功 | 清除记录 Uc 槽及缓存登记，释放自有实例栈、pending 记录的自有名称/实参存储及数组、脚本内存 | 配对记录、身份句柄、线程日志和固定样本表保留；系统 TLS 原表及模块块仍由 Windows 维护 |
 | uc.close 失败 | 返回实际 uc_err；Python 抛 UcError | 不报告关闭成功 |
 | Python close 成功 | 返回 None，对象随后不可执行 | 不运行 finally、不修复样本、不回滚对象或真实内存 |
 | 自动资源释放 | 只处理自有资源 | 不执行样本或取消 Windows 操作 |
@@ -288,7 +288,7 @@ runtime_exit_input_t win_exit;
 flowchart TD
     CLOSE["runtime_close：所属线程 HOST"] --> INDEX["runtime_thread_unregister<br/>清空唯一 Uc 槽，保留配对记录与身份句柄"]
     INDEX --> CACHE["runtime_cache_detach<br/>摘除缓存登记，撤销事件引用"]
-    CACHE --> CALLS["直接释放 runtime_host_tls_t.call / syscall 的 pending<br/>清零 TLS 内联日志状态"]
+    CACHE --> CALLS["释放 call 名称副本及 call / syscall 自有实参存储<br/>释放 pending 数组，清零 TLS 内联日志状态"]
     CALLS --> MEMORY["memory_script_close(uc)<br/>按 Uc 身份释放自有 reservation"]
     MEMORY --> OWN["runtime 释放该 Uc 实际取得的栈等资源<br/>清除唯一 Uc 引用及登记"]
     OWN --> THREAD["线程日志、配对环境、静态 TLS 视图<br/>继续按各自线程期限存活"]
