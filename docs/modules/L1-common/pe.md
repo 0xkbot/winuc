@@ -6,7 +6,7 @@
 
 pe 是 L1 common 的单文件能力，从已映射的 PE32 / PE32+ 映像查询指定直接导出，供系统入口取得、原生代码承载及 runtime 的 API 索引使用。它通过 `common.h` 直接提供，不建立独立 PE 层，不持有模块表、绑定、handler 或日志状态，也不调用 Windows loader 或 GetProcAddress。
 
-调用发生在启动或模块登记路径，目标模块内容由 Windows 保留在真实地址空间；调用不持项目锁，也不在 VEH 中执行。映像内容直接通过完整 64 位指针和 memcpy 读取，初始化和运行期使用同一方式。
+调用发生在启动或模块登记路径，目标模块内容由 Windows 保留在真实地址空间；调用不持项目锁，也不在 VEH 中执行。映像内容直接通过本处原生指针和 memcpy 读取，初始化和运行期使用同一方式。
 
 ## 类型与接口
 
@@ -19,7 +19,7 @@ pe 是 L1 common 的单文件能力，从已映射的 PE32 / PE32+ 映像查询�
  * base/name/out 只借用本次调用；true 才填写直接导出地址。
  * 未找到、零 RVA 或 forwarder 返回 false，不消费 out。
  * 不分配、不调用 loader；实际读取异常沿 Windows 原帧，不变成复制致命失败。 */
-bool pe_export_lookup(gaddr_t base, const char * __ptr64 name, gaddr_t * __ptr64 out);
+bool pe_export_lookup(gaddr_t base, const char * name, gaddr_t * out);
 ```
 
 ## 执行流程
@@ -39,7 +39,7 @@ flowchart TD
 
 导出解析只读取已映射映像，以完整 gaddr_t 访问 PE32 / PE32+ 的导出名称、序号和地址表，不调用 GetProcAddress 或其它 loader 入口。零 RVA 没有入口，RVA 落在导出目录中的项是 forwarder，两者均按接口返回 false。依据见 [PE 导出地址表](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#export-address-table)。API 索引调用方决定如何登记查询到的直接入口。
 
-PE32 / PE32+ 的目录字段按映像格式解释，字段进入内部后统一使用 64 位结构与地址。实际字节读取使用完整 64 位指针和 memcpy，导出名称比较同样使用完整 64 位指针和 strcmp。WoW64 下读取高地址映像时，实际访问已处于天堂之门切入的 x64 模式；同一进程的映像与原调用帧继续存在，因此初始化与运行期可以使用同一读取方式。映像格式与调用原型分别决定字段布局和传参方式，不决定 CPU 的寻址能力，见 [core 访存与参数](core.md#访存与参数)。
+PE32 / PE32+ 的目录字段按映像格式解释，目录按实际 PE 格式解释，模块基址用 gaddr_t 保留数值，普通输出和名称指针使用本处原生宽度。实际字节读取使用本处原生指针和 memcpy，导出名称比较同样使用本处原生指针和 strcmp。WoW64 下读取高地址映像时，实际访问已处于天堂之门切入的 x64 模式；同一进程的映像与原调用帧继续存在，因此初始化与运行期可以使用同一读取方式。映像格式与调用原型分别决定字段布局和传参方式，不决定 CPU 的寻址能力，见 [core 访存与参数](core.md#访存与参数)。
 
 ## 状态、所有权与期限
 

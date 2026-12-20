@@ -19,7 +19,6 @@ handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、
 ```c
 /* system.c：真实同原型 handler，在 GUEST 中调用，无项目锁、非 VEH。
  * 原函数取自所属普通调用静态定义项 function 指向的导出函数项 target；定义项的 function 由 api 在模块装载匹配时回填、卸载时清除。
- * 同址导出及转发别名共用同一导出函数项的目标、handler 和签名；不同地址不因同名合并。
  * Windows 负责等待、异常和真实对象生命周期；syscall 入口仅解码门参数后调用同一 handler。 */
 static VOID WINAPI hook_kernel32_get_system_info(LPSYSTEM_INFO info);
 static VOID WINAPI hook_kernel32_get_native_system_info(LPSYSTEM_INFO info);
@@ -64,10 +63,9 @@ NTSTATUS SYSCALL_HANDLER(system_syscall_nt_query_system_information_ex) UC_ABI(s
 
 ```c
 /* guest 前由初始化线程在 HOST 调用一次，无项目锁、非 VEH。
- * native_ntdll 借用 loader 初始化局部值，只用于解析本次实际查询入口，不保存模块基址副本。
  * 读取真实地址空间边界和架构事实，唯一写 system_platform，之后进程期只读。
  * 仅保存查询实际消费的元数据，不取得模块或地址空间所有权；实际系统查询失败沿 common。 */
-void system_init(gaddr_t native_ntdll);
+void system_init(void);
 ```
 
 ### 系统地址空间元数据
@@ -76,12 +74,11 @@ void system_init(gaddr_t native_ntdll);
 
 ```c
 typedef struct system_platform {
-    /* system_init写入；查询按实际外部ABI选槽。
-     * [0]来自GetSystemInfo的承载视图；WoW64的[1]来自AMD64 Native基本信息查询。 */
-    gaddr_t minimum_address[2], maximum_address[2];
+    /* system_init 从 GetSystemInfo 写入承载视图，受监控查询只消费这一组边界。 */
+    gaddr_t minimum_address, maximum_address;
     WORD architecture, native_architecture; /* 分别来自GetSystemInfo、GetNativeSystemInfo。 */
 } system_platform_t;
-/* system_init初始化，普通/AMD64查询共用。 */
+/* system_init 初始化；只有承载 ABI 的 handler 消费。 */
 static system_platform_t system_platform;
 ```
 
@@ -89,7 +86,7 @@ static system_platform_t system_platform;
 
 以下是项目为目标 Windows/Wine Native 查询补充的外部 ABI 声明，供 SystemBasicInformation（0）和 SystemKernelDebuggerInformation（0x23）输出使用。公开 SDK 的 SYSTEM_BASIC_INFORMATION 只暴露保留字段和处理器数量，不能据此读取或写入这里需要的地址边界、页数及粒度；本项目没有引入 WDK 依赖。信息类入口依据 [NtQuerySystemInformation](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation)，适用平台限于[项目平台范围](../../../architecture.md#平台范围)，不声明为跨版本稳定的公开 SDK 类型。
 
-这些记录只表达真实系统输出，按本次外部 ABI 使用 ULONG_PTR / KAFFINITY 及系统对齐，不作为另一套内部状态。system_init 的 AMD64 查询使用对应的完整记录，只把实际 minimum_address / maximum_address 扩展后存入唯一 system_platform，不另建按字段猜测的匿名布局。
+这些记录只表达承载 ABI 的系统输出，按该 ABI 的 ULONG_PTR / KAFFINITY 和对齐解释；内部 system_platform 只保存 GetSystemInfo 取得的一组真实地址边界。原生 x64 后端自然取得其64位边界，WoW64 不再额外查询、保存供 AMD64 handler 使用的地址范围。
 
 ```c
 /* Windows Native外部ABI；信息类0。不是内部元数据。 */
@@ -147,7 +144,7 @@ enum {
 
 ```mermaid
 flowchart TD
-    INIT["HOST：system_init<br/>GetSystemInfo / GetNativeSystemInfo<br/>PE32 另取原生地址空间信息"] -.-> PLATFORM["只读 system_platform"]
+    INIT["HOST：system_init<br/>GetSystemInfo / GetNativeSystemInfo"] -.-> PLATFORM["只读 system_platform"]
     NT["GUEST：hook_ntdll_nt_query_system_information<br/>hook_ntdll_nt_query_system_information_ex"] --> CLASS{"本模块覆盖的信息类？"}
     CLASS -->|否| ORIGINAL["原 Windows 查询 → 返回真实结果"]
     CLASS -->|基本信息 / 调试信息| LOCAL["读取 platform 与 g_hardware_profile<br/>构造本 ABI 局部输出"]
@@ -163,15 +160,15 @@ flowchart TD
 
 初始化地址空间状态不保存宿主硬件画像副本。原生 NT 入口直接执行同一 API handler；syscall 门参数解码后普通调用该 handler，返回格式由本次 ABI 决定。
 
-### 系统的 WoW64 原生入口
+### 查询架构范围
 
-WoW64 native64 查询沿相同画像生成算法，Windows 输出结构按 AMD64 ABI 编译；拓扑算法由两种位数共用的私有实现定义。system_init 同时读取真实 native64 基本系统信息中的地址空间边界，保存在本模块进程期只读元数据；native64 handler 不使用 32 位承载进程的地址上限。
+系统查询 handler 仅按承载 ABI 生成画像输出；WoW64 的 AMD64 查询直接执行原 ntdll，不生成画像、日志或 syscall 干预。独立原生 x64 后端继续使用同源拓扑算法和 AMD64 系统布局。
 
 页面大小与分配粒度借用 common 的 g_page_size 和 g_allocation_granularity，不在本模块复制。
 
 ## 4 状态、所有权与期限
 
-`system_platform_t` 由 `system_init` 唯一写入，之后进程期只读，普通查询与 AMD64 查询共用；它只保存查询实际消费的元数据，不取得模块或地址空间所有权。
+`system_platform_t` 由 `system_init` 唯一写入，之后进程期只读，承载 ABI 的查询共用；它只保存查询实际消费的元数据，不取得模块或地址空间所有权。
 
 本 ABI 输出布局的全部记录只表达真实系统输出，按本次外部 ABI 使用 ULONG_PTR / KAFFINITY 及系统对齐，不作为另一套内部状态；局部 `local` 联合体只属于本次 handler 帧，不保留到后续调用。输入输出缓冲由原调用方持有，本次只借用。基础信息的硬件字段由唯一画像生成，地址边界来自初始化时的真实系统结果。调试器固定事实归[进程反调试策略](process.md#反调试)。
 

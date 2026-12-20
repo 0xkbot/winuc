@@ -4,7 +4,7 @@
 
 runtime 将执行、线程环境、上下文切换、异常、真实内存、region、缓存、API 索引、调用记录及完整 API handler 组织为同一 Uc 的执行链。它依赖 common，向 loader 提供执行与状态访问能力；动态注册的 handler 属于本层，同一 API 的全部干预仍保持一个完整处理过程。模块外公共声明归 `runtime.h`，层内共享声明归 `runtime_int.h`；完整类型和接口在各自实现文档中定义。
 
-执行主线为装载 → 执行 → 访存 → 原生交接 → 回调 → 异常 → 停止继续 → 关闭：loader 完成装载并准备执行输入；execute 运行当前 Uc；memory、region、cache 承担访存与范围发布；api、call、syscall 准备真实调用与调用日志；context 执行唯一的 HOST/GUEST 线程上下文切换；exception 投递故障并通知系统未处理异常；停止后保留现场供继续，关闭由 `runtime_close` 与 loader 承担。主线上的切换只有一个入口 `context_transfer`，HOST 与 GUEST 各自持有独立栈和线程环境（[线程上下文基础](../../architecture.md#线程上下文基础)）。
+执行主线为装载 → 执行 → 访存 → 原生交接 → 回调 → 异常 → 停止继续 → 关闭：loader 完成装载并准备执行输入；execute 运行当前 Uc；memory、region、cache 承担访存与范围发布；api、call、syscall 对承载 ABI 的目标准备 handler 和日志，WoW64 的 AMD64 接口及门直接沿原生路径执行；context 执行唯一的 HOST/GUEST 线程上下文切换；exception 投递故障并通知系统未处理异常；停止后保留现场供继续，关闭由 `runtime_close` 与 loader 承担。主线上的切换只有一个入口 `context_transfer`，HOST 与 GUEST 各自持有独立栈和线程环境（[线程上下文基础](../../architecture.md#线程上下文基础)）。
 
 ## 主线位置与协作图
 
@@ -21,7 +21,7 @@ flowchart TD
     MEMORY --> CACHE["完成点：runtime_cache_invalidate / runtime_cache_flush<br/>→ 所属 HOST runtime_cache_sync"]
     CACHE --> CPU
     CPU -->|进入原生目标| CALL["call_prepare → api_match<br/>查询导出函数项、参数日志与 call 待返回记录"]
-    CPU -->|系统门退出| SYS["syscall_prepare：按槽位选择 handler 或真实系统服务<br/>call_log_syscall：参数日志与 syscall 待返回记录"]
+    CPU -->|系统门退出| SYS["syscall_prepare：承载 ABI 查索引，WoW64 AMD64 直接执行<br/>call_log_syscall：参数日志与 syscall 待返回记录"]
     CALL --> CONTEXT["context_transfer：唯一线程上下文切换<br/>安装目标模式及独立环境"]
     SYS --> CONTEXT
 

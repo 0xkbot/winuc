@@ -14,7 +14,7 @@
 /* out==NULL 只计算所需字节；否则调用方提供已按该长度取得的输出。
  * ex 选择本 ABI 的 Ex/旧记录，旧记录不消费 relation；返回写出/所需字节数。
  * 纯画像生成，无项目锁、无系统等待，不分配或保留输出；普通访存异常交 Windows。 */
-uint64_t hardware_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, BYTE * __ptr64 out);
+uint64_t hardware_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, BYTE * out);
 /* 纯取值：判断是否覆盖 relation、从画像签名解出 family/model、生成本 ABI 亲和掩码。
  * 无锁、分配、等待或错误协议，不读取宿主硬件状态。 */
 bool hardware_relation_known(LOGICAL_PROCESSOR_RELATIONSHIP relation);
@@ -35,7 +35,7 @@ typedef struct topo_record {
     LOGICAL_PROCESSOR_RELATIONSHIP kind;   /* Core / Module / Cache / Package / Die / NumaNode / Group */
     uint64_t mask;                        /* 覆盖的逻辑处理器 */
     BYTE flags, efficiency;                /* Core：LTP_PC_SMT 与效率类；其余为 0 */
-    const hardware_cache_profile_t * __ptr64 cache; /* Cache 记录的规格 */
+    const hardware_cache_profile_t * cache; /* Cache 记录的规格 */
 } topo_record_t;
 ```
 
@@ -46,10 +46,10 @@ typedef struct topo_record {
 /* core_scope 写核心在其归属内的 local 编号；mask 函数按画像逻辑线程编号生成掩码。
  * topo_build 写调用方记录并返回条数，后续选择/编码函数把记录写成本 ABI 系统布局。
  * 所有输入输出仅本次借用，无锁、分配或系统等待；记录不拥有 cache 引用。 */
-static hardware_cache_scope_t core_scope(unsigned c, unsigned * __ptr64 local);
+static hardware_cache_scope_t core_scope(unsigned c, unsigned * local);
 static uint64_t core_mask(unsigned c);
 static uint64_t cores_mask(unsigned c, unsigned count);
-static uint64_t topo_build(bool ex, topo_record_t * __ptr64 out);
+static uint64_t topo_build(bool ex, topo_record_t * out);
 static bool relation_selects(LOGICAL_PROCESSOR_RELATIONSHIP relation, LOGICAL_PROCESSOR_RELATIONSHIP kind);
 static DWORD ex_size(LOGICAL_PROCESSOR_RELATIONSHIP kind);
 /* 依真实输出ABI编码Windows拓扑记录：
@@ -59,8 +59,8 @@ static DWORD ex_size(LOGICAL_PROCESSOR_RELATIONSHIP kind);
  * NumaNode：NodeNumber=0、mask=0xFFFFFF。
  * Group：MaximumGroupCount=ActiveGroupCount=1；GroupInfo[0]的最大/活动处理器数均24、mask=0xFFFFFF。
  * Ex的GroupCount=1，GroupMask.Group=0，保留字节为0。 */
-static void ex_record(const topo_record_t * __ptr64 r, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX * __ptr64 e);
-static void legacy_record(const topo_record_t * __ptr64 r, SYSTEM_LOGICAL_PROCESSOR_INFORMATION * __ptr64 e);
+static void ex_record(const topo_record_t * r, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX * e);
+static void legacy_record(const topo_record_t * r, SYSTEM_LOGICAL_PROCESSOR_INFORMATION * e);
 ```
 
 ## 拓扑记录
@@ -90,4 +90,4 @@ Win32 与 NT 入口的长度协商和长度不足结果见[失败边界](hardwar
 
 ## 两种 ABI 的输出布局
 
-拓扑生成算法的私有定义由 PE32 与 native AMD64 共同编译，读取同一固定宽度只读画像；Windows 结构体和亲和掩码按实际输出架构的 ABI 定义，不在两种位数间直接拷贝拓扑字节。拓扑继续使用既有同源算法并按本次 Windows ABI 生成结构。
+拓扑生成算法分别用于 PE32 x86 与原生 x64 后端，读取各自进程的固定宽度只读画像；PE32 不内嵌该算法的 AMD64 业务版本；Windows 结构体和亲和掩码按实际输出架构的 ABI 定义，不在两种位数间直接拷贝拓扑字节。拓扑继续使用既有同源算法并按本次 Windows ABI 生成结构。

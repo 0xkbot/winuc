@@ -4,7 +4,7 @@ memory 统一定义真实分配和 reservation 归属、NX 与影子执行权限
 
 ## 用途
 
-本模块位于执行主线中仿真访存与内存 API 的交接位置：样本指令的取指、读、写与原子访问在此按真实地址模型消费 Windows 页面语义和 region 影子 X；脚本与样本经内存 API、UC 内存接口取得的真实分配、映射与改权也在此登记归属并发布执行范围。Windows 持有页面提交、读写保护、guard 及文件/section 内容；实际 Windows API 的同原型干预归 [内存 handler](../handler/memory_hook.md)，现场安装和辅助指令归 [context](../context/context.md)。
+本模块位于执行主线中仿真访存与内存 API 的交接位置：样本指令的取指、读、写与原子访问在此按真实地址模型消费 Windows 页面语义和 region 影子 X；脚本经 UC 内存接口及样本经承载 ABI 受监控内存 API 取得的分配、映射与改权，在此登记归属并发布执行范围；WoW64 的 AMD64 API 沿原生流程执行，不经 handler 发布这些范围。Windows 持有页面提交、读写保护、guard 及文件/section 内容；实际 Windows API 的同原型干预归 [内存 handler](../handler/memory_hook.md)，现场安装和辅助指令归 [context](../context/context.md)。
 
 | 目标实现 | 本模块内的职责 |
 |---|---|
@@ -37,27 +37,27 @@ bool memory_track_code(gaddr_t p, uint64_t n);
 
 typedef struct memory_mapping memory_mapping_t;
 /* 本线程、无项目锁、非 VEH；系统查询/撤 X 实际失败沿 common 致命边界。 */
-memory_mapping_t * __ptr64 memory_mapping_prepare(gaddr_t base, uint64_t size);
+memory_mapping_t * memory_mapping_prepare(gaddr_t base, uint64_t size);
 /* 本次构造线程 HOST、无项目锁/非 VEH；借原保护发布 region 并消费整链所有权，之后调用方不再访问 mapping。 */
-void memory_mapping_publish(memory_mapping_t * __ptr64 mapping); /* 消费所有权 */
+void memory_mapping_publish(memory_mapping_t * mapping); /* 消费所有权 */
 /* 本次构造线程 HOST、无项目锁/非 VEH；恢复本次原保护并消费整链，实际恢复失败沿 common，不恢复内容字节。 */
-void memory_mapping_discard(memory_mapping_t * __ptr64 mapping); /* 消费所有权 */
+void memory_mapping_discard(memory_mapping_t * mapping); /* 消费所有权 */
 
 /* 本线程、非 VEH、无后端锁。每段完成后更新 region。 */
 /* owner 仅作归属身份，地址/大小/权限按值输入；实际 Windows 分配失败返回 UC_ERR_MAP，成功范围由 owner 关闭时释放。 */
-uc_err memory_script_map(uc_engine * __ptr64 owner, gaddr_t address,
+uc_err memory_script_map(uc_engine * owner, gaddr_t address,
                          uint64_t size, uint32_t perms);
 /* 首选地址分配，供 loader 原始二进制和 Python 鸭子分配方法使用；本线程、非 VEH、无后端锁。
  * *base 为 0 时由 Windows 选址；非零先请求首选范围，不能取得时再请求 Windows 选址。
  * 成功后输出实际基址；size 为请求字节数，不枚举备用地址。
  * 按 perms 提交并完成 NX/region 登记；取得的 allocation 归 owner，memory_script_close 释放。
  * 最终 Windows 分配失败返回 UC_ERR_MAP；撤 X 等内部失败沿既有致命边界。 */
-uc_err memory_script_allocate(uc_engine * __ptr64 owner, gaddr_t * __ptr64 base,
+uc_err memory_script_allocate(uc_engine * owner, gaddr_t * base,
                               uint64_t size, uint32_t perms);
 /* 本线程 HOST、无项目锁、非 VEH；逐段 MEM_DECOMMIT，成功返回 UC_ERR_OK，失败 UC_ERR_ARG，不转移 reservation。 */
 uc_err memory_script_unmap(gaddr_t address, uint64_t size);
 /* Uc 销毁前 HOST 调用，owner 仅作归属键；取得并释放自有记录及 reservation，实际释放失败沿 common。 */
-void memory_script_close(uc_engine * __ptr64 owner);
+void memory_script_close(uc_engine * owner);
 /* GUEST 的 MEM_RELEASE 已成功；本线程、调用方不持项目锁，且不在 VEH 回调中执行。
  * base/size 借用系统实际释放范围，在当前 GUEST 帧直接摘除脚本归属记录、
  * 移除 region 并发布缓存失效后返回，不拆出独立的“仅撤销归属”公共入口。
@@ -77,19 +77,19 @@ DWORD memory_uc_protection(uint32_t perms);
 
 ```c
 /* 节点及 next 由 memory 的 `reservation_lock` 叶锁保护；Windows 保留状态不复制到节点，节点摘除后锁外释放。
- * 地址、范围、owner 及链指针均为统一 64 位布局，对象按 8 字节对齐。 */
+ * GUEST 地址与范围保留数值宽度，owner 和链使用普通原生指针，按其真实成员确定对齐。 */
 typedef struct script_reservation {
-    _Alignas(8) gaddr_t base;       /* 实际保留基址；map 写，close/release 消费。 */
+    gaddr_t base;       /* 实际保留基址；map 写，close/release 消费。 */
     uint64_t size;                  /* 实际保留范围，不复制页提交或保护状态。 */
-    uc_engine * __ptr64 owner;     /* map/allocate记录取得分配的Uc；close按它定位并释放，记录须在Uc销毁前清理。 */
-    struct script_reservation * __ptr64 next; /* memory 在 `reservation_lock` 内维护的链；close/release 摘除，节点由 memory 锁外释放。 */
+    uc_engine * owner;     /* map/allocate记录取得分配的Uc；close按它定位并释放，记录须在Uc销毁前清理。 */
+    struct script_reservation * next; /* memory 在 `reservation_lock` 内维护的链；close/release 摘除，节点由 memory 锁外释放。 */
 } script_reservation_t;
 /* loader构造帧持有整链：成功publish后释放；失败discard恢复本次原保护再释放。 */
 struct memory_mapping {
-    _Alignas(8) gaddr_t base; /* prepare 记录本次改权区段首址；publish/discard 消费。 */
+    gaddr_t base; /* prepare 记录本次改权区段首址；publish/discard 消费。 */
     uint64_t size; /* 真实系统区段长度，记录只属于本次映像构造。 */
     DWORD protection; /* prepare 读取原保护；publish 提取 X，discard 恢复保护。 */
-    memory_mapping_t * __ptr64 next; /* memory 串联构造记录；loader 持链，publish/discard 消费并释放整链。 */
+    memory_mapping_t * next; /* memory 串联构造记录；loader 持链，publish/discard 消费并释放整链。 */
 };
 ```
 
@@ -103,12 +103,12 @@ struct memory_mapping {
  * 只保护元数据，系统调用、私有堆分配释放及 region 更新均在锁外；不嵌套其它项目锁。 */
 static SRWLOCK reservation_lock;
 /* HOST/GUEST 普通调用；owner 为借用身份，base/size 为实际结果；锁外分配节点、`reservation_lock` 内发布，由 close/release 回收。 */
-static void script_reservation_add(uc_engine * __ptr64 owner, gaddr_t base, uint64_t size);
+static void script_reservation_add(uc_engine * owner, gaddr_t base, uint64_t size);
 /* HOST/GUEST 归属查询；address/end 为本次范围，命中时 next 给出本 owner 已保留段的推进边界，输出不延长记录寿命。 */
-static bool script_reservation_segment(uc_engine * __ptr64 owner, gaddr_t address,
-                                       gaddr_t end, gaddr_t * __ptr64 next);
+static bool script_reservation_segment(uc_engine * owner, gaddr_t address,
+                                       gaddr_t end, gaddr_t * next);
 /* HOST/GUEST、无项目锁；查询 page 至 end 的实际映射区段，返回推进末尾并输出保护，不取得映射引用。 */
-static uint64_t mapped_segment(gaddr_t page, gaddr_t end, DWORD * __ptr64 protection);
+static uint64_t mapped_segment(gaddr_t page, gaddr_t end, DWORD * protection);
 ```
 
 ### 局部常量的匿名枚举

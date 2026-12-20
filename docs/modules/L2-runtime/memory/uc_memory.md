@@ -46,7 +46,7 @@ uint64_t runtime_redirect_read(uint64_t address, unsigned size);
  * 包括显式写入 0；不写真实 TEB，不转移自定义根或其数据的释放责任。
  * PE32 字段按 4 字节消费，保存到内部地址时零扩展；其他环境字段沿原契约。 */
 void runtime_redirect_write(uint64_t address, unsigned size, uint64_t value);
-/* write选择读或写；按Windows当前连续区段以完整64位指针memcpy。
+/* write选择读或写；按Windows当前连续区段以本处原生指针memcpy。
  * uc_mem_*使用prot=0，需要时临时取得R/W权限；只读/COW文件视图用PAGE_WRITECOPY，
  * 可共享写视图保持共享写。uc_vmem_*传单一READ/WRITE/EXEC，X取region.current_x，
  * R/W取Windows；guard/noaccess不可读，权限不足返回对应UC_ERR_*_PROT。
@@ -56,7 +56,7 @@ void runtime_redirect_write(uint64_t address, unsigned size, uint64_t value);
  * 写入及可能部分写入的尝试区段均失效相交TB；归还保护后刷新原生指令缓存。
  * 缓存刷新失败返回UC_ERR_WRITE_UNMAPPED，不回滚已写字节或已发生的TB失效。 */
 uc_err runtime_mem_access(uc_engine *uc, uint64_t address, uint32_t prot,
-    void * __ptr64 bytes, uint64_t size, bool write);
+    void * bytes, uint64_t size, bool write);
 /* 严格按address映射：新范围按系统粒度保留，仅提交请求页；同Uc已有reservation内直接提交。
  * 成功段的current_x/allocation_x取perms中的EXEC，真实X请求成功后撤X并登记region，按完成点发布实际范围失效。
  * Windows分配失败返回UC_ERR_MAP，已完成段保留；我方撤X失败沿内部致命边界。
@@ -93,7 +93,7 @@ Python mem_map_ptr 使用请求perms，mmio_map 使用默认 UC_PROT_ALL。两�
 
 读写、改权恢复和写入失效的完整接口约束见 runtime_mem_access 的声明。
 
-实际复制及访存异常的 UC 错误转换由 runtime_mem_access 所属接口边界负责；内存复制使用完整 64 位指针和 memcpy，实际高地址访问在已进入的 x64 模式中执行，保持调用方归属；读取不建立 HOST/GUEST 代读或参数转换服务，不经 common 通用复制或故障对象中转。权限转换、恢复与失败后缓存处理仍由本接口负责。原生指令缓存和 UC TB 各有实际消费者，在写入完成边界分别处理；系统缓存刷新不能代替 TB 失效，依据见[动态代码与指令缓存](../../../windows/memory.md#动态代码与指令缓存)。
+实际复制及访存异常的 UC 错误转换由 runtime_mem_access 所属接口边界负责；内存复制使用本处原生指针和 memcpy，实际高地址访问在已进入的 x64 模式中执行，保持调用方归属；读取不建立 HOST/GUEST 代读或参数转换服务，不经 common 通用复制或故障对象中转。权限转换、恢复与失败后缓存处理仍由本接口负责。原生指令缓存和 UC TB 各有实际消费者，在写入完成边界分别处理；系统缓存刷新不能代替 TB 失效，依据见[动态代码与指令缓存](../../../windows/memory.md#动态代码与指令缓存)。
 
 ## 真实地址访存模型
 

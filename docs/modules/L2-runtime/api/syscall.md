@@ -4,7 +4,7 @@
 
 ## 系统调用门与服务号索引
 
-本部分从 guest 执行系统调用指令开始，说明后端如何按实际 ABI 和服务号查询函数项、选择 syscall handler 或经原生门入口执行真实门指令，并在回到样本后继续仿真。本页的“门”指样本实际执行的 SYSCALL、SYSENTER 或 INT 2E 指令。只有 Unicorn 实际执行到这些指令且用户 hook 未处理时才进入本部分；普通 Windows API 调用沿其原调用链进入系统服务，不经过本部分。
+本部分从 guest 执行系统调用指令开始，说明原生门执行及承载 ABI 的监控。WoW64 只监控 x86 SYSENTER / INT 2E；AMD64 SYSCALL 保留服务号、寄存器和原参数区直接执行，不查询服务号索引、不选择 handler 或签名、不创建调用日志。原生 x64 后端继续完整监控 AMD64 SYSCALL。只有 Unicorn 实际遇到门指令且用户 hook 未处理时才进入本流程；已原生进入 Windows DLL 后的服务仍沿系统原调用链执行。
 
 系统调用与普通函数调用分开记录：已覆盖服务在进入前把名称、入口实参值和门指令下一条指令的地址保存到本线程 TLS 待返回记录；入口不打印参数，返回现场 PC 匹配后才将保存参数及实际返回值统一打印。未覆盖服务保留原编号和参数直接执行，不建立 syscall 日志记录；所有门调用仍维护实际返回所需的 TLS 匹配队列。系统调用记录、状态与接口归本模块，普通函数调用记录见 [call](call.md#待返回状态与接口)。
 
@@ -16,15 +16,17 @@
 
 ## 系统调用控制流
 
-`api_init` 登记实际加载的 ntdll 时，按导出名匹配本 ABI 的 `API_SYSCALL` 定义，调用本模块的 `syscall_number` 解析真实服务号，再建立 api 所有的服务号索引。Windows 与固定 Wine 共用该流程，各自实际模块提供编号；WoW64 分别读取已加载的 x86、AMD64 ntdll。执行阶段由 Uc 实际 CS 和门种类确定 ABI，以 EAX 调用 `api_match_syscall`，不重新读取模块、猜版本或构造编号。覆盖选择与索引期限见[运行期编号来源与覆盖范围](#运行期编号来源与覆盖范围)。
+`api_init` 只登记承载 ABI 的 ntdll，按导出名关联 API_SYSCALL 定义，由 `syscall_number` 解析真实入口编号，建立单份服务号索引。Windows 与固定 Wine 都读取本进程真实模块。执行时先由当前 CS 和门种类确定实际 ABI；与承载 ABI 相同才以完整 EAX 查询，否则沿未监控原生门继续。WoW64 不读取 AMD64 ntdll 的监控编号，不建立对应索引。
 
 ```mermaid
 flowchart TD
-    MODULE["初始化：实际加载的各 ABI ntdll<br/>导出名匹配 API_SYSCALL 定义"] -.-> INDEX["syscall_number 解析服务入口<br/>api 建立服务号 → api_export_t 索引"]
+    MODULE["初始化：实际加载的承载 ABI ntdll<br/>导出名匹配 API_SYSCALL 定义"] -.-> INDEX["syscall_number 解析服务入口<br/>api 建立服务号 → api_export_t 索引"]
     INSN["Unicorn：SYSCALL / SYSENTER / INT 2Eh<br/>用户 hook 未消费"] --> EXIT["runtime_syscall_exit<br/>或 runtime_cpu_exception 的 INT 2Eh 路由<br/>写入门种类与返回地址（下一条指令）"]
     EXIT --> LOOP["退出内层 → runtime_execute 内部循环<br/>uc_win_x86_state_get"]
     LOOP --> PREP["syscall_prepare<br/>按门 ABI 取得原参数区地址"]
-    PREP --> MATCH["api_match_syscall(实际 ABI, EAX)"]
+    PREP --> ABI{"门 ABI 与承载 ABI 相同？"}
+    ABI -->|否：WoW64 AMD64| UNTRACKED
+    ABI -->|是| MATCH["api_match_syscall(EAX)"]
     INDEX -.-> MATCH
     MATCH --> COVERED{"返回已覆盖函数项？"}
     COVERED -->|否| UNTRACKED["原服务号进入原生门<br/>保留 TLS 门返回匹配，不建立日志记录"]
@@ -55,13 +57,13 @@ flowchart TD
  * 返回 PC 等于 return_pc 时，以保存实参及实际返回值统一打印，再释放记录的实参存储。
  * 分析停止、执行返回及未处理异常通知均保留在途记录；Uc 关闭时回收。 */
 typedef struct syscall_pending {
-    _Alignas(8) const char * __ptr64 name; // API_SYSCALL 静态定义的进程期名称借用；真实返回统一打印，不持有可卸载模块名称
-    const api_signature_t * __ptr64 signature; // 同 ABI 静态定义所引用的进程期签名借用；无签名为 NULL
-    uint8_t * __ptr64 arguments; // call_capture_arguments 取得的入口逻辑实参值；本记录拥有，消费、丢弃或关闭时释放
+    const char * name; // API_SYSCALL 静态定义的进程期名称借用；真实返回统一打印，不持有可卸载模块名称
+    const api_signature_t * signature; // 同 ABI 静态定义所引用的进程期签名借用；无签名为 NULL
+    uint8_t * arguments; // call_capture_arguments 取得的入口逻辑实参值；本记录拥有，消费、丢弃或关闭时释放
     gaddr_t return_pc;      /* 门指令的下一条指令；入口写入，返回选定记录的唯一依据 */
 } syscall_pending_t;
 typedef struct syscall_state {
-    _Alignas(8) syscall_pending_t * __ptr64 pending; // syscall 拥有的私有数组；扩容更新，Uc 关闭直接释放
+    syscall_pending_t * UC_HOST_PTR pending; // syscall 拥有的私有数组；扩容更新，Uc 关闭直接释放
     uint64_t pending_count, pending_capacity; // 入口追加/返回消费维护有效数；扩容维护容量，无跨线程共享
 } syscall_state_t;
 /* syscall 唯一权威槽；
@@ -77,7 +79,7 @@ typedef struct syscall_state {
 | 未匹配 | 没有记录的 `return_pc` 等于返回现场 PC 时记录栈不变，不补打印结果；系统未处理异常通知不清空记录 |
 | 停止 | 分析停止保留在途记录，包括展开期间的停止 |
 
-`syscall_pending` 与 `syscall_state` 的指针、地址和计数固定为 64 位；guest 地址只借用当前进程对象。arguments 的逻辑值布局与所有权遵守 [call 的入口快照](call.md#待返回记录与范围)，由 call_capture_arguments 按原门寄存器和原参数区采集，不保存入口 CPU 或整个参数栈。pending 数组扩容转移记录及其实参存储的所有权，不重新采集或释放仍在途的实参值。返回打印不重读原门寄存器及参数栈，不在入口展开 API 指针目标。日志匹配仍只使用 return_pc；原参数区本身不转移所有权，不作为实际调用参数包发布。
+`syscall_pending` 与 `syscall_state` 的指针使用承载 ABI 宽度，返回 PC、SP 及其它数值保留实际所需宽度；共享 TLS 中的指针字段以 UC_HOST_PTR 保持 PE32 视图；guest 地址只借用当前进程对象。arguments 的逻辑值布局与所有权遵守 [call 的入口快照](call.md#待返回记录与范围)，由 call_capture_arguments 按原门寄存器和原参数区采集，不保存入口 CPU 或整个参数栈。pending 数组扩容转移记录及其实参存储的所有权，不重新采集或释放仍在途的实参值。返回打印不重读原门寄存器及参数栈，不在入口展开 API 指针目标。日志匹配仍只使用 return_pc；原参数区本身不转移所有权，不作为实际调用参数包发布。
 
 ## 服务号解析接口
 
@@ -86,12 +88,12 @@ typedef struct syscall_state {
 ```c
 /* syscall.c 实现，runtime_int.h 声明。
  * 实际 ntdll 登记时由 api 调用；HOST、非 VEH、无项目锁，target 仅本次借用。
- * target 是已按名称选定的本 ABI NT 服务真实入口地址，code64 指该入口 ABI。
+ * target 是已按名称选定的承载 ABI NT 服务真实入口地址。
  * 按实际 Windows / 固定 Wine 入口格式读取完整服务号，不执行入口、不修改映像。
  * 平台格式选择借用既有 g_platform_wine，不保存第二份平台或 Windows 版本状态。
  * 实际内部读取或已覆盖服务的格式解析失败，在发现处沿 common 致命边界处理；
  * 不以导出序号、地址排序、相邻入口或版本常量补造编号。 */
-uint32_t syscall_number(gaddr_t target, bool code64);
+uint32_t syscall_number(gaddr_t target);
 ```
 
 ## 门种类
@@ -106,12 +108,12 @@ typedef enum runtime_syscall_gate {
  * 门退出时 Uc CPU 的 PC 已是门指令的下一条指令，本函数不另存 next_pc。
  * 本函数只写入 uc->win_exit（RUNTIME_EXIT_SYSCALL, gate），不执行 Windows 服务，不阻塞或取得资源；
  * 内层完全退出后，由 runtime_execute 内部循环消费。 */
-void runtime_syscall_exit(uc_engine * __ptr64 uc, runtime_syscall_gate_t gate);
+void runtime_syscall_exit(uc_engine * uc, runtime_syscall_gate_t gate);
 ```
 
 **类型定义位置：** `src/backend/runtime/runtime.h`（`enum runtime_syscall_gate`）。
 
-服务号取完整 EAX。Uc 的实际 CS 确定本次 GUEST 模式，模式与门种类共同确定系统调用参数约定和服务号索引：AMD64 使用 SYSCALL，x86 使用 SYSENTER / INT 2E；各 ABI 的编号由对应实际 ntdll 解析，后端编译位数不参与执行时选表。`g_platform_wine` 仅在入口格式解析等已有平台适配位置消费，查询不再选择两套硬编码平台数组。下表只说明门指令处参数的原始位置，即 handler 与日志读取参数的位置；原 `UC_HOOK_INSN` 及其它中断仍按其既定语义消费。
+服务号取完整 EAX。Uc 的实际 CS 与门种类确定真实参数约定：AMD64 使用 SYSCALL，x86 使用 SYSENTER / INT 2E。监控只消费承载 ABI 的单份服务号索引；WoW64 的 AMD64 门不查询索引，直接执行原号。下表是各原生门实际参数位置，其中 AMD64 的 handler/日志采集只适用于原生 x64 后端。用户 UC_HOOK_INSN 和其它中断仍沿原语义消费。
 
 | 门 | 前四参数 | 原参数区起点 |
 |---|---|---|
@@ -140,7 +142,7 @@ typedef struct runtime_syscall_gate_frame {
 typedef struct runtime_syscall_gate_stack {
     /* common 私有堆中的匹配记录数组；只有 HOST 门准备更新该指针及 capacity。
      * 初态为 NULL；扩容时保留有效记录、释放旧数组；线程 detach 释放最终数组。 */
-    _Alignas(8) runtime_syscall_gate_frame_t * __ptr64 frames;
+    runtime_syscall_gate_frame_t * UC_HOST_PTR frames;
     uint64_t count;    /* HOST 追加、GUEST 返回匹配维护的有效记录数，初态为 0。 */
     uint64_t capacity; /* 当前存储可容纳的记录数，初态为 0；不是执行次数限制。 */
 } runtime_syscall_gate_stack_t;
@@ -179,7 +181,7 @@ syscall handler 按系统调用惯例进入，不是带 C 形参的函数调用�
 /* runtime_int.h。读取原参数区中第 slot 个机器字（从 0 开始）；area 是原参数区的完整地址。
  * 槽宽是本次门 ABI 的机器字，属于外部布局；读出的标量扩展为 64 位内部表示。 */
 #define SYSCALL_STACK_ARG(area, type, slot) \
-    (*(type const * __ptr64)((const BYTE * __ptr64)(area) + (slot) * sizeof(uintptr_t)))
+    (*(type const *)((const BYTE *)(area) + (slot) * sizeof(uintptr_t)))
 /* SYSCALL_HANDLER(name)：声明按系统调用入口惯例进入的 handler。入口即门指令处的寄存器、SP
  * 与原参数区，无 C 形参；实际返回时 RAX/EAX 为 NTSTATUS，控制回到返回地址。
  * SYSCALL_ARG(type, index)：在该 handler 内读取第 index 个参数（从 0 开始）。
@@ -192,22 +194,23 @@ syscall handler 按系统调用惯例进入，不是带 C 形参的函数调用�
 
 各模块的 syscall handler 用 `SYSCALL_ARG` 读取参数后，普通调用同一同原型 handler 主体；需要原函数时由所属模块已有的普通导出关联提供原目标，不从服务号反查地址。无 handler 的服务不增加逐服务入口，也不转调普通 NT 导出。原参数区借用至调用返回或 Windows 展开，其内容不复制进 TLS、实例或全局对象；TLS 队列只持有本次匹配需要的元数据。读取的实际异常沿 Windows 分派与展开，不作预检，不转为后端致命失败。
 
-普通 NT 导出通过 `api_match` 按函数地址取得普通函数项的 `hook`；直接系统调用通过 `api_match_syscall` 按实际 ABI 和服务号取得系统调用项的 `hook`。两类项共用 `api_export_t` 布局，分别指向普通同原型入口和已有 `SYSCALL_HANDLER` 参数入口，再进入同一 handler 主体。系统调用项的 `target` 是服务号；原函数调用继续从普通静态定义的 `function->target` 取得真实地址。
+承载 ABI 的普通 NT 导出通过 `api_match` 按地址取得 hook；同 ABI 直接系统调用通过 `api_match_syscall` 按完整服务号取得门 handler。两类项共用 `api_export_t`，分别进入普通同原型入口或门参数入口，再调用同一主体。系统调用项的 target 为服务号，原函数地址仍从普通静态定义取得。WoW64 的 AMD64 调用和门不进入上述监控查询。
 
 ## 门准备接口
 
 ```c
 /* 内层 CPU 已经停止，由本线程在 HOST 中调用；调用方不持项目锁，不能位于 VEH 中。
- * context 是本次交接 CPU，gate 来自本次门指令退出。arguments 返回原参数区的完整地址，供日志取值。
- * 按实际 ABI 与完整 EAX 调用 api_match_syscall，返回系统调用函数项借用；未覆盖返回 NULL。
+ * context 是本次交接 CPU，gate 来自本次门指令退出；返回已覆盖项时 arguments 交付原参数区完整地址供日志取值。
+ * 门 ABI 与承载 ABI 相同才按完整 EAX 调用 api_match_syscall；未覆盖返回 NULL。
+ * WoW64 AMD64 门不查询、不采集参数或建立日志，直接返回 NULL 并准备真实原生门；调用方不消费 arguments。
  * 返回项的 hook 非零时把 context 的 PC 设为 hook；未覆盖或 hook 为 0 时设为本 ABI 该门的原生门入口
  * （见原生门代码与返回出口）。两种情况都按 context 的 SP 与 PC（门指令下一条）压入
  * runtime_host_tls_t.syscall_gates 一条记录，存储不足时在此 HOST 帧扩容，不设固定记录数量上限。
  * 其余寄存器、SP 与原参数区保持原样；不写 guest 栈、不生成代码，不经过普通地址查询 api_match，
  * 不在执行路径读取导出或解析服务号。context/arguments 只借用到返回；返回项不转移所有权。
  * 未覆盖仅省略日志，仍完成实际门执行和返回所需的上述准备。 */
-const api_export_t * __ptr64 syscall_prepare(runtime_cpu_state_t * __ptr64 context,
-    runtime_syscall_gate_t gate, gaddr_t * __ptr64 arguments);
+const api_export_t * syscall_prepare(runtime_cpu_state_t * context,
+    runtime_syscall_gate_t gate, gaddr_t * arguments);
 ```
 
 ```c
@@ -219,14 +222,15 @@ const api_export_t * __ptr64 syscall_prepare(runtime_cpu_state_t * __ptr64 conte
  * 入口不打印；void 返回同样记录，无签名只保存已识别名称与返回边界，不猜参数。
  * continuation 是门指令下一条指令；name/signature 为静态定义的进程期借用，不取得原参数区所有权。
  * 采集取得的私有参数存储由记录接手，实际分配失败沿 common 资源边界。 */
-void call_log_syscall(syscall_state_t * __ptr64 state, const runtime_cpu_state_t * __ptr64 context,
-                      const char * __ptr64 name, const api_signature_t * __ptr64 signature,
+void call_log_syscall(syscall_state_t * state, const runtime_cpu_state_t * context,
+                      const char * name, const api_signature_t * signature,
                       gaddr_t arguments, gaddr_t continuation);
 /* 本线程 HOST、非 VEH、无项目锁；只读返回现场的 PC 与返回值。
- * runtime 传入 &runtime_host_tls_block.syscall；按返回现场 PC 匹配 syscall 记录栈，不读取 Uc。
+ * runtime 传入 &runtime_host_tls_block.syscall；仅承载 ABI 返回按 PC 匹配日志记录栈，不读取 Uc。
+ * WoW64 AMD64 返回不匹配、不消费已有 x86 日志记录；原生门的实际返回匹配仍归 syscall_gates。
  * 匹配后通过 call_log_complete 统一打印保存实参及实际返回值，再释放实参存储；void 同样消费。
  * returned 仅本次借用，来自已有 runtime CPU；日志 IO 可阻塞，不捕获内部地址错误并伪装为日志结果。 */
-void syscall_return(syscall_state_t * __ptr64 state, const runtime_cpu_state_t * __ptr64 returned);
+void syscall_return(syscall_state_t * state, const runtime_cpu_state_t * returned);
 ```
 
 `syscall_prepare` 返回已覆盖项时，runtime 将该项的 `name` / `signature`、原参数区地址和返回地址交给 `call_log_syscall`，保存入口实参值和返回匹配信息。已覆盖且 `hook == 0` 的服务同样记录日志，以原服务号进入原生门；返回 NULL 时直接进入原生门，不调用 `call_log_syscall`。win32u / win32k 也沿后者执行。所有分支均经既有 context 交接进入 GUEST，并保留门返回所需的 TLS 匹配记录；索引不作为系统服务白名单，不自行拒绝调用。本模块只认实际系统调用指令，不把普通间接 CALL 当作系统调用。
@@ -235,7 +239,7 @@ void syscall_return(syscall_state_t * __ptr64 state, const runtime_cpu_state_t *
 
 系统调用号由实际运行进程提供。初始化先沿已有模块登记建立普通导出函数项，再对选定的系统调用定义按导出名关联真实服务入口，使用 `syscall_number` 取得编号。`api` 按实际 ABI 以该编号填入 `api_export_t.target`，`hook` 填已有 syscall 参数入口，`signature` 引用同 ABI 的生成签名；普通函数项仍保存真实函数地址和同原型 handler。
 
-Windows 10+ 使用实际加载的 Windows ntdll；固定 Wine 使用项目补丁后的实际 ntdll。WoW64 的 x86 与 AMD64 模块分别登记和解析，不能拿原生 x86 内核服务表替代 SysWOW64 模块，也不从 x64 编号推导 x86 编号。Windows / Wine 及其各 ABI 的入口格式在实际解析处解释；执行查询只按实际 ABI 和原 EAX 取项，不按 Windows 大版本选表。
+Windows 10+ 使用实际加载的 Windows ntdll；固定 Wine 使用项目补丁后的实际 ntdll。监控只解析承载 ABI 的模块：WoW64 使用 SysWOW64 的 x86 ntdll，不解析或推算 AMD64 监控编号；原生 x64 后端使用其 AMD64 ntdll。Windows / Wine 的入口格式在解析处解释，同 ABI 执行查询只消费完整 EAX。WoW64 的 AMD64 门不查询索引，原号直接执行。
 
 编号解析消费真实服务入口向调度路径提供的 EAX 值，名称匹配和编号读取在同一次登记内完成，不执行该入口。固定 Wine 的格式依据项目附带源码及实际模块，入口模板见 [Wine 的 __ASM_SYSCALL_FUNC](../../../../src/third_party/wine/include/wine/asm.h)；编号仍从本次加载模块读取，不把模板中的编号实例移入后端常量表。
 

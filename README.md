@@ -184,7 +184,7 @@ uc.emu_start(uc.reg_read(UC_X86_REG_RIP), until_va)
 
 ## 运行日志
 
-首次初始化时，后端在进程工作目录下建立 `trace`，每线程写入 `<pid>-<tid>.log`，后端自身失败写入 `runtime-fault.log`。API 调用名称、参数、结果和干预行为日志始终开启。
+首次初始化时，后端在进程工作目录下建立 `trace`，每线程写入 `<pid>-<tid>.log`，后端自身失败写入 `runtime-fault.log`。承载 ABI 的 API 调用名称、参数、结果和干预行为日志始终开启。WoW64 仅监控 x86 接口；天堂之门进入 x64 后的接口和系统调用保留原生执行，不记录 API 日志或干预。
 
 日志格式、保存方式和跨进程写入归档见 [阅读日志](docs/guide.md#日志与跨进程写入归档)。
 

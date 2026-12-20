@@ -19,7 +19,6 @@ handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、
 ```c
 /* device.c：真实同原型 handler，在 GUEST 中调用，无项目锁、非 VEH。
  * 原函数取自所属普通调用静态定义项 function 指向的导出函数项 target；定义项的 function 由 api 在模块装载匹配时回填、卸载时清除。
- * 同址导出及转发别名共用同一导出函数项的目标、handler 和签名；不同地址不因同名合并。
  * Windows 负责等待、异常和真实对象生命周期；syscall 入口仅解码门参数后调用同一 handler。 */
 static BOOL WINAPI hook_setupapi_setup_di_get_device_registry_property_w(HDEVINFO devices,
     PSP_DEVINFO_DATA device, DWORD property, PDWORD type, PBYTE output, DWORD length, PDWORD returned);
@@ -84,9 +83,9 @@ flowchart TD
 
 PE32 原生入口只将本次参数转入同一个 NT API handler，不创建另一套 IO 状态。
 
-### 设备的 WoW64 原生入口
+### 设备的原生 x64 后端入口
 
-WoW64 native64 NtDeviceIoControlFile 在原 AMD64 帧直接调用同源编译的硬件生成器，写实际输出和原生 IO_STATUS_BLOCK，并在同一帧完成干预日志。表外请求按准确原型和原参数调用 Windows，不借用 C32 生成包或执行辅助跨位调用。
+原生 x64 后端的 NtDeviceIoControlFile 在原 AMD64 帧直接调用同源编译的硬件生成器，写实际输出和原生 IO_STATUS_BLOCK，并在同一帧完成干预日志。表外请求按准确原型和原参数调用 Windows，不借用 C32 生成包或执行辅助跨位调用。
 
 硬件生成器的原型、输入输出借用期和部分交付规则统一见[设备 IO 单次分派](hardware/hardware.md#设备-io-单次分派)。
 

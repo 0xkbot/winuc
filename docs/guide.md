@@ -10,7 +10,7 @@
 
 执行控制只作用于当前 `Uc`：`emu_stop`、执行限制或 `run` 返回不自动挂起其它真实线程，继续执行也不更改它们的状态。其它线程按 Windows 调度，样本及分析脚本负责共享数据和 Windows 对象的同步；显式 SuspendThread/ResumeThread 的挂起计数和实际结果仍按原 API 执行，目标 HOST CONTEXT 由 [thread handler](modules/L2-runtime/handler/thread.md#线程职责) 在暂停后保存到身份记录、恢复前还原，交接覆盖硬件调试组。Get/SetContext 的调用时机、同步及使用由样本负责，包括目标正在执行原生 Windows 调用的情况。
 
-Unicorn 固定为 **2.1.4**。构建得到的后端是 Windows DLL，在 Windows 或 Wine 中，由与它同位数的 Windows Python 加载。后端内部统一使用 64 位结构和指针；PE32/PE64 的部署选择不产生两套内部数据模型，外部系统调用与回调在实际调用位置采用对应 ABI。
+Unicorn 固定为 **2.1.4**。构建得到的后端是 Windows DLL，在 Windows 或 Wine 中，由与它同位数的 Windows Python 加载。后端普通结构和指针使用承载 ABI 的原生布局，PE32 为32位指针，原生 x64 为64位；GUEST 地址及 CPU 寄存器数值独立保留真实宽度，外部系统调用与回调在实际调用位置采用对应 ABI。
 
 | 目标 | Python 宿主 | 后端产物 | 初始化模式 |
 |---|---|---|---|
@@ -127,11 +127,11 @@ C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`
 | 链接 | `/INCREMENTAL:NO` | 禁用增量链接，汇编导出的陷阱桩与探测指令标号必须指向真实指令，不能由 ILT 跳板替代 |
 
 
-普通内部复制统一使用完整 64 位指针和 `memcpy`，初始化与运行期相同，不捕获内部取址错误或为它保留专用编译选项。公开脚本内存与真实 Windows CONTEXT 参数只在各自既定接口边界处理实际异常；不将这些边界扩展为普通读取的观察或恢复协议。
+普通内部复制统一使用本处原生指针和 `memcpy`，初始化与运行期相同，不捕获内部取址错误或为它保留专用编译选项。公开脚本内存与真实 Windows CONTEXT 参数只在各自既定接口边界处理实际异常；不将这些边界扩展为普通读取的观察或恢复协议。
 
 与外部 CONTEXT 参数实际异常有关的编译约束只作用于对应参数访问，不关闭整个后端的优化。访存结果的处理边界见 [common](modules/L1-common/core.md#访存与参数)。选项定义见 [Clang 内建函数选项](https://clang.llvm.org/docs/ClangCommandLineReference.html#cmdoption-clang-fno-builtin)、[MSVC 增量链接](https://learn.microsoft.com/en-us/cpp/build/reference/incremental-link-incrementally?view=msvc-170)与 [SafeSEH](https://learn.microsoft.com/en-us/cpp/build/reference/safeseh-image-has-safe-exception-handlers?view=msvc-170)。
 
-后端目标源码统一归 `src/backend/common/`、`src/backend/runtime/` 和 `src/backend/loader/`；动态 API handler 是 runtime 的内部能力，与执行、内存和异常使用同一内部数据模型。构建 PE32 时，根目录的自定义命令先编译内嵌的 AMD64 源文件，再用 `scripts/pack-native-object.ps1` 将每个 `.amd64.obj` 打包成 `.native.obj`。`ucwin_native64` 汇集这些外部对象，两个 Unicorn 目标将它们纳入构建。
+后端目标源码统一归 `src/backend/common/`、`src/backend/runtime/` 和 `src/backend/loader/`。每个目标只生成承载 ABI 的 handler 和签名：PE32 仅生成 `sigdb_x86.c`，原生 x64 仅生成 `sigdb_x64.c`。PE32 的内嵌 AMD64 对象只含现场交接、异常/NX、访存和原生门所需支持，不包含 API handler、画像、时间、归档或参数日志业务。CMake 用 `scripts/pack-native-object.ps1` 将这些 `.amd64.obj` 转为 `.native.obj`，由 `ucwin_native64` 汇集后交给两个 Unicorn 目标。WoW64 样本经天堂之门调用 x64 接口时保留原生执行和返回，只监控其 x86 API 及系统调用；原生 x64 后端监控保持完整。
 
 ## Windows 安装
 

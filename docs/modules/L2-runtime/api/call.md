@@ -4,10 +4,11 @@
 
 ## 用途
 
-call.c 在入口保存普通函数的名称、实参值及返回匹配信息，真实返回样本代码时统一打印名称、参数和返回值。入口不打印参数行，也不为日志解引用 API 指针参数的目标。系统调用的记录及返回匹配归 [系统调用门](syscall.md)，共用本模块的实参采集和统一格式化，不进入普通函数的匹配流程。`call_prepare` 与 `call_return` 在本线程 HOST 调用（非 VEH、无项目锁）；同原型 handler 在 GUEST 的真实 API 调用帧内执行，只做干预并用 `trace_log` 打印动作行，不读写调用记录。
+call.c 只为承载 ABI 的普通 API 保存名称、实参及返回匹配信息，实际返回时统一打印。WoW64 的 x64 目标直接沿原 GUEST 调用执行，call 不选 handler、不读取其参数或返回地址，不追加、消费或清空待返回记录；停止和继续不改变既有 x86 记录。原生 x64 后端继续完整记录其 x64 API。系统调用记录归 [syscall](syscall.md)，共用本页的实参采集和格式化。调用准备与返回在 HOST、无项目锁且非 VEH；handler 在所属 GUEST 原帧中执行。
 
 - 只消费 api 已关联的函数、handler 和签名，不查导出、不执行 `sigdb_find`、不维护名称缓存。
-- 签名只用于日志取值，不参与参数传递或执行；无业务处理的目标沿原帧执行。日志始终开启，日志设施按可用契约使用，不设计其自身失败的处理（见 [trace](../../L1-common/trace.md#日志写入声明)）。
+- WoW64 当前 GUEST 为 AMD64 时，`call_prepare` 保留原目标 PC，不查询 API 监控索引、不读参数栈；`call_return` 不匹配或消费 x86 待返回记录。实际恢复 x86 续行后，原 x86 记录继续沿真实返回边界消费。
+- 签名只用于日志取值，不参与参数传递或执行；无业务处理的目标沿原帧执行。承载 ABI 的调用日志始终开启，日志设施按可用契约使用，不设计其自身失败的处理（见 [trace](../../L1-common/trace.md#日志写入声明)）。
 - 调用与返回不安装现场、不执行 Windows 调用：`call_prepare` 只修改本次交接 CPU 的入口 PC，现场安装与上下文切换归 context 和 runtime；仿真故障的投递与分派归 [exception](../exception.md#仿真指令故障向-windows-投递)，call 不参与异常分派。
 - API 名称、参数与结果统一由真实返回时的 HOST 路径写出；入口只采集待返回记录。调用记录只在 HOST 读写，handler 不接触。
 
@@ -40,9 +41,9 @@ flowchart TD
  * 返回现场 PC 等于 return_pc 时，保存实参与实际结果统一格式化输出，随后释放该记录的自有存储。
  * 分析停止、执行返回及未处理异常通知均保留在途记录；Uc 关闭时回收。 */
 typedef struct call_pending {
-    _Alignas(8) char * __ptr64 name; // 入口复制实际绑定名称；返回打印，随记录消费、丢弃或关闭释放，不借用可卸载模块的名称区
-    const api_signature_t * __ptr64 signature; // 进程期生成签名的只读借用；无签名为 NULL
-    uint8_t * __ptr64 arguments; // 入口保存的实参值字节区；布局及所有权见下文，不保存指针目标内容
+    char * name; // 入口复制实际绑定名称；返回打印，随记录消费、丢弃或关闭释放，不借用可卸载模块的名称区
+    const api_signature_t * signature; // 进程期生成签名的只读借用；无签名为 NULL
+    uint8_t * arguments; // 入口保存的实参值字节区；布局及所有权见下文，不保存指针目标内容
     gaddr_t return_pc;      /* 调用指令的下一条指令；入口按实际机器字从入口栈顶读取，返回选定记录的唯一依据 */
     gaddr_t result_address; /* ret 为 INDIRECT 时的隐藏返回缓冲区地址，入口读取；无签名、void 或直接返回为 0 */
 } call_pending_t;
@@ -51,7 +52,7 @@ typedef struct call_pending {
 ```c
 typedef struct call_state call_state_t;
 struct call_state {
-    _Alignas(8) call_pending_t * __ptr64 pending; // call 拥有的私有数组；扩容更新，Uc 关闭直接释放
+    call_pending_t * UC_HOST_PTR pending; // call 拥有的私有数组；扩容更新，Uc 关闭直接释放
     uint64_t pending_count, pending_capacity; // 入口追加/返回消费维护有效数；扩容维护容量，无跨线程共享
 };
 /* call 唯一权威槽；
@@ -60,7 +61,7 @@ struct call_state {
  * 每个存活Uc使用本线程唯一state；不因停止、执行返回或未处理异常通知回收pending。 */
 ```
 
-state 与 pending 的指针、地址和计数固定为 64 位；guest 地址只借用当前进程对象。name、arguments 及 pending 数组属于 call 自有存储。数组扩容只迁移记录条目并转移其中 name、arguments 的所有权，不重新采集实参，也不释放仍由迁移后记录持有的存储。签名图由当前调用的采集与返回格式化路径只读消费。同一真实线程按 UC 接口前提访问，不增加共享锁；跨线程 Uc 定位不转移 call 状态的所有权。
+state 和 pending 的普通指针使用承载 ABI 宽度；返回 PC 与需要的数值保留其声明宽度。内嵌 AMD64 仅通过共享 TLS 结构布局定位执行字段，不采集业务参数；guest 地址只借用当前进程对象。name、arguments 及 pending 数组属于 call 自有存储。数组扩容只迁移记录条目并转移其中 name、arguments 的所有权，不重新采集实参，也不释放仍由迁移后记录持有的存储。签名图由当前调用的采集与返回格式化路径只读消费。同一真实线程按 UC 接口前提访问，不增加共享锁；跨线程 Uc 定位不转移 call 状态的所有权。
 
 ### 待返回记录与范围
 
@@ -112,19 +113,19 @@ sequenceDiagram
  * 本函数选择导出函数项，保存名称、实际 ABI 实参值和返回边界到 TLS 待返回记录，再只修改 context 中的入口 PC。
  * 入口不打印，不为日志展开 API 指针目标；私有存储实际分配失败沿 common 原边界。
  * state 和 context 只借用到返回；私有存储取得可阻塞，内部取址错误不转换成参数读取失败。 */
-void call_prepare(call_state_t * __ptr64 state, runtime_cpu_state_t * __ptr64 context, gaddr_t target);
+void call_prepare(call_state_t * state, runtime_cpu_state_t * context, gaddr_t target);
 /* 本承载线程、非 VEH、无项目锁；只读返回现场的 PC 与返回值。
  * runtime 传入 &runtime_host_tls_block.call；按返回现场 PC 匹配记录栈，不读取 Uc。
  * returned 仅本次借用，来自已有 runtime CPU；不新增 callback 返回采集。
  * 匹配后使用记录保存的名称、实参值和实际结果统一打印；void 返回同样消费记录。
  * 返回 void，消费记录时释放其自有名称/实参存储；日志 IO 可阻塞，不捕获内部地址错误并伪装为日志结果。 */
-void call_return(call_state_t * __ptr64 state, const runtime_cpu_state_t * __ptr64 returned);
+void call_return(call_state_t * state, const runtime_cpu_state_t * returned);
 ```
 
 ```c
 /* 本线程、无项目锁、非 VEH。按 UTF-16 代码单元数读取借用的文本，返回带 L 前缀和引号的 UTF-8 文本。
  * 调用方打印后用 common_free 释放，日志设施按可用契约使用。 */
-char * __ptr64 call_format_wide(const wchar_t * __ptr64 text, uint64_t count);
+char * call_format_wide(const wchar_t * text, uint64_t count);
 ```
 
 runtime 在用户 hook 返回、Unicorn 仿真循环退出后，把当前 Uc CPU 导出为本次调用帧拥有的 GUEST CPU 现场。`call_prepare` 只修改同一现场的普通调用目标，随后正常返回 runtime；context 负责安装该现场并切换执行域。初始化由 `api_init` 登记模块通知、建立模块及符号索引，之后才允许 guest 执行。内部声明归 `runtime.h` 与 `runtime_int.h`。
@@ -132,7 +133,7 @@ runtime 在用户 hook 返回、Unicorn 仿真循环退出后，把当前 Uc CPU
 | 普通调用步骤 | 现场、参数与生命周期 |
 |---|---|
 | 导出包装 | 每个入口保持真实原型及清栈责任；handler 按所属静态 handler 定义的 `function` 取得所属 DLL 的导出函数项 |
-| 原目标定位 | 从所属静态 handler 定义的 `function` 取得函数项，再从 `function->target` 取得准确类型原函数指针；同址导出/转发别名指向同一实际地址的函数项，规则见[同址导出与转发别名规则](api.md#同址导出与转发别名规则)；不从改写后 PC 或线程 active-binding 猜测目标 |
+| 原目标定位 | 从所属静态 handler 定义的 `function` 取得函数项，再从 `function->target` 取得准确类型原函数指针；不从改写后 PC 或线程 active-binding 猜测目标 |
 | `call_prepare` 命中 | 保存名称、实参值及返回匹配信息后，将本次交接 CPU 的 PC 改为 `function->hook`；实际参数及返回地址留在样本原帧 |
 | 包装执行与返回 | 在 GUEST 样本栈执行；返回受管代码时经 NX / landing 恢复 HOST |
 | syscall | 系统调用不走普通地址查询；[syscall](syscall.md#系统调用门与服务号索引)调用 api_match_syscall，按实际 ABI 和服务号取得本模式 api_export_t，将 PC 指向其 hook 或原生门入口；只有已覆盖服务建立独立的[系统调用记录](syscall.md#系统调用记录) |
@@ -161,7 +162,7 @@ flowchart LR
 
 ## 同原型 HOOK 完成一次调用
 
-同原型 handler 通过本次绑定的原目标保留真实调用，并在调用前或实际返回后执行所属任务。原调用的权限、参数失败沿原结果返回；依赖成功结果的处理在成功分支执行。下面的返回箭头只表示原函数实际返回的路径，成功后不返回的原函数不会执行返回后的任务；具体模拟及重定向路径由所属 handler 契约定义，见[handler 的原调用职责](../handler/handler.md#定位)。
+同原型 handler 通过其静态定义取得的原函数保留真实调用，并在调用前或实际返回后执行所属任务。原调用的权限、参数失败沿原结果返回；依赖成功结果的处理在成功分支执行。下面的返回箭头只表示原函数实际返回的路径，成功后不返回的原函数不会执行返回后的任务；具体模拟及重定向路径由所属 handler 契约定义，见[handler 的原调用职责](../handler/handler.md#定位)。
 
 ```mermaid
 sequenceDiagram
@@ -211,7 +212,7 @@ Suspend/Resume 按普通原生调用路径经同一线程上下文切换恢复�
 
 ## 参数格式化
 
-API 名称、参数及返回值在实际返回时合为一行。日志参考 [x64dbg 参数视图](https://github.com/x64dbg/x64dbg/blob/development/src/gui/Src/Gui/CPUArgumentWidget.h) 和[值格式化](https://help.x64dbg.com/en/latest/introduction/Formatting.html)，直接打印 `函数名(参数内容, ...)`。普通参数不带名称和类型，结构体保留成员名。指针目标在 API 返回语义允许观察时按已知内容布局展开；void 指针、不完整类型目标及函数指针打印 `0x` 十六进制地址。联合体统一只显示原始字节，不打印成员解释。类型和布局只用于内部解码。
+API 名称、参数及返回值在实际返回时合为一行。日志参考 [x64dbg 参数视图](https://github.com/x64dbg/x64dbg/blob/development/src/gui/Src/Gui/CPUArgumentWidget.h) 和[值格式化](https://help.x64dbg.com/en/latest/introduction/Formatting.html)，直接打印 `函数名(参数内容, ...)`。普通参数不带名称和类型，结构体保留成员名。指针目标按既定类型和格式展开；void 指针、不完整类型目标及函数指针打印 `0x` 十六进制地址。联合体统一只显示原始字节，不打印成员解释。类型和布局只用于内部解码。
 
 ### 日志解析与签名
 
@@ -229,7 +230,7 @@ API 名称、参数及返回值在实际返回时合为一行。日志参考 [x6
 └── 名称、返回地址及隐藏返回缓冲区地址：随本次记录保留
 
 实际返回：匹配记录 → 保存的实参值 + 当前实际返回值 → 统一格式化打印
-└── 按 API 返回语义观察有效指针内容；打印后释放记录自有存储
+└── 按既定类型和格式展示指针内容；打印后释放记录自有存储
 ```
 
 ### 参数格式化的局部类型
@@ -237,15 +238,15 @@ API 名称、参数及返回值在实际返回时合为一行。日志参考 [x6
 ```c
 /* HOST 本次格式化独占；无跨线程共享，扩容只转移自有文本，不取得 guest 数据所有权。 */
 typedef struct text {
-    char * __ptr64 data;                 // put 取得/扩容的私有字节区；格式化读取，本次调用结束释放
+    char * data;                 // put 取得/扩容的私有字节区；格式化读取，本次调用结束释放
     uint64_t length, capacity;    // put 维护已写长度/分配容量；本次文本构造消费
 } text_t;
 /* 只在入口采集借用本次已导出的 GUEST CPU 及原参数区；实际 CS 给出 x86/AMD64 模式，生成签名给出具体调用约定、值宽度和位置。
  * 普通参数在替换目标前取值保存；syscall使用R10/RDX/R8/R9及原RSP+0x28，
  * x86使用EDX+8或EDX。
- * 只读已有CPU及相关内存；内存以完整64位指针memcpy，不驱动现场安装或参数传递。 */
+ * 只读已有CPU及相关内存；内存以本处原生指针memcpy，不驱动现场安装或参数传递。 */
 typedef struct abi_source {
-    const runtime_cpu_state_t * __ptr64 cpu;     // runtime 已导出的入口 CPU，只借用至本次采集结束，不写入 pending
+    const runtime_cpu_state_t * cpu;     // runtime 已导出的入口 CPU，只借用至本次采集结束，不写入 pending
     gaddr_t stack;                      // 普通调用/门准备提供的实际栈参数区锚点，value_fetch 消费
     bool syscall;                      // 调用路径写入；选择原门寄存器取值，不影响实际调用
 } abi_source_t;
@@ -257,7 +258,7 @@ typedef enum value_place_kind {
  * 只借用至本次格式化返回；FRAME 可借用 pending 的实参值，位置视图自身不保存到 pending。 */
 typedef struct value_place {
     value_place_kind_t kind;           // 本次构造选择有效位置；读取路径逐项消费
-    const uint8_t * __ptr64 bytes;     // FRAME：本帧字节区；GUEST 不使用
+    const uint8_t * bytes;     // FRAME：本帧字节区；GUEST 不使用
     gaddr_t address;                    // GUEST：完整 guest 地址；FRAME 不使用
 } value_place_t;
 ```
@@ -266,23 +267,23 @@ typedef struct value_place {
 
 采集从本次 GUEST CPU 的 CS 及 SP 确定模式与参数区，具体调用 ABI 的寄存器和栈位置由目标生成签名给出；这些普通字段操作不另建访问函数。
 
-下列函数在 HOST、无项目锁、非 VEH；入口只按 ABI 取得实参逻辑值，返回格式化使用保存字节及实际返回现场。私有存储取得、日志写入可能同步阻塞，不执行 guest，不为日志改变实际参数传递。字段和指针目标的观察须满足下文的 API 返回语义，不能由声明类型单独推导。普通调用与系统调用共用本页的入口采集及统一格式化实现；两者仍分别持有自己的待返回队列。
+下列函数在 HOST、无项目锁、非 VEH；入口只按 ABI 取得实参逻辑值，返回格式化使用保存字节及实际返回现场。私有存储取得、日志写入可能同步阻塞，不执行 guest，不为日志改变实际参数传递。字段和指针目标按下文的类型及格式规则展示。普通调用与系统调用共用本页的入口采集及统一格式化实现；两者仍分别持有自己的待返回队列。
 
 ```c
 /* runtime_int.h；实现在 call.c，普通调用及 syscall 入口共同消费。
  * cpu/stack 只借用本次入口；syscall 选择原门寄存器，signature 为进程期只读借用，无签名时调用方不调用本函数。
  * 返回按声明顺序拼接的逻辑实参值；零形参返回 NULL。只保存指针数值，ABI 间接按值对象按逻辑值采集。
  * 存储由调用方待返回记录接手，匹配消费、丢弃或关闭时 common_free；实际分配失败沿 common 边界。 */
-uint8_t * __ptr64 call_capture_arguments(const runtime_cpu_state_t * __ptr64 cpu,
-    gaddr_t stack, bool syscall, const api_signature_t * __ptr64 signature);
+uint8_t * call_capture_arguments(const runtime_cpu_state_t * cpu,
+    gaddr_t stack, bool syscall, const api_signature_t * signature);
 /* runtime_int.h；实现在 call.c，普通调用与 syscall 真实返回共同调用。
  * name、signature、arguments 借用至同步打印结束；无签名只打印名称，void 不读取返回值。
  * arguments 为上面入口保存的逻辑值，result_address 为隐藏返回缓冲区地址，普通直接返回及 syscall 为 0。
  * returned 借用已有实际返回 CPU，不恢复入口寄存器或重读旧参数栈；不取得这些对象所有权。
  * 只在匹配到实际返回时调用；本函数不弹出记录，调用方打印后释放记录的自有存储。 */
-void call_log_complete(const char * __ptr64 name, const api_signature_t * __ptr64 signature,
-    const uint8_t * __ptr64 arguments, gaddr_t result_address,
-    const runtime_cpu_state_t * __ptr64 returned);
+void call_log_complete(const char * name, const api_signature_t * signature,
+    const uint8_t * arguments, gaddr_t result_address,
+    const runtime_cpu_state_t * returned);
 ```
 
 ```c
@@ -290,45 +291,43 @@ void call_log_complete(const char * __ptr64 name, const api_signature_t * __ptr6
 /* 指针目标最多展开层数；更深的指针只打印地址。 */
 #define CALL_FORMAT_POINTER_DEPTH 2
 /* 追加借用 s 的 n 字节并更新 o；必要时扩容自有文本。 */
-static void put(text_t * __ptr64 o, const char * __ptr64 s, uint64_t n);
+static void put(text_t * o, const char * s, uint64_t n);
 /* 按日志约定追加十六进制值；只修改本次文本。 */
-static void put_hex(text_t * __ptr64 o, uint64_t value);
+static void put_hex(text_t * o, uint64_t value);
 /* 追加有符号整数文本；不修改来源值或执行状态。 */
-static void put_signed(text_t * __ptr64 o, int64_t value);
+static void put_signed(text_t * o, int64_t value);
 /* 追加浮点数值文本，按已有格式处理特殊值；不安装 guest FP 状态。 */
-static void put_float(text_t * __ptr64 o, double v);
+static void put_float(text_t * o, double v);
 /* 按字符宽度从 guest 地址读取 NUL 结尾字符串并转义追加；unit 为 1 或 2 字节代码单元，limit 为读取上限。 */
-static void put_string(text_t * __ptr64 o, gaddr_t address, uint64_t unit, uint64_t limit);
+static void put_string(text_t * o, gaddr_t address, uint64_t unit, uint64_t limit);
 /* 解码借用的 x87 值为日志数值；不修改 guest 浮点现场。 */
 static double x87_to_double(const BYTE *r);
 /* 按 location 的片段把顶层值取入 frame：片段按 value_offset 填放，寄存器与向量片段取自 source->cpu，
  * 栈片段从 source->stack 锚点读取 guest 内存；size 为内容大小，INDIRECT 时为指针宽度；不修改 CPU。 */
-static void value_fetch(const abi_source_t * __ptr64 source, const api_abi_location_t * __ptr64 location,
-                        uint64_t size, uint8_t * __ptr64 frame);
+static void value_fetch(const abi_source_t * source, const api_abi_location_t * location,
+                        uint64_t size, uint8_t * frame);
 /* 从 place 的 offset 处读 size 字节到 out；FRAME 与 GUEST 都直接 memcpy，不建立通用读取封装。 */
-static void place_read(value_place_t place, uint64_t offset, void * __ptr64 out, uint64_t size);
+static void place_read(value_place_t place, uint64_t offset, void * out, uint64_t size);
 /* 按生成字段的有效位数解释有符号值，包含位域；纯值转换，不访问 guest。 */
 static int64_t sign_extend(uint64_t v, uint64_t bits);
 /* 按 api 已登记的名称/地址追加函数指针表示；不调用该地址、不延长模块寿命。 */
-static void put_function(text_t * __ptr64 o, gaddr_t address);
-/* 对本次 API 返回语义允许观察的值，按生成布局分派打印：标量、指针、字符串、函数指针、结构体、联合体原始字节、固定数组；
+static void put_function(text_t * o, gaddr_t address);
+/* 按生成类型和布局分派打印：标量、指针、字符串、函数指针、结构体、联合体原始字节、固定数组；
  * API_VALUE_UNION 按 type->size 输出整个对象，不遍历字段或解引用其中的位模式；
  * depth 限定指针目标展开层数；内部非法读不转换为文本。 */
-static void format_value(text_t * __ptr64 o, value_place_t place, const api_value_type_t * __ptr64 type, unsigned depth);
+static void format_value(text_t * o, value_place_t place, const api_value_type_t * type, unsigned depth);
 /* 按生成字段偏移打印结构体成员：匿名结构直接展开，匿名联合体只输出整体原始字节，
  * 位域在同一存储单元内按位偏移与宽度提取。 */
-static void format_record(text_t * __ptr64 o, value_place_t place, const api_value_type_t * __ptr64 type, unsigned depth);
-/* 从保存的 arguments 中取得第 index 个实参并追加到 line；长度形参也使用保存值。
- * 指针目标的观察按实际 API 返回语义；returned 只借用本次实际结果，不从中取入口实参。 */
-static void format_argument(text_t * __ptr64 line, const uint8_t * __ptr64 arguments,
-    const api_signature_t * __ptr64 signature, unsigned index,
-    const runtime_cpu_state_t * __ptr64 returned);
+static void format_record(text_t * o, value_place_t place, const api_value_type_t * type, unsigned depth);
+/* 从保存的 arguments 中取得第 index 个实参，按既定类型和格式追加到 line。 */
+static void format_argument(text_t * line, const uint8_t * arguments,
+    const api_signature_t * signature, unsigned index);
 /* 入口复制绑定名称、保存实参值及返回边界，追加待返回记录；不打印，不跨调用借用函数项。 */
-static void record_call(call_state_t * __ptr64 state, const api_export_t * __ptr64 function,
-    const abi_source_t * __ptr64 source, gaddr_t return_pc);
+static void record_call(call_state_t * state, const api_export_t * function,
+    const abi_source_t * source, gaddr_t return_pc);
 /* 将实际返回值追加到同一行；DIRECT 从 returned 取值，INDIRECT 读 result_address；void 不追加返回值。 */
-static void log_result(text_t * __ptr64 line, const runtime_cpu_state_t * __ptr64 returned,
-    const api_signature_t * __ptr64 signature, gaddr_t result_address);
+static void log_result(text_t * line, const runtime_cpu_state_t * returned,
+    const api_signature_t * signature, gaddr_t result_address);
 ```
 
 ### 返回时统一打印
@@ -337,9 +336,9 @@ API 日志统一在实际返回时打印 `函数名(参数内容, ...) 返回=<�
 
 有签名时，入口按生成的位置图采集全部已声明实参；无签名时只保存名称及返回匹配信息，实际返回只打印名称，不带括号，不把未知参数表示为零参数。原调用和业务 HOOK 按既定流程执行，记录不驱动参数传递。句柄保存其原值，返回打印按声明宽度解释；指针参数保存地址，不保存其目标的入口内容快照。
 
-`call_capture_arguments` 在实际入口消费 CPU 和参数栈，AMD64 系统调用首参从 R10 取值。返回时的 `format_argument` 使用记录保存的逻辑值，字符串长度关联也从保存的形参值取得，不再从返回 CPU 或旧栈重取入口实参。直接返回值从已有实际返回 CPU 读取，间接返回值使用入口保存的隐藏缓冲区地址。生成布局见[ABI 位置与取值](api.md#abi-位置与取值)。
+`call_capture_arguments` 在实际入口消费 CPU 和参数栈，AMD64 系统调用首参从 R10 取值。返回时的 `format_argument` 使用记录保存的逻辑值，不再从返回 CPU 或旧栈重取入口实参。直接返回值从已有实际返回 CPU 读取，间接返回值使用入口保存的隐藏缓冲区地址。生成布局见[ABI 位置与取值](api.md#abi-位置与取值)。
 
-参数是否是地址、整数形式名称、缓冲区及其可观察范围，由本次实际 API 语义决定。类型图只说明布局，不单独授权解引用。指针内容统一在返回打印时观察：输出只读取该返回结果已交付的有效部分，按实际长度和单位解释；失败或异步请求尚未完成时，不把未交付的输出当作已初始化对象展开，只打印已保存的实参值及返回结果。返回前已结束生命周期的输入目标也不由保存地址重新取得所有权。这里不增加参数合法性预查、读权限探测或用于日志的系统代读。参数方向的含义见 [Microsoft SAL](https://learn.microsoft.com/en-us/cpp/code-quality/understanding-sal)，异步返回与输出完成的区别见 [ReadFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-readfile)。
+API 日志展示调用参数和返回值，参数按既定类型和格式展示。指针目标的展开遵循下表，不引入成功状态、有效长度、异步完成情况或输入对象寿命的解引用判定。不为日志增加参数合法性预查、读权限探测或系统代读。
 
 每行统一添加 `[tid=<真实线程 ID，十进制> t=<计数>]` 前缀。`trace_vlog` 直接调用 `QueryPerformanceCounter` 取得真实 QPC 计数，以十进制写入 `t`。该值不是毫秒，不经过 guest 时间视图，也不受 [time](../handler/time.md#时间视图与纯延时) 的时间改写影响。两种 ABI 均在本次普通日志调用帧中按系统真实原型读取 QPC，不增加计数器包装或 HOST 查询。
 
@@ -389,11 +388,11 @@ API 日志统一在实际返回时打印 `函数名(参数内容, ...) 返回=<�
 }
 ```
 
-成员和数组元素沿 SDK 布局按字节偏移读取并格式化；联合体按其 `api_value_type_t.size` 显示整个对象的原始字节，不按重叠成员解释。该规则同时用于参数、返回值、结构体内嵌、数组元素和匿名联合体；匿名结构仍展开子成员，匿名联合体保留为一个无成员名的字节块，不平铺其成员。指针地址从保存的实参值读取后，只有本次 API 返回语义允许观察目标时，才对已知结构体、联合体或数组以 GUEST 位置递归格式化；联合体到其对象字节为止。展开层数最多为 `CALL_FORMAT_POINTER_DEPTH`；更深的指针只打印地址，不写环引用标记。每个成员按实际布局读取。
+成员和数组元素沿 SDK 布局按字节偏移读取并格式化；联合体按其 `api_value_type_t.size` 显示整个对象的原始字节，不按重叠成员解释。该规则同时用于参数、返回值、结构体内嵌、数组元素和匿名联合体；匿名结构仍展开子成员，匿名联合体保留为一个无成员名的字节块，不平铺其成员。指针地址从保存的实参值读取后，对已知结构体、联合体或数组以 GUEST 位置递归格式化；联合体到其对象字节为止。展开层数最多为 `CALL_FORMAT_POINTER_DEPTH`；更深的指针只打印地址，不写环引用标记。每个成员按实际布局读取。
 
 指针指向的结构体按成员读取，嵌套记录和非字符数组逐项展开。位域读取所在存储单元后按位偏移和宽度提取。固定字符数组按一个字符串显示。NUL 结尾的字符串指针按字符宽度读取，到第一个 NUL 结束。计数字符串分别读取 `Length`、`MaximumLength` 和 `Buffer`，非空 `Buffer` 依赖 `Length` 确定内容长度。字段取址使用所在位置（本帧字节区或 guest 内存）的偏移和布局宽度，不附加可读性预检。
 
-参数的 ABI 采集与内容格式化分处入口和返回两个时点。入口取得逻辑实参值写入本次 pending 的自有字节区；返回从保存值起步，按实际 API 返回语义观察目标内容。字段宽度由生成的目标 ABI 布局决定，完整地址用于实际读取，不经过 common 观察或复制协议。函数指针名称在返回格式化时经 api 模块符号索引识别。行缓冲随内容增长，结构体层级和字符串不作固定截断；入口不形成跨调用的格式化文本。`call_format_wide` 提供本次 UTF-16 文本格式化，调用方使用后 common_free。
+参数的 ABI 采集与内容格式化分处入口和返回两个时点。入口取得逻辑实参值写入本次 pending 的自有字节区；返回从保存值起步，按既定类型和格式读取目标内容。字段宽度由生成的目标 ABI 布局决定，完整地址用于实际读取，不经过 common 观察或复制协议。函数指针名称在返回格式化时经 api 模块符号索引识别。行缓冲随内容增长，结构体层级和字符串不作固定截断；入口不形成跨调用的格式化文本。`call_format_wide` 提供本次 UTF-16 文本格式化，调用方使用后 common_free。
 
 字符串内容中的引号、反斜杠及控制字符生成可读转义，UTF-16 孤立代理项保留为 `\uXXXX`；格式化文本直接打印。普通 API 日志无需专用 handler。
 
@@ -415,7 +414,7 @@ API 日志统一在实际返回时打印 `函数名(参数内容, ...) 返回=<�
 [tid=4812 t=48213381251] CloseHandle(0x84) 返回=1
 ```
 
-参数中的指针目标依本次返回状态、实际长度和 API 语义观察，不因声明为结构体或字符串指针就自动展开。保存的是入口实参值；若对象在原调用中被修改，返回日志观察到的是返回时允许消费的内容，不宣称它是入口对象快照。SDK 中可识别的参数方向与长度供实际内容解释使用，不参与原 API 的合法性判断，不为日志改变调用结果。
+保存的是入口实参值；指针目标按[既定类型和格式](#返回时统一打印)在返回时读取。若对象在原调用中被修改，日志展示返回时的内容，不宣称它是入口对象快照。
 
 返回值从调用返回样本时的现场读取，位置由生成的 ABI 描述决定。普通调用约定下，x64 整数、指针与 STATUS 取 RAX，FLOAT 取 XMM0；x86 整数、指针与 STATUS 取 EAX，8 字节整数取 EDX:EAX，FLOAT 取 x87 ST0。x86 vectorcall 的标量浮点返回取 XMM0；向量与同质聚合按生成描述读取对应的向量寄存器或分片，不套用普通 x86 的 ST0 规则。
 
@@ -436,7 +435,7 @@ API 日志统一在实际返回时打印 `函数名(参数内容, ...) 返回=<�
 
 调用处使用本次真实类型的局部值，打印必要的原请求、实际目标、改写值及有效完成量；参数日志已表达的内容无需重复。干预行使用具体 handler 的格式串，结构体保留成员名，不输出参数内存地址。time 的时间值、计数与时长使用十进制，NTSTATUS 使用 `0x` 加不补零的小写十六进制；这些干预行不经过统一 API 行的类型格式化。没有取得的原值，以及接口未提供的完成量，均直接省略；不为日志额外调用原 API。WMI / DXGI 方法 handler 用同一干预行记录本次改写内容，返回值由返回后的统一 API 日志给出。WMI 的 BSTR 值按 `SysStringLen` 给出的代码单元数转义，保留内嵌 NUL。
 
-调用与干预日志始终开启；干预日志不依赖 SDK 签名，在动作实际完成时同步写入；API 名称、参数与结果在真实返回匹配时统一同步写入，不改变 trace 的写入接口。
+承载 ABI 的调用与干预日志始终开启；干预日志不依赖 SDK 签名，在动作实际完成时同步写入；API 名称、参数与结果在真实返回匹配时统一同步写入，不改变 trace 的写入接口。
 
 UI 自动确认的行为归 [ui](../handler/ui.md#ui-自动确认)。直接确认通过 `trace_log` 记录选定按钮；真实模态调用在成功投递后记录确认请求，原 API 实际返回后的统一 API 日志记录参数和返回结果。两种日志均按真实完成边界写入，不把消息已投递表达为调用已完成。
 
@@ -451,5 +450,5 @@ UI 自动确认的行为归 [ui](../handler/ui.md#ui-自动确认)。直接确�
 
 - 签名缺失或 handler 缺失不是失败：按[日志解析与签名](#日志解析与签名)记录名称或只写名称行，原目标照常执行。
 - 内部取址、位数或上下文错误不转换为参数读取失败、成员占位文本、不可读文本或默认值，也不捕获内部错误伪装为日志结果。
-- 入口实参按真实 ABI 和生成布局直接取值保存，指针目标内容只在返回语义允许观察时读取；不为日志执行参数或权限预查。私有分配失败沿 common 边界，日志 IO 可阻塞，内部错误不伪装为日志结果。
+- 入口实参按真实 ABI 和生成布局直接取值保存，指针目标内容在返回时按既定类型和格式读取；不为日志执行参数或权限预查。私有分配失败沿 common 边界，日志 IO 可阻塞，内部错误不伪装为日志结果。
 - 停止、执行返回与未处理异常通知不丢弃 pending；返回现场 PC 未匹配任何记录的返回地址时记录栈不变，不补打印未观察到实际返回的 API。

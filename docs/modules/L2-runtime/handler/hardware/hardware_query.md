@@ -7,8 +7,8 @@
 ```c
 /* runtime.h：无项目锁、非VEH；class_id/property来自本次SetupAPI请求；true 才交付固定值，false 交原 API。
  * 不接管设备集合或缓冲，不在返回后保存 class_id/value。 */
-bool hardware_device_value(const GUID * __ptr64 class_id, DWORD property, hardware_value_t * __ptr64 value);
-bool hardware_device_instance(const GUID * __ptr64 class_id, hardware_value_t * __ptr64 value);
+bool hardware_device_value(const GUID * class_id, DWORD property, hardware_value_t * value);
+bool hardware_device_instance(const GUID * class_id, hardware_value_t * value);
 ```
 
 ## 注册表目录与字段接口
@@ -58,10 +58,10 @@ typedef enum hardware_value_kind {
     REGISTRY_CPU_ID, REGISTRY_GPU_ID, REGISTRY_DISK_ID,
 } hardware_value_kind_t;
 typedef struct registry_field {
-    const wchar_t * __ptr64 name; /* 命名查询和枚举共用的UTF-16值名。 */
+    const wchar_t * name; /* 命名查询和枚举共用的UTF-16值名。 */
     DWORD type; /* 输出的注册表类型，由静态字段定义提供。 */
     hardware_value_kind_t kind; /* 值生成器选择字符串、数值或身份生成算法。 */
-    const void * __ptr64 source; /* 借用唯一画像字段或静态文本；身份生成项由kind选择算法，不使用source。 */
+    const void * source; /* 借用唯一画像字段或静态文本；身份生成项由kind选择算法，不使用source。 */
 } registry_field_t;
 struct hardware_registry_directory {
     uint64_t first, count; /* 静态字段数组的起点和数量，供命名查询和按 index 枚举。 */
@@ -77,10 +77,10 @@ typedef struct hardware_registry_directory hardware_registry_directory_t;
 /* runtime/handler/hardware/hardware_query.c 的文件私有声明。 */
 /* 仅本次读取 GUID/终止字符串并比较、选目录或生成 value，无项目锁或系统等待。
  * path_after 返回输入 path 内的后缀借用（不匹配为 NULL）；其余输出属于调用方，不取得输入文本所有权。 */
-static void value_string(hardware_value_t * __ptr64 value, DWORD type, const wchar_t * __ptr64 text);
-static const wchar_t * __ptr64 path_after(const wchar_t * __ptr64 path, const wchar_t * __ptr64 prefix);
-static bool single_component(const wchar_t * __ptr64 path);
-static void registry_field_value(const registry_field_t * __ptr64 field, hardware_value_t * __ptr64 value);
+static void value_string(hardware_value_t * value, DWORD type, const wchar_t * text);
+static const wchar_t * path_after(const wchar_t * path, const wchar_t * prefix);
+static bool single_component(const wchar_t * path);
+static void registry_field_value(const registry_field_t * field, hardware_value_t * value);
 ```
 
 ### 注册表字段数组的目录偏移
@@ -101,13 +101,13 @@ enum {
 ```c
 /* runtime.h：无项目锁、非VEH；path为终止UTF-16路径；返回静态目录借用，表外为 NULL。
  * 以下目录操作无项目锁、无系统等待，调用方不释放目录或枚举名称。 */
-const hardware_registry_directory_t * __ptr64 hardware_registry_find(const wchar_t * __ptr64 path) UC_ABI(hardware_registry_find);
-uint64_t hardware_registry_count(const hardware_registry_directory_t * __ptr64 directory);
+const hardware_registry_directory_t * hardware_registry_find(const wchar_t * path) UC_ABI(hardware_registry_find);
+uint64_t hardware_registry_count(const hardware_registry_directory_t * directory);
 /* 命名项命中才生成 value 并返回 true；false 表示该目录没有此固定值。
  * name 只在调用中借用，value 存储与生成内容归调用方。 */
-bool hardware_registry_value(const hardware_registry_directory_t * __ptr64 directory,
-    const wchar_t * __ptr64 name, hardware_value_t * __ptr64 value) UC_ABI(hardware_registry_value);
+bool hardware_registry_value(const hardware_registry_directory_t * directory,
+    const wchar_t * name, hardware_value_t * value) UC_ABI(hardware_registry_value);
 /* index 由枚举调用方按目录 count 提供；写本次 value 与静态名称借用。 */
-void hardware_registry_at(const hardware_registry_directory_t * __ptr64 directory, uint64_t index,
-    const wchar_t * __ptr64 * __ptr64 name, hardware_value_t * __ptr64 value);
+void hardware_registry_at(const hardware_registry_directory_t * directory, uint64_t index,
+    const wchar_t * * name, hardware_value_t * value);
 ```

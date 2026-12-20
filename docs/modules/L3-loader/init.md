@@ -66,8 +66,8 @@ uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_RUN, 7),
  * 可等待真实装载及初始化调用。成功才填写 info，CPU 保持 lazy 初始化，首次操作前可选型号。
  * 栈创建/映像装载失败分别返回 UC_ERR_NOMEM/UC_ERR_MAP；已取得实例由调用方 uc_close，
  * Python 构造失败不交付对象。进程期初始化致命失败沿 common 终止，不经 INIT 返回。 */
-uc_err loader_init(uc_engine * __ptr64 uc, const wchar_t * __ptr64 path,
-    uint64_t base, uc_win_info * __ptr64 info);
+uc_err loader_init(uc_engine * uc, const wchar_t * path,
+    uint64_t base, uc_win_info * info);
 ```
 
 ## 后端生命周期
@@ -99,18 +99,18 @@ static BOOL CALLBACK loader_backend_init(PINIT_ONCE once, PVOID parameter, PVOID
 flowchart TD
     INIT["首次 UC_CTL_WIN_INIT：InitOnceExecuteOnce"] --> BASE["native_ntdll = common_init()<br/>trace_init → common_platform_init"]
     BASE --> STATE["region 与线程基础；context_init(native_ntdll)、环境和异常交接初始化"]
-    STATE --> VIEW["system_init(native_ntdll)、统一时间、硬件画像与策略资源"]
-    VIEW --> API["api_init(native_ntdll)：DLL 通知、已有模块登记、WoW64 原生 ntdll 与 WMI / DXGI COM 方法主动获取"]
+    STATE --> VIEW["system_init()、统一时间、硬件画像与策略资源"]
+    VIEW --> API["api_init()：承载 ABI 的 DLL 通知、模块登记和 WMI / DXGI COM 方法主动获取"]
     API --> INSTANCE["runtime_init 取得当前实例与线程资源，再调用 loader_image_init"]
 ```
 
 | 部分 | 所属职责与顺序 |
 |---|---|
-| 系统入口与失败通道 | common_init 取得系统入口与私有堆，并返回原生 ntdll 基址；loader_backend_init 以局部 gaddr_t 值直接交付 context_init、system_init 和 api_init；trace_init 建立诊断日志后 common_platform_init 发布平台事实 |
+| 系统入口与失败通道 | common_init 取得系统入口与私有堆，并返回原生 ntdll 基址；loader_backend_init 以局部 gaddr_t 值直接交付 context_init；trace_init 建立诊断日志后 common_platform_init 发布平台事实 |
 | 线程、现场与 NX | 先建立 region、CONTEXT/XSTATE 布局；context_init 建立平台现场布局、初始化线程非 TLS 配对及唯一线程记录，保持系统 TLS 原表；随后登记我方 NX 入口（WoW64 同时登记 AMD64 链）。runtime_exception_init 使用唯一上下文切换完成所需 GUEST 测量帧并登记原有异常通知；均先于样本执行，不扩大现场或异常接管范围；固定样本 TLS 寻址归 [thread](../L2-runtime/thread.md#静态-tls-寻址视图) |
 | 共用时间与画像 | 初始化 runtime 内直接共用的时间与画像；具体 API 的拦截只由动态绑定决定 |
 | 静态 handler 表 | 普通函数 handler 与生成签名由各实现文件按 DLL 以 `API_EXPORT_MODULE` / `API_EXPORT` 宏在编译期静态登记；api 在模块登记时按 DLL 名和导出函数名匹配并回填定义项的 function，不设运行期登记提交步骤 |
-| 模块地址与服务号索引 | api_init 按两类静态登记建立普通函数地址索引；实际 ntdll 登记复用导出枚举，按名称关联 syscall 定义、解析真实服务号，建立各 ABI 的编号索引。之后按承载 ABI 主动获取 WMI / DXGI COM 方法；loader 只组合初始化，不维护编号副本或版本选择 |
+| 模块地址与服务号索引 | api_init 只为承载 ABI 按两类静态登记建立普通地址与服务号索引；WoW64 不登记 AMD64 模块、handler 或签名。之后按承载 ABI 主动获取 WMI / DXGI COM 方法；loader 只组合初始化，不维护编号副本或版本选择 |
 | 实例构造 | InitOnce 完成后，当前构造准备既有线程资源，再装载目标；构造不执行样本入口、初始 TLS callback 或 DllMain |
 
 loader 作为最高组合点调用 runtime 各功能的初始化；handler 是 runtime 内的完整动态 API 干预，不另立依赖层。普通及 syscall 定义按名称静态登记，复用原有结构和同 ABI 签名；实际服务号索引随 api_init 的 ntdll 登记建立，不增加独立初始化回调或 ready 状态。WMI / DXGI 的 COM 方法由 api_init 主动获取。原生模块基址只在本次组合帧按值传给真实初始化消费者，之后由实际模块索引与各模块已取得的入口服务运行期，不建立公共模块选择 getter。
@@ -138,9 +138,9 @@ loader 作为最高组合点调用 runtime 各功能的初始化；handler 是 r
  * until 是 VA，timeout 是微秒，0 不限对应维度；二者只约束请求目标。
  * RUN 期间停用原分析 exits，公开返回后恢复；completed 只表示正常完成，不是函数返回值。
  * 停止、异常和 Python hook 异常按 C 控制接口的结果处理。 */
-uc_err loader_run(uc_engine * __ptr64 uc, uint64_t entry,
-    const uint64_t * __ptr64 arguments, uint64_t count, bool init,
-    uint64_t until, uint64_t timeout, int * __ptr64 completed);
+uc_err loader_run(uc_engine * uc, uint64_t entry,
+    const uint64_t * arguments, uint64_t count, bool init,
+    uint64_t until, uint64_t timeout, int * completed);
 ```
 
 | 装载结果 | RUN 的处理 |
@@ -224,7 +224,7 @@ loader 在 RUN 自动准备 CONTEXT 的 DLL 入口成功返回、消费真实 BO
  * 返回 runtime_close 的实际 uc_err；非 OK 时保留 Uc，由原公开关闭路径报告失败。
  * 已完成的身份恢复和自有资源释放不回滚，不能将失败解释为关闭前快照。
  * 成功后原 Unicorn 销毁路径结束 Uc 生命周期，本接口不另建对象。 */
-uc_err loader_close(uc_engine * __ptr64 uc);
+uc_err loader_close(uc_engine * uc);
 ```
 
 ```mermaid
@@ -246,7 +246,7 @@ INIT 的进程期初始化实际失败沿 common 通道边界终止；runtime �
 /* loader 在 PE 成功装载后唯一写入；handler 与 loader 直接借用同一份事实，
  * 不复制模块或路径。进程期有效，runtime 实例及线程资源关闭不清除存活映像。 */
 extern gaddr_t runtime_image_module;
-extern const wchar_t * __ptr64 runtime_image_path;
+extern const wchar_t * runtime_image_path;
 ```
 
 以下字段是既有 Unicorn `uc_struct` 的后端扩展直接成员，由 Unicorn 集成补丁加入原 `uc_struct`，不在 `loader.h` 中另定义结构体。`loader_init` 在本线程 HOST 写出，`loader_run` / `loader_close` 同步消费；loader 建立并消费映像启动及恢复责任，不另建映像状态对象。

@@ -672,8 +672,8 @@ public static class SigdbGenerator
         List<string> names = new List<string>(signatures.Keys);
         names.Sort(string.CompareOrdinal);
         StringBuilder b = new StringBuilder();
-        b.Append("/* 生成文件：scripts/gen-sigdb.ps1（" + target + "），不入库。契约见 docs/design/trace/signature.md#签名生成器。 */\n");
-        b.Append("#include \"backend/trace/trace.h\"\n\n");
+        b.Append("/* 生成文件：scripts/gen-sigdb.ps1（" + target + "），仅供承载 ABI，不入库。契约见 docs/modules/L2-runtime/api/api.md#签名生成器。 */\n");
+        b.Append("#include \"backend/runtime/runtime_int.h\"\n\n");
         b.Append("static const api_value_field_t sigdb_fields[" + Math.Max(fields.Count, 1) + "];\n");
         b.Append("static const api_value_type_t sigdb_types[" + nodes.Count + "] = {\n");
         foreach (Node n in nodes)

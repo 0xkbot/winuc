@@ -78,7 +78,7 @@ void process_init(void) UC_ABI(process_init);
 
 ```c
 static bool sample_module(gaddr_t module); /* 消费runtime唯一模块事实与实际PEB；不增加模块引用。 */
-static DWORD put_name(void * __ptr64 out, uint64_t unit, const void * __ptr64 text,
+static DWORD put_name(void * out, uint64_t unit, const void * text,
     uint64_t len, DWORD size, bool ex); /* 共享A/W输出与普通/Ex截断规则，返回写出字符数。 */
 static DWORD put_name_w(LPWSTR name, DWORD size, bool ex); /* 借用runtime_image_path。 */
 static DWORD put_name_a(LPSTR name, DWORD size, bool ex); /* 本帧ACP转换，临时文本本帧释放。 */
@@ -143,7 +143,7 @@ flowchart TD
 
 IsDebuggerPresent直接返回FALSE。CheckRemoteDebuggerPresent对本进程写FALSE并成功返回；其他进程仍调用原Windows函数。NtQueryInformationProcess仅对本进程的ProcessDebugPort、ProcessDebugObjectHandle和ProcessDebugFlags执行已确认反调试改写，其余信息类、其他进程及参数错误沿原Windows接口返回，不增加自有参数预检或异常兜底。
 
-ProcessDebugPort输出零，ProcessDebugFlags输出非调试值1；ProcessDebugObjectHandle输出NULL，返回STATUS_PORT_NOT_SET，ReturnLength为当前外部ABI的HANDLE宽度。真实输出按本次外部ABI宽度写入；内部地址和数据始终使用统一64位表示。样本查询不触发线程暂停或进程调度。
+ProcessDebugPort输出零，ProcessDebugFlags输出非调试值1；ProcessDebugObjectHandle输出NULL，返回STATUS_PORT_NOT_SET，ReturnLength为当前外部ABI的HANDLE宽度。真实输出按本次外部ABI宽度写入；GUEST 地址数值保留完整宽度，内部对象指针使用承载 ABI 宽度。样本查询不触发线程暂停或进程调度。
 
 ### 本进程退出
 
@@ -169,15 +169,15 @@ ProcessDebugPort输出零，ProcessDebugFlags输出非调试值1；ProcessDebugO
 
 SetProcessDEPPolicy、SetProcessMitigationPolicy 和 NtSetInformationProcess 的请求均原样转发。x86 后端按 [平台约束](../exception.md#平台约束) 设置实际永久 DEP/NX；x64 使用系统 DEP。参数、权限和不可逆策略的结果由 Windows 决定，后端不建立虚拟策略或重放请求。
 
-### 进程的 WoW64 原生入口
+### 进程的原生 x64 后端入口
 
-AMD64 NtQueryInformationProcess 使用真实 AMD64 原型和输出槽，其实际地址关联共源编译的 x64 handler，不改写原 x86 绑定。process_init 对 PEB32 / PEB64 的内部字段访问使用完整 64 位指针，并按实际外部结构布局读取或写入，不为访问 PEB64 将初始化函数包装成一次跨位数调用。查询入口与系统门入口使用本页唯一完整 hook 主体，系统门仅适配参数。
+原生 x64 后端的 NtQueryInformationProcess 使用真实 AMD64 原型和输出槽，关联该构建的 x64 handler。WoW64 的 AMD64 查询不进入本模块，只保留 x86 绑定。process_init 对 PEB32 / PEB64 的内部字段访问使用本处原生指针，并按实际外部结构布局读取或写入，不为访问 PEB64 将初始化函数包装成一次跨位数调用。查询入口与系统门入口使用本页唯一完整 hook 主体，系统门仅适配参数。
 
 ## 状态、所有权与期限
 
 ### 进程状态
 
-process 不持有运行期可变状态。样本模块和原文件完整路径分别读取 runtime 的只读事实 `runtime_image_module` 与 `runtime_image_path`：前者是 gaddr_t 完整内部地址，后者是只读 64 位内部指针，均不因承载 ABI 收窄。loader 是这两项事实的唯一写者，发布原有存储而不复制；handler 不调用 loader 查询函数。路径 HOOK 的 HMODULE 实参在真实 Windows 原型边界扩展为内部地址后参与身份判断；向原 Windows 函数转交参数时再使用其实际 ABI。runtime 沿原 Unicorn 生命周期处理停止与继续。
+process 不持有运行期可变状态。样本模块和原文件完整路径分别读取 runtime 的只读事实 `runtime_image_module` 与 `runtime_image_path`：前者是 gaddr_t 完整内部地址，后者是只读 普通内部指针，均不因承载 ABI 收窄。loader 是这两项事实的唯一写者，发布原有存储而不复制；handler 不调用 loader 查询函数。路径 HOOK 的 HMODULE 实参在真实 Windows 原型边界扩展为内部地址后参与身份判断；向原 Windows 函数转交参数时再使用其实际 ABI。runtime 沿原 Unicorn 生命周期处理停止与继续。
 
 静态 handler 定义项由本文件以 `API_EXPORT` 宏按所属 DLL 直接给出，定义项的 function 指针由 api 在模块装载匹配时回填、卸载时清除，见[实际同原型 API 入口](#实际同原型-api-入口)。`process_init` 只写本 ABI 的 PEB 调试初态，不交付对象或长期状态。
 

@@ -46,8 +46,8 @@ typedef enum query_node_kind {
 } query_node_kind_t;
 typedef struct query_node {
     query_node_kind_t kind; /* 构造解析器写，evaluate 据此选择运算；发布后只读。 */
-    struct query_node * __ptr64 left, * __ptr64 right; /* 节点拥有左右子树；求值借用，最终随根后序释放。 */
-    wchar_t * __ptr64 text; /* 解析时复制的属性名/字符串；求值借用，随节点由计划释放。 */
+    struct query_node * left, * right; /* 节点拥有左右子树；求值借用，最终随根后序释放。 */
+    wchar_t * text; /* 解析时复制的属性名/字符串；求值借用，随节点由计划释放。 */
     long double number; /* NUMBER 节点的解析常量；仅 kind 选中时读取。 */
     bool boolean; /* 仅 BOOLEAN 节点使用的解析值。 */
 } query_node_t;
@@ -55,7 +55,7 @@ typedef enum query_value_kind { VALUE_NULL, VALUE_STRING, VALUE_NUMBER, VALUE_BO
 typedef struct query_value {
     query_value_kind_t kind; /* 本次求值产生的类型；比较和 truth 只消费有效成员。 */
     VARIANT owned; /* 属性读取取得的值，evaluate 完成后 VariantClear；string 可借用其中 BSTR。 */
-    const wchar_t * __ptr64 string; /* 借用 owned.BSTR 或条件树节点文本，不取得独立字符串所有权。 */
+    const wchar_t * string; /* 借用 owned.BSTR 或条件树节点文本，不取得独立字符串所有权。 */
     long double number; /* 属性类型解码或数字节点产生；局部比较使用。 */
     bool boolean; /* 布尔节点或运算结果，truth 消费。 */
 } query_value_t;
@@ -63,22 +63,22 @@ typedef struct query_value {
  * query_node_t 仍拥有各节点字符串，不借用构建期 BSTR。 */
 typedef struct wbem_query {
     volatile LONG refs; /* 创建引用为 1；AddRef/Release 原子更新，最后 Release 回收整个计划。 */
-    const wbem_class_t * __ptr64 klass; /* 静态定义；构造完成的查询计划始终命中固定类。 */
-    query_node_t * __ptr64 condition; /* 唯一条件树根；计划拥有整树，无条件时为空，最后 Release 沿子树释放。 */
+    const wbem_class_t * klass; /* 静态定义；构造完成的查询计划始终命中固定类。 */
+    query_node_t * condition; /* 唯一条件树根；计划拥有整树，无条件时为空，最后 Release 沿子树释放。 */
     VARIANT processor_id; /* CPU 计划由原调用线程捕获，跨线程求值使用同一值；其它类为空。 */
-    wchar_t * __ptr64 * __ptr64 projection; /* 构造者拥有各字段名；全属性计划为空。 */
+    wchar_t * * projection; /* 构造者拥有各字段名；全属性计划为空。 */
     uint64_t projection_count; /* 投影字段数，selected/GetNames 消费。 */
 } wbem_query_t;
 typedef struct query_parser {
-    const wchar_t * __ptr64 cursor, * __ptr64 begin; /* lexer 推进的位置及当前 token 起点；借用构建期文本至 parse 返回。 */
-    wbem_query_t * __ptr64 query; /* 本次唯一正在构造的计划，node 将新节点纳入其释放链。 */
+    const wchar_t * cursor, * begin; /* lexer 推进的位置及当前 token 起点；借用构建期文本至 parse 返回。 */
+    wbem_query_t * query; /* 本次唯一正在构造的计划，node 将新节点纳入其释放链。 */
     bool failed; /* 词法或语法解析写入，parse 据此结束本次构造。 */
     uint64_t length; /* lexer 写入的当前 token 长度，identifier/literal 借此复制片段。 */
     query_token_t token; /* lexer 写入，递归下降解析消费。 */
 } query_parser_t;
 ```
 
-内部消费者直接读取已持引用 query 的 klass，不设置纯 getter。名称匹配直接调用 _wcsicmp；词法中的 ASCII 十进制、十六进制字符按语法范围直接判断，数值转换直接使用 wcstold 并消费其结束位置。需要保留的文本在实际 identifier/literal 构造处取得存储、以 64 位指针 memcpy 后写入终止符。解析失败事实直接写本次 parser.failed，不通过状态设置包装函数。
+内部消费者直接读取已持引用 query 的 klass，不设置纯 getter。名称匹配直接调用 _wcsicmp；词法中的 ASCII 十进制、十六进制字符按语法范围直接判断，数值转换直接使用 wcstold 并消费其结束位置。需要保留的文本在实际 identifier/literal 构造处取得存储、以本处原生指针 memcpy 后写入终止符。解析失败事实直接写本次 parser.failed，不通过状态设置包装函数。
 
 ### 查询计划与取值接口
 
@@ -89,21 +89,21 @@ typedef struct query_parser {
  * 调用方已排除明确的系统原型请求；本函数不接收或复制 PROTOTYPE 状态。
  * 返回构造完成的查询计划，初始引用计数为 1；私有操作不持 COM 引用。
  * WQL 表外返回 NULL；画像表达式不支持或内部操作失败经 common 终止。 */
-wbem_query_t * __ptr64 wbem_query_create_wql(BSTR text);
+wbem_query_t * wbem_query_create_wql(BSTR text);
 /* caller 已取得静态固定类；直接构造全属性、无条件的查询计划；同上构建和失败边界。 */
-wbem_query_t * __ptr64 wbem_query_create_class(const wbem_class_t * __ptr64 klass);
+wbem_query_t * wbem_query_create_class(const wbem_class_t * klass);
 /* 持有效引用的线程可原子增加内部计划引用；不取得 COM/provider 对象、不持项目锁。 */
-void wbem_query_add_ref(wbem_query_t * __ptr64 query);
+void wbem_query_add_ref(wbem_query_t * query);
 /* 发布后可由实际持引用的线程调用；最后引用清理树、投影、VARIANT 及记录。
  * 不持项目锁，不调用 provider/sink；不产生等待结果或转移静态类所有权。 */
-void wbem_query_release(wbem_query_t * __ptr64 query);
+void wbem_query_release(wbem_query_t * query);
 /* 成功输出的 VARIANT 归 caller VariantClear；发布后的读取不依赖 env 当前层。 */
-bool wbem_query_value(wbem_query_t * __ptr64 query, ULONG instance_index, LPCWSTR property, VARIANT * __ptr64 value, CIMTYPE * __ptr64 type);
+bool wbem_query_value(wbem_query_t * query, ULONG instance_index, LPCWSTR property, VARIANT * value, CIMTYPE * type);
 /* 对完整固定候选求值；返回是否匹配，不受投影影响，不创建 COM 对象。
  * query/节点仅本次借用，内部临时 VARIANT 在求值结束时清理；无项目锁、非 VEH。 */
-bool wbem_query_matches(wbem_query_t * __ptr64 query, ULONG instance_index);
+bool wbem_query_matches(wbem_query_t * query, ULONG instance_index);
 /* 只读投影选择，允许对象叶锁内读取。 */
-bool wbem_query_selected(wbem_query_t * __ptr64 query, LPCWSTR property);
+bool wbem_query_selected(wbem_query_t * query, LPCWSTR property);
 ```
 
 ### 查询构造的私有声明
@@ -116,34 +116,34 @@ bool wbem_query_selected(wbem_query_t * __ptr64 query, LPCWSTR property);
  * identifier/literal 返回计划拥有的字符串，node 接手左右子树；
  * operand/predicate/conjunction/disjunction 借用同一解析器并返回计划拥有的子树。
  * 字符扫描和数值转换无外部调用等待；实际私有分配失败或表内语法无法生成时，在发现处直接 common_failure_fatal 记录具体操作或语法位置并终止。 */
-static wchar_t * __ptr64 identifier(const query_parser_t * __ptr64 p);
-static bool word(const query_parser_t * __ptr64 p, const wchar_t * __ptr64 text);
+static wchar_t * identifier(const query_parser_t * p);
+static bool word(const query_parser_t * p, const wchar_t * text);
 static bool name_char(wchar_t c);
-static const wchar_t * __ptr64 number_end(const wchar_t * __ptr64 s);
-static void next(query_parser_t * __ptr64 p);
-static query_node_t * __ptr64 node(query_parser_t * __ptr64 p, query_node_kind_t kind, query_node_t * __ptr64 left, query_node_t * __ptr64 right);
-static wchar_t * __ptr64 literal(const query_parser_t * __ptr64 p);
-static query_node_t * __ptr64 operand(query_parser_t * __ptr64 p);
-static query_node_t * __ptr64 predicate(query_parser_t * __ptr64 p);
-static query_node_t * __ptr64 conjunction(query_parser_t * __ptr64 p);
-static query_node_t * __ptr64 disjunction(query_parser_t * __ptr64 p);
-static const wbem_class_t * __ptr64 parse_head(const wchar_t * __ptr64 text, const wchar_t * __ptr64 * __ptr64 after_class);
-static bool parse(wbem_query_t * __ptr64 q, const wchar_t * __ptr64 text, uint64_t length, const wchar_t * __ptr64 after_class);
+static const wchar_t * number_end(const wchar_t * s);
+static void next(query_parser_t * p);
+static query_node_t * node(query_parser_t * p, query_node_kind_t kind, query_node_t * left, query_node_t * right);
+static wchar_t * literal(const query_parser_t * p);
+static query_node_t * operand(query_parser_t * p);
+static query_node_t * predicate(query_parser_t * p);
+static query_node_t * conjunction(query_parser_t * p);
+static query_node_t * disjunction(query_parser_t * p);
+static const wbem_class_t * parse_head(const wchar_t * text, const wchar_t * * after_class);
+static bool parse(wbem_query_t * q, const wchar_t * text, uint64_t length, const wchar_t * after_class);
 /* 创建引用为 1；静态 klass 只借用。capture_processor_id 仅在发布前原 caller 线程取值，
  * 将实际 VARIANT 交计划持有，最后 query_release 清理。 */
-static wbem_query_t * __ptr64 query_create(const wbem_class_t * __ptr64 klass);
-static void capture_processor_id(wbem_query_t * __ptr64 q);
+static wbem_query_t * query_create(const wbem_class_t * klass);
+static void capture_processor_id(wbem_query_t * q);
 /* 以下为发布后只读条件求值：输入计划/节点/字符串均借用，不持项目锁或调用 provider。
  * property_value 产生的 owned VARIANT 由本次 evaluate 清理；truth 保留 NULL 三值语义，
  * 比较/LIKE 只消费本地值；返回布尔或局部 query_value，不创建 COM 结果对象。 */
-static bool like_set(const wchar_t * __ptr64 * __ptr64 pattern, wchar_t value);
-static bool like(const wchar_t * __ptr64 value, const wchar_t * __ptr64 pattern);
+static bool like_set(const wchar_t * * pattern, wchar_t value);
+static bool like(const wchar_t * value, const wchar_t * pattern);
 static query_value_t boolean_value(int value);
 static int truth(query_value_t value);
-static void value_from_variant(query_value_t * __ptr64 v, CIMTYPE type);
-static query_value_t property_value(const query_node_t * __ptr64 n, wbem_query_t * __ptr64 q, ULONG instance_index);
+static void value_from_variant(query_value_t * v, CIMTYPE type);
+static query_value_t property_value(const query_node_t * n, wbem_query_t * q, ULONG instance_index);
 static int compare(query_value_t a, query_value_t b);
-static query_value_t evaluate(const query_node_t * __ptr64 n, wbem_query_t * __ptr64 q, ULONG instance_index);
+static query_value_t evaluate(const query_node_t * n, wbem_query_t * q, ULONG instance_index);
 ```
 
 ## 画像 SELECT 计划

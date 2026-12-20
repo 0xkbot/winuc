@@ -11,7 +11,7 @@ hardware 是 handler 内的唯一硬件画像来源：固定字段、缓存规�
 - 画像由 HOST 初始化线程在 guest 执行前建立；`hardware_init` 在该时点写入承载 PEB。样本 API/COM 查询入口在 GUEST 的原调用线程、样本环境和样本栈中运行；HOST 的 CPUID 仿真及共享页读取在当前后端路径消费同一画像。数据归属不改变调用端，各路径均不持项目锁或在 VEH 中执行画像查询。
 - 命中画像的查询由本次 handler 直接生成结果；表外查询、普通对象创建、真实资源操作和调用继续交 Windows。
 - API、COM、指令与共享页的硬件输出必须消费同一画像，不能为目录归属删减 CPUID 输出。
-- 画像内容按[数据访问与执行上下文](../../../../architecture.md#数据访问与执行上下文)以统一 64 位指针读取；外部 ABI 差异只在真实调用边界处理。
+- 画像内容按[数据访问与执行上下文](../../../../architecture.md#数据访问与执行上下文)以承载 ABI 的原生指针读取；外部 ABI 差异只在真实调用边界处理。
 
 | 实现文件 | 职责 |
 |---|---|
@@ -31,7 +31,7 @@ hardware 是 handler 内的唯一硬件画像来源：固定字段、缓存规�
 
 ## 类型与接口
 
-runtime.h 声明唯一画像、处理器能力、Windows/COM 输出入口与专项数据生成接口；runtime_int.h 声明跨文件共享的目录、字段与查询类型。`hardware_cpuid` 负责画像合成。通用 Windows API 的同原型 handler 按 registry、device、volume、system、process 和 display 文件分工，这些入口在 handler 整体内负责原调用、输出布局及日志。设备/注册表字段、目录选择与 PCI/磁盘/CPU 固定身份的生成算法同源编译为承载 ABI 版本及 PE32 承载的 AMD64 版本；SetupAPI 属性生成、注册表目录计数与按序号取值、ANSI 值转换只由承载 ABI 的 handler 消费，因此只编译承载 ABI 版本，这些 handler 仍在 GUEST 调用帧中执行。原生 AMD64 的注册表目录定位继续复用同源的设备实例身份生成算法。
+runtime.h 声明唯一画像、处理器能力、Windows/COM 输出入口与专项数据生成接口；runtime_int.h 声明跨文件共享的目录、字段与查询类型。`hardware_cpuid` 负责画像合成。通用 Windows API 的同原型 handler 按 registry、device、volume、system、process 和 display 文件分工，这些入口在 handler 整体内负责原调用、输出布局及日志。设备/注册表字段、目录选择、PCI/磁盘/CPU 身份、SetupAPI 属性、ANSI 值及拓扑生成算法均只编译为当前后端的承载 ABI，供所属 handler 在真实 GUEST 帧消费。PE32 不再内嵌 AMD64 画像业务代码；原生 x64 后端继续使用同源算法和自己的实际系统布局。
 
 ### 必需硬件画像
 
@@ -122,14 +122,14 @@ static inline unsigned hardware_logical_processors(void);
 ```c
 /* 当前HOST/GUEST直接调用，无项目锁、非VEH，不执行Uc/guest/用户hook。
  * regs是当前Uc型号的四个CPUID输出槽，原地应用一次画像；不切ABI或上下文。 */
-void hardware_cpuid(unsigned leaf, unsigned sub, unsigned * __ptr64 regs);
+void hardware_cpuid(unsigned leaf, unsigned sub, unsigned * regs);
 /* 先uc_win_x86_cpuid读取当前Uc的原始型号，再hardware_cpuid应用一次画像；不执行用户hook。 */
-void hardware_query_cpuid(unsigned leaf, unsigned sub, unsigned * __ptr64 regs);
+void hardware_query_cpuid(unsigned leaf, unsigned sub, unsigned * regs);
 /* feature 为 Windows PF 编号；读取同一 CPUID 数据及 Windows 可用性，返回 BOOL。
  * 共享页的ProcessorFeatures[0..63]与IsProcessorFeaturePresent消费同一查询结果。 */
 BOOL hardware_processor_feature(DWORD feature);
 /* 返回画像中该 scope 对应的 L2 规格。 */
-const hardware_cache_profile_t * __ptr64 hardware_scope_l2(hardware_cache_scope_t scope) UC_ABI(hardware_scope_l2);
+const hardware_cache_profile_t * hardware_scope_l2(hardware_cache_scope_t scope) UC_ABI(hardware_scope_l2);
 
 ```
 
@@ -186,7 +186,7 @@ static const struct {
 ```c
 /* runtime.h：无项目锁、非VEH；返回私有堆UTF-8字符串，由调用方common_free。
  * 分配与UTF-8转换实际失败沿common边界处理。 */
-char * __ptr64 hardware_utf8(const wchar_t * __ptr64 text);
+char * hardware_utf8(const wchar_t * text);
 
 ```
 
@@ -202,7 +202,7 @@ typedef struct hardware_value {
 } hardware_value_t;
 /* 就地将字符串类型转为 ACP，并改写 length；非字符串保持原值。
  * 本 ABI、无项目锁、非 VEH；编码结果供本次 A 入口消费。 */
-void hardware_value_ansi(hardware_value_t * __ptr64 value);
+void hardware_value_ansi(hardware_value_t * value);
 ```
 
 `type` 为注册表值类型，`length` 为 `bytes` 中结果的字节数。`hardware_value_ansi` 仅就地转换字符串类型；registry 和 device 各自处理 API 输出协议。
@@ -224,7 +224,7 @@ void hardware_cpu_id(wchar_t id[256]) UC_ABI(hardware_cpu_id);
 
 ### 画像内部读取与字节接口
 
-画像内容按[数据访问与执行上下文](../../../../architecture.md#数据访问与执行上下文)以统一 64 位指针读取，字节复制直接使用 memcpy，清零、长度和字符串拼接直接使用 memset、wcslen 与 wcscat，不为 ABI 再包一层同参函数。输出缓冲归本次调用方，字符串固定内容及容量由本章画像定义决定；实际异常沿 Windows 原调用帧处理。
+画像内容按[数据访问与执行上下文](../../../../architecture.md#数据访问与执行上下文)以承载 ABI 的原生指针读取，字节复制直接使用 memcpy，清零、长度和字符串拼接直接使用 memset、wcslen 与 wcscat，不为 ABI 再包一层同参函数。输出缓冲归本次调用方，字符串固定内容及容量由本章画像定义决定；实际异常沿 Windows 原调用帧处理。
 
 固定画像的 ACP 转换在 registry、device 等实际输出点直接调用相应 Windows 转换函数，传入明确的源长度和目标容量。转换属于外部原型边界，字段长度分别以字节或 wchar_t 数表达；不创建另一套画像编码接口，也不改变普通 A/W API 的契约。固定画像的原生 Windows ANSI 代码页（ACP）转换通过 native ntdll 的 RtlMultiByteToUnicodeN / RtlUnicodeToMultiByteN 接受显式源长度和目标容量，包含终止符时显式计入源长度；它不替代普通 A/W API 的通用编码行为。RTL 使用系统启动时的 ACP，且容量截断不以失败状态表达，见 [MultiByteToUnicodeN](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlmultibytetounicoden) 和 [UnicodeToMultiByteN](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-rtlunicodetomultibyten)。
 
@@ -250,13 +250,13 @@ void hardware_init(void);
  * true：本次已生成最终 NTSTATUS 与实际交付 bytes，包括缓冲不足或部分输出；
  * false：表外请求，未写 guest 输出，调用方以原形参直接调用原 API，忽略 status / bytes。
  * input 先消费至本次局部结果，允许 input / output 共用缓冲。 */
-bool hardware_device_output(ULONG control, const void * __ptr64 input, void * __ptr64 output,
-    ULONG capacity, NTSTATUS * __ptr64 status, uint64_t * __ptr64 bytes);
+bool hardware_device_output(ULONG control, const void * input, void * output,
+    ULONG capacity, NTSTATUS * status, uint64_t * bytes);
 ```
 
-DeviceIoControl 与 NtDeviceIoControlFile 的实际 handler 调用同一 `hardware_device_output` 生成器；生成器的输入指针与字节数按[数据访问与执行上下文](../../../../architecture.md#数据访问与执行上下文)统一为 64 位，返回之后才按实际 Win32/NT 输出槽宽度写出结果。Win32 入口使用 status / bytes 填写 returned、OVERLAPPED 与 BOOL；失败时将 BUFFER_OVERFLOW 映射为 ERROR_MORE_DATA，其余缓冲不足结果映射为 ERROR_INSUFFICIENT_BUFFER，成功时不改 LastError。
+DeviceIoControl 与 NtDeviceIoControlFile 的实际 handler 调用同一 `hardware_device_output` 生成器；生成器使用承载 ABI 的普通输入指针，字节数按[数据访问与执行上下文](../../../../architecture.md#数据访问与执行上下文)保留其计数宽度，返回之后才按实际 Win32/NT 输出槽宽度写出结果。Win32 入口使用 status / bytes 填写 returned、OVERLAPPED 与 BOOL；失败时将 BUFFER_OVERFLOW 映射为 ERROR_MORE_DATA，其余缓冲不足结果映射为 ERROR_INSUFFICIENT_BUFFER，成功时不改 LastError。
 
-承载 ABI 与 WoW64 原生 AMD64 的 NT 入口分别填写其 ABI 的 IO_STATUS_BLOCK（IOSB），并直接返回生成器给出的同一 NTSTATUS。Win32 的实际错误输出由入口写入。长度协议见[失败边界](#失败边界)，卷信息入口独立按信息类生成。
+各后端的受监控 NT 入口填写其承载 ABI 的 IO_STATUS_BLOCK（IOSB），并直接返回生成器给出的同一 NTSTATUS。Win32 的实际错误输出由入口写入。长度协议见[失败边界](#失败边界)，卷信息入口独立按信息类生成。
 
 #### 画像的匿名局部布局
 
@@ -277,8 +277,8 @@ union {
 /* runtime/handler/hardware/hardware.c 的文件私有声明。 */
 /* geometry 填本次固定几何；descriptor_string 在 bytes+offset 写 ACP 文本，
  * 返回下一字节偏移；缓冲属于本次设备输出，编码失败沿既定边界。 */
-static void geometry(DISK_GEOMETRY * __ptr64 output);
-static ULONG descriptor_string(BYTE * __ptr64 bytes, ULONG offset, const wchar_t * __ptr64 text);
+static void geometry(DISK_GEOMETRY * output);
+static ULONG descriptor_string(BYTE * bytes, ULONG offset, const wchar_t * text);
 ```
 
 ## 执行流程

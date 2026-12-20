@@ -100,9 +100,9 @@ API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);
 
 `NtSuspendThread` 的两个入口分别消费普通函数 ABI 和门参数约定，再进入同一个线程 handler。`NtReadFile` 示例只登记签名，直接执行原生门并记录日志。系统调用覆盖以本模式定义的 hook 或 signature 是否非空表达；普通导出的自动签名关联不扩大 syscall 覆盖，冷门未登记服务保留原服务号执行且不打印 syscall 日志。
 
-WoW64 所需 x64 handler 来自各所属文件共源编译的 x64 代码，对应宏在 AMD64 编译单元展开为 x64 注册节项，按实际 x64 导出建立函数项并关联 x64 handler；x86 同名函数项仍指向 x86 handler，原有 x86 函数项保持原状。实际 x64 目标是新的地址函数项；handler 内部只处理真实外部布局和必要策略差异。一个真实 API 的全部干预仍在其所属的同一个 handler 内完成。
+每个构建只生成承载 ABI 的普通及 syscall 业务登记：PE32 为 x86，原生 x64 为 AMD64。WoW64 不编译内嵌 x64 handler，不生成 x64 注册节或关联 x64 签名；原生 AMD64 接口及门保留原参数直接执行，完整执行交接归 context。一个受监控 API 的全部干预仍由其唯一 handler 完成。
 
-这里的 x64 登记说明 handler 与签名的实际 ABI；PE32 承载中的静态符号地址仍是构建期确定的 32 位来源，零扩展存入统一 64 位槽位，机制见 [PE32 内的原生代码承载](../context/context_carrier.md#pe32-内的原生代码承载)。
+PE32 业务静态登记按承载 ABI 使用本映像的原生指针和地址槽，名称、handler、签名及表指针均为32位，沿 PE32 链接与装载重定位保存。具体布局见[函数项与静态登记接口](../api/api.md#函数项与静态登记接口)；必要 AMD64 执行支持不参与业务登记，见 [PE32 代码承载](../context/context_carrier.md#pe32-内的原生代码承载)。
 
 ## 失败边界
 

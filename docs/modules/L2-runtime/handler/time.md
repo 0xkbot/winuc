@@ -25,7 +25,6 @@ API 时间输出与仿真 TSC、KUSER_SHARED_DATA 读取使用同一 runtime 时
 ```c
 /* time.c：真实同原型 handler，在 GUEST 中调用，无项目锁、非 VEH。
  * 原函数取自所属普通调用静态定义项 function 指向的导出函数项 target；定义项的 function 由 api 在模块装载匹配时回填、卸载时清除。
- * 同址导出及转发别名共用同一导出函数项的目标、handler 和签名；不同地址不因同名合并。
  * Windows 负责等待、异常和真实对象生命周期；syscall 入口仅解码门参数后调用同一 handler。 */
 /* 只缩短既定有限纯延时；原调用正常完成后才补足虚拟经过时间。 */
 static VOID WINAPI hook_kernel32_sleep(DWORD milliseconds);
@@ -158,7 +157,7 @@ sequenceDiagram
     H-->>H: 按原 ABI 返回
 ```
 
-替代用的 NT interval 只在本次 HOOK 的 C 帧中存活，不改写原输入缓冲或样本参数槽。HOOK 在当前 GUEST 帧按外部原型的字段宽度，以完整 64 位指针和 memcpy 读取 interval；内存读取不要求位数切换。
+替代用的 NT interval 只在本次 HOOK 的 C 帧中存活，不改写原输入缓冲或样本参数槽。HOOK 在当前 GUEST 帧按外部原型的字段宽度，以本处原生指针和 memcpy 读取 interval；内存读取不要求位数切换。
 
 只有正常完成（Sleep 返回、SleepEx 返回 0、NtDelayExecution 返回 `STATUS_SUCCESS`）才补足完整请求的时长；实际失败时保留原结果。补时以开始时点加请求时长为目标，通过 `runtime_time_advance(target)` 由该接口补足尚缺时长，因此并发重叠的延时不会重复累加。
 
@@ -197,9 +196,9 @@ _time64 时间改写
 clock 时间改写
 ```
 
-### 时间的 WoW64 原生入口
+### 时间的原生 x64 后端入口
 
-原生 NtDelayExecution、NtQuerySystemTime、NtQueryPerformanceCounter 和 RtlQueryPerformanceCounter 保留真实同原型 AMD64 调用帧，按原原型进入同一个时间 API handler；syscall 版本只适配真实门参数，原返回及错误按本章定义。handler 在当前 ABI 普通调用 runtime 的五项共享时间能力，不直接访问共享时间状态，也不调用 C32 时间辅助函数。原请求、替代 interval 和开始时点均由本次真实 GUEST 调用帧持有；原生入口已按本次实际 ABI 进入，interval 按该原型直接读取。真实计数器在实际消费点直接调用本 ABI 的 QueryPerformanceCounter，不增加计数器包装或由 context 中转系统入口，规则见 [common 真实计数器读取](../../L1-common/core.md#真实计数器读取)；不复制时间基准，也不另设 elapsed/wall/qpc 包装或完成回调协议。所属 ABI 代码地址直接记入登记数组，不另设发布地址的函数声明；调用时不持有项目锁，也不在 VEH 中执行。正常缩短延时完成后本地补时；查询在实际输出写入后经 `trace_log` 记录改写动作，返回值由真实返回后的统一 API 日志记录。
+原生 x64 后端的 NtDelayExecution、NtQuerySystemTime、NtQueryPerformanceCounter 和 RtlQueryPerformanceCounter 保留真实同原型 AMD64 调用帧，按原原型进入同一个时间 API handler；syscall 版本只适配真实门参数，原返回及错误按本章定义。handler 在当前 ABI 普通调用 runtime 的五项共享时间能力，不直接访问共享时间状态，也不调用 C32 时间辅助函数。原请求、替代 interval 和开始时点均由本次真实 GUEST 调用帧持有；原生入口已按本次实际 ABI 进入，interval 按该原型直接读取。真实计数器在实际消费点直接调用本 ABI 的 QueryPerformanceCounter，不增加计数器包装或由 context 中转系统入口，规则见 [common 真实计数器读取](../../L1-common/core.md#真实计数器读取)；不复制时间基准，也不另设 elapsed/wall/qpc 包装或完成回调协议。所属 ABI 代码地址直接记入登记数组，不另设发布地址的函数声明；调用时不持有项目锁，也不在 VEH 中执行。正常缩短延时完成后本地补时；查询在实际输出写入后经 `trace_log` 记录改写动作，返回值由真实返回后的统一 API 日志记录。
 
 ## 状态、所有权与期限
 

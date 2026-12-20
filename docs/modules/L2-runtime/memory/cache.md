@@ -25,10 +25,10 @@ void runtime_cache_flush(void);
 ```c
 /* runtime_int.h 内部常量：范围事件跨度超过该页数时按全清事件发布；登记节点未消费事件达到该节点数时折叠为 all。 */
 enum { CACHE_RANGE_PAGE_LIMIT = 0x400, CACHE_PENDING_LIMIT = 64 };
-/* runtime 内部事件；指针、范围及读者数固定为 64 位，整对象按 8 字节对齐。
+/* runtime 内部事件；对象及链指针使用承载 ABI 宽度，范围与读者数保留声明的数值宽度和所需对齐。
  * 发布后范围不再修改，readers 在 cache 叶锁下消费。 */
 typedef struct runtime_cache_event {
-    _Alignas(8) struct runtime_cache_event * __ptr64 next; /* 发布者在叶锁内串链；消费/回收遍历，节点引用归零后锁外释放。 */
+    struct runtime_cache_event * UC_HOST_PTR next; /* 发布者在叶锁内串链；消费/回收遍历，节点引用归零后锁外释放。 */
     uint64_t begin, end; /* 实际变更生产的半开区间；发布后只读，所属 Uc 同步消费。 */
     uint64_t readers; /* 发布时登记的实例数；sync/detach在cache锁内递减，归零后锁外释放。后建Uc没有旧TB，不引用旧事件。 */
     bool all; /* 全清事件置 true：覆盖共享 section 的执行别名，或范围超过页数上限升级；普通范围不合并不相交修改，只失效相交 TB。 */
@@ -36,20 +36,20 @@ typedef struct runtime_cache_event {
 /* 缓存登记节点，记录在全局线程记录 runtime_thread_record_t.cache 字段中；HOST/GUEST 发布者共享访问，
  * 全部字段由同一 cache 叶锁保护。Uc 取自所属记录的 runtime_thread_uc（按记录布局反查），不另存副本。 */
 typedef struct runtime_cache_registration {
-    struct runtime_cache_registration * __ptr64 next; /* attach/detach 维护进程登记链，仅借用各线程记录。 */
-    runtime_cache_event_t * __ptr64 pending; /* 发布者写首个待消费事件，所属 HOST 推进；detach 撤销引用。 */
+    struct runtime_cache_registration * UC_HOST_PTR next; /* attach/detach 维护进程登记链，仅借用各线程记录。 */
+    runtime_cache_event_t * UC_HOST_PTR pending; /* 发布者写首个待消费事件，所属 HOST 推进；detach 撤销引用。 */
 } runtime_cache_registration_t;
 
 /* 以下为 runtime_int.h 内部执行协作；所属 Uc 的 HOST 执行边界消费。
  * 无请求不变更缓存，不读取 guest。 */
 /* uc 必须属于本承载线程，借用不转移所有权；仅锁内取事件，锁外失效相交 TB 与对应 TLB，不增加公开停止结果。 */
-void runtime_cache_sync(uc_engine * __ptr64 uc);
+void runtime_cache_sync(uc_engine * uc);
 ```
 
 ```c
 /* runtime_int.h 内部协作：uc 是本线程唯一 Uc，借用至关闭或线程回收；登记不转移所有权。 */
 /* HOST 创建路径调用，可短暂取得 cache 叶锁；节点为全局线程记录的 cache 字段，不另分配登记对象。 */
-void runtime_cache_attach(uc_engine * __ptr64 uc);
+void runtime_cache_attach(uc_engine * uc);
 /* 摘除本线程节点并撤销 pending 引用，锁外释放已无人引用的事件。 */
 /* 本线程 HOST/GUEST 关闭或线程回收路径调用，无调用方锁、非 VEH。
  * 只修改唯一登记节点和事件引用，不操作 TB/TLB、不执行 Uc、不切上下文；
@@ -74,7 +74,7 @@ flowchart TD
 
 本节定义接管实例的变更驱动失效；普通 Uc 保留原有缓存行为。
 
-Unicorn 原有的 SMC 检测依赖引擎私有 RAM 块与 `MemoryRegion`，接管实例没有这些结构，不能复用该路径。接管实例改为在真实写入地址上复用 Unicorn 精确 SMC 失效流程，并以原 `PageDesc` 页成员关系判定页面是否仍有翻译块；页键直接取完整 guest 地址，Windows 构建的 RAM 偏移、翻译块页键及后端内部指针统一为 64 位，不经宿主 `uintptr_t` 收窄，见[动态代码与指令缓存](../../../windows/memory.md#动态代码与指令缓存)。
+Unicorn 原有的 SMC 检测依赖引擎私有 RAM 块与 `MemoryRegion`，接管实例没有这些结构，不能复用该路径。接管实例改为在真实写入地址上复用 Unicorn 精确 SMC 失效流程，并以原 `PageDesc` 页成员关系判定页面是否仍有翻译块；页键直接取完整 guest 地址，Windows 构建的 RAM 偏移与翻译块页键保留完整 GUEST 地址数值，后端对象对象及链指针使用承载 ABI 宽度；二者不混用，见[动态代码与指令缓存](../../../windows/memory.md#动态代码与指令缓存)。
 
 | 时点 | 动作 |
 |---|---|
@@ -89,7 +89,7 @@ Unicorn 原有的 SMC 检测依赖引擎私有 RAM 块与 `MemoryRegion`，接�
 | 本实例仿真 store / 原子写 | 写入路径按实际地址与长度失效相交 TB，并解除直链；再次执行才重译 |
 | `uc_mem_write` / `uc_vmem_write` | 写入区段在返回前失效相交 TB；复制可能部分完成时也失效本次尝试区段，不谎报精确完成量、不回滚字节；原生指令缓存刷新失败不撤销已经发生的 TB 失效 |
 | Protect、decommit、release、解除映射及同址重新映射 | 在系统实际完成的范围发布失效，同时刷新必要 TLB；未完成部分不作为成功变更发布 |
-| 本进程 `FlushInstructionCache` / `NtFlushInstructionCache` 成功 | 系统原调用照常完成，再发布翻译失效；整进程请求（`lpBaseAddress == NULL`）或请求范围涉及 section 映射（`MEM_IMAGE` / `MEM_MAPPED`，存在同一 section 的执行别名）时发布全清事件，其余私有内存按请求范围发布范围事件；handler 侧的发布时序见[指令缓存同步](../handler/memory_hook.md#指令缓存同步) |
+| 承载 ABI 受监控的本进程 `FlushInstructionCache` / `NtFlushInstructionCache` 成功 | 系统原调用照常完成，再发布翻译失效；整进程请求（`lpBaseAddress == NULL`）或请求范围涉及 section 映射（`MEM_IMAGE` / `MEM_MAPPED`，存在同一 section 的执行别名）时发布全清事件，其余私有内存按请求范围发布范围事件；handler 侧的发布时序见[指令缓存同步](../handler/memory_hook.md#指令缓存同步) |
 | 原 UC 显式范围失效或全部清除 | 保留原接口与语义；范围失效直接消费接管实例的真实 guest 页键，不先读取已改权或解除映射的代码 |
 
 原生代码修改沿 Windows 的[动态代码与指令缓存](../../../windows/memory.md#动态代码与指令缓存)契约完成同步。后端把系统指令缓存刷新适配到 UC 翻译失效；普通 API 返回和正常 callback 本身不是写入证据，不触发全量代码核对。没有写入通知、保护/映射变化或指令缓存刷新事件的原生裸写，不额外承诺在下一 TB 自动发现；不为它保留轮询，也不新增样本拒绝或错误分支。
@@ -113,7 +113,7 @@ Unicorn 原有的 SMC 检测依赖引擎私有 RAM 块与 `MemoryRegion`，接�
 ```c
 /* 登记链头；节点是各线程全局线程记录的 cache 字段（runtime_thread_record_t.cache）。
  * Uc 创建时登记，停止保留，关闭/线程回收摘链后可复用。 */
-static runtime_cache_registration_t * __ptr64 cache_registrations;
+static runtime_cache_registration_t * cache_registrations;
 /* cache叶锁保护的登记链，只借用各线程全局线程记录的 cache 字段；线程退出前必须摘链。 */
 
 ### 实例缓存登记接口
@@ -137,9 +137,9 @@ flowchart LR
 
 ```c
 /* 调用方持 cache 独占叶锁；摘下已无读者的事件前缀，返回待释放链所有权，不在锁内释放。 */
-static runtime_cache_event_t * __ptr64 cache_retire(void);
+static runtime_cache_event_t * cache_retire(void);
 /* 调用方已释放 cache 锁；消费摘下链并逐节点 common_free，返回后原链不可再用。 */
-static void cache_events_free(runtime_cache_event_t * __ptr64 events);
+static void cache_events_free(runtime_cache_event_t * events);
 /* HOST/GUEST，调用方无项目锁、非VEH；begin/end/all来自实际变更。
  * 跨度页数超过 CACHE_RANGE_PAGE_LIMIT 或某登记节点未消费事件达到 CACHE_PENDING_LIMIT 时按 all 发布；
  * 锁外分配事件，叶锁内串链、设置各登记节点pending并请求其它执行中Uc退出内层；折叠只推进该节点起点并撤销其旧引用；
@@ -184,7 +184,7 @@ Windows 提交、R/W、guard 与 region 逻辑 X 在原 UC 的 TLB 填充及实�
 /* hook 调用点直接读取原 uc_struct.tb_flush_count，不另包计数器读取接口。 */
 /* flush_count 为 callback 前代次；counted 为本条未完成指令已经过 count hook。 */
 /* 所属 HOST hook 返回边界；uc/jit_return 为当前执行输入，无项目锁，不取得对象；必要时退出旧 JIT 重取指。 */
-void uc_win_hook_return(uc_engine * __ptr64 uc, uintptr_t jit_return,
+void uc_win_hook_return(uc_engine * uc, uintptr_t jit_return,
                         unsigned flush_count, bool counted);
 ```
 

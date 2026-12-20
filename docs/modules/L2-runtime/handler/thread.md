@@ -101,8 +101,8 @@ FXSAVE 与 x86 FLOATING_SAVE_AREA 的实际语义转换统一归 [context](../co
 ```c
 /* 仅样本外部CONTEXT载荷的实际memcpy位于局部SEH内，实际AV/分页失败转为NTSTATUS。
  * 内部Uc访问和系统调用均在外；不要求memcpy独立被调帧或禁止内建展开。 */
-static NTSTATUS guest_context_flags(const CONTEXT * __ptr64 context, DWORD * __ptr64 flags);
-static NTSTATUS guest_context_copy(CONTEXT * __ptr64 guest, CONTEXT * __ptr64 local,
+static NTSTATUS guest_context_flags(const CONTEXT * context, DWORD * flags);
+static NTSTATUS guest_context_copy(CONTEXT * guest, CONTEXT * local,
     DWORD flags, bool output);
 ```
 
@@ -191,19 +191,15 @@ sequenceDiagram
 
 x86 的浮点权威格式为 FXSAVE：Get 的 FLOATING_POINT 请求转换为 FNSAVE，Set 仅选择 FLOATING_POINT 时将 x87 合入现有 FXSAVE，同时选择 EXTENDED_REGISTERS 时以后者为准。x64 顶层 MxCsr 随 FP 寄存器组一并处理。AVX 组件定位和复制使用系统 CONTEXT/XSTATE 布局，规则归 [context](../context/context.md#系统布局与复制)。Get/Set 的自定义任务读写目标 Uc 的虚拟 Dr0/1/2/3/6/7，不另做硬件安装、不触发仿真硬件断点；原 Set 的实际系统行为保留，暂停交接中的调试组保存、安装与恢复按上图执行。
 
-### 线程的 WoW64 原生入口
+### 线程的原生 x64 后端入口
 
-WoW64 native64 NtCreateThreadEx 直接执行原 Windows 调用；NtGetContextThread、NtSetContextThread 的 handler 使用真实 AMD64 原型。native64 NtSuspendThread / NtResumeThread 使用实际 AMD64 原型，沿相同的先暂停、保存 HOST 再安装 GUEST，先恢复 HOST 后调用 Resume 的时序执行；原型不改变目标上下文交接职责，也不把调用方的 GUEST 环境恢复等同于目标线程转换。受管 Get/Set 通过当前帧固定布局 CPU/虚拟调试寄存器临时值访问唯一 Uc 状态，不缓存 Get/Set 的临时 CONTEXT；Suspend 保存的 HOST 系统现场归同一线程身份记录，按实际目标格式采集和恢复。
+原生 x64 后端的 NtCreateThreadEx 直接执行原 Windows 调用；NtGetContextThread、NtSetContextThread 的 handler 使用真实 AMD64 原型。原生 x64 后端的 NtSuspendThread / NtResumeThread 使用实际 AMD64 原型，沿相同的先暂停、保存 HOST 再安装 GUEST，先恢复 HOST 后调用 Resume 的时序执行；原型不改变目标上下文交接职责，也不把调用方的 GUEST 环境恢复等同于目标线程转换。受管 Get/Set 通过当前帧固定布局 CPU/虚拟调试寄存器临时值访问唯一 Uc 状态，不缓存 Get/Set 的临时 CONTEXT；Suspend 保存的 HOST 系统现场归同一线程身份记录，按实际目标格式采集和恢复。
 
-原生 64 位调用帧先调用对应原目标，失败原样返回；成功后的自定义转换以[原生现场接口](../context/context_carrier.md#wow64-原生-amd64-适配契约)建立临时 AMD64 系统布局，共用 runtime 的 CPU 字段映射。Get 从 Uc 导出临时现场，由 RtlCopyContext 按调用方请求复制基础组；AVX 按调用方请求的 XSTATE 特性掩码定位，保留调用方的布局及压缩掩码，按请求处理浮点组。Set 先从 Uc 建立完整临时现场，再由 RtlCopyContext 合入请求组，转换后在本次 handler 返回前写回同一 Uc。
-
-### 线程原生入口声明
-
-WoW64的真实AMD64入口按本页实际hook原型编译；syscall handler按SYSCALL_ARG读取参数后普通调用同一hook。二者只区分真实外部ABI，不保存第二份CPU、导出函数项或策略函数。
+原生 64 位调用帧先调用对应原目标，失败原样返回；成功后的自定义转换以[系统现场接口](../context/context.md#系统布局与复制)建立临时 AMD64 系统布局，共用 runtime 的 CPU 字段映射。Get 从 Uc 导出临时现场，由 RtlCopyContext 按调用方请求复制基础组；AVX 按调用方请求的 XSTATE 特性掩码定位，保留调用方的布局及压缩掩码，按请求处理浮点组。Set 先从 Uc 建立完整临时现场，再由 RtlCopyContext 合入请求组，转换后在本次 handler 返回前写回同一 Uc。
 
 ### VEH 链首维护
 
-RtlAddVectoredExceptionHandler 在真实注册成功且 First 非零后，由本次 ABI 的真实调用帧直接调用 [runtime_veh_rehead](../context/context.md#veh-链维护)，将所属 Windows 链上的后端 VEH 重新置首。两种 ABI 共用 context_veh.c 的算法，各自持有链句柄和叶锁。原注册失败或 First 为零时直接返回原结果。
+RtlAddVectoredExceptionHandler 在真实注册成功且 First 非零后，由本次 ABI 的真实调用帧直接调用 [runtime_veh_rehead](../context/context.md#veh-链维护)，将所属 Windows 链上的后端 VEH 重新置首。各后端的承载 ABI 共用 context_veh.c 的链首维护算法。WoW64 仍在初始化登记必要 AMD64 VEH，但不监控 AMD64 RtlAddVectoredExceptionHandler，也不在该原调用后执行链首重排。原注册失败或 First 为零时直接返回原结果。
 
 AddVectoredExceptionHandler 的真实登记和我方 NX 链首维护由 runtime 的同原型入口完成，RemoveVectoredExceptionHandler 与 VCH 交 Windows；不改变既定异常认领范围。Windows 对非零 First 及实际返回值的定义见 [AddVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-addvectoredexceptionhandler) 和 [RemoveVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-removevectoredexceptionhandler)。
 

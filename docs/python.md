@@ -33,7 +33,7 @@ class Uc:
 | `path` | 字符串或 PathLike，可指向 EXE、DLL 或非 PE 原始二进制；相对路径由 Windows 按构造时的当前目录解析为完整路径，PE 的模块路径查询返回该原文件完整路径。省略时只准备实例和栈，由脚本分配并写入代码 |
 | `base` | `0` 由 Windows 选址；非零为 PE/raw 首选地址请求，实际地址读取 `uc.win_info.image_base`。PE 首选副本装载失败可按原文件装载；raw 首选地址不能取得时交 Windows 选址，实际分配失败才报错 |
 
-这里的 mode 说明构造初态。WoW64 样本后续通过天堂之门进入 x64 时仍使用同一 Uc、同一真实线程，实际模式由该逻辑 CPU 的 CS 状态继续表达。GUEST 模式、真实 HOST 代码的当前模式和被调用 Windows 函数的 ABI 分别沿[架构基础](architecture.md#线程上下文基础)处理。
+这里的 mode 说明构造初态。WoW64 样本后续通过天堂之门进入 x64 时仍使用同一 Uc、同一真实线程，实际模式由该逻辑 CPU 的 CS 状态继续表达；只保留 x86 API 和 x86 系统调用监控，x64 接口与门保留原地址、参数及原生返回，不进入 handler、签名或 API 日志。GUEST 模式、真实 HOST 代码的当前模式和被调用 Windows 函数的 ABI 分别沿[架构基础](architecture.md#线程上下文基础)处理。
 
 构造只装载文件、准备环境，不调用目标映像的入口、初始 TLS callback 或 DllMain；普通依赖 DLL 的装载初始化由 Windows 处理，见[装载职责](modules/L3-loader/image.md#执行职责边界)。文件以 MZ 开头时交 PE 装载路径，其余按原始字节装载；PE 装载失败不会退回 raw。初始化输出见下节 win_info。
 

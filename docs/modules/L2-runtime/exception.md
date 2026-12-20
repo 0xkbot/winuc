@@ -44,8 +44,8 @@ typedef struct runtime_exception_facts {
  * （RUNTIME_EXIT_CPU_FAULT）并请求退出，复制后由 Uc 持有至 runtime_execute 消费。
  * pc 为故障指令，next_pc 为软件中断续行；TF trap 的 pc 已是提交后的下一指令。
  * facts 仅在调用内借用；不执行样本或等待系统异常处理。x86 INT 2Eh 保留现有平台服务路由。 */
-void runtime_cpu_exception(uc_engine * __ptr64 uc,
-    const runtime_exception_facts_t * __ptr64 facts);
+void runtime_cpu_exception(uc_engine * uc,
+    const runtime_exception_facts_t * facts);
 ```
 
 ### 异常转换与初始化接口
@@ -69,9 +69,9 @@ extern int64_t runtime_breakpoint_delta[2];
  * 使系统分派帧取得原生提交 PC；ExceptionAddress 和参数保持故障事实。
  * 只补偿后端投递的断点，样本自行调用 RaiseException/NtRaiseException 保持原系统语义。
  * 返回 NtRaiseException 的 FirstChance 实参：普通异常为 true，fast-fail 为 false。 */
-bool runtime_exception_convert(uc_engine * __ptr64 uc,
-    const runtime_exception_facts_t * __ptr64 fault,
-    EXCEPTION_RECORD64 * __ptr64 exception, runtime_cpu_state_t * __ptr64 cpu);
+bool runtime_exception_convert(uc_engine * uc,
+    const runtime_exception_facts_t * fault,
+    EXCEPTION_RECORD64 * exception, runtime_cpu_state_t * cpu);
 ```
 
 初始化测量使用的两个 context 汇编原语（`context_trap_raise`、`context_trap_raise_resume`）的完整声明和约束归 [context 的初始化测量投递原语](context/context.md#初始化测量投递原语)。
@@ -84,7 +84,7 @@ bool runtime_exception_convert(uc_engine * __ptr64 uc,
 /* 当前执行线程在 HOST 的 Unicorn 故障生产处调用，调用时不持项目锁，也不位于 VEH 中。
  * cpu 仍由引擎拥有。
  * 收集本次 vector/software/pc/next_pc，走原 hook 消费与退出路径；不等待系统分派。 */
-static void win_cpu_exception(CPUState * __ptr64 cpu, int vector, bool software,
+static void win_cpu_exception(CPUState * cpu, int vector, bool software,
                               uint64_t pc, uint64_t next_pc);
 /* 读取本次 softfloat 状态，返回用于异常转换的原因位。 */
 static unsigned win_float_flags(float_status *status);

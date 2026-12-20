@@ -11,7 +11,7 @@ common 不依赖 runtime 或 loader，不读取 Uc、签名、pending 或具体�
 ```mermaid
 flowchart TD
     LOADER["loader 唯一 InitOnce 初始化线程"] --> COMMON["core：common_init<br/>系统入口、私有堆、页面与分配粒度"]
-    COMMON -->|"返回原生 ntdll 借用基址（loader 局部值）"| INIT["loader 交给 context_init / system_init / api_init"]
+    COMMON -->|"返回原生 ntdll 借用基址（loader 局部值）"| INIT["loader 交给 context_init"]
     COMMON --> TRACEINIT["trace：trace_init<br/>建立 trace 目录并预开 runtime-fault.log"]
     TRACEINIT --> PLATFORM["core：common_platform_init<br/>发布 g_platform_wine 与 DEP 策略"]
     PE["pe：读取已映射映像的直接导出"] -->|导出地址| INIT
@@ -28,7 +28,7 @@ flowchart TD
     REC --> RESULT["按所属接口返回错误或终止"]
 ```
 
-初始化由 loader 编排，common 只建立自身资源：core 的系统入口与私有堆先建立，trace 随后建立目录与诊断文件，平台初始化最后发布平台事实。pe 只读取已映射映像，不调用 Windows loader。trace 不查询 Uc、签名、pending 或具体策略，日志内容与记录时点由调用方决定。Windows 接管下调用日志始终开启。
+初始化由 loader 编排，common 只建立自身资源：core 的系统入口与私有堆先建立，trace 随后建立目录与诊断文件，平台初始化最后发布平台事实。pe 只读取已映射映像，不调用 Windows loader。trace 不查询 Uc、签名、pending 或具体策略，日志内容与记录时点由调用方决定。Windows 接管下承载 ABI 的调用日志始终开启。
 
 普通线程日志与诊断日志各自同步写入。线程登记取得日志句柄，线程退出关闭；执行停止和返回保留句柄。后端实际失败由发现处直接用格式串记录一次，随后按所属接口返回错误或终止。日志设施按可用契约使用，不为其自身失败设计处理流程。
 
@@ -37,13 +37,13 @@ flowchart TD
 | 源文件 | 文档 | 在链路中的作用 |
 |---|---|---|
 | core.c | [core](core.md) | 系统补充声明、系统入口与粒度、初始化与平台事实、私有堆、TLS 基础定位和完整 64 位地址访问 |
-| pe.c | [pe](pe.md) | 已映射 PE 的导出解析与统一 64 位指针读取 |
+| pe.c | [pe](pe.md) | 已映射 PE 的导出解析与承载 ABI 的原生指针读取 |
 | trace.c | [trace](trace.md) | 日志目录、线程日志文件、共源格式化与同步输出、后端诊断记录及致命终止 |
 
 ## 跨模块约定
 
-- 初始化顺序：loader 的唯一 InitOnce 回调依次调用 `common_init`、`trace_init`、`common_platform_init`；`common_init` 返回的原生 ntdll 基址只作为 loader 的局部值交给 context、system 与 api 的初始化，common 不保存运行期模块基址副本。
-- 统一内部表示：自有结构统一使用 64 位版本，普通读取使用完整 64 位指针和 memcpy，在实际地址所需的模式中执行；本端进入 x64 保持原归属，数据所有权不要求 HOST/GUEST 交接；规则与消费者表见 [core 访存与参数](core.md#访存与参数)。
+- 初始化顺序：loader 的唯一 InitOnce 回调依次调用 `common_init`、`trace_init`、`common_platform_init`；`common_init` 返回的原生 ntdll 基址只作为 loader 的局部值交给 context 的初始化，common 不保存运行期模块基址副本。
+- 统一内部表示：自有结构使用承载 ABI 的原生布局，普通读取使用本处原生指针和 memcpy，在实际地址所需的模式中执行；本端进入 x64 保持原归属，数据所有权不要求 HOST/GUEST 交接；规则与消费者表见 [core 访存与参数](core.md#访存与参数)。
 - TLS 定位：`common_host_tls_slot` / `common_thread_tls` 只提供 HOST 后端模块 TLS 块的借用地址，不解释 Uc 或执行阶段；配对环境与字段归 runtime，系统原表及模块块由 Windows 维护，见 [core TLS 定位声明](core.md#tls-定位声明)。
 - 平台事实：`g_platform_wine` 由 `common_platform_init` 唯一写入，之后进程期只读，exception、syscall、thread 与 crypto 只读借用，见 [core 平台事实声明](core.md#平台事实声明)。
 - 日志：调用方形成文本并决定记录时点，trace 只加前缀、格式化并同步写入；后端实际失败在发现处记录一次，可返回者沿原接口返回，不能继续者终止，见 [trace 致命终止](trace.md#致命终止)。

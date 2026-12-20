@@ -10,7 +10,7 @@ wbem 在 handler 中承担 [固定画像直接应答](../hardware/hardware.md#�
 
 - 真实服务和本地 vtable 方法地址在 guest 执行前、无项目锁且非 VEH 的 HOST 真实调用帧中取得并登记；运行期查询在 GUEST 的 COM 调用帧按实际 STDMETHODCALLTYPE ABI 执行，不持项目锁，也不在 VEH 中运行。
 - 表外类、未知查询语言、WBEM_FLAG_PROTOTYPE 请求与普通资源操作继续交原 IWbemServices 方法。
-- WMI 自有 schema、查询计划、游标和结果元数据采用统一 64 位结构；外部 COM 接口头、方法原型及 VARIANT/BSTR 在交付边界保持本次调用的真实 ABI，见[数据访问与执行上下文](../../../../architecture.md#数据访问与执行上下文)。
+- WMI 自有 schema、查询计划、游标和结果元数据采用承载 ABI 的原生对象布局；外部 COM 接口头、方法原型及 VARIANT/BSTR 在交付边界保持本次调用的真实 ABI，见[数据访问与执行上下文](../../../../architecture.md#数据访问与执行上下文)。
 
 本节使用 query 表示解析完成的查询计划，sink 表示调用方传入的 IWbemObjectSink 回调接收对象，provider 表示 Windows 的真实 WMI 数据提供方。MOF 是 GetObjectText 返回的类或实例文本。
 
@@ -52,16 +52,16 @@ typedef enum wbem_profile_kind {
 } wbem_profile_kind_t;
 
 typedef struct wbem_property {
-    const wchar_t * __ptr64 name; /* 属性匹配忽略大小写。 */
+    const wchar_t * name; /* 属性匹配忽略大小写。 */
     wbem_profile_kind_t kind;     /* 固定值或同一 profile 字段的单位转换 */
     CIMTYPE type;                /* 同时决定 VARIANT 与 API 类型输出 */
-    const wchar_t * __ptr64 text;         /* 仅 WBEM_TEXT 使用的静态文本 */
+    const wchar_t * text;         /* 仅 WBEM_TEXT 使用的静态文本 */
 } wbem_property_t;
 typedef struct wbem_class {
-    const wchar_t * __ptr64 name; /* 类名匹配与 __CLASS 输出。 */
-    const wchar_t * __ptr64 name_space;   /* 固定实例的 __NAMESPACE */
-    const wchar_t * __ptr64 relpath;      /* 固定实例的 __RELPATH；内存条由实例序号生成 */
-    const wbem_property_t * __ptr64 properties;
+    const wchar_t * name; /* 类名匹配与 __CLASS 输出。 */
+    const wchar_t * name_space;   /* 固定实例的 __NAMESPACE */
+    const wchar_t * relpath;      /* 固定实例的 __RELPATH；内存条由实例序号生成 */
+    const wbem_property_t * properties;
     uint64_t property_count; /* 属性查找与未投影的 __PROPERTY_COUNT。 */
 } wbem_class_t;
 
@@ -174,17 +174,17 @@ typedef struct wbem_class {
 /* runtime_int.h；当前 GUEST 普通调用，无项目锁、非 VEH。
  * name/length 是原 BSTR 的完整类名；不命中返回 NULL，由服务入口继续原方法。
  * 只返回 schema 借用，不能释放或改写。 */
-const wbem_class_t * __ptr64 wbem_class_find(LPCWSTR name, uint64_t length);
+const wbem_class_t * wbem_class_find(LPCWSTR name, uint64_t length);
 /* 按本地 schema 查属性；缺席返回 NULL，不向 provider 补字段。 */
-const wbem_property_t * __ptr64 wbem_property_find(const wbem_class_t * __ptr64 klass, LPCWSTR name);
+const wbem_property_t * wbem_property_find(const wbem_class_t * klass, LPCWSTR name);
 /* 由固定画像给出候选数；条件筛选由 query 执行。 */
-ULONG wbem_profile_instances(const wbem_class_t * __ptr64 klass);
+ULONG wbem_profile_instances(const wbem_class_t * klass);
 /* 成功交付 value，调用方 VariantClear；type 来自同一 schema。
  * 生成 BSTR 的实际资源失败在发现处记录并终止；无 provider 等待或样本执行。 */
-bool wbem_profile_value(const wbem_class_t * __ptr64 klass, ULONG instance_index,
-    LPCWSTR name, VARIANT * __ptr64 value, CIMTYPE * __ptr64 type);
+bool wbem_profile_value(const wbem_class_t * klass, ULONG instance_index,
+    LPCWSTR name, VARIANT * value, CIMTYPE * type);
 /* 只格式化本次已生成值，不复制状态或执行原查询；日志按可用契约使用。 */
-void wbem_profile_log(const char * __ptr64 entry, LPCWSTR klass, LPCWSTR name, const VARIANT * __ptr64 value);
+void wbem_profile_log(const char * entry, LPCWSTR klass, LPCWSTR name, const VARIANT * value);
 ```
 
 #### wbem.c 私有声明
@@ -195,19 +195,19 @@ void wbem_profile_log(const char * __ptr64 entry, LPCWSTR klass, LPCWSTR name, c
 /* runtime/handler/wbem/wbem.c 的文件私有声明。 */
 /* 路径解析按 WMI 对象路径语法定位本次输入片段，不分配、不取锁、不调用 COM。
  * variant_text 将本次画像 VARIANT 转成日志文本，返回私有堆所有权，由调用方 common_free。 */
-static char * __ptr64 variant_text(const VARIANT * __ptr64 v);
+static char * variant_text(const VARIANT * v);
 static uint64_t cache_kb(unsigned level);
 /* 画像生成写 caller VARIANT 或返回新 BSTR；caller 分别 VariantClear/SysFreeString。
  * 静态 property/class 只借用；实际分配失败沿本节 common 边界。 */
-static void profile_variant(const wbem_property_t * __ptr64 p, ULONG instance_index, VARIANT * __ptr64 out);
-static BSTR profile_relpath(const wbem_class_t * __ptr64 klass, ULONG instance_index);
+static void profile_variant(const wbem_property_t * p, ULONG instance_index, VARIANT * out);
+static BSTR profile_relpath(const wbem_class_t * klass, ULONG instance_index);
 static bool path_space(wchar_t c);
 static bool path_name(wchar_t c);
-static const wchar_t * __ptr64 path_skip_space(const wchar_t * __ptr64 p, const wchar_t * __ptr64 end);
-static HRESULT path_identity(const wchar_t * __ptr64 p, const wchar_t * __ptr64 end, wchar_t * __ptr64 identity);
+static const wchar_t * path_skip_space(const wchar_t * p, const wchar_t * end);
+static HRESULT path_identity(const wchar_t * p, const wchar_t * end, wchar_t * identity);
 /* false 表示表外路径交原服务；true 时 result 是本地处理结果，成功 object 交 caller Release。
  * 本次 path 只借用，不持项目锁、不调用 provider；固定实例缺席保留 NOT_FOUND 结果。 */
-static bool image_object(BSTR path, IWbemClassObject * __ptr64 * __ptr64 object, HRESULT * __ptr64 result);
+static bool image_object(BSTR path, IWbemClassObject * * object, HRESULT * result);
 static bool wql_language(BSTR language);
 ```
 
@@ -339,7 +339,7 @@ void wbem_init(void);
 
 wbem_init 调用 CoInitializeEx 建立本次 COM 使用，已有不同 apartment 模式时沿当前已初始化 COM 执行；只有本次成功的初始化计数才以 CoUninitialize 配对。通过 CoCreateInstance 创建 IWbemLocator，再以 ROOT\CIMV2 调用 ConnectServer 取得 IWbemServices，读取既定服务方法槽；不执行硬件查询、不调用 CoInitializeSecurity 或改写样本 COM 安全设置。
 
-名称和静态属性名直接使用 _wcsicmp 比较，固定十进制输出直接使用本调用 ABI 的标准格式化函数，BSTR 由实际输出点调用 SysAllocString/Len 取得。普通读取按[数据访问与执行上下文](../../../../architecture.md#数据访问与执行上下文)使用 64 位指针与 memcpy，不增加字符比较、数字格式化或 BSTR 分配的转发接口。Services、Locator 和 BSTR 由本帧取得并在正常返回或实际异常展开的 finally 中释放。依据见 [CoInitializeEx](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex)及 [WMI 命名空间连接](https://learn.microsoft.com/en-us/windows/wmisdk/creating-a-connection-to-a-wmi-namespace)。
+名称和静态属性名直接使用 _wcsicmp 比较，固定十进制输出直接使用本调用 ABI 的标准格式化函数，BSTR 由实际输出点调用 SysAllocString/Len 取得。普通读取按[数据访问与执行上下文](../../../../architecture.md#数据访问与执行上下文)使用本处原生指针与 memcpy，不增加字符比较、数字格式化或 BSTR 分配的转发接口。Services、Locator 和 BSTR 由本帧取得并在正常返回或实际异常展开的 finally 中释放。依据见 [CoInitializeEx](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex)及 [WMI 命名空间连接](https://learn.microsoft.com/en-us/windows/wmisdk/creating-a-connection-to-a-wmi-namespace)。
 
 ### WMI 函数控制流交接图
 

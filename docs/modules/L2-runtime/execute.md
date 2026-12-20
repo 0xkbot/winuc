@@ -22,25 +22,25 @@ execute 是公开执行入口与宿主续行的权威处。`uc_emu_start` 经原
  * 首次真实线程 NX 直接使用 runtime 的线程接入路径，不调用最高层 loader 构造。
  * 自有栈分配失败返回 UC_ERR_NOMEM；其它不可继续的实际内部资源失败沿 common 处理。
  * 已取得资源归 Uc 或线程的既有所有者，调用方通过公开关闭路径回收。 */
-uc_err runtime_init(uc_engine * __ptr64 uc);
+uc_err runtime_init(uc_engine * uc);
 /* 当前线程 HOST 执行段；仅借用 uc，建立并结束本次实际 HOST 续行。
  * 同步运行，可等待Windows；退出结果由原UC执行核心消费，不回收在途GUEST帧。
  * 内层实际退出将本次原生目标、系统门或hook未消费的UC故障交给本HOST循环，
  * 按实际分支直接处理，不转成请求队列；只运行本线程唯一Uc。 */
-void runtime_execute(uc_engine * __ptr64 uc);
+void runtime_execute(uc_engine * uc);
 /* 本线程 HOST，在原引擎 reset 后写接管 CPU 初态；借用 uc，不调用样本。
  * 只完成本次初态写入，不建立可恢复的 CPU 副本或其它线程的执行绑定。 */
-void runtime_cpu_init(uc_engine * __ptr64 uc);
+void runtime_cpu_init(uc_engine * uc);
 /* 当前执行线程的内层退出点；借用 uc，只请求结束当前内层。
  * 无等待或资源转移；退出后的交接及结果由本线程外层执行边界消费。 */
-void runtime_exit_request(uc_engine * __ptr64 uc);
+void runtime_exit_request(uc_engine * uc);
 /* 所属线程 HOST；调用方已保证 Windows/其它线程不再使用该实例资源。
  * 同步释放本实例拥有的资源，不执行 guest 或取消 Windows 调用；具体关闭顺序见实例关闭。
  * 返回实际uc_err，非OK保留实例；成功后原UC销毁调用方结束uc的生命周期。
  * 直接调用各资源所属实现回收：撤线程/缓存登记，逐条释放 pending 的自有名称/实参存储，再释放 pending 数组、脚本 reservation
  * 和本实例取得的样本栈。首次NX的HOST栈归thread TLS，不并入Uc栈所有权。
  * 线程日志、配对环境和静态TLS视图继续按线程期限存活；进程期映像事实不随Uc关闭清除。 */
-uc_err runtime_close(uc_engine * __ptr64 uc);
+uc_err runtime_close(uc_engine * uc);
 ```
 
 ### 进程期样本映像事实
@@ -59,8 +59,8 @@ uc_err runtime_close(uc_engine * __ptr64 uc);
  * FIP/FDP按实际CS解释；ymmh仅传递已有AVX上半部，segment[6]提供选择子和展开缓存。
  * get填写调用帧对象；set安装逻辑寄存器、段缓存及译码标志，均不安装硬件现场。
  * 不为返回日志或跨线程数据访问扩大现场采集。 */
-void uc_win_x86_state_get(uc_engine * __ptr64 uc, runtime_cpu_state_t * __ptr64 state);
-void uc_win_x86_state_set(uc_engine * __ptr64 uc, const runtime_cpu_state_t * __ptr64 state);
+void uc_win_x86_state_get(uc_engine * uc, runtime_cpu_state_t * state);
+void uc_win_x86_state_set(uc_engine * uc, const runtime_cpu_state_t * state);
 
 ```
 
@@ -71,8 +71,8 @@ void uc_win_x86_state_set(uc_engine * __ptr64 uc, const runtime_cpu_state_t * __
  * 不运行CPU、guest或用户hook，也不切换ABI或HOST/GUEST。
  * leaf/sub来自本次CPU指令或处理器查询；regs为调用方四槽，依次写EAX/EBX/ECX/EDX，
  * 只交付型号原始结果，不应用画像。 */
-void uc_win_x86_cpuid(uc_engine * __ptr64 uc, unsigned leaf, unsigned sub,
-    unsigned * __ptr64 regs);
+void uc_win_x86_cpuid(uc_engine * uc, unsigned leaf, unsigned sub,
+    unsigned * regs);
 
 ```
 
@@ -87,7 +87,7 @@ void uc_win_x86_cpuid(uc_engine * __ptr64 uc, unsigned leaf, unsigned sub,
  * uc 仅借用；begin/until 是本次执行地址，timeout 为微秒，count 为原 UC 指令限制。
  * 同步执行并可能等待原生调用、callback 或本轮计时线程；正常返回沿原 UC 收尾。
  * 返回原 uc_err；不转移 Uc 所有权，停止后的 CPU 和在途 GUEST 帧仍由实例保留。 */
-uc_err uc_emu_start_internal(uc_engine * __ptr64 uc, uint64_t begin, uint64_t until,
+uc_err uc_emu_start_internal(uc_engine * uc, uint64_t begin, uint64_t until,
     uint64_t timeout, size_t count);
 ```
 
@@ -139,7 +139,7 @@ CPU 传输类型 `struct runtime_cpu_segment`、`struct runtime_cpu_state` 定�
 | 同一端内部 | 初始化、日志、访存及 handler 普通调用 | 函数按本处实际 ABI 使用统一内部数据；天堂之门改变执行模式，相关调用帧承担寄存器、栈及返回责任，所属端保持不变 |
 | 当前线程跨 HOST/GUEST | 来源环境保存、目标环境安装、现场恢复 | 经 `context_transfer` 安装目标模式、PC/SP、独立栈和线程环境，到达续行后按实际目标 ABI 继续普通调用 |
 
-WoW64 x64 GUEST 交回时，仍存活的 HOST 原 x86 调用帧就是续行消费者；直接安装其现场和独立环境即可沿原调用继续，不需要先在 GUEST 内切回 x86。HOST 本端的天堂之门执行和原 x86 API 的 WoW64 转换沿各自调用、返回关系完成，因此保留原 x86 续行不表示 HOST 的全部执行都限定在 x86 模式。机制与保存范围见[线程上下文切换](context/context.md#线程上下文切换)。进入 handler 使用 api 按实际目标地址关联的同 ABI 版本，既有绑定保留。目标现场及环境安装完成、到达目标续行即完成上下文切换，其后的函数调用和返回属于目标真实调用帧（[切换完成边界](context/context.md#切换完成边界)）。
+WoW64 x64 GUEST 交回时，仍存活的 HOST 原 x86 调用帧就是续行消费者；直接安装其现场和独立环境即可沿原调用继续，不需要先在 GUEST 内切回 x86。HOST 本端的天堂之门执行和原 x86 API 的 WoW64 转换沿各自调用、返回关系完成，因此保留原 x86 续行不表示 HOST 的全部执行都限定在 x86 模式。机制与保存范围见[线程上下文切换](context/context.md#线程上下文切换)。只有承载 ABI 的受监控目标进入其 handler。WoW64 的 AMD64 目标与原生门直接执行，不选 handler 或签名、不创建 API 日志，既有 x86 绑定与待返回记录保留。目标现场及环境安装完成、到达目标续行即完成上下文切换，其后的函数调用和返回属于目标真实调用帧（[切换完成边界](context/context.md#切换完成边界)）。
 
 execute 一侧的边界：[执行入口与宿主续行](#执行入口与宿主续行)定义谁可以进入执行、宿主续行由哪个真实调用帧持有；[公开执行与返回](#公开执行与返回)定义正常返回、异常与停止条件的结果通道；[停止与继续](#停止与继续)定义停止后保留的现场及再次执行入口；[实例状态](#实例状态)与[实例关闭](#实例关闭)定义 Uc 自有资源的期限。现场采集、系统布局转换、续行槽存储、线程环境字段、NX 与辅助访问归 context。
 
@@ -335,7 +335,7 @@ flowchart TD
     RETURN --> API
 ```
 
-普通数据处理、CPUID、region 发布和归档留在本次上下文，内部使用统一 64 位布局，外部调用按真实原型执行，不建立函数编号、参数包或 HOST 服务。callback 返回沿原 Windows 调用帧继续；切换不传函数编号、业务包或完成标记，不增加 leave/post/abandon 协议。
+普通数据处理、CPUID、region 发布和归档留在本次上下文，内部使用承载 ABI 的布局，外部调用按真实原型执行，不建立函数编号、参数包或 HOST 服务。callback 返回沿原 Windows 调用帧继续；切换不传函数编号、业务包或完成标记，不增加 leave/post/abandon 协议。
 
 ## 失败边界
 

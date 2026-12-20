@@ -40,6 +40,8 @@ Python 使用契约归 [python.md](python.md)，不另立后端依赖层。
 
 维护边界以[唯一环境切换契约](modules/L2-runtime/execute.md#唯一环境切换契约)为准：每个真实线程只有一个 Uc，唯一槽在同一全局线程记录中，HOST 后端 TLS 持有记录定位与配对环境；记录期限覆盖配对，Uc 关闭保留线程环境及固定样本寻址表。系统 TLS 交 Windows 维护；固定样本表的结构、寻址和回收归 [thread](modules/L2-runtime/thread.md#静态-tls-寻址视图)，非 TLS 环境交接归 [context](modules/L2-runtime/context/context.md#配对环境建立与回收)。沿函数流程从[架构函数总图](architecture.md#函数控制流交接图)进入各模块图；图描述设计接口、所属环境内的普通调用和真实完成边界。
 
+WoW64 只监控 x86 API 和系统调用；天堂之门的 x64 指令、原生接口和门执行及返回仍保留，但不进入 x64 handler、签名、API 日志或干预。原生 x64 后端继续监控其承载 ABI，范围见[项目平台](architecture.md#平台范围)。
+
 ### 执行机制阅读路径
 
 位数、API、HOST/GUEST 和数据布局沿不同机制起作用。先从架构中的[执行要素及其消费者](architecture.md#执行要素及其消费者)和[一次 API 往返](architecture.md#wow64-样本-api-调用的实际往返)建立执行关系，再进入所属模块；下面的“返回”和“模式变化”均按真实控制流解释。

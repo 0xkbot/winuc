@@ -19,7 +19,6 @@ handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、
 ```c
 /* registry.c：真实同原型 handler，在 GUEST 中调用，无项目锁、非 VEH。
  * 原函数取自所属普通调用静态定义项 function 指向的导出函数项 target；定义项的 function 由 api 在模块装载匹配时回填、卸载时清除。
- * 同址导出及转发别名共用同一导出函数项的目标、handler 和签名；不同地址不因同名合并。
  * Windows 负责等待、异常和真实对象生命周期；syscall 入口仅解码门参数后调用同一 handler。 */
 static LSTATUS WINAPI hook_advapi32_reg_query_value_ex_w(HKEY key, LPCWSTR name, LPDWORD reserved,
     LPDWORD type, LPBYTE output, LPDWORD length);
@@ -109,9 +108,9 @@ flowchart TD
 
 `RegEnumValueA/W` 命中目录内的值时，按各自容量交付名称和数据。名称或请求的数据缓冲区不足时返回 `ERROR_MORE_DATA`，两者均满足时返回 `ERROR_SUCCESS`。完成输出后只记录一次最终返回码及数据长度。
 
-### 注册表的 WoW64 原生入口
+### 注册表的原生 x64 后端入口
 
-WoW64 native64 NtQueryValueKey 在真实 AMD64 帧读取 UNICODE_STRING，调用同源编译的目录和值生成算法，并生成原生输出及干预日志。路径定位使用完整句柄的真实 native NtQueryKey(KeyNameInformation)，只读取请求路径，不读取真实值或分类，不缓存键身份；未命中目录调用准确的原 NT 入口。
+原生 x64 后端的 NtQueryValueKey 在真实 AMD64 帧读取 UNICODE_STRING，调用同源编译的目录和值生成算法，并生成原生输出及干预日志。路径定位使用完整句柄的真实 native NtQueryKey(KeyNameInformation)，只读取请求路径，不读取真实值或分类，不缓存键身份；未命中目录调用准确的原 NT 入口。
 
 目录定位与命名值生成的完整声明集中在 [hardware 输出接口](hardware/hardware.md#输出接口)。两者通过 UC_ABI 选择所属编译版本的内部链接名；find 返回静态目录借用，未命中返回 NULL。
 
@@ -123,7 +122,7 @@ KEY_NAME_INFORMATION.Name 与 UNICODE_STRING.Length 的计数语义见 [KEY_NAME
 
 注册表本身不保存跨调用状态：路径定位的临时存储由本次调用释放，不缓存 HKEY 身份、键句柄寿命或长期值缓存。只读目录由 hardware 持有，目录与值生成的静态借用只在本次调用中消费。
 
-原生入口的 key 和 guest 输出均由样本持有，handler 只借用原查询参数至真实 GUEST 返回，不取得 key 或输出缓冲的所有权；hardware_value_t 在每个原生帧零初始化，计数字符串在本帧补终止 NUL，返回或 Windows 展开时结束存储寿命。参数、输出和返回 NTSTATUS 沿本模块原生查询契约；syscall 版本只适配真实门参数，所属 ABI 代码地址由所属静态 handler 定义项给出，不另设发布地址的函数声明。调用时不持有项目锁，也不在 VEH 中执行。原生输出与干预日志只在当前 AMD64 帧内形成，没有 C32 包或辅助往返。
+原生入口的 key 和 guest 输出均由样本持有，handler 只借用原查询参数至真实 GUEST 返回，不取得 key 或输出缓冲的所有权；hardware_value_t 在每个原生帧零初始化，计数字符串在本帧补终止 NUL，返回或 Windows 展开时结束存储寿命。参数、输出和返回 NTSTATUS 沿本模块原生查询契约；syscall 版本只适配真实门参数，所属 ABI 代码地址由所属静态 handler 定义项给出，不另设发布地址的函数声明。调用时不持有项目锁，也不在 VEH 中执行。原生 x64 后端的输出与干预日志只在当前 AMD64 帧内形成，没有 C32 包或辅助往返。
 
 ## 5 失败边界
 

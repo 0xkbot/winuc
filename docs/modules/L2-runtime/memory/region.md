@@ -20,15 +20,15 @@ typedef struct region_info {
                                     // Protect HOOK 读并以原请求直接调用；其余块为 false
 } region_info_t;
 
-/* runtime_int.h：两种 ABI 共享固定 64 位根地址、计数及回收链地址。 */
+/* runtime_int.h：根及链指针使用承载布局，必要 AMD64 读取者以 UC_HOST_PTR 保持 PE32 字段宽度；地址与计数数值按各自声明。 */
 typedef struct region_table {
     uint64_t count; /* 构造写入有效块数；lookup与snapshot按此范围读取。 */
-    struct region_table * __ptr64 retired_next; /* 被替换后由写者链接待回收链；读者归零时锁内摘链、锁外释放，否则留给后续写者。 */
+    struct region_table * UC_HOST_PTR retired_next; /* 被替换后由写者链接待回收链；读者归零时锁内摘链、锁外释放，否则留给后续写者。 */
     region_info_t blocks[]; /* region 写者构造并发布的有序不可变块；读者借用期内读取，旧表无人借用后释放。 */
 } region_table_t;
 /* region.c唯一定义；顺序一致的读者登记必须先于加载根，保证仍可读old的读者先计数。
  * 新根发布后，待回收表只在读者归零时释放；VEH读者不等待写者。 */
-extern _Atomic(region_table_t * __ptr64) region_current_table;
+extern _Atomic(region_table_t * UC_HOST_PTR) region_current_table;
 extern _Atomic(uint64_t) region_readers;
 
 /* 拓扑写调用直接传入实际动作 edit、范围及 x/host_x。edit 只选择同一范围算法的分支，
@@ -92,12 +92,12 @@ guest 指按下表装载、映射与改权明确登记的样本地址范围；�
 | 登记来源 | 时点 | 去 X |
 |---|---|---|
 | 样本映像 | [UC_CTL_WIN_INIT](../../L3-loader/image.md#装载) 在依赖前准备 NX，依赖与 TLS 登记成功后发布 region | 依赖初始化前撤 X，发布前不接管目标取指 |
-| 样本分配或映射的内存 | 分配 HOOK 成功后调用 [region_allocate](#写参数与登记接口)；映射 HOOK 成功后经 [memory_add_mapped](../handler/memory_hook.md#映射)（SEC_IMAGE 与普通视图） | 是，按 [CFG 有效调用目标](../handler/memory_hook.md#cfg-有效调用目标) |
+| 受监控 API 分配或映射的样本内存 | 分配 HOOK 成功后调用 [region_allocate](#写参数与登记接口)；映射 HOOK 成功后经 [memory_add_mapped](../handler/memory_hook.md#映射)（SEC_IMAGE 与普通视图） | 是，按 [CFG 有效调用目标](../handler/memory_hook.md#cfg-有效调用目标) |
 | 不在 region 内的本进程页被样本改为带 X | Protect HOOK 原调用成功后（[memory_track_code](#拓扑写入与登记推进)） | 映像页（`MEM_IMAGE`）否，保留宿主 X；其余页是 |
 | 脚本分配的内存 | `uc_mem_map`，或 `mem_map_ptr` / `mmio_map` 鸭子方法成功后，按实际基址登记（[接管内存接口](uc_memory.md#接管内存接口)） | 是，按请求的执行权限及 [CFG 有效调用目标](../handler/memory_hook.md#cfg-有效调用目标) |
 | 不在 region 内的页被脚本经 `uc_mem_protect` 标为带 X | Protect 成功后（[memory_track_code](#拓扑写入与登记推进)） | 映像页（`MEM_IMAGE`）否，保留宿主 X；其余页是 |
 
-普通模块映像页在实际 Protect(X) 纳入 region 后保留宿主 X：仿真控制流进入这些页时由仿真器执行，原生代码调用时仍原生执行。后端不备份这些页的权限或内容。WriteProcessMemory / NtWriteVirtualMemory 的样本请求与真实结果保留行为日志，原参数交 Windows；写入本身不发布 region，完成量不由后端替换、读取或复制。既有 region 的代码修改由实际写入和权限变更发布缓存失效；其余映像或宿主 X 页保持普通执行归属，可通过 UC 改权或实际 Protect(X) 明确纳入。跨进程写入仍交 Windows，原调用返回后按 [memory 跨进程写入归档](../handler/memory_hook.md#跨进程写入归档) 保存满足条件的请求数据；Windows 内部写入仍由 Windows 处理。
+普通模块映像页在实际 Protect(X) 纳入 region 后保留宿主 X：仿真控制流进入这些页时由仿真器执行，原生代码调用时仍原生执行。后端不备份这些页的权限或内容。受监控 WriteProcessMemory / NtWriteVirtualMemory 的样本请求与真实结果保留行为日志，原参数交 Windows；写入本身不发布 region，完成量不由后端替换、读取或复制。既有 region 的代码修改由实际写入和权限变更发布缓存失效；其余映像或宿主 X 页保持普通执行归属，可通过 UC 改权或实际 Protect(X) 明确纳入。跨进程写入仍交 Windows，原调用返回后按 [memory 跨进程写入归档](../handler/memory_hook.md#跨进程写入归档) 保存满足条件的请求数据；Windows 内部写入仍由 Windows 处理。
 
 下文所说的去 X、建立或维持 NX，都只用于我方执行接管干预。样本自身的 guard、不可访问保护及其异常仍沿 Windows 原请求和原处理路径执行，不因地址已受管而改写或修补。handler 按实际 API 结果更新 region；只有我方干预本身无法建立或收束时，才进入内部致命路径。
 
@@ -142,11 +142,11 @@ decommit 不改变 region 表，保留归属及当前/登记 X，也不设 regio
 ```c
 /* runtime/memory/region.c 的文件私有声明。 */
 /* 锁外分配本次构造表，capacity 只决定容量；返回所有权归写调用，发布或快照消费，失败沿 common。 */
-static region_table_t * __ptr64 table_alloc(uint64_t capacity);
+static region_table_t * table_alloc(uint64_t capacity);
 /* 仅写本次未发布 fresh 表，按值追加并合并相邻等价块；无分配、系统调用或旧表修改。 */
-static void table_append(region_table_t * __ptr64 table, region_info_t block);
+static void table_append(region_table_t * table, region_info_t block);
 /* 写者在锁外消费借用的 old 和本次 edit/x/host_x 构造 fresh；发布成功后 old 进入回收链。 */
-static void table_apply(region_table_t * __ptr64 fresh, const region_table_t * __ptr64 old, gaddr_t p, gaddr_t end,
+static void table_apply(region_table_t * fresh, const region_table_t * old, gaddr_t p, gaddr_t end,
                         region_edit_t edit, bool x, bool host_x);
 /* 块数和 edit 按值输入，计算本次算法容量上界；不读 guest、不分配、不建立事务。 */
 static uint64_t table_capacity(uint64_t count, region_edit_t edit);
@@ -187,30 +187,30 @@ flowchart TD
 
 ## 读侧查询与借用接口
 
-对应目标实现：`src/backend/runtime/memory/region_read.c`。本文件服务取指、NX与查询消费者；结果按值交付，借用结束后不保留表指针；只借用已发布不可变表，不持有第二份当前根。
+对应目标实现：`src/backend/runtime/memory/region_read.c`。本文件服务取指、NX与查询消费者；PE32 内嵌 AMD64 只编译无分配的 region_lookup 和表借用/归还，snapshot 与写入仍由承载 ABI 提供；结果按值交付，借用结束后不保留表指针；只借用已发布不可变表，不持有第二份当前根。
 
 ```c
 // 按值返回；先登记原子读者借用、再加载当前表，复制完结束借用；无锁、不等待、不分配，可在 VEH 调用。
-bool region_lookup(gaddr_t p, region_info_t * __ptr64 out);
+bool region_lookup(gaddr_t p, region_info_t * out);
 /* 当前线程可在 HOST 或 GUEST 中调用，但不能在 VEH 回调中调用，调用方也不持项目锁。
  * 本函数为 uc_mem_regions 复制当前全部块，将块数写入 count，返回私有堆数组。
  * 借用同一不可变表，在锁外按该表的 count 分配并复制；私有堆分配可阻塞。
  * 数组所有权交给调用方，由 common_free 释放；
  * 返回数组不再借用当前 region 表。 */
-region_info_t * __ptr64 region_snapshot(uint64_t * __ptr64 count);
+region_info_t * region_snapshot(uint64_t * count);
 ```
 
 ```c
 /* 登记读者并加载当前不可变表，返回本次借用；在同一调用帧与 release 配对。
  * 不跨 UC 执行、guest 回调或 HOST/GUEST 切换；VEH 查询不分配、不等待。
  * 普通 snapshot 在持有该表借用时于锁外分配数组并 memcpy，保证容量与内容来自同一张表。 */
-static inline region_table_t * __ptr64 region_table_borrow(void);
+static inline region_table_t * region_table_borrow(void);
 /* 结束当前读者的一次借用，仅递减计数；不直接回收旧表、不等待写者，无失败返回。 */
 static inline void region_table_release(void);
 ```
 
 ## 两种 ABI 的表访问
 
-region 的根、表、计数、回收链、叶锁和版本归属按本节开头的说明唯一维护；内部指针和地址统一为 64 位，表使用同一布局。读写由当前所属端在满足实际地址寻址要求的模式中普通完成；表的构建归属只说明其存储和维护责任，不复制表或锁，也不转交 HOST 执行。
+region 的根、表、计数、回收链、叶锁和版本归属按本节开头的说明唯一维护；内部对象指针按承载 ABI，地址数值保留实际宽度，表使用同一布局。读写由当前所属端在满足实际地址寻址要求的模式中普通完成；表的构建归属只说明其存储和维护责任，不复制表或锁，也不转交 HOST 执行。
 
-GUEST handler 可在真实调用帧中直接完成 region 发布及旧表回收；系统页面查询和撤 X 在锁外，叶锁内仅处理自有元数据。`region_lookup` 与 `region_table_borrow/release` 保留同一当前表的借用规则。跨位数读者使用同一固定宽度布局，写者使用唯一权威布局，均不因此切换线程上下文。
+GUEST handler 可在真实调用帧中直接完成 region 发布及旧表回收；系统页面查询和撤 X 在锁外，叶锁内仅处理自有元数据。`region_lookup` 与 `region_table_borrow/release` 保留同一当前表的借用规则。跨模式读者按同一承载布局读取，指针字段以 UC_HOST_PTR 保持 PE32 宽度；写者使用该唯一权威布局，均不因此切换线程上下文。

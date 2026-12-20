@@ -4,7 +4,7 @@
 
 ## 职责与输出
 
-trace 是 L1 common 的日志与后端诊断实现，向调用方提供本线程普通日志的同步写入（`trace_log` / `trace_vlog`）以及后端实际失败的记录与终止（`common_failure_record` / `common_failure_fatal`）。日志是按既定契约使用的基础设施，调用日志始终开启。
+trace 是 L1 common 的日志与后端诊断实现，向调用方提供本线程普通日志的同步写入（`trace_log` / `trace_vlog`）以及后端实际失败的记录与终止（`common_failure_record` / `common_failure_fatal`）。日志是按既定契约使用的基础设施，承载 ABI 的调用日志始终开启。
 
 主线：loader 的初始化在 core 的系统入口与私有堆建立后调用 `trace_init`，形成初始化 cwd 下的 trace 目录并预开 `runtime-fault.log`；runtime 线程首次登记时取得本线程日志文件，dispatch 与具体 handler 在完成动作后形成文本并调用日志接口；后端实际失败在发现处记录一次，可返回的沿原接口返回错误，不能继续的终止进程。
 
@@ -12,7 +12,7 @@ common 不查询 Uc、签名、pending 或具体策略，也不读取 guest 内�
 
 <a id="通道与目录接口"></a>
 
-trace_init 在 common 系统入口建立后由初始化线程调用，先形成初始化 cwd 下的 trace 目录并预开诊断文件，再保存长期目录；线程文件建立时直接借用该目录。两种 ABI 的 trace 代码访问同一份目录和句柄，外部文件调用使用当前真实 ABI。
+trace_init 在 common 系统入口建立后由初始化线程调用，先形成初始化 cwd 下的 trace 目录并预开诊断文件，再保存长期目录；线程文件建立时直接借用该目录。目录和普通线程日志由承载 ABI 的代码访问。必要 AMD64 后端诊断只借用既有诊断句柄数值，不读取 g_trace_dir 等普通业务指针，也不编译普通 API 日志调用链；诊断的局部格式化与系统输出使用本处真实 ABI。
 
 ## 类型与接口
 
@@ -34,9 +34,9 @@ trace_init 在 common 系统入口建立后由初始化线程调用，先形成�
  * API 参数/返回文本由 runtime 提供，干预文本由具体 handler 提供；trace 不查询签名或读取 guest。
  * va_list 不跨 ABI。
  * 日志设施按可用前提使用，不提供其自身失败结果。 */
-void trace_log(const char * __ptr64 format, ...);
+void trace_log(const char * format, ...);
 /* 与 trace_log 共用线程、ABI、锁、阻塞和借用约束；不保存 args。 */
-void trace_vlog(const char * __ptr64 format, va_list args);
+void trace_vlog(const char * format, va_list args);
 ```
 
 ### 通道与目录声明
@@ -44,7 +44,7 @@ void trace_vlog(const char * __ptr64 format, va_list args);
 ```c
 /* trace_init 取得初始化 cwd，保存其下 trace 目录的绝对路径。
  * 线程登记帧借用构造文件名；guest 改变当前目录不改变日志输出位置。 */
-extern const wchar_t * __ptr64 g_trace_dir;
+extern const wchar_t * g_trace_dir;
 /* guest 前初始化线程在 HOST 调用一次，无项目锁、非 VEH。
  * 取得 cwd、建立 trace 目录并预开 runtime-fault.log，再保存长期目录。
  * 目录和文件 IO 可阻塞，不执行样本；资源由 trace 持有至进程结束。 */
@@ -60,12 +60,12 @@ void trace_init(void);
  * 同步写 runtime-fault.log 并添加换行，不添加 tid/QPC 前缀；IO 可阻塞。
  * 不使用堆或 CRT，不执行样本，不读取 guest，不取得业务资源；不跨 ABI 传递变参。
  * 返回后调用方按原接口返回错误；日志设施自身不产生失败结果。 */
-void common_failure_record(const char * __ptr64 format, ...);
+void common_failure_record(const char * format, ...);
 /* 与 record 的参数、线程、锁、阻塞和借用约束相同。
  * 在同一真实调用帧完成记录，HOST 直接 TerminateProcess，GUEST 原生帧使用实际 ABI 的终止入口，
  * 以 STATUS_UNSUCCESSFUL（0xC0000001）终止，不返回。
  * 被记录的原错误值只用于诊断，不充当进程退出状态。 */
-__declspec(noreturn) void common_failure_fatal(const char * __ptr64 format, ...);
+__declspec(noreturn) void common_failure_fatal(const char * format, ...);
 ```
 
 调用方直接用格式串表达本次失败，不构造错误对象、字段有效位或专用故障行。记录函数只负责写日志，致命函数在记录后终止；可返回与不可返回的选择来自实际失败接口，不能由日志实现改变。
@@ -79,13 +79,13 @@ trace.c 的文件私有算法，由普通日志与诊断共用；局部文本缓
  * bytes 为 NULL 时只返回所需字节数；非 NULL 时，调用方提供计长所得的完整空间，
  * 返回实际填写的字节数，不添加 NUL。存储与参数借用仅到本次调用结束。
  * 这里的 NULL 只选择计长动作，不是资源失败或缺省输出。 */
-static uint64_t trace_format_number(char * __ptr64 bytes, uint64_t value, unsigned base);
+static uint64_t trace_format_number(char * bytes, uint64_t value, unsigned base);
 /* format/args 按当前真实 ABI 解释，保持原 printf 风格日志语义；
- * 内部指针固定为 64 位，不将 va_list 或格式化动作转交其它 ABI。 */
-static uint64_t trace_format_body(char * __ptr64 bytes,
-    const char * __ptr64 format, va_list args);
+ * 内部指针使用本处原生宽度，不将 va_list 或格式化动作转交其它 ABI。 */
+static uint64_t trace_format_body(char * bytes,
+    const char * format, va_list args);
 /* tid/counter 是本次已读取的值；与 body 共用数字编码算法。 */
-static uint64_t trace_format_prefix(char * __ptr64 bytes, uint32_t tid, uint64_t counter);
+static uint64_t trace_format_prefix(char * bytes, uint32_t tid, uint64_t counter);
 ```
 
 ## 函数控制流交接图

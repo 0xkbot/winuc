@@ -48,15 +48,15 @@ typedef enum runtime_access_result {
  * 由原 invalid-memory hook 消费，不表示直接向 Python 返回错误。
  * RETRY 只表示本次实际访问已经正常完成、可重新取得页面状态；不建立后端修复循环。
  * 不捕获 GUEST 实际异常作为 FAULT；真实异常由 Windows 原流程处理。 */
-runtime_access_result_t runtime_access_result(uc_engine * __ptr64 uc, uint64_t address,
-    uc_mem_type access, uc_err * __ptr64 error);
+runtime_access_result_t runtime_access_result(uc_engine * uc, uint64_t address,
+    uc_mem_type access, uc_err * error);
 /* invalid-memory hook 未消费后，调用方用同一Uc同步后的样本PC、真实故障地址及原UC访问类别
  * 填写EXCEPTION_RECORD64，再由本入口写入 uc->win_exit（RUNTIME_EXIT_MEMORY_FAULT）并请求退出内层。
  * 跨页时故障地址取失败片段，不能用请求首址覆盖；ExceptionAddress取样本故障PC，
  * 不能取HOST helper或探测指令PC。系统记录由内层退出后的Windows投递消费。
  * uc/record 仅本次借用；记录随 win_exit 持有至 runtime_execute 消费，下一次事实覆盖。
  * 普通仿真 AV 使用首次机会投递；不为记录分配额外对象，不捕获原生辅助访问异常。 */
-void runtime_memory_fault(uc_engine * __ptr64 uc, const EXCEPTION_RECORD64 * __ptr64 record);
+void runtime_memory_fault(uc_engine * uc, const EXCEPTION_RECORD64 * record);
 ```
 
 结果由本次 UC 访问路径消费；实际辅助访问异常继续交 Windows。

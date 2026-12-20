@@ -15,6 +15,9 @@ set(UC_WIN_C_FLAGS
   /W4 -Wswitch-enum -Werror
   -Wno-unused-parameter
   /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE)
+if(UC_WIN_ARCH STREQUAL "x86")
+  list(APPEND UC_WIN_C_FLAGS /DUC_WIN_PE32_HOST=1)
+endif()
 
 set(UC_WIN_BACKEND_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/common.c
@@ -39,24 +42,21 @@ set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
 add_link_options(/INCREMENTAL:NO)
 add_subdirectory(src/third_party/unicorn)
 # 后端直接编入 Unicorn：动态库 unicorn 与静态库 unicorn_static 都含 uc.c，二者同样加入后端。
-# 日志签名表（docs/design/trace/signature.md#签名生成器）：构建期以所选 LLVM 的 libclang 按目标位数生成，不入库。
+# 日志签名只生成承载 ABI 一份；WoW64 不生成或关联 AMD64 API 监控签名。
+# 契约见 docs/modules/L2-runtime/api/api.md#签名生成器。
 # 生成规则所在目录与使用它的 Unicorn 目标不同：经 sigdb_generate 目标排序，并在 Unicorn 目录标记为生成文件。
 file(GLOB UC_WIN_SIGDB_GROUPS CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb/*.c
   ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb/*.cpp)
-set(UC_WIN_SIGDB)
+set(UC_WIN_SIGDB ${CMAKE_CURRENT_BINARY_DIR}/sigdb_${UC_WIN_ARCH}.c)
 set(UC_WIN_LIBCLANG "${CMAKE_CURRENT_SOURCE_DIR}/build/llvm/bin/libclang.dll" CACHE FILEPATH "签名生成器使用的 libclang")
-foreach(sigdb_arch x86 x64)
-  set(sigdb_source ${CMAKE_CURRENT_BINARY_DIR}/sigdb_${sigdb_arch}.c)
-  list(APPEND UC_WIN_SIGDB ${sigdb_source})
-  add_custom_command(OUTPUT ${sigdb_source}
-    COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen-sigdb.ps1
-            -Arch ${sigdb_arch} -Libclang ${UC_WIN_LIBCLANG}
-            -Groups ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb -Out ${sigdb_source}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen-sigdb.ps1
-            ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb ${UC_WIN_SIGDB_GROUPS}
-    VERBATIM)
-endforeach()
+add_custom_command(OUTPUT ${UC_WIN_SIGDB}
+  COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen-sigdb.ps1
+          -Arch ${UC_WIN_ARCH} -Libclang ${UC_WIN_LIBCLANG}
+          -Groups ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb -Out ${UC_WIN_SIGDB}
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen-sigdb.ps1
+          ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb ${UC_WIN_SIGDB_GROUPS}
+  VERBATIM)
 add_custom_target(sigdb_generate DEPENDS ${UC_WIN_SIGDB})
 set_source_files_properties(${UC_WIN_SIGDB} DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn PROPERTIES GENERATED TRUE)
 
@@ -123,7 +123,10 @@ else()
   # the runtime registers the .hgpda$M range with native RtlAddFunctionTable.
   find_program(UC_WIN_ML64 NAMES ml64.exe
     HINTS "$ENV{VCToolsInstallDir}/bin/Hostx64/x64" REQUIRED)
-  # 同一份业务源码分别生成 HOST 与嵌入 AMD64 机器码；全局状态只由 HOST 定义。
+  # PE32 只编译 x86 handler。AMD64 对象保留现场交接、异常/NX、
+  # 真实访存、门返回及后端诊断所需支持，不编入 API 监控业务。
+  # 共享权威状态只由承载版本定义；内嵌读取者以 UC_HOST_PTR 读取 PE32 指针字段。
+  # region 只内嵌无锁读取，表写入和通用内存管理留在承载 ABI。
   set(UC_WIN_NATIVE64_SHARED_C
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/common_access.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/common_fault.c
@@ -132,23 +135,7 @@ else()
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_veh.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_unwind.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/region_read.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/region.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/memory.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/memory_hook.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/memory/memory_archive.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/process/process.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/system/system.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/time/time.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/thread/thread.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/registry/registry.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/device/device.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/volume/volume.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/dispatch/call_log.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/trace/trace_log.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/hardware_query.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/hardware_io.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/hardware_identity.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/handlers/hardware/hardware_topology.c)
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/trace/trace_log.c)
   set(UC_WIN_NATIVE64_C
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_wow64.c
     ${UC_WIN_NATIVE64_SHARED_C})
@@ -166,7 +153,7 @@ else()
     set(native_object ${CMAKE_CURRENT_BINARY_DIR}/${native_name}.native.obj)
     if(native_source IN_LIST UC_WIN_NATIVE64_C)
       set(native_exception_options /EHa)
-      set(native_source_options /DUC_WIN_NATIVE64)
+      set(native_source_options /DUC_WIN_EMBED_X64=1)
       add_custom_command(OUTPUT ${native_raw}
         COMMAND ${CMAKE_C_COMPILER} /nologo /c /O2 /Gy- /GS- /Zl
           /clang:--target=x86_64-pc-windows-msvc /clang:-ffreestanding /clang:-fno-builtin

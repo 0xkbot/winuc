@@ -54,17 +54,17 @@ void runtime_tls_prepare(void);
  * Suspend/Resume 在身份锁外读写暂停现场；样本负责这些调用及目标生命周期的同步，
  * 身份锁不保护样本操作顺序，不跨原 Windows 调用或现场安装持有。 */
 typedef struct runtime_thread_record {
-    _Alignas(8) uint64_t identity_handle;    /* 配对取得的真实当前线程句柄；解除配对摘链后锁外关闭。 */
-    uc_engine * __ptr64 runtime_thread_uc;   /* 唯一 Uc 权威槽；Uc 建立写入，关闭或线程回收清除；执行开始/停止/返回不改写。 */
+    uint64_t identity_handle;    /* 配对取得的真实当前线程句柄；解除配对摘链后锁外关闭。 */
+    uc_engine * UC_HOST_PTR runtime_thread_uc;   /* 唯一 Uc 权威槽；Uc 建立写入，关闭或线程回收清除；执行开始/停止/返回不改写。 */
     /* 首次需要保存暂停 HOST 现场时从 common 私有堆取得，按实际目标系统格式及
      * g_context_size 初始化；可容纳本次恢复所需的 CPU/XSTATE 与调试组。
      * allocation 拥有原分配，context 借用其中 InitializeContext2 定位的 CONTEXT。
      * 配对建立时两指针为空；分配及布局初始化均在身份锁外完成。
      * Suspend 捕获后写入现场，Resume 安装后该次内容结束使用；存储留待后续复用。
      * 不按指针值推断系统挂起状态或次数；Uc 关闭保留，解除配对在锁外释放 allocation。 */
-    void * __ptr64 suspended_host_allocation;
-    void * __ptr64 suspended_host_context;
-    struct runtime_thread_record * __ptr64 next; /* 身份链指针，身份叶锁内维护；仅借用各线程记录。 */
+    void * UC_HOST_PTR suspended_host_allocation;
+    void * UC_HOST_PTR suspended_host_context;
+    struct runtime_thread_record * UC_HOST_PTR next; /* 身份链指针，身份叶锁内维护；仅借用各线程记录。 */
     runtime_cache_registration_t cache;      /* 缓存登记节点；cache 叶锁保护，见 [cache](memory/cache.md#缓存事件与登记内部声明)。 */
 } runtime_thread_record_t;
 /* runtime_int.h：调用方在当前 HOST 或 GUEST 中按统一内部接口访问，且不得持项目锁或位于 VEH 中。
@@ -74,7 +74,7 @@ typedef struct runtime_thread_record {
  * 按线程对象身份查全局线程记录，返回记录的借用指针；未配对返回 NULL，记录的 Uc 槽仍可为空。
  * 可能等待身份叶锁，不等待目标线程完成执行；只定位，不读写目标 CPU；调用方可在本次上下文中按目标数据布局普通读写，不执行目标 Uc。
  * 身份叶锁只保护定位，返回后由样本维持同步及生命周期，不延长对象寿命。 */
-runtime_thread_record_t * __ptr64 runtime_thread_find(uint64_t handle);
+runtime_thread_record_t * runtime_thread_find(uint64_t handle);
 ```
 
 ### TLS 视图与注销内部声明
@@ -85,7 +85,7 @@ typedef struct runtime_tls_view {
     /* common 私有堆取得的固定样本数组，线程 detach 释放。
      * 长度为样本实际索引 n + 1，表项按 PE32 的 4 字节或 PE64 的 8 字节排列。
      * 槽 0 和槽 n 只借用同一个 Windows 样本数据块；其余项清零，不表示其他模块。 */
-    _Alignas(8) void * __ptr64 allocation;
+    void * UC_HOST_PTR allocation;
     /* 仿真 TEB 可见根，默认指向 allocation；guest 可显式改写，包括写入 0。
      * 自定义地址只借用，不转移所有权。 */
     gaddr_t root;
@@ -128,7 +128,7 @@ GetThreadContext 需要 THREAD_GET_CONTEXT，SetThreadContext 需要 THREAD_SET_
 ```c
 /* 全局线程记录的唯一身份链与叶锁，归 runtime/thread.c。
  * 身份叶锁内只定位/维护记录及 Uc 槽，不访问 guest 内容或分配释放资源。 */
-static runtime_thread_record_t * __ptr64 thread_record_head;
+static runtime_thread_record_t * thread_record_head;
 static SRWLOCK thread_index_lock = SRWLOCK_INIT;
 
 /* runtime_int.h 内部协作，无新增公开 C 导出。
@@ -136,7 +136,7 @@ static SRWLOCK thread_index_lock = SRWLOCK_INIT;
  * 身份叶锁内写入唯一 Uc 槽；记录借用 uc 至 unregister，资源所有权仍归原取得方。
  * 不重建记录或身份句柄，不执行或挂起目标 Uc。
  * 可能等待身份叶锁；无资源分配或失败返回。 */
-void runtime_thread_register(uc_engine * __ptr64 uc);
+void runtime_thread_register(uc_engine * uc);
 /* runtime_int.h 内部协作；后端镜像 DllMain 的 DLL_THREAD_DETACH 转发入口，VEH 外、无项目锁。
  * 一律经 common_thread_tls() 取本线程 TLS 块与记录，不直接访问 HOST 编译版本的 TLS 变量。
  * 清除 Uc 槽及缓存登记；释放线程创建且无公开调用方的 Uc、自有 HOST 栈和日志。
@@ -152,16 +152,16 @@ void runtime_thread_detach(void);
 
 ### 后端线程 TLS 统一布局
 
-`runtime_host_tls_t` 是项目自有的后端每线程元数据结构，实例 `runtime_host_tls_block` 位于 HOST 后端模块的静态 TLS 数据块中。它持有日志、线程记录指针、环境保存值、仿真视图及调用状态；不是 Windows TLS 指针表，也不新增线程环境或执行实例。结构定义在 `runtime_int.h`，字段按统一 64 位内部布局声明。
+`runtime_host_tls_t` 是项目自有的后端每线程元数据结构，实例 `runtime_host_tls_block` 位于 HOST 后端模块的静态 TLS 数据块中。它持有日志、线程记录指针、环境保存值、仿真视图及调用状态；不是 Windows TLS 指针表，也不新增线程环境或执行实例。结构定义在 `runtime_int.h`，字段按承载 ABI 的内部布局声明。
 
-HOST 直接访问该对象；GUEST 与 PE32 内嵌 AMD64 经 `common_thread_tls()` 加 `offsetof(runtime_host_tls_t, 字段)` 借用同一对象（偏移来自同源头，两 ABI 相同）。嵌入 AMD64 编译单元只包含定义，不定义线程变量，不产生 `.tls` 节。Windows 维护唯一系统模块块；身份、唯一 Uc 槽和缓存登记只在全局线程记录中持有，不保存系统更新使用的跨线程 TLS 地址。
+HOST 直接访问该对象；GUEST 与 PE32 内嵌 AMD64 经 `common_thread_tls()` 加 `offsetof(runtime_host_tls_t, 字段)` 借用同一对象（偏移来自同一承载布局；内嵌 AMD64 用显式4字节指针字段，不采用默认8字节解释）。嵌入 AMD64 编译单元只包含定义，不定义线程变量，不产生 `.tls` 节。Windows 维护唯一系统模块块；身份、唯一 Uc 槽和缓存登记只在全局线程记录中持有，不保存系统更新使用的跨线程 TLS 地址。
 
 ```c
 /* runtime_int.h；HOST 承载版本在 runtime/thread.c 唯一定义变量 runtime_host_tls_block。
  * 首字段为 common_host_tls_t（common.h，含 thread_log_file）；其余字段归各模块所有。 */
 typedef struct runtime_host_tls {
     common_host_tls_t common;                        /* 块首：thread_log_file 归 trace；common 经 common_thread_tls 访问 */
-    runtime_thread_record_t * __ptr64 record;        /* 本线程全局线程记录指针；配对建立时写 */
+    runtime_thread_record_t * UC_HOST_PTR record;        /* 本线程全局线程记录指针；配对建立时写 */
     runtime_tls_view_t runtime_tls_view;             /* thread：静态 TLS 寻址视图 */
     gaddr_t runtime_thread_host_stack_allocation;    /* thread：线程自有 HOST 栈分配基址 */
     context_thread_env_t context;                    /* context：两端线程环境保存值、续行槽与 NX 输入，类型见 context 的线程环境保存值声明 */
@@ -268,7 +268,7 @@ flowchart LR
 | 原生槽 0 访问 | 本机制只提供仿真别名，不承诺改写未接管原生代码的槽 0 读取 |
 | 明确不修改 | 样本指令、_tls_index、模板和初始化 guard/epoch；不复制数据块，不将样本表交系统释放 |
 
-`runtime_tls_prepare` 保留在 `runtime_execute` 内每次 `vm_start` 前的原调用位置，实际资源只取得一次。表项宽度由既有样本 PE 布局决定，内部地址统一为 64 位；不按当前 CS 增加位数状态，不使用 Windows 私有向量头或 HeapSize 获取容量。
+`runtime_tls_prepare` 保留在 `runtime_execute` 内每次 `vm_start` 前的原调用位置，实际资源只取得一次。表项宽度由既有样本 PE 布局决定，GUEST 根地址数值保留完整宽度，数组对象指针使用承载 ABI 宽度；不按当前 CS 增加位数状态，不使用 Windows 私有向量头或 HeapSize 获取容量。
 
 ```mermaid
 flowchart TD
@@ -321,7 +321,7 @@ flowchart LR
 | HOST 字段偏移 | 来自 HOST 编译布局；所属模块提供其权威字段的偏移。只读布局事实不保存第二份 Uc、句柄或业务值 |
 | HOST 消费 | 可直接使用 `runtime_host_tls_block`；Uc 槽与身份信息经块内 `record` 指针读取全局线程记录 |
 | GUEST 消费 | 经 `common_thread_tls()` 与 HOST 字段偏移借用所需 state；不建立 GUEST 同名副本 |
-| PE32 内嵌 AMD64 | 按实际 WoW64 TEB 关系定位后端模块 TLS 块，再按统一内部指针与布局访问；系统 TEB/TLS 定位在外部布局边界处理，不假定两种系统 TLS 表相同 |
+| PE32 内嵌 AMD64 | 按实际 WoW64 TEB 关系定位后端模块 TLS 块，再按 PE32 字段宽度及偏移读取同一对象；系统 TEB/TLS 定位在外部布局边界处理，不假定两种系统 TLS 表相同 |
 | 派生消费 | 缓存登记在全局线程记录的 cache 字段（[cache](memory/cache.md#跨实例变更与所有权)）；call_state 与 syscall_state 只由 HOST 读写，不经 GUEST 定位；各模块唯一维护自己的字段 |
 | 关闭与线程回收 | Uc 关闭由各模块释放所属资源并清引用；线程日志及环境仍按线程期限保留。后端收尾结束定位借用；模块块由 Windows 回收，GUEST 不释放它 |
 

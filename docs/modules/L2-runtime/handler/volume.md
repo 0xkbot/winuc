@@ -17,7 +17,6 @@ handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、
 ```c
 /* volume.c：真实同原型 handler，在 GUEST 中调用，无项目锁、非 VEH。
  * 原函数取自所属普通调用静态定义项 function 指向的导出函数项 target；定义项的 function 由 api 在模块装载匹配时回填、卸载时清除。
- * 同址导出及转发别名共用同一导出函数项的目标、handler 和签名；不同地址不因同名合并。
  * Windows 负责等待、异常和真实对象生命周期；syscall 入口仅解码门参数后调用同一 handler。 */
 static BOOL WINAPI hook_kernel32_get_disk_free_space_ex_w(LPCWSTR directory, PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free);
 static BOOL WINAPI hook_kernel32_get_disk_free_space_ex_a(LPCSTR directory, PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free);
@@ -100,9 +99,9 @@ flowchart TD
 
 局部卷结构与请求输出的布局由当前 ABI 决定，文件句柄生命周期仍由样本管理。图中的簇数换算与缓冲结果不另存长期卷状态。
 
-### 卷的 WoW64 原生入口
+### 卷的原生 x64 后端入口
 
-WoW64 native64 NtQueryVolumeInformationFile 在原 AMD64 帧生成同一只读画像、写原生 IO_STATUS_BLOCK，表外类调用准确原型的 Windows 入口。真实 GUEST 帧借用所属 ABI 的句柄、输出与 IOSB，syscall 版本只适配门参数；结果及长度按本模块真实卷查询契约。所属 ABI 代码地址由所属静态 handler 定义项给出，不另设发布地址的函数声明。
+原生 x64 后端的 NtQueryVolumeInformationFile 在原 AMD64 帧生成同一只读画像、写原生 IO_STATUS_BLOCK，表外类调用准确原型的 Windows 入口。真实 GUEST 帧借用所属 ABI 的句柄、输出与 IOSB，syscall 版本只适配门参数；结果及长度按本模块真实卷查询契约。所属 ABI 代码地址由所属静态 handler 定义项给出，不另设发布地址的函数声明。
 
 ## 4 状态、所有权与期限
 

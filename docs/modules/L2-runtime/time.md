@@ -5,7 +5,7 @@
 本页定义 `src/backend/runtime/time.c` 的进程唯一时间基准、单调视图、共享页编码和仿真 TSC。[时间 handler](handler/time.md#时间视图与纯延时)负责时间 API 的纯延时条件、原函数调用、Windows/CRT 输出及日志；它与本文件的时间基准、仿真 TSC 和共享页计算在 runtime 内直接协作。固定硬件事实归 [hardware](handler/hardware/hardware.md#固定硬件画像)。
 
 - `time_init` 在 guest 执行前的单线程初始化阶段，由初始化线程在 HOST 上下文调用一次；此后 `g_time_state` 唯一存在，供全部 ABI 共用。`offset` / `floor` 是 8 字节对齐的 64 位原子值，算法不持项目锁；64 位原子对齐要求见 [InterlockedCompareExchange64](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-interlockedcompareexchange64)。
-- 五项查询/推进接口与 `time_shared_read` / `time_tsc` 在当前 HOST/GUEST 普通调用，无项目锁、非 VEH，不切 ABI 或上下文。内部接口采用统一 64 位指针表示，读取对象归属不触发 ABI 或上下文切换。
+- 五项查询/推进接口与 `time_shared_read` / `time_tsc` 在当前 HOST/GUEST 普通调用，无项目锁、非 VEH，不切 ABI 或上下文。内部接口采用承载 ABI 的原生指针表示，读取对象归属不触发 ABI 或上下文切换。
 - 100ns 是墙钟、uptime、经过时间和偏移的内部单位；QPC 对外仍用真实计数器的计数单位，`qpc_frequency` 不改写。
 - trace 前缀与 emu timeout 使用真实计时，不读取虚拟视图；真实 QPC 读取归 [common 的真实计数器读取](../L1-common/core.md#真实计数器读取)。纯延时是否缩短、何时调用补时由 [时间 handler](handler/time.md#纯延时) 决定，runtime 只提供共享视图与推进接口。
 
@@ -61,7 +61,7 @@ typedef struct time_state {
 extern time_state_t g_time_state;
 ```
 
-`g_time_state` 是进程期唯一权威存储，`time_init` 写入基准字段后只有 `offset` / `floor` 原子变化；无回收路径，两种 ABI 的查询、handler 与共享页读取都直接消费同一对象。
+`g_time_state` 是进程期唯一权威存储，`time_init` 写入基准字段后只有 `offset` / `floor` 原子变化；无回收路径，承载 ABI 的查询和 handler、同一 Uc 跨模式仿真的共享页读取与 TSC 都消费同一对象；WoW64 不编译 AMD64 时间 handler。
 
 ### 局部常量与私有声明
 
@@ -121,7 +121,7 @@ TickCount 按宿主 `TickCountMultiplier` 编码，粒度由该乘数决定：�
 
 ## 字段编码
 
-一次 `time_shared_read` 先以完整 64 位指针和 memcpy 取得请求区间的真实字节，再覆盖与合成字段相交的部分。时间值使用本帧 KSYSTEM_TIME（12 字节，LowPart、High1Time、High2Time，后两者同为本次值高 32 位）；整数和特性位使用字段真实宽度的局部标量；按字段偏移和本次请求区间计算 memcpy 的交集，不构造通用字段对象或复制整页，也不保存另一份时间基准。
+一次 `time_shared_read` 先以本处原生指针和 memcpy 取得请求区间的真实字节，再覆盖与合成字段相交的部分。时间值使用本帧 KSYSTEM_TIME（12 字节，LowPart、High1Time、High2Time，后两者同为本次值高 32 位）；整数和特性位使用字段真实宽度的局部标量；按字段偏移和本次请求区间计算 memcpy 的交集，不构造通用字段对象或复制整页，也不保存另一份时间基准。
 
 字段偏移与宽度见[时间视图公共声明](#时间视图公共声明)中 `time_shared_read` 的注释和[局部常量与私有声明](#局部常量与私有声明)；`ksystem_time` 一致读取真实共享页，`ticks_to_units` / `units_to_ticks` 在真实 QPC 计数与 100ns 之间换算，`raw_elapsed` / `view_from_raw` 把真实经过时间合入共享 `offset` 与 `floor`。
 

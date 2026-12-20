@@ -44,27 +44,27 @@ static HRESULT WINAPI hook_comctl32_task_dialog_indirect(const TASKDIALOGCONFIG 
 ### UI 调用帧布局
 
 ```c
-/* 内部帧使用统一 64 位布局；回调地址、句柄与 callback data 在进入时扩展，
+/* 内部帧使用承载 ABI 的布局；回调地址、句柄与 callback data 在进入时扩展，
  * 实际调用原回调和 Windows 函数时按外部真实 ABI 取回。 */
 /* DialogBox在途调用持有；finally在正常返回及Windows展开时恢复dialog_current旧顶。
  * 停止保留GUEST调用帧；窗口销毁及消息循环归Windows，不建立全局窗口表或同步锁。 */
 typedef struct ui_dialog_frame {
-    struct ui_dialog_frame * __ptr64 previous; /* handler 入栈时借用同线程旧顶；finally 恢复，不释放旧帧。 */
-    const api_export_t * __ptr64 function; /* 回调借用所属导出函数项记录确认日志。 */
+    struct ui_dialog_frame * previous; /* handler 入栈时借用同线程旧顶；finally 恢复，不释放旧帧。 */
+    const api_export_t * function; /* 回调借用所属导出函数项记录确认日志。 */
     gaddr_t original_proc; /* caller 原回调；包装按原参数调用，不取得代码或对象所有权。 */
     uint64_t window; /* Windows 回调提供并更新；同线程查找嵌套帧，窗口归 Windows 管理。 */
 } ui_dialog_frame_t;
 /* TaskDialogIndirect在途调用持有；包装回调先转交原数据和通知，再执行确认策略。
  * 分析暂停保留该GUEST帧，不保存已返回HOST帧，也不建立取消或leave协议。 */
 typedef struct ui_task_frame {
-    const api_export_t * __ptr64 function; /* 回调借用所属导出函数项记录确认日志。 */
+    const api_export_t * function; /* 回调借用所属导出函数项记录确认日志。 */
     gaddr_t original_proc; /* 从 caller config 取得的原回调；所有通知先原样转交。 */
     int64_t original_data; /* 原 lpCallbackData，包装回调转交原函数，不解释其内容。 */
-    const TASKDIALOGCONFIG * __ptr64 config; /* 借用本次配置供按钮选择；不转移 caller 配置所有权。 */
+    const TASKDIALOGCONFIG * config; /* 借用本次配置供按钮选择；不转移 caller 配置所有权。 */
 } ui_task_frame_t;
 /* 本线程当前在途 DialogBox 帧；handler 入场时指向本次局部帧，
  * 正常返回或真实异常展开时恢复该帧的 previous，不拥有或释放帧。 */
-static __declspec(thread) ui_dialog_frame_t * __ptr64 dialog_current;
+static __declspec(thread) ui_dialog_frame_t * dialog_current;
 ```
 
 ### UI 回调与确认的内部声明

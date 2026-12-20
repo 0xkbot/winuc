@@ -13,12 +13,12 @@ typedef struct runtime_atomic_value {
 /* runtime.h，调用方cputlb；本承载线程、无项目锁、非VEH。直接路径的R/W与对齐由实际TLB语义满足，宽度由当前HOST可执行的原子指令承担；其余使用既有GUEST实际CAS。 */
 /* compare/value 由调用方持有，observed 在正常返回写入真实旧值；不分配或等待。 */
 void runtime_atomic_cmpxchg_direct(uint64_t address, unsigned size,
-    const runtime_atomic_value_t * __ptr64 compare, const runtime_atomic_value_t * __ptr64 value, runtime_atomic_value_t * __ptr64 observed);
+    const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value, runtime_atomic_value_t * observed);
 /* 同承载线程进入GUEST执行一次真实CAS；正常返回交付observed，匹配由observed与compare判断；异常交系统。 */
 /* 本次 compare/value/observed 仅借用到实际往返结束；真实处理器决定提交与原生异常，不返回辅助故障对象。 */
 void runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
-    const runtime_atomic_value_t * __ptr64 compare, const runtime_atomic_value_t * __ptr64 value,
-    runtime_atomic_value_t * __ptr64 observed);
+    const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value,
+    runtime_atomic_value_t * observed);
 ```
 
 ## 原子 RMW

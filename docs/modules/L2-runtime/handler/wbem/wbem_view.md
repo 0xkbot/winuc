@@ -10,9 +10,9 @@
 typedef enum wbem_object_kind { WBEM_OBJECT_CLASS, WBEM_OBJECT_INSTANCE } wbem_object_kind_t;
 /* runtime_int.h（结果对象）：另持 query 引用，最后 Release 归还；kind 由创建入口写入，供系统属性、文本及 Clone 使用。
  * 本地值分配实际失败经 common 终止；构造时无项目锁、非 VEH。 */
-IWbemClassObject * __ptr64 wbem_view_create(wbem_query_t * __ptr64 query, ULONG instance_index, wbem_object_kind_t kind);
+IWbemClassObject * wbem_view_create(wbem_query_t * query, ULONG instance_index, wbem_object_kind_t kind);
 /* 另持 object 的一份引用；object 在失败终态为 NULL，返回引用交 caller Release。 */
-IWbemCallResult * __ptr64 wbem_call_result_create(IWbemClassObject * __ptr64 object, HRESULT status);
+IWbemCallResult * wbem_call_result_create(IWbemClassObject * object, HRESULT status);
 ```
 
 **类型定义位置：** `src/backend/runtime/handler/wbem/wbem_view.c`（`struct wbem_view`、`struct wbem_call_result`）。
@@ -21,10 +21,10 @@ IWbemCallResult * __ptr64 wbem_call_result_create(IWbemClassObject * __ptr64 obj
 typedef struct wbem_view {
     IWbemClassObject iface; /* 构造时安装静态 vtable；COM 的 self 指向此首部，方法直接定位本对象。 */
     volatile LONG refs; /* AddRef/Release 原子维护；最后引用清理本地值、query 及自身。 */
-    wbem_query_t * __ptr64 query; /* 构造/Clone 各持一份计划引用；属性、投影与文本共同借用。 */
+    wbem_query_t * query; /* 构造/Clone 各持一份计划引用；属性、投影与文本共同借用。 */
     ULONG instance_index; /* 创建入口选定的固定实例序号，属性生成与 Clone 只读消费。 */
     wbem_object_kind_t kind; /* 创建入口写，系统属性、MOF 与 Clone 消费。 */
-    VARIANT * __ptr64 values; /* 本对象持有的 Put 值，按 schema 排列；Clone 复制，最后 Release 逐项 VariantClear。 */
+    VARIANT * values; /* 本对象持有的 Put 值，按 schema 排列；Clone 复制，最后 Release 逐项 VariantClear。 */
     SRWLOCK lock; /* 叶锁：保护本地值与属性游标，锁外交付输出。 */
     LONG enum_pos, enum_flags; /* Begin/Next/EndEnumeration 在 lock 内维护；仅本对象属性遍历使用。 */
 } wbem_view_t;
@@ -34,7 +34,7 @@ typedef struct wbem_view {
 typedef struct wbem_call_result {
     IWbemCallResult iface; /* 创建时安装已完成结果 vtable；COM 方法不启动后台工作。 */
     volatile LONG refs; /* AddRef/Release 原子维护；归零释放 object 引用与本记录。 */
-    IWbemClassObject * __ptr64 object; /* 成功时持一份引用，失败终态为 NULL。 */
+    IWbemClassObject * object; /* 成功时持一份引用，失败终态为 NULL。 */
     HRESULT status;          /* 发起调用生成的最终结果，方法直接读取。 */
 } wbem_call_result_t;
 ```
@@ -51,11 +51,11 @@ static HRESULT STDMETHODCALLTYPE view_query_interface(IWbemClassObject *self, RE
 /* 创建本地视图并另持 query 引用，返回创建引用。
  * fixed_find/name/selected 只借用 schema 与投影；fixed_property 输出的 BSTR/VARIANT
  * 由接收方 SysFreeString/VariantClear，输出交付在对象叶锁外。 */
-static wbem_view_t * __ptr64 view_allocate(wbem_query_t * __ptr64 query, ULONG instance_index, wbem_object_kind_t kind);
-static int fixed_find(wbem_view_t * __ptr64 view, LPCWSTR name);
-static LPCWSTR fixed_name(wbem_view_t * __ptr64 view, int index);
-static bool fixed_selected(wbem_view_t * __ptr64 view, LONG flags, int index);
-static void fixed_property(wbem_view_t * __ptr64 view, int index, BSTR * __ptr64 name, VARIANT * __ptr64 value, CIMTYPE * __ptr64 type, long * __ptr64 flavor);
+static wbem_view_t * view_allocate(wbem_query_t * query, ULONG instance_index, wbem_object_kind_t kind);
+static int fixed_find(wbem_view_t * view, LPCWSTR name);
+static LPCWSTR fixed_name(wbem_view_t * view, int index);
+static bool fixed_selected(wbem_view_t * view, LONG flags, int index);
+static void fixed_property(wbem_view_t * view, int index, BSTR * name, VARIANT * value, CIMTYPE * type, long * flavor);
 /* GetNames/Get/Next/GetObjectText 交付的 SAFEARRAY、BSTR、VARIANT 分别由 caller
  * SafeArrayDestroy/SysFreeString/VariantClear；Clone 的新 COM 引用由 caller Release。
  * 本地值和属性游标只在对象叶锁内同步；无 provider 等待，失败保留本节 HRESULT。 */
@@ -123,7 +123,7 @@ static HRESULT STDMETHODCALLTYPE result_get_status(IWbemCallResult *self, long t
 
 ```c
 typedef struct text_buffer {
-    wchar_t * __ptr64 data; /* append 取得/扩容的私有堆缓冲；形成交付 BSTR 后由 text_create 释放。 */
+    wchar_t * data; /* append 取得/扩容的私有堆缓冲；形成交付 BSTR 后由 text_create 释放。 */
     uint64_t length, capacity; /* append 写；以 wchar_t 计的已用量和容量。 */
 } text_buffer_t;
 ```
@@ -137,9 +137,9 @@ typedef struct text_buffer {
  * 实际资源失败在发现处记录原操作及错误并终止。
  * 内部存储与 BSTR 实际分配失败走已建立的 common 通道，不生成截断 MOF。 */
 /* 固定语法片段直接以 wcslen 取得长度并调用 append，不另建字面量转发函数。 */
-static void append(text_buffer_t * __ptr64 out, const wchar_t * __ptr64 text, uint64_t length);
-static void string_value(text_buffer_t * __ptr64 out, BSTR value);
-static void property_value(text_buffer_t * __ptr64 out, const wbem_text_property_t * __ptr64 property, bool quoted_number);
+static void append(text_buffer_t * out, const wchar_t * text, uint64_t length);
+static void string_value(text_buffer_t * out, BSTR value);
+static void property_value(text_buffer_t * out, const wbem_text_property_t * property, bool quoted_number);
 static LPCWSTR type_name(CIMTYPE type);
 
 enum { WBEM_SYSTEM_PROPERTY_COUNT = 5 };
@@ -151,7 +151,7 @@ enum { WBEM_SYSTEM_PROPERTY_COUNT = 5 };
 
 ```c
 typedef struct wbem_text_property {
-    const wchar_t * __ptr64 name; /* GetObjectText 选定的 schema 属性名。 */
+    const wchar_t * name; /* GetObjectText 选定的 schema 属性名。 */
     VARIANT value; /* 本次对象值快照；序列化借用，调用方在文本构造后 VariantClear。 */
     CIMTYPE type; /* schema 中的 CIM 类型，决定 MOF 类型及数值引号。 */
 } wbem_text_property_t;
@@ -160,5 +160,5 @@ typedef struct wbem_text_property {
  * 输入只借用至返回。返回的 BSTR 交调用方持有，并由调用方 SysFreeString。
  * 选中属性来自同一对象定义和值，不读取原 MOF；实际分配失败沿 common 边界处理。 */
 static BSTR wbem_text_create(LPCWSTR klass, wbem_object_kind_t kind,
-    const wbem_text_property_t * __ptr64 properties, uint64_t count);
+    const wbem_text_property_t * properties, uint64_t count);
 ```
