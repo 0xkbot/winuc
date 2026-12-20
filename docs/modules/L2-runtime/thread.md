@@ -119,11 +119,11 @@ void runtime_thread_unregister(void);
 
 ### 线程身份索引
 
-用途：将 Get/Set 调用方提供的真实线程句柄按对象身份关联到已登记线程的唯一 Uc。身份比较消费 common 已有的私有 NtCompareObjects 职责；不按句柄数值相等判断，也不通过 GetThreadId 增加样本句柄的查询权限前提。
+用途：将 Get/Set 调用方提供的真实线程句柄按对象身份关联到已登记线程的唯一 Uc。身份比较在当前真实调用帧直接使用 CompareObjectHandles；不按句柄数值相等判断，也不通过 GetThreadId 增加样本句柄的查询权限前提。
 
 身份查询返回同一条线程记录，handler 从中取得唯一 Uc 或暂停 HOST 现场，不再另设只返回 Uc 的查询接口。Uc 中的 GUEST 逻辑 CPU 不等于目标真实线程执行 HOST 后端时的系统现场。Get/Set handler 直接读写前者；Suspend 原调用成功后，先采集已暂停目标的 HOST CONTEXT，保存到记录的 `suspended_host_context`，再安装 Uc 表示的 GUEST 现场及环境；Resume 从记录恢复 HOST 现场及环境，再调用原入口。暂停现场包括实际恢复需要的整数、控制、段、浮点/XSTATE 和硬件调试寄存器，不受普通函数 ABI 非易失寄存器范围限制。栈边界、错误值及异常环境仍使用目标既有 context 字段，不在身份记录中再存一套环境，见[线程职责](handler/thread.md#线程职责)。
 
-GetThreadContext 需要 THREAD_GET_CONTEXT，SetThreadContext 需要 THREAD_SET_CONTEXT，而 GetThreadId 需要 THREAD_QUERY_INFORMATION 或 THREAD_QUERY_LIMITED_INFORMATION；因此前两者的合法输入不保证满足线程 ID 查询条件。本次绑定的原 Get/Set 先消费请求，权限或参数失败直接返回原错误；成功后 handler 才通过身份匹配定位 Uc，执行自定义 CPU 任务。身份匹配只用于关联，不取代原调用，也不增加权限预查。依据：[GetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadcontext)、[SetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadcontext)、[GetThreadId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadid)。对象比较的公开职责见 [CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles)；该 Win32 接口的公开说明不替代私有 NT 入口的精确结果分类，也不作为新增公共调用入口。
+GetThreadContext 需要 THREAD_GET_CONTEXT，SetThreadContext 需要 THREAD_SET_CONTEXT，而 GetThreadId 需要 THREAD_QUERY_INFORMATION 或 THREAD_QUERY_LIMITED_INFORMATION；因此前两者的合法输入不保证满足线程 ID 查询条件。本次绑定的原 Get/Set 先消费请求，权限或参数失败直接返回原错误；成功后 handler 才通过身份匹配定位 Uc，执行自定义 CPU 任务。身份匹配只用于关联，不取代原调用，也不增加权限预查。依据：[GetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadcontext)、[SetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadcontext)、[GetThreadId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadid)。对象身份按 [CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles) 的 BOOL 结果消费，不再取得或分类私有 NtCompareObjects 状态。
 
 ```c
 /* 全局线程记录的唯一身份链与叶锁，归 runtime/thread.c。
@@ -215,7 +215,7 @@ Uc 实际取得的样本栈由 [runtime 实例关闭](execute.md#实例关闭)�
 
 ### 线程登记与回收
 
-`context_env_open` 建立配对时取得身份句柄并发布唯一线程记录。公开构造或首次线程接入建立 Uc 后，由 `runtime_thread_register` 在身份叶锁内写入该记录的 `runtime_thread_uc`；不复制 Uc。查询经 `runtime_thread_find` 按对象身份匹配并借用同一记录；handler 在释放身份叶锁后读取唯一 Uc 槽及所需暂停现场，进行转换和目标 CPU 读写。比较结果按实际系统语义消费，不把私有 NtCompareObjects 的全部非零值归并为“未登记”或后端致命失败。样本输入句柄无效等实际请求错误交原 Windows Get/Set 消费；不通过后端身份取得错误替代原 API 结果。后端自有身份句柄的取得、关闭失败才属于本节资源失败边界，实际后端失败沿 [common 致命终止](../L1-common/trace.md#致命终止)。
+`context_env_open` 建立配对时取得身份句柄并发布唯一线程记录。公开构造或首次线程接入建立 Uc 后，由 `runtime_thread_register` 在身份叶锁内写入该记录的 `runtime_thread_uc`；不复制 Uc。查询经 `runtime_thread_find` 使用 CompareObjectHandles 按对象身份匹配并借用同一记录；handler 在释放身份叶锁后读取唯一 Uc 槽及所需暂停现场，进行转换和目标 CPU 读写。样本输入句柄无效等实际请求错误交原 Windows Get/Set 消费；不通过后端身份取得错误替代原 API 结果。后端自有身份句柄的取得、关闭失败才属于本节资源失败边界，实际后端失败沿 [common 致命终止](../L1-common/trace.md#致命终止)。
 
 | 时点 / 调用方 | 动作与所有权 | 同步及失败边界 |
 |---|---|---|

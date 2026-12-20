@@ -97,8 +97,8 @@ static BOOL CALLBACK loader_backend_init(PINIT_ONCE once, PVOID parameter, PVOID
 
 ```mermaid
 flowchart TD
-    INIT["首次 UC_CTL_WIN_INIT：InitOnceExecuteOnce"] --> BASE["native_ntdll = common_init()<br/>trace_init → common_platform_init"]
-    BASE --> STATE["region 与线程基础；context_init(native_ntdll)、环境和异常交接初始化"]
+    INIT["首次 UC_CTL_WIN_INIT：InitOnceExecuteOnce"] --> BASE["common_init()<br/>trace_init → common_platform_init"]
+    BASE --> STATE["region 与线程基础；context_init()、环境和异常交接初始化"]
     STATE --> VIEW["system_init()、统一时间、硬件画像与策略资源"]
     VIEW --> API["api_init()：承载 ABI 的 DLL 通知、模块登记和 WMI / DXGI COM 方法主动获取"]
     API --> INSTANCE["runtime_init 取得当前实例与线程资源，再调用 loader_image_init"]
@@ -106,14 +106,14 @@ flowchart TD
 
 | 部分 | 所属职责与顺序 |
 |---|---|
-| 系统入口与失败通道 | common_init 取得系统入口与私有堆，并返回原生 ntdll 基址；loader_backend_init 以局部 gaddr_t 值直接交付 context_init；trace_init 建立诊断日志后 common_platform_init 发布平台事实 |
-| 线程、现场与 NX | 先建立 region、CONTEXT/XSTATE 布局；context_init 建立平台现场布局、初始化线程非 TLS 配对及唯一线程记录，保持系统 TLS 原表；随后登记我方 NX 入口（WoW64 同时登记 AMD64 链）。runtime_exception_init 使用唯一上下文切换完成所需 GUEST 测量帧并登记原有异常通知；均先于样本执行，不扩大现场或异常接管范围；固定样本 TLS 寻址归 [thread](../L2-runtime/thread.md#静态-tls-寻址视图) |
+| 基础资源与失败通道 | common_init 取得私有堆和系统粒度，返回 void；trace_init 建立诊断日志后 common_platform_init 发布平台事实。loader 不接收或向 context 传递原生 ntdll 基址，WoW64 不解析高地址 ntdll |
+| 线程、现场与 NX | 先建立 region、CONTEXT/XSTATE 布局；context_init 建立平台现场布局、初始化线程非 TLS 配对及唯一线程记录，保持系统 TLS 原表；随后登记承载 ABI 的我方 NX 入口，WoW64 使用 x86 异常链，原生 x64 后端使用 AMD64 异常链。runtime_exception_init 使用唯一上下文切换完成本 ABI 的 GUEST 测量帧并登记原有异常通知；均先于样本执行，不扩大现场或异常接管范围；固定样本 TLS 寻址归 [thread](../L2-runtime/thread.md#静态-tls-寻址视图) |
 | 共用时间与画像 | 初始化 runtime 内直接共用的时间与画像；具体 API 的拦截只由动态绑定决定 |
 | 静态 handler 表 | 普通函数 handler 与生成签名由各实现文件按 DLL 以 `API_EXPORT_MODULE` / `API_EXPORT` 宏在编译期静态登记；api 在模块登记时按 DLL 名和导出函数名匹配并回填定义项的 function，不设运行期登记提交步骤 |
 | 模块地址与服务号索引 | api_init 只为承载 ABI 按两类静态登记建立普通地址与服务号索引；WoW64 不登记 AMD64 模块、handler 或签名。之后按承载 ABI 主动获取 WMI / DXGI COM 方法；loader 只组合初始化，不维护编号副本或版本选择 |
 | 实例构造 | InitOnce 完成后，当前构造准备既有线程资源，再装载目标；构造不执行样本入口、初始 TLS callback 或 DllMain |
 
-loader 作为最高组合点调用 runtime 各功能的初始化；handler 是 runtime 内的完整动态 API 干预，不另立依赖层。普通及 syscall 定义按名称静态登记，复用原有结构和同 ABI 签名；实际服务号索引随 api_init 的 ntdll 登记建立，不增加独立初始化回调或 ready 状态。WMI / DXGI 的 COM 方法由 api_init 主动获取。原生模块基址只在本次组合帧按值传给真实初始化消费者，之后由实际模块索引与各模块已取得的入口服务运行期，不建立公共模块选择 getter。
+loader 作为最高组合点调用 runtime 各功能的初始化；handler 是 runtime 内的完整动态 API 干预，不另立依赖层。普通及 syscall 定义按名称静态登记，复用原有结构和同 ABI 签名；实际服务号索引随 api_init 的承载 ABI ntdll 登记建立，不增加独立初始化回调或 ready 状态。WMI / DXGI 的 COM 方法由 api_init 主动获取；loader 不定位另一位数的系统模块，也不建立公共模块选择 getter。
 
 这些动作由实际调用顺序表达，不增加 ready 标志、策略存在标记、初始化回调协议或第二份状态。进程期资源在进程结束时由 Windows 回收；实例和线程资源仍由原取得方按各自期限释放。初始化失败沿 diagnostic 的通道可用边界处理，SetProcessDEPPolicy 的返回值继续按既定契约不作判定。
 

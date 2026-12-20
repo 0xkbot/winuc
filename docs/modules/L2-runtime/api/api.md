@@ -112,7 +112,7 @@ const api_export_t * api_match(gaddr_t target);
 const api_export_t * api_match_syscall(uint32_t number);
 /* HOST 初始化线程、guest 执行前；登记通知并遍历承载 ABI 的已有模块，之后主动获取
  * WMI / DXGI COM 方法并登记；借用系统映像。只为受监控 ntdll 建立一份服务号索引；
- * WoW64 不接收或登记原生 AMD64 ntdll，必要原生系统入口由各基础模块自行持有。
+ * WoW64 只读取 x86 ntdll，不解析高地址 AMD64 ntdll，也不登记另一份异常或调用监控入口。
  * 不持项目锁进入；通知登记、COM 对象/方法获取及私有分配实际失败在已建立的故障通道记录并终止。 */
 void api_init(void);
 /* 初始化模块遍历或 Windows 装载通知调用；只登记承载 ABI 的映像，

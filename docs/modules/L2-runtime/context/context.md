@@ -364,12 +364,12 @@ extern DWORD g_context_flags[2];
 extern uint64_t g_context_xstate;
 /* runtime_int.h；loader 的进程期初始化在 guest 执行前调用。
  * 初始化线程 HOST、无项目锁、非 VEH；先建立本 ABI 布局，
- * WoW64 再准备所需 AMD64 布局及既有环境入口，之后才可分配现场和执行 guest。
- * native_ntdll 是 common_init 交付的系统映像借用，仅本次入口解析消费，不复制模块基址状态。
+ * WoW64 保留逻辑 CPU 交接所需的系统格式转换，异常接入使用 x86 分派链；
+ * 不接收 common 的模块基址；WoW64 不解析高地址 ntdll，不登记 AMD64 异常链。
  * 建立初始化线程的非 TLS 配对环境及身份记录；不绑定 TLS 私有入口、锁或分配器。
  * 可同步进入系统布局和入口准备流程，不交付业务对象；状态由 context 唯一持有。
  * trace 已建立，实际失败在发现处经后端诊断日志记录并终止。 */
-void context_init(gaddr_t native_ntdll);
+void context_init(void);
 ```
 
 ### CPU 与平台声明
@@ -507,6 +507,8 @@ extern const uint8_t context_trap_raise_resume[];
 
 NX 由 Windows 在真实执行访问违例时进入后端 VEH；VEH 只认领满足归属条件的我方 NX，保存实际输入并改写恢复落点，VEH 外的 landing 经同一 context_transfer 恢复 HOST（[去 X](../../../architecture.md#术语)与[我方 NX](../../../architecture.md#术语)的定义见架构术语）。实现归 `src/backend/runtime/context/context_veh.c`。
 
+WoW64 后端经系统的 x86 异常分派链进入该回调，原生 x64 后端经自己的 AMD64 分派链进入。Uc 中的 GUEST 逻辑模式与系统交付的异常回调 ABI 分别处理；GUEST 逻辑 CS 为 AMD64 不增加一条后端 AMD64 异常链，也不触发高地址 ntdll 解析。
+
 Windows 调用样本 callback 时，其调用帧、栈、TLS、错误值及异常现场均属于 GUEST。受管入口触发我方 NX 后，保存该 GUEST 现场，经 landing 恢复 HOST，由同一 Uc 仿真 callback；callback 需要原生续行或返回 Windows 时恢复 GUEST，沿原调用帧继续。HOST 执行仿真器不改变 callback 的环境归属。
 
 VCH 与 NX 交接的专项适配及审计范围见 [exception 的 VCH 适用边界](../exception.md#vch-适用边界)，遇到实际样本后再分析，不作为当前设计缺陷。
@@ -516,7 +518,7 @@ VCH 与 NX 交接的专项适配及审计范围见 [exception 的 VCH 适用边�
  * info 及其记录为本次系统回调借用，不接手系统存储所有权。
  * 仅消费下图的我方 NX：保存实际输入并改写到 VEH 外落点，
  * 不分配、不持项目锁、不运行 Uc，不认领其它辅助访问异常。
- * 登记路径与此回调分开：各实际ABI持有本ABI的Windows登记，叶锁只保护登记元数据；
+ * 登记路径与此回调分开：后端按承载 ABI 持有 Windows 登记，叶锁只保护登记元数据；
  * Add/Remove实际失败须先释放叶锁，再记录后端错误并终止。
  * 非我方 NX 返回 EXCEPTION_CONTINUE_SEARCH；已完成输入保存及落点改写时
  * 返回 EXCEPTION_CONTINUE_EXECUTION，由 Windows 安装改写后的实际现场。 */
@@ -581,12 +583,12 @@ __declspec(noreturn) void context_first_landing(void);
 
 ### VEH 链维护
 
-真实 ABI 的 VEH 登记共用算法，各自持有 Windows 链句柄和叶锁。链首维护只由承载 ABI 的受监控 RtlAddVectoredExceptionHandler 触发；WoW64 的 AMD64 链保留初始化登记与异常分派，不接管后续 AMD64 注册调用。注册、链首维护和普通异常分派在当前所属端执行；实际 Add/Remove 失败释放叶锁后经后端诊断日志记录并终止。登记与回调的锁边界在上方完整回调声明中区分；真实登记失败的记录与终止见 [common](../../L1-common/trace.md#致命终止)。
+每个后端只持有承载 ABI 的 Windows VEH 链句柄和叶锁：WoW64 为 x86，原生 x64 后端为 AMD64。链首维护只由同 ABI 的受监控 RtlAddVectoredExceptionHandler 触发。注册、链首维护和普通异常分派在当前所属端执行；实际 Add/Remove 失败释放叶锁后经后端诊断日志记录并终止。登记与回调的锁边界在上方完整回调声明中区分；真实登记失败的记录与终止见 [common](../../L1-common/trace.md#致命终止)。
 
 ```c
-/* runtime_int.h；实现归 context_veh.c，两种 ABI 共源，各自登记本 ABI 的链句柄。
+/* runtime_int.h；实现归 context_veh.c，每个后端仅登记承载 ABI 的链句柄。
  * 初始化线程 HOST、非 VEH，在 region_init 之后、guest 执行前由 context_init 调用一次。
- * WoW64 同时登记 AMD64 链。返回实际 Add 结果；失败由调用方记录并终止。 */
+ * WoW64 仅登记 x86 链。返回实际 Add 结果；失败由调用方记录并终止。 */
 bool context_veh_register(void);
 /* runtime.h；实现归 context_veh.c；仅承载 ABI 的 handler 调用，使用所属链句柄和叶锁。
  * 当前所属端、实际系统 ABI；非 VEH，不分配、不运行 Uc。

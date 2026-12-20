@@ -6,13 +6,13 @@
 
 trace 是 L1 common 的日志与后端诊断实现，向调用方提供本线程普通日志的同步写入（`trace_log` / `trace_vlog`）以及后端实际失败的记录与终止（`common_failure_record` / `common_failure_fatal`）。日志是按既定契约使用的基础设施，承载 ABI 的调用日志始终开启。
 
-主线：loader 的初始化在 core 的系统入口与私有堆建立后调用 `trace_init`，形成初始化 cwd 下的 trace 目录并预开 `runtime-fault.log`；runtime 线程首次登记时取得本线程日志文件，dispatch 与具体 handler 在完成动作后形成文本并调用日志接口；后端实际失败在发现处记录一次，可返回的沿原接口返回错误，不能继续的终止进程。
+主线：loader 的初始化在 core 的私有堆与系统粒度建立后调用 `trace_init`，形成初始化 cwd 下的 trace 目录并预开 `runtime-fault.log`；runtime 线程首次登记时取得本线程日志文件，dispatch 与具体 handler 在完成动作后形成文本并调用日志接口；后端实际失败在发现处记录一次，可返回的沿原接口返回错误，不能继续的调用 TerminateProcess 终止进程。
 
 common 不查询 Uc、签名、pending 或具体策略，也不读取 guest 内容。API 参数和返回值由 runtime 在实际返回匹配后形成同一行文本；入口的实参保存属于 runtime 的线程 TLS 待返回队列，trace 不持有参数副本。干预文本及其它事件按各自完成点交付。使用与保存方法见[阅读日志](../../guide.md#日志与跨进程写入归档)。
 
 <a id="通道与目录接口"></a>
 
-trace_init 在 common 系统入口建立后由初始化线程调用，先形成初始化 cwd 下的 trace 目录并预开诊断文件，再保存长期目录；线程文件建立时直接借用该目录。目录和普通线程日志由承载 ABI 的代码访问。必要 AMD64 后端诊断只借用既有诊断句柄数值，不读取 g_trace_dir 等普通业务指针，也不编译普通 API 日志调用链；诊断的局部格式化与系统输出使用本处真实 ABI。
+trace_init 在 common_init 完成后由初始化线程调用，先形成初始化 cwd 下的 trace 目录并预开诊断文件，再保存长期目录；线程文件建立时直接借用该目录。HOST/GUEST 共用同一份日志资源，并使用实际 ABI 的普通 WriteFile 和 TerminateProcess；两端归属不选择 NT 写入或终止路径。WoW64 后端的异常诊断沿 x86 异常调用帧完成，原生 x64 后端使用自己的 AMD64 调用帧，不为 WoW64 另编译 x64 异常诊断链。
 
 ## 类型与接口
 
@@ -22,7 +22,7 @@ trace_init 在 common 系统入口建立后由初始化线程调用，先形成�
 /* 线程首次非 VEH 登记帧取得 <真实pid>-<真实tid>.log，保存到 HOST 后端块首的 common_host_tls_t.thread_log_file（见 core TLS 定位声明）。
  * CreateFileW 使用 GENERIC_WRITE / FILE_SHARE_READ / CREATE_ALWAYS / FILE_ATTRIBUTE_NORMAL；
  * 同名旧文件截断，本线程独占写入。DLL_THREAD_DETACH 关闭并清除，停止与执行返回保留。
- * HOST/GUEST 两种 ABI 定位同一字段，不各存一份日志句柄。 */
+ * HOST/GUEST 定位同一字段，不各存一份日志句柄；执行归属与调用 ABI 分别处理。 */
 ```
 
 ### 日志写入声明
@@ -30,7 +30,7 @@ trace_init 在 common 系统入口建立后由初始化线程调用，先形成�
 ```c
 /* 当前真实线程的普通日志调用帧使用，不持项目锁，也不在 VEH 中调用。
  * printf 风格 UTF-8，添加真实 tid/QPC 前缀和换行。
- * 使用共源格式化算法在本帧缓冲形成完整文本，按当前外部 ABI 同步写本线程文件，可阻塞。
+ * 使用共源格式化算法在本帧缓冲形成完整文本，以本 ABI 的 WriteFile 同步写本线程文件，可阻塞。
  * API 参数/返回文本由 runtime 提供，干预文本由具体 handler 提供；trace 不查询签名或读取 guest。
  * va_list 不跨 ABI。
  * 日志设施按可用前提使用，不提供其自身失败结果。 */
@@ -57,12 +57,12 @@ void trace_init(void);
 /* 在后端实际失败的发现处调用，包含 VEH、汇编交接和线程日志建立前。
  * 调用方不持项目锁；format 为后端静态格式串，参数只使用已取得的标量或静态文本。
  * 在当前 ABI 的真实调用帧中借用参数，复用普通日志的共源格式化算法，
- * 同步写 runtime-fault.log 并添加换行，不添加 tid/QPC 前缀；IO 可阻塞。
+ * 以本 ABI 的 WriteFile 同步写 runtime-fault.log 并添加换行，不添加 tid/QPC 前缀；IO 可阻塞。
  * 不使用堆或 CRT，不执行样本，不读取 guest，不取得业务资源；不跨 ABI 传递变参。
  * 返回后调用方按原接口返回错误；日志设施自身不产生失败结果。 */
 void common_failure_record(const char * format, ...);
 /* 与 record 的参数、线程、锁、阻塞和借用约束相同。
- * 在同一真实调用帧完成记录，HOST 直接 TerminateProcess，GUEST 原生帧使用实际 ABI 的终止入口，
+ * 在同一真实调用帧完成记录，HOST/GUEST 均直接调用本 ABI 的 TerminateProcess，
  * 以 STATUS_UNSUCCESSFUL（0xC0000001）终止，不返回。
  * 被记录的原错误值只用于诊断，不充当进程退出状态。 */
 __declspec(noreturn) void common_failure_fatal(const char * format, ...);
@@ -116,7 +116,7 @@ flowchart TD
 |---|---|
 | 普通前缀 | 本次帧读取一次真实 tid 和 QueryPerformanceCounter；计长与填充使用同一值 |
 | 正文格式化 | 本 ABI va_copy 后用 trace_format_body 计长并填写本帧缓冲；普通日志和诊断使用同一共源算法 |
-| 同步写入 | HOST 直接调用 WriteFile；GUEST 原生帧使用实际 ABI 的写入入口。按入口长度类型分段，本次完成量只用于推进输出，不形成日志自身失败协议 |
+| 同步写入 | HOST/GUEST 均直接调用本 ABI 的 WriteFile。按 DWORD 长度类型分段，本次完成量只用于推进输出，不形成日志自身失败协议 |
 | 返回或系统展开 | 本帧缓冲失效，不保存变参、文本地址或回调，不建立后台队列 |
 
 普通日志添加 `[tid=<真实线程 ID，十进制> t=<真实 QPC 计数>]` 前缀和一个换行。诊断日志使用调用方给出的正文及换行，不读取 tid、QPC 或 Uc。UTF-16 内容由 dispatch 或具体 handler 在输出边界转为 UTF-8，孤立代理项保留为 `\uXXXX`。
@@ -127,13 +127,13 @@ flowchart TD
 
 普通日志在当前帧读取一次真实 tid/QPC，trace_format_prefix 形成前缀，trace_format_body 格式化调用方正文，末尾追加换行。诊断只格式化正文并追加换行。两遍格式化使用本 ABI 的 va_copy，返回后以 va_end 结束借用；前缀标量只读取一次。
 
-PE32 内嵌 AMD64 代码不能把 C32 CRT 导入当作 AMD64 入口使用。这里保留实际需要的共源 printf 格式化算法，两种 ABI 各自运行同一算法，不增加另一位数 CRT 装载或部署依赖。数字编码是该算法的共用步骤，前缀和正文直接向本帧字节缓冲输出，不另建接收回调、长度状态对象或字符串长度包装。
+普通日志与可在 VEH 中使用的后端诊断共用不依赖 CRT 的 printf 格式化算法；x86 与原生 x64 后端分别按自己的实际 ABI 编译和使用。WoW64 不为日志或异常诊断增加 AMD64 调用链、另一位数 CRT 装载或部署依赖。数字编码是该算法的共用步骤，前缀和正文直接向本帧字节缓冲输出，不另建接收回调、长度状态对象或字符串长度包装。
 
 缓冲在同步输出后随本次真实调用帧失效。算法不借用 guest、Uc 或 pending，也不为日志自身失败提供额外结果、重试或备用输出。
 
 ### 写入接口
 
-公共接口完整原型见[日志写入声明](#日志写入声明)及[后端失败记录与终止声明](#后端失败记录与终止声明)。目录、文件创建和关闭由资源所有者直接使用 Windows API。HOST 对已同步打开的文件直接调用 WriteFile，lpOverlapped=NULL，完成量由本帧 DWORD 接收，不为同步写入切 ABI，见 [WriteFile 同步语义](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile)。GUEST x64 文本在本帧形成和消费，使用其实际 ABI 的写入入口，不把 x64 缓冲或 va_list 转交 x86 HOST，不建立日志专用业务服务或自动回切桥。
+公共接口完整原型见[日志写入声明](#日志写入声明)及[后端失败记录与终止声明](#后端失败记录与终止声明)。目录、文件创建和关闭由资源所有者直接使用 Windows API。HOST/GUEST 对已同步打开的文件均直接调用本 ABI 的 WriteFile，lpOverlapped=NULL，完成量由本帧 DWORD 接收，不为同步写入切 ABI，见 [WriteFile 同步语义](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile)。文本与 va_list 在本帧形成和消费，不建立日志专用业务服务、NT 存根或自动回切桥。
 
 日志在当前执行域完成，不逐次保存恢复错误值；HOST/GUEST 错误值只随环境切换交接。参数内容按真实 ABI 和签名直接读取，后端内部非法读不能转换为格式化结果。
 
@@ -184,4 +184,4 @@ common_failure_record("runtime_failure operation=RtlCreateUserStack status=0x%01
 
 该示例只说明调用形式。NTSTATUS 使用原值低 32 位，Win32 扩展错误来自发现处已取得的 GetLastError；未定义扩展错误的接口记录其实际返回值。诊断日志不承担错误分类或恢复，记录之后的资源释放和结果仍由所属调用帧负责。
 
-日志初始化前发生的 common 系统入口或私有资源实际失败，仍沿原初始化终止边界处理；此时不增加备用目的地或日志建立协议。样本显式调用系统接口的错误和普通读取异常沿 Windows 原流程，内部 bug 不包装成样本错误或成功。
+日志初始化前发生的 common 私有资源实际失败，直接调用 TerminateProcess，见 [core 初始化失败](core.md#初始化失败)；此时不增加备用目的地或日志建立协议。样本显式调用系统接口的错误和普通读取异常沿 Windows 原流程，内部 bug 不包装成样本错误或成功。

@@ -199,7 +199,7 @@ x86 的浮点权威格式为 FXSAVE：Get 的 FLOATING_POINT 请求转换为 FNS
 
 ### VEH 链首维护
 
-RtlAddVectoredExceptionHandler 在真实注册成功且 First 非零后，由本次 ABI 的真实调用帧直接调用 [runtime_veh_rehead](../context/context.md#veh-链维护)，将所属 Windows 链上的后端 VEH 重新置首。各后端的承载 ABI 共用 context_veh.c 的链首维护算法。WoW64 仍在初始化登记必要 AMD64 VEH，但不监控 AMD64 RtlAddVectoredExceptionHandler，也不在该原调用后执行链首重排。原注册失败或 First 为零时直接返回原结果。
+RtlAddVectoredExceptionHandler 在真实注册成功且 First 非零后，由本次 ABI 的真实调用帧直接调用 [runtime_veh_rehead](../context/context.md#veh-链维护)，将所属 Windows 链上的后端 VEH 重新置首。各后端的承载 ABI 共用 context_veh.c 的链首维护算法。WoW64 只登记和维护 x86 异常链，不登记 AMD64 VEH，不监控 AMD64 RtlAddVectoredExceptionHandler，也不在该原调用后执行链首重排。原注册失败或 First 为零时直接返回原结果。
 
 AddVectoredExceptionHandler 的真实登记和我方 NX 链首维护由 runtime 的同原型入口完成，RemoveVectoredExceptionHandler 与 VCH 交 Windows；不改变既定异常认领范围。Windows 对非零 First 及实际返回值的定义见 [AddVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-addvectoredexceptionhandler) 和 [RemoveVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-removevectoredexceptionhandler)。
 
