@@ -15,21 +15,22 @@ void runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
     const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value,
     runtime_atomic_value_t * observed);
 
-typedef enum runtime_access_result {
-    RUNTIME_ACCESS_RETRY,  /* 当前页面视图允许访问，可重新取得 TLB。 */
-    RUNTIME_ACCESS_WINDOWS, /* 真实页访问在 GUEST 交 Windows 完成，不进入 UC 无效访存 hook。 */
-    RUNTIME_ACCESS_NATIVE, /* 普通模块取指，进入真实原生调用。 */
-    RUNTIME_ACCESS_FAULT,  /* 原 UC 判定的仿真故障；先交原 hook，未处理才形成系统记录。 */
-} runtime_access_result_t;
-/* Unicorn 访存接线在本承载线程 HOST 调用，无项目锁、非 VEH。
- * access 使用既有 UC_MEM_READ / UC_MEM_WRITE / UC_MEM_FETCH，不再复制访问分类。
- * uc 只借用；error 仅在 RUNTIME_ACCESS_FAULT 下交付原 UC 错误分类，
- * 由原 invalid-memory hook 消费，不表示直接向 Python 返回错误。
- * WINDOWS 正常完成后直接消费实际结果，不重复读写；系统异常不转为 FAULT。
- * RETRY 表示页面视图允许本次访问，可重新取得 TLB；不建立后端修复循环。
- * 不捕获 GUEST 实际异常作为 FAULT；真实异常由 Windows 原流程处理。 */
-runtime_access_result_t runtime_access_result(uc_engine * uc, uint64_t address,
-    uc_mem_type access, uc_err * error);
+typedef enum runtime_fetch {
+    RUNTIME_FETCH_EMULATE,
+    RUNTIME_FETCH_WINDOWS,
+    RUNTIME_FETCH_NATIVE,
+    RUNTIME_FETCH_FAULT,
+} runtime_fetch_t;
+typedef struct runtime_memory_view {
+    gaddr_t base;
+    uint64_t size;
+    uint32_t rw; /* UC_PROT_READ / WRITE。 */
+    runtime_fetch_t fetch;
+    bool redirect;
+} runtime_memory_view_t;
+/* 本线程 HOST、无项目锁、非 VEH；从 address 开始返回连续同语义区间。
+ * 结果按值交付，不取得内存引用；系统查询实际失败沿既有致命边界。 */
+runtime_memory_view_t runtime_memory_query(gaddr_t address);
 /* invalid-memory hook 未消费后，调用方用同一Uc同步后的样本PC、真实故障地址及原UC访问类别
  * 填写EXCEPTION_RECORD64，再由本入口写入 uc->win_exit（RUNTIME_EXIT_MEMORY_FAULT）并请求退出内层。
  * 跨页时故障地址取失败片段，不能用请求首址覆盖；ExceptionAddress取样本故障PC，
@@ -86,8 +87,6 @@ bool memory_commit_protection(gaddr_t base, uint64_t size, DWORD protection);
 /* 按值映射 UC 权限为 Windows 保护；无锁、分配、阻塞或所有权转移。 */
 DWORD memory_uc_protection(uint32_t perms);
 
-/* page 为本次真实页地址，返回 UC 权限位并填写 redirect；HOST 无项目锁/非 VEH。 */
-int runtime_tlb_page(uint64_t page, bool *redirect);
 /* 当前承载线程的页归属查询；只回答是否需 GUEST TEB 字段改道，不保存页面副本或跨调用借用。 */
 bool runtime_teb_page(gaddr_t page);
 /* 按 address/size 读取 GUEST 环境字段或实际页；不取得对象，原生异常交系统。
@@ -138,6 +137,10 @@ void region_allocate(gaddr_t p, uint64_t n, DWORD type, bool x);
 void region_remove(gaddr_t p, uint64_t n);
 void region_track(gaddr_t p, uint64_t n, bool host_x);
 bool region_lookup(gaddr_t p, region_info_t * out);
+/* 当前线程 HOST、无项目锁、非 VEH；size 为输入上限。
+ * 返回 managed/current_x 一致的连续长度；缺口输出 false/false，不取得资源。 */
+uint64_t region_access_segment(gaddr_t address, uint64_t size,
+    bool * managed, bool * current_x);
 region_info_t * region_snapshot(uint64_t * count);
 /* Current instruction's HOST frame; native page access executes once in GUEST.
  * Normal return carries the actual value/completed store; native exceptions stay with Windows. */

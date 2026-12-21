@@ -29,7 +29,7 @@ flowchart TD
     LOAD["loader：image_pe_init / image_raw_init<br/>装载映像，准备实例与执行输入"] --> EXEC["execute：runtime_init / run / uc_emu_start<br/>uc_emu_start_internal → runtime_execute"]
     THREAD["thread：runtime_thread_open / runtime_thread_register<br/>唯一 Uc、身份索引、独立栈与 TLS 视图"] --> EXEC
     EXEC --> CPU["Unicorn：uc->vm_start 执行当前 Uc CPU"]
-    CPU --> ACCESS["memory：uc_memory / runtime_access_result<br/>页面与访问语义"]
+    CPU --> ACCESS["memory：uc_memory / runtime_memory_query<br/>页面与访问语义"]
     ACCESS --> READ["region：按值取得执行归属；消费真实 Windows 页状态"]
     READ --> CPU
     CHANGES["loader / 内存 handler / 脚本：真实系统内存操作完成"] --> MEMORY["memory：region 归属、NX 与权限完成"]
@@ -79,7 +79,7 @@ flowchart TD
 | [execute](execute.md) | 执行交接、停止、继续与实例收尾 |
 | [thread](thread.md) | 唯一 Uc、线程身份、独立栈和 TLS 视图 |
 | [context](context.md) | 唯一上下文切换、配对非 TLS 环境、CPU/系统现场、NX 交接与原生代码承载 |
-| [memory](memory/memory.md) | 分配归属、范围发布与读取、UC 访存、原子操作和缓存同步；范围发布见 [region](memory/region.md)，UC 访存见 [uc_memory](memory/uc_memory.md)，取指与访问结果见 [access](memory/access.md)，原子见 [atomic](memory/atomic.md)，缓存同步见 [cache](memory/cache.md) |
+| [memory](memory/memory.md) | 分配归属、范围发布与读取、UC 访存、原子操作和缓存同步；范围发布见 [region](memory/region.md)，UC 访存见 [uc_memory](memory/uc_memory.md)，取指与实际访存见 [access](memory/access.md)，原子见 [atomic](memory/atomic.md)，缓存同步见 [cache](memory/cache.md) |
 | [api](api.md) | 普通地址与系统调用号两种查找模式的函数项、模块装卸通知、服务号解析及签名图；实际调用 ABI、handler 关联、统一调用准备、日志记录及返回观察 |
 | [exception](exception.md) | 仿真故障转换、系统投递及未处理通知 |
 | [time](time.md) | 统一时间视图和共享页 |

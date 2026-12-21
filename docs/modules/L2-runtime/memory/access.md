@@ -1,4 +1,4 @@
-# access：取指归属与访问结果
+# access：实际访存与取指交接
 
 本页是[内存](memory.md)中 `access.c` 的完整契约。
 
@@ -6,14 +6,13 @@
 
 ```mermaid
 flowchart TD
-    STOP{"until / exits 要求停止？"} -->|否| fetch[仿真取指：读取指令字节处判定]
-    STOP -->|是| DONE["结束本次执行，不读取下一指令"]
-    fetch --> hit{region 命中？}
-    hit -->|是| executable{current_x 为真？}
-    executable -->|是| exec[按页面语义读取当前页指令字节]
-    executable -->|否| fault[报告 guest 取指 AV，ExceptionInformation 第 0 项为 8<br/>不登记、不执行该页，交既有环境切换后的系统入口投递]
-    hit -->|否：普通模块| native["按当前 Uc CPU 准备原生续行<br/>context_transfer(thread, true, next) 恢复 GUEST 现场及环境<br/>继续真实目标或原 Windows 调用帧"]
-    exec --> cache[交原 UC 翻译与执行<br/>缓存失效由实际变更触发]
+    STOP{"until / exits 要求停止？"} -->|是| DONE["结束本次执行，不读取下一指令"]
+    STOP -->|否| VIEW["HOST：runtime_memory_query<br/>Windows 连续区间、region 与改道边界"]
+    VIEW --> FETCH{"本次取指去向"}
+    FETCH -->|EMULATE| EXEC["按原宽度读取指令字节<br/>交原 UC 翻译与执行"]
+    FETCH -->|WINDOWS| ACCESS["唯一 context_transfer 安装 GUEST<br/>实际访问及异常交 Windows"]
+    FETCH -->|FAULT| HOOK["原 UC 取指权限 hook<br/>重试 / 停止 / 未消费后投递系统"]
+    FETCH -->|NATIVE| NATIVE["恢复 GUEST 现场及环境<br/>沿真实目标或原 Windows 调用帧继续"]
 ```
 
 取代码页阶段只填充 TLB，不读取指令字节；终点判断先于取指归属生效，见[执行主线](../../../architecture.md#执行主线)。真实返回与展开入口按普通原生目标执行，仿真 store 不触发登记。callback 接管和交接完成边界见 [context](../context.md#切换完成边界)。
@@ -39,26 +38,17 @@ flowchart TD
 
 一次性 guard 与真实栈边界均由当次 GUEST 访问消费，具体语义见[PAGE_GUARD](../exception.md#一次性-page_guard)及[栈增长](../exception.md#栈增长与栈溢出)。
 
-内部查询或读取失败（包括页状态查询失败）属于后端缺陷，沿来源修复，不作为页面语义结果、不缓存为 guard/NOACCESS 结论，也不转入辅助读写兜底；真实的 guard、NOACCESS、未提交页仍按上图和[访问结果](#访问结果与故障声明)处理。
+内部查询或读取失败（包括页状态查询失败）属于后端缺陷，沿来源修复，不作为页面语义结果、不缓存为 guard/NOACCESS 结论，也不转入辅助读写兜底；真实的 guard、NOACCESS、未提交页仍按上图和[区间消费](#区间消费与故障声明)处理。
 
 跨页、向量访问、部分完成与故障上报的具体语义见[异常交接的访问违例](../exception.md#访问违例)。UC 明确产生的故障用样本指令现场投递；GUEST 实际访问保留 Windows 当场捕获的真实现场，不截获后改写为样本 PC。
 
 VirtualQuery(Ex)、NtQueryVirtualMemory 及其它样本内存 API 自身返回失败时保留其原结果；原调用产生的异常由 Windows 与样本处理，不转为上述 AV 或后端 fatal。我方建立或维持 NX 干预实际失败才沿内部致命路径终止。
 
-## 访问结果与故障声明
+## 区间消费与故障声明
+
+区间查询类型及接口归 [uc_memory](uc_memory.md#区间访问视图)，本文件实现实际 GUEST 读写及交接。
 
 ```c
-typedef enum runtime_access_result {
-    RUNTIME_ACCESS_RETRY,  /* 当前页面视图允许访问，可重新取得 TLB。 */
-    RUNTIME_ACCESS_WINDOWS, /* 真实页访问由本次 GUEST 读写交 Windows 完成，不进入 UC 无效访存 hook。 */
-    RUNTIME_ACCESS_NATIVE, /* 普通模块取指，进入真实原生调用。 */
-    RUNTIME_ACCESS_FAULT,  /* 原 UC 判定的仿真故障；先交原 hook，未处理才形成系统记录。 */
-} runtime_access_result_t;
-/* 本承载线程 HOST、无项目锁、非 VEH；access 为既有 UC_MEM_READ / WRITE / FETCH。
- * error 仅在 FAULT 时交付原 UC 错误分类给 invalid-memory hook，不直接返回 Python。
- * RETRY 允许重新取得 TLB；WINDOWS 的真实异常交 Windows，不能改作 FAULT。 */
-runtime_access_result_t runtime_access_result(uc_engine * uc, uint64_t address,
-    uc_mem_type access, uc_err * error);
 /* invalid-memory hook 未消费后，调用方用同一Uc同步后的样本PC、真实故障地址及原UC访问类别
  * 填写EXCEPTION_RECORD64，再由本入口写入 uc->win_exit（RUNTIME_EXIT_MEMORY_FAULT）并请求退出内层。
  * 跨页时故障地址取失败片段，不能用请求首址覆盖；ExceptionAddress取样本故障PC，
@@ -69,7 +59,7 @@ void runtime_memory_fault(uc_engine * uc, const EXCEPTION_RECORD64 * record);
 ```
 
 ```c
-/* memory.h：本线程 HOST、无项目锁、非 VEH；仅 WINDOWS 分支使用。
+/* memory.h：本线程 HOST、无项目锁、非 VEH；仅实际页面访问路径使用。
  * 经唯一 context_transfer 完成当次 GUEST 访问；正常返回交付实际结果，异常沿系统流程。 */
 uint64_t runtime_access_read(uc_engine * uc, uint64_t address, unsigned size);
 void runtime_access_write(uc_engine * uc, uint64_t address, unsigned size, uint64_t value);
@@ -83,6 +73,12 @@ static uint64_t access_guest_call(uc_engine * uc, uint64_t address, unsigned siz
     bool write, uint64_t value);
 ```
 
+
+### 同属性跨页访问
+
+访存先消费本次 TLB 填充取得的连续区间；同一次访问跨页但处理语义一致时保留原地址和宽度。覆盖多个系统区间时，只有 rw、fetch、redirect 相同才继续合并本次范围；遇到不同语义才分段，分段不扩大实际触碰范围。MEM/READ_AFTER hook 保留原访问范围，内部片段沿 size_recur_mem 避免重复通知。代码成员和 watchpoint 仍按实际覆盖的页处理。
+
+GUEST 实际访问正常完成后直接交付读写结果；后续访问及 hook 重试时重新取得当前区间，不复用跨回调的旧视图。取指完成实际读之后仍按当前 region 消费影子 X，必要时交原 UC hook；Windows 异常不转换为 UC 仿真故障。原子操作保持完整 CAS，不能拆成普通访存片段。
 
 ### GUEST 实际 ABI 调用点
 

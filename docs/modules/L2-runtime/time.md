@@ -111,7 +111,7 @@ QPC 频率不改写：系统频率固定，见 [QueryPerformanceFrequency](https
 
 ## 共享页与 TSC
 
-guest 对 KUSER_SHARED_DATA（固定地址 `0x7FFE0000`，只读）的读取，由 emu 的仿真访存路径统一交给 `time_shared_read`。这是 guest 读取该页的唯一处理入口：[runtime_tlb_page](memory/uc_memory.md#真实地址访存模型) 对该页建改道项，`runtime_redirect_read` 对该页的读取调用 `time_shared_read`；写入因页保护不可写，经 GUEST 探测得到 Windows 的 AV。
+guest 对 KUSER_SHARED_DATA（固定地址 `0x7FFE0000`，只读）的读取，由 emu 的仿真访存路径统一交给 `time_shared_read`。这是 guest 读取该页的唯一处理入口：[runtime_memory_query](memory/uc_memory.md#区间访问视图) 交付该页的改道区间，TLB 据此建立改道项，`runtime_redirect_read` 对该页的读取调用 `time_shared_read`；写入因页保护不可写，经 GUEST 探测得到 Windows 的 AV。
 
 一次读取只计算一次视图，按声明中指定的合成字段替换字节，其余字节取真实页。KSYSTEM_TIME 由 guest 以多次读取并比较 `High1Time` / `High2Time` 的方式读出时，每次读取各自计算视图，低 32 位进位时 guest 的比较循环按原语义重读。
 

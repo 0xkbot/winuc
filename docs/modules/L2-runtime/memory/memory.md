@@ -12,8 +12,8 @@ memory 统一定义真实分配和 reservation 归属、NX 与影子执行权限
 |---|---|
 | `src/backend/runtime/memory/memory.c` | 分配归属、权限完成、映像构造准备与关闭释放 |
 | `src/backend/runtime/memory/region.c` | 同一范围表的发布、借用、快照与回收 |
-| `src/backend/runtime/memory/uc_memory.c` | 公开 UC 内存接口、页面视图和 TEB/共享页改道 |
-| `src/backend/runtime/memory/access.c` | 取指归属、访问分类与实际故障 |
+| `src/backend/runtime/memory/uc_memory.c` | 公开 UC 内存接口、连续区间查询和 TEB/共享页改道 |
+| `src/backend/runtime/memory/access.c` | GUEST 实际读写、故障及上下文交接 |
 | `src/backend/runtime/memory/atomic.c` | 真实原子比较交换及 RMW hook 时序 |
 | `src/backend/runtime/memory/cache.c` | 代码变更发布、跨实例通知与所属 HOST 缓存同步 |
 
@@ -23,8 +23,8 @@ memory 统一定义真实分配和 reservation 归属、NX 与影子执行权限
 |---|---|---|
 | 本页 | `memory.c` | 真实内存公共接口、脚本分配归属、映像构造准备、模块级控制流与失败边界 |
 | [region](region.md) | `region.c` | 受管范围类型、region 发布与版本、归属登记、拓扑写入与读侧借用 |
-| [uc_memory](uc_memory.md) | `uc_memory.c` | 访存总览、UC 内存入口、页面视图、TEB/共享页改道与真实地址访存模型 |
-| [access](access.md) | `access.c` | 取指归属判定、页面语义与访问结果 |
+| [uc_memory](uc_memory.md) | `uc_memory.c` | 访存总览、UC 内存入口、区间访问视图、TEB/共享页改道与真实地址访存模型 |
+| [access](access.md) | `access.c` | 取指交接、页面语义与实际访问 |
 | [atomic](atomic.md) | `atomic.c` 及 Unicorn 集成补丁 | 真实比较交换、原子 RMW 时序与集成层声明 |
 | [cache](cache.md) | `cache.c` 及 Unicorn 集成补丁 | 代码变更发布、跨实例缓存同步、代码页消费者与页面执行边界 |
 

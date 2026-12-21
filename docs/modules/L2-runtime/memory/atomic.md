@@ -162,11 +162,11 @@ static void win_memory_failure(CPUArchState *env,
 static void win_memory_fault_retry(CPUArchState *env, target_ulong address,
     unsigned size, uint64_t value, uintptr_t retaddr,
     uc_err error, uint64_t fault_address, bool *synced);
-/* 返回本 Uc 当前 TLB 项借用；oi/type 指定本次访问，hook 可能使旧项失效，借用不跨回调或重填。 */
-static CPUTLBEntry *win_memory_access(CPUArchState *env, target_ulong address,
+/* 本次填充后按值取得连续同语义范围；相同 rw/fetch/redirect 的后续区间可合并到本次访问。
+ * 取指的原生交接及 UC 故障 hook 在此消费；hook 返回重试重新查询，不跨回调借用 TLB 指针。 */
+static runtime_memory_view_t win_memory_access(CPUArchState *env, target_ulong address,
     unsigned size, TCGMemOpIdx oi, MMUAccessType type, uint64_t value,
-    uintptr_t retaddr, bool *synced, uint64_t *completed_value);
-/* WINDOWS 分支已完成实际访问时返回 NULL，读值写 completed_value；store 不借用该输出。 */
+    uintptr_t retaddr, bool *synced);
 /* 比较完整 lo/hi。 */
 static bool win_atomic_equal(runtime_atomic_value_t a, runtime_atomic_value_t b);
 /* 按本条 size/op 转换值的字节序并按值返回，不读写真实 guest 内存。 */

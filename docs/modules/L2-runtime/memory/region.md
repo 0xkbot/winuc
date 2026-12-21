@@ -71,7 +71,7 @@ flowchart TD
 flowchart LR
     INIT["region_init<br/>VEH 登记前发布初表"] --> ROOT["region.c 唯一当前根<br/>顺序一致原子操作"]
     BORROW["region_table_borrow<br/>先加读者计数，再加载根"] --> ROOT
-    ROOT -->|借用不可变表| READ["lookup 按值复制<br/>snapshot 锁外按同表 count 分配并复制"]
+    ROOT -->|借用不可变表| READ["lookup / access_segment 按值交付<br/>snapshot 锁外按同表 count 分配并复制"]
     READ --> RELEASE["region_table_release<br/>结束借用，递减计数"]
     READ -->|snapshot 数组所有权| CALLER["调用方 common_free"]
     ROOT -->|被 CAS 替换| RETIRED["region.c 待回收表链"]
@@ -83,6 +83,20 @@ VEH lookup 无锁、不等待、不分配。表借用不跨 UC 执行、guest �
 ### 执行缓存
 
 范围元数据不发布缓存失效；实际完成点和消费边界统一见[变更失效发布](memory.md#变更失效发布)与[代码一致性](cache.md#代码一致性)。
+
+### 访问区间查询
+
+命中时从当前地址向后连续消费 managed/current_x 相同的相邻块；allocation_x 和 host_x 不同仍可连续消费，因为本接口不解释它们。未命中时返回到下一个登记块或 size 上限的缺口，不能将未命中扩大为整个剩余系统区间。查询在同一表借用中完成，按值输出后结束借用。
+
+```c
+/* memory.h；当前线程 HOST、无项目锁、非 VEH；size 为输入上限。
+ * 返回从 address 开始 managed/current_x 一致的长度，不取得资源。
+ * 未登记缺口交付 managed=false、current_x=false。 */
+uint64_t region_access_segment(gaddr_t address, uint64_t size,
+    bool *managed, bool *current_x);
+/* region.c 文件私有：返回首个末端大于 address 的块下标，可等于 count。 */
+static uint64_t region_lower_bound(const region_table_t *table, gaddr_t address);
+```
 
 ## 归属与登记
 

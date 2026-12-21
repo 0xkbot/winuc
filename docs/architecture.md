@@ -183,7 +183,7 @@ flowchart TD
     SCRIPT["Python Uc：run / emu_start"] --> ENTRY["loader_run / uc_emu_start<br/>uc_emu_start_internal → runtime_execute"]
     INSTANCE -.-> ENTRY
     ENTRY --> LOOP["HOST：runtime_execute 内部循环 → uc->vm_start"]
-    LOOP --> MEMORY["runtime_tlb_page / runtime_access_result<br/>真实访存、改道或仿真故障"]
+    LOOP --> MEMORY["runtime_memory_query<br/>真实访存、改道或仿真故障"]
     MEMORY -->|取指离开受管范围| ADDRESS["按实际函数地址查询监控"]
     LOOP -->|系统调用指令退出| NUMBER["按服务号查询监控<br/>保留实际 syscall ABI"]
     ADDRESS --> CALL["call_prepare：统一调用准备与 handler 分发<br/>共用 call_pending_t 日志记录栈，未命中照常执行"]

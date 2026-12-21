@@ -1,28 +1,6 @@
 #include "../runtime_int.h"
 #include <string.h>
 
-runtime_access_result_t runtime_access_result(uc_engine * uc, uint64_t address,
-    uc_mem_type access, uc_err * error)
-{
-    (void)uc;
-    region_info_t region = {0};
-    if (access == UC_MEM_FETCH && !region_lookup(address, &region)) return RUNTIME_ACCESS_NATIVE;
-    MEMORY_BASIC_INFORMATION info = {0};
-    if (!VirtualQuery((const void *)(uintptr_t)address, &info, sizeof(info)))
-        common_failure_fatal("runtime_failure operation=VirtualQuery(access) error=%u", (unsigned)GetLastError());
-    if (info.State != MEM_COMMIT || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
-        return RUNTIME_ACCESS_WINDOWS;
-    if (access == UC_MEM_FETCH) {
-        if (region.current_x) return RUNTIME_ACCESS_RETRY;
-        *error = UC_ERR_FETCH_PROT;
-        return RUNTIME_ACCESS_FAULT;
-    }
-    DWORD allowed = access == UC_MEM_WRITE
-        ? PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
-        : PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    return (info.Protect & allowed) ? RUNTIME_ACCESS_RETRY : RUNTIME_ACCESS_WINDOWS;
-}
-
 __declspec(noreturn) void runtime_access_guest(uintptr_t actual, unsigned size, bool write, uint64_t value,
     uint64_t * result)
 {

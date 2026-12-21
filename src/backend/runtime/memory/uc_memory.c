@@ -1,19 +1,13 @@
 #include "../runtime_int.h"
 #include <stdlib.h>
 
-static int page_permissions(uint64_t page)
+static uint32_t view_perms(DWORD state, DWORD protection, bool executable)
 {
-    MEMORY_BASIC_INFORMATION info = {0};
-    if (!VirtualQuery((const void *)(uintptr_t)page, &info, sizeof(info)))
-        common_failure_fatal("runtime_failure operation=VirtualQuery(page) error=%u", (unsigned)GetLastError());
-    if (info.State != MEM_COMMIT || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return 0;
-    DWORD protection = info.Protect & 0xff;
-    int perms = 0;
+    if (state != MEM_COMMIT || (protection & (PAGE_GUARD | PAGE_NOACCESS))) return 0;
+    uint32_t perms = executable ? UC_PROT_EXEC : 0;
     if (protection & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
         | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) perms |= UC_PROT_READ;
     if (protection & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) perms |= UC_PROT_WRITE;
-    region_info_t region = {0};
-    if (region_lookup(page, &region) && region.current_x) perms |= UC_PROT_EXEC;
     return perms;
 }
 
@@ -28,10 +22,52 @@ bool runtime_teb_page(gaddr_t page)
 #endif
 }
 
-int runtime_tlb_page(uint64_t page, bool * redirect)
+static uint64_t redirect_segment(gaddr_t address, uint64_t size, bool * redirect)
 {
+    gaddr_t mask = ~(uint64_t)(g_page_size - 1);
+    gaddr_t teb = (uintptr_t)NtCurrentTeb();
+    const gaddr_t pages[] = {TIME_SHARED_PAGE, teb & mask,
+#if defined(_WIN64)
+        (teb + 0x1748) & mask,
+#endif
+    };
+    gaddr_t page = address & mask;
     *redirect = page == TIME_SHARED_PAGE || runtime_teb_page(page);
-    return page_permissions(page);
+    uint64_t length = size;
+    if (*redirect) {
+        length = g_page_size - (address - page);
+        for (unsigned i = 0; i < sizeof(pages) / sizeof(pages[0]); ++i)
+            if (pages[i] == address + length) length += g_page_size;
+        if (length > size) length = size;
+    } else {
+        for (unsigned i = 0; i < sizeof(pages) / sizeof(pages[0]); ++i)
+            if (pages[i] > address && pages[i] - address < length) length = pages[i] - address;
+    }
+    return length;
+}
+
+static runtime_memory_view_t memory_view(gaddr_t address,
+    const MEMORY_BASIC_INFORMATION * info)
+{
+    bool managed = false, current_x = false;
+    uint64_t length = info->RegionSize - (address - (uintptr_t)info->BaseAddress);
+    length = region_access_segment(address, length, &managed, &current_x);
+    runtime_memory_view_t view = {.base = address,
+        .rw = view_perms(info->State, info->Protect, false)};
+    view.size = redirect_segment(address, length, &view.redirect);
+    if (!managed) view.fetch = RUNTIME_FETCH_NATIVE;
+    else if (info->State != MEM_COMMIT || (info->Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+        view.fetch = RUNTIME_FETCH_WINDOWS;
+    else view.fetch = current_x ? RUNTIME_FETCH_EMULATE : RUNTIME_FETCH_FAULT;
+    return view;
+}
+
+runtime_memory_view_t runtime_memory_query(gaddr_t address)
+{
+    MEMORY_BASIC_INFORMATION info = {0};
+    if (!VirtualQuery((const void *)(uintptr_t)address, &info, sizeof(info)))
+        common_failure_fatal("runtime_failure operation=VirtualQuery(memory view) error=%u", (unsigned)GetLastError());
+    return memory_view(address, &info);
 }
 
 uint64_t runtime_redirect_read(uint64_t address, unsigned size)
@@ -111,30 +147,6 @@ void runtime_redirect_write(uint64_t address, unsigned size, uint64_t value)
     } else memcpy((void *)(uintptr_t)address, &value, 1);
 }
 
-static uint32_t view_perms(const MEMORY_BASIC_INFORMATION64 * info, bool executable)
-{
-    if (info->State != MEM_COMMIT || (info->Protect & (PAGE_GUARD | PAGE_NOACCESS))) return 0;
-    DWORD protection = info->Protect & 0xff;
-    uint32_t perms = executable ? UC_PROT_EXEC : 0;
-    if (protection & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
-        | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) perms |= UC_PROT_READ;
-    if (protection & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) perms |= UC_PROT_WRITE;
-    return perms;
-}
-
-static uc_err view_check(uint64_t address, uint64_t size, uint32_t prot)
-{
-    for (uint64_t end = address + size; address < end;) {
-        int perms = page_permissions(address);
-        if ((perms & prot) != prot)
-            return prot == UC_PROT_WRITE ? UC_ERR_WRITE_PROT
-                : prot == UC_PROT_EXEC ? UC_ERR_FETCH_PROT : UC_ERR_READ_PROT;
-        uint64_t step = g_page_size - (address & (g_page_size - 1));
-        address += step < end - address ? step : end - address;
-    }
-    return UC_ERR_OK;
-}
-
 uc_err runtime_mem_access(uc_engine * uc, uint64_t address, uint32_t prot,
     void * bytes, uint64_t size, bool write)
 {
@@ -143,15 +155,15 @@ uc_err runtime_mem_access(uc_engine * uc, uint64_t address, uint32_t prot,
         MEMORY_BASIC_INFORMATION info = {0};
         if (!VirtualQuery((const void *)(uintptr_t)address, &info, sizeof(info)))
             common_failure_fatal("runtime_failure operation=VirtualQuery(mem access) error=%u", (unsigned)GetLastError());
-        uint64_t length = (uintptr_t)info.BaseAddress + info.RegionSize - address;
-        if (length > end - address) length = end - address;
-        if (prot) {
-            uc_err error = view_check(address, length, prot);
-            if (error != UC_ERR_OK) return error;
-        }
+        runtime_memory_view_t view = memory_view(address, &info);
+        uint64_t length = view.size < end - address ? view.size : end - address;
+        uint32_t perms = view.rw | (view.fetch == RUNTIME_FETCH_EMULATE ? UC_PROT_EXEC : 0);
+        if (prot && (perms & prot) != prot)
+            return prot == UC_PROT_WRITE ? UC_ERR_WRITE_PROT
+                : prot == UC_PROT_EXEC ? UC_ERR_FETCH_PROT : UC_ERR_READ_PROT;
         if (info.State != MEM_COMMIT) return write ? UC_ERR_WRITE_UNMAPPED : UC_ERR_READ_UNMAPPED;
         DWORD required = write ? UC_PROT_WRITE : UC_PROT_READ;
-        bool changed = !prot && (page_permissions(address) & required) != required;
+        bool changed = !prot && (view.rw & required) != required;
         DWORD old = 0;
         if (changed) {
             DWORD temporary = write ? (info.Type == MEM_MAPPED || info.Type == MEM_IMAGE)
@@ -216,15 +228,13 @@ uc_err runtime_mem_regions(uc_engine * uc, uc_mem_region ** regions, uint32_t * 
                 common_failure_fatal("runtime_failure operation=VirtualQuery(regions) error=%u", (unsigned)GetLastError());
             gaddr_t stop = (uintptr_t)info.BaseAddress + info.RegionSize;
             if (stop > end) stop = end;
-            MEMORY_BASIC_INFORMATION64 wide = {0};
-            wide.State = info.State; wide.Protect = info.Protect;
             if (used == capacity) {
                 capacity *= 2;
                 uc_mem_region * grown = realloc(result, capacity * sizeof(*result));
                 if (!grown) { free(result); common_free(snapshot); return UC_ERR_NOMEM; }
                 result = grown;
             }
-            result[used++] = (uc_mem_region){p, stop - 1, view_perms(&wide, block->current_x)};
+            result[used++] = (uc_mem_region){p, stop - 1, view_perms(info.State, info.Protect, block->current_x)};
             p = stop;
         }
     }

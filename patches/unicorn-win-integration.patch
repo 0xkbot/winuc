@@ -742,7 +742,7 @@ index 77168f3..6e88374 100644
              if (unlikely(cpu->exit_request)) {
                  continue;
 diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
-index 3d0bebd..1bd0f94 100644
+index 3d0bebd..f3a85b5 100644
 --- a/qemu/accel/tcg/cputlb.c
 +++ b/qemu/accel/tcg/cputlb.c
 @@ -36,6 +36,7 @@
@@ -784,17 +784,25 @@ index 3d0bebd..1bd0f94 100644
      CPUArchState *env = cpu->env_ptr;
      CPUTLB *tlb = env_tlb(env);
      CPUTLBDesc *desc = &tlb->d[mmu_idx];
-@@ -840,6 +846,24 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+@@ -828,6 +834,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+     int asidx = cpu_asidx_from_attrs(cpu, attrs);
+     int wp_flags;
+     bool is_ram;
++    runtime_memory_view_t win_view = {0};
+ 
+     // assert_cpu_is_self(cpu);
+ 
+@@ -840,6 +847,24 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
      vaddr_page = vaddr & TARGET_PAGE_MASK;
      paddr_page = paddr & TARGET_PAGE_MASK;
  
 +    if (uc->win) {
 +        /* 接管实例：guest 地址即真实地址，按 Windows 页状态与 region 建直接项（docs/runtime.md#真实地址访存模型）。 */
-+        bool redirect = false;
-+        prot = runtime_tlb_page(vaddr_page, &redirect);
++        win_view = runtime_memory_query(vaddr_page);
++        prot = win_view.rw | (win_view.fetch == RUNTIME_FETCH_EMULATE ? PAGE_EXEC : 0);
 +        bool code_page = uc_win_page_has_code(uc, vaddr_page);
 +        address = vaddr_page;
-+        if (redirect) {
++        if (win_view.redirect) {
 +            address |= TLB_MMIO; /* 改道项：KUSER_SHARED_DATA 或本线程 TEB 环境字段页 */
 +        }
 +        write_address = address;
@@ -809,7 +817,7 @@ index 3d0bebd..1bd0f94 100644
      section = address_space_translate_for_iotlb(cpu, asidx, paddr_page,
                                                  &xlat, &sz, attrs, &prot);
      assert(sz >= TARGET_PAGE_SIZE);
-@@ -892,6 +916,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+@@ -892,6 +917,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
          //}
      }
  
@@ -817,7 +825,18 @@ index 3d0bebd..1bd0f94 100644
      wp_flags = cpu_watchpoint_address_matches(cpu, vaddr_page,
                                                TARGET_PAGE_SIZE);
  
-@@ -1163,6 +1188,13 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
+@@ -933,6 +959,10 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+      */
+     desc->iotlb[index].addr = iotlb - vaddr_page;
+     desc->iotlb[index].attrs = attrs;
++    if (uc->win) {
++        desc->iotlb[index].win_size = win_view.size;
++        desc->iotlb[index].win_fetch = win_view.fetch;
++    }
+ 
+     /* Now calculate the new entry */
+     tn.addend = addend - vaddr_page;
+@@ -1163,6 +1193,13 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
                  return -1;
              }
          }
@@ -831,7 +850,7 @@ index 3d0bebd..1bd0f94 100644
          assert(tlb_hit(uc, entry->addr_code, addr));
      }
  
-@@ -1171,6 +1203,12 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
+@@ -1171,6 +1208,12 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
          if (hostp) {
              *hostp = NULL;
          }
@@ -844,7 +863,7 @@ index 3d0bebd..1bd0f94 100644
          return -1;
      }
  
-@@ -1178,6 +1216,9 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
+@@ -1178,6 +1221,9 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
      if (hostp) {
          *hostp = p;
      }
@@ -854,7 +873,7 @@ index 3d0bebd..1bd0f94 100644
      return qemu_ram_addr_from_host_nofail(env->uc, p);
  }
  
-@@ -1194,7 +1235,20 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+@@ -1194,7 +1240,20 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
      struct uc_struct *uc = cpu->uc;
  #endif
      ram_addr_t ram_addr = mem_vaddr + iotlbentry->addr;
@@ -876,7 +895,7 @@ index 3d0bebd..1bd0f94 100644
  
      if (mr && (mr->perms & UC_PROT_EXEC) != 0) {
          struct page_collection *pages
-@@ -1507,6 +1561,186 @@ load_memop(const void *haddr, MemOp op)
+@@ -1507,6 +1566,161 @@ load_memop(const void *haddr, MemOp op)
      }
  }
  
@@ -990,80 +1009,55 @@ index 3d0bebd..1bd0f94 100644
 +static void win_memory_invalidate(CPUArchState *env, target_ulong address,
 +                                  unsigned size, uintptr_t retaddr);
 +
-+static CPUTLBEntry *win_memory_access(CPUArchState *env, target_ulong address,
++static runtime_memory_view_t win_memory_access(CPUArchState *env, target_ulong address,
 +    unsigned size, TCGMemOpIdx oi, MMUAccessType type, uint64_t value,
-+    uintptr_t retaddr, bool *synced, uint64_t *completed_value)
++    uintptr_t retaddr, bool *synced)
 +{
 +    struct uc_struct *uc = env->uc;
 +    uintptr_t mmu_idx = get_mmuidx(oi);
-+    uc_mem_type access = type == MMU_INST_FETCH ? UC_MEM_FETCH :
-+        type == MMU_DATA_STORE ? UC_MEM_WRITE : UC_MEM_READ;
 +    for (;;) {
-+        /* Refill even after a callback invalidated/replaced the previously borrowed entry. */
++        /* Every callback/guest return ends the previous fill's lifetime. */
 +        tlb_fill(env_cpu(env), address, size, type, mmu_idx, retaddr);
 +        CPUTLBEntry *entry = tlb_entry(env, mmu_idx, address);
-+        target_ulong tlb_addr = type == MMU_INST_FETCH ? entry->addr_code :
-+            type == MMU_DATA_STORE ? tlb_addr_write(entry) : entry->addr_read;
-+        if (tlb_hit(uc, tlb_addr & ~TLB_INVALID_MASK, address)) {
-+            return entry;
-+        }
-+        uc_err error = UC_ERR_OK;
-+        switch (runtime_access_result(uc, address, access, &error)) {
-+        case RUNTIME_ACCESS_RETRY:
-+            continue;
-+        case RUNTIME_ACCESS_WINDOWS:
-+            if (!*synced && retaddr) {
-+                cpu_restore_state(uc->cpu, retaddr, false);
-+                *synced = true;
++        uintptr_t index = tlb_index(env, mmu_idx, address);
++        CPUIOTLBEntry *io = &env_tlb(env)->d[mmu_idx].iotlb[index];
++        target_ulong page = address & TARGET_PAGE_MASK;
++        runtime_memory_view_t view = {
++            .base = address,
++            .size = io->win_size - (address - page),
++            .rw = (entry->addr_read != (target_ulong)-1 ? UC_PROT_READ : 0)
++                | (tlb_addr_write(entry) != (target_ulong)-1 ? UC_PROT_WRITE : 0),
++            .fetch = (runtime_fetch_t)io->win_fetch,
++            .redirect = page == TIME_SHARED_PAGE || runtime_teb_page(page),
++        };
++        if (type == MMU_INST_FETCH) {
++            switch (view.fetch) {
++            case RUNTIME_FETCH_NATIVE:
++                runtime_exit_request(uc);
++                win_access_exit(uc, retaddr, *synced);
++                break;
++            case RUNTIME_FETCH_FAULT:
++                win_memory_fault_retry(env, address, size, value, retaddr,
++                    UC_ERR_FETCH_PROT, address, synced);
++                continue;
++            case RUNTIME_FETCH_WINDOWS:
++            case RUNTIME_FETCH_EMULATE:
++                break;
 +            }
-+            if (access == UC_MEM_WRITE) {
-+                win_memory_invalidate(env, address, size, retaddr);
-+                uint64_t stored = value;
-+                if (memop_big_endian(get_memop(oi))) {
-+                    switch (size) {
-+                    case 1: break;
-+                    case 2: stored = bswap16(stored); break;
-+                    case 4: stored = bswap32(stored); break;
-+                    case 8: stored = bswap64(stored); break;
-+                    }
-+                }
-+                runtime_access_write(uc, address, size, stored);
-+            } else {
-+                uint64_t loaded = runtime_access_read(uc, address, size);
-+                if (access == UC_MEM_FETCH) {
-+                    region_info_t region = {0};
-+                    if (region_lookup(address, &region) && !region.current_x) {
-+                        win_memory_fault_retry(env, address, size, value, retaddr,
-+                            UC_ERR_FETCH_PROT, address, synced);
-+                        continue;
-+                    }
-+                }
-+                if (memop_big_endian(get_memop(oi))) {
-+                    switch (size) {
-+                    case 1: break;
-+                    case 2: loaded = bswap16(loaded); break;
-+                    case 4: loaded = bswap32(loaded); break;
-+                    case 8: loaded = bswap64(loaded); break;
-+                    }
-+                }
-+                *completed_value = loaded;
-+            }
-+            return NULL;
-+        case RUNTIME_ACCESS_NATIVE:
-+            runtime_exit_request(uc);
-+            win_access_exit(uc, retaddr, *synced);
-+            break;
-+        case RUNTIME_ACCESS_FAULT:
-+            win_memory_fault_retry(env, address, size, value, retaddr, error, address, synced);
-+            continue;
 +        }
++        while (view.size < size) {
++            runtime_memory_view_t next = runtime_memory_query(view.base + view.size);
++            if (view.rw != next.rw || view.fetch != next.fetch || view.redirect != next.redirect) break;
++            view.size += next.size;
++        }
++        return view;
 +    }
 +}
 +
  static inline uint64_t
  load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
              uintptr_t retaddr, MemOp op, bool code_read,
-@@ -1539,6 +1773,26 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+@@ -1539,6 +1753,66 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
                               mmu_idx, retaddr);
      }
  
@@ -1080,25 +1074,57 @@ index 3d0bebd..1bd0f94 100644
 +        if (uc->stop_request || uc->quit_request) {
 +            win_access_exit(uc, retaddr, synced);
 +        }
-+        entry = win_memory_access(env, addr, size, oi, access_type, 0, retaddr, &synced, &res);
-+        if (!entry) goto _out;
-+        index = tlb_index(env, mmu_idx, addr);
-+        tlb_addr = (code_read ? entry->addr_code : entry->addr_read) & ~TLB_INVALID_MASK;
-+        goto load_access;
++win_load:;
++        runtime_memory_view_t view = win_memory_access(env, addr, size, oi, access_type,
++            0, retaddr, &synced);
++        if (view.size < size) {
++            int old_size = uc->size_recur_mem;
++            uc->size_recur_mem = size;
++            res = 0;
++            for (unsigned i = 0; i < size; ++i) {
++                uint64_t byte = load_helper(env, addr + i,
++                    make_memop_idx(MO_UB, mmu_idx), retaddr, MO_UB, code_read, full_load);
++                unsigned shift = memop_big_endian(op) ? (size - 1 - i) * 8 : i * 8;
++                res |= byte << shift;
++            }
++            uc->size_recur_mem = old_size;
++            goto _out;
++        }
++        int watch = code_read ? 0 : cpu_watchpoint_address_matches(env_cpu(env), addr, size);
++        if (watch & BP_MEM_READ) {
++            cpu_check_watchpoint(env_cpu(env), addr, size,
++                env_tlb(env)->d[mmu_idx].iotlb[tlb_index(env, mmu_idx, addr)].attrs,
++                BP_MEM_READ, retaddr);
++        }
++        bool windows = code_read ? view.fetch == RUNTIME_FETCH_WINDOWS : !(view.rw & UC_PROT_READ);
++        if (windows) {
++            if (!synced && retaddr) {
++                cpu_restore_state(uc->cpu, retaddr, false);
++                synced = true;
++            }
++            uint64_t loaded = runtime_access_read(uc, addr, size);
++            if (code_read) {
++                region_info_t region = {0};
++                if (region_lookup(addr, &region) && !region.current_x) {
++                    win_memory_fault_retry(env, addr, size, 0, retaddr,
++                        UC_ERR_FETCH_PROT, addr, &synced);
++                    goto win_load;
++                }
++            }
++            res = load_memop(&loaded, op);
++        } else if (view.redirect) {
++            uint64_t loaded = runtime_redirect_read(addr, size);
++            res = load_memop(&loaded, op);
++        } else {
++            res = load_memop((const void *)(uintptr_t)addr, op);
++        }
++        goto _out;
 +    }
 +
      /* If the TLB entry is for a different page, reload and try again.  */
      if (!tlb_hit(env->uc, tlb_addr, addr)) {
          if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
-@@ -1769,6 +2023,7 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
-         }
-     }
- 
-+load_access:
-     /* Handle anything that isn't just a straight memory access.  */
-     if (unlikely(tlb_addr & ~TARGET_PAGE_MASK)) {
-         CPUIOTLBEntry *iotlbentry;
-@@ -1792,6 +2047,10 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+@@ -1792,6 +2066,10 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
  
          /* Handle I/O access.  */
          if (likely(tlb_addr & TLB_MMIO)) {
@@ -1109,7 +1135,7 @@ index 3d0bebd..1bd0f94 100644
              res = io_readx(env, iotlbentry, mmu_idx, addr, retaddr,
                              access_type, op ^ (need_swap * MO_BSWAP));
              goto _out;
-@@ -2178,6 +2437,26 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+@@ -2178,6 +2456,57 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
                               mmu_idx, retaddr);
      }
  
@@ -1126,25 +1152,48 @@ index 3d0bebd..1bd0f94 100644
 +        if (uc->stop_request || uc->quit_request) {
 +            win_access_exit(uc, retaddr, synced);
 +        }
-+        entry = win_memory_access(env, addr, size, oi, MMU_DATA_STORE, val, retaddr, &synced, NULL);
-+        if (!entry) return;
-+        index = tlb_index(env, mmu_idx, addr);
-+        tlb_addr = tlb_addr_write(entry) & ~TLB_INVALID_MASK;
-+        goto store_access;
++        runtime_memory_view_t view = win_memory_access(env, addr, size, oi, MMU_DATA_STORE,
++            val, retaddr, &synced);
++        if (view.size < size) {
++            int old_size = uc->size_recur_mem;
++            uc->size_recur_mem = size;
++            for (unsigned i = 0; i < size; ++i) {
++                unsigned shift = memop_big_endian(op) ? (size - 1 - i) * 8 : i * 8;
++                store_helper(env, addr + i, val >> shift,
++                    make_memop_idx(MO_UB, mmu_idx), retaddr, MO_UB);
++            }
++            uc->size_recur_mem = old_size;
++            return;
++        }
++        int watch = cpu_watchpoint_address_matches(env_cpu(env), addr, size);
++        if (watch & BP_MEM_WRITE) {
++            cpu_check_watchpoint(env_cpu(env), addr, size,
++                env_tlb(env)->d[mmu_idx].iotlb[tlb_index(env, mmu_idx, addr)].attrs,
++                BP_MEM_WRITE, retaddr);
++        }
++        win_memory_invalidate(env, addr, size, retaddr);
++        if (!(view.rw & UC_PROT_WRITE)) {
++            if (!synced && retaddr) {
++                cpu_restore_state(uc->cpu, retaddr, false);
++                synced = true;
++            }
++            uint64_t stored = 0;
++            store_memop(&stored, val, op);
++            runtime_access_write(uc, addr, size, stored);
++        } else if (view.redirect) {
++            uint64_t stored = 0;
++            store_memop(&stored, val, op);
++            runtime_redirect_write(addr, size, stored);
++        } else {
++            store_memop((void *)(uintptr_t)addr, val, op);
++        }
++        return;
 +    }
 +
      /* If the TLB entry is for a different page, reload and try again.  */
      if (!tlb_hit(env->uc, tlb_addr, addr)) {
          if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
-@@ -2325,6 +2604,7 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
-         tlb_addr = tlb_addr_write(entry);
-     }
- 
-+store_access:
-     /* Handle anything that isn't just a straight memory access.  */
-     if (unlikely(tlb_addr & ~TARGET_PAGE_MASK)) {
-         CPUIOTLBEntry *iotlbentry;
-@@ -2348,6 +2628,10 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+@@ -2348,6 +2677,10 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
  
          /* Handle I/O access.  */
          if (tlb_addr & TLB_MMIO) {
@@ -1155,7 +1204,7 @@ index 3d0bebd..1bd0f94 100644
              io_writex(env, iotlbentry, mmu_idx, val, addr, retaddr,
                        op ^ (need_swap * MO_BSWAP));
              return;
-@@ -2575,6 +2859,183 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2575,6 +2908,180 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
      cpu_stq_data_ra(env, ptr, val, 0);
  }
  
@@ -1235,15 +1284,12 @@ index 3d0bebd..1bd0f94 100644
 +static bool win_atomic_direct_page(CPUArchState *env, target_ulong address,
 +                                   unsigned size)
 +{
-+    bool redirect = false;
-+    uint64_t page = address & TARGET_PAGE_MASK;
-+    int prot = runtime_tlb_page(page, &redirect);
-+    return (prot & (PAGE_READ | PAGE_WRITE)) == (PAGE_READ | PAGE_WRITE) &&
++    runtime_memory_view_t view = runtime_memory_query(address);
++    return (view.rw & (UC_PROT_READ | UC_PROT_WRITE)) == (UC_PROT_READ | UC_PROT_WRITE) &&
 +#if HOST_LONG_BITS == 32
 +           address <= UINT32_MAX && size <= 8 &&
 +#endif
-+           !redirect && !(address & (size - 1)) &&
-+           (address & ~TARGET_PAGE_MASK) + size <= TARGET_PAGE_SIZE;
++           !view.redirect && !(address & (size - 1)) && size <= view.size;
 +}
 +
 +static void win_memory_invalidate(CPUArchState *env, target_ulong address,
@@ -1339,7 +1385,7 @@ index 3d0bebd..1bd0f94 100644
  /* First set of helpers allows passing in of OI and RETADDR.  This makes
     them callable from other helpers.  */
  
-@@ -2585,6 +3046,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2585,6 +3092,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define ATOMIC_MMU_LOOKUP atomic_mmu_lookup(env, addr, oi, retaddr)
  #define ATOMIC_MMU_CLEANUP
  #define ATOMIC_MMU_IDX   get_mmuidx(oi)
@@ -1347,7 +1393,7 @@ index 3d0bebd..1bd0f94 100644
  
  #define DATA_SIZE 1
  #include "atomic_template.h"
-@@ -2595,7 +3057,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2595,7 +3103,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define DATA_SIZE 4
  #include "atomic_template.h"
  
@@ -1356,7 +1402,7 @@ index 3d0bebd..1bd0f94 100644
  #define DATA_SIZE 8
  #include "atomic_template.h"
  #endif
-@@ -2610,6 +3072,8 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2610,6 +3118,8 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #undef EXTRA_ARGS
  #undef ATOMIC_NAME
  #undef ATOMIC_MMU_LOOKUP
@@ -1365,7 +1411,7 @@ index 3d0bebd..1bd0f94 100644
  #define EXTRA_ARGS         , TCGMemOpIdx oi
  #define ATOMIC_NAME(X)     HELPER(glue(glue(atomic_ ## X, SUFFIX), END))
  #define ATOMIC_MMU_LOOKUP  atomic_mmu_lookup(env, addr, oi, GETPC())
-@@ -2623,7 +3087,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2623,7 +3133,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define DATA_SIZE 4
  #include "atomic_template.h"
  
@@ -1778,6 +1824,20 @@ index 28ba0e0..b31e86f 100644
  
  /* memory API */
  
+diff --git a/qemu/include/exec/cpu-defs.h b/qemu/include/exec/cpu-defs.h
+index 5c11015..55bf442 100644
+--- a/qemu/include/exec/cpu-defs.h
++++ b/qemu/include/exec/cpu-defs.h
+@@ -141,6 +141,9 @@ typedef struct CPUIOTLBEntry {
+      */
+     hwaddr addr;
+     MemTxAttrs attrs;
++    /* WinUc: current fill's homogeneous span from the TLB page base. */
++    uint64_t win_size;
++    uint8_t win_fetch; /* runtime_fetch_t; consumed only by WinUc. */
+ } CPUIOTLBEntry;
+ 
+ /*
 diff --git a/qemu/include/exec/cpu_ldst.h b/qemu/include/exec/cpu_ldst.h
 index 3f504bd..2cffec2 100644
 --- a/qemu/include/exec/cpu_ldst.h

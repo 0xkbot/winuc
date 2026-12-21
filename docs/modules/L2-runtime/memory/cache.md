@@ -154,7 +154,7 @@ bool uc_win_page_has_code(struct uc_struct *uc, uint64_t page);
 
 ## 页面与执行边界
 
-Windows 提交、R/W、guard 与 region 逻辑 X 在原 UC 的 TLB 填充及实际访存故障路径消费。变更完成点使相关 TLB/TB 失效；不能只清 TLB 而继续复用已撤销资格的 TB。清除 TB 和解除直链使用已有 `PageDesc` 与 UC 失效流程，不在失效时重新读代码或查询权限。
+Windows 提交、R/W、guard 与 region 逻辑 X 由 runtime_memory_query 按连续区间交付，在原 UC 的页级 TLB 填充及实际访存路径消费。CPUIOTLBEntry 的 win_size/win_fetch 只交付本次填充结果，不另建长期区间缓存；代码页成员及 watchpoint 仍按页消费。变更完成点使相关 TLB/TB 失效；不能只清 TLB 而继续复用已撤销资格的 TB。清除 TB 和解除直链使用已有 `PageDesc` 与 UC 失效流程，不在失效时重新读代码或查询权限。
 
 接管实例的页键与失效范围保持完整 64 位宽度。范围迭代以本次实际处理的区间末端推进并在请求末端结束；最高地址页不能因页边界加法回绕到零后继续扫描整个地址空间。范围事件的跨度受 `CACHE_RANGE_PAGE_LIMIT` 约束，超过时按全清事件发布；失效成本不随地址跨度或地址空间大小增长。UC 内部缓存请求产生的范围也遵循同一失效契约，不作为样本参数拒绝。
 

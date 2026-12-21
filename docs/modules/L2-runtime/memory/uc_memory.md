@@ -30,13 +30,44 @@ flowchart LR
 
 **共享页：**guest 仿真读取 KUSER_SHARED_DATA（`0x7FFE0000` 页）经改道调用 [time_shared_read](../time.md#时间视图公共声明)，按时间视图及画像字段返回，其余字节为真实页内容，见 [共享页与 TSC](../time.md#共享页与-tsc)；该页只读，实际写入在 GUEST 交 Windows 处理。
 
+## 区间访问视图
+
+runtime_memory_query 一次 VirtualQuery 取得连续同属性系统区间，再与 region 的连续 managed/current_x 范围及 TEB/KUSER 改道边界取交集。base 等于请求地址，size 是从该地址起可统一消费的长度；页只是属性变化和 TLB 安装的最小单位。region 的 allocation_x/host_x 仍服务各自原消费者，不阻止本次相同执行语义的连续消费。
+
+取指未登记范围交原生执行；受管但未提交、guard、NOACCESS 的范围交 GUEST 实际访问；其余受管范围按 current_x 选择仿真或原 UC 取指权限 hook。rw 只记录真实页面允许的读写。查询不探测实际内容、不消费 guard、不修改保护。
+
+```mermaid
+flowchart TD
+    QUERY["本线程 HOST：VirtualQuery 一次取得系统区间"] --> REGION["region_access_segment：命中段或缺口<br/>合并相邻 managed/current_x 相同范围"]
+    REGION --> VIEW["与 TEB / KUSER 改道边界取交集<br/>局部 runtime_memory_view_t"]
+    VIEW --> FILL["TLB 按页安装权限和改道<br/>CPUIOTLBEntry 写入 win_size / win_fetch"]
+    FILL --> ACCESS["当前慢路径按值消费区间<br/>同语义跨页保留原宽度"]
+    ACCESS --> CHANGE["hook / GUEST 往返后结束旧视图有效期<br/>实际结果直接交付，后续访问重新查询"]
+```
+
+Windows 与 region 各自持有系统状态和执行归属；view 仅由本次查询帧持有。TLB 的 win_size/win_fetch 随项替换、victim 迁移和失效，慢路径从本次填充读取，不建立跨回调区间缓存。系统内存变更继续由实际完成点发布原缓存失效；SMC 和 watchpoint 的页级信息不由区间属性取代。
+
 ## UC 内存入口与页面视图
 
 对应目标实现：`src/backend/runtime/memory/uc_memory.c`。本文件将UC内存请求适配为真实地址操作；分配归属由 [分配归属](memory.md#脚本分配归属)处理。
 
 ```c
-/* page 为本次真实页地址，返回 UC 权限位并填写 redirect；HOST 无项目锁/非 VEH。 */
-int runtime_tlb_page(uint64_t page, bool *redirect);
+typedef enum runtime_fetch {
+    RUNTIME_FETCH_EMULATE,
+    RUNTIME_FETCH_WINDOWS,
+    RUNTIME_FETCH_NATIVE,
+    RUNTIME_FETCH_FAULT,
+} runtime_fetch_t;
+typedef struct runtime_memory_view {
+    gaddr_t base;
+    uint64_t size;
+    uint32_t rw; /* UC_PROT_READ / WRITE。 */
+    runtime_fetch_t fetch;
+    bool redirect;
+} runtime_memory_view_t;
+/* 本线程 HOST、无项目锁、非 VEH；从 address 开始返回连续同语义区间。
+ * 结果按值交付，不取得内存引用；系统查询实际失败沿既有致命边界。 */
+runtime_memory_view_t runtime_memory_query(gaddr_t address);
 /* 当前承载线程的页归属查询；只回答是否需 GUEST TEB 字段改道，不保存页面副本或跨调用借用。 */
 bool runtime_teb_page(gaddr_t page);
 /* 按 address/size 读取 GUEST 环境字段或实际页；不取得对象，原生异常交系统。
@@ -111,7 +142,7 @@ flowchart TD
 
 ## 真实地址访存模型
 
-接管实例没有引擎私有 RAM。Unicorn 的软件访存映射使用 guest 地址直接定位本进程真实页：页面的提交和读写权限取自 Windows 的基本页面查询结果，样本可见执行权限取自 region。HOST 的原 x86 页查询继续沿 WoW64 原系统路径使用。高地址访问由64位后端承担；查询地址、长度和结果布局再按实际系统入口的 ABI 无损交付，见 [实际系统调用边界](../../L1-common/core.md#初始化与状态)。TLB 填充按下表选择直接访问、字段改道或不缓存的实际访问路径。
+接管实例没有引擎私有 RAM。Unicorn 的软件访存映射使用 guest 地址直接定位本进程真实页：页面的提交和读写权限取自 Windows 的基本页面查询结果，样本可见执行权限取自 region。HOST 的原 x86 页查询继续沿 WoW64 原系统路径使用。高地址访问由64位后端承担；查询地址、长度和结果布局再按实际系统入口的 ABI 无损交付，见 [实际系统调用边界](../../L1-common/core.md#初始化与状态)。runtime_memory_query 交付连续范围，TLB 按页安装下表的直接访问、字段改道或实际访问路径；无直接权限的项不能命中对应快路径。
 
 本线程 TEB 的栈边界、错误值和 x86 SEH 字段对应配对的 GUEST 保存值；静态 TLS 指针只提供仿真样本寻址，系统原根保持不变。改道不使实例取得线程环境所有权，也不另建切换机制。
 
@@ -119,10 +150,10 @@ flowchart TD
 |---|---|---|
 | 已提交、无 `PAGE_GUARD`、非 `PAGE_NOACCESS` 的普通页 | 直接项，读写权限取 Windows 当前保护（`PAGE_WRITECOPY` 系列视为可写，写时复制由 Windows 完成），取指另按 [region 取指归属](access.md#取指归属判定) | 生成代码直接读写真实地址 |
 | KUSER_SHARED_DATA 页；本线程真实 TEB 中含环境字段的页（32 位构建使用 TEB32，64 位构建使用 TEB64） | 改道项，每次访问进入回调 | KUSER 读交 `time_shared_read`，写在 GUEST 交 Windows 处理；TEB 栈、错误值及 x86 SEH 字段读写 GUEST 保存值；样本静态 TLS 根按本页 `runtime_redirect_read/write` 的默认样本表、真实根和显式写入规则处理；其余字节读写真实页 |
-| `PAGE_GUARD` | 不缓存 | 经 access 的 WINDOWS 分支在 GUEST 完成本次真实访存；Windows 消费 guard、处理栈增长及实际异常，正常完成后直接交付结果，不再走 UC 无效访存与投递路径 |
-| 其余页：`PAGE_NOACCESS`、未提交、保留或实际 R/W 不允许 | 不缓存对应访问 | 经 access 的 WINDOWS 分支完成本次真实访问；Windows 修复后直接交付结果，最终未处理才通知 UC |
+| `PAGE_GUARD` | 不建立直接访问项 | 经 GUEST 实际访问路径在 GUEST 完成本次真实访存；Windows 消费 guard、处理栈增长及实际异常，正常完成后直接交付结果，不再走 UC 无效访存与投递路径 |
+| 其余页：`PAGE_NOACCESS`、未提交、保留或实际 R/W 不允许 | 不建立对应的直接访问项 | 经 GUEST 实际访问路径完成本次真实访问；Windows 修复后直接交付结果，最终未处理才通知 UC |
 
-页状态查询等内部查询的失败属于后端缺陷，沿地址来源和有效期修复，不作为页面语义结果，也不并入上表的不缓存路径或默认值。
+页状态查询等内部查询的失败属于后端缺陷，沿地址来源和有效期修复，不作为页面语义结果，也不并入上表的实际访问路径或默认值。
 
 TEB 环境字段偏移属于 Windows 10/11 x64 与 WoW64 x86 平台观察依据（对应公开字段见 [TEB](https://learn.microsoft.com/en-us/windows/win32/api/winternl/ns-winternl-teb)）：x64 StackBase `0x8`、StackLimit `0x10`、LastErrorValue `0x68`、LastStatusValue `0x1250`、DeallocationStack `0x1478`、GuaranteedStackBytes `0x1748`。
 
@@ -156,10 +187,20 @@ hook 明确要求继续时，重新读取可能被其修改的 CPU、地址和 T
 ### 页面视图的私有声明
 
 ```c
-/* page 为实际页地址，返回本次系统权限视图；HOST 无项目锁。 */
-static int page_permissions(uint64_t page);
-/* info 为系统查询结果，executable 来自 region；返回 UC 权限位。 */
-static uint32_t view_perms(const MEMORY_BASIC_INFORMATION64 *info, bool executable);
-/* HOST 调用方不持项目锁，且不在 VEH 回调中执行；按本次 address/size/prot 消费页面视图，权限不足返回相应 UC 错误，不改权。 */
-static uc_err view_check(uint64_t address, uint64_t size, uint32_t prot);
+/* Windows 查询结果为本帧借用；组合 region 与改道区间，不再次查询系统。 */
+static runtime_memory_view_t memory_view(gaddr_t address,
+    const MEMORY_BASIC_INFORMATION *info);
+/* size 为区间上限；按当前线程已知 TEB/KUSER 边界交付 redirect 及连续长度。 */
+static uint64_t redirect_segment(gaddr_t address, uint64_t size, bool *redirect);
+/* state/protection 为系统查询结果，executable 来自 region；返回 UC 权限位。 */
+static uint32_t view_perms(DWORD state, DWORD protection, bool executable);
+```
+
+### Unicorn 区间交付字段
+
+```c
+/* qemu/include/exec/cpu-defs.h：CPUIOTLBEntry 中的项目新增字段。
+ * 原生布局；仅由 WinUc 填充和本次慢路径消费，不改变 TCG 快路径项布局。 */
+uint64_t win_size; /* 从本 TLB 页首开始的连续同语义长度。 */
+uint8_t win_fetch; /* runtime_fetch_t。 */
 ```

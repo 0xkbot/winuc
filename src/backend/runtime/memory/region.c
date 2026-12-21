@@ -144,20 +144,51 @@ static inline region_table_t * region_table_borrow(void)
 }
 static inline void region_table_release(void) { atomic_fetch_sub(&region_readers, 1); }
 
-bool region_lookup(gaddr_t p, region_info_t * out)
+static uint64_t region_lower_bound(const region_table_t * table, gaddr_t address)
 {
-    const region_table_t * table = region_table_borrow();
     uint64_t low = 0, high = table->count;
-    bool found = false;
     while (low < high) {
         uint64_t mid = low + (high - low) / 2;
         const region_info_t * block = &table->blocks[mid];
-        if (p < block->base) high = mid;
-        else if (p - block->base >= block->size) low = mid + 1;
-        else { *out = *block; found = true; break; }
+        if (address >= block->base && address - block->base >= block->size) low = mid + 1;
+        else high = mid;
     }
+    return low;
+}
+
+bool region_lookup(gaddr_t p, region_info_t * out)
+{
+    const region_table_t * table = region_table_borrow();
+    uint64_t index = region_lower_bound(table, p);
+    bool found = index < table->count && p >= table->blocks[index].base;
+    if (found) *out = table->blocks[index];
     region_table_release();
     return found;
+}
+
+uint64_t region_access_segment(gaddr_t address, uint64_t size,
+    bool * managed, bool * current_x)
+{
+    const region_table_t * table = region_table_borrow();
+    uint64_t index = region_lower_bound(table, address);
+    *managed = index < table->count && address >= table->blocks[index].base;
+    *current_x = *managed && table->blocks[index].current_x;
+    uint64_t length = size;
+    if (*managed) {
+        const region_info_t * block = &table->blocks[index];
+        length = block->size - (address - block->base);
+        while (length < size && ++index < table->count) {
+            block = &table->blocks[index];
+            if (block->base != address + length || block->current_x != *current_x) break;
+            uint64_t remaining = size - length;
+            length += block->size < remaining ? block->size : remaining;
+        }
+        if (length > size) length = size;
+    } else if (index < table->count && table->blocks[index].base - address < length) {
+        length = table->blocks[index].base - address;
+    }
+    region_table_release();
+    return length;
 }
 
 region_info_t * region_snapshot(uint64_t * count)
