@@ -141,10 +141,6 @@ void runtime_thread_detach(void)
         if (tls->call.pending[i].arguments) common_free(tls->call.pending[i].arguments);
     }
     if (tls->call.pending) common_free(tls->call.pending);
-    for (uint64_t i = 0; i < tls->syscall.pending_count; ++i)
-        if (tls->syscall.pending[i].arguments) common_free(tls->syscall.pending[i].arguments);
-    if (tls->syscall.pending) common_free(tls->syscall.pending);
-    if (tls->syscall_gates.frames) common_free(tls->syscall_gates.frames);
     if (tls->runtime_tls_view.allocation) common_free(tls->runtime_tls_view.allocation);
     if (tls->runtime_thread_host_stack_allocation)
         RtlFreeUserStack((void *)(uintptr_t)tls->runtime_thread_host_stack_allocation);

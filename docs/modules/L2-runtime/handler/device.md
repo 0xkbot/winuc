@@ -6,7 +6,7 @@
 
 本模块提供 SetupAPI 与设备 IO 的通用入口；handler 按请求类、属性或控制码调用硬件数据生成器，固定画像范围内的应答见[固定画像直接应答](hardware/hardware.md#固定画像直接应答)，表外请求按真实原型调用原 API。共享实现在 `src/backend/runtime/handler/device.c`，同原型入口和私有类型由本文件持有，登记宏与函数项使用 `api/api.h`，硬件数据接口使用 `hardware/hardware.h`，由本文件实际同原型 handler 直接处理，原目标取自所属普通调用静态定义项的 function->target。
 
-handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、非 VEH；正常返回、异常和真实对象生命周期交 Windows，不建立通用 callback leave/post/abandon 协议。线程、栈、错误值与日志边界见 [dispatch](../api/call.md#同原型-hook-完成一次调用)。
+handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、非 VEH；正常返回、异常和真实对象生命周期交 Windows，不建立通用 callback leave/post/abandon 协议。线程、栈、错误值与日志边界见 [API 调用](../api.md#同原型-hook-完成一次调用)。
 
 命中画像的 IO 使用统一固定数据，按本次生成结果填写输出结构、字节数和状态，然后同步返回；不建立异步请求或通知流程。
 
@@ -19,7 +19,7 @@ handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、
 ```c
 /* device.c：真实同原型 handler，在 GUEST 中调用，无项目锁、非 VEH。
  * 原函数取自所属普通调用静态定义项 function 指向的导出函数项 target；定义项的 function 由 api 在模块装载匹配时回填、卸载时清除。
- * Windows 负责等待、异常和真实对象生命周期；syscall 入口仅解码门参数后调用同一 handler。 */
+ * Windows 负责等待、异常和真实对象生命周期。 */
 static BOOL WINAPI hook_setupapi_setup_di_get_device_registry_property_w(HDEVINFO devices,
     PSP_DEVINFO_DATA device, DWORD property, PDWORD type, PBYTE output, DWORD length, PDWORD returned);
 static BOOL WINAPI hook_setupapi_setup_di_get_device_registry_property_a(HDEVINFO devices,
@@ -39,14 +39,24 @@ static BOOL WINAPI hook_kernelbase_device_io_control(HANDLE file, DWORD control,
 static NTSTATUS NTAPI hook_ntdll_nt_device_io_control_file(HANDLE file, HANDLE event,
     PIO_APC_ROUTINE apc, PVOID context, PIO_STATUS_BLOCK status, ULONG control, PVOID input,
     ULONG input_length, PVOID output, ULONG output_length);
-/* 下列 SYSCALL_HANDLER 宏在所属实现文件定义门参数入口，宏自身包含 NTSTATUS；
- * API_SYSCALL 静态定义按名称引用这些入口，编号在实际 ntdll 登记时解析。
- * 按系统调用入口惯例进入（GUEST、无项目锁、非 VEH）；以 SYSCALL_ARG 读取本次参数并调用同一同原型 handler，完成后回到返回地址。
- * 按本构建 ABI 使用普通内部符号，不增加导出地址发布或注册函数。 */
-SYSCALL_HANDLER(device_syscall_nt_device_io_control_file);
 ```
 
-本页普通入口由 `device.c` 以 `API_EXPORT` / `API_EXPORT_MODULE` 登记，syscall 参数入口以 `API_SYSCALL` / `API_SYSCALL_MODULE` 登记；两类定义复用原有布局和同 ABI 签名，`function` 分别指向本模式函数项。实际服务号在 ntdll 登记时解析，原函数地址继续从普通定义取得。完整结构和时序见 [api](../api/api.md#函数项与静态登记接口)及[静态登记宏](api_exports.md#静态登记宏)。
+### 系统调用的本地 ABI 入口
+
+下列入口由[编译期入口模板](api_exports.md#handler-指令-abi-入口模板)展开，只由本次原指令的 GUEST 现场进入，不供普通 C 调用；形参类型与其实际调用的同原型主体一致。原参数从实际指令 ABI 读取，登记引用该入口，业务仍由上列唯一 handler 完成。共同帧与展开契约见[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。
+
+```c
+static __attribute__((used, naked)) NTSTATUS NTAPI device_nt_device_io_control_file_instruction(HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, PVOID context, PIO_STATUS_BLOCK status, ULONG control, PVOID input, ULONG input_length, PVOID output, ULONG output_length);
+```
+
+本文件的实际模板登记明确给出主体、形参及两个 ABI 的固定机器槽布局：
+
+```c
+HANDLER_INSTRUCTION_ENTRY(device_nt_device_io_control_file_instruction,
+    hook_ntdll_nt_device_io_control_file, (HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, PVOID context, PIO_STATUS_BLOCK status, ULONG control, PVOID input, ULONG input_length, PVOID output, ULONG output_length), 10, 6)
+```
+
+上述普通入口与同名 NT 服务监控由 `device.c` 登记；共同规则见[静态登记宏](api_exports.md#静态登记宏)及[handler 调用链](handler.md#功能链路图)。
 
 ### 设备查询的内部声明
 
@@ -92,7 +102,7 @@ PE32 原生入口只将本次参数转入同一个 NT API handler，不创建另
 
 该入口保留生成器的输入先消费和同址输入输出语义。原生路径的编码只消费固定画像，使用系统 RTL 的显式长度 ACP 转换，普通 A/W 接口继续使用所属 Win32 转换，不把原生画像转换作为一般编码接口。
 
-这些入口在真实 GUEST 帧借用所属 ABI 的 IO 参数和 IOSB，直接完成同一个设备 API 的处理；syscall 版本只适配门参数，所属 ABI 代码地址由所属静态 handler 定义项给出，不另设发布地址的函数声明。画像命中时填写固定结构与 IOSB 并同步返回，表外请求保留原 API 行为。
+这些入口在真实 GUEST 帧借用所属 ABI 的 IO 参数和 IOSB，直接完成同一个设备 API 的处理；syscall 的必要参数适配在实际 ABI 调用点完成，所属 ABI 代码地址由所属静态 handler 定义项给出，不另设发布地址的函数声明。画像命中时填写固定结构与 IOSB 并同步返回，表外请求保留原 API 行为。
 
 ## 4 状态、所有权与期限
 

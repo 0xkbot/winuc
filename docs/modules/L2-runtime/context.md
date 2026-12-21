@@ -12,13 +12,15 @@ context 定义同位数 HOST/GUEST 的唯一线程上下文切换、必要 CPU/�
 | context/context.c | 配对非 TLS 环境、HOST 续行与唯一 context_transfer |
 | context/context_veh.c | 保存 NX 必要输入，VEH 外恢复 HOST |
 
-context 承接当前真实线程的现场与线程环境：正在执行的 HOST/GUEST 续行通过 `context_transfer` 交接，CPU 现场、系统布局、必要 TEB 保存值、HOST 续行、NX 输入与原生门指令都在本篇定义。当前真实线程已建立配对的 HOST/GUEST 后端环境（尚无配对时由[首次线程接入](thread.md#首次线程接入与资源回收)在 VEH 外建立），系统布局与入口在 guest 执行前由 `context_init` 准备完成。
+context 承接当前真实线程的现场与线程环境：正在执行的 HOST/GUEST 续行通过 `context_transfer` 交接，CPU 现场、系统布局、必要 TEB 保存值、HOST 续行与 NX 输入都在本篇定义。当前真实线程已建立配对的 HOST/GUEST 后端环境（尚无配对时由[首次线程接入](thread.md#首次线程接入与资源回收)在 VEH 外建立），系统布局与入口在 guest 执行前由 `context_init` 准备完成。
 
 本页与 [execute](execute.md#唯一环境切换契约) 的边界：execute 定义公开执行入口、宿主续行由哪个真实调用帧持有、停止继续与实例资源期限；context 定义切换顺序、现场存储与安装、完成边界及线程环境字段。上下文基础见[线程上下文基础](../../architecture.md#线程上下文基础)；后端 TLS 定位见 [thread](thread.md#后端-tls-定位)。
 
 导航：[配对环境](#配对环境建立与回收) · [线程上下文切换](#线程上下文切换) · [CPU 与平台声明](#cpu-与平台声明) · [NX 交接](#nx-交接) · [原子指令入口](#原子指令入口) · [状态、所有权与期限](#状态所有权与期限) · [失败边界](#失败边界)
 
 ## 类型与接口
+
+syscall 是实际 ABI 不同的特殊函数调用，与普通 API 共用 call 的调用准备、handler、日志记录和返回观察，也共用这里的线程上下文切换。系统调用在 GUEST 按实际 ABI 执行，系统正常返回后从实际调用点的下一条指令继续；到达受管代码时，既有 NX 路径保存实际现场并恢复 HOST。context 不持有系统调用专用返回出口、按 SP 匹配的续行队列或用于恢复原调用的日志状态，完整执行与返回边界见 [系统调用](api.md#调用与返回控制流)。
 
 ### 转移入口声明
 
@@ -150,7 +152,6 @@ static inline __attribute__((always_inline)) void environment_install(const cont
 /* context.c 唯一定义，本位数汇编读取；直接来自同一 C 布局，没有另一份偏移表或布局验证。 */
 const uint32_t context_host_offset = offsetof(runtime_host_tls_t, context.host_context);
 const uint32_t context_record_offset = offsetof(runtime_host_tls_t, record);
-const uint32_t context_syscall_gates_offset = offsetof(runtime_host_tls_t, syscall_gates);
 /* 实际系统恢复入口，按本构建 ABI 使用。 */
 NTSYSAPI NTSTATUS NTAPI NtContinue(CONTEXT * context, BOOLEAN alert);
 ```
@@ -488,7 +489,7 @@ void context_guest_import(uc_engine * uc, const CONTEXT * source,
     DWORD flags, uint64_t xstate);
 ```
 
-消费者：`runtime_execute` 准备普通目标与门现场用 `context_guest_export`，持有系统 CONTEXT 的未处理回调及 thread Get/Set 用 `context_guest_import`；进入 GUEST 前的 HOST 调用点用 `context_host_capture`。VEH 在系统记录借用期内直接调用下列 `context_cpu_read` 保存 NX 输入；恢复 HOST 后，执行模块按已保存的 flags/XSTATE 将这些有效 CPU 组合入同一 Uc，不能再次借用已失效的系统指针。
+消费者：`runtime_execute` 准备普通目标与系统调用现场用 `context_guest_export`，持有系统 CONTEXT 的未处理回调及 thread Get/Set 用 `context_guest_import`；进入 GUEST 前的 HOST 调用点用 `context_host_capture`。VEH 在系统记录借用期内直接调用下列 `context_cpu_read` 保存 NX 输入；恢复 HOST 后，执行模块按已保存的 flags/XSTATE 将这些有效 CPU 组合入同一 Uc，不能再次借用已失效的系统指针。
 
 ```c
 /* context.h；context_state.c 实现，VEH 输入保存及普通系统格式转换共用。

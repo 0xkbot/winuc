@@ -197,7 +197,6 @@ __declspec(noreturn) void context_first_landing(void)
 /* Assembly consumes compiler-derived offsets into the same native TLS object. */
 const uint32_t context_host_offset = offsetof(runtime_host_tls_t, context.host_context);
 const uint32_t context_record_offset = offsetof(runtime_host_tls_t, record);
-const uint32_t context_syscall_gates_offset = offsetof(runtime_host_tls_t, syscall_gates);
 
 /* The caller has already suspended this target through the original Windows API. */
 void context_thread_suspend(runtime_thread_record_t * record)

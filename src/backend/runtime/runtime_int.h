@@ -1,8 +1,8 @@
 #ifndef WINUC_RUNTIME_INT_H
 #define WINUC_RUNTIME_INT_H
 #include "runtime.h"
-#include "api/api_int.h"
-#include "memory/memory_int.h"
+#include "api/api.h"
+#include "memory/memory.h"
 #include <string.h>
 #include <stdatomic.h>
 enum { TIME_UNITS_PER_SECOND = 10000000, TIME_UNITS_PER_MS = 10000 };
@@ -41,9 +41,7 @@ typedef struct runtime_host_tls {
     runtime_tls_view_t runtime_tls_view;             /* thread：静态 TLS 寻址视图 */
     gaddr_t runtime_thread_host_stack_allocation;    /* thread：线程自有 HOST 栈分配基址 */
     context_thread_env_t context;                    /* context：两端线程环境保存值、续行槽与 NX 输入，类型见 context 的线程环境保存值声明 */
-    call_state_t call;                               /* call：仅 HOST 读写 */
-    syscall_state_t syscall;                         /* syscall：仅 HOST 读写 */
-    runtime_syscall_gate_stack_t syscall_gates;      /* syscall：线程 TLS 调用/返回匹配队列；HOST 扩容，GUEST 返回消费，detach 释放数组，见 syscall 的原生门代码与返回出口 */
+    call_state_t call;                               /* call：普通调用与 syscall 共用，仅 HOST 读写 */
 } runtime_host_tls_t;
 
 /* runtime/thread.c 的 HOST 承载版本唯一定义；与上述完整布局使用同源头。 */

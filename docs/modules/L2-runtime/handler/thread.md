@@ -11,7 +11,7 @@
 | 入口 | 登记 |
 |---|---|
 | SuspendThread、ResumeThread、GetThreadContext、SetThreadContext | kernel32、kernelbase 同原型 handler |
-| NtSuspendThread、NtResumeThread、NtGetContextThread、NtSetContextThread | ntdll 同原型 handler；API_SYSCALL 另登记同名门参数入口，实际编号在模块登记时解析 |
+| NtSuspendThread、NtResumeThread、NtGetContextThread、NtSetContextThread | ntdll 同原型 handler；API_SYSCALL 登记同名服务监控，实际 ABI 调用点进入同一 handler，编号在模块登记时解析 |
 | RtlAddVectoredExceptionHandler | ntdll 原调用后的 VEH 链首维护；AddVectoredExceptionHandler 不登记，RemoveVectoredExceptionHandler 与 VCH 交 Windows |
 
 完整登记清单见 [api_exports 的内置登记](api_exports.md#内置登记)。
@@ -81,17 +81,33 @@ static BOOL WINAPI hook_kernelbase_get_thread_context(HANDLE thread, CONTEXT *co
 static BOOL WINAPI hook_kernelbase_set_thread_context(HANDLE thread, const CONTEXT *context);
 static NTSTATUS NTAPI hook_ntdll_nt_get_context_thread(HANDLE thread, PCONTEXT context);
 static NTSTATUS NTAPI hook_ntdll_nt_set_context_thread(HANDLE thread, PCONTEXT context);
-/* 下列 SYSCALL_HANDLER 宏在所属实现文件定义门参数入口，宏自身包含 NTSTATUS；
- * API_SYSCALL 静态定义按名称引用这些入口，编号在实际 ntdll 登记时解析。
- * 按系统调用入口惯例进入（GUEST、无项目锁、非 VEH）；以 SYSCALL_ARG 读取本次参数并调用同一同原型 handler，完成后回到返回地址。
- * 按本构建 ABI 使用普通内部符号，不增加导出地址发布或注册函数。 */
-SYSCALL_HANDLER(thread_syscall_nt_suspend_thread);
-SYSCALL_HANDLER(thread_syscall_nt_resume_thread);
-SYSCALL_HANDLER(thread_syscall_nt_get_context_thread);
-SYSCALL_HANDLER(thread_syscall_nt_set_context_thread);
 ```
 
-本页普通入口由 `thread.c` 以 `API_EXPORT` / `API_EXPORT_MODULE` 登记，syscall 参数入口以 `API_SYSCALL` / `API_SYSCALL_MODULE` 登记；两类定义复用原有布局和同 ABI 签名，`function` 分别指向本模式函数项。实际服务号在 ntdll 登记时解析，原函数地址继续从普通定义取得。完整结构和时序见 [api](../api/api.md#函数项与静态登记接口)及[静态登记宏](api_exports.md#静态登记宏)。
+### 系统调用的本地 ABI 入口
+
+下列入口由[编译期入口模板](api_exports.md#handler-指令-abi-入口模板)展开，只由本次原指令的 GUEST 现场进入，不供普通 C 调用；形参类型与其实际调用的同原型主体一致。原参数从实际指令 ABI 读取，登记引用该入口，业务仍由上列唯一 handler 完成。共同帧与展开契约见[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。
+
+```c
+static __attribute__((used, naked)) NTSTATUS NTAPI thread_nt_suspend_thread_instruction(HANDLE thread, PULONG previous_count);
+static __attribute__((used, naked)) NTSTATUS NTAPI thread_nt_resume_thread_instruction(HANDLE thread, PULONG previous_count);
+static __attribute__((used, naked)) NTSTATUS NTAPI thread_nt_get_context_thread_instruction(HANDLE thread, PCONTEXT context);
+static __attribute__((used, naked)) NTSTATUS NTAPI thread_nt_set_context_thread_instruction(HANDLE thread, PCONTEXT context);
+```
+
+本文件的实际模板登记明确给出主体、形参及两个 ABI 的固定机器槽布局：
+
+```c
+HANDLER_INSTRUCTION_ENTRY(thread_nt_suspend_thread_instruction,
+    hook_ntdll_nt_suspend_thread, (HANDLE thread, PULONG previous_count), 2, 0)
+HANDLER_INSTRUCTION_ENTRY(thread_nt_resume_thread_instruction,
+    hook_ntdll_nt_resume_thread, (HANDLE thread, PULONG previous_count), 2, 0)
+HANDLER_INSTRUCTION_ENTRY(thread_nt_get_context_thread_instruction,
+    hook_ntdll_nt_get_context_thread, (HANDLE thread, PCONTEXT context), 2, 0)
+HANDLER_INSTRUCTION_ENTRY(thread_nt_set_context_thread_instruction,
+    hook_ntdll_nt_set_context_thread, (HANDLE thread, PCONTEXT context), 2, 0)
+```
+
+上述普通入口与同名 NT 服务监控由 `thread.c` 登记；共同规则见[静态登记宏](api_exports.md#静态登记宏)及[handler 调用链](handler.md#功能链路图)。
 
 ### Get/Set 转换的内部声明
 

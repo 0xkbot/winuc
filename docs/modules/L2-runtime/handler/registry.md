@@ -6,7 +6,7 @@
 
 本模块负责注册表路径定位、A/W 编码、Win32/NT 输出布局与原 API 分派；命中固定画像目录后的应答范围见[固定画像直接应答](hardware/hardware.md#固定画像直接应答)。共享实现在 `src/backend/runtime/handler/registry.c`，声明位于 `src/backend/runtime/runtime.h`，由本文件实际同原型 handler 直接处理，原目标取自所属普通调用静态定义项的 function->target。
 
-handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、非 VEH；正常返回、异常和真实对象生命周期交 Windows，不建立通用 callback leave/post/abandon 协议。线程、栈、错误值与日志边界见 [dispatch](../api/call.md#同原型-hook-完成一次调用)。
+handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、非 VEH；正常返回、异常和真实对象生命周期交 Windows，不建立通用 callback leave/post/abandon 协议。线程、栈、错误值与日志边界见 [API 调用](../api.md#同原型-hook-完成一次调用)。
 
 句柄对应的真实路径由系统查询，目录与字段内容由 hardware 提供；本模块只在既定目录内直接输出，表外调用继续交原 API。
 
@@ -19,7 +19,7 @@ handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、
 ```c
 /* registry.c：真实同原型 handler，在 GUEST 中调用，无项目锁、非 VEH。
  * 原函数取自所属普通调用静态定义项 function 指向的导出函数项 target；定义项的 function 由 api 在模块装载匹配时回填、卸载时清除。
- * Windows 负责等待、异常和真实对象生命周期；syscall 入口仅解码门参数后调用同一 handler。 */
+ * Windows 负责等待、异常和真实对象生命周期。 */
 static LSTATUS WINAPI hook_advapi32_reg_query_value_ex_w(HKEY key, LPCWSTR name, LPDWORD reserved,
     LPDWORD type, LPBYTE output, LPDWORD length);
 static LSTATUS WINAPI hook_kernelbase_reg_query_value_ex_w(HKEY key, LPCWSTR name, LPDWORD reserved,
@@ -47,14 +47,24 @@ static LSTATUS WINAPI hook_kernelbase_reg_enum_value_a(HKEY key, DWORD index, LP
 /* name按真实ABI的UNICODE_STRING读取；路径命中画像目录才生成值，其余调用原目标。 */
 static NTSTATUS NTAPI hook_ntdll_nt_query_value_key(HANDLE key, PUNICODE_STRING name,
     ULONG info_class, PVOID output, ULONG length, PULONG returned);
-/* 下列 SYSCALL_HANDLER 宏在所属实现文件定义门参数入口，宏自身包含 NTSTATUS；
- * API_SYSCALL 静态定义按名称引用这些入口，编号在实际 ntdll 登记时解析。
- * 按系统调用入口惯例进入（GUEST、无项目锁、非 VEH）；以 SYSCALL_ARG 读取本次参数并调用同一同原型 handler，完成后回到返回地址。
- * 按本构建 ABI 使用普通内部符号，不增加导出地址发布或注册函数。 */
-SYSCALL_HANDLER(registry_syscall_nt_query_value_key);
 ```
 
-本页普通入口由 `registry.c` 以 `API_EXPORT` / `API_EXPORT_MODULE` 登记，syscall 参数入口以 `API_SYSCALL` / `API_SYSCALL_MODULE` 登记；两类定义复用原有布局和同 ABI 签名，`function` 分别指向本模式函数项。实际服务号在 ntdll 登记时解析，原函数地址继续从普通定义取得。完整结构和时序见 [api](../api/api.md#函数项与静态登记接口)及[静态登记宏](api_exports.md#静态登记宏)。
+### 系统调用的本地 ABI 入口
+
+下列入口由[编译期入口模板](api_exports.md#handler-指令-abi-入口模板)展开，只由本次原指令的 GUEST 现场进入，不供普通 C 调用；形参类型与其实际调用的同原型主体一致。原参数从实际指令 ABI 读取，登记引用该入口，业务仍由上列唯一 handler 完成。共同帧与展开契约见[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。
+
+```c
+static __attribute__((used, naked)) NTSTATUS NTAPI registry_nt_query_value_key_instruction(HANDLE key, PUNICODE_STRING name, ULONG info_class, PVOID output, ULONG length, PULONG returned);
+```
+
+本文件的实际模板登记明确给出主体、形参及两个 ABI 的固定机器槽布局：
+
+```c
+HANDLER_INSTRUCTION_ENTRY(registry_nt_query_value_key_instruction,
+    hook_ntdll_nt_query_value_key, (HANDLE key, PUNICODE_STRING name, ULONG info_class, PVOID output, ULONG length, PULONG returned), 6, 2)
+```
+
+上述普通入口与同名 NT 服务监控由 `registry.c` 登记；共同规则见[静态登记宏](api_exports.md#静态登记宏)及[handler 调用链](handler.md#功能链路图)。
 
 ### 注册表输出的内部声明
 
@@ -123,7 +133,7 @@ KEY_NAME_INFORMATION.Name 与 UNICODE_STRING.Length 的计数语义见 [KEY_NAME
 
 注册表本身不保存跨调用状态：路径定位的临时存储由本次调用释放，不缓存 HKEY 身份、键句柄寿命或长期值缓存。只读目录由 hardware 持有，目录与值生成的静态借用只在本次调用中消费。
 
-原生入口的 key 和 guest 输出均由样本持有，handler 只借用原查询参数至真实 GUEST 返回，不取得 key 或输出缓冲的所有权；hardware_value_t 在每个原生帧零初始化，计数字符串在本帧补终止 NUL，返回或 Windows 展开时结束存储寿命。参数、输出和返回 NTSTATUS 沿本模块原生查询契约；syscall 版本只适配真实门参数，所属 ABI 代码地址由所属静态 handler 定义项给出，不另设发布地址的函数声明。调用时不持有项目锁，也不在 VEH 中执行。原生 x64 后端的输出与干预日志只在当前 AMD64 帧内形成，没有 C32 包或辅助往返。
+原生入口的 key 和 guest 输出均由样本持有，handler 只借用原查询参数至真实 GUEST 返回，不取得 key 或输出缓冲的所有权；hardware_value_t 在每个原生帧零初始化，计数字符串在本帧补终止 NUL，返回或 Windows 展开时结束存储寿命。参数、输出和返回 NTSTATUS 沿本模块原生查询契约；syscall 的必要参数适配在实际 ABI 调用点完成，所属 ABI 代码地址由所属静态 handler 定义项给出，不另设发布地址的函数声明。调用时不持有项目锁，也不在 VEH 中执行。原生 x64 后端的输出与干预日志只在当前 AMD64 帧内形成，没有 C32 包或辅助往返。
 
 ## 5 失败边界
 

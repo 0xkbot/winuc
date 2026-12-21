@@ -31,8 +31,10 @@ WinUc 在同一进程中衔接 Unicorn 仿真与真实 Windows 执行。每个�
 7. **callback 与异常沿 GUEST 的真实调用环境继续。**
    Windows 调用样本 callback 时，其调用帧、栈、TLS、错误值和异常现场都属于 GUEST。在后端异常处理范围内，受管入口触发我方 NX 后，后端保存实际 GUEST 现场，经同一上下文切换恢复 HOST，由同一 Uc 仿真 callback；需要原生续行时恢复 GUEST，沿原 Windows 调用帧继续。异常分派、处理、恢复和展开同样由所属端 Windows/Wine 原流程承担。WoW64 后端只处理 x86 异常，转换、投递、NX 接管及未处理通知均限于 x86，不处理跨位数异常；原生 x64 后端处理自己的 AMD64 异常。两种位数分别处理自身异常，不转换另一位数的故障。在该范围内，未被原 UC hook 消费的仿真故障由后端自动转换并投递 Windows；实际进入 SetUnhandledExceptionFilter 登记的回调并满足[通知消费者条件](docs/modules/L2-runtime/exception.md#未处理异常通知)时，读取系统交付的记录和故障现场，经同一切换转换为 UC 通知。通知不代表修复、恢复或调用完成；样本专用修复策略属于仓库外代码，不建立额外异常上下文、切换或展开协议。
 
-8. **系统调用按服务号定位，与普通函数共用实际 handler。**
-   同一个受监控 NT 函数支持普通函数指针调用与直接门指令调用。普通模式以真实函数地址为键，syscall 模式以承载 ABI 的系统调用号为键；两类项复用 `api_export_t`、`api_export_define_t` 和 `api_export_module_t` 布局，由两类登记区分，不增加模式或覆盖字段。`API_EXPORT` 绑定同原型入口，`API_SYSCALL` 绑定已有门参数入口，均引用承载 ABI 的签名并进入同一 handler 主体；原函数地址始终从普通定义取得。初始化只解析受监控 ntdll：WoW64 使用实际 x86 ntdll，原生 x64 后端使用实际 AMD64 ntdll，各建立一份服务号索引。Windows 10+ 与固定 Wine 均从本进程真实服务入口读取编号，不硬编码、不维护版本差异表，也不按导出序号、地址排序或相邻服务推算。执行时仅对承载 ABI 的门查询完整 EAX；覆盖由本模式定义的 hook 或 signature 是否非空表达；受监控而无 hook 的项执行原生门并记录日志，未覆盖服务不打印 syscall 日志。索引及定义引用随实际模块登记和移除维护，见[系统调用索引与登记](docs/modules/L2-runtime/api/api.md#系统调用索引与登记)及[运行期编号来源与覆盖范围](docs/modules/L2-runtime/api/syscall.md#运行期编号来源与覆盖范围)。所有门调用仍由本线程 TLS 队列保存实际返回所需的匹配元数据，不改写样本原栈和参数位置；队列按需取得存储，不设固定次数上限，见[原生门代码与返回出口](docs/modules/L2-runtime/api/syscall.md#原生门代码与返回出口)。
+8. **系统调用是 ABI 不同的特殊函数调用，统一由 call 处理。**
+   同一个受监控 NT 函数支持普通函数指针调用与直接系统调用。普通模式以真实函数地址为键，syscall 模式以承载 ABI 的系统调用号为键；两类项复用 `api_export_t`、`api_export_define_t` 和 `api_export_module_t` 布局，由两类登记区分，不增加模式或覆盖字段。`API_EXPORT` 与 `API_SYSCALL` 登记各自实际 ABI 入口所需的 handler 和签名，必要参数差异在实际调用点处理，干预进入同一 handler 主体；原函数地址始终从普通定义取得。初始化只解析受监控 ntdll：WoW64 使用实际 x86 ntdll，原生 x64 后端使用实际 AMD64 ntdll，各建立一份监控服务号索引。Windows 10+ 与固定 Wine 均从本进程真实服务入口读取编号，不硬编码、不维护版本差异表，也不按导出序号、地址排序或相邻服务推算。执行时只对承载 ABI 的系统调用以完整 EAX 查询监控项，hook 或 signature 是否非空仅表达本模式的监控覆盖。索引及定义引用随实际模块登记和移除维护，见[系统调用索引与登记](docs/modules/L2-runtime/api.md#系统调用索引与登记)。
+
+   地址和服务号查询只选择监控与干预，不决定能否执行。签名为空或索引未命中均不阻止执行；有 handler 时仍按所属模块执行既定模拟、重定向和结果改写等干预，无 handler 时保持原地址或原服务号及实际参数交 Windows 执行。不把签名、已知 C 原型或受监控定义作为执行前提，不据此拒绝、跳过、默认无参调用或改写结果。签名只服务观察与格式化，有名称无签名按名称日志契约处理，未覆盖 syscall 不新增日志。syscall 源码合入 `call.c`，服务号定位、编号解析及实际 ABI 差异与统一调用准备、handler 分发、日志及返回观察由单篇 [API 主题](docs/modules/L2-runtime/api.md)连续维护；源码的 `api/` 目录仍保留 `api.c` 与 `call.c` 的实现归属。两种入口共用 `call_pending_t`、`call_state_t` 日志记录栈及 `call_return`，不另设 syscall 日志队列或重复调用层。普通调用与 syscall 共用唯一 HOST/GUEST 切换和真实 GUEST 调用链，Windows 承担调用、返回、callback、异常与展开；系统调用实际返回到调用点下一条后仍在 GUEST，进入受管代码时沿既有 NX 交回同一 Uc。后端不另建固定 gate、专用返回出口或按 SP/续行地址匹配的执行队列；日志待返回记录不参与栈恢复、续行选择或调用完成判定。原寄存器、SP 和参数区按实际 ABI 消费，不为监控或返回匹配复制、搬移。覆盖与返回职责见[运行期编号来源与覆盖范围](docs/modules/L2-runtime/api.md#运行期编号来源与覆盖范围)及[统一调用与返回](docs/modules/L2-runtime/api.md#调用与返回控制流)。
 
 项目只支持独立的32位与64位执行，不为不支持的跨位数执行新增预检、拒绝码或兼容分支。
 
@@ -72,7 +74,7 @@ WinUc 在同一进程中衔接 Unicorn 仿真与真实 Windows 执行。每个�
 
 guest 修改后的系统模块也是其实际执行状态，恢复权限或字节会改变样本行为。因此后端只处理自身施加的 NX、参数改写和重定向，guest 自行修改及后果交 Windows 和 guest 处理。
 
-反调试、时间、WMI、DXGI、传感器、一致硬件画像和格式化 API 参数日志在承载 ABI 的监控范围内均为已确认能力，不能以内部精简为由删减。受监控 API 的名称、参数、结果及干预日志始终开启；两种构建分别保持本位数的完整监控范围。API 入口只将名称、实参值和返回边界保存到本线程 TLS 队列，实际返回时统一打印参数与结果；void 返回同样记录，不为日志在入口解引用 API 指针目标。保存的是原始实参值和指针地址，参数及返回值按既定类型和格式展示，不把参数副本用于实际调用或写入样本栈，格式化规则集中见[返回时统一打印](docs/modules/L2-runtime/api/call.md#返回时统一打印)。
+反调试、时间、WMI、DXGI、传感器、一致硬件画像和格式化 API 参数日志在承载 ABI 的监控范围内均为已确认能力，不能以内部精简为由删减。受监控 API 的名称、参数、结果及干预日志始终开启；两种构建分别保持本位数的完整监控范围。API 入口只将名称、实参值和返回边界保存到本线程 TLS 队列，实际返回时统一打印参数与结果；void 返回同样记录，不为日志在入口解引用 API 指针目标。保存的是原始实参值和指针地址，参数及返回值按既定类型和格式展示，不把参数副本用于实际调用或写入样本栈，格式化规则集中见[返回时统一打印](docs/modules/L2-runtime/api.md#返回时统一打印)。
 
 ### Windows 对象同步与 handler 收尾
 
@@ -84,7 +86,7 @@ handler 在原函数执行前或实际返回后执行自定义任务。保留原
 
 “交给 Windows”也须区分调用方环境与目标上下文。样本显式 Suspend/Resume 的调用方先经唯一上下文切换恢复 GUEST 环境；目标真实线程正在 HOST 中执行 Unicorn 时，Uc 表示的是同一线程的 GUEST 逻辑 CPU。Suspend handler 先调用原 Windows 入口，失败直接返回原错误；成功后采集已暂停目标的真实 HOST CONTEXT，保存到目标配对环境的唯一 HOST 槽，再安装 Uc 表示的 GUEST 现场及环境，保持系统挂起。Resume handler 先从同一槽恢复 HOST CONTEXT 及既有 HOST 环境，再调用原 Windows Resume；保存、安装和恢复均覆盖硬件调试寄存器。Windows 实际恢复后，目标继续 HOST 中的仿真器执行。普通 HOST/GUEST 交接与 Suspend/Resume 是同一上下文切换，当前线程和已暂停目标仅使用不同的系统安装接口。同步和使用时机属于样本，不为目标已在 GUEST 原生调用中的使用增加识别、保留或补救分支。普通交接与暂停共用唯一 `host_context`；普通切出按 ABI 捕获，暂停采集覆盖被中断指令所需寄存器，不以普通 ABI 范围缩减；非 CPU 环境仍归既有 context 字段，不另存环境副本、阶段或挂起次数。具体系统格式在实际采集、转换和安装处解释，见[线程控制](docs/modules/L2-runtime/handler/thread.md#线程职责)。Get/SetContext handler 的自定义 CPU 任务在原调用成功后读写目标唯一 Uc 的 GUEST 逻辑 CPU；Resume 不以暂停时安装的 GUEST 现场覆盖 Uc 的修改。挂起计数、调度及实际结果仍由 Windows 决定。样本负责提供符合 Get/SetContext 权限契约的句柄；身份匹配只定位对象，不增加权限预查，实际接口失败沿原错误返回。
 
-线程控制见 [thread](docs/modules/L2-runtime/handler/thread.md#线程控制)，同原型 HOOK 见 [dispatch](docs/modules/L2-runtime/api/call.md#调用准备与日志)，现场、TEB、NX 和线程资源见 [runtime](docs/modules/L2-runtime/runtime.md)，异常见 [exception](docs/modules/L2-runtime/exception.md)，私有资源和错误值见 [common](docs/modules/L1-common/common.md)，日志见 [trace](docs/modules/L1-common/trace.md)。
+线程控制见 [thread](docs/modules/L2-runtime/handler/thread.md#线程控制)，同原型 HOOK 见 [dispatch](docs/modules/L2-runtime/api.md#调用准备与日志)，现场、TEB、NX 和线程资源见 [runtime](docs/modules/L2-runtime/runtime.md)，异常见 [exception](docs/modules/L2-runtime/exception.md)，私有资源和错误值见 [common](docs/modules/L1-common/common.md)，日志见 [trace](docs/modules/L1-common/trace.md)。
 
 ## 全项目通用规则
 
@@ -127,7 +129,7 @@ PE 装载与普通 API 参数的结果由 Windows 契约决定，后端自行拒
 Windows 后端统一使用 C11/GNU 扩展。以下命名和可见性约定用于识别模块边界及符号归属：
 
 - 内部类型用 `snake_case_t`，函数和变量用 `snake_case`，宏和枚举值用 `UPPER_CASE`；跨模块函数带模块前缀，guest 地址用 `gaddr_t`。
-- 模块间只暴露 `<模块>.h`，内部声明放 `<模块>_int.h`，文件私有符号用 `static`，不额外导出后端接口。局部变量声明时初始化，Win32 结构体先清零再设置长度。
+- 模块间通过 `<模块>.h` 交付声明；模块内部共享声明可以合用该头文件，不强制另设 `<模块>_int.h`。文件私有符号用 `static`，不额外导出后端接口。局部变量声明时初始化，Win32 结构体先清零再设置长度。
 
 状态区分要对应调用方的不同动作，才有保存和分派的意义：两种可处理结果用 `bool`，闭集用枚举；`switch` 逐项处理，不以 `default` 掩盖遗漏，按 `-Wswitch-enum -Werror` 编译。
 
@@ -143,9 +145,9 @@ Windows 后端统一使用 C11/GNU 扩展。以下命名和可见性约定用于
 
 文档与源码按完整功能组织，才能一起说明职责和依赖。后端只有 L1 common（含完整 trace）、L2 runtime（含上下文切换、异常、内存、region、缓存、API 分发及全部动态 handler）、L3 loader 三个整体，各层依赖底层并向高层服务，同层可依赖；语义强关联的职责归同层，不按状态、算法或步骤继续分层，目录深度不代表依赖层级。loader 负责装载、整体构造、启动及收尾，是最高层；runtime 执行机制与 handler 直接协作，不另列 handler 依赖层，也不反向读取 loader 私有状态。同一 API 的完整处理单元见 [handler 边界](#windows-对象同步与-handler-收尾)。
 
-完整主题应能连续读清用途、约束、流程与结果，不能按实现文件、读写步骤或算法辅助职责机械拆页。布局参考 Analyst_2.0/docs/modules：`docs/modules/Lx-层名/` 为层级容器，单篇直接放层目录，不增包装目录或链接中转；多篇完整主题才建模块子目录。runtime 保留 memory、api、handler，handler 内保留 hardware、wbem 等多文件功能目录。
+完整主题应能连续读清用途、约束、流程与结果，不能按实现文件、读写步骤或算法辅助职责机械拆页。布局参考 Analyst_2.0/docs/modules：`docs/modules/Lx-层名/` 为层级容器，单篇直接放层目录，不增包装目录或链接中转；多篇完整主题才建模块子目录。runtime 文档保留 memory、handler 目录，handler 内保留 hardware、wbem 等多文件功能目录；API 在层目录单篇维护，源码的 api 目录保留。
 
-runtime 的 context、execute、thread、exception、time 各在层目录同名文档中集中维护，内部源文件可保留职责划分；较大的多文件模块按源码文件拆入同名子目录，主文档与模块同名，维护概述、跨文件协作、子文档索引及同名源文件内容，其他子文档维护各自完整类型、接口与流程。handler 的多文件功能目录同样处理。当前拆分为 memory（memory.md、region、uc_memory、access、atomic、cache）、api（api.md、call、syscall）、handler/hardware（hardware.md、hardware_topology、hardware_query）、handler/wbem（wbem.md、wbem_profile、wbem_query、wbem_enum、wbem_view）。子文档按源文件基本名，其他独立主题按机制或基本名命名，不重复 .c、.h、.asm 后缀；无独立职责的历史实现先审查合并。层级同名页串联本层入口、功能链路、协作、数据交付、结果消费及实现索引，附属脚本、生成器和构建命令随使用它们的功能说明，不机械单独建页。
+runtime 的 context、execute、thread、exception、time、api 各在层目录同名文档中集中维护，内部源文件可保留职责划分；API 的索引登记、调用准备、handler 分发、系统调用与日志共同构成 `api.md` 单篇主题，不建立独立文档目录。较大的多文件模块按完整主题拆入同名子目录，主文档维护概述、跨文件协作、子文档索引及同名源文件内容，其他子文档维护各自完整类型、接口与流程。handler 的多文件功能目录同样处理。当前拆分为 memory（memory.md、region、uc_memory、access、atomic、cache）、handler/hardware（hardware.md、hardware_topology、hardware_query）、handler/wbem（wbem.md、wbem_profile、wbem_query、wbem_enum、wbem_view）。子文档按源文件基本名，其他独立主题按机制或基本名命名，不重复 .c、.h、.asm 后缀；无独立职责的历史实现先审查合并。层级同名页串联本层入口、功能链路、协作、数据交付、结果消费及实现索引，附属脚本、生成器和构建命令随使用它们的功能说明，不机械单独建页。
 
 各类资料服务不同阅读目的：README 保留定位和快速开始，docs/README.md 是统一目录，架构归 docs/architecture.md，操作步骤归 docs/guide.md。Windows 机制分析独立于项目设计，以 docs/windows.md 为总览、docs/windows/ 为机制子文档目录；已知问题归 docs/known-issues.md。
 

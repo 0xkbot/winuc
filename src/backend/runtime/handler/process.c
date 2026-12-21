@@ -1,3 +1,5 @@
+#include "qemu/osdep.h"
+#include "uc_priv.h"
 #include "../runtime_int.h"
 #include "backend/runtime/handler/hardware/hardware.h"
 #include <wchar.h>
@@ -331,13 +333,10 @@ static NTSTATUS NTAPI hook_ntdll_nt_query_information_process(HANDLE process, PR
     return result;
 }
 
-SYSCALL_HANDLER(process_syscall_nt_query_information_process)
-{
-    return hook_ntdll_nt_query_information_process(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PROCESSINFOCLASS, 1),
-                                                   SYSCALL_ARG(PVOID, 2), SYSCALL_ARG(ULONG, 3),
-                                                   SYSCALL_ARG(PULONG, 4));
-}
+HANDLER_INSTRUCTION_ENTRY(process_nt_query_information_process_instruction,
+    hook_ntdll_nt_query_information_process, (HANDLE process, PROCESSINFOCLASS info_class, PVOID info, ULONG length, PULONG returned), 5, 1)
+
 static api_export_define_t ntdll_syscalls[] = {
-    API_SYSCALL(NtQueryInformationProcess, process_syscall_nt_query_information_process),
+    API_SYSCALL(NtQueryInformationProcess, process_nt_query_information_process_instruction),
 };
 API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);

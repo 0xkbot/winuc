@@ -680,17 +680,19 @@ index 77168f3..6e88374 100644
  #endif
  #if defined(TARGET_MIPS) || defined(TARGET_MIPS64)
          // Unicorn: Imported from https://github.com/unicorn-engine/unicorn/pull/1098
-@@ -412,6 +471,24 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+@@ -412,6 +471,26 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
              JIT_CALLBACK_GUARD(((uc_cb_hookintr_t)hook->callback)(uc, cpu->exception_index, hook->user_data));
              catched = true;
          }
 +#if defined(TARGET_X86_64)
 +        if (!catched && uc->win) {
-+            /* 接管实例：完全退出内层，由 Windows 分派；x86 int 2eh 进入 syscall 门。 */
++            /* Native Windows dispatch consumes unhandled faults and system-call instructions. */
 +#if !defined(_WIN64)
 +            if (cpu->exception_index == 0x2e && env->exception_is_int) {
 +                uc->win_exit.kind = RUNTIME_EXIT_SYSCALL;
-+                uc->win_exit.gate = RUNTIME_GATE_INT2E;
++                uc->win_exit.syscall.gate = RUNTIME_GATE_INT2E;
++                uc->win_exit.syscall.next_pc = env->eip;
++                env->eip = win_start;
 +                runtime_exit_request(uc);
 +            } else
 +#endif
@@ -3476,11 +3478,11 @@ index 97447fe..6566a19 100644
      }
  
 +    if (uc->win && !hooked) {
-+        /* 接管实例：无 hook 处理时内层执行完全退出，交 syscall 门路径（docs/syscall.md）；不返回。 */
++        /* Keep the original instruction and its continuation for logging and the handler's own ABI. */
 +        cpu_restore_state(uc->cpu, GETPC(), true);
-+        env->eip += next_eip_addend;
 +        uc->win_exit.kind = RUNTIME_EXIT_SYSCALL;
-+        uc->win_exit.gate = RUNTIME_GATE_SYSCALL;
++        uc->win_exit.syscall.gate = RUNTIME_GATE_SYSCALL;
++        uc->win_exit.syscall.next_pc = env->eip + next_eip_addend;
 +        runtime_exit_request(uc);
 +        cpu_exit(uc->cpu);
 +        cpu_loop_exit(uc->cpu);
@@ -3510,11 +3512,11 @@ index 97447fe..6566a19 100644
      }
  
 +    if (uc->win && !hooked) {
-+        /* 接管实例：无 hook 处理时内层执行完全退出，交 syscall 门路径（docs/syscall.md）；不返回。 */
++        /* Keep the original instruction and its continuation for logging and the handler's own ABI. */
 +        cpu_restore_state(uc->cpu, GETPC(), true);
-+        env->eip += next_eip_addend;
 +        uc->win_exit.kind = RUNTIME_EXIT_SYSCALL;
-+        uc->win_exit.gate = RUNTIME_GATE_SYSENTER;
++        uc->win_exit.syscall.gate = RUNTIME_GATE_SYSENTER;
++        uc->win_exit.syscall.next_pc = env->eip + next_eip_addend;
 +        runtime_exit_request(uc);
 +        cpu_exit(uc->cpu);
 +        cpu_loop_exit(uc->cpu);
@@ -4772,7 +4774,7 @@ index 6e6b6ab..68ff651 100644
 diff --git a/uc.c b/uc.c
 --- a/uc.c
 +++ b/uc.c
-@@ -13,8 +13,14 @@
+@@ -13,8 +13,13 @@
  
  #include <time.h> // nanosleep
  #include <string.h>
@@ -4783,11 +4785,10 @@ diff --git a/uc.c b/uc.c
  #include "uc_priv.h"
 +#include "backend/runtime/runtime.h"
 +#include "backend/loader/loader.h"
-+#include "backend/loader/loader_int.h"
  
  // target specific headers
  #include "qemu/target/m68k/unicorn.h"
-@@ -297,6 +303,10 @@
+@@ -297,6 +302,10 @@
          uc->reg_reset(uc);
      }
  
@@ -4798,7 +4799,7 @@ diff --git a/uc.c b/uc.c
      uc->context_content = UC_CTL_CONTEXT_CPU;
  
      uc->unmapped_regions = g_array_new(false, false, sizeof(MemoryRegion *));
-@@ -495,6 +505,17 @@
+@@ -495,6 +504,17 @@
  
  UNICORN_EXPORT
  uc_err uc_close(uc_engine *uc)
@@ -4816,7 +4817,7 @@ diff --git a/uc.c b/uc.c
  {
      int i;
      MemoryRegion *mr;
-@@ -580,7 +601,7 @@
+@@ -580,7 +600,7 @@
      UC_INIT(uc);
      reg_read_t reg_read = uc->reg_read;
      void *env = uc->cpu->env_ptr;
@@ -4825,7 +4826,7 @@ diff --git a/uc.c b/uc.c
      int i;
  
      for (i = 0; i < count; i++) {
-@@ -605,7 +626,7 @@
+@@ -605,7 +625,7 @@
      UC_INIT(uc);
      reg_write_t reg_write = uc->reg_write;
      void *env = uc->cpu->env_ptr;
@@ -4834,7 +4835,7 @@ diff --git a/uc.c b/uc.c
      int setpc = 0;
      int i;
  
-@@ -622,6 +643,9 @@
+@@ -622,6 +642,9 @@
      if (setpc) {
          // force to quit execution and flush TB
          uc->quit_request = true;
@@ -4844,7 +4845,7 @@ diff --git a/uc.c b/uc.c
          break_translation_loop(uc);
      }
  
-@@ -636,7 +660,7 @@
+@@ -636,7 +659,7 @@
      UC_INIT(uc);
      reg_read_t reg_read = uc->reg_read;
      void *env = uc->cpu->env_ptr;
@@ -4853,7 +4854,7 @@ diff --git a/uc.c b/uc.c
      int i;
  
      for (i = 0; i < count; i++) {
-@@ -660,7 +684,7 @@
+@@ -660,7 +683,7 @@
      UC_INIT(uc);
      reg_write_t reg_write = uc->reg_write;
      void *env = uc->cpu->env_ptr;
@@ -4862,7 +4863,7 @@ diff --git a/uc.c b/uc.c
      int setpc = 0;
      int i;
  
-@@ -676,6 +700,9 @@
+@@ -676,6 +699,9 @@
      if (setpc) {
          // force to quit execution and flush TB
          uc->quit_request = true;
@@ -4872,7 +4873,7 @@ diff --git a/uc.c b/uc.c
          break_translation_loop(uc);
      }
  
-@@ -688,7 +715,7 @@
+@@ -688,7 +714,7 @@
  {
      UC_INIT(uc);
      size_t size = (size_t)-1;
@@ -4881,7 +4882,7 @@ diff --git a/uc.c b/uc.c
      restore_jit_state(uc);
      return err;
  }
-@@ -700,7 +727,7 @@
+@@ -700,7 +726,7 @@
      int setpc = 0;
      size_t size = (size_t)-1;
      uc_err err =
@@ -4890,7 +4891,7 @@ diff --git a/uc.c b/uc.c
      if (err) {
          restore_jit_state(uc);
          return err;
-@@ -720,7 +747,7 @@
+@@ -720,7 +746,7 @@
  uc_err uc_reg_read2(uc_engine *uc, int regid, void *value, size_t *size)
  {
      UC_INIT(uc);
@@ -4899,7 +4900,7 @@ diff --git a/uc.c b/uc.c
      restore_jit_state(uc);
      return err;
  }
-@@ -731,7 +758,7 @@
+@@ -731,7 +757,7 @@
      UC_INIT(uc);
      int setpc = 0;
      uc_err err =
@@ -4908,7 +4909,7 @@ diff --git a/uc.c b/uc.c
      if (err) {
          restore_jit_state(uc);
          return err;
-@@ -739,6 +766,9 @@
+@@ -739,6 +765,9 @@
      if (setpc) {
          // force to quit execution and flush TB
          uc->quit_request = true;
@@ -4918,7 +4919,7 @@ diff --git a/uc.c b/uc.c
          break_translation_loop(uc);
      }
  
-@@ -780,6 +810,11 @@
+@@ -780,6 +809,11 @@
  uc_err uc_vmem_translate(uc_engine *uc, uint64_t address, uc_prot prot,
                                uint64_t *paddress)
  {
@@ -4930,7 +4931,7 @@ diff --git a/uc.c b/uc.c
      UC_INIT(uc);
  
      if (!(UC_PROT_READ == prot || UC_PROT_WRITE == prot ||
-@@ -816,6 +851,9 @@
+@@ -816,6 +850,9 @@
  uc_err uc_vmem_read(uc_engine *uc, uint64_t address, uc_prot prot,
                             void *_bytes, size_t size)
  {
@@ -4940,7 +4941,7 @@ diff --git a/uc.c b/uc.c
      size_t count = 0, len;
      uint8_t *bytes = _bytes;
      uint64_t align;
-@@ -862,6 +900,9 @@
+@@ -862,6 +899,9 @@
  uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
                             void *_bytes, size_t size)
  {
@@ -4950,7 +4951,7 @@ diff --git a/uc.c b/uc.c
      size_t count = 0, len;
      uint8_t *bytes = _bytes;
      uint64_t align;
-@@ -912,6 +953,9 @@
+@@ -912,6 +952,9 @@
  UNICORN_EXPORT
  uc_err uc_mem_read(uc_engine *uc, uint64_t address, void *_bytes, uint64_t size)
  {
@@ -4960,7 +4961,7 @@ diff --git a/uc.c b/uc.c
      uint64_t count = 0, len;
      uint8_t *bytes = _bytes;
  
-@@ -952,6 +996,9 @@
+@@ -952,6 +995,9 @@
  uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
                      uint64_t size)
  {
@@ -4970,7 +4971,7 @@ diff --git a/uc.c b/uc.c
      uint64_t count = 0, len;
      const uint8_t *bytes = _bytes;
  
-@@ -1040,6 +1087,23 @@
+@@ -1040,6 +1086,23 @@
                         QEMU_THREAD_JOINABLE);
  }
  
@@ -4994,7 +4995,7 @@ diff --git a/uc.c b/uc.c
  static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
                            void *user_data)
  {
-@@ -1075,6 +1139,12 @@
+@@ -1075,6 +1138,12 @@
  UNICORN_EXPORT
  uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
                      uint64_t timeout, size_t count)
@@ -5007,7 +5008,7 @@ diff --git a/uc.c b/uc.c
  {
      uc_err err;
  
-@@ -1110,6 +1180,10 @@
+@@ -1110,6 +1179,10 @@
  #endif
  #ifdef UNICORN_HAS_X86
      case UC_ARCH_X86:
@@ -5018,7 +5019,7 @@ diff --git a/uc.c b/uc.c
          switch (uc->mode) {
          default:
              break;
-@@ -1225,7 +1299,11 @@
+@@ -1225,7 +1298,11 @@
          enable_emu_timer(uc, timeout * 1000); // microseconds -> nanoseconds
      }
  
@@ -5031,7 +5032,7 @@ diff --git a/uc.c b/uc.c
  
      uc->nested_level--;
  
-@@ -1241,8 +1319,8 @@
+@@ -1241,8 +1318,8 @@
          restore_jit_state(uc);
      }
  
@@ -5042,7 +5043,7 @@ diff --git a/uc.c b/uc.c
          qemu_thread_join(&uc->timer);
      }
  
-@@ -1351,7 +1429,7 @@
+@@ -1351,7 +1428,7 @@
  }
  
  static uc_err mem_map_check(uc_engine *uc, uint64_t address, uint64_t size,
@@ -5051,7 +5052,7 @@ diff --git a/uc.c b/uc.c
  {
      if (size == 0) {
          // invalid memory mapping
-@@ -1390,6 +1468,9 @@
+@@ -1390,6 +1467,9 @@
  uc_err uc_mem_map(uc_engine *uc, uint64_t address, uint64_t size,
                    uint32_t perms)
  {
@@ -5061,7 +5062,7 @@ diff --git a/uc.c b/uc.c
      uc_err res;
  
      UC_INIT(uc);
-@@ -1409,6 +1490,9 @@
+@@ -1409,6 +1489,9 @@
  uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
                        uint32_t perms, void *ptr)
  {
@@ -5071,7 +5072,7 @@ diff --git a/uc.c b/uc.c
      uc_err res;
  
      UC_INIT(uc);
-@@ -1434,6 +1518,9 @@
+@@ -1434,6 +1517,9 @@
                     uc_cb_mmio_read_t read_cb, void *user_data_read,
                     uc_cb_mmio_write_t write_cb, void *user_data_write)
  {
@@ -5081,7 +5082,7 @@ diff --git a/uc.c b/uc.c
      uc_err res;
  
      UC_INIT(uc);
-@@ -1713,6 +1800,9 @@
+@@ -1713,6 +1799,9 @@
  uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
                        uint32_t perms)
  {
@@ -5091,7 +5092,7 @@ diff --git a/uc.c b/uc.c
      MemoryRegion *mr;
      uint64_t addr = address;
      uint64_t pc;
-@@ -1835,6 +1925,9 @@
+@@ -1835,6 +1924,9 @@
  UNICORN_EXPORT
  uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
  {
@@ -5101,7 +5102,7 @@ diff --git a/uc.c b/uc.c
      MemoryRegion *mr;
      uint64_t addr;
      uint64_t count, len;
-@@ -2100,6 +2193,17 @@
+@@ -2100,6 +2192,17 @@
                           int64_t address)
  {
      struct uc_struct *uc = handle;
@@ -5119,7 +5120,7 @@ diff --git a/uc.c b/uc.c
      struct list_item *cur;
      struct hook *hook;
      int hook_flags =
-@@ -2146,8 +2250,19 @@
+@@ -2146,8 +2249,19 @@
          }
  
          if (HOOK_BOUND_CHECK(hook, (uint64_t)address)) {
@@ -5139,7 +5140,7 @@ diff --git a/uc.c b/uc.c
          }
  
          // the last callback may already asked to stop emulation
-@@ -2167,6 +2282,9 @@
+@@ -2167,6 +2281,9 @@
  UNICORN_EXPORT
  uc_err uc_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count)
  {
@@ -5149,7 +5150,7 @@ diff --git a/uc.c b/uc.c
      uint32_t i;
      uc_mem_region *r = NULL;
  
-@@ -2242,7 +2360,7 @@
+@@ -2242,7 +2359,7 @@
      if (*_context) {
          (*_context)->context_size = size - sizeof(uc_context);
          (*_context)->arch = uc->arch;
@@ -5158,7 +5159,7 @@ diff --git a/uc.c b/uc.c
          (*_context)->fv = NULL;
          restore_jit_state(uc);
          return UC_ERR_OK;
-@@ -2581,6 +2699,13 @@
+@@ -2581,6 +2698,13 @@
      }
  
      if (uc->context_content & UC_CTL_CONTEXT_CPU) {
@@ -5172,7 +5173,7 @@ diff --git a/uc.c b/uc.c
          if (!uc->context_restore) {
              memcpy(uc->cpu->env_ptr, context->data, context->context_size);
              restore_jit_state(uc);
-@@ -2632,6 +2757,24 @@
+@@ -2632,6 +2756,24 @@
      va_start(args, control);
  
      switch (type) {
@@ -5197,7 +5198,7 @@ diff --git a/uc.c b/uc.c
      case UC_CTL_UC_MODE: {
          if (rw == UC_CTL_IO_READ) {
              int *pmode = va_arg(args, int *);
-@@ -2911,6 +3054,11 @@
+@@ -2911,6 +3053,11 @@
  
          if (rw == UC_CTL_IO_WRITE) {
              uc->tb_flush(uc);

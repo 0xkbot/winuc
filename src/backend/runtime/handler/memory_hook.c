@@ -1,3 +1,5 @@
+#include "qemu/osdep.h"
+#include "uc_priv.h"
 #include "../runtime_int.h"
 #include <stdio.h>
 #include <wchar.h>
@@ -622,61 +624,6 @@ static NTSTATUS NTAPI hook_ntdll_nt_write_virtual_memory(HANDLE process, PVOID a
     return result;
 }
 
-SYSCALL_HANDLER(memory_syscall_nt_allocate_virtual_memory)
-{
-    return hook_ntdll_nt_allocate_virtual_memory(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID *, 1), SYSCALL_ARG(ULONG_PTR, 2), SYSCALL_ARG(PSIZE_T, 3), SYSCALL_ARG(ULONG, 4), SYSCALL_ARG(ULONG, 5));
-}
-
-SYSCALL_HANDLER(memory_syscall_nt_allocate_virtual_memory_ex)
-{
-    return hook_ntdll_nt_allocate_virtual_memory_ex(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID *, 1), SYSCALL_ARG(PSIZE_T, 2), SYSCALL_ARG(ULONG, 3), SYSCALL_ARG(ULONG, 4), SYSCALL_ARG(MEM_EXTENDED_PARAMETER *, 5), SYSCALL_ARG(ULONG, 6));
-}
-
-SYSCALL_HANDLER(memory_syscall_nt_protect_virtual_memory)
-{
-    return hook_ntdll_nt_protect_virtual_memory(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID *, 1), SYSCALL_ARG(PSIZE_T, 2), SYSCALL_ARG(ULONG, 3), SYSCALL_ARG(PULONG, 4));
-}
-
-SYSCALL_HANDLER(memory_syscall_nt_free_virtual_memory)
-{
-    return hook_ntdll_nt_free_virtual_memory(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID *, 1), SYSCALL_ARG(PSIZE_T, 2), SYSCALL_ARG(ULONG, 3));
-}
-
-SYSCALL_HANDLER(memory_syscall_nt_flush_instruction_cache)
-{
-    return hook_ntdll_nt_flush_instruction_cache(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID, 1), SYSCALL_ARG(SIZE_T, 2));
-}
-
-SYSCALL_HANDLER(memory_syscall_nt_query_virtual_memory)
-{
-    return hook_ntdll_nt_query_virtual_memory(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID, 1), SYSCALL_ARG(MEMORY_INFORMATION_CLASS, 2), SYSCALL_ARG(PVOID, 3), SYSCALL_ARG(SIZE_T, 4), SYSCALL_ARG(PSIZE_T, 5));
-}
-
-SYSCALL_HANDLER(memory_syscall_nt_map_view_of_section)
-{
-    return hook_ntdll_nt_map_view_of_section(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(HANDLE, 1), SYSCALL_ARG(PVOID *, 2), SYSCALL_ARG(ULONG_PTR, 3), SYSCALL_ARG(SIZE_T, 4), SYSCALL_ARG(PLARGE_INTEGER, 5), SYSCALL_ARG(PSIZE_T, 6), SYSCALL_ARG(ULONG, 7), SYSCALL_ARG(ULONG, 8), SYSCALL_ARG(ULONG, 9));
-}
-
-SYSCALL_HANDLER(memory_syscall_nt_map_view_of_section_ex)
-{
-    return hook_ntdll_nt_map_view_of_section_ex(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(HANDLE, 1), SYSCALL_ARG(PVOID *, 2), SYSCALL_ARG(PLARGE_INTEGER, 3), SYSCALL_ARG(PSIZE_T, 4), SYSCALL_ARG(ULONG, 5), SYSCALL_ARG(ULONG, 6), SYSCALL_ARG(MEM_EXTENDED_PARAMETER *, 7), SYSCALL_ARG(ULONG, 8));
-}
-
-SYSCALL_HANDLER(memory_syscall_nt_unmap_view_of_section)
-{
-    return hook_ntdll_nt_unmap_view_of_section(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID, 1));
-}
-
-SYSCALL_HANDLER(memory_syscall_nt_unmap_view_of_section_ex)
-{
-    return hook_ntdll_nt_unmap_view_of_section_ex(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID, 1), SYSCALL_ARG(ULONG, 2));
-}
-
-SYSCALL_HANDLER(memory_syscall_nt_write_virtual_memory)
-{
-    return hook_ntdll_nt_write_virtual_memory(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PVOID, 1), SYSCALL_ARG(PVOID, 2), SYSCALL_ARG(SIZE_T, 3), SYSCALL_ARG(PSIZE_T, 4));
-}
-
 static api_export_define_t kernel32_exports[15] = {
     API_EXPORT(VirtualAlloc, hook_kernel32_virtual_alloc),
     API_EXPORT(VirtualAllocEx, hook_kernel32_virtual_alloc_ex),
@@ -740,17 +687,40 @@ static api_export_define_t ntdll_exports[11] = {
 };
 API_EXPORT_MODULE(L"ntdll.dll", ntdll_exports);
 
+HANDLER_INSTRUCTION_ENTRY(memory_nt_allocate_virtual_memory_instruction,
+    hook_ntdll_nt_allocate_virtual_memory, (HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect), 6, 2)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_allocate_virtual_memory_ex_instruction,
+    hook_ntdll_nt_allocate_virtual_memory_ex, (HANDLE process, PVOID *address, PSIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count), 7, 3)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_protect_virtual_memory_instruction,
+    hook_ntdll_nt_protect_virtual_memory, (HANDLE process, PVOID *address, PSIZE_T size, ULONG protect, PULONG previous), 5, 1)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_free_virtual_memory_instruction,
+    hook_ntdll_nt_free_virtual_memory, (HANDLE process, PVOID *address, PSIZE_T size, ULONG type), 4, 0)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_flush_instruction_cache_instruction,
+    hook_ntdll_nt_flush_instruction_cache, (HANDLE process, PVOID address, SIZE_T size), 3, 0)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_query_virtual_memory_instruction,
+    hook_ntdll_nt_query_virtual_memory, (HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length, PSIZE_T returned), 6, 2)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_map_view_of_section_instruction,
+    hook_ntdll_nt_map_view_of_section, (HANDLE section, HANDLE process, PVOID *address, ULONG_PTR zero_bits, SIZE_T commit_size, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG inherit, ULONG type, ULONG protect), 10, 6)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_map_view_of_section_ex_instruction,
+    hook_ntdll_nt_map_view_of_section_ex, (HANDLE section, HANDLE process, PVOID *address, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count), 9, 5)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_unmap_view_of_section_instruction,
+    hook_ntdll_nt_unmap_view_of_section, (HANDLE process, PVOID address), 2, 0)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_unmap_view_of_section_ex_instruction,
+    hook_ntdll_nt_unmap_view_of_section_ex, (HANDLE process, PVOID address, ULONG flags), 3, 0)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_write_virtual_memory_instruction,
+    hook_ntdll_nt_write_virtual_memory, (HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written), 5, 1)
+
 static api_export_define_t ntdll_syscalls[] = {
-    API_SYSCALL(NtAllocateVirtualMemory, memory_syscall_nt_allocate_virtual_memory),
-    API_SYSCALL(NtAllocateVirtualMemoryEx, memory_syscall_nt_allocate_virtual_memory_ex),
-    API_SYSCALL(NtProtectVirtualMemory, memory_syscall_nt_protect_virtual_memory),
-    API_SYSCALL(NtFreeVirtualMemory, memory_syscall_nt_free_virtual_memory),
-    API_SYSCALL(NtFlushInstructionCache, memory_syscall_nt_flush_instruction_cache),
-    API_SYSCALL(NtQueryVirtualMemory, memory_syscall_nt_query_virtual_memory),
-    API_SYSCALL(NtMapViewOfSection, memory_syscall_nt_map_view_of_section),
-    API_SYSCALL(NtMapViewOfSectionEx, memory_syscall_nt_map_view_of_section_ex),
-    API_SYSCALL(NtUnmapViewOfSection, memory_syscall_nt_unmap_view_of_section),
-    API_SYSCALL(NtUnmapViewOfSectionEx, memory_syscall_nt_unmap_view_of_section_ex),
-    API_SYSCALL(NtWriteVirtualMemory, memory_syscall_nt_write_virtual_memory),
+    API_SYSCALL(NtAllocateVirtualMemory, memory_nt_allocate_virtual_memory_instruction),
+    API_SYSCALL(NtAllocateVirtualMemoryEx, memory_nt_allocate_virtual_memory_ex_instruction),
+    API_SYSCALL(NtProtectVirtualMemory, memory_nt_protect_virtual_memory_instruction),
+    API_SYSCALL(NtFreeVirtualMemory, memory_nt_free_virtual_memory_instruction),
+    API_SYSCALL(NtFlushInstructionCache, memory_nt_flush_instruction_cache_instruction),
+    API_SYSCALL(NtQueryVirtualMemory, memory_nt_query_virtual_memory_instruction),
+    API_SYSCALL(NtMapViewOfSection, memory_nt_map_view_of_section_instruction),
+    API_SYSCALL(NtMapViewOfSectionEx, memory_nt_map_view_of_section_ex_instruction),
+    API_SYSCALL(NtUnmapViewOfSection, memory_nt_unmap_view_of_section_instruction),
+    API_SYSCALL(NtUnmapViewOfSectionEx, memory_nt_unmap_view_of_section_ex_instruction),
+    API_SYSCALL(NtWriteVirtualMemory, memory_nt_write_virtual_memory_instruction),
 };
 API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);

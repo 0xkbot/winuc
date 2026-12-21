@@ -244,14 +244,14 @@ INIT 的进程期初始化实际失败沿 common 通道边界终止；runtime �
 
 ### 启动帧与实际调用点
 
-`init.c` 的私有启动函数在 GUEST 栈上持有实际参数和 DLL CONTEXT。HOST 按本构建 ABI 准备该启动函数的初始调用帧；启动函数进入 GUEST 后、调用任何样本代码前，将输入数组复制为栈上的本构建机器字，随后只消费该副本。复制期间输入仅供同步读取，尚不运行用户 hook 或样本 callback；实际栈增长沿已安装的 GUEST 环境交 Windows 处理。`loader_invoke` 只在当前 GUEST 栈按本构建 ABI 调用函数：x86 推入机器字并兼容调用方或被调方收栈；AMD64 准备寄存器、shadow space 及栈参数，汇编帧提供 Windows 展开信息。它不切换环境或位数。声明归 `loader_int.h`，实现归 `loader_x86.asm` / `loader_x64.asm`。
+`init.c` 的私有启动函数在 GUEST 栈上持有实际参数和 DLL CONTEXT。HOST 按本构建 ABI 准备该启动函数的初始调用帧；启动函数进入 GUEST 后、调用任何样本代码前，将输入数组复制为栈上的本构建机器字，随后只消费该副本。复制期间输入仅供同步读取，尚不运行用户 hook 或样本 callback；实际栈增长沿已安装的 GUEST 环境交 Windows 处理。`loader_invoke` 只在当前 GUEST 栈按本构建 ABI 调用函数：x86 推入机器字并兼容调用方或被调方收栈；AMD64 准备寄存器、shadow space 及栈参数，汇编帧提供 Windows 展开信息。它不切换环境或位数。声明归 `loader.h`，实现归 `loader_x86.asm` / `loader_x64.asm`。
 
 ```c
 /* 当前 GUEST 真实调用帧；arguments 借用 count 个本构建机器字至调用实际返回。
  * 可执行样本及 Windows callback；异常与展开沿 Windows 原调用帧。
  * 返回本构建整数返回槽；完整样本返回现场已由同一 Uc 在原生续行前取得。 */
 uintptr_t loader_invoke(uintptr_t target, const uintptr_t * arguments, size_t count);
-/* uc.c 实现、loader_int.h 声明；在请求目标调用前、实际返回后于 GUEST 普通帧调用。
+/* uc.c 实现、loader.h 声明；在请求目标调用前、实际返回后于 GUEST 普通帧调用。
  * 本次公开控制为 RUN 时，调用前以 until VA / timeout 微秒安装目标限制，
  * 实际返回以 0/0 结束限制，包括停止并 join 已启动的原计时线程。
  * 新的 emu_start 按其自身参数执行，本接口不以旧 RUN 参数覆盖该次控制。

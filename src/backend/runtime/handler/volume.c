@@ -1,3 +1,5 @@
+#include "qemu/osdep.h"
+#include "uc_priv.h"
 #include "../runtime_int.h"
 #include "backend/runtime/handler/hardware/hardware.h"
 #include "sigdb_exports.h"
@@ -98,9 +100,10 @@ static NTSTATUS WINAPI hook_ntdll_nt_query_volume_information_file(HANDLE file, 
     return result;
 }
 
-SYSCALL_HANDLER(volume_syscall_nt_query_volume_information_file)
-{ return hook_ntdll_nt_query_volume_information_file(SYSCALL_ARG(HANDLE,0), SYSCALL_ARG(PIO_STATUS_BLOCK,1), SYSCALL_ARG(PVOID,2), SYSCALL_ARG(ULONG,3), SYSCALL_ARG(FS_INFORMATION_CLASS,4)); }
-static api_export_define_t ntdll_syscalls[] = { API_SYSCALL(NtQueryVolumeInformationFile, volume_syscall_nt_query_volume_information_file) };
+HANDLER_INSTRUCTION_ENTRY(volume_nt_query_volume_information_file_instruction,
+    hook_ntdll_nt_query_volume_information_file, (HANDLE file, PIO_STATUS_BLOCK status, PVOID output, ULONG length, FS_INFORMATION_CLASS info_class), 5, 1)
+
+static api_export_define_t ntdll_syscalls[] = { API_SYSCALL(NtQueryVolumeInformationFile, volume_nt_query_volume_information_file_instruction) };
 API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);
 
 static api_export_define_t kernel32_exports[4] = {

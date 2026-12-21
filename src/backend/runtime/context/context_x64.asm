@@ -1,8 +1,5 @@
-EXTERN _tls_index:DWORD
-EXTERN common_host_tls_slot:BYTE
 EXTERN context_host_offset:DWORD
 EXTERN context_record_offset:DWORD
-EXTERN context_syscall_gates_offset:DWORD
 EXTERN common_thread_tls:PROC
 EXTERN context_transfer:PROC
 EXTERN context_first_landing:PROC
@@ -80,32 +77,6 @@ context_trap_raise_before ENDP
 context_trap_raise_resume PROC
     ret
 context_trap_raise_resume ENDP
-
-PUBLIC context_syscall_gate_syscall, context_syscall_exit_tail_x64
-context_syscall_gate_syscall PROC
-    syscall
-context_syscall_exit_tail_x64:
-next_gate:
-    mov ecx, [_tls_index]
-    mov r11, gs:[58h]
-    mov r11, [r11+rcx*8]
-IFDEF WINUC_LLVM_ML
-    mov ecx, OFFSET common_host_tls_slot@SECREL32
-ELSE
-    mov ecx, SECTIONREL common_host_tls_slot
-ENDIF
-    mov r11, [r11+rcx]
-    mov ecx, [context_syscall_gates_offset]
-    add r11, rcx
-    dec QWORD PTR [r11+8]
-    mov rcx, [r11+8]
-    shl rcx, 4
-    mov r11, [r11]
-    cmp QWORD PTR [r11+rcx], rsp
-    jne next_gate
-    mov rcx, [r11+rcx+8]
-    jmp rcx
-context_syscall_gate_syscall ENDP
 
 EXTERN runtime_exception_raise:PROC
 PUBLIC context_exception_call

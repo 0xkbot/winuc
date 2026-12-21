@@ -137,7 +137,6 @@ void runtime_thread_register(uc_engine * uc);
 /* runtime_int.h 内部协作；后端镜像 DllMain 的 DLL_THREAD_DETACH 转发入口，VEH 外、无项目锁。
  * 一律经 common_thread_tls() 取本线程 TLS 块与记录，不直接访问 HOST 编译版本的 TLS 变量。
  * 清除 Uc 槽及缓存登记；释放线程创建且无公开调用方的 Uc、自有 HOST 栈和日志。
- * 本线程门出口消费者结束后，以 common_free 释放 syscall_gates.frames；匹配记录不占样本栈。
  * 样本 TLS 载体后于后端装载，其线程通知先完成；本入口结束自有消费者后仅释放样本表 allocation。
  * 最后调用 context_env_close：摘链，锁外释放 context 的唯一 HOST 现场存储、关闭身份句柄和释放记录，清唯一定位槽。
  * 真实系统 TLS 原表及模块块继续交 Windows 回收，不恢复 origin、不执行 GUEST、不取消调用。
@@ -149,7 +148,9 @@ void runtime_thread_detach(void);
 
 ### 后端线程 TLS 统一布局
 
-`runtime_host_tls_t` 是项目自有的后端每线程元数据结构，实例 `runtime_host_tls_block` 位于 HOST 后端模块的静态 TLS 数据块中。它持有日志、线程记录指针、环境保存值、仿真视图及调用状态；不是 Windows TLS 指针表，也不新增线程环境或执行实例。结构定义在 `runtime_int.h`，字段按承载 ABI 的内部布局声明。
+普通函数调用与 syscall 共用 [call 的 `call_state_t` 与 `call_pending_t`](api.md#待返回状态与接口)，由 `call_return` 在 HOST 观察实际返回并打印日志。syscall 只是实际 ABI 不同的特殊函数调用，不另建线程状态或返回消费者；这些日志记录不参与调用执行、恢复栈或选择续行。Windows 的真实调用关系留在 GUEST 原调用流程中。
+
+`runtime_host_tls_t` 是项目自有的后端每线程元数据结构，实例 `runtime_host_tls_block` 位于 HOST 后端模块的静态 TLS 数据块中。它持有日志、线程记录指针、环境保存值、仿真视图及日志待返回记录；不是 Windows TLS 指针表，也不新增线程环境或执行实例。结构定义在 `runtime_int.h`，字段按承载 ABI 的内部布局声明。
 
 HOST 直接访问该对象；GUEST 经 common_thread_tls() 借用本线程同一模块块，并按本构建原生布局访问。Windows 维护唯一系统模块块；身份、唯一 Uc 槽和缓存登记只在全局线程记录中持有，不保存另一位数 TLS 地址或系统更新使用的跨线程 TLS 地址。
 
@@ -162,9 +163,7 @@ typedef struct runtime_host_tls {
     runtime_tls_view_t runtime_tls_view;             /* thread：静态 TLS 寻址视图 */
     gaddr_t runtime_thread_host_stack_allocation;    /* thread：线程自有 HOST 栈分配基址 */
     context_thread_env_t context;                    /* context：两端线程环境保存值、续行槽与 NX 输入，类型见 context 的线程环境保存值声明 */
-    call_state_t call;                               /* call：仅 HOST 读写 */
-    syscall_state_t syscall;                         /* syscall：仅 HOST 读写 */
-    runtime_syscall_gate_stack_t syscall_gates;      /* syscall：线程 TLS 调用/返回匹配队列；HOST 扩容，GUEST 返回消费，detach 释放数组，见 syscall 的原生门代码与返回出口 */
+    call_state_t call;                               /* call：普通调用与 syscall 共用，仅 HOST 读写 */
 } runtime_host_tls_t;
 
 /* runtime/thread.c 的 HOST 承载版本唯一定义；与上述完整布局使用同源头。 */
@@ -225,7 +224,7 @@ Uc 实际取得的样本栈由 [runtime 实例关闭](execute.md#实例关闭)�
 | 记录插入、移除、定位 | 身份叶锁只保护记录链、身份字段和 Uc 槽；系统 TLS 不使用该记录 | 身份叶锁内不运行 Uc、不切域、不访问 guest 内容或调用分配 API；配对环境及资源取得在锁外 |
 | Uc 关闭 | `runtime_thread_unregister` 清记录 Uc 槽，撤销缓存登记后才释放 Uc；其它所属资源由 runtime_close 释放 | 保留记录、身份句柄、context 唯一 HOST 存储、线程日志、配对环境及固定样本表；系统 TLS 仍由 Windows 维护 |
 | 日志资源取得与释放 | thread 在线程接入和 detach 原时点取得或关闭日志句柄，直接存于本模块 TLS 首字段 | trace 借用句柄执行 IO，见 [trace](../L1-common/trace.md#职责与输出) |
-| DLL_THREAD_DETACH（`runtime_thread_detach`） | 经 `common_thread_tls()` 取块与记录；清 Uc/缓存登记，释放线程创建且无公开调用方的 Uc、自有 HOST 栈和日志；门出口消费者结束后释放 syscall_gates.frames；样本通知及自有消费者结束后仅释放固定样本表 allocation，再由 `context_env_close` 摘链并锁外释放 context 的唯一 HOST 现场存储、关闭身份句柄、释放记录 | 公开 Uc 不转移所有权；不恢复 origin，系统 TLS 原表及模块块交 Windows 最终回收 |
+| DLL_THREAD_DETACH（`runtime_thread_detach`） | 经 `common_thread_tls()` 取块与记录；清 Uc/缓存登记，释放线程创建且无公开调用方的 Uc、自有 HOST 栈和日志；样本通知及自有消费者结束后仅释放固定样本表 allocation，再由 `context_env_close` 摘链并锁外释放 context 的唯一 HOST 现场存储、关闭身份句柄、释放记录 | 公开 Uc 不转移所有权；不恢复 origin，系统 TLS 原表及模块块交 Windows 最终回收 |
 | 无公开调用方的执行意外返回 | 向已建立的 `runtime-fault.log` 写实际 uc_err 和原因，再终止 | 记录与终止见 [common](../L1-common/trace.md#致命终止) |
 | 进程退出 / TerminateThread | 沿 Windows 原行为 | 不补线程扫描；通知边界见 [DllMain](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain) |
 
@@ -318,7 +317,7 @@ flowchart LR
 | HOST 字段偏移 | 来自 HOST 编译布局；所属模块提供其权威字段的偏移。只读布局事实不保存第二份 Uc、句柄或业务值 |
 | HOST 消费 | 可直接使用 `runtime_host_tls_block`；Uc 槽与身份信息经块内 `record` 指针读取全局线程记录 |
 | GUEST 消费 | 经 `common_thread_tls()` 与 HOST 字段偏移借用所需 state；不建立 GUEST 同名副本 |
-| 派生消费 | 缓存登记在全局线程记录的 cache 字段（[cache](memory/cache.md#跨实例变更与所有权)）；call_state 与 syscall_state 只由 HOST 读写，不经 GUEST 定位；各模块唯一维护自己的字段 |
+| 派生消费 | 缓存登记在全局线程记录的 cache 字段（[cache](memory/cache.md#跨实例变更与所有权)）；唯一 call_state 只由 HOST 读写，普通调用与 syscall 共用，不经 GUEST 定位；各模块唯一维护自己的字段 |
 | 关闭与线程回收 | Uc 关闭由各模块释放所属资源并清引用；线程日志及环境仍按线程期限保留。后端收尾结束定位借用；模块块由 Windows 回收，GUEST 不释放它 |
 
 本定位只提供后端自有数据地址，不另建系统表或线程资源聚合结构；系统原表共用，模块数据按各自索引区分。模块索引及数据块寻址依据 [PE TLS](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-section)，WoW64 关系见 [Windows 平台依据](../../windows/wow64.md#跨模式执行与-wow64)。

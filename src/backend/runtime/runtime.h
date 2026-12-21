@@ -118,7 +118,10 @@ typedef enum runtime_exit_kind {
 typedef struct runtime_exit_input {
     runtime_exit_kind_t kind;
     union {
-        runtime_syscall_gate_t gate;          /* SYSCALL 有效 */
+        struct {
+            runtime_syscall_gate_t gate;
+            gaddr_t next_pc;                 /* 原指令真实续行；日志观察及已绑定 handler 的自身 ABI 续行消费，CPU 保持原指令 PC。 */
+        } syscall;                          /* SYSCALL 有效 */
         runtime_exception_facts_t cpu_fault;  /* CPU_FAULT 有效 */
         EXCEPTION_RECORD64 memory_fault;      /* MEMORY_FAULT / UNHANDLED 有效，按值交付本次记录。 */
     };

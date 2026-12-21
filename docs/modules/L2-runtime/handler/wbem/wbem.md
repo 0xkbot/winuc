@@ -166,7 +166,7 @@ void wbem_init(void);
 
 ### 真实方法初始化与登记
 
-取得真实方法并填写本文件静态模板后，在释放临时 COM 引用前调用 `api_methods_record(methods, count)`；完整声明及方法位置所有权归 [api](../../api/api.md#符号索引的内部声明)。
+取得真实方法并填写本文件静态模板后，在释放临时 COM 引用前调用 `api_methods_record(methods, count)`；完整声明及方法位置所有权归 [api](../../api.md#符号索引的内部声明)。
 
 初始化在 guest 执行前、无项目锁且非 VEH 的真实调用帧中由 `api_init` 调用执行，主动创建真实 COM 对象取得接口和方法地址，释放临时接口前由 `api_init` 记录方法的模块名与 RVA，把实际地址写入方法函数项 target 并填入方法位置记录；不建立独立绑定单元或新的注册框架。CoCreateInstance、ConnectServer 等实际初始化失败在发现处直接以 common_failure_fatal 的格式串记录原 HRESULT 并终止，方法位置的模块期限由 runtime 的 api 索引管理。
 

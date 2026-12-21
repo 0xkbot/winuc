@@ -23,7 +23,7 @@ void runtime_cache_flush(void);
 ## 缓存事件与登记内部声明
 
 ```c
-/* memory_int.h：cache 发布与 Unicorn 内部缓存请求共用相同页数阈值，超过时全清。 */
+/* memory.h：cache 发布与 Unicorn 内部缓存请求共用相同页数阈值，超过时全清。 */
 enum { CACHE_RANGE_PAGE_LIMIT = 0x400 };
 /* cache.c 文件私有常量：登记节点未消费事件达到该节点数时折叠为 all。 */
 enum { CACHE_PENDING_LIMIT = 64 };
@@ -42,14 +42,14 @@ typedef struct runtime_cache_registration {
     runtime_cache_event_t * pending; /* 发布者写首个待消费事件，所属 HOST 推进；detach 撤销引用。 */
 } runtime_cache_registration_t;
 
-/* 以下为 memory_int.h 内部执行协作；所属 Uc 的 HOST 执行边界消费。
+/* 以下为 memory.h 内部执行协作；所属 Uc 的 HOST 执行边界消费。
  * 无请求不变更缓存，不读取 guest。 */
 /* uc 必须属于本承载线程，借用不转移所有权；仅锁内取事件，锁外失效相交 TB 与对应 TLB，不增加公开停止结果。 */
 void runtime_cache_sync(uc_engine * uc);
 ```
 
 ```c
-/* memory_int.h 内部协作：uc 是本线程唯一 Uc，借用至关闭或线程回收；登记不转移所有权。 */
+/* memory.h 内部协作：uc 是本线程唯一 Uc，借用至关闭或线程回收；登记不转移所有权。 */
 /* HOST 创建路径调用，可短暂取得 cache 叶锁；节点为全局线程记录的 cache 字段，不另分配登记对象。 */
 void runtime_cache_attach(uc_engine * uc);
 /* 摘除本线程节点并撤销 pending 引用，锁外释放已无人引用的事件。 */

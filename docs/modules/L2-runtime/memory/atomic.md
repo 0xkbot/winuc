@@ -26,7 +26,7 @@ void runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
 GUEST 实际 CAS 在本线程普通 C 调用帧内同步完成；当前范围不考虑同一线程同时发生 NX 交接与 CAS。调用方在仍存活的 HOST 帧把续行捕获到配对环境的唯一 HOST 槽，按真实 ABI 安装一次 GUEST 调用；正常完成后经同一 context_transfer 恢复该 HOST 帧，消费 observed，不新增操作状态或返回协议。
 
 ```c
-/* memory_int.h 声明，atomic.c 实现；固定汇编调用点借用本次实参；HOST 现场直接定位配对环境的唯一槽。
+/* memory.h 声明，atomic.c 实现；固定汇编调用点借用本次实参；HOST 现场直接定位配对环境的唯一槽。
  * 正常 CAS 完成后经 context_transfer 交回该 HOST 帧，原生异常交 Windows。 */
 __declspec(noreturn) void runtime_atomic_guest(uintptr_t address, unsigned size,
     const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value,

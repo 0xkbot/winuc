@@ -1,4 +1,4 @@
-﻿# 签名生成器（docs/modules/L2-runtime/api/api.md#签名生成器）：以指定的 libclang 分组解析 SDK 入口，
+﻿# 签名生成器（docs/modules/L2-runtime/api.md#签名生成器）：以指定的 libclang 分组解析 SDK 入口，
 # 输出目标位数的签名表源文件。由 CMake 在 MSVC 构建环境中调用（include 路径取 INCLUDE）。
 # 用法：powershell -File scripts/gen-sigdb.ps1 -Arch x64|x86 -Libclang <libclang.dll> -Groups <分组目录> -Out <sigdb_x64.c>
 param(

@@ -69,7 +69,7 @@ void runtime_memory_fault(uc_engine * uc, const EXCEPTION_RECORD64 * record);
  * 借用限于本次真实调用期，不建立页面副本、探测请求、异常包或回切队列。 */
 uint64_t runtime_access_read(uc_engine * uc, uint64_t address, unsigned size);
 void runtime_access_write(uc_engine * uc, uint64_t address, unsigned size, uint64_t value);
-/* memory_int.h 声明，access.c 实现，仅固定汇编调用点使用。actual 为当前真实地址；result 由仍存活的本次 HOST 帧持有；HOST 现场直接定位配对环境的唯一槽。
+/* memory.h 声明，access.c 实现，仅固定汇编调用点使用。actual 为当前真实地址；result 由仍存活的本次 HOST 帧持有；HOST 现场直接定位配对环境的唯一槽。
  * GUEST 按本构建 ABI 做一次 memcpy，系统成功后沿同一切换交回；不捕获、修补或重投递原生异常。 */
 __declspec(noreturn) void runtime_access_guest(uintptr_t actual, unsigned size, bool write, uint64_t value,
     uint64_t * result);

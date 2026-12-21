@@ -1,3 +1,5 @@
+#include "qemu/osdep.h"
+#include "uc_priv.h"
 #include "../runtime_int.h"
 #include "sigdb_exports.h"
 
@@ -191,14 +193,6 @@ static PVOID NTAPI hook_ntdll_rtl_add_veh(ULONG first, PVECTORED_EXCEPTION_HANDL
     if (result && first) runtime_veh_rehead();
     return result;
 }
-SYSCALL_HANDLER(thread_syscall_nt_suspend_thread)
-{ return hook_ntdll_nt_suspend_thread(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PULONG, 1)); }
-SYSCALL_HANDLER(thread_syscall_nt_resume_thread)
-{ return hook_ntdll_nt_resume_thread(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PULONG, 1)); }
-SYSCALL_HANDLER(thread_syscall_nt_get_context_thread)
-{ return hook_ntdll_nt_get_context_thread(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PCONTEXT, 1)); }
-SYSCALL_HANDLER(thread_syscall_nt_set_context_thread)
-{ return hook_ntdll_nt_set_context_thread(SYSCALL_ARG(HANDLE, 0), SYSCALL_ARG(PCONTEXT, 1)); }
 static api_export_define_t kernel32_exports[] = {
     API_EXPORT(SuspendThread, hook_kernel32_suspend_thread),
     API_EXPORT(ResumeThread, hook_kernel32_resume_thread),
@@ -221,10 +215,19 @@ static api_export_define_t ntdll_exports[] = {
     API_EXPORT(RtlAddVectoredExceptionHandler, hook_ntdll_rtl_add_veh),
 };
 API_EXPORT_MODULE(L"ntdll.dll", ntdll_exports);
+HANDLER_INSTRUCTION_ENTRY(thread_nt_suspend_thread_instruction,
+    hook_ntdll_nt_suspend_thread, (HANDLE thread, PULONG previous_count), 2, 0)
+HANDLER_INSTRUCTION_ENTRY(thread_nt_resume_thread_instruction,
+    hook_ntdll_nt_resume_thread, (HANDLE thread, PULONG previous_count), 2, 0)
+HANDLER_INSTRUCTION_ENTRY(thread_nt_get_context_thread_instruction,
+    hook_ntdll_nt_get_context_thread, (HANDLE thread, PCONTEXT context), 2, 0)
+HANDLER_INSTRUCTION_ENTRY(thread_nt_set_context_thread_instruction,
+    hook_ntdll_nt_set_context_thread, (HANDLE thread, PCONTEXT context), 2, 0)
+
 static api_export_define_t ntdll_syscalls[] = {
-    API_SYSCALL(NtSuspendThread, thread_syscall_nt_suspend_thread),
-    API_SYSCALL(NtResumeThread, thread_syscall_nt_resume_thread),
-    API_SYSCALL(NtGetContextThread, thread_syscall_nt_get_context_thread),
-    API_SYSCALL(NtSetContextThread, thread_syscall_nt_set_context_thread),
+    API_SYSCALL(NtSuspendThread, thread_nt_suspend_thread_instruction),
+    API_SYSCALL(NtResumeThread, thread_nt_resume_thread_instruction),
+    API_SYSCALL(NtGetContextThread, thread_nt_get_context_thread_instruction),
+    API_SYSCALL(NtSetContextThread, thread_nt_set_context_thread_instruction),
 };
 API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);

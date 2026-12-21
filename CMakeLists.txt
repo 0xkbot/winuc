@@ -43,7 +43,6 @@ enable_language(ASM_MASM)
 set(UC_WIN_API_CONTEXT_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/api/api.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/api/call.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/api/syscall.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_state.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_veh.c)
@@ -94,7 +93,7 @@ add_subdirectory(src/third_party/unicorn)
 target_include_directories(unicorn-common PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 # 后端直接编入 Unicorn：动态库 unicorn 与静态库 unicorn_static 都含 uc.c，二者同样加入后端。
 # 日志签名只生成承载 ABI 一份；WoW64 不生成或关联 AMD64 API 监控签名。
-# 契约见 docs/modules/L2-runtime/api/api.md#签名生成器。
+# 契约见 docs/modules/L2-runtime/api.md#签名生成器。
 # 生成规则所在目录与使用它的 Unicorn 目标不同：经 sigdb_generate 目标排序，并在 Unicorn 目录标记为生成文件。
 file(GLOB UC_WIN_SIGDB_GROUPS CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb/*.c

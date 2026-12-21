@@ -1,7 +1,7 @@
 #include "qemu/osdep.h"
 #include "backend/runtime/handler/hardware/hardware.h"
 #include "uc_priv.h"
-#include "loader_int.h"
+#include "loader.h"
 #include "backend/runtime/runtime_int.h"
 
 static INIT_ONCE loader_once = INIT_ONCE_STATIC_INIT;

@@ -6,9 +6,9 @@
 
 本模块提供系统信息、内存容量、处理器数量、拓扑、特性及 CPU 集合的通用入口；固定画像范围的结果由[唯一硬件画像](hardware/hardware.md#固定画像直接应答)直接应答，表外查询交 Windows。共享实现在 `src/backend/runtime/handler/system.c`，公共声明位于 `src/backend/runtime/runtime.h`，由本文件实际同原型 handler 直接处理，原目标取自所属普通调用静态定义项的 function->target。
 
-handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、非 VEH；正常返回、异常和真实对象生命周期交 Windows，不建立通用 callback leave/post/abandon 协议。线程、栈、错误值与日志边界见 [dispatch](../api/call.md#同原型-hook-完成一次调用)。`system_init` 在 guest 执行前的 HOST 调用中取得地址空间事实；系统查询 handler 在 GUEST 读取它与固定画像，按本次 ABI 直接生成输出。
+handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、非 VEH；正常返回、异常和真实对象生命周期交 Windows，不建立通用 callback leave/post/abandon 协议。线程、栈、错误值与日志边界见 [API 调用](../api.md#同原型-hook-完成一次调用)。`system_init` 在 guest 执行前的 HOST 调用中取得地址空间事实；系统查询 handler 在 GUEST 读取它与固定画像，按本次 ABI 直接生成输出。
 
-所属 ABI 的真实 API 和门参数分别进入同一个系统查询 handler，所属 ABI 代码地址由所属静态 handler 定义项给出，不另设发布地址的函数声明。
+普通 API 与直接系统调用进入同一个系统查询 handler，所属 ABI 代码地址由所属静态 handler 定义项给出，不另设发布地址的函数声明。
 
 ## 2 类型与接口
 
@@ -19,7 +19,7 @@ handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、
 ```c
 /* system.c：真实同原型 handler，在 GUEST 中调用，无项目锁、非 VEH。
  * 原函数取自所属普通调用静态定义项 function 指向的导出函数项 target；定义项的 function 由 api 在模块装载匹配时回填、卸载时清除。
- * Windows 负责等待、异常和真实对象生命周期；syscall 入口仅解码门参数后调用同一 handler。 */
+ * Windows 负责等待、异常和真实对象生命周期。 */
 static VOID WINAPI hook_kernel32_get_system_info(LPSYSTEM_INFO info);
 static VOID WINAPI hook_kernel32_get_native_system_info(LPSYSTEM_INFO info);
 static BOOL WINAPI hook_kernel32_global_memory_status_ex(LPMEMORYSTATUSEX status);
@@ -50,15 +50,27 @@ static BOOL WINAPI hook_kernelbase_get_system_cpu_set_information(PSYSTEM_CPU_SE
                                             ULONG length, PULONG returned, HANDLE process, ULONG flags);
 static VOID WINAPI hook_kernel32_global_memory_status(LPMEMORYSTATUS status);
 static VOID WINAPI hook_kernelbase_global_memory_status(LPMEMORYSTATUS status);
-/* 下列 SYSCALL_HANDLER 宏在所属实现文件定义门参数入口，宏自身包含 NTSTATUS；
- * API_SYSCALL 静态定义按名称引用这些入口，编号在实际 ntdll 登记时解析。
- * 按系统调用入口惯例进入（GUEST、无项目锁、非 VEH）；以 SYSCALL_ARG 读取本次参数并调用同一同原型 handler，完成后回到返回地址。
- * 按本构建 ABI 使用普通内部符号，不增加导出地址发布或注册函数。 */
-SYSCALL_HANDLER(system_syscall_nt_query_system_information);
-SYSCALL_HANDLER(system_syscall_nt_query_system_information_ex);
 ```
 
-本页普通入口由 `system.c` 以 `API_EXPORT` / `API_EXPORT_MODULE` 登记，syscall 参数入口以 `API_SYSCALL` / `API_SYSCALL_MODULE` 登记；两类定义复用原有布局和同 ABI 签名，`function` 分别指向本模式函数项。实际服务号在 ntdll 登记时解析，原函数地址继续从普通定义取得。完整结构和时序见 [api](../api/api.md#函数项与静态登记接口)及[静态登记宏](api_exports.md#静态登记宏)。
+### 系统调用的本地 ABI 入口
+
+下列入口由[编译期入口模板](api_exports.md#handler-指令-abi-入口模板)展开，只由本次原指令的 GUEST 现场进入，不供普通 C 调用；形参类型与其实际调用的同原型主体一致。原参数从实际指令 ABI 读取，登记引用该入口，业务仍由上列唯一 handler 完成。共同帧与展开契约见[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。
+
+```c
+static __attribute__((used, naked)) NTSTATUS NTAPI system_nt_query_system_information_instruction(SYSTEM_INFORMATION_CLASS info_class, PVOID info, ULONG length, PULONG returned);
+static __attribute__((used, naked)) NTSTATUS NTAPI system_nt_query_system_information_ex_instruction(SYSTEM_INFORMATION_CLASS info_class, PVOID input, ULONG input_length, PVOID info, ULONG length, PULONG returned);
+```
+
+本文件的实际模板登记明确给出主体、形参及两个 ABI 的固定机器槽布局：
+
+```c
+HANDLER_INSTRUCTION_ENTRY(system_nt_query_system_information_instruction,
+    hook_ntdll_nt_query_system_information, (SYSTEM_INFORMATION_CLASS info_class, PVOID info, ULONG length, PULONG returned), 4, 0)
+HANDLER_INSTRUCTION_ENTRY(system_nt_query_system_information_ex_instruction,
+    hook_ntdll_nt_query_system_information_ex, (SYSTEM_INFORMATION_CLASS info_class, PVOID input, ULONG input_length, PVOID info, ULONG length, PULONG returned), 6, 2)
+```
+
+上述普通入口与同名 NT 服务监控由 `system.c` 登记；共同规则见[静态登记宏](api_exports.md#静态登记宏)及[handler 调用链](handler.md#功能链路图)。
 
 ### 系统初始化接口
 
@@ -159,7 +171,7 @@ flowchart TD
     CPUID --> OUTPUT
 ```
 
-初始化地址空间状态不保存宿主硬件画像副本。原生 NT 入口直接执行同一 API handler；syscall 门参数解码后普通调用该 handler，返回格式由本次 ABI 决定。
+初始化地址空间状态不保存宿主硬件画像副本。原生 NT 入口直接执行同一 API handler；syscall 在实际 ABI 调用点作必要参数适配后进入该 handler，返回格式由本次 ABI 决定。
 
 ### 查询架构范围
 
@@ -173,7 +185,7 @@ flowchart TD
 
 本 ABI 输出布局的全部记录只表达真实系统输出，按本次外部 ABI 使用 ULONG_PTR / KAFFINITY 及系统对齐，不作为另一套内部状态；局部 `local` 联合体只属于本次 handler 帧，不保留到后续调用。输入输出缓冲由原调用方持有，本次只借用。基础信息的硬件字段由唯一画像生成，地址边界来自初始化时的真实系统结果。调试器固定事实归[进程反调试策略](process.md#反调试)。
 
-所属 ABI 的真实 API 和门参数只借用本次输入输出，状态、长度及画像覆盖范围沿本模块输出契约；调用时不持有项目锁，也不在 VEH 中执行，不取得额外系统状态。
+本 ABI 的系统查询 handler 只借用本次输入输出，状态、长度及画像覆盖范围沿本模块输出契约；调用时不持有项目锁，也不在 VEH 中执行，不取得额外系统状态。
 
 ## 5 失败边界
 

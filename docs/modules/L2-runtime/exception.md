@@ -256,7 +256,7 @@ EXCEPTION_RECORD64 record = {
 
 ### CPU 故障事实与记录转换
 
-本节使用 Unicorn 在真实故障生产处记录的必要原因，不原生重放普通样本指令；真实系统门的指令交接单独遵守[系统调用门](api/syscall.md#门种类)。hook 未消费时，将同一份事实交给 runtime，完全退出内层后转换并投递。事实只在该实例本次异常退出期间有效，由下一次异常覆盖，不建立线程期 CONTEXT 镜像或临时可执行槽。
+本节使用 Unicorn 在真实故障生产处记录的必要原因，不原生重放普通样本指令；系统调用按[实际指令与 ABI](api.md#指令种类与原参数位置)进入共同 call 路径。hook 未消费时，将同一份事实交给 runtime，完全退出内层后转换并投递。事实只在该实例本次异常退出期间有效，由下一次异常覆盖，不建立线程期 CONTEXT 镜像或临时可执行槽。
 
 **类型定义位置：** `src/backend/runtime/runtime.h`（`enum runtime_exception_cause`、`struct runtime_exception_facts`）。
 
@@ -278,7 +278,7 @@ SIMD 的 `simd_cause` 为本次操作未屏蔽的异常原因，不能从含历�
 
 记录转换保留 CPU 提供的异常种类、软件中断标记和实际 PC。普通 Uc 保留原有指令和 debug 退出语义。
 
-本平台既有系统调用门（x86 `int 2eh`），走 [syscall](api/syscall.md#系统调用控制流) 路径。投递原语对 `STATUS_BREAKPOINT` 的 PC 调整另行测量并在投递时补偿，见[投递原语对 STATUS_BREAKPOINT 的 PC 调整](#仿真指令故障向-windows-投递)。TF 的采集与安装见 [CPU 现场定义](context.md#cpu-现场与平台类型)，虚拟 Dr0–Dr7 的 Get/Set 见[线程入口定义](handler/thread.md#实际同原型-api-入口)。
+本平台既有系统调用指令（x86 `int 2eh`）按服务号定位监控项，进入[共同调用准备](api.md#调用准备与日志)路径。投递原语对 `STATUS_BREAKPOINT` 的 PC 调整另行测量并在投递时补偿，见[投递原语对 STATUS_BREAKPOINT 的 PC 调整](#仿真指令故障向-windows-投递)。TF 的采集与安装见 [CPU 现场定义](context.md#cpu-现场与平台类型)，虚拟 Dr0–Dr7 的 Get/Set 见[线程入口定义](handler/thread.md#实际同原型-api-入口)。
 
 未被用户 hook 消费的断点与单步异常，先交 Windows 和样本处理；到达系统未处理回调时按[未处理异常通知](#未处理异常通知)交回正常 UC 错误；其余沿 Windows 原流程，见 [runtime 的真实调用返回与异常](execute.md#真实调用返回与异常)。
 

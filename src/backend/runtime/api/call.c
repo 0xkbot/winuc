@@ -1,4 +1,4 @@
-#include "api_int.h"
+#include "api.h"
 #include <math.h>
 #include <stdio.h>
 
@@ -19,6 +19,27 @@ typedef struct value_place {
     const uint8_t * bytes;
     gaddr_t address;
 } value_place_t;
+
+uint32_t syscall_number(gaddr_t target)
+{
+    const BYTE * entry = (const BYTE *)(uintptr_t)target;
+    uint32_t number = 0;
+#if defined(_WIN64)
+    /* Both the Windows stub and this project's Wine PE stub load EAX here. */
+    if (entry[0] != 0x4c || entry[1] != 0x8b || entry[2] != 0xd1 || entry[3] != 0xb8)
+        common_failure_fatal("runtime_failure operation=syscall_number target=0x%llx", (unsigned long long)target);
+    memcpy(&number, entry + 4, 4);
+#else
+    /* PE x86 uses MOV EAX, imm32. Wine's PIC template obtains the dispatcher
+     * with CALL/POP before the same MOV; its bytes come from wine/asm.h. */
+    if (entry[0] == 0xb8) memcpy(&number, entry + 1, 4);
+    else if (g_platform_wine && entry[0] == 0xe8 && entry[5] == 0x58
+        && entry[6] == 0x8b && entry[7] == 0x90 && entry[12] == 0xb8)
+        memcpy(&number, entry + 13, 4);
+    else common_failure_fatal("runtime_failure operation=syscall_number target=0x%llx", (unsigned long long)target);
+#endif
+    return number;
+}
 
 static void put(text_t * o, const char * s, uint64_t n)
 {
@@ -385,7 +406,7 @@ static void format_value(text_t * text, value_place_t place,
     }
 }
 
-uint8_t * call_capture_arguments(const runtime_cpu_state_t * cpu, gaddr_t stack,
+static uint8_t * call_capture_arguments(const runtime_cpu_state_t * cpu, gaddr_t stack,
     bool syscall, const api_signature_t * signature)
 {
     uint64_t size = 0;
@@ -427,24 +448,7 @@ static void format_argument(text_t * line, const uint8_t * arguments,
     format_value(line, (value_place_t){VALUE_PLACE_FRAME, arguments ? arguments + offset : NULL, 0}, type, 0);
 }
 
-static void log_result(text_t * line, const runtime_cpu_state_t * returned,
-    const api_signature_t * signature, gaddr_t result_address)
-{
-    const api_value_spec_t * result = &signature->ret;
-    if (!result->type) return;
-    put(line, " 返回=", sizeof(" 返回=") - 1);
-    if (result->location->mode == API_ABI_INDIRECT) {
-        format_value(line, (value_place_t){VALUE_PLACE_GUEST, NULL, result_address}, result->type, 0);
-    } else {
-        uint8_t * bytes = common_alloc(result->type->size);
-        abi_source_t source = {returned, 0, false};
-        value_fetch(&source, result->location, result->type->size, bytes);
-        format_value(line, (value_place_t){VALUE_PLACE_FRAME, bytes, 0}, result->type, 0);
-        common_free(bytes);
-    }
-}
-
-void call_log_complete(const char * name, const api_signature_t * signature,
+static void call_log_complete(const char * name, const api_signature_t * signature,
     const uint8_t * arguments, gaddr_t result_address, const runtime_cpu_state_t * returned)
 {
     if (!signature) { trace_log("%s", name); return; }
@@ -456,7 +460,19 @@ void call_log_complete(const char * name, const api_signature_t * signature,
         format_argument(&line, arguments, signature, i);
     }
     put(&line, ")", 1);
-    log_result(&line, returned, signature, result_address);
+    const api_value_spec_t * result = &signature->ret;
+    if (result->type) {
+        put(&line, " 返回=", sizeof(" 返回=") - 1);
+        if (result->location->mode == API_ABI_INDIRECT) {
+            format_value(&line, (value_place_t){VALUE_PLACE_GUEST, NULL, result_address}, result->type, 0);
+        } else {
+            uint8_t * bytes = common_alloc(result->type->size);
+            abi_source_t source = {returned, 0, false};
+            value_fetch(&source, result->location, result->type->size, bytes);
+            format_value(&line, (value_place_t){VALUE_PLACE_FRAME, bytes, 0}, result->type, 0);
+            common_free(bytes);
+        }
+    }
     trace_log("%s", line.data);
     common_free(line.data);
 }
@@ -494,21 +510,13 @@ static void record_call(call_state_t * state, const api_export_t * function,
         return_pc, result_address};
 }
 
-void call_prepare(call_state_t * state, runtime_cpu_state_t * cpu, gaddr_t target)
+void call_prepare(call_state_t * state, runtime_cpu_state_t * context,
+    const api_export_t * function, gaddr_t stack, bool syscall, gaddr_t return_pc)
 {
-    const api_export_t * function = api_match(target);
-    cpu->pc = target;
     if (!function) return;
-    uintptr_t return_pc = 0;
-    memcpy(&return_pc, (const void *)(uintptr_t)cpu->gpr[4], sizeof(return_pc));
-#if defined(_WIN64)
-    gaddr_t stack = cpu->gpr[4] + 0x28;
-#else
-    gaddr_t stack = cpu->gpr[4] + 4;
-#endif
-    abi_source_t source = {cpu, stack, false};
+    abi_source_t source = {context, stack, syscall};
     record_call(state, function, &source, return_pc);
-    if (function->hook) cpu->pc = function->hook;
+    if (function->hook) context->pc = function->hook;
 }
 
 void call_return(call_state_t * state, const runtime_cpu_state_t * returned)

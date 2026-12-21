@@ -8,7 +8,7 @@ execute 是公开执行入口与宿主续行的权威处。`uc_emu_start` 经原
 
 Windows 异常投递、NX 及未处理通知遵守[异常处理范围](exception.md#异常处理范围)：WoW64 只处理 x86 异常，不处理跨位数异常；原生 x64 后端处理 AMD64 异常。普通现场交接保持本构建位数，以下异常与 NX 流程均受此约束。
 
-相关实现文档：[context](context.md)、[thread](thread.md)、[exception](exception.md)、[系统调用](api/syscall.md#系统调用门与服务号索引)、[cache](memory/cache.md)。
+相关实现文档：[context](context.md)、[thread](thread.md)、[exception](exception.md)、[系统调用](api.md#系统调用门与服务号索引)、[cache](memory/cache.md)。
 
 ## 类型与接口
 
@@ -148,7 +148,11 @@ CPU 传输类型 `runtime_cpu_segment_t`、`runtime_cpu_state_t` 归 `context.h`
 | 同一端内部 | 初始化、日志、访存及 handler 普通调用 | 函数按本构建 ABI 使用统一内部数据，真实调用帧承担寄存器、栈及返回责任 |
 | 当前线程跨 HOST/GUEST | 来源环境保存、目标环境安装、现场恢复 | 经 `context_transfer` 安装目标模式、PC/SP、独立栈和线程环境，到达续行后按实际目标 ABI 继续普通调用 |
 
-HOST/GUEST 使用本构建的同一 ABI、各自独立的栈和环境。context_transfer 安装目标现场及环境，到达真实续行即完成切换，其后的函数调用和返回沿该端真实调用帧执行。API 与系统门均按本构建 ABI 选择 handler、签名及日志，不保留未监控的另一位数执行通道。
+HOST/GUEST 使用本构建的同一 ABI、各自独立的栈和环境。context_transfer 安装目标现场及环境，到达真实续行即完成切换，其后的函数调用和返回沿该端真实调用帧执行。syscall 是实际 ABI 不同的特殊函数调用，与普通 API 共用 call 的调用准备、handler、日志记录及 `call_return`。地址或服务号查询只确定监控和干预，不决定执行许可。已绑定的 handler 继续完成既定干预，签名为空只影响观察格式化；无 handler 或监控索引未命中时，以原地址或原服务号、原寄存器与 SP 及原参数区交 Windows 执行，不要求未覆盖服务具备 C 原型。两种构建不保留另一位数执行通道。
+
+普通函数入口先调用 `api_match(cpu.pc)`；已识别项从原 SP 读取本机字宽的真实返回地址，并以 x64 的 `SP + 0x28` 或 x86 的 `SP + 4` 作为日志栈实参锚点，连同函数项交给共同 `call_prepare`。这些值只用于观察，不改写真实调用帧；未识别项不读取日志参数。恢复 HOST 并导入实际现场后只调用同一个 `call_return`，实例关闭和线程退出均只释放该统一记录栈。
+
+系统调用分支以完整 EAX 调用 `api_match_syscall`，按实际指令把原参数区锚点交给同一 `call_prepare`：SYSCALL 为原 RSP + 0x28，SYSENTER 为原 EDX + 8，INT 2E 为原 EDX；日志返回边界使用本次退出事实 `win_exit.syscall.next_pc`。CPU 的 PC 保持原指令，查询未命中或无 handler 时不改原服务号、寄存器、SP 和参数区，直接交同一 context 切换。已绑定 handler 自行处理其实际 ABI，call 只选择入口与记录日志。原址页权限及 NX 接管归 memory/context 原有职责，本分支不改变权限或建立另一执行层。
 
 execute 一侧的边界：[执行入口与宿主续行](#执行入口与宿主续行)定义谁可以进入执行、宿主续行由哪个真实调用帧捕获；[公开执行与返回](#公开执行与返回)定义正常返回、异常与停止条件的结果通道；[停止与继续](#停止与继续)定义停止后保留的现场及再次执行入口；[实例状态](#实例状态)与[实例关闭](#实例关闭)定义 Uc 自有资源的期限。现场采集、系统布局转换、续行槽存储、线程环境字段与 NX 归 context。
 
@@ -257,7 +261,9 @@ loader 启动帧正常完成时设置原 UC 的 `emulation_done` 并恢复当前
 ```c
 /* runtime.h 定义内层退出输入；生产者写入后请求退出，runtime_execute 完全退出内层后消费并把 kind 置 NONE。
  * NONE 表示无退出输入：原 UC 的停止、完成及重入原因由原 UC 返回码表达，不在此结构。
- * SYSCALL 只记 gate；下一条指令与 SP 取自 Uc CPU 与 context。
+ * SYSCALL 交付指令种类及原指令续行；Uc CPU 的 PC 保留在尚未原生执行的原指令，SP 仍取自 CPU。
+ * next_pc 是原指令真实续行：统一调用日志用于观察，已绑定 handler 在自身实际 ABI 帧中消费。
+ * 它不驱动原指令执行，不另建公共返回匹配队列；清 kind 不清该次联合体，handler 首次消费后保存在自身帧。
  * 非受管取指不写 win_exit，原生续行目标端按 SP 所属栈决定（见 [context](../L2-runtime/context.md#切换完成边界)）。 */
 typedef enum runtime_exit_kind {
     RUNTIME_EXIT_NONE,
@@ -269,7 +275,10 @@ typedef enum runtime_exit_kind {
 typedef struct runtime_exit_input {
     runtime_exit_kind_t kind;
     union {
-        runtime_syscall_gate_t gate;          /* SYSCALL 有效 */
+        struct {
+            runtime_syscall_gate_t gate;
+            gaddr_t next_pc;                 /* 原指令真实续行；日志观察及已绑定 handler 的自身 ABI 续行消费，CPU 保持原指令 PC。 */
+        } syscall;                          /* SYSCALL 有效 */
         runtime_exception_facts_t cpu_fault;  /* CPU_FAULT 有效 */
         EXCEPTION_RECORD64 memory_fault;      /* MEMORY_FAULT 或 UNHANDLED 有效；后者为系统已交付的记录值。 */
     };
@@ -305,7 +314,7 @@ runtime_exit_input_t win_exit;
 flowchart TD
     CLOSE["runtime_close：所属线程 HOST"] --> CACHE["runtime_cache_detach<br/>先摘除缓存登记，撤销事件引用"]
     CACHE --> INDEX["runtime_thread_unregister<br/>再清空唯一 Uc 槽，保留配对记录与身份句柄"]
-    INDEX --> CALLS["释放 call 名称副本及 call / syscall 自有实参存储<br/>释放 pending 数组，清零 TLS 内联日志状态"]
+    INDEX --> CALLS["释放统一 call_pending 记录的名称副本及自有实参存储<br/>释放 pending 数组，清零 TLS 内联日志状态"]
     CALLS --> MEMORY["memory_script_close(uc)<br/>按 Uc 身份释放自有 reservation"]
     MEMORY --> OWN["runtime 释放该 Uc 实际取得的栈等资源<br/>清除唯一 Uc 引用及登记"]
     OWN --> THREAD["线程日志、配对环境、静态 TLS 视图<br/>继续按各自线程期限存活"]
@@ -325,14 +334,16 @@ flowchart TD
     VM -->|真实 Windows 页面访问| ACCESS["GUEST 完成本次实际读写；正常完成后交回内层调用点"]
     ACCESS -->|Windows 最终未处理| UNHANDLED
     VM --> REASON{"实际退出原因"}
-    REASON -->|原生目标 / 系统门| INPUT["HOST：按本次 ABI 准备目标 CONTEXT<br/>调用准备、系统门参数适配、日志均为本端普通函数"]
+    REASON -->|原生目标 / 系统调用| INPUT["HOST：准备原 GUEST 现场或实际 handler 调用点<br/>必要 ABI 适配仅用于已有 handler，日志只观察"]
     REASON -->|hook 未消费的仿真故障| FAULT["HOST：转换实际故障事实<br/>准备 Windows 记录与 GUEST 投递现场"]
     INPUT --> CAPTURE["准备完成后捕获 HOST 到唯一槽"]
     FAULT --> CAPTURE
     CAPTURE --> SWITCH["context_transfer：HOST → GUEST<br/>安装目标执行模式、现场及独立环境"]
-    SWITCH --> GUEST["GUEST：真实目标函数 / 系统门 / 异常投递<br/>沿本端真实调用帧执行"]
-    GUEST -->|执行受管代码，含 callback / 返回样本| BACK["受管 NX 保存 Windows 已捕获的必要现场<br/>context_transfer 直接恢复原 HOST 续行及环境"]
-    BACK --> IMPORT["HOST：导入同一 Uc<br/>仅匹配真实返回时由 call_return / syscall_return 消费日志"]
+    SWITCH --> GUEST["GUEST：真实目标函数 / 原系统调用 / 异常投递<br/>Windows 维护调用、返回及异常流程"]
+    GUEST -->|系统实际返回| NEXT["GUEST：从实际调用点的下一条指令继续"]
+    NEXT -->|进入受管代码| BACK
+    GUEST -->|Windows callback 进入受管代码| BACK["受管 NX 保存 Windows 已捕获的必要现场<br/>context_transfer 直接恢复原 HOST 续行及环境"]
+    BACK --> IMPORT["HOST：导入同一 Uc<br/>仅匹配真实返回时由 call_return 消费统一调用日志"]
     IMPORT -->|继续执行| VM
     GUEST -->|正常返回调用方| CALLER["GUEST 实际调用方取得必要来源现场<br/>同一次 GUEST → HOST 切换"]
     GUEST -->|系统到达未处理异常回调| UNHANDLED["runtime_unhandled_exception<br/>借用系统记录与故障现场<br/>同一次 GUEST → HOST 切换"]
@@ -345,7 +356,7 @@ flowchart TD
 
 系统未处理回调将本次记录按值写入 win_exit.memory_fault，kind 置 UNHANDLED，并在既有 context_nx_* 槽保存故障 CPU 的有效组。同一次切换恢复 HOST 后，execute 消费记录及 CPU，写线程通知日志并设置 UC_ERR_EXCEPTION；不再投递、不保存系统指针、不结束在途 GUEST 帧。
 
-CPU、访存与系统门事件分别按所属契约生产事实；循环只消费实际结果，不把不同业务建立为不同切换协议。正常返回与系统异常处理后的结果消费见[公开执行与返回](#公开执行与返回)。
+CPU、访存与系统调用事件分别按所属契约生产事实；循环只消费实际结果，不把不同业务建立为不同切换协议。系统调用的原生执行与返回沿 Windows 流程，后端不保存按 SP 匹配的执行返回队列、不设置专用出口，也不把日志记录作为执行、栈恢复或续行选择的依据。正常返回与系统异常处理后的结果消费见[公开执行与返回](#公开执行与返回)。
 
 ### 真实 callback 与域内函数调用
 

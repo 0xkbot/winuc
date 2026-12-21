@@ -145,12 +145,6 @@ __declspec(noreturn) void context_first_landing(void);
 bool context_veh_register(void);
 NTSTATUS context_trap_raise(gaddr_t raise, EXCEPTION_RECORD * record, CONTEXT * context);
 extern const uint8_t context_trap_raise_resume[];
-#if defined(_WIN64)
-extern const uint8_t context_syscall_gate_syscall[], context_syscall_exit_tail_x64[];
-#else
-extern const uint8_t context_syscall_gate_sysenter[], context_syscall_gate_int2e[];
-extern const uint8_t context_syscall_exit_tail_x86[];
-#endif
 /* These fixed native call sites construct their real ABI frames after GUEST
  * installation; the argument image belongs to the still-live HOST caller. */
 __declspec(noreturn) void __fastcall context_exception_call(const uintptr_t * arguments, uintptr_t origin_pc);

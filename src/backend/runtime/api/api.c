@@ -1,4 +1,4 @@
-#include "api_int.h"
+#include "api.h"
 #include "../handler/wbem/wbem.h"
 #include "../handler/dxgi.h"
 #include <psapi.h>

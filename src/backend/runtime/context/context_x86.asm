@@ -1,11 +1,8 @@
 .686p
 .xmm
 .model flat
-EXTERN __tls_index:DWORD
-EXTERN _common_host_tls_slot:BYTE
 EXTERN _context_host_offset:DWORD
 EXTERN _context_record_offset:DWORD
-EXTERN _context_syscall_gates_offset:DWORD
 EXTERN _common_thread_tls:PROC
 EXTERN _context_transfer:PROC
 EXTERN _context_first_landing:PROC
@@ -98,38 +95,6 @@ _context_trap_raise ENDP
 _context_trap_raise_resume PROC
     ret
 _context_trap_raise_resume ENDP
-
-PUBLIC _context_syscall_gate_sysenter, _context_syscall_gate_int2e, _context_syscall_exit_tail_x86
-_context_syscall_gate_sysenter PROC
-    mov edx, esp
-    sysenter
-    jmp _context_syscall_exit_tail_x86
-_context_syscall_gate_sysenter ENDP
-_context_syscall_gate_int2e PROC
-    int 2eh
-_context_syscall_exit_tail_x86:
-next_gate:
-    mov ecx, [__tls_index]
-    mov edx, fs:[2ch]
-    mov edx, [edx+ecx*4]
-IFDEF WINUC_LLVM_ML
-    mov ecx, OFFSET _common_host_tls_slot@SECREL32
-ELSE
-    mov ecx, SECTIONREL _common_host_tls_slot
-ENDIF
-    mov edx, [edx+ecx]
-    mov ecx, [_context_syscall_gates_offset]
-    add edx, ecx
-    sub DWORD PTR [edx+8], 1
-    sbb DWORD PTR [edx+12], 0
-    mov ecx, [edx+8]
-    shl ecx, 4
-    mov edx, [edx]
-    cmp DWORD PTR [edx+ecx], esp
-    jne next_gate
-    mov edx, [edx+ecx+8]
-    jmp edx
-_context_syscall_gate_int2e ENDP
 
 EXTERN _runtime_exception_raise:PROC
 PUBLIC @context_exception_call@8

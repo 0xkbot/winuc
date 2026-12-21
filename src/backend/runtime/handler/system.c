@@ -1,3 +1,5 @@
+#include "qemu/osdep.h"
+#include "uc_priv.h"
 #include "../runtime_int.h"
 #include "backend/runtime/handler/hardware/hardware.h"
 #include "sigdb_exports.h"
@@ -291,13 +293,14 @@ static NTSTATUS WINAPI hook_ntdll_nt_query_system_information_ex(SYSTEM_INFORMAT
     return topo_nt(true, relation, info, length, returned);
 }
 
-SYSCALL_HANDLER(system_syscall_nt_query_system_information)
-{ return hook_ntdll_nt_query_system_information(SYSCALL_ARG(SYSTEM_INFORMATION_CLASS,0), SYSCALL_ARG(PVOID,1), SYSCALL_ARG(ULONG,2), SYSCALL_ARG(PULONG,3)); }
-SYSCALL_HANDLER(system_syscall_nt_query_system_information_ex)
-{ return hook_ntdll_nt_query_system_information_ex(SYSCALL_ARG(SYSTEM_INFORMATION_CLASS,0), SYSCALL_ARG(PVOID,1), SYSCALL_ARG(ULONG,2), SYSCALL_ARG(PVOID,3), SYSCALL_ARG(ULONG,4), SYSCALL_ARG(PULONG,5)); }
+HANDLER_INSTRUCTION_ENTRY(system_nt_query_system_information_instruction,
+    hook_ntdll_nt_query_system_information, (SYSTEM_INFORMATION_CLASS info_class, PVOID info, ULONG length, PULONG returned), 4, 0)
+HANDLER_INSTRUCTION_ENTRY(system_nt_query_system_information_ex_instruction,
+    hook_ntdll_nt_query_system_information_ex, (SYSTEM_INFORMATION_CLASS info_class, PVOID input, ULONG input_length, PVOID info, ULONG length, PULONG returned), 6, 2)
+
 static api_export_define_t ntdll_syscalls[] = {
-API_SYSCALL(NtQuerySystemInformation, system_syscall_nt_query_system_information),
-API_SYSCALL(NtQuerySystemInformationEx, system_syscall_nt_query_system_information_ex) };
+API_SYSCALL(NtQuerySystemInformation, system_nt_query_system_information_instruction),
+API_SYSCALL(NtQuerySystemInformationEx, system_nt_query_system_information_ex_instruction) };
 API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);
 
 static api_export_define_t kernel32_exports[12] = {

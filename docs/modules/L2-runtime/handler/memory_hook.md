@@ -8,9 +8,9 @@
 
 登记与入口：`memory_hook.c` 直接持有本页完整同原型入口和所属 DLL 的静态 handler 表，在原线程、GUEST 环境和样本栈中完成原 Windows 调用、NX 干预、结果消费与日志；期间不持项目锁，也不在 VEH 中运行。原函数从所属静态 handler 定义项的 `function->target` 按真实原型取得，不经另一层同名 API 策略转发。本文件以 `API_EXPORT` 宏按所属 DLL 静态登记实际 ABI 对应的 handler 与生成签名（见[实际同原型 API 入口](#实际同原型-api-入口)）；DLL 装载由 `api_register_module` 遍历原生模块并建立导出函数项，按 DLL 名和导出函数名匹配静态表并回填定义项的 `function` 指针，卸载时清除。共享布局在两种 ABI 下相同；导出函数项不保存 `binding_address` / `target_address` 转发描述，原请求、旧保护和结果只在真实调用栈有效，不建立 prepare / committed 回传或通用收尾协议。
 
-具体导出与 handler 的对应关系见[导出名称记录](#导出名称记录)。导出入口为跳转桩时，仍以该入口地址绑定。Zw* 与 Nt* 为 ntdll 同址别名，经 [api_match](../api/api.md#注册与填表) 命中同一导出函数项；[syscall handler](../api/syscall.md#syscall-handler-入口与参数宏)按固定服务号槽位进入，读取参数后普通调用同一 handler；不以函数地址匹配服务号。
+具体导出与 handler 的对应关系见[导出名称记录](#导出名称记录)。导出入口为跳转桩时，仍以该入口地址绑定。Zw* 与 Nt* 为 ntdll 同址别名，经 [api_match](../api.md#注册与填表) 命中同一导出函数项；[syscall 监控](../api.md#同原型-hook-完成一次调用)按实际服务号查询，必要参数适配归实际 ABI 调用点，并进入同一 handler；不以函数地址匹配服务号。
 
-memory_hook.c 只按承载 ABI 编译业务策略：WoW64 为 x86，原生 x64 后端为 AMD64。受监控入口按实际原型解释参数、输出和 SIZE_T，内部地址与范围保持 gaddr_t / uint64_t。syscall 入口从原门参数取值后普通调用同一 handler，不另设策略层。同一受监控 API 的分配、NX、输出、日志及归档仍由一个完整 handler 完成。
+memory_hook.c 只按承载 ABI 编译业务策略：WoW64 为 x86，原生 x64 后端为 AMD64。受监控入口按实际原型解释参数、输出和 SIZE_T，内部地址与范围保持 gaddr_t / uint64_t。syscall 在实际 ABI 调用点消费原参数并进入同一 handler，不另设策略层或返回协议。同一受监控 API 的分配、NX、输出、日志及归档仍由一个完整 handler 完成。
 
 ### 内存职责
 
@@ -73,23 +73,54 @@ static BOOL WINAPI hook_kernel32_write_process_memory(HANDLE process, LPVOID add
     LPCVOID buffer, SIZE_T size, SIZE_T *written);
 static NTSTATUS NTAPI hook_ntdll_nt_write_virtual_memory(HANDLE process, PVOID address,
     PVOID buffer, SIZE_T size, PSIZE_T written);
-/* runtime_int.h；API_SYSCALL 静态定义按名称引用以下 syscall handler 入口，编号在实际 ntdll 登记时解析。
- * 按系统调用入口惯例进入（GUEST、无项目锁、非 VEH）；以 SYSCALL_ARG 读取本次参数并调用同一同原型 handler，完成后回到返回地址。
- * 按本构建 ABI 使用普通内部符号，不增加导出地址发布或注册函数。 */
-SYSCALL_HANDLER(memory_syscall_nt_write_virtual_memory);
-SYSCALL_HANDLER(memory_syscall_nt_allocate_virtual_memory);
-SYSCALL_HANDLER(memory_syscall_nt_allocate_virtual_memory_ex);
-SYSCALL_HANDLER(memory_syscall_nt_protect_virtual_memory);
-SYSCALL_HANDLER(memory_syscall_nt_free_virtual_memory);
-SYSCALL_HANDLER(memory_syscall_nt_flush_instruction_cache);
-SYSCALL_HANDLER(memory_syscall_nt_query_virtual_memory);
-SYSCALL_HANDLER(memory_syscall_nt_map_view_of_section);
-SYSCALL_HANDLER(memory_syscall_nt_map_view_of_section_ex);
-SYSCALL_HANDLER(memory_syscall_nt_unmap_view_of_section);
-SYSCALL_HANDLER(memory_syscall_nt_unmap_view_of_section_ex);
 ```
 
-本页普通入口由 `memory_hook.c` 以 `API_EXPORT` / `API_EXPORT_MODULE` 登记，syscall 参数入口以 `API_SYSCALL` / `API_SYSCALL_MODULE` 登记；两类定义复用原有布局和同 ABI 签名，`function` 分别指向本模式函数项。实际服务号在 ntdll 登记时解析，原函数地址继续从普通定义取得。完整结构和时序见 [api](../api/api.md#函数项与静态登记接口)及[静态登记宏](api_exports.md#静态登记宏)。
+### 系统调用的本地 ABI 入口
+
+下列入口由[编译期入口模板](api_exports.md#handler-指令-abi-入口模板)展开，只由本次原指令的 GUEST 现场进入，不供普通 C 调用；形参类型与其实际调用的同原型主体一致。原参数从实际指令 ABI 读取，登记引用该入口，业务仍由上列唯一 handler 完成。共同帧与展开契约见[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。
+
+```c
+static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_allocate_virtual_memory_instruction(HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect);
+static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_allocate_virtual_memory_ex_instruction(HANDLE process, PVOID *address, PSIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
+static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_protect_virtual_memory_instruction(HANDLE process, PVOID *address, PSIZE_T size, ULONG protect, PULONG previous);
+static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_free_virtual_memory_instruction(HANDLE process, PVOID *address, PSIZE_T size, ULONG type);
+static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_flush_instruction_cache_instruction(HANDLE process, PVOID address, SIZE_T size);
+static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_query_virtual_memory_instruction(HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length, PSIZE_T returned);
+static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_map_view_of_section_instruction(HANDLE section, HANDLE process, PVOID *address, ULONG_PTR zero_bits, SIZE_T commit_size, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG inherit, ULONG type, ULONG protect);
+static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_map_view_of_section_ex_instruction(HANDLE section, HANDLE process, PVOID *address, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
+static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_unmap_view_of_section_instruction(HANDLE process, PVOID address);
+static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_unmap_view_of_section_ex_instruction(HANDLE process, PVOID address, ULONG flags);
+static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_write_virtual_memory_instruction(HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written);
+```
+
+本文件的实际模板登记明确给出主体、形参及两个 ABI 的固定机器槽布局：
+
+```c
+HANDLER_INSTRUCTION_ENTRY(memory_nt_allocate_virtual_memory_instruction,
+    hook_ntdll_nt_allocate_virtual_memory, (HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect), 6, 2)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_allocate_virtual_memory_ex_instruction,
+    hook_ntdll_nt_allocate_virtual_memory_ex, (HANDLE process, PVOID *address, PSIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count), 7, 3)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_protect_virtual_memory_instruction,
+    hook_ntdll_nt_protect_virtual_memory, (HANDLE process, PVOID *address, PSIZE_T size, ULONG protect, PULONG previous), 5, 1)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_free_virtual_memory_instruction,
+    hook_ntdll_nt_free_virtual_memory, (HANDLE process, PVOID *address, PSIZE_T size, ULONG type), 4, 0)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_flush_instruction_cache_instruction,
+    hook_ntdll_nt_flush_instruction_cache, (HANDLE process, PVOID address, SIZE_T size), 3, 0)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_query_virtual_memory_instruction,
+    hook_ntdll_nt_query_virtual_memory, (HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length, PSIZE_T returned), 6, 2)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_map_view_of_section_instruction,
+    hook_ntdll_nt_map_view_of_section, (HANDLE section, HANDLE process, PVOID *address, ULONG_PTR zero_bits, SIZE_T commit_size, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG inherit, ULONG type, ULONG protect), 10, 6)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_map_view_of_section_ex_instruction,
+    hook_ntdll_nt_map_view_of_section_ex, (HANDLE section, HANDLE process, PVOID *address, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count), 9, 5)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_unmap_view_of_section_instruction,
+    hook_ntdll_nt_unmap_view_of_section, (HANDLE process, PVOID address), 2, 0)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_unmap_view_of_section_ex_instruction,
+    hook_ntdll_nt_unmap_view_of_section_ex, (HANDLE process, PVOID address, ULONG flags), 3, 0)
+HANDLER_INSTRUCTION_ENTRY(memory_nt_write_virtual_memory_instruction,
+    hook_ntdll_nt_write_virtual_memory, (HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written), 5, 1)
+```
+
+上述普通入口与同名 NT 服务监控由 `memory_hook.c` 登记；共同规则见[静态登记宏](api_exports.md#静态登记宏)及[handler 调用链](handler.md#功能链路图)。
 
 ### 导出名称记录
 
@@ -243,7 +274,7 @@ flowchart LR
 
 登记 region 时，HOOK 在本次调用中直接调用 [region_allocate](../memory/region.md#写参数与登记接口)`(实际范围, type, memory_has_x(protect))`；该接口按分配类型处理：含 `MEM_RESERVE` 的新保留范围直接登记，仅提交路径先对完整实际范围更新既有块的当前 X（保留 `allocation_x` 和 `host_x`），再遍历跳过既有块、仅对尚未登记的缺口登记。原调用失败时，将原返回值交给样本，不提交变更。登记范围与保护/去 X 的分步规则归 [memory 受管范围与发布](../memory/region.md)。
 
-分配撤 X 时，在本次提交后经 `trace_log`（格式见[干预行为日志的输出约定](../api/call.md#干预行为日志的输出约定)）打印原请求保护与撤 X 后的实际保护，例如 `VirtualAlloc 保护改写：请求=0x40，实际=0x4`；返回值由真实返回后的统一 API 日志记录。
+分配撤 X 时，在本次提交后经 `trace_log`（格式见[干预行为日志的输出约定](../api.md#干预行为日志的输出约定)）打印原请求保护与撤 X 后的实际保护，例如 `VirtualAlloc 保护改写：请求=0x40，实际=0x4`；返回值由真实返回后的统一 API 日志记录。
 
 ### 释放
 
@@ -293,7 +324,7 @@ Win32 原调用返回非 NULL，或 Nt 原调用满足 `NT_SUCCESS`（含 `STATU
 
 旧保护输出取 Windows 回报的首页旧保护。首页属于 region 内非 `host_x` 块时，HOOK 将其修正为 `memory_guest_protection(旧保护, 调用前 current_x)`；否则保持原样。第一次调用失败时，HOOK 将原返回值交给样本，不提交变更，也不修正输出。
 
-撤 X 或修正旧保护时，在本次提交后经 `trace_log`（格式见[干预行为日志的输出约定](../api/call.md#干预行为日志的输出约定)）打印本次请求保护、最终宿主保护与样本可见旧保护，例如 `VirtualProtect 保护改写：请求=0x40，实际=0x04，可见旧保护=0x20`；返回值由真实返回后的统一 API 日志记录。本次调用既未撤 X、也未修正旧保护输出时，不打印干预行，结果仍由统一 API 日志记录。
+撤 X 或修正旧保护时，在本次提交后经 `trace_log`（格式见[干预行为日志的输出约定](../api.md#干预行为日志的输出约定)）打印本次请求保护、最终宿主保护与样本可见旧保护，例如 `VirtualProtect 保护改写：请求=0x40，实际=0x04，可见旧保护=0x20`；返回值由真实返回后的统一 API 日志记录。本次调用既未撤 X、也未修正旧保护输出时，不打印干预行，结果仍由统一 API 日志记录。
 
 `memory_track_code` 的 bool 结果只表示本次真实撤 X，Protect 完成处理把各段是否真实撤 X 合并为 `removed`，据此决定是否打印干预行。仅登记 `MEM_IMAGE` 并保留宿主 X 时，不按撤 X 打印保护改写；旧保护确有修正时仍沿原规则报告。
 

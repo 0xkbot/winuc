@@ -1,3 +1,5 @@
+#include "qemu/osdep.h"
+#include "uc_priv.h"
 #include "../runtime_int.h"
 #include "backend/runtime/handler/hardware/hardware.h"
 #include "sigdb_exports.h"
@@ -110,9 +112,10 @@ static NTSTATUS WINAPI hook_ntdll_nt_device_io_control_file(HANDLE file, HANDLE 
     return result;
 }
 
-SYSCALL_HANDLER(device_syscall_nt_device_io_control_file)
-{ return hook_ntdll_nt_device_io_control_file(SYSCALL_ARG(HANDLE,0),SYSCALL_ARG(HANDLE,1),SYSCALL_ARG(PIO_APC_ROUTINE,2),SYSCALL_ARG(PVOID,3),SYSCALL_ARG(PIO_STATUS_BLOCK,4),SYSCALL_ARG(ULONG,5),SYSCALL_ARG(PVOID,6),SYSCALL_ARG(ULONG,7),SYSCALL_ARG(PVOID,8),SYSCALL_ARG(ULONG,9)); }
-static api_export_define_t ntdll_syscalls[] = { API_SYSCALL(NtDeviceIoControlFile, device_syscall_nt_device_io_control_file) };
+HANDLER_INSTRUCTION_ENTRY(device_nt_device_io_control_file_instruction,
+    hook_ntdll_nt_device_io_control_file, (HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, PVOID context, PIO_STATUS_BLOCK status, ULONG control, PVOID input, ULONG input_length, PVOID output, ULONG output_length), 10, 6)
+
+static api_export_define_t ntdll_syscalls[] = { API_SYSCALL(NtDeviceIoControlFile, device_nt_device_io_control_file_instruction) };
 API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);
 
 static api_export_define_t setupapi_exports[5] = {

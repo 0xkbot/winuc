@@ -1,3 +1,5 @@
+#include "qemu/osdep.h"
+#include "uc_priv.h"
 #include "../runtime_int.h"
 #include "backend/runtime/handler/hardware/hardware.h"
 #include "sigdb_exports.h"
@@ -290,9 +292,10 @@ static NTSTATUS WINAPI hook_ntdll_nt_query_value_key(HANDLE key, PUNICODE_STRING
     return length < required ? (NTSTATUS)0x80000005 : 0;
 }
 
-SYSCALL_HANDLER(registry_syscall_nt_query_value_key)
-{ return hook_ntdll_nt_query_value_key(SYSCALL_ARG(HANDLE,0),SYSCALL_ARG(PUNICODE_STRING,1),SYSCALL_ARG(ULONG,2),SYSCALL_ARG(PVOID,3),SYSCALL_ARG(ULONG,4),SYSCALL_ARG(PULONG,5)); }
-static api_export_define_t ntdll_syscalls[] = { API_SYSCALL(NtQueryValueKey, registry_syscall_nt_query_value_key) };
+HANDLER_INSTRUCTION_ENTRY(registry_nt_query_value_key_instruction,
+    hook_ntdll_nt_query_value_key, (HANDLE key, PUNICODE_STRING name, ULONG info_class, PVOID output, ULONG length, PULONG returned), 6, 2)
+
+static api_export_define_t ntdll_syscalls[] = { API_SYSCALL(NtQueryValueKey, registry_nt_query_value_key_instruction) };
 API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);
 
 static api_export_define_t advapi32_exports[6] = {

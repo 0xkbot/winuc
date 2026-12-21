@@ -2,7 +2,7 @@
 
 memory 统一定义真实分配和 reservation 归属、NX 与影子执行权限、UC 内存接口、实际访存及原子操作，以及变更后的 TB/TLB 同步。Windows 操作、region 元数据和缓存事件分别保留其实际所有者；它们是同一内存执行链的协作职责，不按读写、发布或查询步骤拆成独立文档层。
 
-公开内存、region 和缓存变更接口归 `memory.h`；缓存登记布局及 HOST 消费、GUEST 辅助调用归 `memory_int.h`。region 的发布与读取在 region.c 中共同维护，表根、读者计数、回收链和锁不向模块外暴露。
+内存、region、缓存变更与登记布局、HOST 消费及 GUEST 辅助调用统一声明在 `memory.h`。region 的发布与读取在 region.c 中共同维护，表根、读者计数、回收链和锁不向模块外暴露。
 
 ## 用途
 

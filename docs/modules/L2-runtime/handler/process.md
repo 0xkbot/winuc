@@ -58,14 +58,24 @@ static BOOL WINAPI hook_kernel32_get_process_affinity_mask(HANDLE process, PDWOR
                                        PDWORD_PTR system_mask);
 static BOOL WINAPI hook_kernelbase_get_process_affinity_mask(HANDLE process, PDWORD_PTR process_mask,
                                        PDWORD_PTR system_mask);
-/* 下列 SYSCALL_HANDLER 宏在所属实现文件定义门参数入口，宏自身包含 NTSTATUS；
- * API_SYSCALL 静态定义按名称引用这些入口，编号在实际 ntdll 登记时解析。
- * 按系统调用入口惯例进入（GUEST、无项目锁、非 VEH）；以 SYSCALL_ARG 读取本次参数并调用同一同原型 handler，完成后回到返回地址。
- * 按本构建 ABI 使用普通内部符号，不增加导出地址发布或注册函数。 */
-SYSCALL_HANDLER(process_syscall_nt_query_information_process);
 ```
 
-本页普通入口由 `process.c` 以 `API_EXPORT` / `API_EXPORT_MODULE` 登记，syscall 参数入口以 `API_SYSCALL` / `API_SYSCALL_MODULE` 登记；两类定义复用原有布局和同 ABI 签名，`function` 分别指向本模式函数项。实际服务号在 ntdll 登记时解析，原函数地址继续从普通定义取得。完整结构和时序见 [api](../api/api.md#函数项与静态登记接口)及[静态登记宏](api_exports.md#静态登记宏)。
+### 系统调用的本地 ABI 入口
+
+下列入口由[编译期入口模板](api_exports.md#handler-指令-abi-入口模板)展开，只由本次原指令的 GUEST 现场进入，不供普通 C 调用；形参类型与其实际调用的同原型主体一致。原参数从实际指令 ABI 读取，登记引用该入口，业务仍由上列唯一 handler 完成。共同帧与展开契约见[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。
+
+```c
+static __attribute__((used, naked)) NTSTATUS NTAPI process_nt_query_information_process_instruction(HANDLE process, PROCESSINFOCLASS info_class, PVOID info, ULONG length, PULONG returned);
+```
+
+本文件的实际模板登记明确给出主体、形参及两个 ABI 的固定机器槽布局：
+
+```c
+HANDLER_INSTRUCTION_ENTRY(process_nt_query_information_process_instruction,
+    hook_ntdll_nt_query_information_process, (HANDLE process, PROCESSINFOCLASS info_class, PVOID info, ULONG length, PULONG returned), 5, 1)
+```
+
+上述普通入口与同名 NT 服务监控由 `process.c` 登记；共同规则见[静态登记宏](api_exports.md#静态登记宏)及[handler 调用链](handler.md#功能链路图)。
 
 ### 进程初始化声明
 
@@ -164,7 +174,7 @@ ProcessDebugPort输出零，ProcessDebugFlags输出非调试值1；ProcessDebugO
 
 ### 子进程
 
-样本创建子进程的入口（CreateProcess 系列、ShellExecute(Ex)、WinExec、CRT system / _spawn / _exec 等）不注册 HOOK，交 Windows 原样执行；子进程真实运行、不受仿真，其句柄与生命周期归 Windows。调用参数与结果按 [trace](../api/call.md#返回时统一打印) 记录。
+样本创建子进程的入口（CreateProcess 系列、ShellExecute(Ex)、WinExec、CRT system / _spawn / _exec 等）不注册 HOOK，交 Windows 原样执行；子进程真实运行、不受仿真，其句柄与生命周期归 Windows。调用参数与结果按 [trace](../api.md#返回时统一打印) 记录。
 
 ### 执行策略边界
 
@@ -172,7 +182,7 @@ SetProcessDEPPolicy、SetProcessMitigationPolicy 和 NtSetInformationProcess 的
 
 ### 进程的原生 x64 后端入口
 
-原生 x64 后端的 NtQueryInformationProcess 使用真实 AMD64 原型和输出槽，关联该构建的 x64 handler。process_init 对 PEB32 / PEB64 的内部字段访问使用本处原生指针，并按实际外部结构布局读取或写入，不为访问 PEB64 将初始化函数包装成一次跨位数调用。查询入口与系统门入口使用本页唯一完整 hook 主体，系统门仅适配参数。
+原生 x64 后端的 NtQueryInformationProcess 使用真实 AMD64 原型和输出槽，关联该构建的 x64 handler。process_init 对 PEB32 / PEB64 的内部字段访问使用本处原生指针，并按实际外部结构布局读取或写入，不为访问 PEB64 将初始化函数包装成一次跨位数调用。查询入口与系统门入口使用本页唯一完整 hook 主体，系统调用的必要参数适配归实际 ABI 调用点。
 
 ## 状态、所有权与期限
 

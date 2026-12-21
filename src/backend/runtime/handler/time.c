@@ -1,3 +1,5 @@
+#include "qemu/osdep.h"
+#include "uc_priv.h"
 #include "../runtime_int.h"
 #include <time.h>
 #include <mmsystem.h>
@@ -425,24 +427,16 @@ static time_t __cdecl hook_kernelbase_time(time_t *out)
     return result;
 }
 
-SYSCALL_HANDLER(time_syscall_nt_delay_execution)
-{
-    return hook_ntdll_nt_delay_execution(SYSCALL_ARG(BOOLEAN, 0), SYSCALL_ARG(PLARGE_INTEGER, 1));
-}
+HANDLER_INSTRUCTION_ENTRY(time_nt_delay_execution_instruction,
+    hook_ntdll_nt_delay_execution, (BOOLEAN alertable, PLARGE_INTEGER interval), 2, 0)
+HANDLER_INSTRUCTION_ENTRY(time_nt_query_system_time_instruction,
+    hook_ntdll_nt_query_system_time, (PLARGE_INTEGER system_time), 1, 0)
+HANDLER_INSTRUCTION_ENTRY(time_nt_query_performance_counter_instruction,
+    hook_ntdll_nt_query_performance_counter, (PLARGE_INTEGER counter, PLARGE_INTEGER frequency), 2, 0)
 
-SYSCALL_HANDLER(time_syscall_nt_query_system_time)
-{
-    return hook_ntdll_nt_query_system_time(SYSCALL_ARG(PLARGE_INTEGER, 0));
-}
-
-SYSCALL_HANDLER(time_syscall_nt_query_performance_counter)
-{
-    return hook_ntdll_nt_query_performance_counter(SYSCALL_ARG(PLARGE_INTEGER, 0),
-                                                   SYSCALL_ARG(PLARGE_INTEGER, 1));
-}
 static api_export_define_t ntdll_syscalls[] = {
-    API_SYSCALL(NtDelayExecution, time_syscall_nt_delay_execution),
-    API_SYSCALL(NtQuerySystemTime, time_syscall_nt_query_system_time),
-    API_SYSCALL(NtQueryPerformanceCounter, time_syscall_nt_query_performance_counter),
+    API_SYSCALL(NtDelayExecution, time_nt_delay_execution_instruction),
+    API_SYSCALL(NtQuerySystemTime, time_nt_query_system_time_instruction),
+    API_SYSCALL(NtQueryPerformanceCounter, time_nt_query_performance_counter_instruction),
 };
 API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);

@@ -84,14 +84,33 @@ void runtime_execute(uc_engine * uc)
         EXCEPTION_RECORD native_record = {0};
         bool first = true;
         switch (kind) {
-        case RUNTIME_EXIT_NONE:
-            call_prepare(&tls->call, &cpu, cpu.pc);
+        case RUNTIME_EXIT_NONE: {
+            const api_export_t * function = api_match(cpu.pc);
+            uintptr_t return_pc = 0;
+            if (function) memcpy(&return_pc, (const void *)(uintptr_t)cpu.gpr[4], sizeof(return_pc));
+#if defined(_WIN64)
+            gaddr_t stack = cpu.gpr[4] + 0x28;
+#else
+            gaddr_t stack = cpu.gpr[4] + 4;
+#endif
+            call_prepare(&tls->call, &cpu, function, stack, false, return_pc);
             break;
+        }
         case RUNTIME_EXIT_SYSCALL: {
-            gaddr_t continuation = cpu.pc, arguments = 0;
-            const api_export_t * function = syscall_prepare(&cpu, uc->win_exit.gate, &arguments);
-            if (function && (function->hook || function->signature))
-                call_log_syscall(&tls->syscall, &cpu, function->name, function->signature, arguments, continuation);
+            const api_export_t * function = api_match_syscall((uint32_t)cpu.gpr[0]);
+            gaddr_t stack = 0;
+            switch (uc->win_exit.syscall.gate) {
+            case RUNTIME_GATE_SYSCALL:
+                stack = cpu.gpr[4] + 0x28;
+                break;
+            case RUNTIME_GATE_SYSENTER:
+                stack = cpu.gpr[2] + 8;
+                break;
+            case RUNTIME_GATE_INT2E:
+                stack = cpu.gpr[2];
+                break;
+            }
+            call_prepare(&tls->call, &cpu, function, stack, true, uc->win_exit.syscall.next_pc);
             break;
         }
         case RUNTIME_EXIT_CPU_FAULT:
@@ -159,7 +178,6 @@ void runtime_execute(uc_engine * uc)
         }
         uc_win_x86_state_get(uc, &cpu);
         call_return(&tls->call, &cpu);
-        syscall_return(&tls->syscall, &cpu);
     }
     tls->context.host_context->ContextFlags = 0;
 }
@@ -175,10 +193,6 @@ uc_err runtime_close(uc_engine * uc)
     }
     if (tls->call.pending) common_free(tls->call.pending);
     memset(&tls->call, 0, sizeof(tls->call));
-    for (uint64_t i = 0; i < tls->syscall.pending_count; ++i)
-        if (tls->syscall.pending[i].arguments) common_free(tls->syscall.pending[i].arguments);
-    if (tls->syscall.pending) common_free(tls->syscall.pending);
-    memset(&tls->syscall, 0, sizeof(tls->syscall));
     memory_script_close(uc);
     if (uc->win_stack_allocation_base) {
         RtlFreeUserStack((void *)(uintptr_t)uc->win_stack_allocation_base);
