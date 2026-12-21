@@ -2,14 +2,16 @@
 
 memory 统一定义真实分配和 reservation 归属、NX 与影子执行权限、UC 内存接口、实际访存及原子操作，以及变更后的 TB/TLB 同步。Windows 操作、region 元数据和缓存事件分别保留其实际所有者；它们是同一内存执行链的协作职责，不按读写、发布或查询步骤拆成独立文档层。
 
+公开内存、region 和缓存变更接口归 `memory.h`；缓存登记布局及 HOST 消费、GUEST 辅助调用归 `memory_int.h`。region 的发布与读取在 region.c 中共同维护，表根、读者计数、回收链和锁不向模块外暴露。
+
 ## 用途
 
-本模块位于执行主线中仿真访存与内存 API 的交接位置：样本指令的取指、读、写与原子访问在此按真实地址模型消费 Windows 页面语义和 region 影子 X；脚本经 UC 内存接口及样本经承载 ABI 受监控内存 API 取得的分配、映射与改权，在此登记归属并发布执行范围；WoW64 的 AMD64 API 沿原生流程执行，不经 handler 发布这些范围。Windows 持有页面提交、读写保护、guard 及文件/section 内容；实际 Windows API 的同原型干预归 [内存 handler](../handler/memory_hook.md)，现场安装和辅助指令归 [context](../context/context.md)。
+本模块位于执行主线中仿真访存与内存 API 的交接位置：样本指令的取指、读、写与原子访问在此按真实地址模型消费 Windows 页面语义和 region 影子 X；脚本经 UC 内存接口及样本经承载 ABI 受监控内存 API 取得的分配、映射与改权，在此登记归属并发布执行范围；WoW64 的 AMD64 API 沿原生流程执行，不经 handler 发布这些范围。Windows 持有页面提交、读写保护、guard 及文件/section 内容；实际 Windows API 的同原型干预归 [内存 handler](../handler/memory_hook.md)，现场安装和辅助指令归 [context](../context.md)。
 
 | 目标实现 | 本模块内的职责 |
 |---|---|
 | `src/backend/runtime/memory/memory.c` | 分配归属、权限完成、映像构造准备与关闭释放 |
-| `src/backend/runtime/memory/region.c`、`region_read.c` | 同一范围表的发布、借用、快照与回收 |
+| `src/backend/runtime/memory/region.c` | 同一范围表的发布、借用、快照与回收 |
 | `src/backend/runtime/memory/uc_memory.c` | 公开 UC 内存接口、页面视图和 TEB/共享页改道 |
 | `src/backend/runtime/memory/access.c` | 取指归属、访问分类与实际故障 |
 | `src/backend/runtime/memory/atomic.c` | 真实原子比较交换及 RMW hook 时序 |
@@ -20,7 +22,7 @@ memory 统一定义真实分配和 reservation 归属、NX 与影子执行权限
 | 子文档 | 源文件 | 内容 |
 |---|---|---|
 | 本页 | `memory.c` | 真实内存公共接口、脚本分配归属、映像构造准备、模块级控制流与失败边界 |
-| [region](region.md) | `region.c`、`region_read.c` | 受管范围类型、region 发布与版本、归属登记、拓扑写入与读侧借用 |
+| [region](region.md) | `region.c` | 受管范围类型、region 发布与版本、归属登记、拓扑写入与读侧借用 |
 | [uc_memory](uc_memory.md) | `uc_memory.c` | 访存总览、UC 内存入口、页面视图、TEB/共享页改道与真实地址访存模型 |
 | [access](access.md) | `access.c` | 取指归属判定、页面语义与访问结果 |
 | [atomic](atomic.md) | `atomic.c` 及 Unicorn 集成补丁 | 真实比较交换、原子 RMW 时序与集成层声明 |
@@ -31,7 +33,7 @@ memory 统一定义真实分配和 reservation 归属、NX 与影子执行权限
 ### 真实内存公共声明
 
 ```c
-/* runtime.h；本线程、无后端锁、非 VEH。系统查询与撤 X 在锁外完成，
+/* memory.h；本线程、无后端锁、非 VEH。系统查询与撤 X 在锁外完成，
  * 实际失败沿原有致命边界处理；不转移资源所有权。 */
 bool memory_track_code(gaddr_t p, uint64_t n);
 
@@ -135,6 +137,8 @@ stateDiagram-v2
 
 memory_script_allocate 为 loader 原始二进制及 Python mem_map_ptr/mmio_map 鸭子方法提供同一套 reservation、NX 与 region 归属，不另建分配列表。base 为 0 时由 Windows 选址；非零先请求首选范围，不能取得时再请求 Windows 选址，不枚举备用地址。成功后按实际基址记录 owner 并将带 X 的页发布为 guest；两次系统请求均不能取得范围时返回 UC_ERR_MAP。loader 写入文件字节后仍由该唯一记录持有资源；构造中的后续 IO 失败或实例关闭均调用 memory_script_close 释放。`uc_mem_map` 的地址和权限契约见[接管内存接口](uc_memory.md#接管内存接口)。
 
+脚本两种分配入口均按系统 allocation granularity 保留范围，只提交本次请求页；归属记录覆盖实际 reservation，后续同一 Uc 可提交其中邻页，不再创建重叠 reservation。
+
 同一保留范围只属于一个实例，后端不建立跨 owner 的子分配协议；地址冲突由真实 Windows 分配结果处理。`mem_unmap` 后，该保留范围尚未释放，外部分配不能占用，同一 owner 可以重新提交。跨保留范围的脚本请求逐段完成，逐段消费实际结果，不增加事务或回滚。新取得且提交失败的 reservation 在失败出口释放；已经完成的提交段保留。
 
 样本真实调用 `VirtualFree`／`VirtualFreeEx`／`NtFreeVirtualMemory` 并成功完成 `MEM_RELEASE` 时，后端同时撤销对应的脚本归属和 region，之后 owner 关闭不会重复释放。同类 `MEM_DECOMMIT` 不改变 reservation 归属。
@@ -186,8 +190,9 @@ Windows 分配通过 `memory_script_*` 与真实 Windows 请求交互；handler 
 | 内部元数据分配（region 表、脚本归属节点、缓存事件、构造记录）失败 | 沿 common 致命边界；不保留半发布表，已完成的 Windows 变更不回滚 |
 | region 发布 CAS 冲突 | 结束本轮借用、锁外释放 fresh 后重新构造，不丢失另一写者更新 |
 | 页状态查询、内部查询或内部读取失败 | 后端缺陷，沿地址来源和有效期修复；不作为页面语义结果、不缓存为 guard/NOACCESS 结论、不并入范围为空或默认值（真实 guard/NOACCESS 页面语义本身仍按 Windows 处理） |
-| guest 取指、读、写不可访问（含 guard、未提交、宿主 X 页） | 仿真语义：经[页面语义](access.md#页面语义)与 GUEST 探测由 Windows 决定；判为 guest 故障时按系统异常流程投递，不是后端资源失败 |
-| 辅助访问、原子操作产生的原生异常 | Windows/Wine 原分派；不捕获、不改码、不改 PC、不另设终止分支 |
+| UC 自身判定的取指或访存故障 | 先沿原 UC hook；未消费时按样本现场投递 Windows，见[页面语义](access.md#页面语义) |
+| Windows 页面保护、guard、未提交或保留页的实际访问 | GUEST 实际访问先交 Windows；系统修复后继续，最终未处理且进入标准未处理回调才通知 UC，不属于后端资源失败 |
+| GUEST 原生代码、原子操作产生的异常 | Windows/Wine 原分派；不捕获、不改码、不改 PC、不另设终止分支 |
 | UC 内存接口的访问、映射、改权失败 | 按原型返回对应 `UC_ERR_*`（如 `UC_ERR_MAP`、`UC_ERR_ARG`、`UC_ERR_*_PROT`）；已完成段或已复制前缀保留，不回滚 |
 | 写入后原生指令缓存刷新失败 | `runtime_mem_access` 返回 `UC_ERR_WRITE_UNMAPPED`，不回滚已写字节或已发生的 TB 失效 |
 | 翻译缓存（TB/TLB）操作 | 沿 Unicorn 原有缓存流程；不读取代码字节作一致性比对，普通 API 返回不触发全量核对 |

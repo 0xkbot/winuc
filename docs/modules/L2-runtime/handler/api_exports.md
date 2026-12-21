@@ -12,7 +12,9 @@
 
 ## 内置登记
 
-下表是编译期静态登记的清单：每个登记候选在各 DLL 的静态 handler 表中各有一个 `API_EXPORT` 项，同址导出别名登记相同真实 handler，不为每个名称生成不同入口。装载时只为当前映像实际存在的直接导出填写 hook 与签名，零 RVA、forwarder 及同址别名按[导出解析](../../L1-common/pe.md#导出解析)和[地址查询](../api/api.md#方法绑定与地址查询)处理；表内模块未装载时由 DLL 装载通知填表，不存在的直接导出保留函数项但不建立 hook。Zw* 不另列静态登记项，与 Nt* 同址时经实际地址命中同一导出函数项。
+下表是编译期静态登记的清单：每个登记候选在各 DLL 的静态 handler 表中各有一项普通定义，同址导出别名登记相同真实 handler，不为每个名称生成不同入口。装载时只为当前映像实际存在的直接导出填写 hook 与签名，零 RVA、forwarder 及同址别名按[导出解析](../../L1-common/pe.md#导出解析)和[地址查询](../api/api.md#方法绑定与地址查询)处理；表内模块未装载时由 DLL 装载通知填表，不存在的直接导出保留函数项但不建立 hook。Zw* 不另列静态登记项，与 Nt* 同址时经实际地址命中同一导出函数项。
+
+普通入口用 `API_EXPORT` 引用本原型生成签名。旧 msvcrt 的字面 `time` 别名直接填写同一 `api_export_define_t` 布局，名称仍为 `time`，入口及签名复用本构建真实的 `_time32` / `_time64` 项；完整声明和宽度依据见 [CRT 时间入口](time.md#接口与调用约束)。
 
 线程创建 API 和 CRT 创建入口不建立仅为预登记服务的 HOOK。它们的实际调用、句柄、调度和生命周期交 Windows/CRT；名称、参数和返回值仍沿普通导出识别及通用日志路径处理。线程只有实际接入执行或首次 NX 时才取得后端资源。
 
@@ -92,7 +94,7 @@ API_EXPORT_MODULE(L"ntdll.dll", ntdll_exports);
 
 static api_export_define_t ntdll_syscalls[] = {
     API_SYSCALL(NtSuspendThread,
-        UC_ABI(thread_syscall_nt_suspend_thread)),
+        thread_syscall_nt_suspend_thread),
     API_SYSCALL(NtReadFile, 0),
 };
 API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);
@@ -100,9 +102,9 @@ API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);
 
 `NtSuspendThread` 的两个入口分别消费普通函数 ABI 和门参数约定，再进入同一个线程 handler。`NtReadFile` 示例只登记签名，直接执行原生门并记录日志。系统调用覆盖以本模式定义的 hook 或 signature 是否非空表达；普通导出的自动签名关联不扩大 syscall 覆盖，冷门未登记服务保留原服务号执行且不打印 syscall 日志。
 
-每个构建只生成承载 ABI 的普通及 syscall 业务登记：PE32 为 x86，原生 x64 为 AMD64。WoW64 不编译内嵌 x64 handler，不生成 x64 注册节或关联 x64 签名；原生 AMD64 接口及门保留原参数直接执行，完整执行交接归 context。一个受监控 API 的全部干预仍由其唯一 handler 完成。
+每个构建只生成承载 ABI 的普通及 syscall 业务登记：PE32 为 x86，原生 x64 为 AMD64。每种构建只执行自己的位数，完整现场交接归 context。一个受监控 API 的全部干预仍由其唯一 handler 完成。
 
-PE32 业务静态登记按承载 ABI 使用本映像的原生指针和地址槽，名称、handler、签名及表指针均为32位，沿 PE32 链接与装载重定位保存。具体布局见[函数项与静态登记接口](../api/api.md#函数项与静态登记接口)；必要 AMD64 执行支持不参与业务登记，见 [PE32 代码承载](../context/context_carrier.md#pe32-内的原生代码承载)。
+PE32 业务静态登记按承载 ABI 使用本映像的原生指针和地址槽，名称、handler、签名及表指针均为32位，沿 PE32 链接与装载重定位保存。具体布局见[函数项与静态登记接口](../api/api.md#函数项与静态登记接口)。
 
 ## 失败边界
 

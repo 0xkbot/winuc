@@ -10,7 +10,7 @@
 typedef struct runtime_atomic_value {
     uint64_t lo, hi; /* CAS的compare/new输入或observed输出；16字节用lo/hi，小宽度只用lo。 */
 } runtime_atomic_value_t;
-/* runtime.h，调用方cputlb；本承载线程、无项目锁、非VEH。直接路径的R/W与对齐由实际TLB语义满足，宽度由当前HOST可执行的原子指令承担；其余使用既有GUEST实际CAS。 */
+/* memory.h，调用方cputlb；本承载线程、无项目锁、非VEH。直接路径的R/W与对齐由实际TLB语义满足，宽度由当前HOST可执行的原子指令承担；其余使用既有GUEST实际CAS。 */
 /* compare/value 由调用方持有，observed 在正常返回写入真实旧值；不分配或等待。 */
 void runtime_atomic_cmpxchg_direct(uint64_t address, unsigned size,
     const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value, runtime_atomic_value_t * observed);
@@ -19,6 +19,24 @@ void runtime_atomic_cmpxchg_direct(uint64_t address, unsigned size,
 void runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
     const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value,
     runtime_atomic_value_t * observed);
+```
+
+### 同步 GUEST 调用帧
+
+GUEST 实际 CAS 在本线程普通 C 调用帧内同步完成；当前范围不考虑同一线程同时发生 NX 交接与 CAS。调用方在仍存活的 HOST 帧捕获续行，按真实 ABI 安装一次 GUEST 调用；正常完成后经同一 context_transfer 恢复该 HOST 帧，消费 observed，不新增操作状态或返回协议。
+
+```c
+/* memory_int.h 声明，atomic.c 实现；固定汇编调用点借用本次实参与 HOST 续行。
+ * 正常 CAS 完成后经 context_transfer 交回该 HOST 帧，原生异常交 Windows。 */
+__declspec(noreturn) void runtime_atomic_guest(uintptr_t address, unsigned size,
+    const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value,
+    runtime_atomic_value_t * observed, const CONTEXT * return_host);
+/* context_x86/x64.asm 的固定实际调用点，在 GUEST 安装后建立本构建 ABI 调用帧。
+ * arguments 为 address/size/compare/value/observed/return_host 六个本机字；
+ * 借用限于本次 HOST 帧存活期，origin_pc 填入该 GUEST 调用点的返回槽。
+ * x64 使用 RBP 锚定动态对齐帧并提供 unwind 信息；不切换环境或选择其它调用目标。 */
+__declspec(noreturn) void __fastcall context_atomic_call(
+    const uintptr_t * arguments, uintptr_t origin_pc);
 ```
 
 ## 原子 RMW
@@ -61,12 +79,12 @@ flowchart LR
 
 未对齐、跨页、TEB 环境字段改道，以及 guard、只读或未提交页的访问，由同一承载线程执行 GUEST 探测，交真实处理器和 Windows 决定访问结果与故障。
 
-探测先安装 GUEST 端点的 TEB 字段，再在原真实地址执行；它不拼接两次访问，也不以“不支持”为由拒绝有效的 x86 访问。内部 probe 暂时清除 TF，原 Unicorn CPU 的 TF 与指令退休语义保持不变。原生异常保持系统原记录，由 Windows/Wine 自动分派。
+探测先安装 GUEST 端点的 TEB 字段，再在原真实地址执行；它不拼接两次访问，也不以“不支持”为由拒绝有效的 x86 访问。内部实际 ABI 调用暂时清除 TF 和 DF，原 Unicorn CPU 的 TF 与指令退休语义保持不变。原生异常保持系统原记录，由 Windows/Wine 自动分派。
 
 | CAS 路径 | 正常结果与异常边界 |
 |---|---|
 | HOST 直接 CAS | 本次实际调用提供 observed；在寄存器被辅助函数覆盖前取得真实 CAS 结果 |
-| PE32 承载的 GUEST AMD64 实际 CAS | 按实际 ABI 传 compare/new 与结果地址；恢复 HOST 后消费 observed，不建立原生辅助调用包装对象 |
+| 本构建 GUEST 实际 CAS | 按本构建 ABI 传 compare/new 与结果地址；恢复 HOST 后消费 observed，不建立原生辅助调用包装对象 |
 | 比较不匹配 | 本条 CAS 正常完成，仍返回真实 observed，不按访问失败重试 |
 | 原生 #GP、guard、AV、SO | Windows/Wine 原分派，不捕获后改码、改 PC 或另行重投递 |
 | 原 UC 判定的仿真访存故障 | 先交 Python invalid-memory hook；未消费时只作必要 Windows 投递，到达标准未处理入口后切回 HOST 通知 Python |
@@ -132,7 +150,8 @@ static void win_memory_fault_retry(CPUArchState *env, target_ulong address,
 /* 返回本 Uc 当前 TLB 项借用；oi/type 指定本次访问，hook 可能使旧项失效，借用不跨回调或重填。 */
 static CPUTLBEntry *win_memory_access(CPUArchState *env, target_ulong address,
     unsigned size, TCGMemOpIdx oi, MMUAccessType type, uint64_t value,
-    uintptr_t retaddr, bool *synced);
+    uintptr_t retaddr, bool *synced, uint64_t *completed_value);
+/* WINDOWS 分支已完成实际访问时返回 NULL，读值写 completed_value；store 不借用该输出。 */
 /* 按值比较完整 lo/hi，无锁、分配、状态修改或所有权转移。 */
 static bool win_atomic_equal(runtime_atomic_value_t a, runtime_atomic_value_t b);
 /* 按本条 size/op 转换值的字节序并按值返回，不读写真实 guest 内存。 */
@@ -145,11 +164,11 @@ static runtime_atomic_value_t win_atomic_new(win_atomic_op_t operation,
 /* 消费本条地址、宽度、TLB 权限和对齐事实，决定实际 CAS 路径；不建立页副本或替代权限规则。 */
 static bool win_atomic_direct_page(CPUArchState *env, target_ulong address,
                                    unsigned size);
-/* 本指令提交前按真实页键失效相交 TB，沿 UC 页成员锁完成；不取后端叶锁、不触碰代码字节。 */
-static void win_atomic_invalidate(CPUArchState *env, target_ulong address,
+/* 普通原生写入及本条 RMW 提交前按真实页键失效相交 TB，沿 UC 页成员锁完成；不取后端叶锁、不触碰代码字节。 */
+static void win_memory_invalidate(CPUArchState *env, target_ulong address,
                                   unsigned size, uintptr_t retaddr);
 /* 本次 HOST RMW 调用，无项目锁；compare/value 借用，observed 仅实际 CAS 正常完成后可消费，异常沿本章实际访问边界。 */
-static bool win_atomic_cas(CPUArchState *env, target_ulong address,
+static void win_atomic_cas(CPUArchState *env, target_ulong address,
     unsigned size, uintptr_t retaddr, const runtime_atomic_value_t *compare,
     const runtime_atomic_value_t *value, runtime_atomic_value_t *observed);
 /* 当前指令 HOST 调用，无项目锁；按值返回最终提交的 old/new，hook 时序和停止沿本章；不回滚已提交结果。 */

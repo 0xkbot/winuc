@@ -33,7 +33,7 @@ class Uc:
 | `path` | 字符串或 PathLike，可指向 EXE、DLL 或非 PE 原始二进制；相对路径由 Windows 按构造时的当前目录解析为完整路径，PE 的模块路径查询返回该原文件完整路径。省略时只准备实例和栈，由脚本分配并写入代码 |
 | `base` | `0` 由 Windows 选址；非零为 PE/raw 首选地址请求，实际地址读取 `uc.win_info.image_base`。PE 首选副本装载失败可按原文件装载；raw 首选地址不能取得时交 Windows 选址，实际分配失败才报错 |
 
-这里的 mode 说明构造初态。WoW64 样本后续通过天堂之门进入 x64 时仍使用同一 Uc、同一真实线程，实际模式由该逻辑 CPU 的 CS 状态继续表达；只保留 x86 API 和 x86 系统调用监控，x64 接口与门保留原地址、参数及原生返回，不进入 handler、签名或 API 日志。GUEST 模式、真实 HOST 代码的当前模式和被调用 Windows 函数的 ABI 分别沿[架构基础](architecture.md#线程上下文基础)处理。
+mode 固定本次接管的执行位数：32 位 Python、后端和样本使用 UC_MODE_32，64 位配套使用 UC_MODE_64。项目不支持天堂之门、混合位数执行或跨位数原生调用；寄存器、context、停止及继续均沿同一位数的 Uc。
 
 构造只装载文件、准备环境，不调用目标映像的入口、初始 TLS callback 或 DllMain；普通依赖 DLL 的装载初始化由 Windows 处理，见[装载职责](modules/L3-loader/image.md#执行职责边界)。文件以 MZ 开头时交 PE 装载路径，其余按原始字节装载；PE 装载失败不会退回 raw。初始化输出见下节 win_info。
 
@@ -164,7 +164,7 @@ uc.emu_start(uc.reg_read(UC_X86_REG_RIP), until_va)
 
 脚本 `mem_read` / `mem_write` 可访问受 guest 页保护限制的内容，后端在必要时临时取得权限并归还；样本指令访问仍受实际页面保护约束。CPU context 不包含真实内存、Windows 对象或原生调用栈，不能用于回滚整个任务。内存适配细节见[接管内存接口](modules/L2-runtime/memory/uc_memory.md#接管内存接口)。
 
-WoW64 实例跨 x86/AMD64 模式执行时仍使用同一个 CPU，寄存器及 context 接口保留完整 x86-64 状态和 UC 的 32/16/8 位别名。`ctl_get_mode` 报告构造模式，实际译码由当前 CPU 的 CS 状态决定；64 位代码停止后继续时传入完整 PC，不按初始 UC_MODE_32 截断。保存的 context 包含当前模式与自有段表副本，寿命不依赖源 Uc；样本自设 GDTR/LDT 指向的外部内存仍由脚本或样本持有。
+寄存器及 context 接口使用本位数 Unicorn 的寄存器集合，保留同名的32/16/8位别名与 batch 读写。ctl_get_mode 报告该创建模式；64位后端保留完整 PC，32位后端使用32位地址。保存的 context 包含本位数 CPU 与自有段表副本，寿命不依赖源 Uc；样本自设 GDTR/LDT 的外部内存仍由脚本或样本持有。
 
 ## 用户 hooks
 
@@ -197,7 +197,7 @@ hook 可以读取和修改同一实例的寄存器与内存。Windows API 内实
 
 执行或内存等接口失败通常抛出 `UcError`，其 `errno` 对应 `UC_ERR_*`；Python hook 中抛出的异常会重新抛回脚本。
 
-仿真异常先按 Unicorn 的 hook 规则处理，未被消费的异常交给 Windows/Wine 与样本处理器。处理成功时沿系统恢复的现场继续；到达后端登记的[系统未处理异常回调](modules/L2-runtime/exception.md#未处理异常通知)时，WinUc 经同一环境切换，以正常 `UC_ERR_EXCEPTION` 返回本线程分析调用，由原 Python 绑定抛出 `UcError`。
+仿真异常先按 Unicorn 的 hook 规则处理。WoW64 后端只处理 x86 异常，不处理跨位数异常；原生 x64 后端处理 AMD64 异常，完整边界见[异常处理范围](modules/L2-runtime/exception.md#异常处理范围)。在该范围内，未被消费的异常交给 Windows/Wine 与样本处理器。处理成功时沿系统恢复的现场继续；到达后端登记的[系统未处理异常回调](modules/L2-runtime/exception.md#未处理异常通知)时，WinUc 经同一环境切换，以正常 `UC_ERR_EXCEPTION` 返回本线程分析调用，由原 Python 绑定抛出 `UcError`。
 
 这是让脚本获知、记录或尝试介入的通知：可用原寄存器、context 和内存接口读取故障现场，系统异常码、地址与参数见[线程通知日志](modules/L2-runtime/exception.md#未处理异常通知日志)。它不表示 Windows 调用已经结束或完成展开，不自动丢弃在途日志，也不保证修改后能够可靠继续。系统未进入通知回调而实际终止时，不承诺返回脚本；其它 UC 错误和 hook 自身的 Python 异常沿原绑定处理。
 

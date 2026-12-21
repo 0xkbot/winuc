@@ -38,8 +38,8 @@ uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_RUN, 7),
 
 | 实际调用 ABI | 参数与初始返回帧 |
 |---|---|
-| x86 | 初始化后按当前 CS 选择；32 位机器字入栈 |
-| x64，包括 PE32 切入 AMD64 | RCX/RDX/R8/R9、栈参数及 shadow space；入口 RSP 为 8 mod 16 |
+| x86（32 位构建） | 按本构建的 x86 ABI 调用；32 位机器字入栈 |
+| AMD64（64 位构建） | RCX/RDX/R8/R9、栈参数及 shadow space；入口 RSP 为 8 mod 16 |
 | 新目标调用 | 沿既定初始栈布置返回地址；暂停继续保留当前 CPU 和栈 |
 
 栈约束见 [Microsoft x64 栈使用](https://learn.microsoft.com/en-us/cpp/build/stack-usage?view=msvc-170)，默认参数与完整调用契约见 [run](../../python.md#run)。
@@ -119,7 +119,7 @@ loader 作为最高组合点调用 runtime 各功能的初始化；handler 是 r
 
 ## RUN 线性启动与 DLL CONTEXT
 
-构造阶段在 HOST 准备映像和资源；RUN 才安装样本 GUEST 现场并执行初始化及目标。映像架构确定初始 PE 入口和 TLS 调用的外部约定，之后样本的模式变化由同一 Uc 表示；准备某次目标调用时消费其实际模式与调用布局，不能用承载 Python 的位数替代该目标现场。
+构造阶段在 HOST 准备映像和资源；RUN 才安装样本 GUEST 现场并执行初始化及目标。Python、后端和样本位数一致：32 位构建使用 x86 ABI，64 位构建使用 AMD64 ABI。初始 TLS、DLL 入口、自动入口与请求目标均按本构建 ABI 准备参数和调用帧；同一 Uc 持有样本的 GUEST 逻辑 CPU，停止与继续沿该现场和栈执行。
 
 ### RUN 内部入口
 
@@ -129,7 +129,7 @@ loader 作为最高组合点调用 runtime 各功能的初始化；handler 是 r
 /* 当前线程 HOST 调用，不持项目锁，不在 VEH 中；可等待 Windows 调用及 callback。
  * entry == 0 使用默认目标，否则是相对实际 image_base 的 RVA。
  * arguments == NULL 使用默认参数；否则传入 count 个 uint64_t 槽，count == 0 明确不传参。
- * 初始化后按当前 CS 采用真实 ABI 的机器字和调用帧；暂停后所需实参留在 GUEST 帧，
+ * 按本构建 ABI 采用对应的机器字和调用帧；暂停后所需实参留在 GUEST 帧，
  * 不保留 HOST 临时数组地址。
  * init 为 true 时每次均执行初始 TLS 与 DLL 初始化（Python 默认 true）；false 跳过前置初始化。
  * 没有默认入口且 entry == 0 时只执行所请求的初始化，无动作则直接完成。
@@ -156,7 +156,7 @@ uc_err loader_run(uc_engine * uc, uint64_t entry,
 | 调用 / 数据 | 参数或处理 |
 |---|---|
 | 初始 TLS callback | `(image_base, DLL_PROCESS_ATTACH, NULL)` |
-| 自动 DLL 入口 | `(image_base, DLL_PROCESS_ATTACH, context)`；context 来自同一 Uc guest CPU；在本次 GUEST 帧按实际外部 ABI 读取 g_context_size[code64] 取得存储，直接调用 InitializeContext2 / SetXStateFeaturesMask 建立系统布局 |
+| 自动 DLL 入口 | `(image_base, DLL_PROCESS_ATTACH, context)`；context 来自同一 Uc guest CPU；在本次 GUEST 帧按实际外部 ABI 读取 g_context_size 取得存储，直接调用 InitializeContext2 / SetXStateFeaturesMask 建立系统布局 |
 | context 默认启动入口 / 参数 | 本次 GUEST 启动调用的正常续行 / 当前 PEB；x86 写 EAX/EBX，x64 写 RCX/RDX |
 | DLL 返回 FALSE | `UC_ERR_MAP`；不执行后续调用，不补 loader detach |
 | DLL 返回 TRUE 且入口改写 | 先记 [改写事件](#dll-启动入口改写事件)，再按实际 VA 和参数调用；不经过 RUN 的 RVA 转换 |
@@ -240,6 +240,37 @@ INIT 的进程期初始化实际失败沿 common 通道边界终止；runtime �
 
 ## 装载与启动字段归属
 
+### 启动帧与实际调用点
+
+`init.c` 的私有启动函数在 GUEST 栈上持有实际参数和 DLL CONTEXT。HOST 按本构建 ABI 准备该启动函数的初始调用帧；启动函数进入 GUEST 后、调用任何样本代码前，将输入数组复制为栈上的本构建机器字，随后只消费该副本。复制期间输入仅供同步读取，尚不运行用户 hook 或样本 callback；实际栈增长沿已安装的 GUEST 环境交 Windows 处理。`loader_invoke` 只在当前 GUEST 栈按本构建 ABI 调用函数：x86 推入机器字并兼容调用方或被调方收栈；AMD64 准备寄存器、shadow space 及栈参数，汇编帧提供 Windows 展开信息。它不切换环境或位数。声明归 `loader_int.h`，实现归 `loader_x86.asm` / `loader_x64.asm`。
+
+```c
+/* 当前 GUEST 真实调用帧；arguments 借用 count 个本构建机器字至调用实际返回。
+ * 可执行样本及 Windows callback；异常与展开沿 Windows 原调用帧。
+ * 返回本构建整数返回槽；完整样本返回现场已由同一 Uc 在原生续行前取得。 */
+uintptr_t loader_invoke(uintptr_t target, const uintptr_t * arguments, size_t count);
+/* uc.c 实现、loader_int.h 声明；在请求目标调用前、实际返回后于 GUEST 普通帧调用。
+ * 本次公开控制为 RUN 时，调用前以 until VA / timeout 微秒安装目标限制，
+ * 实际返回以 0/0 结束限制，包括停止并 join 已启动的原计时线程。
+ * 新的 emu_start 按其自身参数执行，本接口不以旧 RUN 参数覆盖该次控制。
+ * 不执行 Uc、不运行用户 hook；公开停止时仍由原 UC 收尾 join 该次计时线程。 */
+void uc_win_run_target(uc_engine * uc, uint64_t until, uint64_t timeout);
+/* init.c 文件私有；GUEST 实际启动帧，参数均来自本次栈上的实际 ABI 参数槽。
+ * arguments == NULL 选择默认参数；非空输入在首个样本调用前复制，此后不再借用。
+ * 实际调用可以暂停，参数副本与局部变量随 GUEST 栈保留。
+ * 完成后设置原 UC 的 emulation_done，经当前有效 HOST 续行返回；不保留 HOST 输出指针。 */
+static void loader_guest_start(uc_engine * uc, uintptr_t target,
+    const uint64_t * arguments, size_t count, bool init, uint64_t until, uint64_t timeout);
+/* 同一 GUEST 调用帧；自动建立临时 CONTEXT，消费 BOOL 和改写后的启动入口。
+ * requested 表示它是本次请求目标，其实际返回后结束 RUN 限制，再消费自动入口。
+ * false 仅表示 DLL 实际返回 FALSE；系统异常及展开继续原流程。 */
+static bool loader_dll_start(uc_engine * uc, uintptr_t entry, bool requested);
+```
+
+启动完成直接设置已有 `uc_struct.emulation_done`，runtime 在同次交回 HOST 后、导入 NX 输入前退出执行循环，不将旧 NX 输入重新覆盖目标实际返回 CPU。原 UC 收尾保持计时线程 join；公开 RUN 通过实际停止请求与返回错误区分完成，不保留额外完成字段、PC 或启动阶段。`use_exits` 在本次 HOST RUN 帧保存并在返回或展开时恢复；原分析退出树不修改。目标调用前才安装 until 并启动计时线程；请求目标为自动准备参数的 DLL 入口时，在该入口实际返回后先结束限制，再消费其改写的自动入口，因而自动入口同样不受 RUN 的 until/timeout 限制。停止后新的 emu_start 使用自身控制参数，旧 GUEST 启动帧只继续实际调用，不覆盖新控制的限制。
+
+`loader_run` 在进入执行核心前将 `win_run` 置 true，并在已有的 `__finally` 中清除，同时恢复 `use_exits`；它只表示当前公开控制的来源，不表示 GUEST 启动帧是否仍在途。`uc_win_run_target` 仅在该控制期间更新本次 `exits` 槽；后续 `emu_start` 中即使旧启动帧才到达目标或返回目标，也不改变该次执行限制。计时线程的存活直接使用原 Windows `qemu_thread_data`：本项目只有原 UC 计时器创建 QemuThread，创建时写入，join 时清除，不另存 started 标志。目标实际返回时暂置 `emulation_done`，停止并 join 已启动的计时线程，再清除此位继续自动入口或启动收尾；公开返回则在设置 `emulation_done` 后 join 尚存的计时线程，包含在目标调用前才启动、未由 `uc_emu_start_internal` 的 timeout 参数表达的 RUN 计时器。
+
 `runtime_image_module` 与 `runtime_image_path` 是 runtime 与 loader 共享的唯一映像事实：由 loader 在 PE 成功装载后唯一写入，process 策略与 loader 的后续调用直接借用同一存储，不复制镜像，也不提供查询 getter。
 
 ```c
@@ -249,7 +280,7 @@ extern gaddr_t runtime_image_module;
 extern const wchar_t * runtime_image_path;
 ```
 
-以下字段是既有 Unicorn `uc_struct` 的后端扩展直接成员，由 Unicorn 集成补丁加入原 `uc_struct`，不在 `loader.h` 中另定义结构体。`loader_init` 在本线程 HOST 写出，`loader_run` / `loader_close` 同步消费；loader 建立并消费映像启动及恢复责任，不另建映像状态对象。
+以下字段是既有 Unicorn `uc_struct` 的后端扩展直接成员，由 Unicorn 集成补丁加入原 `uc_struct`，不在 `loader.h` 中另定义结构体。映像判别枚举在 `loader.h` 定义，供集成处声明该直接成员。映像字段由 `loader_init` 在本线程 HOST 写出，`loader_run` / `loader_close` 同步消费；loader 建立并消费映像启动及恢复责任，不另建映像状态对象。`win_run` 由 `loader_run` 按当前公开 RUN 调用维护。
 
 ```c
 /* uc_struct 的 Windows 后端直接成员；loader_init 在本线程 HOST 建立，
@@ -270,4 +301,7 @@ uc_win_image_kind_t win_image_kind;
  * DLL、raw 及未改写身份的内部 Uc 的 slot 为 0，无恢复动作。 */
 gaddr_t win_image_identity_slot;
 gaddr_t win_image_identity_original;
+/* loader_run 写入，uc_win_run_target 同线程读取；
+ * 只在本次公开 RUN 调用期间为 true，返回或展开时清除，不随 GUEST 帧跨暂停保留。 */
+bool win_run;
 ```

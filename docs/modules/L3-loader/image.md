@@ -102,7 +102,7 @@ flowchart TD
 
 样本、Python 和后端模块通过 Windows 的不同模块索引使用各自数据块，其他 DLL 共用系统环境。loader 沿 Windows 的 TLS 装载及通知流程执行；主 EXE 由 runtime 提供[固定仿真样本表](../L2-runtime/thread.md#静态-tls-寻址视图)，仅槽 0 和样本实际索引借用同一个系统样本块，不改写真实 TEB 或系统原表。[PE 格式的 TLS directory](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-directory)将模板起止、索引地址及回调数组定义为 VA；[DLL 数据](https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-data)明确说明，Windows Vista 起支持动态装载 DLL 的静态 TLS。
 
-静态 TLS 的外部布局由样本 PE 固定，PE32 切入 AMD64 不另建静态 TLS。Windows 装载载体时登记样本模块索引，并为各真实线程初始化模块块，后续新线程沿系统流程初始化。后来 DLL 的系统表扩容和生命周期继续由 Windows 维护，不重建固定样本表，不在 DLL 通知中补表或重放其他模块的线程初始化。
+静态 TLS 的外部布局由样本 PE 固定，样本、后端与 TLS 载体使用相同位数；32 位构建处理 PE32 的 TLS 布局，64 位构建处理 PE32+ 的 TLS 布局。Windows 装载载体时登记样本模块索引，并为各真实线程初始化模块块，后续新线程沿系统流程初始化。后来 DLL 的系统表扩容和生命周期继续由 Windows 维护，不重建固定样本表，不在 DLL 通知中补表或重放其他模块的线程初始化。
 
 `loader_image_init` 在 Windows 映射与导入绑定完成后，为带 TLS directory 的样本写入 `%TEMP%\uc-tls-<pid>.dll`，再正常调用 `LoadLibraryW` 装载该载体。载体是同架构的真实 PE DLL，只包含原生返回 TRUE 的 DllMain、TLS directory、一个后端原生回调、空导入描述符和内部地址的重定位。
 

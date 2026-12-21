@@ -5,13 +5,13 @@
 本页定义 `src/backend/runtime/time.c` 的进程唯一时间基准、单调视图、共享页编码和仿真 TSC。[时间 handler](handler/time.md#时间视图与纯延时)负责时间 API 的纯延时条件、原函数调用、Windows/CRT 输出及日志；它与本文件的时间基准、仿真 TSC 和共享页计算在 runtime 内直接协作。固定硬件事实归 [hardware](handler/hardware/hardware.md#固定硬件画像)。
 
 - `time_init` 在 guest 执行前的单线程初始化阶段，由初始化线程在 HOST 上下文调用一次；此后 `g_time_state` 唯一存在，供全部 ABI 共用。`offset` / `floor` 是 8 字节对齐的 64 位原子值，算法不持项目锁；64 位原子对齐要求见 [InterlockedCompareExchange64](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-interlockedcompareexchange64)。
-- 五项查询/推进接口与 `time_shared_read` / `time_tsc` 在当前 HOST/GUEST 普通调用，无项目锁、非 VEH，不切 ABI 或上下文。内部接口采用承载 ABI 的原生指针表示，读取对象归属不触发 ABI 或上下文切换。
+- 查询、推进及 clock 补差接口与 `time_shared_read` / `time_tsc` 在当前 HOST/GUEST 普通调用，无项目锁、非 VEH，不切 ABI 或上下文。内部接口采用承载 ABI 的原生指针表示，读取对象归属不触发 ABI 或上下文切换。
 - 100ns 是墙钟、uptime、经过时间和偏移的内部单位；QPC 对外仍用真实计数器的计数单位，`qpc_frequency` 不改写。
 - trace 前缀与 emu timeout 使用真实计时，不读取虚拟视图；真实 QPC 读取归 [common 的真实计数器读取](../L1-common/core.md#真实计数器读取)。纯延时是否缩短、何时调用补时由 [时间 handler](handler/time.md#纯延时) 决定，runtime 只提供共享视图与推进接口。
 
 ## 类型与接口
 
-公共声明归 `src/backend/runtime/runtime.h`，模块内部共享状态归 `src/backend/runtime/runtime_int.h`，文件私有声明在 `src/backend/runtime/time.c`，不额外导出。
+公共声明归 `src/backend/runtime/runtime.h`；时间状态和辅助声明由 `src/backend/runtime/time.c` 文件私有持有。
 
 ### 时间视图公共声明
 
@@ -20,7 +20,7 @@
 /* guest 执行前、初始化线程的 HOST 上下文调用一次；不持项目锁，非 VEH。
  * 读取真实QPC/频率、FILETIME和启动经过时间，作为各时间视图的共同基准。 */
 void time_init(void);
-/* 以下五项接口在当前HOST/GUEST普通调用，无项目锁、非VEH，不切ABI或上下文。 */
+/* 以下查询及推进接口在当前HOST/GUEST普通调用，无项目锁、非VEH，不切ABI或上下文。 */
 /* 返回共享经过时间（100ns），查询以CAS推进单调下限。 */
 uint64_t runtime_time_elapsed(void);
 /* target是共享经过时间的目标值（100ns），不是相对时长。
@@ -32,6 +32,10 @@ uint64_t runtime_time_wall(void);
 uint64_t runtime_time_qpc(void);
 /* 返回启动经过时间（100ns），供时间API、共享页和TSC换算。 */
 uint64_t runtime_time_uptime(void);
+/* 当前 HOST/GUEST 普通帧、无项目锁、非 VEH；一次真实 QPC 采样得到 raw，
+ * 将同一次 raw 合入共享视图，返回 (view - raw) 的毫秒数供 CRT clock 补差。
+ * 不保存第二份状态，不改变原 clock 结果或失败判定；实际 QPC 失败沿 common。 */
+uint64_t runtime_time_clock_offset(void);
 /* 仿真访存路径在本承载线程调用，offset 相对共享页首；size 为 1/2/4/8 且不跨页。
  * 返回小端标量，同次读取只计算一次时间视图，不修改真实共享页。
  * 覆盖字段：0x8 InterruptTime=uptime、0x14 SystemTime=wall，均按12字节KSYSTEM_TIME编码；
@@ -58,14 +62,14 @@ typedef struct time_state {
     _Alignas(8) _Atomic(uint64_t) offset; /* runtime_time_advance 在缩短延时正常完成后 CAS 补足的 100ns 偏移。 */
     _Alignas(8) _Atomic(uint64_t) floor; /* 全部视图以 CAS 推进的经过时间下限（100ns），并发查询不能将它写小。 */
 } time_state_t;
-extern time_state_t g_time_state;
+static time_state_t g_time_state;
 ```
 
-`g_time_state` 是进程期唯一权威存储，`time_init` 写入基准字段后只有 `offset` / `floor` 原子变化；无回收路径，承载 ABI 的查询和 handler、同一 Uc 跨模式仿真的共享页读取与 TSC 都消费同一对象；WoW64 不编译 AMD64 时间 handler。
+`g_time_state` 是进程期唯一权威存储，`time_init` 写入基准字段后只有 `offset` / `floor` 原子变化；无回收路径，承载 ABI 的查询和 handler、同一 Uc 的共享页读取与 TSC 都消费同一对象；WoW64 不编译 AMD64 时间 handler。
 
 ### 局部常量与私有声明
 
-以下声明为 `src/backend/runtime/time.c` 文件私有。它们只借用进程期基准或真实共享页，返回标量或本次栈值；不分配资源、加项目锁、等待样本或运行用户 hook，普通访存异常交 Windows。`TIME_UNITS_PER_SECOND` / `TIME_UNITS_PER_MS` 以本处为唯一定义，handler 不重复定义这两个单位常量。
+下列函数与共享页偏移归 `src/backend/runtime/time.c` 文件私有。函数只借用进程期基准或真实共享页，返回标量或本次栈值；不分配资源、加项目锁、等待样本或运行用户 hook，普通访存异常交 Windows。单位常量 `TIME_UNITS_PER_SECOND` / `TIME_UNITS_PER_MS` 在 `runtime_int.h` 唯一定义，runtime 和 handler 共同消费。
 
 ```c
 static uint64_t ksystem_time(uint64_t offset); /* 一致读取真实共享页 KSYSTEM_TIME 的三个字段。 */
@@ -73,6 +77,7 @@ static inline uint64_t ticks_to_units(uint64_t ticks); /* QPC 计数转 100ns。
 static inline uint64_t units_to_ticks(uint64_t units); /* 100ns 转真实频率 QPC 计数。 */
 static inline uint64_t raw_elapsed(void); /* 真实 QPC 相对 qpc_base 的经过时间，100ns。 */
 static inline uint64_t view_from_raw(uint64_t raw); /* 合入 offset，CAS 推进 floor。 */
+/* runtime_int.h 的内部共享单位常量。 */
 enum {
     TIME_UNITS_PER_SECOND = 10000000,
     TIME_UNITS_PER_MS = 10000,

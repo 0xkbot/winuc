@@ -4,7 +4,7 @@
 
 ## 用途
 
-本页定义 runtime 内 handler 模块的 process 主题：样本主模块身份与模块路径查询、本进程查询与亲和性掩码应答、反调试改写。process 通过同原型 HOOK 处理这些入口，Windows 管理实际线程、对象及资源；本进程退出、创建子进程和执行策略请求不注册 HOOK，沿 Windows 原流程执行。共享实现在 `process.c`，内部声明归 `runtime.h`。
+本页定义 runtime 内 handler 模块的 process 主题：样本主模块身份与模块路径查询、本进程查询与亲和性掩码应答、反调试改写。process 通过同原型 HOOK 处理这些入口，Windows 管理实际线程、对象及资源；本进程退出、创建子进程和执行策略请求不注册 HOOK，沿 Windows 原流程执行。共享实现在 `process.c`，同原型入口由本文件私有持有，登记接口归 `api/api.h`，共享画像接口归 `hardware/hardware.h`。
 
 ### 登记 API
 
@@ -58,10 +58,11 @@ static BOOL WINAPI hook_kernel32_get_process_affinity_mask(HANDLE process, PDWOR
                                        PDWORD_PTR system_mask);
 static BOOL WINAPI hook_kernelbase_get_process_affinity_mask(HANDLE process, PDWORD_PTR process_mask,
                                        PDWORD_PTR system_mask);
-/* runtime_int.h；API_SYSCALL 静态定义按名称引用以下 syscall handler 入口，编号在实际 ntdll 登记时解析。
+/* 下列 SYSCALL_HANDLER 宏在所属实现文件定义门参数入口，宏自身包含 NTSTATUS；
+ * API_SYSCALL 静态定义按名称引用这些入口，编号在实际 ntdll 登记时解析。
  * 按系统调用入口惯例进入（GUEST、无项目锁、非 VEH）；以 SYSCALL_ARG 读取本次参数并调用同一同原型 handler，完成后回到返回地址。
- * 按 UC_ABI 关联实际 ABI 的链接版本，不增加导出地址发布或注册函数。 */
-NTSTATUS SYSCALL_HANDLER(process_syscall_nt_query_information_process) UC_ABI(process_syscall_nt_query_information_process);
+ * 按本构建 ABI 使用普通内部符号，不增加导出地址发布或注册函数。 */
+SYSCALL_HANDLER(process_syscall_nt_query_information_process);
 ```
 
 本页普通入口由 `process.c` 以 `API_EXPORT` / `API_EXPORT_MODULE` 登记，syscall 参数入口以 `API_SYSCALL` / `API_SYSCALL_MODULE` 登记；两类定义复用原有布局和同 ABI 签名，`function` 分别指向本模式函数项。实际服务号在 ntdll 登记时解析，原函数地址继续从普通定义取得。完整结构和时序见 [api](../api/api.md#函数项与静态登记接口)及[静态登记宏](api_exports.md#静态登记宏)。
@@ -71,7 +72,7 @@ NTSTATUS SYSCALL_HANDLER(process_syscall_nt_query_information_process) UC_ABI(pr
 ```c
 /* loader策略初始化线程，在guest执行前普通调用；无项目锁、非VEH。
  * 清除本ABI的PEB.BeingDebugged/NtGlobalFlag约定调试位，无对象交付或堆分配。 */
-void process_init(void) UC_ABI(process_init);
+void process_init(void);
 ```
 
 ### 进程身份与查询的内部声明
@@ -171,11 +172,17 @@ SetProcessDEPPolicy、SetProcessMitigationPolicy 和 NtSetInformationProcess 的
 
 ### 进程的原生 x64 后端入口
 
-原生 x64 后端的 NtQueryInformationProcess 使用真实 AMD64 原型和输出槽，关联该构建的 x64 handler。WoW64 的 AMD64 查询不进入本模块，只保留 x86 绑定。process_init 对 PEB32 / PEB64 的内部字段访问使用本处原生指针，并按实际外部结构布局读取或写入，不为访问 PEB64 将初始化函数包装成一次跨位数调用。查询入口与系统门入口使用本页唯一完整 hook 主体，系统门仅适配参数。
+原生 x64 后端的 NtQueryInformationProcess 使用真实 AMD64 原型和输出槽，关联该构建的 x64 handler。process_init 对 PEB32 / PEB64 的内部字段访问使用本处原生指针，并按实际外部结构布局读取或写入，不为访问 PEB64 将初始化函数包装成一次跨位数调用。查询入口与系统门入口使用本页唯一完整 hook 主体，系统门仅适配参数。
 
 ## 状态、所有权与期限
 
 ### 进程状态
+
+```c
+/* runtime.h：loader 唯一写入并发布原存储；handler 进程期只读借用。 */
+extern gaddr_t runtime_image_module;
+extern const wchar_t * runtime_image_path;
+```
 
 process 不持有运行期可变状态。样本模块和原文件完整路径分别读取 runtime 的只读事实 `runtime_image_module` 与 `runtime_image_path`：前者是 gaddr_t 完整内部地址，后者是只读 普通内部指针，均不因承载 ABI 收窄。loader 是这两项事实的唯一写者，发布原有存储而不复制；handler 不调用 loader 查询函数。路径 HOOK 的 HMODULE 实参在真实 Windows 原型边界扩展为内部地址后参与身份判断；向原 Windows 函数转交参数时再使用其实际 ABI。runtime 沿原 Unicorn 生命周期处理停止与继续。
 

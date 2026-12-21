@@ -2,7 +2,7 @@
 
 > 所属：[handler 共同边界](handler.md)。
 
-本页对应 `src/backend/runtime/handler/dxgi.c`，属于 runtime 内同一个 handler 模块；按源文件说明流程和完整声明，不另拆 API handler。公共声明归 `runtime.h`，内部共享声明归 `runtime_int.h`。
+本页对应 `src/backend/runtime/handler/dxgi.c`，属于 runtime 内同一个 handler 模块；按源文件说明流程和完整声明，不另拆 API handler。接口、初始化入口和方法索引归 `dxgi.h`，静态模板及字段生成留在 `dxgi.c`。
 
 ## 1 用途
 
@@ -12,7 +12,7 @@
 
 ### DXGI 描述
 
-以下同原型方法声明在 runtime.h。它们直接填写完整描述并返回 S_OK，不调用原 GetDesc 方法：
+以下同原型方法声明在 dxgi.h。它们直接填写完整描述并返回 S_OK，不调用原 GetDesc 方法：
 
 ```c
 /* 这些方法在原线程的 GUEST 调用帧中按实际 COM ABI 执行。
@@ -64,10 +64,12 @@ flowchart TD
 
 ### 真实方法初始化与登记
 
+取得真实方法并填写本文件静态模板后，在释放临时 COM 引用前调用 `api_methods_record(methods, count)`；完整声明及方法位置所有权归 [api](../api/api.md#符号索引的内部声明)。
+
 初始化在 guest 执行前、无项目锁且非 VEH 的真实调用帧中由 `api_init` 调用执行，主动创建真实 COM 对象取得接口和方法地址，释放临时接口前由 `api_init` 记录方法的模块名与 RVA，把实际地址写入方法函数项 target 并填入方法位置记录；不建立独立绑定单元或新的注册框架。
 
 ```c
-/* 静态方法函数项数组的闭集索引；不增加运行期状态。 */
+/* dxgi.h：静态方法函数项数组的闭集索引；不增加运行期状态。 */
 enum { DXGI_GET_DESC, DXGI_GET_DESC1, DXGI_GET_DESC2, DXGI_GET_DESC3, DXGI_METHOD_COUNT };
 /* dxgi.c 的静态方法函数项模板；每项给出方法名、handler 与生成签名；
  * dxgi_init 在 api_init 调用下填入真实 target，api_init 记录模块名与 RVA 并令方法位置记录的 function 指向本项。

@@ -50,11 +50,12 @@ static BOOL WINAPI hook_kernelbase_get_system_cpu_set_information(PSYSTEM_CPU_SE
                                             ULONG length, PULONG returned, HANDLE process, ULONG flags);
 static VOID WINAPI hook_kernel32_global_memory_status(LPMEMORYSTATUS status);
 static VOID WINAPI hook_kernelbase_global_memory_status(LPMEMORYSTATUS status);
-/* runtime_int.h；API_SYSCALL 静态定义按名称引用以下 syscall handler 入口，编号在实际 ntdll 登记时解析。
+/* 下列 SYSCALL_HANDLER 宏在所属实现文件定义门参数入口，宏自身包含 NTSTATUS；
+ * API_SYSCALL 静态定义按名称引用这些入口，编号在实际 ntdll 登记时解析。
  * 按系统调用入口惯例进入（GUEST、无项目锁、非 VEH）；以 SYSCALL_ARG 读取本次参数并调用同一同原型 handler，完成后回到返回地址。
- * 按 UC_ABI 关联实际 ABI 的链接版本，不增加导出地址发布或注册函数。 */
-NTSTATUS SYSCALL_HANDLER(system_syscall_nt_query_system_information) UC_ABI(system_syscall_nt_query_system_information);
-NTSTATUS SYSCALL_HANDLER(system_syscall_nt_query_system_information_ex) UC_ABI(system_syscall_nt_query_system_information_ex);
+ * 按本构建 ABI 使用普通内部符号，不增加导出地址发布或注册函数。 */
+SYSCALL_HANDLER(system_syscall_nt_query_system_information);
+SYSCALL_HANDLER(system_syscall_nt_query_system_information_ex);
 ```
 
 本页普通入口由 `system.c` 以 `API_EXPORT` / `API_EXPORT_MODULE` 登记，syscall 参数入口以 `API_SYSCALL` / `API_SYSCALL_MODULE` 登记；两类定义复用原有布局和同 ABI 签名，`function` 分别指向本模式函数项。实际服务号在 ntdll 登记时解析，原函数地址继续从普通定义取得。完整结构和时序见 [api](../api/api.md#函数项与静态登记接口)及[静态登记宏](api_exports.md#静态登记宏)。
@@ -162,7 +163,7 @@ flowchart TD
 
 ### 查询架构范围
 
-系统查询 handler 仅按承载 ABI 生成画像输出；WoW64 的 AMD64 查询直接执行原 ntdll，不生成画像、日志或 syscall 干预。独立原生 x64 后端继续使用同源拓扑算法和 AMD64 系统布局。
+系统查询 handler 仅按承载 ABI 生成画像输出；独立原生 x64 后端继续使用同源拓扑算法和 AMD64 系统布局。
 
 页面大小与分配粒度借用 common 的 g_page_size 和 g_allocation_granularity，不在本模块复制。
 

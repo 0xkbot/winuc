@@ -1,6 +1,6 @@
 # 内存 API 与写入归档
 
-本页对应 `src/backend/runtime/handler/memory_hook.c`，属于 runtime 内同一个 handler 模块；按源文件说明流程和完整声明，不另拆 API handler。公共声明归 `runtime.h`，内部共享声明归 `runtime_int.h`；所属共同边界见 [handler 共同边界](../runtime.md)。
+本页对应 `src/backend/runtime/handler/memory_hook.c`，属于 runtime 内同一个 handler 模块；按源文件说明流程和完整声明，不另拆 API handler。内存协作接口归 `memory/memory.h`，API 登记接口归 `api/api.h`，同原型入口和本帧辅助类型由本文件私有持有；所属共同边界见 [handler 共同边界](../runtime.md)。
 
 ## 用途与登记接口
 
@@ -10,7 +10,7 @@
 
 具体导出与 handler 的对应关系见[导出名称记录](#导出名称记录)。导出入口为跳转桩时，仍以该入口地址绑定。Zw* 与 Nt* 为 ntdll 同址别名，经 [api_match](../api/api.md#注册与填表) 命中同一导出函数项；[syscall handler](../api/syscall.md#syscall-handler-入口与参数宏)按固定服务号槽位进入，读取参数后普通调用同一 handler；不以函数地址匹配服务号。
 
-memory_hook.c 只按承载 ABI 编译业务策略：WoW64 为 x86，原生 x64 后端为 AMD64。WoW64 的 AMD64 内存接口和系统调用保留原参数直接执行，不提交本模块的 region、NX 干预、归档或 API 日志；原生执行所需的真实访存、现场和返回能力仍归 memory/context。受监控入口按实际原型解释参数、输出和 SIZE_T，内部地址与范围保持 gaddr_t / uint64_t。syscall 入口从原门参数取值后普通调用同一 handler，不另设策略层。同一受监控 API 的分配、NX、输出、日志及归档仍由一个完整 handler 完成。
+memory_hook.c 只按承载 ABI 编译业务策略：WoW64 为 x86，原生 x64 后端为 AMD64。受监控入口按实际原型解释参数、输出和 SIZE_T，内部地址与范围保持 gaddr_t / uint64_t。syscall 入口从原门参数取值后普通调用同一 handler，不另设策略层。同一受监控 API 的分配、NX、输出、日志及归档仍由一个完整 handler 完成。
 
 ### 内存职责
 
@@ -75,18 +75,18 @@ static NTSTATUS NTAPI hook_ntdll_nt_write_virtual_memory(HANDLE process, PVOID a
     PVOID buffer, SIZE_T size, PSIZE_T written);
 /* runtime_int.h；API_SYSCALL 静态定义按名称引用以下 syscall handler 入口，编号在实际 ntdll 登记时解析。
  * 按系统调用入口惯例进入（GUEST、无项目锁、非 VEH）；以 SYSCALL_ARG 读取本次参数并调用同一同原型 handler，完成后回到返回地址。
- * 按 UC_ABI 关联实际 ABI 的链接版本，不增加导出地址发布或注册函数。 */
-NTSTATUS SYSCALL_HANDLER(memory_syscall_nt_write_virtual_memory) UC_ABI(memory_syscall_nt_write_virtual_memory);
-NTSTATUS SYSCALL_HANDLER(memory_syscall_nt_allocate_virtual_memory) UC_ABI(memory_syscall_nt_allocate_virtual_memory);
-NTSTATUS SYSCALL_HANDLER(memory_syscall_nt_allocate_virtual_memory_ex) UC_ABI(memory_syscall_nt_allocate_virtual_memory_ex);
-NTSTATUS SYSCALL_HANDLER(memory_syscall_nt_protect_virtual_memory) UC_ABI(memory_syscall_nt_protect_virtual_memory);
-NTSTATUS SYSCALL_HANDLER(memory_syscall_nt_free_virtual_memory) UC_ABI(memory_syscall_nt_free_virtual_memory);
-NTSTATUS SYSCALL_HANDLER(memory_syscall_nt_flush_instruction_cache) UC_ABI(memory_syscall_nt_flush_instruction_cache);
-NTSTATUS SYSCALL_HANDLER(memory_syscall_nt_query_virtual_memory) UC_ABI(memory_syscall_nt_query_virtual_memory);
-NTSTATUS SYSCALL_HANDLER(memory_syscall_nt_map_view_of_section) UC_ABI(memory_syscall_nt_map_view_of_section);
-NTSTATUS SYSCALL_HANDLER(memory_syscall_nt_map_view_of_section_ex) UC_ABI(memory_syscall_nt_map_view_of_section_ex);
-NTSTATUS SYSCALL_HANDLER(memory_syscall_nt_unmap_view_of_section) UC_ABI(memory_syscall_nt_unmap_view_of_section);
-NTSTATUS SYSCALL_HANDLER(memory_syscall_nt_unmap_view_of_section_ex) UC_ABI(memory_syscall_nt_unmap_view_of_section_ex);
+ * 按本构建 ABI 使用普通内部符号，不增加导出地址发布或注册函数。 */
+SYSCALL_HANDLER(memory_syscall_nt_write_virtual_memory);
+SYSCALL_HANDLER(memory_syscall_nt_allocate_virtual_memory);
+SYSCALL_HANDLER(memory_syscall_nt_allocate_virtual_memory_ex);
+SYSCALL_HANDLER(memory_syscall_nt_protect_virtual_memory);
+SYSCALL_HANDLER(memory_syscall_nt_free_virtual_memory);
+SYSCALL_HANDLER(memory_syscall_nt_flush_instruction_cache);
+SYSCALL_HANDLER(memory_syscall_nt_query_virtual_memory);
+SYSCALL_HANDLER(memory_syscall_nt_map_view_of_section);
+SYSCALL_HANDLER(memory_syscall_nt_map_view_of_section_ex);
+SYSCALL_HANDLER(memory_syscall_nt_unmap_view_of_section);
+SYSCALL_HANDLER(memory_syscall_nt_unmap_view_of_section_ex);
 ```
 
 本页普通入口由 `memory_hook.c` 以 `API_EXPORT` / `API_EXPORT_MODULE` 登记，syscall 参数入口以 `API_SYSCALL` / `API_SYSCALL_MODULE` 登记；两类定义复用原有布局和同 ABI 签名，`function` 分别指向本模式函数项。实际服务号在 ntdll 登记时解析，原函数地址继续从普通定义取得。完整结构和时序见 [api](../api/api.md#函数项与静态登记接口)及[静态登记宏](api_exports.md#静态登记宏)。
@@ -173,11 +173,11 @@ flowchart TD
     PROTECT["hook_kernel32_virtual_protect / hook_kernel32_virtual_protect_ex / hook_kernelbase_virtual_protect_from_app<br/>hook_ntdll_nt_protect_virtual_memory<br/>调用前借用 region 首页事实 → 原 Windows 改权 API"] --> PRESULT{"实际成功？"}
     PRESULT -->|否| RETURN
     PRESULT -->|是| PCOMMIT["memory_commit_protection<br/>本次普通调用完成撤 X、元数据与范围失效发布"]
-    PCOMMIT --> FINISH["本帧普通执行 protect_finish<br/>修正我方影子旧保护；记录干预"]
+    PCOMMIT --> FINISH["本帧直接处理旧保护输出<br/>修正我方影子旧保护；记录干预"]
     FINISH --> RETURN
     QUERY["hook_kernel32_virtual_query / hook_kernel32_virtual_query_ex / hook_ntdll_nt_query_virtual_memory<br/>原 Windows 基本查询成功"] --> QCOMMIT["query_view<br/>修正可见 Protect / AllocationProtect 并截断 RegionSize"]
     QCOMMIT --> RETURN
-    MAP["hook_kernel32_map_view_of_file / _ex / _ex_numa<br/>hook_kernelbase_map_view_of_file3 / _3_from_app / _from_app / _numa2<br/>hook_ntdll_nt_map_view_of_section / _ex<br/>原 Windows 映射成功"] --> MCOMMIT["当前 handler 直接消费实际映射范围 → memory_add_mapped<br/>按真实保护撤 X、登记范围并发布实际范围失效"]
+    MAP["hook_kernel32_map_view_of_file / _ex / _ex_numa<br/>hook_kernelbase_map_view_of_file3 / _3_from_app / _from_app / _numa2<br/>hook_ntdll_nt_map_view_of_section / _ex<br/>原 Windows 映射成功"] --> MCOMMIT["当前 handler 直接消费实际映射范围 → memory_mapping_prepare / memory_mapping_publish<br/>按真实保护撤 X、登记范围并发布实际范围失效"]
     MCOMMIT --> RETURN
     FREE["hook_kernel32_virtual_free / hook_kernel32_virtual_free_ex / hook_ntdll_nt_free_virtual_memory<br/>或 hook_kernel32_unmap_view_of_file / hook_kernelbase_unmap_view_of_file2 / hook_kernelbase_unmap_view_of_file_ex<br/>hook_ntdll_nt_unmap_view_of_section / hook_ntdll_nt_unmap_view_of_section_ex<br/>原 Windows 释放或解除映射成功"] --> REMOVE["memory_release：撤销归属、移除 region 并发布范围失效<br/>解除映射：region_remove 后发布范围失效<br/>decommit：仅发布实际范围失效 → 返回"]
     REMOVE --> RETURN
@@ -274,7 +274,7 @@ Win32 原调用返回非 NULL，或 Nt 原调用满足 `NT_SUCCESS`（含 `STATU
 
 映像视图（首页 `MEM_IMAGE`）的范围取头部 `SizeOfImage`，不将该范围之外的相邻页纳入映像登记或撤 X。
 
-取得范围后，HOOK 调用 `memory_add_mapped`：按 Windows 实际区段推进至请求范围末尾，已提交段使用实际保护，未提交段按无 X 处理。带 X 的段以 `memory_protect_host` 撤 X，再以原 X 调用 `region_add`；其余段登记为不可执行。SEC_IMAGE 视图与普通视图使用同一路径。
+取得范围后，HOOK 顺序调用 `memory_mapping_prepare` 与 `memory_mapping_publish`：按 Windows 实际区段推进至请求范围末尾，已提交段使用实际保护，未提交段按无 X 处理。带 X 的段以 `memory_protect_host` 撤 X，再以原 X 调用 `region_add`；其余段登记为不可执行。SEC_IMAGE 视图与普通视图使用同一路径。
 
 ### 解除映射
 
@@ -308,7 +308,7 @@ VirtualQuery(Ex) 返回非零，或 NtQueryVirtualMemory 以 `MemoryBasicInforma
 
 本次输出以首页的归属和可见保护值为准。遇到 region 归属或上述任一最终可见值不同的首个页时，HOOK 把 RegionSize 截断至该页起点。非页对齐的 region 边界推进至下一采样页，不作字节截断。AllocationProtect 按登记 X 收束我方撤 X 的查询视图，不改写非 X 原请求的系统结果。其它信息类原样返回，查询修正不打印干预行。
 
-分区依据来自当前状态契约：`memory_add_mapped`（见[映射](#映射)）按映像各原生保护区段登记，因此相邻段的 `allocation_x` 可以不同；之后跨段 Protect 只统一 `current_x`、保留 `allocation_x`。当同一个原生查询输出覆盖这些段时，仅比较 `current_x` 无法保证最终 AllocationProtect 相同。
+分区依据来自当前状态契约：映射完成路径（见[映射](#映射)）按映像各原生保护区段登记，因此相邻段的 `allocation_x` 可以不同；之后跨段 Protect 只统一 `current_x`、保留 `allocation_x`。当同一个原生查询输出覆盖这些段时，仅比较 `current_x` 无法保证最终 AllocationProtect 相同。
 
 ```mermaid
 flowchart LR
@@ -345,7 +345,7 @@ handler 在 GUEST 的真实调用帧调用原目标，不改参数、返回值�
 
 ## 跨进程写入归档
 
-`WriteProcessMemory`（kernel32 / kernelbase 的导出分别按实际入口地址绑定，共用 `hook_kernel32_write_process_memory` 处理逻辑）与 `NtWriteVirtualMemory` 共用归档规则，受监控 NT 入口覆盖本承载 ABI 的 Zw 同址别名与 syscall 门；WoW64 的 AMD64 写入不触发归档。先按原参数完成真实 Windows 调用，包括原完成量指针及 NULL；随后只在请求大小严格大于 `0x100` 且进程对象不是本进程时归档。Win32 返回非零对应 `True`，NT 使用 `NT_SUCCESS(status)` 对应 `True`，其余对应 `False`；失败和部分完成的失败状态同样保存全部请求数据，不根据完成量裁剪。
+`WriteProcessMemory`（kernel32 / kernelbase 的导出分别按实际入口地址绑定，共用 `hook_kernel32_write_process_memory` 处理逻辑）与 `NtWriteVirtualMemory` 共用归档规则，受监控 NT 入口覆盖本承载 ABI 的 Zw 同址别名与 syscall 门。先按原参数完成真实 Windows 调用，包括原完成量指针及 NULL；随后只在请求大小严格大于 `0x100` 且进程对象不是本进程时归档。Win32 返回非零对应 `True`，NT 使用 `NT_SUCCESS(status)` 对应 `True`，其余对应 `False`；失败和部分完成的失败状态同样保存全部请求数据，不根据完成量裁剪。
 
 归档内容为本次源缓冲区 `[buffer, buffer + size)`，不回读目标进程，不替换、读取或补写完成量输出。调用抛出异常而未正常返回时，沿 Windows 原帧分派与展开，没有返回状态，不归档该次调用。源缓冲区和目标句柄在 handler 返回前的寿命、同步由样本维持。
 
@@ -378,10 +378,12 @@ static void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buff
 ```c
 /* runtime/handler/memory_hook.c 的文件私有声明。 */
 static bool alloc_commit(DWORD type, DWORD protect, gaddr_t base, uint64_t n); /* 提交实际分配效果；返回是否发生我方 NX 干预供日志使用。 */
-/* 以下共同干预步骤只消费本次原返回及必要局部输入，失败保留原结果，成功才提交既定元数据。
- * previous/address/size 槽均为本次借用，不保存；我方撤 X 系统调用失败沿本章边界终止。 */
-static void protect_finish(const api_export_t *function, bool fix, bool previous_x, bool removed, DWORD protect,
-                           DWORD *previous, bool nt, uint32_t result);
+/* 当前调用帧中转换我方执行权限影子，无锁、分配或对象借用。 */
+static DWORD memory_host_protection(DWORD protection);
+static DWORD memory_guest_protection(DWORD protection, bool executable);
+/* 原缓存刷新已经成功；按请求的实际映射类型发布范围或全清事件。
+ * 只借用本次地址和长度，不取得映射所有权；内部查询失败沿 common。 */
+static void cache_flush_request(const void *address, SIZE_T size);
 /* 在当前 GUEST handler 帧查询同一 AllocationBase 的完整连续范围，不持项目锁、非 VEH。
  * release / 解除映射在原调用前使用；Win32 零长度 decommit 在原调用成功后使用仍保留的 reservation。
  * base/n 仅借用本次调用栈的输出槽，不取得分配所有权、不建立分配副本；查询失败沿本章内部失败边界。 */

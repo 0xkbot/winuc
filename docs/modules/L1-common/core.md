@@ -14,7 +14,7 @@ core 是 L1 common 的系统底座，向 loader 与 runtime 提供后端私有�
 
 ### 系统补充声明
 
-这些是当前支持平台实际使用的系统 ABI 补充声明。用户态 Windows SDK 未提供完整声明的入口和类型由 `common.h` 补齐；SDK 已提供的类型直接复用，不把必要系统布局另建为后端状态协议。`MemoryBasicInformation` 是样本 Nt 页查询的实际信息类，普通后端页查询直接使用 VirtualQuery；`INITIAL_TEB` 与 `RtlCreateUserStack` / `RtlFreeUserStack` 由 runtime 的栈取得与释放帧使用，CONTEXT 布局与栈资源的使用约束分别见 [context](../L2-runtime/context/context.md#系统布局与复制) 和 [执行栈](../L2-runtime/thread.md#线程自有-host-栈)。补充声明按实际外部 ABI 编译，不引入 WDK 依赖。
+这些是当前支持平台实际使用的系统 ABI 补充声明。用户态 Windows SDK 未提供完整声明的入口和类型由 `common.h` 补齐；SDK 已提供的类型直接复用，不把必要系统布局另建为后端状态协议。`MemoryBasicInformation` 是样本 Nt 页查询的实际信息类，普通后端页查询直接使用 VirtualQuery；`INITIAL_TEB` 与 `RtlCreateUserStack` / `RtlFreeUserStack` 由 runtime 的栈取得与释放帧使用，CONTEXT 布局与栈资源的使用约束分别见 [context](../L2-runtime/context.md#系统布局与复制) 和 [执行栈](../L2-runtime/thread.md#线程自有-host-栈)。补充声明按实际外部 ABI 编译，不引入 WDK 依赖。
 
 ```c
 typedef enum _MEMORY_INFORMATION_CLASS {
@@ -38,18 +38,10 @@ OldInitialTeb 是系统布局的旧栈槽，不是后端另一份执行栈。Sta
 
 ### 地址、布局与粒度声明
 
-`gaddr_t` 保留样本地址的数值宽度；普通对象和函数指针使用承载 ABI 的原生宽度。必要 AMD64 代码读取 PE32 对象时，`UC_HOST_PTR` 只表达该对象原有的4字节指针字段。`common_init` 唯一初始化页面与分配粒度，不为两种执行模式各建一套系统入口。
+`gaddr_t` 保留样本地址的数值宽度；普通对象和函数指针使用承载 ABI 的原生宽度。两种位数独立构建，不建立跨位数对象视图。`common_init` 唯一初始化页面与分配粒度。
 
 ```c
 typedef uint64_t gaddr_t; /* GUEST 地址数值，不是后端对象指针。 */
-/* 仅用于 HOST 对象中会被保留的 AMD64 执行代码读取的指针字段及根。
- * 承载编译时为空，使用普通 C 指针；PE32 内嵌 AMD64 读取者使用4字节指针槽，
- * 读出后零扩展为当前代码的原生指针。普通接口参数不使用此宏。 */
-#if defined(UC_WIN_EMBED_X64)
-#define UC_HOST_PTR __ptr32 __uptr
-#else
-#define UC_HOST_PTR
-#endif
 /* common_init 从 GetSystemInfo 取得；memory、栈和范围算法分别按页面与 reservation 粒度处理。 */
 extern DWORD g_page_size;
 extern DWORD g_allocation_granularity;
@@ -100,7 +92,7 @@ common 私有堆只承担后端自有存储，包括 thread 的固定样本寻�
 ```c
 /* HOST 后端模块 TLS 块的前导子结构；runtime_int.h 的 runtime_host_tls_t 以它为首字段。
  * 仅 thread_log_file 为 common 字段，其余字段属于 runtime 各模块。块由 runtime 持有；
- * 布局由承载 ABI 定义（PE32 指针字段为4字节），GUEST / AMD64 经 common_thread_tls()
+ * 布局由承载 ABI 定义（PE32 指针字段为4字节），GUEST 经 common_thread_tls()
  * 与 offsetof 访问同一块。 */
 typedef struct common_host_tls {
     uint64_t thread_log_file;
@@ -113,10 +105,9 @@ typedef struct common_host_tls {
 extern __declspec(thread) void *common_host_tls_slot;
 /* 本真实线程 HOST/GUEST 均可调用，入口按实际 ABI 编译。
  * 按后端承载 PE 对应的系统 TLS 布局，从真实 TEB 当前原表定位本模块的同一槽，
- * WoW64 从 PE32 模块块读取4字节定位槽并零扩展；内嵌版本不经 AMD64 TLS 变量声明访问该槽。
  * 返回槽内 HOST 后端元数据地址，不读取仿真样本表。
  * 不取锁、不分配、不阻塞、不切换上下文，借用至配对环境回收，不转移所有权。 */
-void * common_thread_tls(void) UC_ABI(common_thread_tls);
+void * common_thread_tls(void);
 ```
 
 以下定位能力只返回当前真实线程 HOST 后端模块 TLS 块的地址，不解释 Uc、执行阶段或业务字段，因此归 common；各消费者读取自身字段。系统原表共用，样本与宿主模块的数据块由 Windows 模块索引区分；common 不复制系统表或数据块。配对环境的建立、回收及时序由 [runtime 线程环境](../L2-runtime/thread.md#后端-tls-定位)定义，各模块直接读取自身字段。
@@ -127,9 +118,9 @@ void * common_thread_tls(void) UC_ABI(common_thread_tls);
 
 HOST/GUEST 的同步文件输出、基本页查询、改权、分配释放、指令缓存刷新、对象比较和进程终止分别直接使用 WriteFile、VirtualQuery、VirtualProtect、VirtualAlloc / VirtualFree、FlushInstructionCache、CompareObjectHandles 和 TerminateProcess。每个调用点按实际 ABI 交付参数和消费输出；HOST/GUEST 归属不选择另一套系统入口。WoW64 的普通调用使用原 x86 API，由 Windows/Wine 维护服务转换和返回；原生 x64 后端使用自己的 AMD64 API。
 
-CPU 的高地址寻址能力来自实际进入的 x64 模式，SDK 原型则决定参数和输出的布局。二者分别沿实际访问链与调用边界判断，不为普通系统操作建立私有 NT 表、存根页、函数地址与参数数组包装。现场安装、仿真故障投递及具体 handler 所需系统接口仍归所属 runtime 模块，不能据此恢复 L1 的通用 NT 调度。对应系统能力见 [WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile)、[VirtualQuery](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualquery)、[VirtualProtect](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualprotect)、[内存分配](https://learn.microsoft.com/en-us/windows/win32/memory/reserving-and-committing-memory)、[FlushInstructionCache](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-flushinstructioncache)、[CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles) 和 [TerminateProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess)。
+高地址寻址由64位后端承担，SDK 原型则决定参数和输出的布局。二者分别沿实际访问链与调用边界判断，不为普通系统操作建立私有 NT 表、存根页、函数地址与参数数组包装。现场安装、仿真故障投递及具体 handler 所需系统接口仍归所属 runtime 模块，不能据此恢复 L1 的通用 NT 调度。对应系统能力见 [WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile)、[VirtualQuery](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualquery)、[VirtualProtect](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualprotect)、[内存分配](https://learn.microsoft.com/en-us/windows/win32/memory/reserving-and-committing-memory)、[FlushInstructionCache](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-flushinstructioncache)、[CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles) 和 [TerminateProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess)。
 
-CONTEXT 布局状态、初始化与存储接口由 context 唯一持有，common 不保存副本或转发入口；大小、组与有效 mask 的规则统一见[系统布局与复制](../L2-runtime/context/context.md#系统布局与复制)。
+CONTEXT 布局状态、初始化与存储接口由 context 唯一持有，common 不保存副本或转发入口；大小、组与有效 mask 的规则统一见[系统布局与复制](../L2-runtime/context.md#系统布局与复制)。
 
 trace 统一持有日志目录、诊断文件与线程日志句柄（[职责与输出](trace.md#职责与输出)），不另外保存目录或句柄副本。
 
@@ -141,7 +132,7 @@ common_init 在当前初始化帧用 GetSystemInfo 取得页面与分配粒度�
 
 core.c 唯一持有 bool g_platform_wine。loader 的唯一 InitOnce 回调在 common_platform_init 中，以承载 ABI 的 ntdll 是否导出 wine_get_version 取得平台事实；WoW64 只使用 x86 ntdll。此后直到进程退出只读，exception、syscall 和 thread 消费它选择既定平台路径，crypto 消费它选择原 033 或真实 032；各消费者不保存副本，不重复探测，不增加初始化步骤。common.h 公开只读借用约束，Windows 在进程结束时回收全局存储。
 
-普通接口使用当前调用 ABI，PE32 共享对象字段使用其4字节指针槽；Windows 参数和输出使用实际外部原型。WoW64 不因样本的逻辑 CPU 进入 AMD64 就解析另一份 ntdll 或建立 x64 调用监控。
+普通接口、对象指针和 Windows 参数均使用本构建 ABI，32 位与64位后端分别访问自身进程的对象。
 
 ### 系统入口与对象身份
 
@@ -151,7 +142,7 @@ HOST/GUEST 的 VirtualQuery / VirtualProtect 直接作用于本进程，不取�
 
 对象身份在实际调用帧直接使用 CompareObjectHandles，不为两个句柄建立另一位数调用包。比较不推导权限、不复制句柄、不建立对象关系表，也不改变后续原 API 的结果。
 
-## 文件私有状态
+## 实现状态
 
 ```c
 /* common_init 用 HeapCreate 取得唯一私有堆，common_alloc/free 使用该句柄；
@@ -182,29 +173,17 @@ flowchart TD
 
 ## 访存与参数
 
-后端普通对象、指针和 SDK 借用类型使用承载 ABI 的原生布局，PE32 为32位指针；gaddr_t、CPU 寄存器等数值按实际表示需要保留64位。对象读取直接使用 memcpy，不因 HOST/GUEST 归属另建复制协议。必要 AMD64 代码借用 PE32 对象时，按显式 PE32 字段布局读取；外部系统输出按真实 ABI 解释。
+后端普通对象、指针和 SDK 借用类型使用本构建 ABI 的原生布局，32 位指针定位32位进程对象，64 位指针定位64位进程对象。gaddr_t、CPU 寄存器等数值按实际需要保留宽度，不能据此在32位后端解引用64位地址。对象读取直接使用本处实际 C 指针和 memcpy，长度、有效期和异常边界沿原调用链。
 
-普通内存读取直接使用本处原生指针和 memcpy，不增加按环境、位数或初始化阶段划分的复制服务。32位对象指针只定位其可表达的后端对象；需要保留高地址的来源先作为 gaddr_t 数值传递，实际高地址解引用发生在已经进入 x64 模式且按 AMD64 编译的代码中。不能将该数值先转成 x86 指针再扩展。长度、对象期限和异常边界沿原调用链。
-
-WoW64 的 core 初始化与平台识别均沿 x86 调用链完成，不为读取 PEB64 或原生 ntdll 增加 AMD64 初始化入口。样本高地址和完整 CPU 数值仍按实际宽度表示；必要的真实高地址访存归 runtime 的实际 AMD64 指令路径，不由 common 提供读取服务或系统代读。
-
-| 执行场景 | 所在调用环境 | 随后执行及边界 |
-|---|---|---|
-| WoW64 HOST 普通系统调用 | 保留原 x86 调用帧 | 原 API 和服务沿 WoW64 系统转换及返回流程使用；HOST 本端的天堂之门执行保持调用归属 |
-| 原生 x64 后端的 handler | 实际目标属于承载 AMD64 ABI | 按真实原型执行 handler；WoW64 的 AMD64 目标直接执行原函数，不关联 handler 或签名 |
-| GUEST 的普通数据处理 | 当前执行环境保持不变，使用承载对象的字段布局及普通接口 | 直接更新唯一元数据、读取既有 CPU；外部 IO 按真实原型处理，不切 HOST，不建立参数包与 owner 入口 |
-| WoW64 x64 GUEST 交回 x86 HOST | 保存实际来源所需的样本值 | context_transfer 直接恢复 HOST 原 x86 续行、独立栈和环境，不先进入 GUEST32；见[切换边界](../L2-runtime/context/context.md#线程上下文切换) |
-| WoW64 样本的 AMD64 调用与系统门 | 当前真实调用帧已处于 AMD64 | 保留样本原目标、服务号与参数直接执行，不解析高地址 ntdll，不关联 handler、签名或调用日志 |
+HOST/GUEST 使用同位数的两套独立上下文，访问唯一后端元数据时保持当前环境；只有执行交接才调用 context_transfer。普通 Windows API、日志和私有堆操作按本构建 ABI 调用，不建立跨位数代码、读取服务、调用包或系统代读。32 位程序的 WoW64 系统转换由 Windows/Wine 自行维护。
 
 | 共同边界 | 约束 |
 |---|---|
-| 调用与环境 | 后端仅经一次线程上下文切换恢复目标模式与环境；函数调用按实际绑定 ABI 执行，不建立独立位数转换 |
-| 现场范围 | 函数级 HOST 交回按真实续行 ABI 保存，NX 输入按系统实际有效组消费；Suspend 将被中断 HOST 的实际 CONTEXT（含硬件调试组）保存到线程身份记录，Resume 从记录恢复；非 CPU 环境复用既有 context 字段，见[context](../L2-runtime/context/context.md#现场范围)与[线程职责](../L2-runtime/handler/thread.md#线程职责) |
-| 调用与错误值 | 查询、分配、释放、改权、复制均不取项目锁、不执行 guest 指令；错误值只随环境切换交接，不另设逐调用保护 |
-| 代码承载 | WoW64 必要 AMD64 现场交接、访存和原生门代码位于后端既有的 [PE32 原生代码承载节](../L2-runtime/context/context_carrier.md#pe32-内的原生代码承载)；异常接入沿 x86 系统链，不另载 64 位 DLL，也不建立 RPC、会话或替代调度 |
-| 普通参数与探测 | 原 API 参数、guest 指令访存沿所属路径；内部数据直接访问，不建立失败观察或代读协议 |
-
-调用方先沿天堂之门的切入和返回位置确认实际访问模式，再追踪完整地址的传递、来源与有效期。本端高地址读取在 x64 模式中直接消费同一进程映射，保留所属 HOST/GUEST 的调用关系；其机制见[天堂之门的影响与调用责任](../../windows/wow64.md#天堂之门的影响与调用责任)。外部系统调用使用实际入口的真实原型和参数宽度，不将访问内部对象包装成另一 ABI 的函数调用。
+| 现场范围 | HOST 普通续行按本 ABI 保存，NX 按系统有效组消费；暂停 HOST CONTEXT 含硬件调试组，归线程身份记录 |
+| 独立环境 | 切换保存来源并安装目标的栈边界、错误值及 x86 SEH；不复制系统 TLS 根 |
+| 数据访问 | 直接按本构建原生指针和对象布局访问，不因 HOST/GUEST 归属另建服务 |
+| 错误值 | 只随环境切换保存和安装，不逐函数保护 |
+| 系统调用 | 准确原型、真实调用帧与原系统结果，不维护私有 NT 表或存根 |
 
 | 实际消费者 | 数据来源与动作 | 边界 |
 |---|---|---|
@@ -229,7 +208,7 @@ WoW64 的 core 初始化与平台识别均沿 x86 调用链完成，不为读取
 
 线程后端元数据的定位及字段归 [runtime 线程文档](../L2-runtime/thread.md#后端-tls-定位)，脚本 reservation 的取得与释放归 [memory](../L2-runtime/memory/memory.md#脚本分配归属)。标准未处理回调的登记、原样本处理及 UC_ERR_EXCEPTION 通知归 [异常交接](../L2-runtime/execute.md#真实调用返回与异常)，common 不增加第二套现场或收尾协议。
 
-LastError 与 TEB.LastStatusValue 归所属 HOST/GUEST 环境持有，只在[线程上下文切换](../L2-runtime/context/context.md#线程上下文切换)时采集切出端的即时值并安装切入端的值。WoW64 交接分别处理实际 TEB32/TEB64 字段，不建立逐函数错误快照接口。
+LastError 与 TEB.LastStatusValue 归所属 HOST/GUEST 环境持有，只在[线程上下文切换](../L2-runtime/context.md#线程上下文切换)时采集切出端的即时值并安装切入端的值。32位交接处理 TEB32 字段，64位交接处理 TEB64 字段，不建立逐函数错误快照接口。
 
 handler 内的查询、转换、日志和资源收尾属于对应 API 的处理，沿当前真实调用帧执行，不额外保存恢复错误值，也不为保护错误值切换执行域。API 契约要求设置错误值时直接写当前环境；实际失败的状态在发现处取得后交原有返回或诊断边界。
 

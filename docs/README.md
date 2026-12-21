@@ -15,7 +15,7 @@ WinUc 用 Unicorn 仿真样本指令，在同一进程中复用真实 Windows/Wi
 
 ## 内部设计
 
-维护者先读 [AGENTS.md 的核心概念](../AGENTS.md#核心概念真实线程上下文与-abi)和[架构中的线程上下文基础](architecture.md#线程上下文基础)，再沿完整执行主线进入所属模块。模块主文档说明职责与协作，具体实现文档给出完整类型、接口、时序和失败边界，并标明声明头文件、实现源文件及实际消费者；文件私有类型也在所属文档中完整定义。
+维护者先读 [AGENTS.md 的核心概念](../AGENTS.md#核心概念真实线程上下文与-abi)和[架构中的线程上下文基础](architecture.md#线程上下文基础)，再沿完整执行主线进入所属模块。模块主文档说明职责与协作。runtime 内多文件模块使用所属目录的模块头与内部头；文件私有定义不再集中到 runtime_int.h。具体实现文档给出完整类型、接口、时序和失败边界，并标明声明头文件、实现源文件及实际消费者；文件私有类型也在所属文档中完整定义。
 
 | 审计内容 | 所属主题中的表达要求 |
 |---|---|
@@ -34,13 +34,13 @@ WinUc 用 Unicorn 仿真样本指令，在同一进程中复用真实 Windows/Wi
 | L2 runtime（含内存、API 分发及全部 handler） | `src/backend/runtime/` | [runtime](modules/L2-runtime/runtime.md) |
 | L3 loader | `src/backend/loader/` | [loader](modules/L3-loader/loader.md) |
 
-runtime 按完整模块集中维护：[现场与交接](modules/L2-runtime/context/context.md)、[内存与缓存](modules/L2-runtime/memory/memory.md)、[API 分发](modules/L2-runtime/api/api.md)、[handler](modules/L2-runtime/handler/handler.md)。多文件模块按源码文件拆为同名子目录中的主文档与子文档：[context](modules/L2-runtime/context/context.md) 含 context_carrier；[memory](modules/L2-runtime/memory/memory.md) 含 region、uc_memory、access、atomic、cache；[api](modules/L2-runtime/api/api.md) 含 call、syscall；handler 下 [硬件画像](modules/L2-runtime/handler/hardware/hardware.md) 含 hardware_topology、hardware_query，[WMI](modules/L2-runtime/handler/wbem/wbem.md) 含 wbem_query、wbem_enum、wbem_view。
+runtime 按完整模块集中维护：[现场与交接](modules/L2-runtime/context.md)、[内存与缓存](modules/L2-runtime/memory/memory.md)、[API 分发](modules/L2-runtime/api/api.md)、[handler](modules/L2-runtime/handler/handler.md)。[context](modules/L2-runtime/context.md) 在层目录单篇集中维护现场与交接。多文件模块按源码文件拆为同名子目录中的主文档与子文档：[memory](modules/L2-runtime/memory/memory.md) 含 region、uc_memory、access、atomic、cache；[api](modules/L2-runtime/api/api.md) 含 call、syscall；handler 下 [硬件画像](modules/L2-runtime/handler/hardware/hardware.md) 含 hardware_topology、hardware_query，[WMI](modules/L2-runtime/handler/wbem/wbem.md) 含 wbem_profile、wbem_query、wbem_enum、wbem_view。
 
 Python 使用契约归 [python.md](python.md)，不另立后端依赖层。
 
-维护边界以[唯一环境切换契约](modules/L2-runtime/execute.md#唯一环境切换契约)为准：每个真实线程只有一个 Uc，唯一槽在同一全局线程记录中，HOST 后端 TLS 持有记录定位与配对环境；记录期限覆盖配对，Uc 关闭保留线程环境及固定样本寻址表。系统 TLS 交 Windows 维护；固定样本表的结构、寻址和回收归 [thread](modules/L2-runtime/thread.md#静态-tls-寻址视图)，非 TLS 环境交接归 [context](modules/L2-runtime/context/context.md#配对环境建立与回收)。沿函数流程从[架构函数总图](architecture.md#函数控制流交接图)进入各模块图；图描述设计接口、所属环境内的普通调用和真实完成边界。
+维护边界以[唯一环境切换契约](modules/L2-runtime/execute.md#唯一环境切换契约)为准：每个真实线程只有一个 Uc，唯一槽在同一全局线程记录中，HOST 后端 TLS 持有记录定位与配对环境；记录期限覆盖配对，Uc 关闭保留线程环境及固定样本寻址表。系统 TLS 交 Windows 维护；固定样本表的结构、寻址和回收归 [thread](modules/L2-runtime/thread.md#静态-tls-寻址视图)，非 TLS 环境交接归 [context](modules/L2-runtime/context.md#配对环境建立与回收)。沿函数流程从[架构函数总图](architecture.md#函数控制流交接图)进入各模块图；图描述设计接口、所属环境内的普通调用和真实完成边界。
 
-WoW64 只监控 x86 API 和系统调用；天堂之门的 x64 指令、原生接口和门执行及返回仍保留，但不进入 x64 handler、签名、API 日志或干预。原生 x64 后端继续监控其承载 ABI，范围见[项目平台](architecture.md#平台范围)。
+32 位后端只执行 x86 样本，64 位后端只执行 AMD64 样本，Python 与后端位数一致。各自完整监控本位数 API、系统调用与异常，不支持天堂之门或跨位数执行，见[项目平台](architecture.md#平台范围)。
 
 ### 执行机制阅读路径
 
@@ -48,13 +48,13 @@ WoW64 只监控 x86 API 和系统调用；天堂之门的 x64 指令、原生接
 
 | 要理解的关系 | 连续阅读 |
 |---|---|
-| HOST/GUEST、真实 CPU 与 Uc 逻辑 CPU | [架构基础](architecture.md#线程上下文基础) → [执行边界](modules/L2-runtime/execute.md#唯一环境切换契约) → [现场交接](modules/L2-runtime/context/context.md#线程上下文切换) |
-| 天堂之门与 WoW64 原 x86 服务 | [模式影响](windows/wow64.md#天堂之门的影响与调用责任) → [系统服务往返](windows/wow64.md#一次-x86-系统服务的完整往返) → [内部与外部调用边界](modules/L2-runtime/context/context.md#统一内部接口与外部调用边界) |
-| 实际地址、handler ABI 与静态登记 | [API 绑定](modules/L2-runtime/api/api.md#注册与填表) → [静态登记](modules/L2-runtime/handler/api_exports.md#静态登记宏) → [PE32 承载](modules/L2-runtime/context/context_carrier.md#pe32-内的原生代码承载) |
+| HOST/GUEST、真实 CPU 与 Uc 逻辑 CPU | [架构基础](architecture.md#线程上下文基础) → [执行边界](modules/L2-runtime/execute.md#唯一环境切换契约) → [现场交接](modules/L2-runtime/context.md#线程上下文切换) |
+| 32 位程序的 WoW64 系统服务 | [系统服务往返](windows/wow64.md#一次-x86-系统服务的完整往返) → [内部与外部调用边界](modules/L2-runtime/context.md#统一内部接口与外部调用边界) |
+| 实际地址、handler ABI 与静态登记 | [API 绑定](modules/L2-runtime/api/api.md#注册与填表) → [静态登记](modules/L2-runtime/handler/api_exports.md#静态登记宏) |
 | NT 函数指针调用与直接系统调用 | [两类登记与服务号索引](modules/L2-runtime/api/api.md#系统调用索引与登记) → [实际 ntdll 编号解析](modules/L2-runtime/api/syscall.md#服务号解析接口) → [门准备与覆盖范围](modules/L2-runtime/api/syscall.md#运行期编号来源与覆盖范围) |
-| 暂停恢复时的真实线程上下文与 Uc 逻辑 CPU | [线程身份](modules/L2-runtime/thread.md#线程身份索引) → [线程 handler](modules/L2-runtime/handler/thread.md#线程职责) → [系统现场](modules/L2-runtime/context/context.md#context-访问) |
+| 暂停恢复时的真实线程上下文与 Uc 逻辑 CPU | [线程身份](modules/L2-runtime/thread.md#线程身份索引) → [线程 handler](modules/L2-runtime/handler/thread.md#线程职责) → [系统现场](modules/L2-runtime/context.md#context-访问) |
 | 原参数、TLS 匹配数据与返回日志 | [调用记录](modules/L2-runtime/api/call.md#待返回记录与范围) → [返回打印](modules/L2-runtime/api/call.md#返回时统一打印) → [系统调用门](modules/L2-runtime/api/syscall.md#原生门代码与返回出口) |
-| callback、异常和实际续行 | [真实调用](modules/L2-runtime/execute.md#真实调用返回与异常) → [NX 交接](modules/L2-runtime/context/context.md#nx-交接) → [异常投递与通知](modules/L2-runtime/exception.md#函数控制流交接图) |
+| callback、异常和实际续行 | [真实调用](modules/L2-runtime/execute.md#真实调用返回与异常) → [NX 交接](modules/L2-runtime/context.md#nx-交接) → [异常投递与通知](modules/L2-runtime/exception.md#函数控制流交接图) |
 
 ## handler 契约
 

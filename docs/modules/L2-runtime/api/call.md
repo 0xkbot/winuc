@@ -4,10 +4,9 @@
 
 ## 用途
 
-call.c 只为承载 ABI 的普通 API 保存名称、实参及返回匹配信息，实际返回时统一打印。WoW64 的 x64 目标直接沿原 GUEST 调用执行，call 不选 handler、不读取其参数或返回地址，不追加、消费或清空待返回记录；停止和继续不改变既有 x86 记录。原生 x64 后端继续完整记录其 x64 API。系统调用记录归 [syscall](syscall.md)，共用本页的实参采集和格式化。调用准备与返回在 HOST、无项目锁且非 VEH；handler 在所属 GUEST 原帧中执行。
+call.c 为本构建位数的普通 API 保存名称、实参及返回匹配信息，实际返回时统一打印。32 位后端处理 x86 调用，64 位后端处理 AMD64 调用，不保留另一位数的直接执行或日志旁路。系统调用记录归 [syscall](syscall.md)，共用本页的实参采集和格式化。调用准备与返回在 HOST、无项目锁且非 VEH；handler 在所属 GUEST 原帧中执行。
 
 - 只消费 api 已关联的函数、handler 和签名，不查导出、不执行 `sigdb_find`、不维护名称缓存。
-- WoW64 当前 GUEST 为 AMD64 时，`call_prepare` 保留原目标 PC，不查询 API 监控索引、不读参数栈；`call_return` 不匹配或消费 x86 待返回记录。实际恢复 x86 续行后，原 x86 记录继续沿真实返回边界消费。
 - 签名只用于日志取值，不参与参数传递或执行；无业务处理的目标沿原帧执行。承载 ABI 的调用日志始终开启，日志设施按可用契约使用，不设计其自身失败的处理（见 [trace](../../L1-common/trace.md#日志写入声明)）。
 - 调用与返回不安装现场、不执行 Windows 调用：`call_prepare` 只修改本次交接 CPU 的入口 PC，现场安装与上下文切换归 context 和 runtime；仿真故障的投递与分派归 [exception](../exception.md#仿真指令故障向-windows-投递)，call 不参与异常分派。
 - API 名称、参数与结果统一由真实返回时的 HOST 路径写出；入口只采集待返回记录。调用记录只在 HOST 读写，handler 不接触。
@@ -52,7 +51,7 @@ typedef struct call_pending {
 ```c
 typedef struct call_state call_state_t;
 struct call_state {
-    call_pending_t * UC_HOST_PTR pending; // call 拥有的私有数组；扩容更新，Uc 关闭直接释放
+    call_pending_t * pending; // call 拥有的私有数组；扩容更新，Uc 关闭直接释放
     uint64_t pending_count, pending_capacity; // 入口追加/返回消费维护有效数；扩容维护容量，无跨线程共享
 };
 /* call 唯一权威槽；
@@ -61,7 +60,7 @@ struct call_state {
  * 每个存活Uc使用本线程唯一state；不因停止、执行返回或未处理异常通知回收pending。 */
 ```
 
-state 和 pending 的普通指针使用承载 ABI 宽度；返回 PC 与需要的数值保留其声明宽度。内嵌 AMD64 仅通过共享 TLS 结构布局定位执行字段，不采集业务参数；guest 地址只借用当前进程对象。name、arguments 及 pending 数组属于 call 自有存储。数组扩容只迁移记录条目并转移其中 name、arguments 的所有权，不重新采集实参，也不释放仍由迁移后记录持有的存储。签名图由当前调用的采集与返回格式化路径只读消费。同一真实线程按 UC 接口前提访问，不增加共享锁；跨线程 Uc 定位不转移 call 状态的所有权。
+state 和 pending 的普通指针使用承载 ABI 宽度；返回 PC 与需要的数值保留其声明宽度。guest 地址只借用当前进程对象。name、arguments 及 pending 数组属于 call 自有存储。数组扩容只迁移记录条目并转移其中 name、arguments 的所有权，不重新采集实参，也不释放仍由迁移后记录持有的存储。签名图由当前调用的采集与返回格式化路径只读消费。同一真实线程按 UC 接口前提访问，不增加共享锁；跨线程 Uc 定位不转移 call 状态的所有权。
 
 ### 待返回记录与范围
 
@@ -128,7 +127,7 @@ void call_return(call_state_t * state, const runtime_cpu_state_t * returned);
 char * call_format_wide(const wchar_t * text, uint64_t count);
 ```
 
-runtime 在用户 hook 返回、Unicorn 仿真循环退出后，把当前 Uc CPU 导出为本次调用帧拥有的 GUEST CPU 现场。`call_prepare` 只修改同一现场的普通调用目标，随后正常返回 runtime；context 负责安装该现场并切换执行域。初始化由 `api_init` 登记模块通知、建立模块及符号索引，之后才允许 guest 执行。内部声明归 `runtime.h` 与 `runtime_int.h`。
+runtime 在用户 hook 返回、Unicorn 仿真循环退出后，把当前 Uc CPU 导出为本次调用帧拥有的 GUEST CPU 现场。`call_prepare` 只修改同一现场的普通调用目标，随后正常返回 runtime；context 负责安装该现场并切换执行域。初始化由 `api_init` 登记模块通知、建立模块及符号索引，之后才允许 guest 执行。函数项与通用格式化入口归 `api.h`，调用记录和执行协作声明归 `api_int.h`。
 
 | 普通调用步骤 | 现场、参数与生命周期 |
 |---|---|
@@ -142,7 +141,7 @@ runtime 在用户 hook 返回、Unicorn 仿真循环退出后，把当前 Uc CPU
 
 ```mermaid
 flowchart LR
-    target[原 Windows 目标 / COM 方法] --> match[api_match：模块范围二分，再按模块内地址二分]
+    target[原 Windows 目标 / COM 方法] --> match[api_match：模块范围二分，再按模块内精确匹配]
     match --> log[保存名称、实参值及返回匹配信息]
     log --> select{函数项 hook 非零？}
     select -->|是| hook[保持原 ABI 进入同原型 handler]
@@ -198,7 +197,7 @@ sequenceDiagram
     E->>E: 从实际返回现场继续仿真
 ```
 
-HOOK 的 C 帧保留在样本栈上；原 API、回调前后的执行以及结果处理均使用样本环境。真实形参、必要的原请求和局部返回值共同表达本次业务。公开分析停止时，Windows 在途调用帧保留在 GUEST 栈上，待返回日志记录仍由 `runtime_host_tls_t.call` 持有；记录由实际调用结束后的现场消费；系统未处理异常回调通知 Python 时，不据此认定调用完成或丢弃记录。完整线程上下文交接见 [runtime](../context/context.md#线程上下文切换)。
+HOOK 的 C 帧保留在样本栈上；原 API、回调前后的执行以及结果处理均使用样本环境。真实形参、必要的原请求和局部返回值共同表达本次业务。公开分析停止时，Windows 在途调用帧保留在 GUEST 栈上，待返回日志记录仍由 `runtime_host_tls_t.call` 持有；记录由实际调用结束后的现场消费；系统未处理异常回调通知 Python 时，不据此认定调用完成或丢弃记录。完整线程上下文交接见 [runtime](../context.md#线程上下文切换)。
 
 对于内存保护、延时、反调试、画像输出及 UI 自动确认等干预，具体 HOOK 在消费完本次输出和状态后，直接调用 `trace_log`（格式约定见[干预行为日志的输出约定](#干预行为日志的输出约定)），打印动作、必要的前后值和有效完成量；不打印本次调用的返回值，返回值由真实返回后的统一 API 日志给出。日志值来自准确原型的形参及局部返回值；没有取得的原值直接省略，不为日志额外执行原 API。干预日志不依赖 SDK 签名，按实际干预记录。
 
@@ -241,7 +240,7 @@ typedef struct text {
     char * data;                 // put 取得/扩容的私有字节区；格式化读取，本次调用结束释放
     uint64_t length, capacity;    // put 维护已写长度/分配容量；本次文本构造消费
 } text_t;
-/* 只在入口采集借用本次已导出的 GUEST CPU 及原参数区；实际 CS 给出 x86/AMD64 模式，生成签名给出具体调用约定、值宽度和位置。
+/* 只在入口采集借用本次已导出的 GUEST CPU 及原参数区；本构建位数确定寄存器宽度，生成签名给出具体调用约定、值宽度和位置。
  * 普通参数在替换目标前取值保存；syscall使用R10/RDX/R8/R9及原RSP+0x28，
  * x86使用EDX+8或EDX。
  * 只读已有CPU及相关内存；内存以本处原生指针memcpy，不驱动现场安装或参数传递。 */
@@ -265,18 +264,18 @@ typedef struct value_place {
 
 ### 参数观察和格式化的内部声明
 
-采集从本次 GUEST CPU 的 CS 及 SP 确定模式与参数区，具体调用 ABI 的寄存器和栈位置由目标生成签名给出；这些普通字段操作不另建访问函数。
+采集从本构建 ABI 及 GUEST CPU 的 SP 确定参数区，具体调用 ABI 的寄存器和栈位置由目标生成签名给出；这些普通字段操作不另建访问函数。
 
 下列函数在 HOST、无项目锁、非 VEH；入口只按 ABI 取得实参逻辑值，返回格式化使用保存字节及实际返回现场。私有存储取得、日志写入可能同步阻塞，不执行 guest，不为日志改变实际参数传递。字段和指针目标按下文的类型及格式规则展示。普通调用与系统调用共用本页的入口采集及统一格式化实现；两者仍分别持有自己的待返回队列。
 
 ```c
-/* runtime_int.h；实现在 call.c，普通调用及 syscall 入口共同消费。
+/* api_int.h；实现在 call.c，普通调用及 syscall 入口共同消费。
  * cpu/stack 只借用本次入口；syscall 选择原门寄存器，signature 为进程期只读借用，无签名时调用方不调用本函数。
  * 返回按声明顺序拼接的逻辑实参值；零形参返回 NULL。只保存指针数值，ABI 间接按值对象按逻辑值采集。
  * 存储由调用方待返回记录接手，匹配消费、丢弃或关闭时 common_free；实际分配失败沿 common 边界。 */
 uint8_t * call_capture_arguments(const runtime_cpu_state_t * cpu,
     gaddr_t stack, bool syscall, const api_signature_t * signature);
-/* runtime_int.h；实现在 call.c，普通调用与 syscall 真实返回共同调用。
+/* api_int.h；实现在 call.c，普通调用与 syscall 真实返回共同调用。
  * name、signature、arguments 借用至同步打印结束；无签名只打印名称，void 不读取返回值。
  * arguments 为上面入口保存的逻辑值，result_address 为隐藏返回缓冲区地址，普通直接返回及 syscall 为 0。
  * returned 借用已有实际返回 CPU，不恢复入口寄存器或重读旧参数栈；不取得这些对象所有权。
@@ -298,6 +297,12 @@ static void put_hex(text_t * o, uint64_t value);
 static void put_signed(text_t * o, int64_t value);
 /* 追加浮点数值文本，按已有格式处理特殊值；不安装 guest FP 状态。 */
 static void put_float(text_t * o, double v);
+/* 在本次文本中转义并输出 Unicode 码点；UTF-16 孤立代理项按代码单元保留。 */
+static void put_codepoint(text_t * o, uint32_t code);
+/* 按明确代码单元数借用 UTF-16，保留内嵌 NUL；只追加到本次文本。 */
+static void put_wide(text_t * o, const wchar_t * source, uint64_t count);
+/* unit 为 1/2：ACP 或 UTF-16，count 为明确代码单元数；本次临时转码存储返回前释放。 */
+static void put_text(text_t * o, gaddr_t address, uint64_t unit, uint64_t count);
 /* 按字符宽度从 guest 地址读取 NUL 结尾字符串并转义追加；unit 为 1 或 2 字节代码单元，limit 为读取上限。 */
 static void put_string(text_t * o, gaddr_t address, uint64_t unit, uint64_t limit);
 /* 解码借用的 x87 值为日志数值；不修改 guest 浮点现场。 */
@@ -308,6 +313,8 @@ static void value_fetch(const abi_source_t * source, const api_abi_location_t * 
                         uint64_t size, uint8_t * frame);
 /* 从 place 的 offset 处读 size 字节到 out；FRAME 与 GUEST 都直接 memcpy，不建立通用读取封装。 */
 static void place_read(value_place_t place, uint64_t offset, void * out, uint64_t size);
+/* 产生同一借用对象内的字段位置，不读取或复制目标内容。 */
+static value_place_t place_offset(value_place_t place, uint64_t offset);
 /* 按生成字段的有效位数解释有符号值，包含位域；纯值转换，不访问 guest。 */
 static int64_t sign_extend(uint64_t v, uint64_t bits);
 /* 按 api 已登记的名称/地址追加函数指针表示；不调用该地址、不延长模块寿命。 */

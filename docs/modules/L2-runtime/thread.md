@@ -10,9 +10,9 @@ Windows 接管实例中，每个真实线程只有一个存活的 Uc，并与一
 
 - 全局线程记录挂进程期链，链由叶锁保护；本线程经 TLS 块中的记录指针直接取得自己那一条，其他线程经对象身份比较定位目标记录。TLS 块以 HOST 后端模块 TLS 为权威，GUEST 仅按[后端 TLS 定位](#后端-tls-定位)借用；样本与宿主模块按系统索引使用不同 TLS 数据块，其他 DLL 共用系统环境。资源归属直接使用 Uc 或所属模块 TLS，不保留统一实例中转。
 - 首次线程接入只发生在尚无 Uc 的真实线程首次受管 NX；已有 Uc 的 Windows callback 直接复用，不重新进入首次接入。
-- 线程环境字段（栈边界、错误值及异常环境）的保存与安装归 [context](context/context.md#线程环境字段)；执行入口与宿主续行归 [execute](execute.md#执行入口与宿主续行)；Uc 自有资源的关闭顺序归 [execute 实例关闭](execute.md#实例关闭)。
+- 线程环境字段（栈边界、错误值及异常环境）的保存与安装归 [context](context.md#线程环境字段)；执行入口与宿主续行归 [execute](execute.md#执行入口与宿主续行)；Uc 自有资源的关闭顺序归 [execute 实例关闭](execute.md#实例关闭)。
 
-相关文档：[runtime](runtime.md)、[context](context/context.md)、[execute](execute.md)、[trace](../L1-common/trace.md#职责与输出)。
+相关文档：[runtime](runtime.md)、[context](context.md)、[execute](execute.md)、[trace](../L1-common/trace.md#职责与输出)。
 
 ## 类型与接口
 
@@ -25,6 +25,10 @@ Windows 接管实例中，每个真实线程只有一个存活的 Uc，并与一
  * 保留当前 GUEST 的非 TLS 环境，建立 HOST 必要初值、线程记录和唯一后端定位槽。
  * 不打开目标线程，不分配另一份 Uc；实际资源失败按 common 致命边界处理。 */
 void runtime_thread_open(void);
+/* runtime_int.h：本位数 HOST 原生入口，由首次 NX 在独立 HOST 栈上进入。
+ * 原地消费已保存的 NX 输入，取得或复用本线程唯一 Uc，进入原 UC 核心。
+ * 没有公开调用方；执行意外返回按本模块既有致命边界处理，不返回到 GUEST 假帧。 */
+void runtime_thread_entry(void);
 ```
 
 ```c
@@ -55,16 +59,17 @@ void runtime_tls_prepare(void);
  * 身份锁不保护样本操作顺序，不跨原 Windows 调用或现场安装持有。 */
 typedef struct runtime_thread_record {
     uint64_t identity_handle;    /* 配对取得的真实当前线程句柄；解除配对摘链后锁外关闭。 */
-    uc_engine * UC_HOST_PTR runtime_thread_uc;   /* 唯一 Uc 权威槽；Uc 建立写入，关闭或线程回收清除；执行开始/停止/返回不改写。 */
+    uc_engine * runtime_thread_uc;   /* 唯一 Uc 权威槽；Uc 建立写入，关闭或线程回收清除；执行开始/停止/返回不改写。 */
     /* 首次需要保存暂停 HOST 现场时从 common 私有堆取得，按实际目标系统格式及
      * g_context_size 初始化；可容纳本次恢复所需的 CPU/XSTATE 与调试组。
      * allocation 拥有原分配，context 借用其中 InitializeContext2 定位的 CONTEXT。
      * 配对建立时两指针为空；分配及布局初始化均在身份锁外完成。
      * Suspend 捕获后写入现场，Resume 安装后该次内容结束使用；存储留待后续复用。
-     * 不按指针值推断系统挂起状态或次数；Uc 关闭保留，解除配对在锁外释放 allocation。 */
-    void * UC_HOST_PTR suspended_host_allocation;
-    void * UC_HOST_PTR suspended_host_context;
-    struct runtime_thread_record * UC_HOST_PTR next; /* 身份链指针，身份叶锁内维护；仅借用各线程记录。 */
+     * 捕获成功后 ContextFlags 表示保存现场的有效组；Resume 安装消费后清零，旧内容不再安装。
+     * 这仅表示保存现场的有效期，不表示系统挂起状态或次数；Uc 关闭保留，解除配对在锁外释放 allocation。 */
+    void * suspended_host_allocation;
+    CONTEXT * suspended_host_context;
+    struct runtime_thread_record * next; /* 身份链指针，身份叶锁内维护；仅借用各线程记录。 */
     runtime_cache_registration_t cache;      /* 缓存登记节点；cache 叶锁保护，见 [cache](memory/cache.md#缓存事件与登记内部声明)。 */
 } runtime_thread_record_t;
 /* runtime_int.h：调用方在当前 HOST 或 GUEST 中按统一内部接口访问，且不得持项目锁或位于 VEH 中。
@@ -85,7 +90,7 @@ typedef struct runtime_tls_view {
     /* common 私有堆取得的固定样本数组，线程 detach 释放。
      * 长度为样本实际索引 n + 1，表项按 PE32 的 4 字节或 PE64 的 8 字节排列。
      * 槽 0 和槽 n 只借用同一个 Windows 样本数据块；其余项清零，不表示其他模块。 */
-    void * UC_HOST_PTR allocation;
+    void * allocation;
     /* 仿真 TEB 可见根，默认指向 allocation；guest 可显式改写，包括写入 0。
      * 自定义地址只借用，不转移所有权。 */
     gaddr_t root;
@@ -126,10 +131,11 @@ void runtime_thread_unregister(void);
 GetThreadContext 需要 THREAD_GET_CONTEXT，SetThreadContext 需要 THREAD_SET_CONTEXT，而 GetThreadId 需要 THREAD_QUERY_INFORMATION 或 THREAD_QUERY_LIMITED_INFORMATION；因此前两者的合法输入不保证满足线程 ID 查询条件。本次绑定的原 Get/Set 先消费请求，权限或参数失败直接返回原错误；成功后 handler 才通过身份匹配定位 Uc，执行自定义 CPU 任务。身份匹配只用于关联，不取代原调用，也不增加权限预查。依据：[GetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadcontext)、[SetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadcontext)、[GetThreadId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadid)。对象身份按 [CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles) 的 BOOL 结果消费，不再取得或分类私有 NtCompareObjects 状态。
 
 ```c
-/* 全局线程记录的唯一身份链与叶锁，归 runtime/thread.c。
+/* 全局线程记录的唯一身份链与叶锁，归 runtime/thread.c；runtime_int.h 声明 extern，
+ * context_env_open/close 在同一叶锁内发布/摘除配对记录，thread 的关联与查询使用同一存储。
  * 身份叶锁内只定位/维护记录及 Uc 槽，不访问 guest 内容或分配释放资源。 */
-static runtime_thread_record_t * thread_record_head;
-static SRWLOCK thread_index_lock = SRWLOCK_INIT;
+runtime_thread_record_t * thread_record_head;
+SRWLOCK thread_index_lock = SRWLOCK_INIT;
 
 /* runtime_int.h 内部协作，无新增公开 C 导出。
  * 本线程在 HOST 的 VEH 外调用，调用时不持项目锁；配对记录已发布。
@@ -154,14 +160,14 @@ void runtime_thread_detach(void);
 
 `runtime_host_tls_t` 是项目自有的后端每线程元数据结构，实例 `runtime_host_tls_block` 位于 HOST 后端模块的静态 TLS 数据块中。它持有日志、线程记录指针、环境保存值、仿真视图及调用状态；不是 Windows TLS 指针表，也不新增线程环境或执行实例。结构定义在 `runtime_int.h`，字段按承载 ABI 的内部布局声明。
 
-HOST 直接访问该对象；GUEST 与 PE32 内嵌 AMD64 经 `common_thread_tls()` 加 `offsetof(runtime_host_tls_t, 字段)` 借用同一对象（偏移来自同一承载布局；内嵌 AMD64 用显式4字节指针字段，不采用默认8字节解释）。嵌入 AMD64 编译单元只包含定义，不定义线程变量，不产生 `.tls` 节。Windows 维护唯一系统模块块；身份、唯一 Uc 槽和缓存登记只在全局线程记录中持有，不保存系统更新使用的跨线程 TLS 地址。
+HOST 直接访问该对象；GUEST 经 common_thread_tls() 借用本线程同一模块块，并按本构建原生布局访问。Windows 维护唯一系统模块块；身份、唯一 Uc 槽和缓存登记只在全局线程记录中持有，不保存另一位数 TLS 地址或系统更新使用的跨线程 TLS 地址。
 
 ```c
 /* runtime_int.h；HOST 承载版本在 runtime/thread.c 唯一定义变量 runtime_host_tls_block。
  * 首字段为 common_host_tls_t（common.h，含 thread_log_file）；其余字段归各模块所有。 */
 typedef struct runtime_host_tls {
     common_host_tls_t common;                        /* 块首：thread_log_file 归 trace；common 经 common_thread_tls 访问 */
-    runtime_thread_record_t * UC_HOST_PTR record;        /* 本线程全局线程记录指针；配对建立时写 */
+    runtime_thread_record_t * record;        /* 本线程全局线程记录指针；配对建立时写 */
     runtime_tls_view_t runtime_tls_view;             /* thread：静态 TLS 寻址视图 */
     gaddr_t runtime_thread_host_stack_allocation;    /* thread：线程自有 HOST 栈分配基址 */
     context_thread_env_t context;                    /* context：两端线程环境保存值、续行槽与 NX 输入，类型见 context 的线程环境保存值声明 */
@@ -180,9 +186,9 @@ extern __declspec(thread) runtime_host_tls_t runtime_host_tls_block;
 
 首次接入指本真实线程尚未取得 Uc 时的受管 NX。当前后端模块已由 Windows 装载，其本线程模块 TLS 可按当前 TEB 的模块索引访问；common 的 `common_host_tls_slot` 是配对环境建立后写入 HOST 后端块地址的定位槽，尚未写入该槽（值为 0）不表示当前模块 TLS 不存在。模块 TLS 的索引与数据区关系见 [PE TLS](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-section)。
 
-VEH 在改写系统恢复现场之前，将本次 HOST 导入所需的原 CPU 值、原有效组及 XSTATE 有效范围保存到当前模块 TLS 的[单次 NX 输入存储](context/context.md#nx-交接)。保存只消费本次 Windows 输入，不在 VEH 中取得资源、持锁、创建或运行 Uc。回调约束见 [VEH](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nc-winnt-pvectored_exception_handler)，系统输入类型见 [EXCEPTION_POINTERS](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-exception_pointers)。本流程不将原 EXCEPTION_POINTERS 或 CONTEXT 指针保留为跨 landing 的输入依据。
+VEH 在改写系统恢复现场之前，将本次 HOST 导入所需的原 CPU 值、原有效组及 XSTATE 有效范围保存到当前模块 TLS 的[单次 NX 输入存储](context.md#nx-交接)。保存只消费本次 Windows 输入，不在 VEH 中取得资源、持锁、创建或运行 Uc。回调约束见 [VEH](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nc-winnt-pvectored_exception_handler)，系统输入类型见 [EXCEPTION_POINTERS](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-exception_pointers)。本流程不将原 EXCEPTION_POINTERS 或 CONTEXT 指针保留为跨 landing 的输入依据。
 
-landing 在 VEH 外取得真正需要的 HOST 资源、建立非 TLS 配对环境和唯一定位槽，由首次 HOST 入口原地消费同一后端模块块中的必要输入。不移动输入、不复制整块系统 TLS，也不增加移交完成标记。首次 HOST 建立唯一 Uc 后，只按原有效组及本次源 ABI 合入输入；来源缺席组依 CPU 初态和[CONTEXT 转换规则](context/context.md#系统布局与复制)处理，不伪造完整来源现场。
+landing 在 VEH 外取得真正需要的 HOST 资源、建立非 TLS 配对环境和唯一定位槽，由首次 HOST 入口原地消费同一后端模块块中的必要输入。不移动输入、不复制整块系统 TLS，也不增加移交完成标记。首次 HOST 建立唯一 Uc 后，只按原有效组及本次源 ABI 合入输入；来源缺席组依 CPU 初态和[CONTEXT 转换规则](context.md#系统布局与复制)处理，不伪造完整来源现场。
 
 ```mermaid
 flowchart TD
@@ -201,11 +207,11 @@ flowchart TD
 
 ### 线程资源取得接口
 
-runtime_thread_open 使用 runtime 的既有权威槽及本模块现场能力，取得本线程实际需要的资源；按原线程接入时点触发 common 日志资源取得，文件与句柄存储仍归 common。线程日志的完整 IO 契约归 [trace](../L1-common/trace.md#职责与输出)，环境保存范围归 [context](context/context.md#线程环境字段)。
+runtime_thread_open 使用 runtime 的既有权威槽及本模块现场能力，取得本线程实际需要的资源；按原线程接入时点触发 common 日志资源取得，文件与句柄存储仍归 common。线程日志的完整 IO 契约归 [trace](../L1-common/trace.md#职责与输出)，环境保存范围归 [context](context.md#线程环境字段)。
 
 ### 线程自有 HOST 栈
 
-新真实线程首次接入所取得的 HOST 栈归 runtime 的本线程模块 TLS，独立于 Uc 自有样本栈和 Windows 原 GUEST 栈；取得声明见[本页线程自有 HOST 栈声明](#线程自有-host-栈声明)。取得方只为最终释放保留实际 allocation base；StackBase、即时 StackLimit 等环境字段由所属端的[环境保存布局](context/context.md#线程环境字段)维护，不保存整份 INITIAL_TEB 或第二份栈边界快照。
+新真实线程首次接入所取得的 HOST 栈归 runtime 的本线程模块 TLS，独立于 Uc 自有样本栈和 Windows 原 GUEST 栈；取得声明见[本页线程自有 HOST 栈声明](#线程自有-host-栈声明)。取得方只为最终释放保留实际 allocation base；StackBase、即时 StackLimit 等环境字段由所属端的[环境保存布局](context.md#线程环境字段)维护，不保存整份 INITIAL_TEB 或第二份栈边界快照。
 
 实际需要取得自有执行栈时，在取得位置直接调用 RtlCreateUserStack，取得方按对应 RtlFreeUserStack 释放。初始 StackBase、StackLimit、StackAllocationBase 来自系统结果，最后一项对应 DeallocationStack；后续增长和即时 StackLimit 交 Windows。资源生命周期归 [runtime 线程登记与回收](#线程登记与回收)。
 
@@ -321,7 +327,6 @@ flowchart LR
 | HOST 字段偏移 | 来自 HOST 编译布局；所属模块提供其权威字段的偏移。只读布局事实不保存第二份 Uc、句柄或业务值 |
 | HOST 消费 | 可直接使用 `runtime_host_tls_block`；Uc 槽与身份信息经块内 `record` 指针读取全局线程记录 |
 | GUEST 消费 | 经 `common_thread_tls()` 与 HOST 字段偏移借用所需 state；不建立 GUEST 同名副本 |
-| PE32 内嵌 AMD64 | 按实际 WoW64 TEB 关系定位后端模块 TLS 块，再按 PE32 字段宽度及偏移读取同一对象；系统 TEB/TLS 定位在外部布局边界处理，不假定两种系统 TLS 表相同 |
 | 派生消费 | 缓存登记在全局线程记录的 cache 字段（[cache](memory/cache.md#跨实例变更与所有权)）；call_state 与 syscall_state 只由 HOST 读写，不经 GUEST 定位；各模块唯一维护自己的字段 |
 | 关闭与线程回收 | Uc 关闭由各模块释放所属资源并清引用；线程日志及环境仍按线程期限保留。后端收尾结束定位借用；模块块由 Windows 回收，GUEST 不释放它 |
 
@@ -339,9 +344,9 @@ runtime 在全局线程记录中持有唯一 Uc 槽与跨线程身份索引，�
 | 缓存登记节点 `cache` | 全局记录字段，cache 叶锁保护；`runtime_cache_attach` 发布，`runtime_cache_detach` 撤销 | 其它线程发布事件时遍历；见 [cache](memory/cache.md#跨实例变更与所有权) |
 | `runtime_tls_view` | `runtime_host_tls_t.runtime_tls_view` 字段；`runtime_tls_prepare` 一次建立 `allocation` 和默认 `root`；仿真 TEB 写入更新 `root` 与 `root_written` | 仿真寻址读取 `root`；跨公开停止及 Uc 关闭保留，DLL_THREAD_DETACH 仅释放 allocation |
 | `runtime_thread_host_stack_allocation` | `runtime_host_tls_t.runtime_thread_host_stack_allocation` 字段；`runtime_thread_open` 取得 HOST 栈时写入 | 仅本线程 DLL_THREAD_DETACH 资源回收读取并配对释放；公开 Uc 关闭不释放 |
-| 配对非 TLS 环境与栈视图 | 配对建立时写入各端保存字段，归 [context](context/context.md#线程环境字段) | 随环境切换保存、安装；按线程期限保留，不归本页 Uc 资源 |
+| 配对非 TLS 环境与栈视图 | 配对建立时写入各端保存字段，归 [context](context.md#线程环境字段) | 随环境切换保存、安装；按线程期限保留，不归本页 Uc 资源 |
 
-不另存“当前执行”或“当前日志状态”的定位。线程 ID 直接取自当前真实线程；日志 IO 契约归 [trace](../L1-common/trace.md#职责与输出)，TEB 字段归 [context](context/context.md#线程环境字段)。日志句柄由 common 持有，线程接入和 detach 只触发取得和关闭，不复制它们的状态。
+不另存“当前执行”或“当前日志状态”的定位。线程 ID 直接取自当前真实线程；日志 IO 契约归 [trace](../L1-common/trace.md#职责与输出)，TEB 字段归 [context](context.md#线程环境字段)。日志句柄由 common 持有，线程接入和 detach 只触发取得和关闭，不复制它们的状态。
 
 ## 失败边界
 

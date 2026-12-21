@@ -6,7 +6,7 @@
 
 ### WQL 解析与求值的内部类型
 
-**类型定义位置：** `src/backend/runtime/handler/wbem/wbem_query.c`（`enum query_token`、`enum query_node_kind`、`struct query_node`、`enum query_value_kind`、`struct query_value`、`struct wbem_query`、`struct query_parser`）。
+**类型定义位置：** `src/backend/runtime/handler/wbem/wbem_query.c`（`enum query_token`、`enum query_node_kind`、`struct query_node`、`enum query_value_kind`、`struct query_value`、`struct query_parser`）。
 
 ```c
 typedef enum query_token {
@@ -61,6 +61,7 @@ typedef struct query_value {
 } query_value_t;
 /* 查询计划完整布局：构造者写入后只读，只有 refs 可变。
  * query_node_t 仍拥有各节点字符串，不借用构建期 BSTR。 */
+/* 此共享布局定义于 wbem_int.h，query_node_t 在该头前置声明。 */
 typedef struct wbem_query {
     volatile LONG refs; /* 创建引用为 1；AddRef/Release 原子更新，最后 Release 回收整个计划。 */
     const wbem_class_t * klass; /* 静态定义；构造完成的查询计划始终命中固定类。 */
@@ -82,10 +83,10 @@ typedef struct query_parser {
 
 ### 查询计划与取值接口
 
-**类型定义位置：** `src/backend/runtime/handler/wbem/wbem_query.c`（`struct wbem_query`）。
+**类型定义位置：** `src/backend/runtime/handler/wbem/wbem_int.h`（`struct wbem_query`）；条件节点的完整定义归 `wbem_query.c`。
 
 ```c
-/* runtime_int.h（查询计划）：原承载线程、样本环境、无项目锁、非 VEH。
+/* wbem_int.h（查询计划）：原承载线程、样本环境、无项目锁、非 VEH。
  * 调用方已排除明确的系统原型请求；本函数不接收或复制 PROTOTYPE 状态。
  * 返回构造完成的查询计划，初始引用计数为 1；私有操作不持 COM 引用。
  * WQL 表外返回 NULL；画像表达式不支持或内部操作失败经 common 终止。 */
@@ -133,6 +134,8 @@ static bool parse(wbem_query_t * q, const wchar_t * text, uint64_t length, const
  * 将实际 VARIANT 交计划持有，最后 query_release 清理。 */
 static wbem_query_t * query_create(const wbem_class_t * klass);
 static void capture_processor_id(wbem_query_t * q);
+/* 最后计划引用释放时后序归还根拥有的整树，无额外分配链。 */
+static void node_release(query_node_t * n);
 /* 以下为发布后只读条件求值：输入计划/节点/字符串均借用，不持项目锁或调用 provider。
  * property_value 产生的 owned VARIANT 由本次 evaluate 清理；truth 保留 NULL 三值语义，
  * 比较/LIKE 只消费本地值；返回布尔或局部 query_value，不创建 COM 结果对象。 */

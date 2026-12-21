@@ -1,0 +1,231 @@
+#include "../runtime_int.h"
+
+uint64_t g_context_size = 0;
+DWORD g_context_flags = 0;
+uint64_t g_context_xstate = 0;
+
+static void segment_read(runtime_cpu_segment_t * segment, WORD selector, unsigned index)
+{
+    segment->selector = selector;
+    segment->base = 0;
+    segment->limit = 0;
+    segment->flags = 0;
+    if (selector) {
+        unsigned attributes = 0, limit = 0;
+        __asm__ volatile("lar %2, %0\n\tlsl %2, %1" : "=r"(attributes), "=r"(limit) : "r"((unsigned)selector) : "cc");
+        segment->limit = limit;
+        segment->flags = attributes;
+#if !defined(_WIN64)
+        LDT_ENTRY entry = {0};
+        if (!GetThreadSelectorEntry(GetCurrentThread(), selector, &entry))
+            common_failure_fatal("runtime_failure operation=GetThreadSelectorEntry error=%u", (unsigned)GetLastError());
+        segment->base = entry.BaseLow | ((uint32_t)entry.HighWord.Bytes.BaseMid << 16)
+            | ((uint32_t)entry.HighWord.Bytes.BaseHi << 24);
+#endif
+    }
+#if defined(_WIN64)
+    if (index == 5) segment->base = (uintptr_t)NtCurrentTeb();
+#else
+    if (index == 4) segment->base = (uintptr_t)NtCurrentTeb();
+#endif
+}
+
+void runtime_x86_platform(runtime_x86_platform_t * out)
+{
+    WORD selectors[6] = {0};
+    __asm__ volatile("movw %%es, %0" : "=r"(selectors[0]));
+    __asm__ volatile("movw %%cs, %0" : "=r"(selectors[1]));
+    __asm__ volatile("movw %%ss, %0" : "=r"(selectors[2]));
+    __asm__ volatile("movw %%ds, %0" : "=r"(selectors[3]));
+    __asm__ volatile("movw %%fs, %0" : "=r"(selectors[4]));
+    __asm__ volatile("movw %%gs, %0" : "=r"(selectors[5]));
+    out->teb = (uintptr_t)NtCurrentTeb();
+    for (unsigned i = 0; i < 6; ++i) segment_read(&out->segment[i], selectors[i], i);
+}
+
+#if !defined(_WIN64)
+void context_fx_to_fnsave(const uint8_t * fx, FLOATING_SAVE_AREA * floating)
+{
+    uint16_t control = 0, status = 0, opcode = 0, cs = 0, ds = 0;
+    uint32_t ip = 0, dp = 0;
+    memcpy(&control, fx, 2); memcpy(&status, fx + 2, 2);
+    memcpy(&opcode, fx + 6, 2); memcpy(&ip, fx + 8, 4);
+    memcpy(&cs, fx + 12, 2); memcpy(&dp, fx + 16, 4); memcpy(&ds, fx + 20, 2);
+    unsigned top = (status >> 11) & 7;
+    uint16_t tags = 0;
+    for (unsigned physical = 0; physical < 8; ++physical) {
+        unsigned logical = (physical + 8 - top) & 7;
+        unsigned tag = 3;
+        if (fx[4] & (1u << physical)) {
+            uint64_t significand = 0;
+            uint16_t exponent = 0;
+            memcpy(&significand, fx + 32 + logical * 16, 8);
+            memcpy(&exponent, fx + 40 + logical * 16, 2);
+            exponent &= 0x7fff;
+            if (!exponent && !significand) tag = 1;
+            else if (!exponent || exponent == 0x7fff || !(significand >> 63)) tag = 2;
+            else tag = 0;
+        }
+        tags |= (uint16_t)(tag << (physical * 2));
+    }
+    floating->ControlWord = control;
+    floating->StatusWord = status;
+    floating->TagWord = tags;
+    floating->ErrorOffset = ip;
+    floating->ErrorSelector = (DWORD)cs | ((DWORD)opcode << 16);
+    floating->DataOffset = dp;
+    floating->DataSelector = ds;
+    for (unsigned i = 0; i < 8; ++i) memcpy(floating->RegisterArea + i * 10, fx + 32 + i * 16, 10);
+    floating->Cr0NpxState = 0;
+}
+
+void context_fnsave_to_fx(uint8_t * fx, const FLOATING_SAVE_AREA * floating)
+{
+    uint16_t control = (uint16_t)floating->ControlWord;
+    uint16_t status = (uint16_t)floating->StatusWord;
+    uint16_t opcode = (uint16_t)(floating->ErrorSelector >> 16);
+    uint16_t cs = (uint16_t)floating->ErrorSelector, ds = (uint16_t)floating->DataSelector;
+    memcpy(fx, &control, 2); memcpy(fx + 2, &status, 2);
+    fx[4] = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        if (((floating->TagWord >> (i * 2)) & 3) != 3) fx[4] |= (uint8_t)(1u << i);
+        memcpy(fx + 32 + i * 16, floating->RegisterArea + i * 10, 10);
+    }
+    memcpy(fx + 6, &opcode, 2); memcpy(fx + 8, &floating->ErrorOffset, 4);
+    memcpy(fx + 12, &cs, 2); memcpy(fx + 16, &floating->DataOffset, 4); memcpy(fx + 20, &ds, 2);
+}
+#endif
+
+void context_cpu_read(runtime_cpu_state_t * cpu, const CONTEXT * source, DWORD flags, uint64_t xstate)
+{
+    if ((flags & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
+#if defined(_WIN64)
+        /* RSP belongs to CONTROL, even though it sits amongst the integer fields. */
+        memcpy(cpu->gpr, &source->Rax, 4 * sizeof(uint64_t));
+        memcpy(cpu->gpr + 5, &source->Rbp, 11 * sizeof(uint64_t));
+#else
+        cpu->gpr[0] = source->Eax; cpu->gpr[1] = source->Ecx;
+        cpu->gpr[2] = source->Edx; cpu->gpr[3] = source->Ebx;
+        cpu->gpr[6] = source->Esi; cpu->gpr[7] = source->Edi;
+#endif
+    }
+    if ((flags & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
+#if defined(_WIN64)
+        cpu->pc = source->Rip; cpu->gpr[4] = source->Rsp;
+#else
+        cpu->pc = source->Eip; cpu->gpr[4] = source->Esp;
+        cpu->gpr[5] = source->Ebp;
+#endif
+        cpu->eflags = source->EFlags;
+        segment_read(&cpu->segment[1], (WORD)source->SegCs, 1);
+        segment_read(&cpu->segment[2], (WORD)source->SegSs, 2);
+    }
+    if ((flags & CONTEXT_SEGMENTS) == CONTEXT_SEGMENTS) {
+        segment_read(&cpu->segment[0], (WORD)source->SegEs, 0);
+        segment_read(&cpu->segment[3], (WORD)source->SegDs, 3);
+        segment_read(&cpu->segment[4], (WORD)source->SegFs, 4);
+        segment_read(&cpu->segment[5], (WORD)source->SegGs, 5);
+    }
+#if defined(_WIN64)
+    if ((flags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) {
+        memcpy(cpu->fx, &source->FltSave, sizeof(cpu->fx));
+        memcpy(cpu->fx + 24, &source->MxCsr, 4);
+    }
+#else
+    if ((flags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS)
+        memcpy(cpu->fx, source->ExtendedRegisters, sizeof(cpu->fx));
+    else if ((flags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT)
+        context_fnsave_to_fx(cpu->fx, &source->FloatSave);
+#endif
+    if ((flags & CONTEXT_XSTATE) == CONTEXT_XSTATE) {
+        DWORD length = 0;
+        const void * avx = LocateXStateFeature((CONTEXT *)source, XSTATE_AVX, &length);
+        /* A component not represented by this system CONTEXT does not overwrite Uc. */
+        if (avx) {
+            if (xstate & XSTATE_MASK_AVX) memcpy(cpu->ymmh, avx, sizeof(cpu->ymmh));
+            else memset(cpu->ymmh, 0, sizeof(cpu->ymmh));
+        }
+    }
+}
+
+void context_cpu_write(const runtime_cpu_state_t * cpu, CONTEXT * target)
+{
+    DWORD flags = target->ContextFlags;
+    if ((flags & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
+#if defined(_WIN64)
+        memcpy(&target->Rax, cpu->gpr, 4 * sizeof(uint64_t));
+        memcpy(&target->Rbp, cpu->gpr + 5, 11 * sizeof(uint64_t));
+#else
+        target->Eax = (DWORD)cpu->gpr[0]; target->Ecx = (DWORD)cpu->gpr[1];
+        target->Edx = (DWORD)cpu->gpr[2]; target->Ebx = (DWORD)cpu->gpr[3];
+        target->Edi = (DWORD)cpu->gpr[7]; target->Esi = (DWORD)cpu->gpr[6];
+#endif
+    }
+    if ((flags & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
+#if defined(_WIN64)
+        target->Rip = cpu->pc; target->Rsp = cpu->gpr[4];
+#else
+        target->Eip = (DWORD)cpu->pc; target->Esp = (DWORD)cpu->gpr[4]; target->Ebp = (DWORD)cpu->gpr[5];
+#endif
+        target->EFlags = cpu->eflags;
+        target->SegCs = cpu->segment[1].selector; target->SegSs = cpu->segment[2].selector;
+    }
+    if ((flags & CONTEXT_SEGMENTS) == CONTEXT_SEGMENTS) {
+        target->SegEs = cpu->segment[0].selector; target->SegDs = cpu->segment[3].selector;
+        target->SegFs = cpu->segment[4].selector; target->SegGs = cpu->segment[5].selector;
+    }
+#if defined(_WIN64)
+    if ((flags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) {
+        memcpy(&target->FltSave, cpu->fx, sizeof(cpu->fx));
+        memcpy(&target->MxCsr, cpu->fx + 24, 4);
+    }
+#else
+    if ((flags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS)
+        memcpy(target->ExtendedRegisters, cpu->fx, sizeof(cpu->fx));
+    if ((flags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT)
+        context_fx_to_fnsave(cpu->fx, &target->FloatSave);
+#endif
+    if ((flags & CONTEXT_XSTATE) == CONTEXT_XSTATE && (g_context_xstate & XSTATE_MASK_AVX)) {
+        DWORD length = 0;
+        void * avx = LocateXStateFeature(target, XSTATE_AVX, &length);
+        memcpy(avx, cpu->ymmh, sizeof(cpu->ymmh));
+    }
+}
+
+void context_guest_export(uc_engine * uc, CONTEXT * out)
+{
+    runtime_cpu_state_t cpu = {0};
+    uc_win_x86_state_get(uc, &cpu);
+    context_cpu_write(&cpu, out);
+}
+
+void context_guest_import(uc_engine * uc, const CONTEXT * source, DWORD flags, uint64_t xstate)
+{
+    runtime_cpu_state_t cpu = {0};
+    uc_win_x86_state_get(uc, &cpu);
+    context_cpu_read(&cpu, source, flags, xstate);
+    uc_win_x86_state_set(uc, &cpu);
+}
+
+void context_init(void)
+{
+    g_context_xstate = GetEnabledXStateFeatures() & (XSTATE_MASK_LEGACY | XSTATE_MASK_AVX);
+    g_context_flags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS;
+#if defined(_WIN64)
+    g_context_flags |= CONTEXT_FLOATING_POINT;
+#else
+    g_context_flags |= CONTEXT_EXTENDED_REGISTERS;
+#endif
+    if (g_context_xstate & XSTATE_MASK_AVX) g_context_flags |= CONTEXT_XSTATE;
+    DWORD length = 0;
+    CONTEXT * context = NULL;
+    BOOL result = InitializeContext2(NULL, g_context_flags | CONTEXT_FLOATING_POINT | CONTEXT_DEBUG_REGISTERS,
+        &context, &length, g_context_xstate);
+    DWORD error = GetLastError();
+    if (!result && error != ERROR_INSUFFICIENT_BUFFER)
+        common_failure_fatal("runtime_failure operation=InitializeContext2 error=%u", (unsigned)error);
+    g_context_size = length;
+    context_env_open(CONTEXT_ENV_ORIGIN_HOST);
+    if (!context_veh_register())
+        common_failure_fatal("runtime_failure operation=AddVectoredExceptionHandler error=%u", (unsigned)GetLastError());
+}

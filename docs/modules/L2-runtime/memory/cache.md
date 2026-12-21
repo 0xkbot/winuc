@@ -7,7 +7,7 @@
 ## 缓存变更发布接口
 
 ```c
-/* runtime.h：HOST/GUEST，调用方不持项目锁，且不在 VEH 回调中执行；按统一内部接口普通发布实际变更，不操作其它实例的缓存、不切域。 */
+/* memory.h：HOST/GUEST，调用方不持项目锁，且不在 VEH 回调中执行；按统一内部接口普通发布实际变更，不操作其它实例的缓存、不切域。 */
 /* address/size 为实际完成或已尝试写入的范围；发布者只借用值，可短暂等待 cache 叶锁，分配失败沿 common。
  * 跨度页数超过 CACHE_RANGE_PAGE_LIMIT 时按全清事件发布，失效成本不随地址跨度增长。 */
 void runtime_cache_invalidate(uint64_t address, uint64_t size);
@@ -23,12 +23,14 @@ void runtime_cache_flush(void);
 ## 缓存事件与登记内部声明
 
 ```c
-/* runtime_int.h 内部常量：范围事件跨度超过该页数时按全清事件发布；登记节点未消费事件达到该节点数时折叠为 all。 */
-enum { CACHE_RANGE_PAGE_LIMIT = 0x400, CACHE_PENDING_LIMIT = 64 };
+/* memory_int.h：cache 发布与 Unicorn 内部缓存请求共用相同页数阈值，超过时全清。 */
+enum { CACHE_RANGE_PAGE_LIMIT = 0x400 };
+/* cache.c 文件私有常量：登记节点未消费事件达到该节点数时折叠为 all。 */
+enum { CACHE_PENDING_LIMIT = 64 };
 /* runtime 内部事件；对象及链指针使用承载 ABI 宽度，范围与读者数保留声明的数值宽度和所需对齐。
  * 发布后范围不再修改，readers 在 cache 叶锁下消费。 */
 typedef struct runtime_cache_event {
-    struct runtime_cache_event * UC_HOST_PTR next; /* 发布者在叶锁内串链；消费/回收遍历，节点引用归零后锁外释放。 */
+    struct runtime_cache_event * next; /* 发布者在叶锁内串链；消费/回收遍历，节点引用归零后锁外释放。 */
     uint64_t begin, end; /* 实际变更生产的半开区间；发布后只读，所属 Uc 同步消费。 */
     uint64_t readers; /* 发布时登记的实例数；sync/detach在cache锁内递减，归零后锁外释放。后建Uc没有旧TB，不引用旧事件。 */
     bool all; /* 全清事件置 true：覆盖共享 section 的执行别名，或范围超过页数上限升级；普通范围不合并不相交修改，只失效相交 TB。 */
@@ -36,18 +38,18 @@ typedef struct runtime_cache_event {
 /* 缓存登记节点，记录在全局线程记录 runtime_thread_record_t.cache 字段中；HOST/GUEST 发布者共享访问，
  * 全部字段由同一 cache 叶锁保护。Uc 取自所属记录的 runtime_thread_uc（按记录布局反查），不另存副本。 */
 typedef struct runtime_cache_registration {
-    struct runtime_cache_registration * UC_HOST_PTR next; /* attach/detach 维护进程登记链，仅借用各线程记录。 */
-    runtime_cache_event_t * UC_HOST_PTR pending; /* 发布者写首个待消费事件，所属 HOST 推进；detach 撤销引用。 */
+    struct runtime_cache_registration * next; /* attach/detach 维护进程登记链，仅借用各线程记录。 */
+    runtime_cache_event_t * pending; /* 发布者写首个待消费事件，所属 HOST 推进；detach 撤销引用。 */
 } runtime_cache_registration_t;
 
-/* 以下为 runtime_int.h 内部执行协作；所属 Uc 的 HOST 执行边界消费。
+/* 以下为 memory_int.h 内部执行协作；所属 Uc 的 HOST 执行边界消费。
  * 无请求不变更缓存，不读取 guest。 */
 /* uc 必须属于本承载线程，借用不转移所有权；仅锁内取事件，锁外失效相交 TB 与对应 TLB，不增加公开停止结果。 */
 void runtime_cache_sync(uc_engine * uc);
 ```
 
 ```c
-/* runtime_int.h 内部协作：uc 是本线程唯一 Uc，借用至关闭或线程回收；登记不转移所有权。 */
+/* memory_int.h 内部协作：uc 是本线程唯一 Uc，借用至关闭或线程回收；登记不转移所有权。 */
 /* HOST 创建路径调用，可短暂取得 cache 叶锁；节点为全局线程记录的 cache 字段，不另分配登记对象。 */
 void runtime_cache_attach(uc_engine * uc);
 /* 摘除本线程节点并撤销 pending 引用，锁外释放已无人引用的事件。 */

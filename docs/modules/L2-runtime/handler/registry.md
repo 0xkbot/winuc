@@ -47,10 +47,11 @@ static LSTATUS WINAPI hook_kernelbase_reg_enum_value_a(HKEY key, DWORD index, LP
 /* name按真实ABI的UNICODE_STRING读取；路径命中画像目录才生成值，其余调用原目标。 */
 static NTSTATUS NTAPI hook_ntdll_nt_query_value_key(HANDLE key, PUNICODE_STRING name,
     ULONG info_class, PVOID output, ULONG length, PULONG returned);
-/* runtime_int.h；API_SYSCALL 静态定义按名称引用以下 syscall handler 入口，编号在实际 ntdll 登记时解析。
+/* 下列 SYSCALL_HANDLER 宏在所属实现文件定义门参数入口，宏自身包含 NTSTATUS；
+ * API_SYSCALL 静态定义按名称引用这些入口，编号在实际 ntdll 登记时解析。
  * 按系统调用入口惯例进入（GUEST、无项目锁、非 VEH）；以 SYSCALL_ARG 读取本次参数并调用同一同原型 handler，完成后回到返回地址。
- * 按 UC_ABI 关联实际 ABI 的链接版本，不增加导出地址发布或注册函数。 */
-NTSTATUS SYSCALL_HANDLER(registry_syscall_nt_query_value_key) UC_ABI(registry_syscall_nt_query_value_key);
+ * 按本构建 ABI 使用普通内部符号，不增加导出地址发布或注册函数。 */
+SYSCALL_HANDLER(registry_syscall_nt_query_value_key);
 ```
 
 本页普通入口由 `registry.c` 以 `API_EXPORT` / `API_EXPORT_MODULE` 登记，syscall 参数入口以 `API_SYSCALL` / `API_SYSCALL_MODULE` 登记；两类定义复用原有布局和同 ABI 签名，`function` 分别指向本模式函数项。实际服务号在 ntdll 登记时解析，原函数地址继续从普通定义取得。完整结构和时序见 [api](../api/api.md#函数项与静态登记接口)及[静态登记宏](api_exports.md#静态登记宏)。
@@ -112,7 +113,7 @@ flowchart TD
 
 原生 x64 后端的 NtQueryValueKey 在真实 AMD64 帧读取 UNICODE_STRING，调用同源编译的目录和值生成算法，并生成原生输出及干预日志。路径定位使用完整句柄的真实 native NtQueryKey(KeyNameInformation)，只读取请求路径，不读取真实值或分类，不缓存键身份；未命中目录调用准确的原 NT 入口。
 
-目录定位与命名值生成的完整声明集中在 [hardware 输出接口](hardware/hardware.md#输出接口)。两者通过 UC_ABI 选择所属编译版本的内部链接名；find 返回静态目录借用，未命中返回 NULL。
+目录定位与命名值生成的完整声明集中在 [hardware 输出接口](hardware/hardware.md#输出接口)。两者使用本构建的普通内部符号；find 返回静态目录借用，未命中返回 NULL。
 
 NtQueryKey 的长度协商和实际路径缓冲、按 UNICODE_STRING.Length 复制的值名及零初始化的 hardware_value_t 均归当前原生帧；计数字符串在本帧补终止 NUL，返回或 Windows 展开时结束存储寿命。目录和值生成没有 C32 包或辅助往返。普通参数仍按原执行路径直接访问，不增加预检；辅助路径查询失败调用原 NtQueryValueKey，内部自有资源失败仍沿 common 失败边界处理。
 

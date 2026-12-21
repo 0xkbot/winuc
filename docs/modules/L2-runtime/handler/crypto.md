@@ -4,7 +4,7 @@
 
 ## 1 用途
 
-SystemFunction033 由同原型 handler 接管：Windows 原生分支直接调用本次导出函数项的原 SystemFunction033；Wine 分支复用系统提供的真实 SystemFunction032 执行 RC4，不自写算法、不修改样本、不修改 Wine DLL、不自行生成成功或进行额外参数预检。声明归 `runtime.h`，实现归 `src/backend/runtime/handler/crypto.c`，API_EXPORT 静态定义分别在 advapi32.dll 与 cryptsp.dll 的 SystemFunction033 导出项上登记 hook；转发及同址别名由原导出机制处理。没有 crypto_init、SDK 自造签名或 Python 接口。
+SystemFunction033 由同原型 handler 接管：Windows 原生分支直接调用本次导出函数项的原 SystemFunction033；Wine 分支复用系统提供的真实 SystemFunction032 执行 RC4，不自写算法、不修改样本、不修改 Wine DLL、不自行生成成功或进行额外参数预检。入口及私有类型归本实现文件，登记接口归 `api/api.h`，实现归 `src/backend/runtime/handler/crypto.c`，API_EXPORT 静态定义分别在 advapi32.dll 与 cryptsp.dll 的 SystemFunction033 导出项上登记 hook；转发及同址别名由原导出机制处理。没有 crypto_init、SDK 自造签名或 Python 接口。
 
 handler 在 GUEST 真实调用帧中按实际外部 ABI 执行，无项目锁、非 VEH；原调用、全部干预、结果日志和自有资源收尾由同一 handler 完成，正常返回和展开交 Windows，不建立通用 callback leave/post/abandon 协议。入口从所属静态 handler 定义的 function 取得导出函数项及其原 target；定义项的 function 在模块装载匹配时回填、卸载时清除，同址别名共用同一实际 handler。
 

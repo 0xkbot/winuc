@@ -6,7 +6,7 @@
 
 UI handler 默认自动确认标准提示框；真实原型入口由 api 登记，参数格式化继续归 dispatch/trace。Python 与执行接口不增加 UI 参数。MessageBoxA/W、MessageBoxExA/W、MessageBoxIndirectA/W、实际导出的 MessageBoxTimeoutA/W 生成按钮结果；DialogBoxParamA/W、DialogBoxIndirectParamA/W 保留真实窗口、消息循环和原 DLGPROC；TaskDialog 生成标准按钮输出，TaskDialogIndirect 保留真实通知和输出。DialogBox 等 SDK 宏经对应实际导出覆盖。文件、凭据及其它输入内容不由 UI handler 生成。
 
-声明位于 `src/backend/runtime/runtime.h`，实现位于 `src/backend/runtime/handler/ui.c`。处理函数在当前真实线程的 GUEST 调用帧中执行，调用时不持有项目锁，也不在 VEH 中执行。入口仅借用所属静态 handler 定义项；回调可能阻塞，也可能调用受管 guest 代码。参数、结构体和输出均使用本次调用 ABI 对应的 SDK 类型，不另存一份 UC CPU 现场。真实窗口与消息循环仍由 Windows 持有，不建立通用 callback leave/post/abandon 协议。
+同原型入口和私有类型由本文件持有，登记宏与函数项使用 `api/api.h`，硬件数据接口使用 `hardware/hardware.h`，实现位于 `src/backend/runtime/handler/ui.c`。处理函数在当前真实线程的 GUEST 调用帧中执行，调用时不持有项目锁，也不在 VEH 中执行。入口仅借用所属静态 handler 定义项；回调可能阻塞，也可能调用受管 guest 代码。参数、结构体和输出均使用本次调用 ABI 对应的 SDK 类型，不另存一份 UC CPU 现场。真实窗口与消息循环仍由 Windows 持有，不建立通用 callback leave/post/abandon 协议。
 
 MessageBoxTimeout 只为实际存在的导出登记静态 handler 定义，不为缺失导出建立入口。MessageBox 的系统按钮与返回约定见 [MessageBoxW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-messageboxw)，TaskDialog 的按钮与输出见 [TaskDialog](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-taskdialog)。
 
@@ -40,6 +40,15 @@ static HRESULT WINAPI hook_comctl32_task_dialog_indirect(const TASKDIALOGCONFIG 
 ```
 
 本页各同原型入口由 `ui.c` 以 [API_EXPORT 与 API_EXPORT_MODULE](../api/api.md#函数项与静态登记接口) 宏直接静态登记：`API_EXPORT_MODULE` 把 DLL 名、项数及本文件由 `API_EXPORT` 生成的 `api_export_define_t` 项放入当前 ABI 注册节；`name` 为导出函数名、`hook` 为对应 handler，生成器按当前 ABI 生成签名对象并在 `API_EXPORT` 中静态引用。装载时 api 按 DLL 名和导出函数名匹配并回填定义项的 `function` 指针，实际卸载时清除；不设运行期导出登记数组或项数。
+
+SDK 未公开的 Timeout 导出在 `ui.c` 按实际系统原型声明，只有导出解析实际命中时绑定：
+
+```c
+int WINAPI MessageBoxTimeoutA(HWND owner, LPCSTR text, LPCSTR caption,
+    UINT type, WORD language, DWORD timeout);
+int WINAPI MessageBoxTimeoutW(HWND owner, LPCWSTR text, LPCWSTR caption,
+    UINT type, WORD language, DWORD timeout);
+```
 
 ### UI 调用帧布局
 

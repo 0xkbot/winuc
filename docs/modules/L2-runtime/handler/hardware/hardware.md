@@ -1,6 +1,6 @@
 # 硬件画像与处理器
 
-目标实现：`src/backend/runtime/handler/hardware/`，含 `hardware.c`、`hardware_topology.c` 和 `hardware_query.c`。公共声明归 `runtime.h`，内部共享声明归 `runtime_int.h`，文件私有声明归各自 `.c`。本页对应 `hardware.c`，维护唯一画像、处理器能力与 CPUID 合成、设备身份与设备 IO 输出接口及初始化；其余源文件的内容分别在 [hardware_topology](hardware_topology.md) 和 [hardware_query](hardware_query.md) 中维护。
+目标实现：`src/backend/runtime/handler/hardware/`，含 `hardware.c`、`hardware_topology.c` 和 `hardware_query.c`。公共声明归 `hardware.h`，目录字段、目录布局与分类枚举由 `hardware_query.c` 文件私有持有，文件私有声明归各自 `.c`。本页对应 `hardware.c`，维护唯一画像、处理器能力与 CPUID 合成、设备身份与设备 IO 输出接口及初始化；其余源文件的内容分别在 [hardware_topology](hardware_topology.md) 和 [hardware_query](hardware_query.md) 中维护。
 
 > 所属：[handler 共同边界](../handler.md)。
 
@@ -31,7 +31,7 @@ hardware 是 handler 内的唯一硬件画像来源：固定字段、缓存规�
 
 ## 类型与接口
 
-runtime.h 声明唯一画像、处理器能力、Windows/COM 输出入口与专项数据生成接口；runtime_int.h 声明跨文件共享的目录、字段与查询类型。`hardware_cpuid` 负责画像合成。通用 Windows API 的同原型 handler 按 registry、device、volume、system、process 和 display 文件分工，这些入口在 handler 整体内负责原调用、输出布局及日志。设备/注册表字段、目录选择、PCI/磁盘/CPU 身份、SetupAPI 属性、ANSI 值及拓扑生成算法均只编译为当前后端的承载 ABI，供所属 handler 在真实 GUEST 帧消费。PE32 不再内嵌 AMD64 画像业务代码；原生 x64 后端继续使用同源算法和自己的实际系统布局。
+hardware.h 声明唯一画像、处理器能力、Windows/COM 输出入口与专项数据生成接口；hardware_query.c 文件私有持有目录、字段与查询类型。`hardware_cpuid` 负责画像合成。通用 Windows API 的同原型 handler 按 registry、device、volume、system、process 和 display 文件分工，这些入口在 handler 整体内负责原调用、输出布局及日志。设备/注册表字段、目录选择、PCI/磁盘/CPU 身份、SetupAPI 属性、ANSI 值及拓扑生成算法均只编译为当前后端的承载 ABI，供所属 handler 在真实 GUEST 帧消费。原生 x64 后端继续使用同源算法和自己的实际系统布局。
 
 ### 必需硬件画像
 
@@ -129,7 +129,7 @@ void hardware_query_cpuid(unsigned leaf, unsigned sub, unsigned * regs);
  * 共享页的ProcessorFeatures[0..63]与IsProcessorFeaturePresent消费同一查询结果。 */
 BOOL hardware_processor_feature(DWORD feature);
 /* 返回画像中该 scope 对应的 L2 规格。 */
-const hardware_cache_profile_t * hardware_scope_l2(hardware_cache_scope_t scope) UC_ABI(hardware_scope_l2);
+const hardware_cache_profile_t * hardware_scope_l2(hardware_cache_scope_t scope);
 
 ```
 
@@ -184,15 +184,15 @@ static const struct {
 ### 输出接口
 
 ```c
-/* runtime.h：无项目锁、非VEH；返回私有堆UTF-8字符串，由调用方common_free。
- * 分配与UTF-8转换实际失败沿common边界处理。 */
+/* hardware.h：无项目锁、非VEH；返回私有堆UTF-8字符串，由调用方common_free。
+ * UTF-16 代理对编码为对应码点，孤立代理项以 \uXXXX 保留；分配失败沿 common。 */
 char * hardware_utf8(const wchar_t * text);
 
 ```
 
-共享画像输出类型及转换接口声明在 runtime.h：
+共享画像输出类型及转换接口声明在 hardware.h：
 
-**类型定义位置：** `src/backend/runtime/runtime.h`（`struct hardware_value`）。
+**类型定义位置：** `src/backend/runtime/handler/hardware/hardware.h`（`struct hardware_value`）。
 
 ```c
 /* 画像生成器写入，registry/device 据此填写 API 输出。 */
@@ -212,14 +212,14 @@ void hardware_value_ansi(hardware_value_t * value);
 PCI、磁盘及 CPU 身份在本次输出帧中由唯一画像字段组合。十六进制补零、十进制和固定分隔符直接使用标准格式化函数完成，不另设逐字符数字拼接协议；源、目标指针与读取按[数据访问与执行上下文](../../../../architecture.md#数据访问与执行上下文)处理。
 
 ```c
-/* runtime.h：无项目锁、非VEH；id由调用方提供，写终止NUL。
+/* hardware.h：无项目锁、非VEH；id由调用方提供，写终止NUL。
  * 两种实际 ABI 共用画像，无锁、分配或等待；不持有设备对象。 */
 void hardware_gpu_id(wchar_t id[128]);
 void hardware_disk_instance_id(wchar_t id[128]);
 
 /* id 为调用方 UTF-16 固定容量输出，仅本次写入；不分配或取得设备对象。 */
-void hardware_disk_id(wchar_t id[128]) UC_ABI(hardware_disk_id);
-void hardware_cpu_id(wchar_t id[256]) UC_ABI(hardware_cpu_id);
+void hardware_disk_id(wchar_t id[128]);
+void hardware_cpu_id(wchar_t id[256]);
 ```
 
 ### 画像内部读取与字节接口

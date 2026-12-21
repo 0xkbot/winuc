@@ -7,7 +7,7 @@
 枚举对象是调用方持有的 IEnumWbemClassObject 身份，按实际 COM 引用计数存活；枚举器另持一份 query 引用，只保存 Reset/Clone 实际消费的 FORWARD_ONLY 事实。
 
 ```c
-/* 声明位于 runtime_int.h。构造的枚举器另持一份 query 引用。
+/* 声明位于 wbem_int.h。构造的枚举器另持一份 query 引用。
  * flags 来自本次原服务方法；只保存 Reset/Clone 实际消费的 FORWARD_ONLY 事实。
  * Next 交付的对象引用由调用方 Release。叶锁仅保护游标更新；
  * 筛选、对象创建和回调均在锁外执行。 */
@@ -61,6 +61,16 @@ static HRESULT STDMETHODCALLTYPE enum_clone(IEnumWbemClassObject *self, IEnumWbe
 /* NextAsync 在本次 GUEST 帧使用已有枚举器 cursor 同步调用 sink，可阻塞/回调；锁外创建并交付对象，
  * 每次临时对象及 sink 引用在真实 finally 归还，保留 Indicate/SetStatus 的实际 HRESULT。
  * 与服务交付相同：Indicate 失败停止交付，SetStatus 失败返回该值；序列不足经终态报告。 */
-static HRESULT enum_emit(wbem_enum_t * enumerator, ULONG count, IWbemObjectSink * sink);
+/* enumerator 非空时消费其游标；为空时从本帧 cursor 遍历整个 query。
+ * delivery_next 在锁外筛选，不取得 COM 引用。 */
+static bool delivery_next(wbem_query_t *query, wbem_enum_t *enumerator, ULONG *cursor, ULONG *index);
+static HRESULT enum_emit(wbem_query_t *query, wbem_enum_t *enumerator, ULONG count, IWbemObjectSink *sink);
 static HRESULT STDMETHODCALLTYPE enum_next_async(IEnumWbemClassObject *self, ULONG count, IWbemObjectSink *sink);
+```
+
+只读 vtable 由本文件持有，`wbem_init` 借其真实方法地址登记参数日志；不持有枚举对象：
+
+```c
+/* wbem_int.h 声明，wbem_enum.c 定义；进程期只读，初始化登记方法地址。 */
+extern const IEnumWbemClassObjectVtbl wbem_enum_vtbl;
 ```

@@ -42,6 +42,8 @@ flowchart LR
 
 ### Windows 构建
 
+后端自有 C 源码按 GNU C11 编译，GNU 汇编片段使用 AT&T 语法。CMake 对线程 handler 另外启用 Clang 前端的异步异常语义，使外部 CONTEXT 的实际访存故障落入其局部 SEH；完整行为归 [线程异常边界](modules/L2-runtime/handler/thread.md#失败边界)。
+
 以下 PowerShell 命令均从仓库根目录执行。将 `LLVMDir` 和 `VCVars` 的值替换为构建机上的实际安装路径。
 
 新检出后，先获取 Unicorn 源码并应用补丁：
@@ -107,6 +109,10 @@ PowerShell 脚本保存为带 BOM 的 UTF-8，使 Windows PowerShell 5.1 按 UTF
 
 ### 编译模式与关键选项
 
+仅构建 L1 common 时，在同一 clang-cl / MSVC 环境中使用 `cmake -S . -B build/common-x64 -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=RelWithDebInfo -DUC_WIN_COMMON_ONLY=ON`，然后执行 `cmake --build build/common-x64`。x86 使用对应 MSVC 环境并追加 `-DCMAKE_C_FLAGS=-m32`。此入口生成 `ucwin_backend` 的 core、pe、trace 对象，不编排 Unicorn、runtime、loader、签名或汇编；完整后端仍使用下述构建入口。
+
+本轮独立构建 runtime 的对象时，可在相同工具链配置中设置 `-DUC_WIN_RUNTIME_ONLY=ON`；该入口编译 common、已有 api/context 及 execute、thread、exception、time、memory，不编排尚未实施的 loader 和 handler，不生成可运行的完整 DLL。线程身份比较链接 `kernelbase`（[CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles)）。
+
 `scripts/build.ps1` 使用 Ninja 单配置生成器，固定设置 `CMAKE_BUILD_TYPE=RelWithDebInfo`，生成带调试信息的优化构建。构建和 wheel 打包共用此配置；脚本没有单独选择 Debug / Release 的参数。配置含义见 [CMake 构建类型](https://cmake.org/cmake/help/latest/variable/CMAKE_BUILD_TYPE.html)。
 
 C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`。clang-cl 的 `returns_twice` 属性参与 Unicorn 执行循环的寄存器分配，原因见 [runtime 的专用跳转](modules/L2-runtime/execute.md#x64-跳转缓冲区)；本项目不支持改用 MSVC cl 构建。
@@ -122,8 +128,7 @@ C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`
 
 | 范围 | 选项 | 作用 |
 |---|---|---|
-| PE32 内嵌的 AMD64 C 源文件 | `/clang:-fno-builtin` | 由根目录的自定义命令单独编译，生成 AMD64 对象 |
-| 上述共源编译及真实 WoW64 适配的 AMD64 C 源文件 | `/EHa` | 启用异步异常处理；PE32 承载及其内嵌单元均定义 `UC_WIN_PE32_HOST=1`，内嵌 AMD64 单元另定义 `UC_WIN_EMBED_X64=1`，同源接口选择对应内部链接名 |
+| common/trace.c | `/GS-`、`/clang:-ffreestanding`、`/clang:-fno-builtin` | VEH 诊断不依赖 CRT；格式化字节算法不生成 CRT 调用，栈增长仍由编译器的栈探测支持 |
 | 链接 | `/INCREMENTAL:NO` | 禁用增量链接，汇编导出的陷阱桩与探测指令标号必须指向真实指令，不能由 ILT 跳板替代 |
 
 
@@ -131,7 +136,7 @@ C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`
 
 与外部 CONTEXT 参数实际异常有关的编译约束只作用于对应参数访问，不关闭整个后端的优化。访存结果的处理边界见 [common](modules/L1-common/core.md#访存与参数)。选项定义见 [Clang 内建函数选项](https://clang.llvm.org/docs/ClangCommandLineReference.html#cmdoption-clang-fno-builtin)、[MSVC 增量链接](https://learn.microsoft.com/en-us/cpp/build/reference/incremental-link-incrementally?view=msvc-170)与 [SafeSEH](https://learn.microsoft.com/en-us/cpp/build/reference/safeseh-image-has-safe-exception-handlers?view=msvc-170)。
 
-后端目标源码统一归 `src/backend/common/`、`src/backend/runtime/` 和 `src/backend/loader/`。每个目标只生成承载 ABI 的 handler 和签名：PE32 仅生成 `sigdb_x86.c`，原生 x64 仅生成 `sigdb_x64.c`。PE32 的内嵌 AMD64 对象只含现场交接、异常/NX、访存和原生门所需支持，不包含 API handler、画像、时间、归档或参数日志业务。CMake 用 `scripts/pack-native-object.ps1` 将这些 `.amd64.obj` 转为 `.native.obj`，由 `ucwin_native64` 汇集后交给两个 Unicorn 目标。WoW64 样本经天堂之门调用 x64 接口时保留原生执行和返回，只监控其 x86 API 及系统调用；原生 x64 后端监控保持完整。
+后端目标源码统一归 src/backend/common/、src/backend/runtime/ 与 src/backend/loader/。runtime 多文件模块的接口和内部声明放在所属目录；完整布局见[源码目录](architecture.md#源码目录)。签名生成入口 scripts/gen-sigdb.ps1 通过 Add-Type -Path 编译 scripts/sigdb/generator.cs，SDK 输入仍为同目录的 .c/.cpp；CMake 将入口、C# 源码与输入列为生成依赖。x86 与 AMD64 独立构建，分别生成本位数 handler、签名、现场及系统门汇编；每个后端仅链接自己的 ABI。PE32 不嵌入 AMD64 代码，不生成或转换另一位数 COFF 对象。
 
 ## Windows 安装
 
@@ -238,7 +243,6 @@ bash scripts/build-wine.sh src/third_party/wine build/wine-context
 | 补丁 | 当前固定源码中的职责 |
 |---|---|
 | `wine-wow64-context.patch` | [现场安装与异常桥](modules/L2-runtime/exception.md#wine-现场安装与异常桥)中的 FP/XSTATE 和异常交接 |
-| `wine-amd64-continue-segments.patch` | [原生完整现场恢复](modules/L2-runtime/context/context.md#现场安装与续行原语)安装请求的 CS/SS，由既有系统返回恢复执行模式 |
 | `wine-registry-output.patch` | [注册表失败输出](modules/L2-runtime/handler/registry.md#输出与编码) |
 | `wine-peb-affinity.patch` | [Wine 亲和性兼容](modules/L2-runtime/handler/process.md#wine-亲和性兼容) |
 

@@ -34,3 +34,4 @@ RUN 按装载结果准备同一个真实 GUEST 启动帧，初始化及目标在
 |---|---|---|
 | `init.c` | [init](init.md) | [C 控制接口](init.md#c-控制接口)、[接管构造](init.md#接管构造)、[后端生命周期](init.md#后端生命周期)、[RUN 线性启动与 DLL CONTEXT](init.md#run-线性启动与-dll-context)、[DLL 启动入口改写事件](init.md#dll-启动入口改写事件)、[主 EXE TLS 寻址发布](init.md#主-exe-tls-寻址发布)、[整体关闭](init.md#整体关闭)、[装载与启动字段归属](init.md#装载与启动字段归属) |
 | `image.c` | [image](image.md) | [接口](image.md#接口)、[装载](image.md#装载)、[静态 TLS 与真实线程通知](image.md#静态-tls-与真实线程通知)、[状态](image.md#状态)、[函数控制流交接图](image.md#函数控制流交接图)、[内部声明与局部常量](image.md#内部声明与局部常量)、[失败边界](image.md#失败边界) |
+| `loader_x86.asm` / `loader_x64.asm` | [init](init.md#启动帧与实际调用点) | `loader_int.h` 声明的 `loader_invoke`，在当前 GUEST 栈准备本构建 ABI 的实际函数调用及返回 |

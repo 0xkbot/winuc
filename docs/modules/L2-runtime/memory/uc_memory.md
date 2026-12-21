@@ -10,7 +10,7 @@
 | 登记与权限 | region 持有 guest 归属和 X；Windows 持有提交、R/W、guard 及普通模块行为；脚本内存按 X 登记，见[接管内存接口](#接管内存接口) |
 | 受管取指 | region 命中且 current_x 为真则仿真；为假则投递取指 AV，`ExceptionInformation[0] = 8`，不执行该页 |
 | 非受管取指 | 交 dispatch 进入原生域；不查模块、不新增登记，见[取指归属判定](access.md#取指归属判定) |
-| 仿真访存 | 普通页直通；KUSER_SHARED_DATA、本线程 TEB 环境字段改道；其余页经 GUEST 探测由 Windows 决定，见[真实地址访存模型](#真实地址访存模型) |
+| 仿真访存 | 普通页直通；KUSER_SHARED_DATA、本线程 TEB 环境字段改道；其余真实页访问先交 Windows；UC 自身故障保留原 hook 与投递语义，见[真实地址访存模型](#真实地址访存模型) |
 | 原生访存 | 直接访问真实页 |
 
 **静态 TLS：**Windows 维护真实系统表，样本与宿主模块通过不同模块索引使用各自数据块，其他 DLL 共用系统环境。受管主 EXE 的仿真 TEB 读取经 [固定样本寻址表](../thread.md#静态-tls-寻址视图)，槽 0 和样本实际索引借用同一个系统样本块。
@@ -24,7 +24,7 @@
 
 固定样本表不表示其他模块，也不安装到真实 TEB。独立 DLL/raw 样本没有主 EXE 别名，默认读取系统当前原表。
 
-**共享页：**guest 仿真读取 KUSER_SHARED_DATA（`0x7FFE0000` 页）经改道调用 [time_shared_read](../time.md#时间视图公共声明)，按时间视图及画像字段返回，其余字节为真实页内容，见 [共享页与 TSC](../time.md#共享页与-tsc)；该页只读，仿真写入经探测得到 Windows 的 AV。
+**共享页：**guest 仿真读取 KUSER_SHARED_DATA（`0x7FFE0000` 页）经改道调用 [time_shared_read](../time.md#时间视图公共声明)，按时间视图及画像字段返回，其余字节为真实页内容，见 [共享页与 TSC](../time.md#共享页与-tsc)；该页只读，实际写入在 GUEST 交 Windows 处理。
 
 ## UC 内存入口与页面视图
 
@@ -93,37 +93,40 @@ Python mem_map_ptr 使用请求perms，mmio_map 使用默认 UC_PROT_ALL。两�
 
 读写、改权恢复和写入失效的完整接口约束见 runtime_mem_access 的声明。
 
-实际复制及访存异常的 UC 错误转换由 runtime_mem_access 所属接口边界负责；内存复制使用本处原生指针和 memcpy，实际高地址访问在已进入的 x64 模式中执行，保持调用方归属；读取不建立 HOST/GUEST 代读或参数转换服务，不经 common 通用复制或故障对象中转。权限转换、恢复与失败后缓存处理仍由本接口负责。原生指令缓存和 UC TB 各有实际消费者，在写入完成边界分别处理；系统缓存刷新不能代替 TB 失效，依据见[动态代码与指令缓存](../../../windows/memory.md#动态代码与指令缓存)。
+实际复制及访存异常的 UC 错误转换由 runtime_mem_access 所属接口边界负责；内存复制使用本处原生指针和 memcpy，地址由本构建的原生指针消费，保持调用方归属；读取不建立 HOST/GUEST 代读或参数转换服务，不经 common 通用复制或故障对象中转。权限转换、恢复与失败后缓存处理仍由本接口负责。原生指令缓存和 UC TB 各有实际消费者，在写入完成边界分别处理；系统缓存刷新不能代替 TB 失效，依据见[动态代码与指令缓存](../../../windows/memory.md#动态代码与指令缓存)。
 
 ## 真实地址访存模型
 
-接管实例没有引擎私有 RAM。Unicorn 的软件访存映射使用 guest 地址直接定位本进程真实页：页面的提交和读写权限取自 Windows 的基本页面查询结果，样本可见执行权限取自 region。HOST 的原 x86 页查询继续沿 WoW64 原系统路径使用。高地址寻址能力由实际访问时已进入的 x64 模式提供；查询地址、长度和结果布局再按实际系统入口的 ABI 无损交付，见 [实际系统调用边界](../../L1-common/core.md#初始化与状态)。TLB 填充按下表选择直接访问、字段改道或不缓存的实际访问路径。
+接管实例没有引擎私有 RAM。Unicorn 的软件访存映射使用 guest 地址直接定位本进程真实页：页面的提交和读写权限取自 Windows 的基本页面查询结果，样本可见执行权限取自 region。HOST 的原 x86 页查询继续沿 WoW64 原系统路径使用。高地址访问由64位后端承担；查询地址、长度和结果布局再按实际系统入口的 ABI 无损交付，见 [实际系统调用边界](../../L1-common/core.md#初始化与状态)。TLB 填充按下表选择直接访问、字段改道或不缓存的实际访问路径。
 
 本线程 TEB 的栈边界、错误值和 x86 SEH 字段对应配对的 GUEST 保存值；静态 TLS 指针只提供仿真样本寻址，系统原根保持不变。改道不使实例取得线程环境所有权，也不另建切换机制。
 
 | 页 | TLB 项 | 访问 |
 |---|---|---|
 | 已提交、无 `PAGE_GUARD`、非 `PAGE_NOACCESS` 的普通页 | 直接项，读写权限取 Windows 当前保护（`PAGE_WRITECOPY` 系列视为可写，写时复制由 Windows 完成），取指另按 [region 取指归属](access.md#取指归属判定) | 生成代码直接读写真实地址 |
-| KUSER_SHARED_DATA 页；本线程真实 TEB 中含环境字段的页（x64 TEB；WoW64 的 TEB32 与 TEB64） | 改道项，每次访问进入回调 | KUSER 读交 `time_shared_read`，写按下行探测；TEB 栈、错误值及 x86 SEH 字段读写 GUEST 保存值；样本静态 TLS 根按本页 `runtime_redirect_read/write` 的默认样本表、真实根和显式写入规则处理；其余字节读写真实页 |
-| 其余页：`PAGE_GUARD`、`PAGE_NOACCESS`、未提交或保留 | 不缓存 | 每次访问经 GUEST 探测，由 Windows 决定结果 |
+| KUSER_SHARED_DATA 页；本线程真实 TEB 中含环境字段的页（32 位构建使用 TEB32，64 位构建使用 TEB64） | 改道项，每次访问进入回调 | KUSER 读交 `time_shared_read`，写在 GUEST 交 Windows 处理；TEB 栈、错误值及 x86 SEH 字段读写 GUEST 保存值；样本静态 TLS 根按本页 `runtime_redirect_read/write` 的默认样本表、真实根和显式写入规则处理；其余字节读写真实页 |
+| `PAGE_GUARD` | 不缓存 | 经 access 的 WINDOWS 分支在 GUEST 完成本次真实访存；Windows 消费 guard、处理栈增长及实际异常，正常完成后直接交付结果，不再走 UC 无效访存与投递路径 |
+| 其余页：`PAGE_NOACCESS`、未提交、保留或实际 R/W 不允许 | 不缓存对应访问 | 经 access 的 WINDOWS 分支完成本次真实访问；Windows 修复后直接交付结果，最终未处理才通知 UC |
 
 页状态查询等内部查询的失败属于后端缺陷，沿地址来源和有效期修复，不作为页面语义结果，也不并入上表的不缓存路径或默认值。
 
 TEB 环境字段偏移属于 Windows 10/11 x64 与 WoW64 x86 平台观察依据（对应公开字段见 [TEB](https://learn.microsoft.com/en-us/windows/win32/api/winternl/ns-winternl-teb)）：x64 StackBase `0x8`、StackLimit `0x10`、LastErrorValue `0x68`、LastStatusValue `0x1250`、DeallocationStack `0x1478`、GuaranteedStackBytes `0x1748`。
 
-TEB32 另含 ExceptionList `0x0`，其余字段按相同顺序依次为 `0x4`、`0x8`、`0x34`、`0xBF4`、`0xE0C`、`0xF78`。这些是当前后端环境读写及访存改道共同使用的字段偏移，不将它们扩展为完整 TEB 布局。静态 TLS 按样本固定 PE 字段寻址，仿真读取使用 thread 定义的固定样本表或当前系统根，不保存系统表镜像。GuaranteedStackBytes 的交接见[线程环境字段](../context/context.md#线程环境字段)。FLS 根字段不改道，读写真实 TEB 字节，边界见 [context 配对环境](../context/context.md#配对环境建立与回收)。
+TEB32 另含 ExceptionList `0x0`，其余字段按相同顺序依次为 `0x4`、`0x8`、`0x34`、`0xBF4`、`0xE0C`、`0xF78`。这些是当前后端环境读写及访存改道共同使用的字段偏移，不将它们扩展为完整 TEB 布局。静态 TLS 按样本固定 PE 字段寻址，仿真读取使用 thread 定义的固定样本表或当前系统根，不保存系统表镜像。GuaranteedStackBytes 的交接见[线程环境字段](../context.md#线程环境字段)。FLS 根字段不改道，读写真实 TEB 字节，边界见 [context 配对环境](../context.md#配对环境建立与回收)。
 
 后端不保存、安装或改道 x64 TEB.ExceptionList，仿真与原生代码直接读写其真实字节。[x64 异常分派](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64)使用函数表与展开数据，该字段没有后端交接消费者。上述环境字段只对当前承载线程自身改道；仿真读取其它线程的 TEB 时，访问真实页。
 
-**GUEST 辅助访问**只在所属 GUEST 环境执行实际整数访存或原子操作；正常结果按普通调用返回，真实异常直接进入 Windows/Wine 分派。
+仿真故障使用同一 Uc 的样本指令现场及实际故障地址投递。GUEST 原生代码触发 guard、栈增长或其它异常时，Windows 已经拥有原生现场并按原流程处理及续行；仿真无法直接访问的真实页由 access 在 GUEST 完成本次操作，不预先做一次探测；系统现场保留实际访问位置，不截获后重投递为 UC 故障。
 
 ```mermaid
 flowchart TD
-    U["Unicorn 访存语义判定"] --> HOOK["原 Python 无效访存 hook"]
+    U["Unicorn 访存语义判定"] --> SOURCE{"故障来源"}
+    SOURCE -->|UC 自身| HOOK["原 Python 无效访存 hook"]
+    SOURCE -->|真实 Windows 页面访问| NATIVE
     HOOK -->|脚本显式处理| CONT["按原 UC 语义继续或重试"]
     HOOK -->|未处理的仿真故障| INPUT["保存本次真实 UC 故障事实<br/>退出内层，准备系统记录与样本 CONTEXT"]
     INPUT --> WINDOWS["Windows/Wine 分派<br/>调用样本 VEH/SEH，完成修复、搜索与展开"]
-    NATIVE["GUEST 实际辅助访问产生的原生异常"] --> WINDOWS
+    NATIVE["GUEST 原生代码产生的异常"] --> WINDOWS
     WINDOWS -->|系统恢复执行| CONT
     WINDOWS -->|到达标准未处理异常入口| UNHANDLED["已登记的未处理回调<br/>同一 context_transfer 切回 HOST"]
     UNHANDLED --> PY["UC_ERR_EXCEPTION → Python 通知 / 介入<br/>不保证可靠恢复，不自动丢弃 pending"]
@@ -133,16 +136,16 @@ flowchart TD
 | 来源 / 动作 | 后端边界 |
 |---|---|
 | 仿真故障 | 保留向 Windows/Wine 投递的必要记录与样本现场；不直接以 UC 错误绕过系统分派 |
-| 实际辅助访问异常 | 不由后端 VEH 抢先认领，不改 PC、码或参数，不截获后重新投递 |
+| GUEST 原生异常 | 不由后端 VEH 抢先认领，不改 PC、码或参数，不截获后重新投递 |
 | 样本处理器修复 / 系统处理 | Windows/Wine 自动恢复其选定现场；不另设修复状态、接管标记或后端重试循环 |
 | Python hook 明确要求继续 | 保持原 UC 回调语义，重新读取其可能修改的 CPU、地址及 TLB 状态 |
-| 栈增长、写时复制、guard、SO | 真实访问发生在 GUEST 环境，交系统完成；不自行增长栈、清 guard 或重建原生异常 |
-| HOST/GUEST 交接 | 只使用已有 context_transfer；不为辅助访问建立专用异常与返回协议 |
+| 栈增长、写时复制、guard、SO | GUEST 原生访问交系统完成；不自行增长栈、清 guard 或重建原生异常 |
+| HOST/GUEST 交接 | 只使用已有 context_transfer，普通访存不另建跨端读写协议 |
 | 标准未处理异常通知 | 经已登记回调和同一 context_transfer 切回 HOST，返回 UC_ERR_EXCEPTION；供 Python 通知/介入，不保证可靠恢复，不自动丢弃 pending，不主动展开、不抢回注册；完整边界见 [runtime](../execute.md#真实调用返回与异常) |
 
-### 探测与虚拟内存适配入口
+### 虚拟内存适配入口
 
-本线程 HOST、无项目锁、非 VEH；TLB/redirect 使用本线程 GUEST 视图。普通内部 memcpy 不调用本节指令访问入口。实际辅助访问正常返回才交付结果，原生异常交系统，不转换为辅助失败包。脚本 mem_* 的 UC 输出及资源契约归[接管内存接口](#接管内存接口)。
+本线程 HOST、无项目锁、非 VEH；TLB/redirect 使用本线程 GUEST 视图。普通内部读取使用本处原生指针和 memcpy，不调用跨端读写服务。脚本 mem_* 的 UC 输出及资源契约归[接管内存接口](#接管内存接口)。
 
 ### 页面视图的私有声明
 

@@ -1,6 +1,6 @@
 # WMI 查询与对象
 
-本页定义 `src/backend/runtime/handler/wbem/` 内的 WMI 服务、查询计划、枚举、结果对象与 MOF 文本；它们属于 runtime 内同一个 handler 模块，按完整主题集中维护，不另拆 API handler。公共声明归 `runtime.h`，内部共享声明归 `runtime_int.h`，文件私有声明归各自 `.c`。
+本页定义 `src/backend/runtime/handler/wbem/` 内的 WMI 服务、查询计划、枚举、结果对象与 MOF 文本；它们属于 runtime 内同一个 handler 模块，按完整主题集中维护，不另拆 API handler。方法登记入口和槽数量归 `wbem.h`，模块内部类型及协作接口归 `wbem_int.h`，文件私有声明归各自 `.c`。
 
 > 所属：[handler 共同边界](../handler.md)。
 
@@ -16,7 +16,8 @@ wbem 在 handler 中承担 [固定画像直接应答](../hardware/hardware.md#�
 
 | 实现文件 | 职责 |
 |---|---|
-| `wbem.c` | 服务入口、固定类与属性、画像取值及真实COM方法登记 |
+| `wbem.c` | 服务入口、对象路径匹配及真实 COM 方法登记 |
+| [`wbem_profile.c`](wbem_profile.md) | 固定类、属性、实例路径、画像取值及生成值日志 |
 | `wbem_query.c` | WQL解析、条件求值、投影及计划引用 |
 | `wbem_enum.c` | 固定候选游标、Next/Skip/Reset/Clone和同步交付 |
 | `wbem_view.c` | 已交付对象、本地Put值、已完成CallResult及MOF文本 |
@@ -25,195 +26,25 @@ wbem 在 handler 中承担 [固定画像直接应答](../hardware/hardware.md#�
 
 ## 类型与接口
 
-### WMI 属性
+画像的完整类型、属性清单和取值接口见 [固定类与实例画像](wbem_profile.md#wmi-属性)。服务入口只消费该模块的实际结果。
 
-所有表内类共用一份类型和取值定义。uint32 / uint16 / sint32 使用 VT_I4，uint64 使用十进制 VT_BSTR，字符串使用 VT_BSTR，布尔使用 VT_BOOL；类型依据 [CIMTYPE_ENUMERATION](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/ne-wbemcli-tag_cimtype_enumeration)。
+### 服务路径的私有声明
 
-**类型定义位置：** `src/backend/runtime/runtime_int.h`（`enum wbem_profile_kind`、`struct wbem_property`、`struct wbem_class`）。
-
-```c
-typedef enum wbem_profile_kind {
-    WBEM_CPU_BRAND, WBEM_CPU_VENDOR, WBEM_CPU_CAPTION,
-    WBEM_CPU_MHZ, WBEM_CPU_MAX_MHZ, WBEM_CPU_BUS_MHZ, WBEM_CPU_LEVEL, WBEM_CPU_REVISION,
-    WBEM_SYSTEM_MANUFACTURER, WBEM_SYSTEM_MODEL,
-    WBEM_DISK_MODEL, WBEM_DISK_SERIAL, WBEM_DISK_FIRMWARE, WBEM_DISK_SECTOR_BYTES, WBEM_DISK_SECTORS,
-    WBEM_DISK_MANUFACTURER, WBEM_DISK_CYLINDERS, WBEM_DISK_TRACKS_PER_CYLINDER,
-    WBEM_DISK_SECTORS_PER_TRACK, WBEM_DISK_TRACKS, WBEM_DISK_PNP_ID,
-    WBEM_GPU_MANUFACTURER, WBEM_GPU_DRIVER_VERSION,
-    WBEM_CPU_CORES, WBEM_LOGICAL_PROCESSORS, WBEM_L2_KB, WBEM_L3_KB, WBEM_PROCESSOR_ID,
-    WBEM_MEMORY_BYTES, WBEM_PACKAGES, WBEM_MEMORY_KB, WBEM_FREE_MEMORY_KB,
-    WBEM_GPU_NAME, WBEM_GPU_RAM, WBEM_GPU_PNP_ID, WBEM_DISK_BYTES, WBEM_FREE_DISK_BYTES,
-    WBEM_TEMPERATURE_KELVIN, WBEM_TEMPERATURE_CELSIUS, WBEM_FAN_RPM,
-    WBEM_TEXT, WBEM_TRUE,
-    WBEM_MEMORY_CAPACITY, WBEM_MEMORY_SPEED, WBEM_MEMORY_MANUFACTURER, WBEM_MEMORY_PART,
-    WBEM_MEMORY_SERIAL, WBEM_MEMORY_LOCATOR, WBEM_MEMORY_BANK, WBEM_MEMORY_TAG,
-    WBEM_MEMORY_FORM_FACTOR, WBEM_MEMORY_WIDTH, WBEM_MEMORY_TYPE, WBEM_MEMORY_SMBIOS_TYPE,
-    WBEM_MEMORY_TYPE_DETAIL, WBEM_MEMORY_VOLTAGE, WBEM_MEMORY_RANK,
-} wbem_profile_kind_t;
-
-typedef struct wbem_property {
-    const wchar_t * name; /* 属性匹配忽略大小写。 */
-    wbem_profile_kind_t kind;     /* 固定值或同一 profile 字段的单位转换 */
-    CIMTYPE type;                /* 同时决定 VARIANT 与 API 类型输出 */
-    const wchar_t * text;         /* 仅 WBEM_TEXT 使用的静态文本 */
-} wbem_property_t;
-typedef struct wbem_class {
-    const wchar_t * name; /* 类名匹配与 __CLASS 输出。 */
-    const wchar_t * name_space;   /* 固定实例的 __NAMESPACE */
-    const wchar_t * relpath;      /* 固定实例的 __RELPATH；内存条由实例序号生成 */
-    const wbem_property_t * properties;
-    uint64_t property_count; /* 属性查找与未投影的 __PROPERTY_COUNT。 */
-} wbem_class_t;
-
-```
-
-#### `Win32_Processor`
-
-| 属性 | 画像值 |
-|---|---|
-| `Name` | `cpu_brand` |
-| `Manufacturer` | `cpu_vendor` |
-| `NumberOfCores`、`NumberOfEnabledCore` | `performance_cores + efficiency_cores` |
-| `NumberOfLogicalProcessors`、`ThreadCount` | 逻辑处理器总数 |
-| `L2CacheSize`、`L3CacheSize`（KB） | 对应层级全部缓存实例容量之和 / 1024：每项 `caches` 的实例数为所属核心组核心数 / `sharing_cores`（封装项为 1），画像为 L2 14336、L3 30720 |
-| `ProcessorId` | 本线程唯一 Uc 的画像 CPUID 叶 1 EDX、EAX 按 `%08X%08X`；GUEST 的 WMI 计划构造在本帧普通调用 `hardware_query_cpuid`，直接读取唯一 Uc 的型号数据并应用 `hardware_cpuid`；与仿真指令路径共用合成逻辑，不执行 guest 或用户 CPUID hook |
-| `Caption`、`Description` | 从 cpu_signature 生成 `Intel64 Family 6 Model 151 Stepping 2` |
-| `CurrentClockSpeed`、`MaxClockSpeed`、`ExtClock` | cpu_mhz、cpu_max_mhz、cpu_bus_mhz |
-| `Level`、`Revision` | 与 GetSystemInfo 的 level/revision 同源 |
-
-#### `Win32_ComputerSystem`
-
-| 属性 | 画像值 |
-|---|---|
-| `TotalPhysicalMemory` | `memory_bytes` |
-| `NumberOfLogicalProcessors` | 逻辑处理器总数 |
-| `NumberOfProcessors` | 1（单封装） |
-| `Manufacturer`、`Model` | system_manufacturer、system_model |
-
-#### `Win32_OperatingSystem`
-
-| 属性 | 画像值 |
-|---|---|
-| `TotalVisibleMemorySize`（KB） | `memory_bytes / 1024` |
-| `FreePhysicalMemory`（KB） | `available_memory_bytes / 1024` |
-
-#### `Win32_VideoController`
-
-| 属性 | 画像值 |
-|---|---|
-| `Name`、`Caption`、`Description`、`VideoProcessor` | `gpu` |
-| `AdapterRAM`（uint32） | min(`gpu_memory_bytes`, `0xFFFFFFFF`) |
-| `PNPDeviceID` | `hardware_gpu_id` 生成的完整标识加 `\0000`，ROOT 和 PCI 来源均直接生成 |
-| `AdapterCompatibility`、`DriverVersion` | gpu_manufacturer、gpu_driver_version |
-
-#### `Win32_DiskDrive`
-
-| 属性 | 画像值 |
-|---|---|
-| `Size` | `disk_bytes` |
-| `Model`、`Caption` | disk_model |
-| `SerialNumber`、`FirmwareRevision` | disk_serial、disk_firmware |
-| `BytesPerSector`、`TotalSectors` | disk_bytes_per_sector（VT_I4）、disk_bytes / disk_bytes_per_sector（VT_BSTR） |
-| `Manufacturer`、`PNPDeviceID` | disk_manufacturer；hardware_disk_instance_id 生成 `SCSI\Disk<disk_model>\<disk_serial>`，与 SetupAPI 实例 ID 共用 |
-| `TotalCylinders`、`TracksPerCylinder`、`SectorsPerTrack`、`TotalHeads`、`TotalTracks` | 柱面数 `disk_bytes / (disk_bytes_per_sector * disk_tracks_per_cylinder * disk_sectors_per_track)` 向下取整；每柱面磁道数/磁头数 disk_tracks_per_cylinder，每磁道扇区 disk_sectors_per_track；总磁道为柱面数 × 每柱面磁道，与 IOCTL 几何同源 |
-
-#### `Win32_LogicalDisk`
-
-| 属性 | 画像值 |
-|---|---|
-| `Size` | `disk_bytes` |
-| `FreeSpace` | `free_disk_bytes` |
-
-#### `MSAcpi_ThermalZoneTemperature`
-
-| 属性 | 画像值 |
-|---|---|
-| `CurrentTemperature`（读数，VT_I4） | `temperature_tenths + 2732`（0.1 K，画像 3182） |
-
-#### `Win32_TemperatureProbe`
-
-| 属性 | 画像值 |
-|---|---|
-| `CurrentReading`（读数，VT_I4） | `temperature_tenths`（0.1 °C，画像 450） |
-
-#### `Win32_Fan`
-
-| 属性 | 画像值 |
-|---|---|
-| `DesiredSpeed`（读数，VT_BSTR） | `fan_rpm`（画像 `"1200"`） |
-
-#### `Win32_PhysicalMemory`
-
-当前画像固定两条 16GiB 实例，容量总和为 `memory_bytes`；其它表内类各一条。下表中的序号 i 从 0 开始：
-
-| 属性 | 画像值 |
-|---|---|
-| `Capacity`（uint64） | `memory_bytes / memory_modules` |
-| Speed / ConfiguredClockSpeed | memory_speed_mhz |
-| Manufacturer / PartNumber | memory_manufacturer / memory_part_number |
-| SerialNumber / DeviceLocator / BankLabel / Tag | UC000001 起按 i+1 编号；DIMM<i> / BANK<i> / PhysicalMemory<i> |
-| FormFactor / DataWidth / TotalWidth | 8 / 64 / 64 |
-| MemoryType / SMBIOSMemoryType / TypeDetail | 0 / 34 / 128 |
-| ConfiguredVoltage / MinVoltage / MaxVoltage / Attributes | 1100 / 1100 / 1100 / 1 |
-
-类与属性共用一套只读定义，固定 schema 和实例值不来自 provider。
-
-### 传感器
-
-传感器与设备信息画像一样返回固定值：无论宿主是否存在该类实例，样本都看到下表的画像实例与读数。单位由本地属性定义及取值换算共同确定。
-
-| namespace | 类 | 固定实例与属性 |
-|---|---|---|
-| `ROOT\WMI` | `MSAcpi_ThermalZoneTemperature` | `InstanceName` = `ACPI\ThermalZone\TZ00_0`；`CurrentTemperature`（uint32，限定符 “tenths of degrees Kelvin”）= 3182（45.0°C）；`Active` = TRUE |
-| `ROOT\CIMV2` | `Win32_TemperatureProbe` | `DeviceID` = `TemperatureProbe0`；`Name` = `Numeric Sensor`；`CurrentReading`（sint32，Units “tenths of degrees centigrade”）= 450；`Status` = `OK` |
-| `ROOT\CIMV2` | `Win32_Fan` | `DeviceID` = `Fan0`；`Name` = `Cooling Device`；`DesiredSpeed`（uint64，Units “revolutions per minute”）= 1200；`ActiveCooling` = TRUE；`VariableSpeed` = TRUE；`Status` = `OK` |
-
-### 画像查询与取值接口
+以下函数由 wbem.c 文件私有持有，解析原请求并选择本地画像对象或原服务；不增加对象状态。
 
 ```c
-/* runtime_int.h；当前 GUEST 普通调用，无项目锁、非 VEH。
- * name/length 是原 BSTR 的完整类名；不命中返回 NULL，由服务入口继续原方法。
- * 只返回 schema 借用，不能释放或改写。 */
-const wbem_class_t * wbem_class_find(LPCWSTR name, uint64_t length);
-/* 按本地 schema 查属性；缺席返回 NULL，不向 provider 补字段。 */
-const wbem_property_t * wbem_property_find(const wbem_class_t * klass, LPCWSTR name);
-/* 由固定画像给出候选数；条件筛选由 query 执行。 */
-ULONG wbem_profile_instances(const wbem_class_t * klass);
-/* 成功交付 value，调用方 VariantClear；type 来自同一 schema。
- * 生成 BSTR 的实际资源失败在发现处记录并终止；无 provider 等待或样本执行。 */
-bool wbem_profile_value(const wbem_class_t * klass, ULONG instance_index,
-    LPCWSTR name, VARIANT * value, CIMTYPE * type);
-/* 只格式化本次已生成值，不复制状态或执行原查询；日志按可用契约使用。 */
-void wbem_profile_log(const char * entry, LPCWSTR klass, LPCWSTR name, const VARIANT * value);
-```
-
-#### wbem.c 私有声明
-
-服务入口负责识别画像请求及原方法转交，属性生成器读取同一静态 schema 和硬件画像。下面的辅助函数分别处理实际路径语法、画像字段组合与日志值转换；这些行为不增加对象状态或新的 API handler。
-
-```c
-/* runtime/handler/wbem/wbem.c 的文件私有声明。 */
-/* 路径解析按 WMI 对象路径语法定位本次输入片段，不分配、不取锁、不调用 COM。
- * variant_text 将本次画像 VARIANT 转成日志文本，返回私有堆所有权，由调用方 common_free。 */
-static char * variant_text(const VARIANT * v);
-static uint64_t cache_kb(unsigned level);
-/* 画像生成写 caller VARIANT 或返回新 BSTR；caller 分别 VariantClear/SysFreeString。
- * 静态 property/class 只借用；实际分配失败沿本节 common 边界。 */
-static void profile_variant(const wbem_property_t * p, ULONG instance_index, VARIANT * out);
-static BSTR profile_relpath(const wbem_class_t * klass, ULONG instance_index);
 static bool path_space(wchar_t c);
 static bool path_name(wchar_t c);
 static const wchar_t * path_skip_space(const wchar_t * p, const wchar_t * end);
 static HRESULT path_identity(const wchar_t * p, const wchar_t * end, wchar_t * identity);
-/* false 表示表外路径交原服务；true 时 result 是本地处理结果，成功 object 交 caller Release。
- * 本次 path 只借用，不持项目锁、不调用 provider；固定实例缺席保留 NOT_FOUND 结果。 */
-static bool image_object(BSTR path, IWbemClassObject * * object, HRESULT * result);
+/* false 时交原服务；true 时 result 是本地结果，成功 object 交 caller Release。 */
+static bool image_object(BSTR path, IWbemClassObject ** object, HRESULT * result);
 static bool wql_language(BSTR language);
 ```
 
 ### WMI 方法索引与绑定
 
-以下枚举索引绑定槽和真实 vtable 成员；target 的发布与清除由 api 管理。三个本地 COM 接口的枚举顺序与服务方法相同，均按 SDK vtable 成员顺序排列。
+以下 wbem.h 枚举索引绑定槽和真实 vtable 成员；target 的发布与清除由 api 管理。三个本地 COM 接口的枚举顺序与服务方法相同，均按 SDK vtable 成员顺序排列。
 
 ```c
 enum {
@@ -294,7 +125,7 @@ WMI / DXGI 在 `api_init` 中主动创建真实对象并读取所需 vtable 槽�
 
 ### COM 接口 handler
 
-以下 SDK 同原型方法归 runtime_int.h；调用约束见[直接完成与输出](../hardware/hardware.md#直接完成与输出)。
+以下 SDK 同原型方法由 wbem.c 文件私有持有；调用约束见[直接完成与输出](../hardware/hardware.md#直接完成与输出)。
 
 ```c
 /* 服务请求入口直接交付本地对象，不先读取真实 provider 属性再覆盖。
@@ -307,17 +138,17 @@ WMI / DXGI 在 `api_init` 中主动创建真实对象并读取所需 vtable 槽�
  * 本次本地画像引用在真实 finally 归还，无返回后后台请求；明确 PROTOTYPE 请求在构造前
  * 交对应原服务方法，保留全部原参数、输出与系统时序。表外请求同样交原方法，保留系统阻塞和异常；
  * 本地资源失败与已选固定类的解析失败沿本节 common 边界，不伪造 HRESULT 成功。 */
-HRESULT STDMETHODCALLTYPE wbem_hook_get_object(IWbemServices *self, const BSTR path, long flags,
+static HRESULT STDMETHODCALLTYPE wbem_hook_get_object(IWbemServices *self, const BSTR path, long flags,
     IWbemContext *context, IWbemClassObject **object, IWbemCallResult **call_result);
-HRESULT STDMETHODCALLTYPE wbem_hook_get_object_async(IWbemServices *self, const BSTR path, long flags,
+static HRESULT STDMETHODCALLTYPE wbem_hook_get_object_async(IWbemServices *self, const BSTR path, long flags,
     IWbemContext *context, IWbemObjectSink *sink);
-HRESULT STDMETHODCALLTYPE wbem_hook_exec_query(IWbemServices *self, const BSTR language, const BSTR query, long flags,
+static HRESULT STDMETHODCALLTYPE wbem_hook_exec_query(IWbemServices *self, const BSTR language, const BSTR query, long flags,
                                                IWbemContext *context, IEnumWbemClassObject **result);
-HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum(IWbemServices *self, const BSTR filter, long flags,
+static HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum(IWbemServices *self, const BSTR filter, long flags,
                                                          IWbemContext *context, IEnumWbemClassObject **result);
-HRESULT STDMETHODCALLTYPE wbem_hook_exec_query_async(IWbemServices *self, const BSTR language, const BSTR query,
+static HRESULT STDMETHODCALLTYPE wbem_hook_exec_query_async(IWbemServices *self, const BSTR language, const BSTR query,
                                                      long flags, IWbemContext *context, IWbemObjectSink *sink);
-HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum_async(IWbemServices *self, const BSTR filter, long flags,
+static HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum_async(IWbemServices *self, const BSTR filter, long flags,
                                                                IWbemContext *context, IWbemObjectSink *sink);
 
 ```
@@ -334,6 +165,8 @@ void wbem_init(void);
 ## 执行流程
 
 ### 真实方法初始化与登记
+
+取得真实方法并填写本文件静态模板后，在释放临时 COM 引用前调用 `api_methods_record(methods, count)`；完整声明及方法位置所有权归 [api](../../api/api.md#符号索引的内部声明)。
 
 初始化在 guest 执行前、无项目锁且非 VEH 的真实调用帧中由 `api_init` 调用执行，主动创建真实 COM 对象取得接口和方法地址，释放临时接口前由 `api_init` 记录方法的模块名与 RVA，把实际地址写入方法函数项 target 并填入方法位置记录；不建立独立绑定单元或新的注册框架。CoCreateInstance、ConnectServer 等实际初始化失败在发现处直接以 common_failure_fatal 的格式串记录原 HRESULT 并终止，方法位置的模块期限由 runtime 的 api 索引管理。
 

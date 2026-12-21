@@ -1,17 +1,17 @@
 # region：受管范围与发布
 
-本页是[内存](memory.md)中 `region.c`、`region_read.c` 的完整契约。
+本页是[内存](memory.md)中 `region.c` 的完整契约。
 
-region 是 runtime 内部的范围管理机制，由 `src/backend/runtime/memory/region.c` 与 `region_read.c` 共同实现，唯一持有当前根、表、读者计数、回收链与叶锁。`region_info_t` 与协作入口声明在 `runtime.h`；表根、读者计数、共享叶锁和 `region_table_t` 等内部布局声明在 `runtime_int.h`。HOST/GUEST 中的调用者按统一内部接口读取同一份状态；runtime 其它实现文件只消费查询或完成结果，不直接操作表根与读者计数。handler 需要的既有范围查询与完成能力通过 `runtime.h` 提供。本文件只提供范围及权限完成能力，不承接 handler 的局部处理状态。
+region 是 runtime 内部的范围管理机制，由 `src/backend/runtime/memory/region.c` 实现，唯一持有当前根、表、读者计数、回收链与叶锁。`region_info_t` 与协作入口声明在 `memory.h`；表根、读者计数、叶锁和 `region_table_t` 等内部布局由 `region.c` 文件私有持有。HOST/GUEST 中的调用者按统一内部接口读取同一份状态；runtime 其它实现文件只消费查询或完成结果，不直接操作表根与读者计数。handler 需要的既有范围查询与完成能力通过 `memory.h` 提供。本文件只提供范围及权限完成能力，不承接 handler 的局部处理状态。
 
 Windows reservation 是保留的真实地址范围；region 保存 Windows 页面属性无法表达的样本执行归属和被我方 NX 隐去的执行权限。页面提交与内容仍归 Windows；实际系统 API 的同原型干预及其结果消费见 [内存 handler](../handler/memory_hook.md)，缓存失效由 [cache.c](cache.md#代码一致性)消费实际变化，UC 读写和映射入口见 [uc_memory.c](uc_memory.md#uc-内存入口与页面视图)。
 
 ## 受管范围类型
 
-`region_info_t` 由 `runtime.h` 定义；`region_table_t` 与共享根、读者计数由 `runtime_int.h` 声明、`region.c` 唯一定义。两者只在本文档定义一次，其余章节引用本节。
+`region_info_t` 由 `memory.h` 定义；`region_table_t`、根、读者计数和叶锁均由 `region.c` 文件私有定义。两者只在本文档定义一次，其余章节引用本节。
 
 ```c
-/* runtime.h */
+/* memory.h */
 typedef struct region_info {
     gaddr_t base; /* region 写者发布的块首地址；查找/快照按值复制，副本不延长原表借用。 */
     uint64_t size;                 // region 发布的当前块范围，不随 HOST 指针宽度收窄
@@ -20,16 +20,16 @@ typedef struct region_info {
                                     // Protect HOOK 读并以原请求直接调用；其余块为 false
 } region_info_t;
 
-/* runtime_int.h：根及链指针使用承载布局，必要 AMD64 读取者以 UC_HOST_PTR 保持 PE32 字段宽度；地址与计数数值按各自声明。 */
+/* region.c 文件私有：根及链指针使用本构建的原生布局；地址与计数数值按各自声明。 */
 typedef struct region_table {
     uint64_t count; /* 构造写入有效块数；lookup与snapshot按此范围读取。 */
-    struct region_table * UC_HOST_PTR retired_next; /* 被替换后由写者链接待回收链；读者归零时锁内摘链、锁外释放，否则留给后续写者。 */
+    struct region_table * retired_next; /* 被替换后由写者链接待回收链；读者归零时锁内摘链、锁外释放，否则留给后续写者。 */
     region_info_t blocks[]; /* region 写者构造并发布的有序不可变块；读者借用期内读取，旧表无人借用后释放。 */
 } region_table_t;
 /* region.c唯一定义；顺序一致的读者登记必须先于加载根，保证仍可读old的读者先计数。
  * 新根发布后，待回收表只在读者归零时释放；VEH读者不等待写者。 */
-extern _Atomic(region_table_t * UC_HOST_PTR) region_current_table;
-extern _Atomic(uint64_t) region_readers;
+static _Atomic(region_table_t *) region_current_table;
+static _Atomic(uint64_t) region_readers;
 
 /* 拓扑写调用直接传入实际动作 edit、范围及 x/host_x。edit 只选择同一范围算法的分支，
  * x/host_x 只决定本次交集或缺口的输出，不构造额外请求对象，也不进入长期表。 */
@@ -48,9 +48,9 @@ typedef enum region_edit {
 region 只维护范围元数据，不保存执行缓存版本，也不发布缓存失效。实际完成系统内存变更的完成点按[变更失效发布](memory.md#变更失效发布)对系统实际完成范围发布 `runtime_cache_invalidate`；各 Uc 在自身 HOST 执行边界经 [runtime_cache_sync](cache.md#缓存同步控制流) 失效相交 TB 与对应 TLB。代码字节变化由[代码一致性](cache.md#代码一致性)中定义的写入或指令缓存刷新事件驱动，普通 TB 入口不比较代码字节。decommit 不改变 region 表，同样由完成点发布范围失效。执行交接见 [runtime](../execute.md#执行入口与宿主续行)。
 
 ```c
-/* runtime_int.h 内部声明：拓扑写者的叶锁，只保护当前表发布与待回收链，不跨执行域切换。
+/* region.c 文件私有 内部声明：拓扑写者的叶锁，只保护当前表发布与待回收链，不跨执行域切换。
  * 分配、guest 访问、系统查询及 Unicorn 操作在锁外。 */
-extern SRWLOCK region_lock;
+static SRWLOCK region_lock;
 ```
 
 ```mermaid
@@ -74,7 +74,7 @@ flowchart TD
 | 表构造 | 所有保留段、交集和缺口经同一追加动作；相邻段 current_x、allocation_x、host_x 全相同才合并 | 缺口或任一 X 不同保留边界；snapshot 返回合并后的表 |
 | 锁内发布 | region_lock 保护根的 CAS 发布和待回收链；实际 CAS 冲突表示另一写者已经发布，结束本轮借用、锁外释放 fresh 后重新构造 | 不覆盖另一写者的真实更新；不访问 guest、不运行 UC、不调用可回调 API |
 | 锁外表读取 | 原子加一 → 加载当前根 → 读取并复制 → 原子减一；根和计数均为顺序一致原子操作 | region.c 唯一持有根和计数；不跨 UC 执行、guest 回调或 HOST/GUEST 切换持表指针；VEH 读者不分配、不等待 |
-| 两种 ABI 查找 | region_read.c 共源生成 region_lookup，共用同一根和计数 | 命中或未命中均结束借用；VEH 不取项目锁、不等待、不分配 |
+| 本构建查询 | region.c 提供 region_lookup，共用同一根和计数 | 命中或未命中均结束借用；VEH 不取项目锁、不等待、不分配 |
 | 初始化 | region_init 在 VEH 登记前发布初表 | 不由 runtime 配置传入根或计数地址 |
 | 写者构造 | 借用 old 的有效期覆盖锁外容量计算、分配与构造，CAS 成功或冲突后结束 | old 不会因其他写者发布而失效；不另存块数基线或增加容量守卫 |
 | snapshot | 先借用一份不可变表，再在锁外按其 count 取得私有数组并 memcpy，复制后 release | 分配与复制消费同一张表，不在分配后改取新根；不取得额外共享锁 |
@@ -103,10 +103,10 @@ guest 指按下表装载、映射与改权明确登记的样本地址范围；�
 
 ## 写参数与登记接口
 
-拓扑写调用直接传入实际动作 `region_edit_t`（[类型定义](#受管范围类型)）、范围及 x/host_x，不构造额外请求对象，也不进入长期表。以下协作入口由 `runtime.h` 对上层提供，runtime 内部直接调用；HOST/GUEST 当前线程普通调用，无调用方项目锁，非 VEH，内部叶锁只保护元数据发布，系统调用、分配与释放均在锁外。
+拓扑写调用直接传入实际动作 `region_edit_t`（[类型定义](#受管范围类型)）、范围及 x/host_x，不构造额外请求对象，也不进入长期表。以下协作入口由 `memory.h` 对上层提供，runtime 内部直接调用；HOST/GUEST 当前线程普通调用，无调用方项目锁，非 VEH，内部叶锁只保护元数据发布，系统调用、分配与释放均在锁外。
 
 ```c
-/* 以下既有协作入口由 runtime.h 对上层提供，runtime 内部直接调用。
+/* 以下既有协作入口由 memory.h 对上层提供，runtime 内部直接调用。
  * 初始化线程 HOST、VEH 登记前调用一次；建立进程期初表，无调用方锁，分配失败沿 common 边界。 */
 void region_init(void);
 // 当前线程在 Windows 实际操作成功后调用。调用方不持项目锁，且不在 VEH 回调中执行。
@@ -187,7 +187,7 @@ flowchart TD
 
 ## 读侧查询与借用接口
 
-对应目标实现：`src/backend/runtime/memory/region_read.c`。本文件服务取指、NX与查询消费者；PE32 内嵌 AMD64 只编译无分配的 region_lookup 和表借用/归还，snapshot 与写入仍由承载 ABI 提供；结果按值交付，借用结束后不保留表指针；只借用已发布不可变表，不持有第二份当前根。
+对应目标实现：`src/backend/runtime/memory/region.c`。该文件的读侧函数服务取指、NX与查询消费者；每种构建使用本位数的查询、snapshot 和写入；结果按值交付，借用结束后不保留表指针；只借用已发布不可变表，不持有第二份当前根。
 
 ```c
 // 按值返回；先登记原子读者借用、再加载当前表，复制完结束借用；无锁、不等待、不分配，可在 VEH 调用。
@@ -209,8 +209,8 @@ static inline region_table_t * region_table_borrow(void);
 static inline void region_table_release(void);
 ```
 
-## 两种 ABI 的表访问
+## 本构建的表访问
 
 region 的根、表、计数、回收链、叶锁和版本归属按本节开头的说明唯一维护；内部对象指针按承载 ABI，地址数值保留实际宽度，表使用同一布局。读写由当前所属端在满足实际地址寻址要求的模式中普通完成；表的构建归属只说明其存储和维护责任，不复制表或锁，也不转交 HOST 执行。
 
-GUEST handler 可在真实调用帧中直接完成 region 发布及旧表回收；系统页面查询和撤 X 在锁外，叶锁内仅处理自有元数据。`region_lookup` 与 `region_table_borrow/release` 保留同一当前表的借用规则。跨模式读者按同一承载布局读取，指针字段以 UC_HOST_PTR 保持 PE32 宽度；写者使用该唯一权威布局，均不因此切换线程上下文。
+GUEST handler 可在真实调用帧中直接完成 region 发布及旧表回收；系统页面查询和撤 X 在锁外，叶锁内仅处理自有元数据。`region_lookup` 与 `region_table_borrow/release` 保留同一当前表的借用规则。同一构建中的读写者按原生布局访问唯一存储，不因此切换线程上下文。

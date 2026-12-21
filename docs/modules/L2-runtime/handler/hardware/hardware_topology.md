@@ -8,7 +8,7 @@
 
 `hardware_cpuid`、`hardware_query_cpuid` 和 `hardware_processor_feature` 的完整原型与处理器能力契约归 [处理器能力与 CPUID](hardware.md#处理器能力与-cpuid)。API、WMI 以及共享页消费者在当前所属端普通读取同一 Uc 的型号数据和同一画像；访问遵守实际寻址模式及统一布局，不执行用户 hook，也不因画像的初始化归属恢复另一端环境。
 
-以下 Windows 拓扑输出接口仍归 runtime.h：
+以下 Windows 拓扑输出接口仍归 hardware.h：
 
 ```c
 /* out==NULL 只计算所需字节；否则调用方提供已按该长度取得的输出。
@@ -90,4 +90,4 @@ Win32 与 NT 入口的长度协商和长度不足结果见[失败边界](hardwar
 
 ## 两种 ABI 的输出布局
 
-拓扑生成算法分别用于 PE32 x86 与原生 x64 后端，读取各自进程的固定宽度只读画像；PE32 不内嵌该算法的 AMD64 业务版本；Windows 结构体和亲和掩码按实际输出架构的 ABI 定义，不在两种位数间直接拷贝拓扑字节。拓扑继续使用既有同源算法并按本次 Windows ABI 生成结构。
+拓扑生成算法分别用于 PE32 x86 与原生 x64 后端，读取各自进程的固定宽度只读画像；Windows 结构体和亲和掩码按实际输出架构的 ABI 定义，不在两种位数间直接拷贝拓扑字节。拓扑继续使用既有同源算法并按本次 Windows ABI 生成结构。

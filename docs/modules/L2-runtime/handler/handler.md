@@ -4,7 +4,7 @@
 
 handler 是 runtime 内部的动态 API 处理整体：每个 handler 是按实际函数地址绑定到 Windows 函数的完整干预实现，与现场、异常、内存、API 索引及调用记录同属 L2 runtime；handler 子目录只表示层内源码和文档组织，不新增依赖层。每个 API 的全部干预、必要的原调用、输出、日志及自有资源收尾在同一真实调用帧中完成，不按反调试、画像、时间或日志拆成多个独立 handler。没有 handler 的导出函数仍有符号记录，直接进入原 Windows 目标。
 
-handler 只按后端承载 ABI 编译、登记和执行：WoW64 为 x86，原生 x64 后端为 AMD64。WoW64 经天堂之门执行的 x64 接口沿原目标及原调用帧继续，不进入 handler、签名或 API 日志路径。受监控 handler 在原函数执行前或实际返回后完成自定义任务，原参数、句柄权限及失败结果仍由 handler 调用的原函数处理；依赖成功的任务只在原调用成功后执行，不增加参数或权限预查。Get/SetContext 顺序见[线程控制](thread.md#线程函数控制流交接图)。
+handler 只按后端承载 ABI 编译、登记和执行：WoW64 为 x86，原生 x64 后端为 AMD64。受监控 handler 在原函数执行前或实际返回后完成自定义任务，原参数、句柄权限及失败结果仍由 handler 调用的原函数处理；依赖成功的任务只在原调用成功后执行，不增加参数或权限预查。Get/SetContext 顺序见[线程控制](thread.md#线程函数控制流交接图)。
 
 后置任务以原函数实际返回为执行前提。原函数成功后不返回时，真实控制流继续由该函数及系统承担；其参数错误若产生普通返回，仍沿本次真实调用帧处理。已确认的模拟、重定向和结果改写按各自模块契约执行。
 
@@ -59,7 +59,7 @@ flowchart TD
 | [time](time.md) | 时间API、纯延时和外部输出 |
 | [process](process.md) | 进程、反调试、路径和平台策略 |
 | [hardware](hardware/hardware.md) | 唯一画像，以及拓扑、目录、设备身份和固定IO生成 |
-| [wbem](wbem/wbem.md) | WMI服务、查询、枚举、结果对象及文本 |
+| [wbem](wbem/wbem.md) | WMI 服务、[固定画像](wbem/wbem_profile.md)、查询、枚举、结果对象及文本 |
 | [dxgi](dxgi.md) | DXGI真实方法及固定描述输出 |
 | [system](system.md) | 系统信息和处理器查询 |
 | [registry](registry.md) | 注册表路径及画像值 |

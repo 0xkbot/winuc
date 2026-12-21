@@ -61,20 +61,20 @@ static clock_t __cdecl hook_ucrtbase_clock(void);
 static __time32_t __cdecl hook_msvcrt__time32(__time32_t *out);
 static __time64_t __cdecl hook_msvcrt__time64(__time64_t *out);
 static clock_t __cdecl hook_msvcrt_clock(void);
-static time_t __cdecl hook_msvcrt_time(time_t *out);
-/* runtime_int.h；API_SYSCALL 静态定义按名称引用以下 syscall handler 入口，编号在实际 ntdll 登记时解析。
+/* 下列 SYSCALL_HANDLER 宏在所属实现文件定义门参数入口，宏自身包含 NTSTATUS；
+ * API_SYSCALL 静态定义按名称引用这些入口，编号在实际 ntdll 登记时解析。
  * 按系统调用入口惯例进入（GUEST、无项目锁、非 VEH）；以 SYSCALL_ARG 读取本次参数并调用同一同原型 handler，完成后回到返回地址。
- * 按 UC_ABI 关联实际 ABI 的链接版本，不增加导出地址发布或注册函数。 */
-NTSTATUS SYSCALL_HANDLER(time_syscall_nt_delay_execution) UC_ABI(time_syscall_nt_delay_execution);
-NTSTATUS SYSCALL_HANDLER(time_syscall_nt_query_system_time) UC_ABI(time_syscall_nt_query_system_time);
-NTSTATUS SYSCALL_HANDLER(time_syscall_nt_query_performance_counter) UC_ABI(time_syscall_nt_query_performance_counter);
+ * 按本构建 ABI 使用普通内部符号，不增加导出地址发布或注册函数。 */
+SYSCALL_HANDLER(time_syscall_nt_delay_execution);
+SYSCALL_HANDLER(time_syscall_nt_query_system_time);
+SYSCALL_HANDLER(time_syscall_nt_query_performance_counter);
 ```
 
 本页普通入口由 `time.c` 以 `API_EXPORT` / `API_EXPORT_MODULE` 登记，syscall 参数入口以 `API_SYSCALL` / `API_SYSCALL_MODULE` 登记；两类定义复用原有布局和同 ABI 签名，`function` 分别指向本模式函数项。实际服务号在 ntdll 登记时解析，原函数地址继续从普通定义取得。完整结构和时序见 [api](../api/api.md#函数项与静态登记接口)及[静态登记宏](api_exports.md#静态登记宏)。
 
 ### 时间接口
 
-时间 API handler 只消费 [runtime 时间视图公共声明](../time.md#时间视图公共声明)的五项接口，不直接访问共享时间状态：`runtime_time_elapsed()` 返回 100ns 经过时间，纯延时以它加原请求时长形成目标；只有原调用正常完成才调用 `runtime_time_advance(target)` 补足目标；查询分别消费 `runtime_time_wall()` 的 FILETIME、`runtime_time_qpc()` 的 QPC 计数和 `runtime_time_uptime()` 的 100ns uptime，再按真实 API 的单位、宽度和输出布局写入本次结果。基准、offset/floor 和补时算法完整归 [runtime 时间基准与单调视图](../time.md#时间基准与单调视图)；handler 不暴露私有基准，也不修改基准。QueryPerformanceFrequency 不登记改写，NtQueryPerformanceCounter 的频率保持原系统输出，runtime 的 QPC 视图按该真实频率换算。
+时间 API handler 只消费 [runtime 时间视图公共声明](../time.md#时间视图公共声明)的查询、推进及 clock 补差接口，不直接访问共享时间状态：`runtime_time_elapsed()` 返回 100ns 经过时间，纯延时以它加原请求时长形成目标；只有原调用正常完成才调用 `runtime_time_advance(target)` 补足目标；查询分别消费 `runtime_time_wall()` 的 FILETIME、`runtime_time_qpc()` 的 QPC 计数和 `runtime_time_uptime()` 的 100ns uptime，再按真实 API 的单位、宽度和输出布局写入本次结果。基准、offset/floor 和补时算法完整归 [runtime 时间基准与单调视图](../time.md#时间基准与单调视图)；handler 不暴露私有基准，也不修改基准。QueryPerformanceFrequency 不登记改写，NtQueryPerformanceCounter 的频率保持原系统输出，runtime 的 QPC 视图按该真实频率换算。
 
 ### 函数指针 typedef（time.c）
 
@@ -102,7 +102,7 @@ enum {
 };
 ```
 
-`TIME_UNITS_PER_SECOND` 与 `TIME_UNITS_PER_MS` 以 [runtime 局部常量与私有声明](../time.md#局部常量与私有声明)为唯一定义，time.c 不重复定义，按该定义换算。
+`TIME_UNITS_PER_SECOND` 与 `TIME_UNITS_PER_MS` 在 `runtime_int.h` 唯一定义，完整声明见 [runtime 单位常量](../time.md#局部常量与私有声明)；两份 time.c 共用这些常量换算。
 
 ## 执行流程
 
@@ -133,7 +133,24 @@ handler 只缩短非可警告、时长有限的纯延时，并在原调用正常
 
 具体模块与直接导出的登记集中在 [api](api_exports.md#内置登记)，频率查询保持宿主原结果，见[时间接口](#时间接口)。
 
-`time` handler按实际CRT原型的time_t宽度输出。静态链接的 CRT 属于样本代码，在仿真中调用上列 Win32 入口并消费时间视图。
+`time` 按实际 CRT 导出的宽度输出。固定 Wine 的 `msvcrt.spec` 将 x86 的字面 `time` 导出映射到 `_time32`，x64 映射到 `_time64`；该名称直接复用对应的现有 handler 与生成签名，不另建 `time_t` 包装。现代 SDK 中的 `time` 是按编译配置选择时间宽度的便利入口（见 [Microsoft time 文档](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/time-time32-time64)），其默认 `time_t` 不能反推旧 DLL 的实际导出原型。kernelbase 的候选仍按其既定真实原型登记，固定 Wine 未提供该实际直接导出时不会绑定。
+
+```c
+/* time.c 的 msvcrt_exports 已有 _time32、_time64、clock 定义；
+ * 字面 time 名称只增加别名项，不新增 handler 或签名。 */
+static api_export_define_t msvcrt_exports[] = {
+    API_EXPORT(_time32, hook_msvcrt__time32),
+    API_EXPORT(_time64, hook_msvcrt__time64),
+    API_EXPORT(clock, hook_msvcrt_clock),
+#if defined(_WIN64)
+    {"time", (uintptr_t)hook_msvcrt__time64, &API_SIGNATURE(_time64), NULL},
+#else
+    {"time", (uintptr_t)hook_msvcrt__time32, &API_SIGNATURE(_time32), NULL},
+#endif
+};
+```
+
+普通函数地址和别名仍由 api 的真实导出关系关联，原调用从已有普通 `_time32` / `_time64` 定义取得。静态链接的 CRT 属于样本代码，在仿真中调用上列 Win32 入口并消费时间视图。
 
 #### 纯延时
 
@@ -175,7 +192,7 @@ timeGetTime（winmm）按[文档](https://learn.microsoft.com/en-us/windows/win3
 
 #### CRT 时间
 
-CRT 入口按以下方式修正时间。`_time32` / `_time64` / `time` 返回墙钟视图换算的 Unix 秒数（墙钟视图减 1601 至 1970 的 `116444736000000000`，除以 10^7），`_time32` 截为 32 位。`clock` 先将超前量（经过时间视图减同一次 QPC 读数的未偏移经过时间）按 `CLOCKS_PER_SEC`（1000）换算为毫秒，再加到原值上。超前量只由纯延时补时与单调下限产生，修正后 `time` 与 `clock` 和 GetSystemTimeAsFileTime、GetTickCount 的视图同步推进。
+CRT 入口按以下方式修正时间。`_time32` / `_time64` / `time` 返回墙钟视图换算的 Unix 秒数（墙钟视图减 1601 至 1970 的 `116444736000000000`，除以 10^7），`_time32` 截为 32 位。`clock` 在原调用成功后调用 `runtime_time_clock_offset()`，以同一次 QPC 采样取得经过时间视图相对真实经过时间的超前毫秒数，再加到原值上（`CLOCKS_PER_SEC` 为 1000）。超前量只由纯延时补时与单调下限产生，修正后 `time` 与 `clock` 和 GetSystemTimeAsFileTime、GetTickCount 的视图同步推进。
 
 #### 干预日志
 
@@ -198,11 +215,11 @@ clock 时间改写
 
 ### 时间的原生 x64 后端入口
 
-原生 x64 后端的 NtDelayExecution、NtQuerySystemTime、NtQueryPerformanceCounter 和 RtlQueryPerformanceCounter 保留真实同原型 AMD64 调用帧，按原原型进入同一个时间 API handler；syscall 版本只适配真实门参数，原返回及错误按本章定义。handler 在当前 ABI 普通调用 runtime 的五项共享时间能力，不直接访问共享时间状态，也不调用 C32 时间辅助函数。原请求、替代 interval 和开始时点均由本次真实 GUEST 调用帧持有；原生入口已按本次实际 ABI 进入，interval 按该原型直接读取。真实计数器在实际消费点直接调用本 ABI 的 QueryPerformanceCounter，不增加计数器包装或由 context 中转系统入口，规则见 [common 真实计数器读取](../../L1-common/core.md#真实计数器读取)；不复制时间基准，也不另设 elapsed/wall/qpc 包装或完成回调协议。所属 ABI 代码地址直接记入登记数组，不另设发布地址的函数声明；调用时不持有项目锁，也不在 VEH 中执行。正常缩短延时完成后本地补时；查询在实际输出写入后经 `trace_log` 记录改写动作，返回值由真实返回后的统一 API 日志记录。
+原生 x64 后端的 NtDelayExecution、NtQuerySystemTime、NtQueryPerformanceCounter 和 RtlQueryPerformanceCounter 保留真实同原型 AMD64 调用帧，按原原型进入同一个时间 API handler；syscall 版本只适配真实门参数，原返回及错误按本章定义。handler 在当前 ABI 普通调用 runtime 的共享时间能力，不直接访问共享时间状态，也不调用 C32 时间辅助函数。原请求、替代 interval 和开始时点均由本次真实 GUEST 调用帧持有；原生入口已按本次实际 ABI 进入，interval 按该原型直接读取。真实计数器在实际消费点直接调用本 ABI 的 QueryPerformanceCounter，不增加计数器包装或由 context 中转系统入口，规则见 [common 真实计数器读取](../../L1-common/core.md#真实计数器读取)；不复制时间基准，也不另设 elapsed/wall/qpc 包装或完成回调协议。所属 ABI 代码地址直接记入登记数组，不另设发布地址的函数声明；调用时不持有项目锁，也不在 VEH 中执行。正常缩短延时完成后本地补时；查询在实际输出写入后经 `trace_log` 记录改写动作，返回值由真实返回后的统一 API 日志记录。
 
 ## 状态、所有权与期限
 
-本模块不持有线程期或进程期时间状态。handler 只持有本次开始时点、原请求时长和替代 interval，使用上述五项接口消费或推进同一视图；基准、offset/floor 与单调视图只有一份权威存储，归 [runtime time](../time.md#时间基准与单调视图)。替代用的 NT interval 只在本次 HOOK 的 C 帧中存活，不改写原输入缓冲或样本参数槽；原请求、替代 interval 和开始时点由本次 GUEST 调用帧持有，参数和输出借用至本次调用返回，不保存第二份时间状态。
+本模块不持有线程期或进程期时间状态。handler 只持有本次开始时点、原请求时长和替代 interval，使用上述接口消费或推进同一视图；基准、offset/floor 与单调视图只有一份权威存储，归 [runtime time](../time.md#时间基准与单调视图)。替代用的 NT interval 只在本次 HOOK 的 C 帧中存活，不改写原输入缓冲或样本参数槽；原请求、替代 interval 和开始时点由本次 GUEST 调用帧持有，参数和输出借用至本次调用返回，不保存第二份时间状态。
 
 trace 的 `t=` 前缀取真实 QPC，emu 的 `timeout` 按原语义真实计时，两者不消费时间视图。
 

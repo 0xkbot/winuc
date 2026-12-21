@@ -4,7 +4,7 @@
 
 ## 1 用途
 
-本模块提供磁盘空间与 NT 卷查询的通用入口；表内容量类的结果直接使用[唯一画像](hardware/hardware.md#固定画像直接应答)生成，未列入画像范围的 NT 信息类查询按原请求调用 Windows。共享实现在 `src/backend/runtime/handler/volume.c`，声明位于 `src/backend/runtime/runtime.h`，由本文件实际同原型 handler 直接处理，原目标取自所属普通调用静态定义项的 function->target。
+本模块提供磁盘空间与 NT 卷查询的通用入口；表内容量类的结果直接使用[唯一画像](hardware/hardware.md#固定画像直接应答)生成，未列入画像范围的 NT 信息类查询按原请求调用 Windows。共享实现在 `src/backend/runtime/handler/volume.c`，同原型入口和私有类型由本文件持有，登记宏与函数项使用 `api/api.h`，硬件数据接口使用 `hardware/hardware.h`，由本文件实际同原型 handler 直接处理，原目标取自所属普通调用静态定义项的 function->target。
 
 handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、非 VEH；正常返回、异常和真实对象生命周期交 Windows，不建立通用 callback leave/post/abandon 协议。线程、栈、错误值与日志边界见 [dispatch](../api/call.md#同原型-hook-完成一次调用)。
 
@@ -28,11 +28,12 @@ static BOOL WINAPI hook_kernelbase_get_disk_free_space_w(LPCWSTR root, LPDWORD s
 static BOOL WINAPI hook_kernelbase_get_disk_free_space_a(LPCSTR root, LPDWORD sectors_per_cluster, LPDWORD bytes_per_sector, LPDWORD free_clusters, LPDWORD total_clusters);
 /* 信息类3/7/11按画像生成容量与扇区输出，返回状态及IOSB按本次NT查询协议填写；其余类调用原API。 */
 static NTSTATUS NTAPI hook_ntdll_nt_query_volume_information_file(HANDLE file,
-    PIO_STATUS_BLOCK status, PVOID output, ULONG length, ULONG info_class);
-/* runtime_int.h；API_SYSCALL 静态定义按名称引用以下 syscall handler 入口，编号在实际 ntdll 登记时解析。
+    PIO_STATUS_BLOCK status, PVOID output, ULONG length, FS_INFORMATION_CLASS info_class);
+/* 下列 SYSCALL_HANDLER 宏在所属实现文件定义门参数入口，宏自身包含 NTSTATUS；
+ * API_SYSCALL 静态定义按名称引用这些入口，编号在实际 ntdll 登记时解析。
  * 按系统调用入口惯例进入（GUEST、无项目锁、非 VEH）；以 SYSCALL_ARG 读取本次参数并调用同一同原型 handler，完成后回到返回地址。
- * 按 UC_ABI 关联实际 ABI 的链接版本，不增加导出地址发布或注册函数。 */
-NTSTATUS SYSCALL_HANDLER(volume_syscall_nt_query_volume_information_file) UC_ABI(volume_syscall_nt_query_volume_information_file);
+ * 按本构建 ABI 使用普通内部符号，不增加导出地址发布或注册函数。 */
+SYSCALL_HANDLER(volume_syscall_nt_query_volume_information_file);
 ```
 
 本页普通入口由 `volume.c` 以 `API_EXPORT` / `API_EXPORT_MODULE` 登记，syscall 参数入口以 `API_SYSCALL` / `API_SYSCALL_MODULE` 登记；两类定义复用原有布局和同 ABI 签名，`function` 分别指向本模式函数项。实际服务号在 ntdll 登记时解析，原函数地址继续从普通定义取得。完整结构和时序见 [api](../api/api.md#函数项与静态登记接口)及[静态登记宏](api_exports.md#静态登记宏)。

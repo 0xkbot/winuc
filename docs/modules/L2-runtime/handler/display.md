@@ -4,7 +4,7 @@
 
 ## 1 用途
 
-本模块提供显示设备枚举入口，只接管顶层显示适配器枚举：顶层枚举只返回一项[固定画像](hardware/hardware.md#固定画像直接应答)，后续索引均报告枚举结束；device 非 NULL 的监视器查询调用原 API。共享实现在 `src/backend/runtime/handler/display.c`，声明位于 `src/backend/runtime/runtime.h`，由本文件实际同原型 handler 直接处理，原目标取自所属静态 handler 定义项的 function->target。
+本模块提供显示设备枚举入口，只接管顶层显示适配器枚举：顶层枚举只返回一项[固定画像](hardware/hardware.md#固定画像直接应答)，后续索引均报告枚举结束；device 非 NULL 的监视器查询调用原 API。共享实现在 `src/backend/runtime/handler/display.c`，同原型入口和私有类型由本文件持有，登记宏与函数项使用 `api/api.h`，硬件数据接口使用 `hardware/hardware.h`，由本文件实际同原型 handler 直接处理，原目标取自所属静态 handler 定义项的 function->target。
 
 handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、非 VEH；正常返回、异常和真实对象生命周期交 Windows，不建立通用 callback leave/post/abandon 协议。线程、栈、错误值与日志边界见 [dispatch](../api/call.md#同原型-hook-完成一次调用)。
 

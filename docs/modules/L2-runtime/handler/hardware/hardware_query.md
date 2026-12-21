@@ -5,7 +5,7 @@
 ## SetupAPI 画像生成接口
 
 ```c
-/* runtime.h：无项目锁、非VEH；class_id/property来自本次SetupAPI请求；true 才交付固定值，false 交原 API。
+/* hardware.h：无项目锁、非VEH；class_id/property来自本次SetupAPI请求；true 才交付固定值，false 交原 API。
  * 不接管设备集合或缓冲，不在返回后保存 class_id/value。 */
 bool hardware_device_value(const GUID * class_id, DWORD property, hardware_value_t * value);
 bool hardware_device_instance(const GUID * class_id, hardware_value_t * value);
@@ -15,7 +15,7 @@ bool hardware_device_instance(const GUID * class_id, hardware_value_t * value);
 
 ### 目录与注册表文本共享类型
 
-**类型定义位置：** `src/backend/runtime/runtime_int.h`（`enum hardware_directory`）。
+**类型定义位置：** `src/backend/runtime/handler/hardware/hardware_query.c`（`enum hardware_directory`）。
 
 ```c
 typedef enum hardware_directory {
@@ -49,7 +49,7 @@ GUID 直接按系统比较操作处理；名称比较直接使用标准字符串
 
 ### 值类型与字段定义
 
-**类型定义位置：** `src/backend/runtime/runtime_int.h`（`enum hardware_value_kind`、`struct registry_field`、`struct hardware_registry_directory`）。
+**类型定义位置：** `src/backend/runtime/handler/hardware/hardware_query.c`（`enum hardware_value_kind`、`struct registry_field`、`struct hardware_registry_directory`）。
 
 ```c
 typedef enum hardware_value_kind {
@@ -99,14 +99,14 @@ enum {
 ### 注册表画像生成接口
 
 ```c
-/* runtime.h：无项目锁、非VEH；path为终止UTF-16路径；返回静态目录借用，表外为 NULL。
+/* hardware.h：无项目锁、非VEH；path为终止UTF-16路径；返回静态目录借用，表外为 NULL。
  * 以下目录操作无项目锁、无系统等待，调用方不释放目录或枚举名称。 */
-const hardware_registry_directory_t * hardware_registry_find(const wchar_t * path) UC_ABI(hardware_registry_find);
+const hardware_registry_directory_t * hardware_registry_find(const wchar_t * path);
 uint64_t hardware_registry_count(const hardware_registry_directory_t * directory);
 /* 命名项命中才生成 value 并返回 true；false 表示该目录没有此固定值。
  * name 只在调用中借用，value 存储与生成内容归调用方。 */
 bool hardware_registry_value(const hardware_registry_directory_t * directory,
-    const wchar_t * name, hardware_value_t * value) UC_ABI(hardware_registry_value);
+    const wchar_t * name, hardware_value_t * value);
 /* index 由枚举调用方按目录 count 提供；写本次 value 与静态名称借用。 */
 void hardware_registry_at(const hardware_registry_directory_t * directory, uint64_t index,
     const wchar_t * * name, hardware_value_t * value);

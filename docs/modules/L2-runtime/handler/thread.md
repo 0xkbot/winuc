@@ -32,7 +32,7 @@ handler 在 api 分发后的 GUEST 真实调用帧中执行，按[共同功能�
 
 Resume handler 先从同一身份记录恢复暂停前的 HOST CONTEXT（包括硬件调试寄存器），并安装目标既有 context 字段中的 HOST 环境，再调用原 Resume。该次暂停现场在安装消费后结束使用，所属存储留在线程记录中复用。Windows 实际恢复线程后，目标继续 HOST 中的后端和 Unicorn 执行，由同一 Uc 推进 GUEST。Get/Set 对 Uc 的修改留在逻辑 CPU 中，由后续样本执行消费；Resume 不将暂停时安装的 GUEST 现场反向导入 Uc，也不把样本 PC 当作 HOST 的恢复 PC。
 
-现场转换与环境字段的保存、安装和恢复复用既有[上下文机制](../context/context.md#线程上下文切换)，handler 负责上述原调用与交接顺序。暂停 HOST CONTEXT 由身份记录拥有，不能借用普通切换的 `context_host_continuation`：后者定位函数调用帧，按 ABI 保存续行；前者要恢复被中断指令，包含易失寄存器和实际需要的浮点/XSTATE、调试组。系统格式在实际采集、转换和安装处解释，WoW64 不因此另存无消费者的完整 x64 HOST 镜像。目标本已在 GUEST 原生调用中时，保留其真实现场和原 Windows 调用关系，不以 Uc 旧值覆盖在途原生现场，也不把 GUEST 现场保存为 HOST 暂停现场。尚无 Uc 的线程沿原 Windows Suspend/Resume 执行。
+现场转换与环境字段的保存、安装和恢复复用既有[上下文机制](../context.md#线程上下文切换)，handler 负责上述原调用与交接顺序。暂停 HOST CONTEXT 由身份记录拥有，不能借用普通切换的 `context_host_continuation`：后者定位函数调用帧，按 ABI 保存续行；前者要恢复被中断指令，包含易失寄存器和实际需要的浮点/XSTATE、调试组。系统格式在实际采集、转换和安装处解释，WoW64 不因此另存无消费者的完整 x64 HOST 镜像。目标本已在 GUEST 原生调用中时，保留其真实现场和原 Windows 调用关系，不以 Uc 旧值覆盖在途原生现场，也不把 GUEST 现场保存为 HOST 暂停现场。尚无 Uc 的线程沿原 Windows Suspend/Resume 执行。
 
 handler 经 `runtime_thread_find` 借用同一目标记录，系统现场采集和安装使用其中自有身份句柄及实际目标架构的原系统入口，不经样本 Get/Set 的 Uc 干预。首次需要时从 common 私有堆取得暂停现场存储，并按 context 已建立的系统容量初始化布局；不按手工偏移拼接 CONTEXT/XSTATE。身份锁只用于定位，存储分配、目标环境访问及原系统调用均在锁外。
 
@@ -81,13 +81,14 @@ static BOOL WINAPI hook_kernelbase_get_thread_context(HANDLE thread, CONTEXT *co
 static BOOL WINAPI hook_kernelbase_set_thread_context(HANDLE thread, const CONTEXT *context);
 static NTSTATUS NTAPI hook_ntdll_nt_get_context_thread(HANDLE thread, PCONTEXT context);
 static NTSTATUS NTAPI hook_ntdll_nt_set_context_thread(HANDLE thread, PCONTEXT context);
-/* runtime_int.h；API_SYSCALL 静态定义按名称引用以下 syscall handler 入口，编号在实际 ntdll 登记时解析。
+/* 下列 SYSCALL_HANDLER 宏在所属实现文件定义门参数入口，宏自身包含 NTSTATUS；
+ * API_SYSCALL 静态定义按名称引用这些入口，编号在实际 ntdll 登记时解析。
  * 按系统调用入口惯例进入（GUEST、无项目锁、非 VEH）；以 SYSCALL_ARG 读取本次参数并调用同一同原型 handler，完成后回到返回地址。
- * 按 UC_ABI 关联实际 ABI 的链接版本，不增加导出地址发布或注册函数。 */
-NTSTATUS SYSCALL_HANDLER(thread_syscall_nt_suspend_thread) UC_ABI(thread_syscall_nt_suspend_thread);
-NTSTATUS SYSCALL_HANDLER(thread_syscall_nt_resume_thread) UC_ABI(thread_syscall_nt_resume_thread);
-NTSTATUS SYSCALL_HANDLER(thread_syscall_nt_get_context_thread) UC_ABI(thread_syscall_nt_get_context_thread);
-NTSTATUS SYSCALL_HANDLER(thread_syscall_nt_set_context_thread) UC_ABI(thread_syscall_nt_set_context_thread);
+ * 按本构建 ABI 使用普通内部符号，不增加导出地址发布或注册函数。 */
+SYSCALL_HANDLER(thread_syscall_nt_suspend_thread);
+SYSCALL_HANDLER(thread_syscall_nt_resume_thread);
+SYSCALL_HANDLER(thread_syscall_nt_get_context_thread);
+SYSCALL_HANDLER(thread_syscall_nt_set_context_thread);
 ```
 
 本页普通入口由 `thread.c` 以 `API_EXPORT` / `API_EXPORT_MODULE` 登记，syscall 参数入口以 `API_SYSCALL` / `API_SYSCALL_MODULE` 登记；两类定义复用原有布局和同 ABI 签名，`function` 分别指向本模式函数项。实际服务号在 ntdll 登记时解析，原函数地址继续从普通定义取得。完整结构和时序见 [api](../api/api.md#函数项与静态登记接口)及[静态登记宏](api_exports.md#静态登记宏)。
@@ -96,10 +97,11 @@ NTSTATUS SYSCALL_HANDLER(thread_syscall_nt_set_context_thread) UC_ABI(thread_sys
 
 Get/Set handler 先执行本次绑定的原 Windows 目标；原调用失败时按原接口返回，成功后调用一次 runtime_thread_find 定位目标记录，再读取其唯一 Uc 槽。未配对或尚无 Uc 时返回原结果；已有 Uc 时在本次帧内完成请求组转换和提交，不再调用第二次原函数，也不另设“已处理”结果层。GetXStateFeaturesMask、LocateXStateFeature、SetXStateFeaturesMask 和 CopyContext / RtlCopyContext 在实际转换位置直接调用；本次附加转换产生的 NT 结果由 Win32 入口直接用 RtlNtStatusToDosError 和 SetLastError 消费，原函数失败不经过该转换。
 
-FXSAVE 与 x86 FLOATING_SAVE_AREA 的实际语义转换统一归 [context](../context/context.md#x87-系统格式转换接口) 的 context_fx_to_fnsave / context_fnsave_to_fx，handler 不复制同一算法。这些私有函数只供本次真实 Get/Set handler 调用；请求组选择、NTSTATUS 返回及 Win32 错误转换均遵守本页定义。
+FXSAVE 与 x86 FLOATING_SAVE_AREA 的实际语义转换统一归 [context](../context.md#x87-系统格式转换接口) 的 context_fx_to_fnsave / context_fnsave_to_fx，handler 不复制同一算法。这些私有函数只供本次真实 Get/Set handler 调用；请求组选择、NTSTATUS 返回及 Win32 错误转换均遵守本页定义。
 
 ```c
-/* 仅样本外部CONTEXT载荷的实际memcpy位于局部SEH内，实际AV/分页失败转为NTSTATUS。
+/* 仅样本外部CONTEXT载荷的实际访问位于局部SEH内，实际AV/分页失败转为NTSTATUS。
+ * ContextFlags以volatile读取一次，保留该字段访问的异步故障边界；其余请求组由RtlCopyContext复制。
  * 内部Uc访问和系统调用均在外；不要求memcpy独立被调帧或禁止内建展开。 */
 static NTSTATUS guest_context_flags(const CONTEXT * context, DWORD * flags);
 static NTSTATUS guest_context_copy(CONTEXT * guest, CONTEXT * local,
@@ -189,17 +191,17 @@ sequenceDiagram
 
 以下 Get/Set 自定义任务都以原调用成功为前提。Get 在调用栈上使用临时 CONTEXT，从目标虚拟 CPU 导出 GPR、PC、EFlags、x87/SSE、AVX 和虚拟调试寄存器，再按 guest 请求的寄存器组写出。Set 从同一虚拟 CPU 取得未请求的组，把本次 guest 请求的组复制到临时 CONTEXT，并在本次 handler 返回前直接写回目标 Uc。局部寄存器组选择只用于本次复制，不存入线程或实例；后端不在后台发布现场，也不等到未来执行边界再合并。
 
-x86 的浮点权威格式为 FXSAVE：Get 的 FLOATING_POINT 请求转换为 FNSAVE，Set 仅选择 FLOATING_POINT 时将 x87 合入现有 FXSAVE，同时选择 EXTENDED_REGISTERS 时以后者为准。x64 顶层 MxCsr 随 FP 寄存器组一并处理。AVX 组件定位和复制使用系统 CONTEXT/XSTATE 布局，规则归 [context](../context/context.md#系统布局与复制)。Get/Set 的自定义任务读写目标 Uc 的虚拟 Dr0/1/2/3/6/7，不另做硬件安装、不触发仿真硬件断点；原 Set 的实际系统行为保留，暂停交接中的调试组保存、安装与恢复按上图执行。
+x86 的浮点权威格式为 FXSAVE：Get 的 FLOATING_POINT 请求转换为 FNSAVE，Set 仅选择 FLOATING_POINT 时将 x87 合入现有 FXSAVE，同时选择 EXTENDED_REGISTERS 时以后者为准。x64 顶层 MxCsr 随 FP 寄存器组一并处理。AVX 组件定位和复制使用系统 CONTEXT/XSTATE 布局，规则归 [context](../context.md#系统布局与复制)。Get/Set 的自定义任务读写目标 Uc 的虚拟 Dr0/1/2/3/6/7，不另做硬件安装、不触发仿真硬件断点；原 Set 的实际系统行为保留，暂停交接中的调试组保存、安装与恢复按上图执行。
 
 ### 线程的原生 x64 后端入口
 
 原生 x64 后端的 NtCreateThreadEx 直接执行原 Windows 调用；NtGetContextThread、NtSetContextThread 的 handler 使用真实 AMD64 原型。原生 x64 后端的 NtSuspendThread / NtResumeThread 使用实际 AMD64 原型，沿相同的先暂停、保存 HOST 再安装 GUEST，先恢复 HOST 后调用 Resume 的时序执行；原型不改变目标上下文交接职责，也不把调用方的 GUEST 环境恢复等同于目标线程转换。受管 Get/Set 通过当前帧固定布局 CPU/虚拟调试寄存器临时值访问唯一 Uc 状态，不缓存 Get/Set 的临时 CONTEXT；Suspend 保存的 HOST 系统现场归同一线程身份记录，按实际目标格式采集和恢复。
 
-原生 64 位调用帧先调用对应原目标，失败原样返回；成功后的自定义转换以[系统现场接口](../context/context.md#系统布局与复制)建立临时 AMD64 系统布局，共用 runtime 的 CPU 字段映射。Get 从 Uc 导出临时现场，由 RtlCopyContext 按调用方请求复制基础组；AVX 按调用方请求的 XSTATE 特性掩码定位，保留调用方的布局及压缩掩码，按请求处理浮点组。Set 先从 Uc 建立完整临时现场，再由 RtlCopyContext 合入请求组，转换后在本次 handler 返回前写回同一 Uc。
+原生 64 位调用帧先调用对应原目标，失败原样返回；成功后的自定义转换以[系统现场接口](../context.md#系统布局与复制)建立临时 AMD64 系统布局，共用 runtime 的 CPU 字段映射。Get 从 Uc 导出临时现场，由 RtlCopyContext 按调用方请求复制基础组；AVX 按调用方请求的 XSTATE 特性掩码定位，保留调用方的布局及压缩掩码，按请求处理浮点组。Set 先从 Uc 建立完整临时现场，再由 RtlCopyContext 合入请求组，转换后在本次 handler 返回前写回同一 Uc。
 
 ### VEH 链首维护
 
-RtlAddVectoredExceptionHandler 在真实注册成功且 First 非零后，由本次 ABI 的真实调用帧直接调用 [runtime_veh_rehead](../context/context.md#veh-链维护)，将所属 Windows 链上的后端 VEH 重新置首。各后端的承载 ABI 共用 context_veh.c 的链首维护算法。WoW64 只登记和维护 x86 异常链，不登记 AMD64 VEH，不监控 AMD64 RtlAddVectoredExceptionHandler，也不在该原调用后执行链首重排。原注册失败或 First 为零时直接返回原结果。
+RtlAddVectoredExceptionHandler 在真实注册成功且 First 非零后，由本次 ABI 的真实调用帧直接调用 [runtime_veh_rehead](../context.md#veh-链维护)，将所属 Windows 链上的后端 VEH 重新置首。各后端的承载 ABI 共用 context_veh.c 的链首维护算法。WoW64 只登记和维护 x86 异常链，不登记 AMD64 VEH，不监控 AMD64 RtlAddVectoredExceptionHandler，也不在该原调用后执行链首重排。原注册失败或 First 为零时直接返回原结果。
 
 AddVectoredExceptionHandler 的真实登记和我方 NX 链首维护由 runtime 的同原型入口完成，RemoveVectoredExceptionHandler 与 VCH 交 Windows；不改变既定异常认领范围。Windows 对非零 First 及实际返回值的定义见 [AddVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-addvectoredexceptionhandler) 和 [RemoveVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-removevectoredexceptionhandler)。
 
@@ -240,3 +242,18 @@ CreateThread、CreateRemoteThread[Ex]、NtCreateThreadEx 和 CRT 线程创建函
 VEH 链首维护中内部 Add/Remove 的实际失败在锁外经 common_failure_fatal 记录并终止，见[VEH 链首维护](#veh-链首维护)。
 
 Suspend 原调用失败时直接返回原结果，不改写目标上下文；Resume 在恢复目标 HOST 上下文后调用原入口，按原接口返回实际结果及错误，handler 不另设暂停恢复状态或失败收尾协议。为完成受管现场转换而使用的目标自有身份句柄和系统布局不是样本权限探测；其实际内部失败沿 runtime/common 的既有致命边界处理，不伪装成原 Suspend/Resume 成功或新增样本错误码。
+
+### 实现中的共享步骤与闭集索引
+
+```c
+/* 原系统调用成功后，锁外同步转换唯一Uc；仅外部载荷复制处处理实际访问故障。
+ * output为true导出，false合入请求组，不保存临时CONTEXT。 */
+static NTSTATUS thread_context(uc_engine * uc, CONTEXT * guest, bool output);
+/* 原系统组复制入口；实际调用在样本CONTEXT访问故障边界内。 */
+NTSYSAPI NTSTATUS NTAPI RtlCopyContext(PCONTEXT destination, ULONG flags, PCONTEXT source);
+/* 本文件静态登记数组的索引，无运行期状态。 */
+enum { THREAD_INDEX_SUSPEND, THREAD_INDEX_RESUME, THREAD_INDEX_GET, THREAD_INDEX_SET };
+enum { THREAD_NT_SUSPEND, THREAD_NT_RESUME, THREAD_NT_GET, THREAD_NT_SET, THREAD_ADD_VEH };
+```
+
+`thread.c` 使用 clang 的 cc1 `-fexceptions` 与 `-fasync-exceptions` 语义生成局部 SEH。C 编译通过 `/clang:-Xclang=-fexceptions` 与 `/clang:-Xclang=-fasync-exceptions` 传入（等价于 `-Xclang -fexceptions -Xclang -fasync-exceptions`）；driver 层的同名选项在 C 模式可能不生效。外部 `ContextFlags` 仅作一次 volatile 字段读取，使 x86 的异步异常作用域覆盖该实际读取；不预查地址、也不要求复制调用成为独立函数帧。其余组复制仍由真实 RtlCopyContext 承担。
