@@ -1,5 +1,5 @@
 #include "hardware.h"
-#include "../../runtime_int.h"
+#include "../../runtime.h"
 #include <string.h>
 #include <wchar.h>
 #include <stdio.h>

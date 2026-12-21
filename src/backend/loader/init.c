@@ -2,7 +2,7 @@
 #include "backend/runtime/handler/hardware/hardware.h"
 #include "uc_priv.h"
 #include "loader.h"
-#include "backend/runtime/runtime_int.h"
+#include "backend/runtime/runtime.h"
 
 static INIT_ONCE loader_once = INIT_ONCE_STATIC_INIT;
 

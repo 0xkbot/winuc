@@ -1,6 +1,6 @@
 # thread：唯一 Uc、线程身份与线程环境
 
-所属：[runtime 模块](runtime.md)。实现归 `src/backend/runtime/thread.c`，公共声明归 `runtime.h`，runtime 内部共享声明归 `runtime_int.h`；文件私有声明随对应接口定义。
+所属：[runtime 模块](runtime.md)。实现归 `src/backend/runtime/thread.c`，公共声明与 runtime 内部共享声明统一归 `runtime.h`；文件私有声明随对应接口定义。
 
 本篇定义 runtime 的线程接入、唯一 Uc 与身份索引、HOST 自有栈、GUEST 静态 TLS 寻址及线程退出回收的目标契约。HOST 后端块的基础定位和日志 IO 归 common；runtime 使用该定位访问自己的唯一 Uc、环境与身份字段，不建立另一套线程状态层。
 
@@ -20,7 +20,7 @@ Windows 接管实例中，每个真实线程只有一个存活的 Uc，并与一
 /* 当前真实线程、VEH 外、无项目锁；同步取得资源，可等待系统分配或日志 IO。
  * 尚无配对时以 ORIGIN_GUEST 建立；资源关系见线程登记与回收图，实际失败沿 common。 */
 void runtime_thread_open(void);
-/* runtime_int.h：本位数 HOST 原生入口，由首次 NX 在独立 HOST 栈上进入。
+/* runtime.h：本位数 HOST 原生入口，由首次 NX 在独立 HOST 栈上进入。
  * 原地消费已保存的 NX 输入，取得或复用本线程唯一 Uc，进入原 UC 核心。
  * 没有公开调用方；执行意外返回按本模块既有致命边界处理，不返回到 GUEST 假帧。 */
 void runtime_thread_entry(void);
@@ -43,7 +43,7 @@ void runtime_tls_prepare(void);
 ```
 
 ```c
-/* runtime_int.h；配对建立时发布，解除配对时摘链；Uc 关闭不删除记录。
+/* runtime.h；配对建立时发布，解除配对时摘链；Uc 关闭不删除记录。
  * 身份叶锁保护链和 Uc 槽；缓存字段按 cache 模块的叶锁契约访问。
  * 本线程经 TLS 块 record 指针取得，不保存第二份 Uc，也不为系统 TLS 更新保存地址。
  * Suspend/Resume 在身份锁外读写暂停现场；样本负责这些调用及目标生命周期的同步，
@@ -54,7 +54,7 @@ typedef struct runtime_thread_record {
     struct runtime_thread_record * next; /* 身份叶锁保护，仅借用各线程记录。 */
     runtime_cache_registration_t cache;      /* 缓存登记节点；cache 叶锁保护，见 [cache](memory/cache.md#缓存事件与登记内部声明)。 */
 } runtime_thread_record_t;
-/* runtime_int.h：调用方在当前 HOST 或 GUEST 中按统一内部接口访问，且不得持项目锁或位于 VEH 中。
+/* runtime.h：调用方在当前 HOST 或 GUEST 中按统一内部接口访问，且不得持项目锁或位于 VEH 中。
  * 线程 handler 用本接口定位目标记录及其中的唯一 Uc，并定位目标 context；Get/Set 在原调用成功后查询。
  * 本线程执行直接读 TLS 块 record->runtime_thread_uc，不查索引。
  * handle 是目标线程的完整句柄值，只在本次调用中借用。
@@ -67,7 +67,7 @@ runtime_thread_record_t * runtime_thread_find(uint64_t handle);
 ### TLS 视图与注销内部声明
 
 ```c
-/* runtime_int.h；实例在 runtime_host_tls_t 内，仅本线程访问。 */
+/* runtime.h；实例在 runtime_host_tls_t 内，仅本线程访问。 */
 typedef struct runtime_tls_view {
     /* common 私有堆取得的固定样本数组，线程 detach 释放。
      * 长度为样本实际索引 n + 1，表项按 PE32 的 4 字节或 PE64 的 8 字节排列。
@@ -101,7 +101,7 @@ void runtime_thread_unregister(void);
 GetThreadContext 需要 THREAD_GET_CONTEXT，SetThreadContext 需要 THREAD_SET_CONTEXT，而 GetThreadId 需要 THREAD_QUERY_INFORMATION 或 THREAD_QUERY_LIMITED_INFORMATION；因此前两者的合法输入不保证满足线程 ID 查询条件。本次绑定的原 Get/Set 先消费请求，权限或参数失败直接返回原错误；成功后 handler 才通过身份匹配定位 Uc，执行自定义 CPU 任务。身份匹配只用于关联，不取代原调用，也不增加权限预查。依据：[GetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadcontext)、[SetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadcontext)、[GetThreadId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadid)。对象身份按 [CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles) 的 BOOL 结果消费。
 
 ```c
-/* 全局线程记录的唯一身份链与叶锁，归 runtime/thread.c；runtime_int.h 声明 extern，
+/* 全局线程记录的唯一身份链与叶锁，归 runtime/thread.c；runtime.h 声明 extern，
  * context_env_open/close 在同一叶锁内发布/摘除配对记录，thread 的关联与查询使用同一存储。
  * 身份叶锁内只定位/维护记录及 Uc 槽，不访问 guest 内容或分配释放资源。 */
 runtime_thread_record_t * thread_record_head;
@@ -123,12 +123,12 @@ void runtime_thread_detach(void);
 
 普通函数调用与 syscall 共用 [call 的 `call_state_t` 与 `call_pending_t`](api.md#待返回状态与接口)，由 `call_return` 在 HOST 观察实际返回并打印日志。syscall 只是实际 ABI 不同的特殊函数调用，不另建线程状态或返回消费者；这些日志记录不参与调用执行、恢复栈或选择续行。Windows 的真实调用关系留在 GUEST 原调用流程中。
 
-`runtime_host_tls_t` 是项目自有的后端每线程元数据结构，实例 `runtime_host_tls_block` 位于 HOST 后端模块的静态 TLS 数据块中。它持有日志、线程记录指针、环境保存值、仿真视图及日志待返回记录；不是 Windows TLS 指针表，也不新增线程环境或执行实例。结构定义在 `runtime_int.h`，字段按承载 ABI 的内部布局声明。
+`runtime_host_tls_t` 是项目自有的后端每线程元数据结构，实例 `runtime_host_tls_block` 位于 HOST 后端模块的静态 TLS 数据块中。它持有日志、线程记录指针、环境保存值、仿真视图及日志待返回记录；不是 Windows TLS 指针表，也不新增线程环境或执行实例。结构定义在 `runtime.h`，字段按承载 ABI 的内部布局声明。
 
 HOST 直接访问该对象；GUEST 经 common_thread_tls() 借用本线程同一模块块，并按本构建原生布局访问。Windows 维护唯一系统模块块；身份、唯一 Uc 槽和缓存登记只在全局线程记录中持有，不保存另一位数 TLS 地址或系统更新使用的跨线程 TLS 地址。
 
 ```c
-/* runtime_int.h；HOST 承载版本在 runtime/thread.c 唯一定义变量 runtime_host_tls_block。
+/* runtime.h；HOST 承载版本在 runtime/thread.c 唯一定义变量 runtime_host_tls_block。
  * thread_log_file 为首字段，trace 经 common_thread_tls 按 uint64_t 读取块首句柄；其余字段归各模块所有。 */
 typedef struct runtime_host_tls {
     uint64_t thread_log_file;                        /* trace 仅借用写入，资源期限见线程登记与回收图。 */

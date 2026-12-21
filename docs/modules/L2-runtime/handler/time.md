@@ -114,7 +114,7 @@ enum {
 };
 ```
 
-`TIME_UNITS_PER_SECOND` 与 `TIME_UNITS_PER_MS` 在 `runtime_int.h` 唯一定义，完整声明见 [runtime 单位常量](../time.md#局部常量与私有声明)；两份 time.c 共用这些常量换算。
+`TIME_UNITS_PER_SECOND` 与 `TIME_UNITS_PER_MS` 在 `runtime.h` 唯一定义，完整声明见 [runtime 单位常量](../time.md#局部常量与私有声明)；两份 time.c 共用这些常量换算。
 
 ## 执行流程
 

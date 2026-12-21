@@ -86,8 +86,6 @@ set(UNICORN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(UNICORN_INSTALL OFF CACHE BOOL "" FORCE)
 set(UNICORN_LEGACY_STATIC_ARCHIVE OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
-# 不增量链接：汇编导出的指令标号（陷阱桩、探测访问指令）须是真实地址，增量链接把它们改指 ILT 跳板。
-add_link_options(/INCREMENTAL:NO)
 add_subdirectory(src/third_party/unicorn)
 # unicorn-common 也使用扩展后的 uc_priv.h，须能定位后端声明。
 target_include_directories(unicorn-common PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

@@ -1,4 +1,4 @@
-#include "../runtime_int.h"
+#include "../runtime.h"
 
 #if defined(_WIN64)
 #define TEB_STACK_BASE 0x08

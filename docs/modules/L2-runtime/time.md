@@ -63,7 +63,7 @@ static time_state_t g_time_state;
 
 ### 局部常量与私有声明
 
-下列函数与共享页偏移归 `src/backend/runtime/time.c` 文件私有；普通访存异常交 Windows。单位常量 `TIME_UNITS_PER_SECOND` / `TIME_UNITS_PER_MS` 在 `runtime_int.h` 定义，runtime 和 handler 共同消费。
+下列函数与共享页偏移归 `src/backend/runtime/time.c` 文件私有；普通访存异常交 Windows。单位常量 `TIME_UNITS_PER_SECOND` / `TIME_UNITS_PER_MS` 在 `runtime.h` 定义，runtime 和 handler 共同消费。
 
 ```c
 static uint64_t ksystem_time(uint64_t offset); /* 一致读取真实共享页 KSYSTEM_TIME 的三个字段。 */
@@ -71,7 +71,7 @@ static inline uint64_t ticks_to_units(uint64_t ticks); /* QPC 计数转 100ns。
 static inline uint64_t units_to_ticks(uint64_t units); /* 100ns 转真实频率 QPC 计数。 */
 static inline uint64_t raw_elapsed(void); /* 真实 QPC 相对 qpc_base 的经过时间，100ns。 */
 static inline uint64_t view_from_raw(uint64_t raw); /* 合入 offset，CAS 推进 floor。 */
-/* runtime_int.h 的内部共享单位常量。 */
+/* runtime.h 的内部共享单位常量。 */
 enum {
     TIME_UNITS_PER_SECOND = 10000000,
     TIME_UNITS_PER_MS = 10000,

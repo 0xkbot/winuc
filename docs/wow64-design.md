@@ -668,7 +668,6 @@ WoW64 的 AMD64 API 监控只覆盖 NT 函数；AMD64 异常复用现有 x64 实
 | `context_first_landing` | 首次受管线程在来源失效前保存 GUEST 输入及实际环境，沿线程接入流程建立 x86 HOST 执行帧，再导入同一 Uc；Uc 创建仍为 x86 |
 | `runtime_exception_convert` | HOST 从同一 Uc 的实际模式及故障事实形成记录，保留高地址；不为故障分类增加另一份持久现场 |
 | `context_exception_call` / `runtime_exception_raise` | 在实际 AMD64 GUEST 环境构造原异常调用帧，调用原生 NtRaiseException，实际失败沿原诊断边界终止 |
-| `exception_measure` / `context_trap_raise` | 复用原断点偏移测量；x86 与 AMD64 使用各自真实生产路径所得结果 |
 | 64 位 NT handler 与系统 callback | 以 AMD64 ABI 进入真实调用链，受管 callback 通过原 NX 保存来源并交回同一 Uc |
 
 这些原函数继续完成原来的动作；构建只区分 PE32 与 AMD64 符号的连接，不为每个函数再加转发壳。原文件私有函数仍由原文件持有，其地址由同 ABI 的初始化代码登记。
@@ -803,16 +802,13 @@ __declspec(noreturn) void context_first_landing(void);
 __declspec(noreturn) void runtime_exception_raise(
     EXCEPTION_RECORD *record, CONTEXT *fault, BOOLEAN first);
 
-/* 原异常调用点及测量入口，保留原实际 ABI 和返回语义。 */
+/* 原异常及访存调用点，保留原实际 ABI 和返回语义。 */
 __declspec(noreturn) void __fastcall context_exception_call(
     const uintptr_t *arguments, uintptr_t origin_pc);
 __declspec(noreturn) void __fastcall context_access_call(
     const uintptr_t *arguments, uintptr_t origin_pc);
 __declspec(noreturn) void __fastcall context_atomic_call(
     const uintptr_t *arguments, uintptr_t origin_pc);
-NTSTATUS context_trap_raise(gaddr_t raise,
-    EXCEPTION_RECORD *record, CONTEXT *context);
-extern const uint8_t context_trap_raise_resume[];
 ```
 
 HOST 的故障转换沿原函数调整接口，直接更新同一 Uc，不再交付整份 CPU 中间结构：
@@ -825,21 +821,11 @@ bool runtime_exception_convert(uc_engine *uc,
     const runtime_exception_facts_t *fault, EXCEPTION_RECORD64 *exception);
 ```
 
-`context_exception_call` 的参数是原异常调用帧已持有的三个实参，使用该 AMD64 入口实际消费的 8 字节字段，不指向 PE32 本机字数组，也不形成通用调用包。`runtime_exception_raise` 原本就承担系统实际返回后的致命边界，无需再套一层返回状态函数。断点转换读取对应原生测量路径的进程期结果，不把 x86 结果套到 AMD64，也不每线程复制测量状态。
+`context_exception_call` 的参数是原异常调用帧已持有的三个实参，使用该 AMD64 入口实际消费的 8 字节字段，不指向 PE32 本机字数组，也不形成通用调用包。`runtime_exception_raise` 原本就承担系统实际返回后的致命边界，无需再套一层返回状态函数。断点与其它仿真故障均使用同一 Uc 的实际生产事实准备输入，不应用初始化探测得到的 PC 偏移。
 
 PE32 生产这些原固定 GUEST 调用点的实参时，分别使用 3 项、5 项、5 项的 `uint64_t` 本帧数组：异常为 record/fault/first；访问为 address/size/write/value/result；原子为 address/size/compare/value/observed。低地址对象指针转成完整实参值，GUEST 地址和 value 保留原宽度。这些数组只在实际 HOST 调用帧存活期内借用，直接由对应汇编入口消费，不加函数目标、操作号、参数数量或回切字段。源 GUEST 为 x86 时，仍使用原 x86 入口实际要求的字段排列；不能只扩大原 `uintptr_t` 数组后继续交给 x86 汇编。
 
-断点测量值的实际存储分别对应两条生产路径：
-
-```c
-/* exception 所有者持有；初始化写入，HOST convert 按实际投递模式读取。 */
-extern int64_t runtime_breakpoint_delta;
-#if !defined(_WIN64)
-extern int64_t runtime_amd64_breakpoint_delta;
-#endif
-```
-
-原 `runtime_exception_init` 顺序组织两种模式各自的真实测量帧，经唯一 context 切换交回同一个 HOST 调用点，再释放各次实际取得的临时测量栈。跨 ABI 入口只传递明确实参，不在其中隐藏测量切换。
+真实原生异常的记录和故障 `CONTEXT` 直接读取 Windows 从原生异常栈交付的 `EXCEPTION_POINTERS`，在借用期内保存到已有环境的 GUEST 槽；不重新制造断点、分配测量栈或设置持久 PC 偏移。上下文切换只服务实际 HOST/GUEST 续行，普通 ABI 入口不附带初始化探测。
 
 ### 10.4 输入保存、交回和结果消费
 
@@ -969,7 +955,7 @@ flowchart TD
 7. 保留完整 x86 监控，接通 AMD64 NT 索引、签名、已有 NT handler 的必要同 ABI 依赖；完成共享对象跨端分配释放、原生归档和共用日志。
 8. 在下节三个环境完成实际功能回归。
 
-进程初始化先取得 PE32 common/trace 基础资源及共享地址上限，准备共享分配入口并发布 region 初表，再准备原生代码及展开登记；按实际消费者绑定 common/trace、memory 和归档的原生 NT 入口。原 `context_init` 取得原生现场入口及系统布局大小，调用 `context_env_prepare` 建立初始化线程的唯一 64 位环境及两槽，完成初始化线程配对后登记两种 ABI 的 NX 处理器。原 `runtime_exception_init` 在实际测量帧完成两种模式各自的断点测量；WoW64 AMD64 不增加未处理异常过滤器注册。原 `api_init` 初始化原生 NT 监控索引。所属功能初始化完成后，沿原流程建立 Uc 并允许样本执行。
+进程初始化先取得 PE32 common/trace 基础资源及共享地址上限，准备共享分配入口并发布 region 初表，再准备原生代码及展开登记；按实际消费者绑定 common/trace、memory 和归档的原生 NT 入口。原 `context_init` 取得原生现场入口及系统布局大小，调用 `context_env_prepare` 建立初始化线程的唯一 64 位环境及两槽，完成初始化线程配对后登记两种 ABI 的 NX 处理器。原 `runtime_exception_init` 只沿既有后端范围登记标准未处理回调，不执行断点探测或临时 GUEST 切换；WoW64 AMD64 不增加未处理异常过滤器注册。原 `api_init` 初始化原生 NT 监控索引。所属功能初始化完成后，沿原流程建立 Uc 并允许样本执行。
 
 后续线程的后端 `DLL_THREAD_ATTACH` 在原线程装载初始化边界调用 `context_env_prepare`，只取得本线程环境及系统存储，不采集执行现场、不建立身份配对或 Uc。进程级入口、系统容量和诊断资源在该线程初始化路径投入使用前由上述进程初始化交付，不在 VEH 中补建存储，也不以运行期 ready 字段分派。原生代码、函数表和 NT 元数据的期限覆盖实际消费者；线程槽和实例资源分别由原所有者回收。x86↔x64 的 ABI 交接不重复初始化或捕获线程上下文。
 

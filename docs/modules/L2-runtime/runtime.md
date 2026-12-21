@@ -12,7 +12,7 @@ runtime 将执行、线程环境、上下文切换、异常、真实内存、reg
 
 | 源码声明位置 | 所属功能与消费者 |
 |---|---|
-| `runtime.h` / `runtime_int.h` | `runtime.h` 交付 [execute](execute.md) 的执行与 Unicorn 集成声明；`runtime_int.h` 交付 [thread](thread.md) 的真实线程记录、唯一 TLS 组合布局及跨模块执行协作声明 |
+| `runtime.h` | 统一交付 [execute](execute.md) 的执行与 Unicorn 集成声明、[thread](thread.md) 的真实线程记录、唯一 TLS 组合布局及跨模块执行协作声明 |
 | `context/context.h` | [context](context.md) 的 CPU 格式、环境、切换与原生调用点声明 |
 | `memory/memory.h` | [memory](memory/memory.md) 的内存与 region 接口；[cache](memory/cache.md) 的登记布局及 HOST 消费接口、实际访存辅助调用 |
 | `api/api.h` | [api](api.md) 的函数项、登记宏、查询及通用格式化入口；签名图与 call 的服务号解析、实际 ABI、统一调用记录、准备和返回观察 |

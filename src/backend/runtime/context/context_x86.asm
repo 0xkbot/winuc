@@ -80,22 +80,6 @@ first_landing:
     call _context_first_landing
 _context_landing ENDP
 
-PUBLIC _context_trap_raise, _context_trap_raise_resume
-_context_trap_raise PROC
-    mov eax, [esp+4]
-    mov ecx, [esp+12]
-    mov edx, [esp+16]
-    mov [edx+0c4h], esp
-    push 1
-    push edx
-    push ecx
-    call eax
-    ret
-_context_trap_raise ENDP
-_context_trap_raise_resume PROC
-    ret
-_context_trap_raise_resume ENDP
-
 EXTERN _runtime_exception_raise:PROC
 PUBLIC @context_exception_call@8
 @context_exception_call@8 PROC

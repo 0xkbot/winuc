@@ -326,7 +326,7 @@ flowchart LR
 
 ## 源码目录
 
-源码按 common、runtime、loader 三个功能整体组织。`runtime.h` 维护执行主线与 Unicorn 集成边界，`runtime_int.h` 维护真实线程记录、唯一后端 TLS 组合布局和跨模块执行协作；各模块头文件及实际消费者见 [runtime 的源码声明归属](modules/L2-runtime/runtime.md#源码声明归属)。
+源码按 common、runtime、loader 三个功能整体组织。`runtime.h` 统一维护执行主线、Unicorn 集成边界、真实线程记录、唯一后端 TLS 组合布局和跨模块执行协作声明；各模块头文件及实际消费者见 [runtime 的源码声明归属](modules/L2-runtime/runtime.md#源码声明归属)。
 
 ```text
 src/backend/
@@ -334,7 +334,7 @@ src/backend/
 │   ├── common.h
 │   └── core.c / pe.c / trace.c
 ├── runtime/
-│   ├── runtime.h / runtime_int.h
+│   ├── runtime.h
 │   ├── execute.c                  原UC执行、退出和停止继续
 │   ├── thread.c                   唯一Uc、独立栈、TLS环境及线程身份
 │   ├── time.c                     时间基准、共享页及仿真TSC

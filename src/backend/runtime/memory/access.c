@@ -1,4 +1,4 @@
-#include "../runtime_int.h"
+#include "../runtime.h"
 #include <string.h>
 
 __declspec(noreturn) void runtime_access_guest(uintptr_t actual, unsigned size, bool write, uint64_t value,

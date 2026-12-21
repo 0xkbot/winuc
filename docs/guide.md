@@ -129,12 +129,11 @@ C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`
 | 范围 | 选项 | 作用 |
 |---|---|---|
 | common/trace.c | `/GS-`、`/clang:-ffreestanding`、`/clang:-fno-builtin` | VEH 诊断不依赖 CRT；格式化字节算法不生成 CRT 调用，栈增长仍由编译器的栈探测支持 |
-| 链接 | `/INCREMENTAL:NO` | 禁用增量链接，汇编导出的陷阱桩与探测指令标号必须指向真实指令，不能由 ILT 跳板替代 |
 
 
 普通内部复制统一使用本处原生指针和 `memcpy`，初始化与运行期相同，不捕获内部取址错误或为它保留专用编译选项。公开脚本内存与真实 Windows CONTEXT 参数只在各自既定接口边界处理实际异常；不将这些边界扩展为普通读取的观察或恢复协议。
 
-与外部 CONTEXT 参数实际异常有关的编译约束只作用于对应参数访问，不关闭整个后端的优化。访存结果的处理边界见 [common](modules/L1-common/core.md#访存与参数)。选项定义见 [Clang 内建函数选项](https://clang.llvm.org/docs/ClangCommandLineReference.html#cmdoption-clang-fno-builtin)、[MSVC 增量链接](https://learn.microsoft.com/en-us/cpp/build/reference/incremental-link-incrementally?view=msvc-170)与 [SafeSEH](https://learn.microsoft.com/en-us/cpp/build/reference/safeseh-image-has-safe-exception-handlers?view=msvc-170)。
+与外部 CONTEXT 参数实际异常有关的编译约束只作用于对应参数访问，不关闭整个后端的优化。访存结果的处理边界见 [common](modules/L1-common/core.md#访存与参数)。选项定义见 [Clang 内建函数选项](https://clang.llvm.org/docs/ClangCommandLineReference.html#cmdoption-clang-fno-builtin)与 [SafeSEH](https://learn.microsoft.com/en-us/cpp/build/reference/safeseh-image-has-safe-exception-handlers?view=msvc-170)。
 
 后端目标源码统一归 src/backend/common/、src/backend/runtime/ 与 src/backend/loader/。runtime 多文件模块的接口和内部声明放在所属目录；完整布局见[源码目录](architecture.md#源码目录)。签名生成入口 scripts/gen-sigdb.ps1 通过 Add-Type -Path 编译 scripts/sigdb/generator.cs，SDK 输入仍为同目录的 .c/.cpp；CMake 将入口、C# 源码与输入列为生成依赖。x86 与 AMD64 独立构建，分别生成本位数 handler、签名、现场及系统门汇编；每个后端仅链接自己的 ABI。PE32 不嵌入 AMD64 代码，不生成或转换另一位数 COFF 对象。
 

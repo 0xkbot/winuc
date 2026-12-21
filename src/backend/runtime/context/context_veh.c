@@ -1,4 +1,4 @@
-#include "../runtime_int.h"
+#include "../runtime.h"
 
 static PVOID veh_handle = NULL;
 static SRWLOCK veh_lock = SRWLOCK_INIT;

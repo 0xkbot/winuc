@@ -5,6 +5,48 @@
 #include <unicorn/x86.h>
 #include "context/context.h"
 #include "api/api.h"
+#include "memory/memory.h"
+#include <string.h>
+
+/* runtime.h；配对建立时发布，解除配对时摘链；Uc 关闭不删除记录。
+ * 身份叶锁保护链和 Uc 槽；缓存字段按 cache 模块的叶锁契约访问。
+ * 本线程经 TLS 块 record 指针取得，不保存第二份 Uc，也不为系统 TLS 更新保存地址。
+ * Suspend/Resume 在身份锁外访问目标 context 唯一现场；样本负责调用及目标生命周期的同步，
+ * 身份锁不保护样本操作顺序，不跨原 Windows 调用或现场安装持有。 */
+typedef struct runtime_thread_record {
+    uint64_t identity_handle;    /* 配对取得的真实当前线程句柄；解除配对摘链后锁外关闭。 */
+    uc_engine * runtime_thread_uc;   /* 唯一 Uc 权威槽；Uc 建立写入，关闭或线程回收清除；执行开始/停止/返回不改写。 */
+    struct runtime_thread_record * next; /* 身份链指针，身份叶锁内维护；仅借用各线程记录。 */
+    runtime_cache_registration_t cache;      /* 缓存登记节点；cache 叶锁保护，见 [cache](memory/cache.md#缓存事件与登记内部声明)。 */
+} runtime_thread_record_t;
+/* runtime.h；唯一实例在 runtime_host_tls_t 内，仅本线程访问，无新增锁。 */
+typedef struct runtime_tls_view {
+    /* common 私有堆取得的固定样本数组，线程 detach 释放。
+     * 长度为样本实际索引 n + 1，表项按 PE32 的 4 字节或 PE64 的 8 字节排列。
+     * 槽 0 和槽 n 只借用同一个 Windows 样本数据块；其余项清零，不表示其他模块。 */
+    void * allocation;
+    /* 仿真 TEB 可见根，默认指向 allocation；guest 可显式改写，包括写入 0。
+     * 自定义地址只借用，不转移所有权。 */
+    gaddr_t root;
+    /* 区分尚未建立默认视图与 guest 已显式写入根值，后续 prepare 不覆盖。 */
+    bool root_written;
+} runtime_tls_view_t;
+/* prepare 建立 allocation 和默认 root，仿真 TEB 写入更新 root 并置 root_written。
+ * 跨停止、继续及 Uc 关闭保留，线程 detach 仅释放 allocation。
+ * 不以 root 的数值推断是否显式写入，也不释放 root 指向的 guest 自有对象。 */
+/* runtime.h；HOST 承载版本在 runtime/thread.c 唯一定义变量 runtime_host_tls_block。
+ * thread_log_file 为首字段，trace 经 common_thread_tls 按 uint64_t 读取块首句柄；其余字段归各模块所有。 */
+typedef struct runtime_host_tls {
+    uint64_t thread_log_file;                        /* thread 登记取得、detach 关闭；trace 借用写入，停止与返回保留。 */
+    runtime_thread_record_t * record;        /* 本线程全局线程记录指针；配对建立时写 */
+    runtime_tls_view_t runtime_tls_view;             /* thread：静态 TLS 寻址视图 */
+    gaddr_t runtime_thread_host_stack_allocation;    /* thread：线程自有 HOST 栈分配基址 */
+    context_thread_env_t context;                    /* context：两端线程环境保存值、续行槽与 NX 输入，类型见 context 的线程环境保存值声明 */
+    call_state_t call;                               /* call：普通调用与 syscall 共用，仅 HOST 读写 */
+} runtime_host_tls_t;
+
+/* runtime/thread.c 的 HOST 承载版本唯一定义；与上述完整布局使用同源头。 */
+extern __declspec(thread) runtime_host_tls_t runtime_host_tls_block;
 
 typedef enum runtime_exception_cause {
     RUNTIME_EXCEPTION_ARCHITECTURAL, /* 普通架构事件；转换结合 vector 与实际 CPU 解释。 */
@@ -55,6 +97,14 @@ void runtime_exit_request(uc_engine * uc);
  * 线程日志、配对环境和静态TLS视图继续按线程期限存活；进程期映像事实不随Uc关闭清除。 */
 uc_err runtime_close(uc_engine * uc);
 
+/* Unicorn 私有执行核心：所属 Uc 的本线程、HOST 入场，无项目锁、非 VEH。
+ * uc 仅借用；begin/until 是本次执行地址，timeout 为微秒，count 为原 UC 指令限制。
+ * 同步执行并可能等待原生调用、callback 或本轮计时线程；正常返回沿原 UC 收尾。
+ * 返回原 uc_err；不转移 Uc 所有权，停止后的 CPU 和在途 GUEST 帧仍由实例保留。 */
+uc_err uc_emu_start_internal(uc_engine * uc, uint64_t begin, uint64_t until,
+    uint64_t timeout, size_t count);
+
+enum { TIME_UNITS_PER_SECOND = 10000000, TIME_UNITS_PER_MS = 10000 };
 #define TIME_SHARED_PAGE 0x7FFE0000u
 /* guest 执行前、初始化线程的 HOST 上下文调用一次；不持项目锁，非 VEH。
  * 读取真实QPC/频率、FILETIME和启动经过时间，作为各时间视图的共同基准。 */
@@ -98,10 +148,17 @@ extern gaddr_t runtime_main_tls_index_address;
 void runtime_thread_open(void);
 void runtime_tls_prepare(void);
 void runtime_thread_detach(void);
+/* thread.c 唯一持有；context 配对发布/摘除与 thread 查询/关联使用同一身份叶锁。 */
+extern runtime_thread_record_t * thread_record_head;
+extern SRWLOCK thread_index_lock;
+void runtime_thread_entry(void);
+void runtime_thread_register(uc_engine * uc);
+void runtime_thread_unregister(void);
+runtime_thread_record_t * runtime_thread_find(uint64_t handle);
 void runtime_exception_init(void);
-extern int64_t runtime_breakpoint_delta;
 bool runtime_exception_convert(uc_engine * uc, const runtime_exception_facts_t * fault,
     EXCEPTION_RECORD64 * exception, runtime_cpu_state_t * cpu);
+__declspec(noreturn) void runtime_exception_raise(EXCEPTION_RECORD * record, CONTEXT * fault, BOOLEAN first);
 void uc_win_x86_cpuid(uc_engine * uc, unsigned leaf, unsigned sub, unsigned * regs);
 
 /* runtime.h 定义内层退出输入；生产者写入后请求退出，runtime_execute 完全退出内层后消费并把 kind 置 NONE。

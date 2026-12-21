@@ -115,7 +115,7 @@ flowchart TD
     API --> INSTANCE["runtime_init 取得当前实例与线程资源，再调用 loader_image_init"]
 ```
 
-context 和异常初始化限于承载 ABI：context 建立现场布局、配对及 NX 入口，exception 以唯一上下文切换完成 GUEST 测量帧。系统 TLS 原表由 Windows 维护，[固定样本视图](../L2-runtime/thread.md#静态-tls-寻址视图)归 thread。API 静态 handler/签名按名称登记，运行期 ntdll 登记建立服务号索引，WMI/DXGI 方法由 api 主动获取；这些机制的完整契约归 runtime。
+context 和异常初始化限于承载 ABI：context 建立现场布局、配对及 NX 入口，exception 登记既有标准未处理回调，不执行探测异常或临时 GUEST 切换。真实原生异常的记录及故障现场由系统异常帧交付。系统 TLS 原表由 Windows 维护，[固定样本视图](../L2-runtime/thread.md#静态-tls-寻址视图)归 thread。API 静态 handler/签名按名称登记，运行期 ntdll 登记建立服务号索引，WMI/DXGI 方法由 api 主动获取；这些机制的完整契约归 runtime。
 
 初始化依赖由上述调用顺序和系统 InitOnce 的完成边界保证。进程期资源在进程结束时由 Windows 回收；实例和线程资源仍由原取得方按各自期限释放。初始化失败沿 diagnostic 的通道可用边界处理，SetProcessDEPPolicy 的返回值继续按既定契约不作判定。
 

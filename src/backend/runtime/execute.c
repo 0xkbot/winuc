@@ -1,6 +1,6 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
-#include "runtime_int.h"
+#include "runtime.h"
 #include <stdio.h>
 
 NTSYSAPI NTSTATUS NTAPI NtRaiseException(EXCEPTION_RECORD * record, CONTEXT * context, BOOLEAN first);

@@ -84,7 +84,7 @@ flowchart TD
 以下是[线程环境字段](#线程环境字段)中有实际交接消费者的直接存储，归 `runtime_host_tls_t.context` 字段（定义见下）。32 位后端保存 TEB32 字段，64 位后端保存 TEB64 字段；每端仅有一份本位数环境。来源端切出时通过本处原生指针读取相应系统字段并保存，切入时按目标真实系统字段宽度安装。配对建立取得初值，状态跨公开停止保留，随线程环境结束；地址字段只借用系统对象，不转移资源所有权。
 
 ```c
-/* context.c 中 runtime_host_tls_t.context 字段的类型（runtime_int.h 引用，runtime_host_tls_t 定义见 [thread 的后端线程 TLS 统一布局](thread.md#后端线程-tls-统一布局)）；HOST 承载版本随唯一块定义。
+/* context.c 中 runtime_host_tls_t.context 字段的类型（runtime.h 引用，runtime_host_tls_t 定义见 [thread 的后端线程 TLS 统一布局](thread.md#后端线程-tls-统一布局)）；HOST 承载版本随唯一块定义。
  * 配对环境建立时取得各端初值；来源端切出时采集即时值，目标端切入时读取并安装。
  * context_transfer 消费；Suspend/Resume handler 借用同一目标模块块处理已暂停线程的环境。
  * 数据跨公开停止及 Uc 关闭保留，随本线程环境回收。
@@ -536,19 +536,6 @@ void context_fx_to_fnsave(const uint8_t * fx,
 void context_fnsave_to_fx(uint8_t * fx,
     const FLOATING_SAVE_AREA * floating);
 #endif
-```
-
-### 初始化测量投递原语
-
-初始化断点测量使用的两个汇编原语归 context；`runtime_exception_init` 的调用流程见 [exception](exception.md#仿真指令故障向-windows-投递)。
-
-```c
-/* 归 context；初始化测量使用的本 ABI 真实汇编调用帧；raise 是匹配原型的 NtRaiseException 地址。
- * record/context 均借用至实际调用完成，系统可能分派处理器、续行或展开；不得持项目锁。
- * 实际返回值为原 NTSTATUS，由初始化调用方消费；不建立公共异常返回协议。 */
-NTSTATUS context_trap_raise(gaddr_t raise, EXCEPTION_RECORD *record, CONTEXT *context);
-/* 测量过滤器用此真实代码标号匹配 ExceptionAddress，并恢复测量续行。 */
-extern const uint8_t context_trap_raise_resume[];
 ```
 
 ## NX 交接

@@ -53,31 +53,6 @@ first_landing:
     call context_first_landing
 context_landing ENDP
 
-PUBLIC context_trap_raise, context_trap_raise_resume
-context_trap_raise PROC FRAME
-    sub rsp, 28h
-    .allocstack 28h
-    .endprolog
-    lea rax, [rsp+28h]
-    mov [r8+98h], rax
-    mov rax, rcx
-    mov rcx, rdx
-    mov rdx, r8
-    mov r8d, 1
-    call rax
-    add rsp, 28h
-    ret
-context_trap_raise ENDP
-
-; Both the submitted PC and PC-1 are leaves; the installed SP is the
-; original context_trap_raise entry, with the caller's real return address.
-context_trap_raise_before PROC
-    ret
-context_trap_raise_before ENDP
-context_trap_raise_resume PROC
-    ret
-context_trap_raise_resume ENDP
-
 EXTERN runtime_exception_raise:PROC
 PUBLIC context_exception_call
 context_exception_call PROC FRAME

@@ -1,6 +1,6 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
-#include "../runtime_int.h"
+#include "../runtime.h"
 
 /* 登记节点未消费事件达到该节点数时折叠为 all。 */
 enum { CACHE_PENDING_LIMIT = 64 };

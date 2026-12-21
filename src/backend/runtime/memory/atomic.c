@@ -1,4 +1,4 @@
-#include "../runtime_int.h"
+#include "../runtime.h"
 
 void runtime_atomic_cmpxchg_direct(uint64_t address, unsigned size,
     const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value,

@@ -1,6 +1,6 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
-#include "../runtime_int.h"
+#include "../runtime.h"
 #include "backend/runtime/handler/hardware/hardware.h"
 #include "sigdb_exports.h"
 #include <wchar.h>

@@ -12,7 +12,7 @@ Windows 异常投递、NX 及未处理通知遵守[异常处理范围](exception
 
 ## 类型与接口
 
-声明归 `runtime.h`，内部协作声明归 `runtime_int.h`，实现归 `src/backend/runtime/execute.c`。
+执行与内部协作声明统一归 `runtime.h`，实现归 `src/backend/runtime/execute.c`。
 
 ### 执行与资源公共声明
 
@@ -48,7 +48,7 @@ uc_err runtime_close(uc_engine * uc);
 ### GUEST 故障投递薄入口
 
 ```c
-/* runtime_int.h 声明，execute.c 实现，仅固定 GUEST 汇编调用点使用；本次真实 ABI 调用帧借用 record/fault，按 first 调用 NtRaiseException。
+/* runtime.h 声明，execute.c 实现，仅固定 GUEST 汇编调用点使用；本次真实 ABI 调用帧借用 record/fault，按 first 调用 NtRaiseException。
  * 系统交付后由 Windows 持有分派副本。正式投递不应返回；实际返回在发现处记录原 NTSTATUS 并终止。 */
 __declspec(noreturn) void runtime_exception_raise(EXCEPTION_RECORD * record, CONTEXT * fault, BOOLEAN first);
 /* context.h 的固定汇编调用点，context_x86/x64.asm 实现。

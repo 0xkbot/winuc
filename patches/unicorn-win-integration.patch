@@ -592,7 +592,7 @@ index 77168f3..6e88374 100644
  #include "sysemu/cpus.h"
 +#include "translate-all.h"
  #include "uc_priv.h"
-+#include "backend/runtime/runtime_int.h"
++#include "backend/runtime/runtime.h"
 +
 +/* A whole flush removes the TB index; only the unchanged generation permits
 + * looking up this callback's still-active JIT caller. */
@@ -1568,7 +1568,7 @@ index 0214d6b..26da1f4 100644
  #include "sysemu/cpus.h"
  #include "sysemu/tcg.h"
  #include "uc_priv.h"
-+#include "backend/runtime/runtime_int.h"
++#include "backend/runtime/runtime.h"
  
  static bool tb_exec_is_locked(struct uc_struct*);
  static void tb_exec_change(struct uc_struct*, bool locked);

@@ -1,6 +1,6 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
-#include "runtime_int.h"
+#include "runtime.h"
 #include <wchar.h>
 
 __declspec(thread) runtime_host_tls_t runtime_host_tls_block;

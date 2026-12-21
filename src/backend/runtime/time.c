@@ -1,4 +1,5 @@
-#include "runtime_int.h"
+#include "runtime.h"
+#include <stdatomic.h>
 #include "backend/runtime/handler/hardware/hardware.h"
 
 /* time_init 取得真实基准；offset/floor 由两种 ABI 的查询及延时完成点共同访问。 */

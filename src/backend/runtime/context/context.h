@@ -65,7 +65,7 @@ void context_fx_to_fnsave(const uint8_t * fx, FLOATING_SAVE_AREA * floating);
 void context_fnsave_to_fx(uint8_t * fx, const FLOATING_SAVE_AREA * floating);
 #endif
 
-/* context.c 中 runtime_host_tls_t.context 字段的类型（runtime_int.h 引用，runtime_host_tls_t 定义见 [thread 的后端线程 TLS 统一布局](../thread.md#后端线程-tls-统一布局)）；HOST 承载版本随唯一块定义。
+/* context.c 中 runtime_host_tls_t.context 字段的类型（runtime.h 引用，runtime_host_tls_t 定义见 [thread 的后端线程 TLS 统一布局](../thread.md#后端线程-tls-统一布局)）；HOST 承载版本随唯一块定义。
  * 配对环境建立时取得各端初值；来源端切出时采集即时值，目标端切入时读取并安装。
  * context_transfer 消费；Suspend/Resume handler 借用同一目标模块块处理已暂停线程的环境。
  * 数据跨公开停止及 Uc 关闭保留，随本线程环境回收。
@@ -143,8 +143,6 @@ void context_transfer(runtime_thread_record_t * thread, bool to_guest, const CON
 void context_landing(void);
 __declspec(noreturn) void context_first_landing(void);
 bool context_veh_register(void);
-NTSTATUS context_trap_raise(gaddr_t raise, EXCEPTION_RECORD * record, CONTEXT * context);
-extern const uint8_t context_trap_raise_resume[];
 /* These fixed native call sites construct their real ABI frames after GUEST
  * installation; the argument image belongs to the still-live HOST caller. */
 __declspec(noreturn) void __fastcall context_exception_call(const uintptr_t * arguments, uintptr_t origin_pc);

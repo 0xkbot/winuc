@@ -1,6 +1,6 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
-#include "../runtime_int.h"
+#include "../runtime.h"
 #include <time.h>
 #include <mmsystem.h>
 #include "sigdb_exports.h"

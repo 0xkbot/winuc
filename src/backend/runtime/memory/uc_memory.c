@@ -1,4 +1,4 @@
-#include "../runtime_int.h"
+#include "../runtime.h"
 #include <stdlib.h>
 
 static uint32_t view_perms(DWORD state, DWORD protection, bool executable)

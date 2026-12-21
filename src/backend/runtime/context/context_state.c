@@ -1,4 +1,4 @@
-#include "../runtime_int.h"
+#include "../runtime.h"
 
 uint64_t g_context_size = 0;
 DWORD g_context_flags = 0;

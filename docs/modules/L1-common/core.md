@@ -89,7 +89,7 @@ extern __declspec(thread) void *common_host_tls_slot;
 /* 本真实线程 HOST/GUEST 均可调用，入口按实际 ABI 编译。
  * 按后端承载 PE 对应的系统 TLS 布局，从真实 TEB 当前原表定位本模块的同一槽，
  * 返回槽内 HOST 后端元数据地址，不读取仿真样本表。
- * 块首为 uint64_t thread_log_file，trace 按该类型读取；完整组合布局归 runtime_int.h。
+ * 块首为 uint64_t thread_log_file，trace 按该类型读取；完整组合布局归 runtime.h。
  * 无锁、非阻塞；借用至配对环境回收，保持当前上下文。 */
 void * common_thread_tls(void);
 ```

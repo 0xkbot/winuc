@@ -1,9 +1,7 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
-#include "runtime_int.h"
+#include "runtime.h"
 
-NTSYSAPI NTSTATUS NTAPI NtRaiseException(EXCEPTION_RECORD * record, CONTEXT * context, BOOLEAN first);
-int64_t runtime_breakpoint_delta = 0;
 static gaddr_t previous_unhandled_filter = 0;
 
 static DWORD floating_code(unsigned causes, bool stack_fault)
@@ -92,48 +90,7 @@ bool runtime_exception_convert(uc_engine * uc, const runtime_exception_facts_t *
             break;
         }
     }
-    if (exception->ExceptionCode == EXCEPTION_BREAKPOINT)
-        cpu->pc -= (uint64_t)runtime_breakpoint_delta;
     return first;
-}
-
-static LONG raise_filter(EXCEPTION_POINTERS * info)
-{
-    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT
-        || info->ExceptionRecord->ExceptionAddress != (const void *)context_trap_raise_resume)
-        return EXCEPTION_CONTINUE_SEARCH;
-#if defined(_WIN64)
-    runtime_breakpoint_delta = (int64_t)(info->ContextRecord->Rip - (uintptr_t)context_trap_raise_resume);
-    info->ContextRecord->Rip = (uintptr_t)context_trap_raise_resume;
-    info->ContextRecord->Rax = 0;
-#else
-    runtime_breakpoint_delta = (int32_t)(info->ContextRecord->Eip - (uintptr_t)context_trap_raise_resume);
-    info->ContextRecord->Eip = (DWORD)(uintptr_t)context_trap_raise_resume;
-    info->ContextRecord->Eax = 0;
-#endif
-    return EXCEPTION_CONTINUE_EXECUTION;
-}
-
-static void exception_measure(void)
-{
-    EXCEPTION_RECORD record = {0};
-    record.ExceptionCode = EXCEPTION_BREAKPOINT;
-    record.ExceptionAddress = (void *)context_trap_raise_resume;
-    CONTEXT fault = {0};
-    RtlCaptureContext(&fault);
-#if defined(_WIN64)
-    fault.Rip = (uintptr_t)context_trap_raise_resume;
-#else
-    fault.Eip = (DWORD)(uintptr_t)context_trap_raise_resume;
-#endif
-    NTSTATUS status = 0;
-    __try { status = context_trap_raise((uintptr_t)NtRaiseException, &record, &fault); }
-    __except(raise_filter(GetExceptionInformation())) {}
-    if (status != 0)
-        common_failure_fatal("runtime_failure operation=NtRaiseException(measure) status=0x%08x", (unsigned)status);
-    runtime_host_tls_t * tls = common_thread_tls();
-    context_transfer(tls->record, false, tls->context.host_context);
-    __builtin_unreachable();
 }
 
 static LONG WINAPI runtime_unhandled_exception(EXCEPTION_POINTERS * info)
@@ -171,35 +128,5 @@ static LONG WINAPI runtime_unhandled_exception(EXCEPTION_POINTERS * info)
 
 void runtime_exception_init(void)
 {
-    runtime_host_tls_t * tls = common_thread_tls();
-    INITIAL_TEB stack = {0};
-    NTSTATUS status = RtlCreateUserStack(0, 0, 0, g_page_size, g_allocation_granularity, &stack);
-    if (status < 0) common_failure_fatal("runtime_failure operation=RtlCreateUserStack(measure) status=0x%08x", (unsigned)status);
-    tls->context.guest_stack_base = (uintptr_t)stack.StackBase;
-    tls->context.guest_stack_limit = (uintptr_t)stack.StackLimit;
-    tls->context.guest_deallocation_stack = (uintptr_t)stack.StackAllocationBase;
-    CONTEXT next = {0};
-    context_host_capture(&next);
-#if defined(_WIN64)
-    next.Rip = (uintptr_t)exception_measure;
-    next.Rsp = ((uintptr_t)stack.StackBase & ~(uintptr_t)15) - 0x28;
-    *(uintptr_t *)(uintptr_t)next.Rsp = 0;
-#else
-    next.Eip = (DWORD)(uintptr_t)exception_measure;
-    next.Esp = (DWORD)(((uintptr_t)stack.StackBase & ~(uintptr_t)15) - 4);
-    *(uintptr_t *)(uintptr_t)next.Esp = 0;
-#endif
-    volatile bool resumed = false;
-    context_host_capture(tls->context.host_context);
-    if (!resumed) {
-        resumed = true;
-        context_transfer(tls->record, true, &next);
-        __builtin_unreachable();
-    }
-    tls->context.host_context->ContextFlags = 0;
-    RtlFreeUserStack(stack.StackAllocationBase);
-    tls->context.guest_stack_base = 0;
-    tls->context.guest_stack_limit = 0;
-    tls->context.guest_deallocation_stack = 0;
     previous_unhandled_filter = (uintptr_t)SetUnhandledExceptionFilter(runtime_unhandled_exception);
 }
