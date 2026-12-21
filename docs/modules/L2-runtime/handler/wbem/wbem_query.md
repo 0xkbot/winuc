@@ -79,7 +79,7 @@ typedef struct query_parser {
 } query_parser_t;
 ```
 
-内部消费者直接读取已持引用 query 的 klass，不设置纯 getter。名称匹配直接调用 _wcsicmp；词法中的 ASCII 十进制、十六进制字符按语法范围直接判断，数值转换直接使用 wcstold 并消费其结束位置。需要保留的文本在实际 identifier/literal 构造处取得存储、以本处原生指针 memcpy 后写入终止符。解析失败事实直接写本次 parser.failed，不通过状态设置包装函数。
+内部消费者持有 query 引用期间读取其 klass。名称匹配忽略大小写；词法按语法范围识别 ASCII 十进制、十六进制字符，数值转换使用 wcstold 的结果及结束位置。identifier/literal 构造者复制需要保留的文本并写入终止符；本次解析器的 failed 字段记录词法或语法解析失败，供构造流程结束本次解析。
 
 ### 查询计划与取值接口
 

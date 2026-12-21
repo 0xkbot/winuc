@@ -2,7 +2,7 @@
 
 context 定义同位数 HOST/GUEST 的唯一线程上下文切换、必要 CPU/系统现场转换、NX 交接及本位数原生入口。32 位后端只执行 x86，64 位后端只执行 AMD64；两端使用本构建 ABI，分别持有独立栈和环境。本页维护 `context.c`、`context_state.c`、`context_veh.c` 及本位数汇编 的完整契约。
 
-本轮与 api 一起实现本模块及各自所需的共享声明。线程 TLS 实例、线程入口、Uc CPU 数据接口及 region 查询仍由其所属模块定义；对象构建保留真实链接依赖，不以占位函数代替。两种位数分别编译本位数 C 与汇编代码。
+本模块通过 `context.h` 交付共享声明；线程 TLS 实例、线程入口、Uc CPU 数据接口及 region 查询由其所属模块定义。两种位数分别编译本位数 C 与汇编代码。
 
 ## 用途
 
@@ -240,7 +240,7 @@ HOST CPU 恢复现场唯一存于 `runtime_host_tls_t.context.host_context`；�
 
 ### 转移入口
 
-切换接口选择目标端，保存来源端的即时环境，并安装目标端环境和调用方已准备的系统现场。来源端就是本真实线程上的另一端；两端环境存储由 TLS 直接定位，不再传递一层来源/目标环境包。系统 CONTEXT 中的 SP 用于恢复目标端独立栈，不表示业务函数的参数栈；函数参数、对齐和返回帧由恢复后的普通调用点处理。
+切换接口选择目标端，保存来源端的即时环境，并安装目标端环境和调用方已准备的系统现场。来源端就是本真实线程上的另一端；两端环境存储由 TLS 直接定位。系统 CONTEXT 中的 SP 用于恢复目标端独立栈，不表示业务函数的参数栈；函数参数、对齐和返回帧由恢复后的普通调用点处理。
 
 初次进入、NX、实际返回及系统未处理通知共用 context_transfer。系统格式与恢复入口的差异留在实际安装边界；两端使用相同位数，恢复目标现场的过程见[线程上下文切换](#线程上下文切换)。
 
@@ -250,7 +250,7 @@ HOST CPU 恢复现场唯一存于 `runtime_host_tls_t.context.host_context`；�
 
 切换接收目标线程配对记录、目标端和调用方已准备的系统 CONTEXT，其中 PC 指定续行，SP 属于目标端自己的独立栈。两端环境值由 TLS 直接持有，GUEST 按[后端 TLS 定位](thread.md#后端-tls-定位)借用同一份 HOST 后端元数据。来源现场由实际生产者提供；恢复后需要调用函数时，参数和函数调用帧由该处普通调用点准备，不由环境切换入口编排。接口及完整失败边界见 [转移入口声明](#转移入口声明)。
 
-HOST 切出前在实际调用帧捕获续行；恢复时安装同一份现场，随后直接沿原函数流程继续。NX 使用 Windows 已捕获的现场，实际交接处在普通 C helper 覆盖寄存器前取得所需结果；不重复采集 landing，不再发布一层执行对象、端点对象或桥对象。
+HOST 切出前在实际调用帧捕获续行；恢复时安装同一份现场，随后直接沿原函数流程继续。NX 使用 Windows 已捕获的现场，实际交接处在普通 C helper 覆盖寄存器前取得所需结果。
 
 HOST 续行与 GUEST 现场的保存范围及 ABI 依据见[现场范围](#现场范围)。
 
@@ -468,7 +468,7 @@ WINBASEAPI BOOL WINAPI InitializeContext2(PVOID buffer, DWORD flags, PCONTEXT *c
 
 系统 API 的公开定义见 [InitializeContext2](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-initializecontext2)、[GetEnabledXStateFeatures](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getenabledxstatefeatures)、[SetXStateFeaturesMask](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setxstatefeaturesmask)、[LocateXStateFeature](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-locatexstatefeature) 和 [GetXStateFeaturesMask](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getxstatefeaturesmask)。
 
-调用方在需要实际 Windows CONTEXT 的位置直接读取 `g_context_size`，取得本次真实调用帧的存储并调用 InitializeContext2；HOST 唯一现场使用配对环境拥有的堆存储，按实际目标系统格式初始化；SetXStateFeaturesMask 只选择本次消费者需要的组。容量查询时的 ERROR_INSUFFICIENT_BUFFER 是系统给出大小的正常结果，其余实际系统失败在发现处记录并按原失败边界终止。不存在另一个容量 getter、存储初始化包装或跨 ABI 存储服务；系统 CONTEXT 的大小和字段在这个外部边界解释，内部对象按承载布局，CPU 与地址数值保留真实宽度。当前线程现场安装经 `NtContinue` 由系统恢复，见 [NtContinue 与系统返回](../../windows/unwind.md#ntcontinue-与系统返回)；已暂停目标的采集和安装按[线程 handler](handler/thread.md#线程职责)使用实际目标的原系统线程现场入口。
+调用方在需要实际 Windows CONTEXT 的位置直接读取 `g_context_size`，取得本次真实调用帧的存储并调用 InitializeContext2；HOST 唯一现场使用配对环境拥有的堆存储，按实际目标系统格式初始化；SetXStateFeaturesMask 只选择本次消费者需要的组。容量查询时的 ERROR_INSUFFICIENT_BUFFER 是系统给出大小的正常结果，其余实际系统失败在发现处记录并按原失败边界终止。系统 CONTEXT 的大小和字段在这个外部边界解释，内部对象按承载布局，CPU 与地址数值保留真实宽度。当前线程现场安装经 `NtContinue` 由系统恢复，见 [NtContinue 与系统返回](../../windows/unwind.md#ntcontinue-与系统返回)；已暂停目标的采集和安装按[线程 handler](handler/thread.md#线程职责)使用实际目标的原系统线程现场入口。
 
 ### 现场导出、导入与 HOST 续行捕获
 
@@ -638,7 +638,7 @@ void runtime_veh_rehead(void);
 
 ## 原子指令入口
 
-下列本位数汇编入口由 [atomic](memory/atomic.md#原子值与比较交换声明)消费，执行对应宽度的真实 CAS。它们独立于已经删除的普通读写辅助路径；本轮保留其现有原子操作契约，不由 context 新建访存服务。
+下列本位数汇编入口由 [atomic](memory/atomic.md#原子值与比较交换声明)消费，执行对应宽度的真实 CAS；访问结果及异常语义由 atomic 定义。
 
 ```c
 /* 普通本位数 C ABI：地址、compare、value、observed 属于实际调用帧。

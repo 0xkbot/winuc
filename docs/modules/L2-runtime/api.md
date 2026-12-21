@@ -217,7 +217,7 @@ handler 共用规则见 [handler 规范](handler/handler.md#定位)，原函数�
 
 导出遍历直接填写最终 `api_module_t.exports` 数组和 `names` 名称区。每个名称只复制一次，按原导出表顺序保留完整导出记录。静态定义的 `function` 直接指向匹配的导出函数项，实际 handler 按所属静态定义取得原目标，不从改写后 PC 猜测目标，不新增 thunk。
 
-Windows 通知数据直接使用系统 `LDR_DLL_NOTIFICATION_DATA`；装载与卸载分别借用其 `Loaded` / `Unloaded` 成员。该记录是实际外部回调输入，名称、`DllBase` 和 `SizeOfImage` 按回调 ABI 解释，输入只活到回调返回；内部索引使用承载 ABI 的普通指针和入口地址槽，不另定义通知数据结构。
+Windows 通知数据直接使用系统 `LDR_DLL_NOTIFICATION_DATA`；装载与卸载分别借用其 `Loaded` / `Unloaded` 成员。该记录是实际外部回调输入，名称、`DllBase` 和 `SizeOfImage` 按回调 ABI 解释，输入只活到回调返回；内部索引使用承载 ABI 的普通指针和入口地址槽。
 
 ## 系统装载通知
 
@@ -237,7 +237,7 @@ Windows 通知数据直接使用系统 `LDR_DLL_NOTIFICATION_DATA`；装载与�
 
 ### 系统装卸通知原型
 
-LdrRegisterDllNotification 没有关联的用户态 SDK 头文件，以下按 Microsoft 公布的系统 ABI 补充必要数据布局与回调原型，不恢复项目私有通知包。完整系统声明归 `api.c` 文件私有；通知输入只在真实 Windows 调用帧中借用，进入内部索引时才按承载 ABI 的布局复制必要值。登记标识只由 `api_init` 的本次调用接收，没有后续生命周期消费者。依据见[通知登记](https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrregisterdllnotification)和[通知数据定义](https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrdllnotification)。
+LdrRegisterDllNotification 没有关联的用户态 SDK 头文件，以下按 Microsoft 公布的系统 ABI 补充必要数据布局与回调原型。完整系统声明归 `api.c` 文件私有；通知输入只在真实 Windows 调用帧中借用，进入内部索引时才按承载 ABI 的布局复制必要值。登记标识只由 `api_init` 的本次调用接收，没有后续生命周期消费者。依据见[通知登记](https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrregisterdllnotification)和[通知数据定义](https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrdllnotification)。
 
 ```c
 /* 以下是外部系统 ABI，不是内部共享元数据；Windows填写，回调只借用至返回。 */
@@ -268,7 +268,7 @@ NTSYSAPI NTSTATUS NTAPI LdrRegisterDllNotification(ULONG flags,
     PLDR_DLL_NOTIFICATION_FUNCTION callback, PVOID context, PVOID *cookie);
 ```
 
-本段是系统接口声明，不增加后端导出。`api_init` 在 HOST、无项目锁且非 VEH 时按承载 ABI 调用，callback/context 借用期限为后端进程期；实际登记失败由发现处记录原 NTSTATUS 后按初始化边界终止。回调 reason 直接使用 Windows 的 `LDR_DLL_NOTIFICATION_REASON_LOADED`（1）与 `LDR_DLL_NOTIFICATION_REASON_UNLOADED`（2），分别消费系统 `Loaded` / `Unloaded` 输入；不另定义项目自己的装卸原因枚举。
+本段是系统接口声明，不增加后端导出。`api_init` 在 HOST、无项目锁且非 VEH 时按承载 ABI 调用，callback/context 借用期限为后端进程期；实际登记失败由发现处记录原 NTSTATUS 后按初始化边界终止。回调 reason 直接使用 Windows 的 `LDR_DLL_NOTIFICATION_REASON_LOADED`（1）与 `LDR_DLL_NOTIFICATION_REASON_UNLOADED`（2），分别消费系统 `Loaded` / `Unloaded` 输入。
 
 ## 方法绑定与地址查询
 
@@ -442,7 +442,7 @@ Windows 10+ 使用实际加载的 Windows ntdll；固定 Wine 使用项目补丁
 
 ## 签名图与查询
 
-签名图与查找由 api.c 的 API 关联功能提供；类型图及 sigdb_find 查询接口统一归 `api.h`，不另立 signature.c。Windows SDK 头文件经 Clang 生成日志类型图和 ABI 位置；每个后端只生成并编入承载 ABI 的一套表，PE32 为 x86、原生 x64 为 AMD64。具名签名由静态登记直接引用，其余受监控导出在登记时按名称查询。WoW64 不生成、查询或关联 x64 签名。CMake 调用[签名生成器](#签名生成器)，libclang 由 `UC_WIN_LIBCLANG` 指定；默认路径为 `build/llvm/bin/libclang.dll`，与 `scripts/build.ps1 -LLVMDir` 选择的编译器配套。
+签名图与查找由 api.c 的 API 关联功能提供；类型图及 sigdb_find 查询接口归 `api.h`。Windows SDK 头文件经 Clang 生成日志类型图和 ABI 位置；每个后端只生成并编入承载 ABI 的一套表，PE32 为 x86、原生 x64 为 AMD64。具名签名由静态登记直接引用，其余受监控导出在登记时按名称查询。WoW64 不生成、查询或关联 x64 签名。CMake 调用[签名生成器](#签名生成器)，libclang 由 `UC_WIN_LIBCLANG` 指定；默认路径为 `build/llvm/bin/libclang.dll`，与 `scripts/build.ps1 -LLVMDir` 选择的编译器配套。
 
 生成结果不提交到源码仓库。生成器同时写出同目录的 `sigdb_exports.h`；具体 handler 在 `api.h` 后包含它，以声明本 ABI 的具名签名。具名对象使用 `sigdb_x86_signature_<标识符>` 或 `sigdb_x64_signature_<标识符>`；`API_SIGNATURE(name)` 由本构建位数直接选择符号，因此另一位数的声明不能补足当前 ABI 的登记。名称表保存指向这些只读签名的指针，别名名称仍各自保留其完整键。生成表在进程期内只读；每个参数按声明顺序指向自己的根布局节点，节点描述其内容大小、值类别和可展开内容。指针目标、结构体成员和数组元素通过节点之间的引用组成布局图；结构体成员名用于内容展示。
 
@@ -836,7 +836,7 @@ typedef struct value_place {
 
 ### 参数观察和格式化的内部声明
 
-采集从本构建 ABI 及 GUEST CPU 的 SP 确定参数区，具体调用 ABI 的寄存器和栈位置由目标生成签名给出；这些普通字段操作不另建访问函数。
+采集从本构建 ABI 及 GUEST CPU 的 SP 确定参数区，具体调用 ABI 的寄存器和栈位置由目标生成签名给出。
 
 下列函数在 HOST、无项目锁、非 VEH；入口只按 ABI 取得实参逻辑值，返回格式化使用保存字节及实际返回现场。私有存储取得、日志写入可能同步阻塞，不执行 guest，不为日志改变实际参数传递。字段和指针目标按下文的类型及格式规则展示。普通调用与系统调用共用本页的调用准备、入口采集、待返回栈、返回匹配及统一格式化；入口差异不保留为持久模式字段。
 
@@ -884,7 +884,7 @@ static double x87_to_double(const BYTE *r);
  * 栈片段从 source->stack 锚点读取 guest 内存；size 为内容大小，INDIRECT 时为指针宽度；不修改 CPU。 */
 static void value_fetch(const abi_source_t * source, const api_abi_location_t * location,
                         uint64_t size, uint8_t * frame);
-/* 从 place 的 offset 处读 size 字节到 out；FRAME 与 GUEST 都直接 memcpy，不建立通用读取封装。 */
+/* 从 place 的 offset 处读 size 字节到 out；FRAME 与 GUEST 都直接 memcpy。 */
 static void place_read(value_place_t place, uint64_t offset, void * out, uint64_t size);
 /* 产生同一借用对象内的字段位置，不读取或复制目标内容。 */
 static value_place_t place_offset(value_place_t place, uint64_t offset);
@@ -902,7 +902,7 @@ static void format_record(text_t * o, value_place_t place, const api_value_type_
 /* 从保存的 arguments 中取得第 index 个实参，按既定类型和格式追加到 line。 */
 static void format_argument(text_t * line, const uint8_t * arguments,
     const api_signature_t * signature, unsigned index);
-/* 共同 call_prepare 内部的记录步骤，不是另一套调用准备接口。
+/* 共同 call_prepare 内部的记录步骤。
  * source/function 只借用至返回；复制名称、采集实参及适用的隐藏结果地址，追加同一 state。
  * return_pc 只供日志匹配，自有名称与实参存储归新增记录；不跨调用借用函数项。 */
 static void record_call(call_state_t * state, const api_export_t * function,
@@ -919,7 +919,7 @@ API 日志统一在实际返回时打印 `函数名(参数内容, ...) 返回=<�
 
 API 日志展示调用参数和返回值，参数按既定类型和格式展示。指针目标的展开遵循下表，不引入成功状态、有效长度、异步完成情况或输入对象寿命的解引用判定。不为日志增加参数合法性预查、读权限探测或系统代读。
 
-每行统一添加 `[tid=<真实线程 ID，十进制> t=<计数>]` 前缀。`trace_vlog` 直接调用 `QueryPerformanceCounter` 取得真实 QPC 计数，以十进制写入 `t`。该值不是毫秒，不经过 guest 时间视图，也不受 [time](handler/time.md#时间视图与纯延时) 的时间改写影响。两种 ABI 均在本次普通日志调用帧中按系统真实原型读取 QPC，不增加计数器包装或 HOST 查询。
+每行统一添加 `[tid=<真实线程 ID，十进制> t=<计数>]` 前缀。`trace_vlog` 在本次日志调用帧中按系统真实原型调用 `QueryPerformanceCounter`，取得真实 QPC 计数，以十进制写入 `t`。该值不是毫秒，不经过 guest 时间视图，也不受 [time](handler/time.md#时间视图与纯延时) 的时间改写影响。
 
 `t` 可用于跨线程时间对齐，但不建立全局调用顺序。不同线程的计数相差至多一个 tick 时，不能据此确定严格先后；一个 tick 等于 `1 / QueryPerformanceFrequency` 秒，见 [Microsoft QPC 时间戳说明](https://learn.microsoft.com/en-us/windows/win32/sysinfo/acquiring-high-resolution-time-stamps#guidance-for-acquiring-time-stamps)。正文由调用处按需要打印。格式示例（时间戳对应返回后的写入时刻）：
 

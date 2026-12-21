@@ -120,7 +120,7 @@ static runtime_cache_registration_t * cache_registrations;
 
 ### 实例缓存登记接口
 
-本线程唯一 Uc 创建、CPU attach 完成后由 HOST 创建路径登记全局线程记录的 cache 字段，关闭 Uc 释放 CPU 前摘除；线程回收在本线程当前 HOST/GUEST 帧直接摘除同一节点。注销只处理登记、pending 引用和自有事件，不操作 TB/TLB、不切换上下文。登记有效期覆盖停止与继续，不另设通知线程登记接口。调用时无项目锁、非 VEH；内部叶锁仅保护登记、游标和通知元数据，摘下的事件在锁外释放，不在持锁期运行 Uc。
+本线程唯一 Uc 创建、CPU attach 完成后由 HOST 创建路径登记全局线程记录的 cache 字段，关闭 Uc 释放 CPU 前摘除；线程回收在本线程当前 HOST/GUEST 帧直接摘除同一节点。注销只处理登记、pending 引用和自有事件，不操作 TB/TLB、不切换上下文。登记有效期覆盖停止与继续。调用时无项目锁、非 VEH；内部叶锁仅保护登记、游标和通知元数据，摘下的事件在锁外释放，不在持锁期运行 Uc。
 
 ```mermaid
 flowchart LR
@@ -183,7 +183,7 @@ Windows 提交、R/W、guard 与 region 逻辑 X 在原 UC 的 TLB 填充及实�
 显式 PC 写入的 `skip_sync_pc_on_exit` 仅覆盖这一次退出，内部继续前结束其有效期，后续故障恢复实际现场。复用既有计数器、退出标记和 timer，不新增全局计数、控制模型或 hook 收尾协议。TB 缓冲区耗尽时仍通过原 UC 执行请求的既有退出分支返回 runtime 内部循环，再继续执行，不把它当作公开调用完成。
 
 ```c
-/* hook 调用点直接读取原 uc_struct.tb_flush_count，不另包计数器读取接口。 */
+/* hook 调用点读取 uc_struct.tb_flush_count，判断当前 TB 是否经过整体 flush。 */
 /* flush_count 为 callback 前代次；counted 为本条未完成指令已经过 count hook。 */
 /* 所属 HOST hook 返回边界；uc/jit_return 为当前执行输入，无项目锁，不取得对象；必要时退出旧 JIT 重取指。 */
 void uc_win_hook_return(uc_engine * uc, uintptr_t jit_return,

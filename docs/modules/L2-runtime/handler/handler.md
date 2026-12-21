@@ -24,7 +24,7 @@ CoCreateInstance(Ex)、CoGetClassObject、IWbemLocator::ConnectServer、IClassFa
 
 ## 专项方法登记
 
-WMI 和 DXGI 的方法由 `api_init` 主动创建真实对象取得实际方法地址并登记；具体流程见 [WMI](wbem/wbem.md) 及 [DXGI](dxgi.md#真实方法初始化与登记)。登记与业务处理均属于 runtime，不另建策略层。
+WMI 和 DXGI 的方法由 `api_init` 主动创建真实对象取得实际方法地址并登记；具体流程见 [WMI](wbem/wbem.md) 及 [DXGI](dxgi.md#真实方法初始化与登记)。登记与业务处理均属于 runtime。
 
 ## 功能链路图
 
@@ -55,7 +55,7 @@ flowchart TD
 
 普通 API 入口保持其真实函数原型；系统调用的本地汇编入口采用同一形参类型，按实际指令约定取得值，再在自身 GUEST 帧内通过普通 CALL 调用该 API 的唯一同原型主体。参数位置由这个具体 API 的固定原型决定，不读取日志签名、不经过通用 ABI 调用包；主体内原 Windows 函数、既定模拟、结果干预和错误处理保持相同。
 
-裸指令现场不自带 C 函数的返回槽，因此本地入口只在原 GUEST SP 下方的空闲栈区建立自己所需的标准 ABI 帧，原 SP 处及原参数区的内容不变。入口调用既有 `common_thread_tls` 定位本线程 TLS，汇编按权威 C 布局的编译期 `offsetof` 直接沿 `record->runtime_thread_uc` 取得同一 Uc，在第一次 Windows 调用前读取 `win_exit.syscall` 的原续行及指令类别；原续行立即写入本帧的标准返回槽，不增加读取事实的中转函数或偏移副本。执行侧可清 `kind`，在入口首次消费前保留联合体事实。后续 callback 可覆盖本次退出事实，不影响已经保存在当前真实帧中的返回地址。
+裸指令现场不自带 C 函数的返回槽，因此本地入口只在原 GUEST SP 下方的空闲栈区建立自己所需的标准 ABI 帧，原 SP 处及原参数区的内容不变。入口调用既有 `common_thread_tls` 定位本线程 TLS，汇编按权威 C 布局的编译期 `offsetof` 直接沿 `record->runtime_thread_uc` 取得同一 Uc，在第一次 Windows 调用前读取 `win_exit.syscall` 的原续行及指令类别；原续行立即写入本帧的标准返回槽。执行侧可清 `kind`，在入口首次消费前保留联合体事实。后续 callback 可覆盖本次退出事实，不影响已经保存在当前真实帧中的返回地址。
 
 AMD64 入口从 R10、RDX、R8、R9 及原 SP+0x28 后的实际参数区读取固定参数，为所属普通 CALL 准备 shadow space、对齐及必要栈参数；x86 入口按本次 SYSENTER 的 EDX+8 或 INT 2E 的 EDX 读取固定参数，在所属普通调用帧传给 NTAPI 主体。参数副本只存在于该真实调用帧，不发布执行包、不改写原参数区。
 

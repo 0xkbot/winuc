@@ -2,7 +2,7 @@
 
 > 所属：[handler 共同边界](handler.md)。
 
-本页对应 `src/backend/runtime/handler/dxgi.c`，属于 runtime 内同一个 handler 模块；按源文件说明流程和完整声明，不另拆 API handler。接口、初始化入口和方法索引归 `dxgi.h`，静态模板及字段生成留在 `dxgi.c`。
+本页定义 `src/backend/runtime/handler/dxgi.c` 的方法处理流程和完整声明。接口、初始化入口和方法索引归 `dxgi.h`，静态模板及字段生成留在 `dxgi.c`。
 
 ## 1 用途
 

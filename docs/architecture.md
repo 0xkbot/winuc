@@ -20,7 +20,7 @@ Python 脚本通过同一个 `Uc` 对象装载样本、执行、停止及继续�
 
 ## 功能整体与依赖层级
 
-后端按 common、runtime、loader 三个完整功能整体分层。语义上强关联、共同维护实际现场和执行链的能力归同层；同层可以直接协作。handler 已并入 runtime，层内不再按状态、算法、API 策略或执行步骤划分新的依赖层。
+后端按 common、runtime、loader 三个完整功能整体分层。语义上强关联、共同维护实际现场和执行链的能力归同层；同层可以直接协作，handler 属于 runtime。
 
 | 层级 | 完整职责 | 向上层提供的能力 |
 |---|---|---|
@@ -55,7 +55,7 @@ runtime 内的硬件画像、时间API、CPUID/TSC和共享页使用同一份数
 | INIT/RUN 的 path、RVA、映像初始化与整体关闭 | loader 的实际控制输入与编排；runtime 只执行已经准备好的现场和调用栈，不解释映像类型或反向调用 loader |
 | 映像原路径、进程期模块引用与身份恢复责任 | loader 唯一管理；运行时所需的实际寻址事实由装载交付，后续执行和首次线程接入直接使用已交付数据 |
 
-层级合并不增加接口数量、调用包装或状态副本。现有接口按实际生产者和消费者归属；需要调整输入或可见性时，必须连同完整声明及全部消费者一起设计。handler 的内部完整调用流程保持集中，公共能力不能反向读取 handler 的私有策略状态。
+接口按实际生产者和消费者归属；需要调整输入或可见性时，必须连同完整声明及全部消费者一起设计。handler 的内部完整调用流程保持集中，公共能力不能反向读取 handler 的私有策略状态。
 
 ## 术语
 
@@ -145,7 +145,7 @@ HOST/GUEST 交接恢复本构建位数的目标 PC/SP 及独立环境；32 位�
 
 两种构建分别按本位数的真实函数地址登记 handler 和签名，并处理自身异常。PE32 静态登记保存 x86 入口，PE32+ 静态登记保存 AMD64 入口；API、日志和异常路径与实际调用 ABI 一致。完整范围见[异常处理范围](modules/L2-runtime/exception.md#异常处理范围)。
 
-syscall 是 ABI 不同的特殊函数调用，源码合入 `call.c`；[API 单篇主题](modules/L2-runtime/api.md)连续维护索引登记、服务号定位、编号解析、实际 ABI 差异、统一调用准备、handler 分发、日志及返回观察。源码仍由 `api/` 目录中的 `api.c` 与 `call.c` 分工。普通 API 与 syscall 共用 `call_pending_t`、`call_state_t` 日志记录栈和 `call_return`，不保留独立 syscall 状态、日志队列或重复调用层。两种入口共用 HOST/GUEST 交接、实际 GUEST 调用和 NX 返回主线。必要参数差异只在实际 ABI 调用点处理，调用、返回、callback、异常搜索、分派、展开及 WoW64 工作帧由 Windows/Wine 沿真实流程维护。系统调用实际返回到调用点下一条后仍属于 GUEST；进入受管代码时由既有 VEH 保存现场，经同一上下文切换恢复 HOST，再由同一 Uc 继续仿真。后端不另建固定 gate、专用返回出口或执行返回匹配队列。
+syscall 是 ABI 不同的特殊函数调用；[API 单篇主题](modules/L2-runtime/api.md)连续维护索引登记、服务号定位、编号解析、实际 ABI 差异、统一调用准备、handler 分发、日志及返回观察。实现由 `api/` 目录中的 `api.c` 与 `call.c` 分工。普通 API 与 syscall 共用 `call_pending_t`、`call_state_t` 日志记录栈和 `call_return`，不保留独立 syscall 状态、日志队列或重复调用层。两种入口共用 HOST/GUEST 交接、实际 GUEST 调用和 NX 返回主线。必要参数差异只在实际 ABI 调用点处理，调用、返回、callback、异常搜索、分派、展开及 WoW64 工作帧由 Windows/Wine 沿真实流程维护。系统调用实际返回到调用点下一条后仍属于 GUEST；进入受管代码时由既有 VEH 保存现场，经同一上下文切换恢复 HOST，再由同一 Uc 继续仿真。后端不另建固定 gate、专用返回出口或执行返回匹配队列。
 
 承载 ABI 的名称、原始入口实参和返回边界只保存为本线程 TLS 日志记录，实际返回后打印；日志记录不承担栈恢复、续行选择或调用完成判定，不作为切换业务参数，也不用于改写原参数区。handler 为空或索引未命中时照常交 Windows 执行；签名仅决定参数观察和格式化，不能成为执行许可。
 
@@ -390,7 +390,7 @@ flowchart TD
 
 ## 源码目录
 
-目标源码和文档采用相同的三个功能整体。common、runtime、loader 保持三个完整功能整体。runtime.h 维护执行主线与 Unicorn 集成边界；context、memory、api、hardware、wbem 使用所属目录的模块头交付必要声明，跨文件共享声明可由同一模块头统一交付，不要求按对外或内部接口分拆。runtime_int.h 只集中真实线程记录、唯一后端 TLS 组合布局和跨模块执行协作；单文件状态、类型与算法留在所属 .c。目录和声明迁移不改变 ABI、对象布局、执行时序或资源期限。
+源码按 common、runtime、loader 三个功能整体组织。`runtime.h` 维护执行主线与 Unicorn 集成边界，`runtime_int.h` 维护真实线程记录、唯一后端 TLS 组合布局和跨模块执行协作；各模块头文件及实际消费者见 [runtime 的源码声明归属](modules/L2-runtime/runtime.md#源码声明归属)。
 
 ```text
 src/backend/
@@ -421,9 +421,9 @@ src/backend/
     └── loader_x86.asm / loader_x64.asm  装载、InitOnce、GUEST 线性 RUN 及其实际 ABI 调用点
 ```
 
-handler 合入 runtime 的依赖层级，仍保留 handler 子目录和内部功能组织。runtime/time.c 维护共用时间基准，handler/time.c 完成实际时间 API；runtime/thread.c 维护线程环境和身份，handler/thread.c 完成线程 API，两者按实际职责直接协作，不合并成平铺文件或复制状态。每个实际API仍是完整动态干预单元，普通真实调用、callback和异常展开交Windows处理。
+runtime/time.c 维护共用时间基准，handler/time.c 完成实际时间 API；runtime/thread.c 维护线程环境和身份，handler/thread.c 完成线程 API，两者按实际职责直接协作。每个实际 API 是完整动态干预单元，普通真实调用、callback 和异常展开交 Windows 处理。
 
-文档以 docs/modules/L1-common、L2-runtime、L3-loader 为层级容器。单篇主题直接放在层目录，完整声明、数据交付和结果消费在同篇文档内连续维护；context 集中在 context.md，API 的索引、调用、系统调用及日志集中在 api.md，不保留 API 文档子目录。多篇完整主题放在同名子目录：主文档承担模块概述、子文档索引并维护同名源文件，其余子文档各自维护完整声明与流程（memory 拆为 memory/memory.md 及 region、uc_memory、access、atomic、cache；handler 下的 hardware 与 wbem 按各自完整主题拆分，WMI 的固定类、属性、实例路径与取值集中在 wbem_profile.md）。源码仍按实际实现职责保留 context、api、memory 目录，其中 api/api.c 与 api/call.c 的归属不变；文档合并不改变源码依赖层级。各层同名页提供完整模块的协作链和索引；附属脚本随使用它们的功能说明。Python 接口、操作指南、Windows 依据与已知问题通过[统一入口](README.md#内部设计)定位。
+文档按同样的三个功能整体组织，具体主题、子文档及阅读路径见[统一入口](README.md#内部设计)。源码目录承载实现分工，文档主题连续说明完整职责和协作；例如 `api/api.c` 与 `api/call.c` 的索引、调用、系统调用及日志共同归 [API 主题](modules/L2-runtime/api.md)，WMI 的固定类、属性、实例路径与取值归 [wbem_profile](modules/L2-runtime/handler/wbem/wbem_profile.md)。
 
 ## 协作与规范
 

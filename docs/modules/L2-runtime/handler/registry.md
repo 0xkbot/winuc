@@ -68,7 +68,7 @@ HANDLER_INSTRUCTION_ENTRY(registry_nt_query_value_key_instruction,
 
 ### 注册表输出的内部声明
 
-路径查询直接调用本次外部 ABI 的私有 NtQueryKey，不保留同参 key_query_name 包装。下列私有函数按原请求类型、名称和容量形成本次画像输出。key 和 guest 输出均由样本持有，临时目录值按本模块所有权处理，原系统错误和 A/W 编码边界保持本模块契约。
+路径查询使用本次外部 ABI 的私有 NtQueryKey。下列私有函数按原请求类型、名称和容量形成本次画像输出。key 和 guest 输出均由样本持有，临时目录值按本模块所有权处理，原系统错误和 A/W 编码边界保持本模块契约。
 
 ```c
 /* runtime/handler/registry.c 的文件私有声明。 */
@@ -133,7 +133,7 @@ KEY_NAME_INFORMATION.Name 与 UNICODE_STRING.Length 的计数语义见 [KEY_NAME
 
 注册表本身不保存跨调用状态：路径定位的临时存储由本次调用释放，不缓存 HKEY 身份、键句柄寿命或长期值缓存。只读目录由 hardware 持有，目录与值生成的静态借用只在本次调用中消费。
 
-原生入口的 key 和 guest 输出均由样本持有，handler 只借用原查询参数至真实 GUEST 返回，不取得 key 或输出缓冲的所有权；hardware_value_t 在每个原生帧零初始化，计数字符串在本帧补终止 NUL，返回或 Windows 展开时结束存储寿命。参数、输出和返回 NTSTATUS 沿本模块原生查询契约；syscall 的必要参数适配在实际 ABI 调用点完成，所属 ABI 代码地址由所属静态 handler 定义项给出，不另设发布地址的函数声明。调用时不持有项目锁，也不在 VEH 中执行。原生 x64 后端的输出与干预日志只在当前 AMD64 帧内形成，没有 C32 包或辅助往返。
+原生入口的 key 和 guest 输出均由样本持有，handler 只借用原查询参数至真实 GUEST 返回，不取得 key 或输出缓冲的所有权；hardware_value_t 在每个原生帧零初始化，计数字符串在本帧补终止 NUL，返回或 Windows 展开时结束存储寿命。参数、输出和返回 NTSTATUS 沿本模块原生查询契约；syscall 的必要参数适配在实际 ABI 调用点完成，所属 ABI 代码地址由所属静态 handler 定义项给出。调用时不持有项目锁，也不在 VEH 中执行。原生 x64 后端的输出与干预日志只在当前 AMD64 帧内形成。
 
 ## 5 失败边界
 

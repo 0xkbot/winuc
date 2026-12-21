@@ -112,7 +112,7 @@ flowchart TD
 
 ### 卷的原生 x64 后端入口
 
-原生 x64 后端的 NtQueryVolumeInformationFile 在原 AMD64 帧生成同一只读画像、写原生 IO_STATUS_BLOCK，表外类调用准确原型的 Windows 入口。真实 GUEST 帧借用所属 ABI 的句柄、输出与 IOSB，syscall 的必要参数适配在实际 ABI 调用点完成；结果及长度按本模块真实卷查询契约。所属 ABI 代码地址由所属静态 handler 定义项给出，不另设发布地址的函数声明。
+原生 x64 后端的 NtQueryVolumeInformationFile 在原 AMD64 帧生成同一只读画像、写原生 IO_STATUS_BLOCK，表外类调用准确原型的 Windows 入口。真实 GUEST 帧借用所属 ABI 的句柄、输出与 IOSB，syscall 的必要参数适配在实际 ABI 调用点完成；结果及长度按本模块真实卷查询契约。所属 ABI 代码地址由所属静态 handler 定义项给出。
 
 ## 4 状态、所有权与期限
 

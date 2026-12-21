@@ -8,7 +8,7 @@
 
 从 `unicorn` 导入 `Uc`、`UcError` 和 `UC_*`，从 `unicorn.x86_const` 导入寄存器标识。Windows Python（包括通过 Wine 启动的 Windows Python）构造 `UC_ARCH_X86` 实例时自动启用 Windows 接管，x86 与 x64 均使用同一个 `Uc` 类。其它宿主及架构使用原 Unicorn 实现。
 
-Windows 接管下，每个真实线程只有一个存活的 Uc；在所属线程构造、执行、继续和关闭，真实 Windows callback 复用该线程的 Uc。停止或执行返回保留线程 TLS 中的 Uc 引用，不把对象迁移到另一线程。Python 不另存 CPU 或页面状态，不实现 Windows handler。Windows wheel 包含对应位数的 DLL；非 Windows 使用该平台原始 UC 库。
+Windows 接管下，每个真实线程只有一个存活的 Uc；在所属线程构造、执行、继续和关闭，真实 Windows callback 复用该线程的 Uc。停止或执行返回保留线程 TLS 中的 Uc 引用，不把对象迁移到另一线程。Windows wheel 包含对应位数的 DLL；非 Windows 使用该平台原始 UC 库。
 
 ## 接口范围
 
@@ -170,7 +170,7 @@ uc.emu_start(uc.reg_read(UC_X86_REG_RIP), until_va)
 
 Windows 接管实例不支持在 Unicorn 用户 hook 回调中直接或间接再次调用 `emu_start`，也不支持在 hook 内通过 `run` 启动另一轮执行；同一真实线程上同步启动其它 Uc 也属于此限制。hook 可以按既定接口观察或修改状态、请求 `emu_stop`，但必须等 hook 返回且本次执行调用结束后，才能再次启动执行。
 
-`emu_stop` 只是停止请求，不使尚未返回的 hook 成为可重入执行入口。这是调用方使用前提，不增加重入预检、专用拒绝码、嵌套执行状态或恢复协议。Windows API 的真实 callback 仍由同一执行循环处理，保持其正常调用和返回。
+`emu_stop` 只是停止请求，不使尚未返回的 hook 成为可重入执行入口。Windows API 的真实 callback 仍由同一执行循环处理，保持其正常调用和返回。
 
 `uc.hook_add(htype, callback, user_data=None, begin=1, end=0, aux1=0, aux2=0)` 返回 hook 句柄，使用 `uc.hook_del(handle)` 删除。`htype` 使用 `UC_HOOK_*` 常量；默认范围覆盖全部地址，指定范围时包含 `begin` 和 `end`。`aux1` / `aux2` 用于特定 hook 类型的附加选择，例如指令标识。
 

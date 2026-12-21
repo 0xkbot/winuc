@@ -1,6 +1,6 @@
 # WMI 查询与对象
 
-本页定义 `src/backend/runtime/handler/wbem/` 内的 WMI 服务、查询计划、枚举、结果对象与 MOF 文本；它们属于 runtime 内同一个 handler 模块，按完整主题集中维护，不另拆 API handler。方法登记入口和槽数量归 `wbem.h`，模块内部类型及协作接口归 `wbem_int.h`，文件私有声明归各自 `.c`。
+本页定义 `src/backend/runtime/handler/wbem/` 内的 WMI 服务、查询计划、枚举、结果对象与 MOF 文本；它们属于 runtime 内的 WMI handler 模块，按完整主题集中维护。方法登记入口和槽数量归 `wbem.h`，模块内部类型及协作接口归 `wbem_int.h`，文件私有声明归各自 `.c`。
 
 > 所属：[handler 共同边界](../handler.md)。
 
@@ -172,7 +172,7 @@ void wbem_init(void);
 
 wbem_init 调用 CoInitializeEx 建立本次 COM 使用，已有不同 apartment 模式时沿当前已初始化 COM 执行；只有本次成功的初始化计数才以 CoUninitialize 配对。通过 CoCreateInstance 创建 IWbemLocator，再以 ROOT\CIMV2 调用 ConnectServer 取得 IWbemServices，读取既定服务方法槽；不执行硬件查询、不调用 CoInitializeSecurity 或改写样本 COM 安全设置。
 
-名称和静态属性名直接使用 _wcsicmp 比较，固定十进制输出直接使用本调用 ABI 的标准格式化函数，BSTR 由实际输出点调用 SysAllocString/Len 取得。普通读取按[数据访问与执行上下文](../../../../architecture.md#数据访问与执行上下文)使用本处原生指针与 memcpy，不增加字符比较、数字格式化或 BSTR 分配的转发接口。Services、Locator 和 BSTR 由本帧取得并在正常返回或实际异常展开的 finally 中释放。依据见 [CoInitializeEx](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex)及 [WMI 命名空间连接](https://learn.microsoft.com/en-us/windows/wmisdk/creating-a-connection-to-a-wmi-namespace)。
+名称和静态属性名忽略大小写比较，BSTR 由输出点调用 SysAllocString/Len 取得。普通读取按[数据访问与执行上下文](../../../../architecture.md#数据访问与执行上下文)使用本处原生指针与 memcpy。Services、Locator 和 BSTR 由本帧取得并在正常返回或实际异常展开的 finally 中释放。依据见 [CoInitializeEx](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex)及 [WMI 命名空间连接](https://learn.microsoft.com/en-us/windows/wmisdk/creating-a-connection-to-a-wmi-namespace)。
 
 ### WMI 函数控制流交接图
 
@@ -246,7 +246,7 @@ flowchart TD
 
 本地对象的接口范围与 Clone 行为见[枚举所有权](wbem_enum.md#枚举所有权)及[画像实例对象](wbem_view.md#画像实例对象)。
 
-query 在发布前完成类、条件和投影的构造；处理器类的计划还在此时捕获 ProcessorId；发布后只读。GetObject 的路径选择和对象种类归[固定对象路径](#固定对象路径)，不经原生对象属性识别。表外类及未知查询语言直接交原服务；本地画像类中未定义的属性按本地 schema 缺席处理，不为补字段向 provider 查询。固定结果的系统属性、实例键及文本共用各类定义，不另建手写文本来源。
+query 在发布前完成类、条件和投影的构造；处理器类的计划还在此时捕获 ProcessorId；发布后只读。GetObject 的路径选择和对象种类归[固定对象路径](#固定对象路径)，不经原生对象属性识别。表外类及未知查询语言直接交原服务；本地画像类中未定义的属性按本地 schema 缺席处理，不为补字段向 provider 查询。固定结果的系统属性、实例键及文本共用各类定义。
 
 ### 固定对象路径
 

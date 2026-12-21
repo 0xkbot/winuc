@@ -1,16 +1,16 @@
 # 内存 API 与写入归档
 
-本页对应 `src/backend/runtime/handler/memory_hook.c`，属于 runtime 内同一个 handler 模块；按源文件说明流程和完整声明，不另拆 API handler。内存协作接口归 `memory/memory.h`，API 登记接口归 `api/api.h`，同原型入口和本帧辅助类型由本文件私有持有；所属共同边界见 [handler 共同边界](../runtime.md)。
+本页定义 `src/backend/runtime/handler/memory_hook.c` 的内存 API 干预、流程和完整声明。内存协作接口归 `memory/memory.h`，API 登记接口归 `api/api.h`，同原型入口和本帧辅助类型由本文件私有持有；所属共同边界见 [handler 共同边界](handler.md)。
 
 ## 用途与登记接口
 
 内存 handler 在样本经 Windows 调用内存 API 时，于 GUEST 的真实调用帧中按真实原型执行原目标，消费实际结果后向 memory/region 提交登记与权限，并由完成点发布缓存失效；它不持有第二套内存状态。region 表和脚本 reservation 均由 runtime 唯一维护，handler 使用统一内部布局在当前 GUEST 调用中直接更新它们，资源归属不要求访问者进入 HOST 或切换 ABI；不复制表、锁、归属记录或 Uc。外部系统调用在实际原型与布局边界处理，不为访问内部状态建立跨位数调用。loader 构造和公开 UC 接口仍在各自调用方的上下文中执行。
 
-登记与入口：`memory_hook.c` 直接持有本页完整同原型入口和所属 DLL 的静态 handler 表，在原线程、GUEST 环境和样本栈中完成原 Windows 调用、NX 干预、结果消费与日志；期间不持项目锁，也不在 VEH 中运行。原函数从所属静态 handler 定义项的 `function->target` 按真实原型取得，不经另一层同名 API 策略转发。本文件以 `API_EXPORT` 宏按所属 DLL 静态登记实际 ABI 对应的 handler 与生成签名（见[实际同原型 API 入口](#实际同原型-api-入口)）；DLL 装载由 `api_register_module` 遍历原生模块并建立导出函数项，按 DLL 名和导出函数名匹配静态表并回填定义项的 `function` 指针，卸载时清除。共享布局在两种 ABI 下相同；导出函数项不保存 `binding_address` / `target_address` 转发描述，原请求、旧保护和结果只在真实调用栈有效，不建立 prepare / committed 回传或通用收尾协议。
+登记与入口：`memory_hook.c` 持有本页完整同原型入口和所属 DLL 的静态 handler 表，在原线程、GUEST 环境和样本栈中完成原 Windows 调用、NX 干预、结果消费与日志；期间不持项目锁，也不在 VEH 中运行。原函数从所属静态 handler 定义项的 `function->target` 按真实原型取得。本文件以 `API_EXPORT` 宏按所属 DLL 静态登记实际 ABI 对应的 handler 与生成签名（见[实际同原型 API 入口](#实际同原型-api-入口)）；DLL 装载由 `api_register_module` 遍历原生模块并建立导出函数项，按 DLL 名和导出函数名匹配静态表并回填定义项的 `function` 指针，卸载时清除。两种构建使用同一套布局声明，各按承载 ABI 编译；原请求、旧保护和结果只在真实调用栈有效，正常返回与异常展开由 Windows 维护。
 
 具体导出与 handler 的对应关系见[导出名称记录](#导出名称记录)。导出入口为跳转桩时，仍以该入口地址绑定。Zw* 与 Nt* 为 ntdll 同址别名，经 [api_match](../api.md#注册与填表) 命中同一导出函数项；[syscall 监控](../api.md#同原型-hook-完成一次调用)按实际服务号查询，必要参数适配归实际 ABI 调用点，并进入同一 handler；不以函数地址匹配服务号。
 
-memory_hook.c 只按承载 ABI 编译业务策略：WoW64 为 x86，原生 x64 后端为 AMD64。受监控入口按实际原型解释参数、输出和 SIZE_T，内部地址与范围保持 gaddr_t / uint64_t。syscall 在实际 ABI 调用点消费原参数并进入同一 handler，不另设策略层或返回协议。同一受监控 API 的分配、NX、输出、日志及归档仍由一个完整 handler 完成。
+memory_hook.c 只按承载 ABI 编译业务策略：WoW64 为 x86，原生 x64 后端为 AMD64。受监控入口按实际原型解释参数、输出和 SIZE_T，内部地址与范围保持 gaddr_t / uint64_t。syscall 在实际 ABI 调用点消费原参数并进入同一 handler。同一受监控 API 的分配、NX、输出、日志及归档由一个完整 handler 完成。
 
 ### 内存职责
 
@@ -234,7 +234,7 @@ flowchart TD
 
 ## 内存 API 处理
 
-本次 HOOK 使用真实形参与局部值保存所需的原请求、原 X 和返回值；下文按操作定义完整的提交时序。分配、Protect、释放和映射的同原型 handler 在原 Windows 调用返回后直接消费本次结果，不经过 win32/NT 两套 done 函数。Windows 结果槽按实际外部 ABI 的宽度用本处原生指针和 memcpy 读取，再扩展为统一内部地址及长度；页面对齐直接使用系统页大小计算。当前进程身份在实际调用点直接使用私有 `NtCompareObjects`，不增加身份判断包装。只读查询先形成同一 `MEMORY_BASIC_INFORMATION64` 内部视图，修正影子 X 后在实际输出边界转换为调用方布局。
+本次 HOOK 使用真实形参与局部值保存所需的原请求、原 X 和返回值；下文按操作定义完整的提交时序。分配、Protect、释放和映射的同原型 handler 在原 Windows 调用返回后消费本次结果。Windows 结果槽按实际外部 ABI 的宽度用本处原生指针和 memcpy 读取，再扩展为统一内部地址及长度；页面对齐使用系统页大小计算。当前进程身份通过本次调用 ABI 的私有 `NtCompareObjects` 判断。只读查询先形成同一 `MEMORY_BASIC_INFORMATION64` 内部视图，修正影子 X 后在实际输出边界转换为调用方布局。
 
 ```mermaid
 flowchart LR
@@ -291,7 +291,7 @@ flowchart LR
 
 内部查询失败（而非 `MEM_FREE`）属于后端缺陷，沿来源修复，不转换为“范围为空”或默认值。原生 x64 后端的 `NtFreeVirtualMemory` 同样消费成功后的系统回写范围，不在调用前查询整个 reservation。原 NT 调用在真实 AMD64 帧中返回 STATUS_SUCCESS 后，共源策略在本帧按 AMD64 指针和 SIZE_T 宽度读取两个输出槽，再按该模块的权威布局直接更新同一份元数据；不传递原参数槽，也不按承载位数收窄实际 guest 范围。
 
-真实 release 后在当前 GUEST 帧调用 `memory_release(base, size)`，完成脚本归属撤销、region 移除及缓存事件发布；完整释放收尾只调用 [memory.md 声明的 memory_release](../memory/memory.md#脚本分配归属)，不另设脚本归属撤销包装。NT 槽由当前 handler 在原调用成功后以本处原生指针和 memcpy 按外部槽宽度读取，不跨接口传递参数槽。
+真实 release 后在当前 GUEST 帧调用 [memory_release(base, size)](../memory/memory.md#脚本分配归属)，完成脚本归属撤销、region 移除及缓存事件发布。NT 槽由当前 handler 在原调用成功后以本处原生指针和 memcpy 按外部槽宽度读取，读取结果供本帧的释放收尾使用。
 
 成功 release 将实际回写范围交给脚本归属清理与 region；decommit 仅按实际范围发布缓存失效，不改变 region 表。原调用失败或异常时不读取输出、不提交元数据，原结果或异常沿 Windows 调用帧处理，不回滚或补造完成范围。两个 in/out 参数返回实际释放基址和大小的系统语义见 [NtFreeVirtualMemory](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntfreevirtualmemory)。
 
@@ -313,7 +313,7 @@ Win32 原调用返回非 NULL，或 Nt 原调用满足 `NT_SUCCESS`（含 `STATU
 
 ### 改权
 
-调用前，HOOK 用 `region_lookup` 读取首页状态。如果首页在 region 内且 `host_x` 为 false，HOOK 会在本次调用栈上保存该块的 `current_x`，用于在成功后修正旧保护输出。原调用前只保留“需要修正旧保护”和原 `current_x` 两个局部标量，不建立准备对象或跨调用收尾协议；输入事实仍来自唯一 region，局部值在本次原调用正常返回或展开后失效。
+调用前，HOOK 用 `region_lookup` 读取首页状态。如果首页在 region 内且 `host_x` 为 false，HOOK 会在本次调用栈上保存该块的 `current_x`，用于在成功后修正旧保护输出。原调用前只保留“需要修正旧保护”和原 `current_x` 两个局部标量；输入事实来自唯一 region，局部值在本次原调用正常返回或展开后失效。
 
 原 Windows 调用成功后，`memory_commit_protection` 先对完整实际生效范围调用一次 `region_protect`，更新既有块的当前 X、保留 `allocation_x` 和 `host_x`，再遍历处理各块撤 X 与缺口登记，最后对完整实际生效范围发布一次缓存失效。Win32 入口根据原请求对齐范围；NT 入口读取系统回写的基址和长度。
 

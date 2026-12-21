@@ -103,7 +103,7 @@ unicorn-2.1.4+winuc.2-py3-none-win32.whl
 
 ### 工具路径与脚本编码
 
-构建脚本通过 `-LLVMDir` 指定 LLVM 安装目录，默认使用 `build\llvm`；通过 `-VCVars` 指定 MSVC 环境脚本，默认使用 `C:\BuildTools\VC\Auxiliary\Build\vcvarsall.bat`。这两个参数应按构建机的实际路径设置。如果已经下载过 Unicorn 源码，应自行管理该目录的更新，不再重复运行获取命令。编译选项见[编译模式与关键选项](#编译模式与关键选项)。
+构建脚本通过 `-LLVMDir` 指定 LLVM 安装目录，默认使用 `build\llvm`；通过 `-VCVars` 指定 MSVC 环境脚本，默认使用 `C:\BuildTools\VC\Auxiliary\Build\vcvarsall.bat`。这两个参数应按构建机的实际路径设置。编译选项见[编译模式与关键选项](#编译模式与关键选项)。
 
 PowerShell 脚本保存为带 BOM 的 UTF-8，使 Windows PowerShell 5.1 按 UTF-8 解析其中的中文；无 BOM 时该引擎使用系统 ANSI 代码页，见 [Microsoft 编码说明](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_character_encoding#the-byte-order-mark)。
 
@@ -111,7 +111,7 @@ PowerShell 脚本保存为带 BOM 的 UTF-8，使 Windows PowerShell 5.1 按 UTF
 
 仅构建 L1 common 时，在同一 clang-cl / MSVC 环境中使用 `cmake -S . -B build/common-x64 -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=RelWithDebInfo -DUC_WIN_COMMON_ONLY=ON`，然后执行 `cmake --build build/common-x64`。x86 使用对应 MSVC 环境并追加 `-DCMAKE_C_FLAGS=-m32`。此入口生成 `ucwin_backend` 的 core、pe、trace 对象，不编排 Unicorn、runtime、loader、签名或汇编；完整后端仍使用下述构建入口。
 
-本轮独立构建 runtime 的对象时，可在相同工具链配置中设置 `-DUC_WIN_RUNTIME_ONLY=ON`；该入口编译 common、已有 api/context 及 execute、thread、exception、time、memory，不编排尚未实施的 loader 和 handler，不生成可运行的完整 DLL。线程身份比较链接 `kernelbase`（[CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles)）。
+独立构建 runtime 对象时，可在相同工具链配置中设置 `-DUC_WIN_RUNTIME_ONLY=ON`；该入口编译 common、api/context 及 execute、thread、exception、time、memory，产物为对象文件。完整 DLL 由 `scripts/build.ps1` 构建，并链接线程身份比较所需的 `kernelbase`（[CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles)）。
 
 `scripts/build.ps1` 使用 Ninja 单配置生成器，固定设置 `CMAKE_BUILD_TYPE=RelWithDebInfo`，生成带调试信息的优化构建。构建和 wheel 打包共用此配置；脚本没有单独选择 Debug / Release 的参数。配置含义见 [CMake 构建类型](https://cmake.org/cmake/help/latest/variable/CMAKE_BUILD_TYPE.html)。
 
@@ -155,7 +155,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/make-x86-host.ps1 `
 
 ### 部署文件与 Windows 启动
 
-将 wheel、完整 Windows Python 和分析脚本放到独立部署目录。分别向各自位数的 Python 安装 wheel；绑定和 DLL 由 pip 一起安装，不再单独放置。
+将 wheel、完整 Windows Python 和分析脚本放到独立部署目录。分别向各自位数的 Python 安装 wheel；绑定和 DLL 由 pip 一起安装。
 
 ```text
 runtime/

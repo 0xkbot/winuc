@@ -113,9 +113,9 @@ flowchart TD
 | 模块地址与服务号索引 | api_init 只为承载 ABI 按两类静态登记建立普通地址与服务号索引；WoW64 不登记 AMD64 模块、handler 或签名。之后按承载 ABI 主动获取 WMI / DXGI COM 方法；loader 只组合初始化，不维护编号副本或版本选择 |
 | 实例构造 | InitOnce 完成后，当前构造准备既有线程资源，再装载目标；构造不执行样本入口、初始 TLS callback 或 DllMain |
 
-loader 作为最高组合点调用 runtime 各功能的初始化；handler 是 runtime 内的完整动态 API 干预，不另立依赖层。普通及 syscall 定义按名称静态登记，复用原有结构和同 ABI 签名；实际服务号索引随 api_init 的承载 ABI ntdll 登记建立，不增加独立初始化回调或 ready 状态。WMI / DXGI 的 COM 方法由 api_init 主动获取；loader 不定位另一位数的系统模块，也不建立公共模块选择 getter。
+loader 作为最高组合点调用 runtime 各功能的初始化；handler 属于 runtime。普通及 syscall 定义按名称静态登记，复用同一结构和同 ABI 签名；实际服务号索引随 api_init 的承载 ABI ntdll 登记建立。WMI / DXGI 的 COM 方法由 api_init 主动获取；模块登记限于承载 ABI。
 
-这些动作由实际调用顺序表达，不增加 ready 标志、策略存在标记、初始化回调协议或第二份状态。进程期资源在进程结束时由 Windows 回收；实例和线程资源仍由原取得方按各自期限释放。初始化失败沿 diagnostic 的通道可用边界处理，SetProcessDEPPolicy 的返回值继续按既定契约不作判定。
+初始化依赖由上述调用顺序和系统 InitOnce 的完成边界保证。进程期资源在进程结束时由 Windows 回收；实例和线程资源仍由原取得方按各自期限释放。初始化失败沿 diagnostic 的通道可用边界处理，SetProcessDEPPolicy 的返回值继续按既定契约不作判定。
 
 ## RUN 线性启动与 DLL CONTEXT
 
@@ -125,7 +125,7 @@ loader 作为最高组合点调用 runtime 各功能的初始化；handler 是 r
 
 `loader_run` 解释映像和公开 RUN 参数，在同一个真实 GUEST 启动调用帧中顺序执行初始化及目标。调用帧持有启动 CONTEXT、实际参数与返回关系；runtime 只执行准备好的现场，不按 HOST 阶段反复启动 TLS、DllMain 或目标。停止时该 GUEST 帧保留，后续 emu_start 从当前 CPU 和栈继续，不重新解释已经执行的初始化。
 
-布置执行现场前，`loader_run` 通过原寄存器读取入口触发 Unicorn 的延迟 CPU 初始化，实际失败沿原 `uc_err` 返回；读取的 PC 不用于选择目标。这次访问承担 CPU 建立，不能因 PC 未被后续消费而直接删除。
+布置执行现场前，`loader_run` 通过原寄存器读取入口触发 Unicorn 的延迟 CPU 初始化，实际失败沿原 `uc_err` 返回；读取的 PC 不用于选择目标。
 
 ```c
 /* 当前线程 HOST 调用，不持项目锁，不在 VEH 中；可等待 Windows 调用及 callback。
@@ -213,7 +213,7 @@ loader 在 RUN 自动准备 CONTEXT 的 DLL 入口成功返回、消费真实 BO
 
 ## 主 EXE TLS 寻址发布
 
-主 EXE 装载及 TLS 载体登记成功后，loader 将实际 AddressOfIndex VA 写入 runtime 唯一的 `runtime_main_tls_index_address`。它只发布后续真实线程一次建立固定样本表所需的地址，不发布系统表容量或原根快照；具体声明及期限归 [runtime 线程视图](../L2-runtime/thread.md#静态-tls-寻址视图)。DLL、raw 或无静态 TLS 的构造不覆盖存活主 EXE 的该事实，Uc 关闭不清除它；loader 不另存索引地址副本或提供查询 getter。
+主 EXE 装载及 TLS 载体登记成功后，loader 将实际 AddressOfIndex VA 写入 runtime 唯一的 `runtime_main_tls_index_address`。它只发布后续真实线程一次建立固定样本表所需的地址，不发布系统表容量或原根快照；具体声明及期限归 [runtime 线程视图](../L2-runtime/thread.md#静态-tls-寻址视图)。DLL、raw 或无静态 TLS 的构造不覆盖存活主 EXE 的该事实，Uc 关闭不清除它。
 
 ## 整体关闭
 
@@ -273,7 +273,7 @@ static bool loader_dll_start(uc_engine * uc, uintptr_t entry, bool requested);
 
 `loader_run` 在进入执行核心前将 `win_run` 置 true，并在已有的 `__finally` 中清除，同时恢复 `use_exits`；它只表示当前公开控制的来源，不表示 GUEST 启动帧是否仍在途。`uc_win_run_target` 仅在该控制期间更新本次 `exits` 槽；后续 `emu_start` 中即使旧启动帧才到达目标或返回目标，也不改变该次执行限制。计时线程的存活直接使用原 Windows `qemu_thread_data`：本项目只有原 UC 计时器创建 QemuThread，创建时写入，join 时清除，不另存 started 标志。目标实际返回时暂置 `emulation_done`，停止并 join 已启动的计时线程，再清除此位继续自动入口或启动收尾；公开返回则在设置 `emulation_done` 后 join 尚存的计时线程，包含在目标调用前才启动、未由 `uc_emu_start_internal` 的 timeout 参数表达的 RUN 计时器。
 
-`runtime_image_module` 与 `runtime_image_path` 是 runtime 与 loader 共享的唯一映像事实：由 loader 在 PE 成功装载后唯一写入，process 策略与 loader 的后续调用直接借用同一存储，不复制镜像，也不提供查询 getter。
+`runtime_image_module` 与 `runtime_image_path` 是 runtime 与 loader 共享的唯一映像事实：由 loader 在 PE 成功装载后唯一写入，process 策略与 loader 的后续调用直接借用同一存储。
 
 ```c
 /* loader 在 PE 成功装载后唯一写入；handler 与 loader 直接借用同一份事实，

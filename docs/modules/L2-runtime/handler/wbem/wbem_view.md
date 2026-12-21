@@ -165,7 +165,6 @@ typedef struct text_buffer {
  * append 可以扩容并释放旧 data。string_value 和 property_value 仅借用输入，
  * 实际资源失败在发现处记录原操作及错误并终止。
  * 内部存储与 BSTR 实际分配失败走已建立的 common 通道，不生成截断 MOF。 */
-/* 固定语法片段直接以 wcslen 取得长度并调用 append，不另建字面量转发函数。 */
 static void append(text_buffer_t * out, const wchar_t * text, uint64_t length);
 static void string_value(text_buffer_t * out, BSTR value);
 static void property_value(text_buffer_t * out, const wbem_text_property_t * property, bool quoted_number);

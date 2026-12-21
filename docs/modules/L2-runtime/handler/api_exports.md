@@ -98,7 +98,7 @@ static api_export_define_t ntdll_syscalls[] = {
 API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);
 ```
 
-`NtSuspendThread` 的普通入口和服务号入口均由同一个线程 handler 承担干预；系统调用的必要参数适配归[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)，不保留旧 gate 包装、执行返回队列及共享返回出口。`NtReadFile` 示例只登记签名，原系统调用交 Windows 执行，统一 call 记录在实际返回时由 `call_return` 打印参数与结果。hook 或 signature 非空只表达本模式的监控覆盖，普通导出的自动签名关联不扩大 syscall 覆盖。无 handler 时执行原调用；签名为空只影响参数格式化，不取消已有 handler 的既定干预；索引未命中也不阻止执行。未覆盖服务保持原服务号、寄存器、SP 及参数区交 Windows，不建立监控日志，不以缺少原型或签名拒绝执行。
+`NtSuspendThread` 的普通入口和服务号入口均由同一个线程 handler 承担干预；系统调用的必要参数适配归[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。`NtReadFile` 示例只登记签名，原系统调用交 Windows 执行，统一 call 记录在实际返回时由 `call_return` 打印参数与结果。hook 或 signature 非空只表达本模式的监控覆盖，普通导出的自动签名关联不扩大 syscall 覆盖。无 handler 时执行原调用；签名为空只影响参数格式化，不取消已有 handler 的既定干预；索引未命中也不阻止执行。未覆盖服务保持原服务号、寄存器、SP 及参数区交 Windows，不建立监控日志，不以缺少原型或签名拒绝执行。
 
 每个构建只生成承载 ABI 的普通及 syscall 业务登记：PE32 为 x86，原生 x64 为 AMD64。每种构建只执行自己的位数，完整现场交接归 context。一个受监控 API 的全部干预仍由其唯一 handler 完成，普通调用与 syscall 共用调用准备及 `call_state_t` / `call_pending_t` 日志状态。
 

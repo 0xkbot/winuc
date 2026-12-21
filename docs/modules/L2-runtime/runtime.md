@@ -2,7 +2,7 @@
 
 ## 定位
 
-runtime 将执行、线程环境、上下文切换、异常、真实内存、region、缓存、API 索引、调用记录及完整 API handler 组织为同一 Uc 的执行链。它依赖 common，向 loader 提供执行与状态访问能力；动态注册的 handler 属于本层，同一 API 的全部干预仍保持一个完整处理过程。`runtime.h` 保留执行主线与 Unicorn 集成声明；context、memory、api、hardware、wbem 的协作接口归所属目录的模块头，内部共享布局归所属 `_int.h`。`runtime_int.h` 维护真实线程记录、唯一后端 TLS 的组合布局及必要的跨模块执行声明；文件私有类型和状态留在所属 `.c`。完整类型和接口仍在各自行为文档中连续定义。
+runtime 将执行、线程环境、上下文切换、异常、真实内存、region、缓存、API 索引、调用记录及完整 API handler 组织为同一 Uc 的执行链。它依赖 common，向 loader 提供执行与状态访问能力；动态注册的 handler 属于本层，同一 API 的全部干预保持一个完整处理过程。各模块按实际协作范围交付声明，具体归属见下表；完整类型和接口在各自行为文档中连续定义。
 
 执行主线为装载 → 执行 → 访存 → 原生交接 → 回调 → 异常 → 停止继续 → 关闭：loader 完成装载并准备执行输入；execute 运行当前 Uc；memory、region、cache 承担访存与范围发布；api 按地址或服务号定位目标，call 统一维护实际调用 ABI、handler 准备和调用日志；context 执行唯一的 HOST/GUEST 线程上下文切换；exception 投递故障并通知系统未处理异常；停止后保留现场供继续，关闭由 `runtime_close` 与 loader 承担。主线上的切换只有一个入口 `context_transfer`，HOST 与 GUEST 各自持有独立栈和线程环境（[线程上下文基础](../../architecture.md#线程上下文基础)）。
 
@@ -14,7 +14,7 @@ runtime 将执行、线程环境、上下文切换、异常、真实内存、reg
 
 | 源码声明位置 | 所属功能与消费者 |
 |---|---|
-| `runtime.h` / `runtime_int.h` | [execute](execute.md) 的执行与 Unicorn 集成边界；[thread](thread.md) 的线程记录、唯一 TLS 组合及跨模块执行协作 |
+| `runtime.h` / `runtime_int.h` | `runtime.h` 交付 [execute](execute.md) 的执行与 Unicorn 集成声明；`runtime_int.h` 交付 [thread](thread.md) 的真实线程记录、唯一 TLS 组合布局及跨模块执行协作声明 |
 | `context/context.h` | [context](context.md) 的 CPU 格式、环境、切换与原生调用点声明 |
 | `memory/memory.h` | [memory](memory/memory.md) 的内存与 region 接口；[cache](memory/cache.md) 的登记布局及 HOST 消费接口、实际访存辅助调用 |
 | `api/api.h` | [api](api.md) 的函数项、登记宏、查询及通用格式化入口；签名图与 call 的服务号解析、实际 ABI、统一调用记录、准备和返回观察 |
@@ -22,7 +22,7 @@ runtime 将执行、线程环境、上下文切换、异常、真实内存、reg
 | `handler/wbem/wbem.h` / `handler/wbem/wbem_int.h` | [wbem](handler/wbem/wbem.md) 的初始化、方法槽索引，以及 WMI 模块内共享的 schema、计划与对象协作 |
 | `handler/dxgi.h` | [dxgi](handler/dxgi.md) 的初始化、方法槽索引与同原型 GetDesc 接口 |
 
-region 的表根、读者计数和叶锁由 region.c 文件私有持有；时间基准由 time.c 文件私有持有。单文件状态不为共享头另建声明或访问包装。
+region 的表根、读者计数和叶锁由 region.c 文件私有持有；时间基准由 time.c 文件私有持有。
 
 ## 主线位置与协作图
 

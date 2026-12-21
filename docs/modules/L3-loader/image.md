@@ -71,7 +71,7 @@ DLL 的系统重定位与 EXE 的补充重定位采用不同职责：固定 Wine
 
 ### 重定位地址与文件布局
 
-重定位调用直接传入完整映像或文件缓冲地址、实际文件头指针及目录，不另建临时地址视图对象。处理已映射映像时，RVA 直接相对映像基址；处理文件副本时，按该 PE32 / PE32+ 的节表换算为文件位置。地址数值保留真实宽度，普通指针使用承载 ABI 宽度，PE 字段宽度按文件格式解释。
+重定位调用传入完整映像或文件缓冲地址、实际文件头指针及目录。处理已映射映像时，RVA 相对映像基址；处理文件副本时，按该 PE32 / PE32+ 的节表换算为文件位置。地址数值保留真实宽度，普通指针使用承载 ABI 宽度，PE 字段宽度按文件格式解释。
 
 ### 指定基址
 
@@ -116,7 +116,7 @@ flowchart TD
 
 loader 的 PE 路径将已装载样本映像地址和原文件的完整 Win32 路径写入 runtime 的唯一共享事实，并保留 TLS 载体的系统装载引用；路径由装载时的 Windows 解析结果复制取得，loader 是唯一写者，process 只读借用，映像保留期间不受后续当前目录变化影响。它们服务原生模块身份、线程通知和装载资源生命周期。原始二进制 allocation 属于 memory 的实例归属记录，不作为 PE 模块保存。系统 TLS 原表和共享 DLL 环境始终由 Windows 维护；非 TLS 环境交接归 context，loader 不承担环境切换。主 EXE 的映像与索引位置保持有效，供真实线程在公开 Uc 关闭后的 TLS 通知和 CRT 析构回调中继续定位同一数据块；runtime 拥有的寻址表不归 loader 或公开 Uc 回收。
 
-样本模块地址和原路径只保留 runtime 的 `runtime_image_module`、`runtime_image_path` 两个唯一共享事实，完整声明及字段期限见[装载与启动字段归属](init.md#装载与启动字段归属)。loader 在 PE 构造及 TLS 载体装载成功后写入，process 策略和 loader 的后续调用直接读取同一事实；不保存 image.c 私有镜像或跨层转发 getter。模块地址保持 gaddr_t，原路径借用 const wchar_t *；仅在真实外部 Windows 调用边界转换为系统类型。尚无成功 PE 时模块地址为 0；raw 不发布另一份 PE 模块身份。
+样本模块地址和原路径只保留 runtime 的 `runtime_image_module`、`runtime_image_path` 两个唯一共享事实，完整声明及字段期限见[装载与启动字段归属](init.md#装载与启动字段归属)。loader 在 PE 构造及 TLS 载体装载成功后写入，process 策略和 loader 的后续调用直接读取同一存储。模块地址保持 gaddr_t，原路径借用 const wchar_t *；仅在真实外部 Windows 调用边界转换为系统类型。尚无成功 PE 时模块地址为 0；raw 不发布 PE 模块身份。
 
 loader 从 `runtime_image_module` 所指的存活样本映像读取 TLS directory 和当前 callback 数组；主 EXE 的 AddressOfIndex 仅在装载成功时发布到 runtime_main_tls_index_address，runtime 后续直接使用该唯一地址，不反向查询 loader 或重新解析 PE。不另存 callback 列表或 TLS 目录副本。`uc_win_info.tls_callbacks` 只交付本次查询地址，Python 元组是构造时的值；RUN 和真实 TLS 通知继续读取样本当前数组。TLS 载体装载取得的系统引用保留进程期，没有后续句柄消费者，因此不新增载体 HMODULE 存储；引用保留与保存一份句柄值分别处理。
 
@@ -156,7 +156,7 @@ raw 文件由 `loader_image_init` 的实际文件帧关闭；分配一旦登记�
 
 这些私有函数组成同一次装载及真实 TLS 通知调用链。映像、文件缓冲、依赖和保护准备记录按前文取得及释放，const 视图只借用到调用返回。装载函数在 HOST 的实际构造帧中运行；可能装载依赖或执行 IO 的步骤可以阻塞，调用方不能持后端锁或位于 VEH 中。TLS 桥则由 Windows 的真实通知帧进入，按实际 reason 调用样本；返回和展开均由该系统帧处理，不另建调度或 callback 协议。
 
-内部映像地址使用 gaddr_t，重定位差值、长度和记录数使用固定 64 位值，路径、缓冲和数组使用承载 ABI 的普通指针。PE 头及目录地址在实际装载帧按标准字段直接取得，PEB 身份字段也在取得和归还责任处直接定位；不为这些字段保留 getter。路径中的数字直接在当前 HOST ABI 下用标准格式化函数形成，不保留十进制拼接包装。`image_bind` 将依赖映像地址写入 deps，count 记录已取得项数，外层构造帧据此在失败时归还引用；成功后引用保留进程期。系统 PE 头和目录仍按实际映像 ABI 解释，普通内部指针不改变 SDK 结构布局；只有调用 Windows 时才转换成外部原型需要的 HMODULE、地址和长度。`image_tls_bridge` 的形参保持真实 Windows TLS 回调原型。
+内部映像地址使用 gaddr_t，重定位差值、长度和记录数使用固定 64 位值，路径、缓冲和数组使用承载 ABI 的普通指针。PE 头及目录地址在实际装载帧按标准字段取得，PEB 身份字段在取得和归还责任处定位。`image_bind` 将依赖映像地址写入 deps，count 记录已取得项数，外层构造帧据此在失败时归还引用；成功后引用保留进程期。系统 PE 头和目录仍按实际映像 ABI 解释，普通内部指针不改变 SDK 结构布局；只有调用 Windows 时才转换成外部原型需要的 HMODULE、地址和长度。`image_tls_bridge` 的形参保持真实 Windows TLS 回调原型。
 
 ```c
 /* loader/image.c 的文件私有声明。 */

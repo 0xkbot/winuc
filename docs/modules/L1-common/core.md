@@ -6,7 +6,7 @@
 
 core 是 L1 common 的系统底座，向 loader 与 runtime 提供后端私有堆（`common_alloc` / `common_free`）、页面与分配粒度、平台事实（`g_platform_wine`）、HOST 后端模块 TLS 的基础定位，以及用户态 Windows SDK 未完整提供的系统补充声明。HOST/GUEST 的普通系统操作均直接调用实际 ABI 的 Windows API，core 不建立私有 NT 入口表或系统调用存根。
 
-进程期初始化由 [loader 唯一 InitOnce](../L3-loader/init.md#后端生命周期) 编排：先调用 `common_init` 建立私有堆并取得系统粒度，再由 `trace_init` 建立日志目录与诊断文件，最后 `common_platform_init` 发布平台事实；此后才能装载映像和执行 guest。`common_init` 不返回模块基址；WoW64 不遍历原生 AMD64 模块链，不解析高地址 ntdll。真实计数由需要它的调用点直接调用 QueryPerformanceCounter，不在 core 建立读取接口；PE 导出读取归 [pe](pe.md#导出解析)，日志、诊断与终止归 [trace](trace.md#职责与输出)。
+进程期初始化由 [loader 唯一 InitOnce](../L3-loader/init.md#后端生命周期) 编排：先调用 `common_init` 建立私有堆并取得系统粒度，再由 `trace_init` 建立日志目录与诊断文件，最后 `common_platform_init` 发布平台事实；此后才能装载映像和执行 guest。WoW64 使用承载 ABI 的 x86 系统模块。真实计数由需要它的调用点直接调用 QueryPerformanceCounter；PE 导出读取归 [pe](pe.md#导出解析)，日志、诊断与终止归 [trace](trace.md#职责与输出)。
 
 初始化线程处于 HOST、不持项目锁；`common_alloc` / `common_free` 在 `common_init` 完成后使用，且只能在当前 HOST 或 GUEST 的普通调用帧中使用，不在 VEH 中调用；`g_platform_wine` 在 `common_platform_init` 之后只读有效。诊断文件尚未建立时的初始化失败沿[失败边界与错误值](#失败边界与错误值)的初始终止边界处理。
 
@@ -163,7 +163,7 @@ flowchart TD
 
 日志前缀、执行超时和时间视图需要真实计数时，直接在当前 ABI 调用 QueryPerformanceCounter，使用本次 LARGE_INTEGER 输出中的完整计数值。时间视图初始化同样直接调用 QueryPerformanceFrequency 取得频率；普通日志只显示真实计数，不换算为样本时间。
 
-系统计数不属于某个 handler，没有自有计数器对象、provider、读取封装或失败结果。调用方按当前 ABI 普通调用，不因为读取计数或使用共享时间数据而切换 ABI 或 HOST/GUEST。计数的单位与频率见 [QueryPerformanceCounter](https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancecounter) 及 [QueryPerformanceFrequency](https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancefrequency)。
+计数读取在调用方当前 ABI 和 HOST/GUEST 环境中完成。计数的单位与频率见 [QueryPerformanceCounter](https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancecounter) 及 [QueryPerformanceFrequency](https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancefrequency)。
 
 ## 访存与参数
 

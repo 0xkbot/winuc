@@ -147,7 +147,7 @@ handler 只缩短非可警告、时长有限的纯延时，并在原调用正常
 
 具体模块与直接导出的登记集中在 [api](api_exports.md#内置登记)，频率查询保持宿主原结果，见[时间接口](#时间接口)。
 
-`time` 按实际 CRT 导出的宽度输出。固定 Wine 的 `msvcrt.spec` 将 x86 的字面 `time` 导出映射到 `_time32`，x64 映射到 `_time64`；该名称直接复用对应的现有 handler 与生成签名，不另建 `time_t` 包装。现代 SDK 中的 `time` 是按编译配置选择时间宽度的便利入口（见 [Microsoft time 文档](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/time-time32-time64)），其默认 `time_t` 不能反推旧 DLL 的实际导出原型。kernelbase 的候选仍按其既定真实原型登记，固定 Wine 未提供该实际直接导出时不会绑定。
+`time` 按实际 CRT 导出的宽度输出。固定 Wine 的 `msvcrt.spec` 将 x86 的字面 `time` 导出映射到 `_time32`，x64 映射到 `_time64`；该名称复用对应的 handler 与生成签名。现代 SDK 中的 `time` 是按编译配置选择时间宽度的便利入口（见 [Microsoft time 文档](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/time-time32-time64)），其默认 `time_t` 不能反推旧 DLL 的实际导出原型。kernelbase 的候选仍按其既定真实原型登记，固定 Wine 未提供该实际直接导出时不会绑定。
 
 ```c
 /* time.c 的 msvcrt_exports 已有 _time32、_time64、clock 定义；
@@ -229,7 +229,7 @@ clock 时间改写
 
 ### 时间的原生 x64 后端入口
 
-原生 x64 后端的 NtDelayExecution、NtQuerySystemTime、NtQueryPerformanceCounter 和 RtlQueryPerformanceCounter 保留真实同原型 AMD64 调用帧，按原原型进入同一个时间 API handler；syscall 的必要参数适配在实际 ABI 调用点完成，原返回及错误按本章定义。handler 在当前 ABI 普通调用 runtime 的共享时间能力，不直接访问共享时间状态，也不调用 C32 时间辅助函数。原请求、替代 interval 和开始时点均由本次真实 GUEST 调用帧持有；原生入口已按本次实际 ABI 进入，interval 按该原型直接读取。真实计数器在实际消费点直接调用本 ABI 的 QueryPerformanceCounter，不增加计数器包装或由 context 中转系统入口，规则见 [common 真实计数器读取](../../L1-common/core.md#真实计数器读取)；不复制时间基准，也不另设 elapsed/wall/qpc 包装或完成回调协议。所属 ABI 代码地址直接记入登记数组，不另设发布地址的函数声明；调用时不持有项目锁，也不在 VEH 中执行。正常缩短延时完成后本地补时；查询在实际输出写入后经 `trace_log` 记录改写动作，返回值由真实返回后的统一 API 日志记录。
+原生 x64 后端的 NtDelayExecution、NtQuerySystemTime、NtQueryPerformanceCounter 和 RtlQueryPerformanceCounter 保留真实同原型 AMD64 调用帧，按原原型进入同一个时间 API handler；syscall 的必要参数适配在实际 ABI 调用点完成，原返回及错误按本章定义。handler 在当前 ABI 调用 runtime 的共享时间接口，时间基准及状态由 runtime 持有。原请求、替代 interval 和开始时点均由本次真实 GUEST 调用帧持有，interval 按实际原型读取。真实计数器由本 ABI 的 QueryPerformanceCounter 取得，规则见 [common 真实计数器读取](../../L1-common/core.md#真实计数器读取)。所属 ABI 代码地址记入登记数组；调用时不持有项目锁，也不在 VEH 中执行。正常缩短延时完成后本地补时；查询在实际输出写入后经 `trace_log` 记录改写动作，返回值由真实返回后的统一 API 日志记录。
 
 ## 状态、所有权与期限
 

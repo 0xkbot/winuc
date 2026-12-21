@@ -117,9 +117,9 @@ void runtime_thread_unregister(void);
 
 用途：将 Get/Set 调用方提供的真实线程句柄按对象身份关联到已登记线程的唯一 Uc。身份比较在当前真实调用帧直接使用 CompareObjectHandles；不按句柄数值相等判断，也不通过 GetThreadId 增加样本句柄的查询权限前提。
 
-身份查询返回同一条线程记录，handler 从中取得唯一 Uc，并定位目标配对环境，不再另设只返回 Uc 的查询接口。Uc 中的 GUEST 逻辑 CPU 不等于目标真实线程执行 HOST 后端时的系统现场。Get/Set handler 直接读写前者；Suspend 原调用成功后，先采集已暂停目标的 HOST CONTEXT，保存到目标 context 的唯一 `host_context`，再安装 Uc 表示的 GUEST 现场及环境；Resume 从同一 context 槽恢复 HOST 现场及环境，再调用原入口。暂停现场包括实际恢复需要的整数、控制、段、浮点/XSTATE 和硬件调试寄存器，不受普通函数 ABI 非易失寄存器范围限制。栈边界、错误值及异常环境仍使用目标既有 context 字段，不在身份记录中再存一套环境，见[线程职责](handler/thread.md#线程职责)。
+身份查询返回同一条线程记录，handler 从中取得唯一 Uc，并定位目标配对环境。Uc 中的 GUEST 逻辑 CPU 不等于目标真实线程执行 HOST 后端时的系统现场。Get/Set handler 直接读写前者；Suspend 原调用成功后，先采集已暂停目标的 HOST CONTEXT，保存到目标 context 的唯一 `host_context`，再安装 Uc 表示的 GUEST 现场及环境；Resume 从同一 context 槽恢复 HOST 现场及环境，再调用原入口。暂停现场包括实际恢复需要的整数、控制、段、浮点/XSTATE 和硬件调试寄存器，不受普通函数 ABI 非易失寄存器范围限制。栈边界、错误值及异常环境仍使用目标既有 context 字段，不在身份记录中再存一套环境，见[线程职责](handler/thread.md#线程职责)。
 
-GetThreadContext 需要 THREAD_GET_CONTEXT，SetThreadContext 需要 THREAD_SET_CONTEXT，而 GetThreadId 需要 THREAD_QUERY_INFORMATION 或 THREAD_QUERY_LIMITED_INFORMATION；因此前两者的合法输入不保证满足线程 ID 查询条件。本次绑定的原 Get/Set 先消费请求，权限或参数失败直接返回原错误；成功后 handler 才通过身份匹配定位 Uc，执行自定义 CPU 任务。身份匹配只用于关联，不取代原调用，也不增加权限预查。依据：[GetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadcontext)、[SetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadcontext)、[GetThreadId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadid)。对象身份按 [CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles) 的 BOOL 结果消费，不再取得或分类私有 NtCompareObjects 状态。
+GetThreadContext 需要 THREAD_GET_CONTEXT，SetThreadContext 需要 THREAD_SET_CONTEXT，而 GetThreadId 需要 THREAD_QUERY_INFORMATION 或 THREAD_QUERY_LIMITED_INFORMATION；因此前两者的合法输入不保证满足线程 ID 查询条件。本次绑定的原 Get/Set 先消费请求，权限或参数失败直接返回原错误；成功后 handler 才通过身份匹配定位 Uc，执行自定义 CPU 任务。身份匹配只用于关联，不取代原调用，也不增加权限预查。依据：[GetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadcontext)、[SetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadcontext)、[GetThreadId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadid)。对象身份按 [CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles) 的 BOOL 结果消费。
 
 ```c
 /* 全局线程记录的唯一身份链与叶锁，归 runtime/thread.c；runtime_int.h 声明 extern，
@@ -234,7 +234,7 @@ Uc 实际取得的样本栈由 [runtime 实例关闭](execute.md#实例关闭)�
 
 用途是让受管主 EXE 的硬编码槽 0 和标准模块索引访问同一个系统样本数据块，同时保持 Python、后端及其他 DLL 的真实 TLS 行为。Windows 按模块索引维护各模块数据，依据见 [PE TLS 规范](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-section)。runtime 不隔离所有模块，也不构造或同步第二套系统 TLS。
 
-固定样本表只表示样本自身寻址，不镜像完整进程表。唯一存储是 `runtime_host_tls_t.runtime_tls_view`，完整声明见 [TLS 视图](#tls-视图与注销内部声明)。loader 成功登记样本载体后，交付 `runtime_main_tls_index_address`；runtime 直接读取该 VA 中的 DWORD 实际索引，不重新解析 PE、不调用 loader getter、不保存另一份索引或表容量。
+固定样本表只表示样本自身寻址，不镜像完整进程表。唯一存储是 `runtime_host_tls_t.runtime_tls_view`，完整声明见 [TLS 视图](#tls-视图与注销内部声明)。loader 成功登记样本载体后，交付 `runtime_main_tls_index_address`；runtime 直接读取该 VA 中的 DWORD 实际索引，按该索引建立固定样本表。
 
 一个进程只服务一个样本，见 [后端生命周期](../L3-loader/init.md#后端生命周期)。带静态 TLS 的主 EXE 在各真实线程首次仿真前建立一次数组，之后内部无映像 Uc、同一样本的 raw 执行及真实 callback 继续使用它。独立 DLL、raw 或无静态 TLS 样本没有主 EXE 索引事实，直接使用系统原表。Uc 关闭和重建不改变进程样本身份。
 

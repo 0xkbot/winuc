@@ -43,7 +43,7 @@ typedef enum region_edit {
 
 ## region 状态与发布
 
-表项存在即表示该范围属于 guest；页面是否已提交、是否可读写、是否带 guard，仍由 Windows 决定。`current_x` 表示当前 guest 执行权限，`allocation_x` 表示登记时的执行权限，两者分别用于 Protect 与 AllocationProtect 查询视图。样本的原生 decommit 保留这些归属和 X；访问时由 Windows 的实际未提交状态决定故障。release 或解除映射才移除表项；脚本 `mem_unmap` 虽用 MEM_DECOMMIT 撤销真实页面提交，仍按脚本接口契约移除目标 region，reservation 则保留到所属 Uc 关闭。实际系统状态由 memory 在锁外按本次系统 ABI 查询并作为统一页面视图消费，region 不另设系统查询接口。
+表项存在即表示该范围属于 guest；页面是否已提交、是否可读写、是否带 guard，仍由 Windows 决定。`current_x` 表示当前 guest 执行权限，`allocation_x` 表示登记时的执行权限，两者分别用于 Protect 与 AllocationProtect 查询视图。样本的原生 decommit 保留这些归属和 X；访问时由 Windows 的实际未提交状态决定故障。release 或解除映射才移除表项；脚本 `mem_unmap` 虽用 MEM_DECOMMIT 撤销真实页面提交，仍按脚本接口契约移除目标 region，reservation 则保留到所属 Uc 关闭。实际系统状态由 memory 在锁外按本次系统 ABI 查询并作为统一页面视图消费。
 
 region 只维护范围元数据，不保存执行缓存版本，也不发布缓存失效。实际完成系统内存变更的完成点按[变更失效发布](memory.md#变更失效发布)对系统实际完成范围发布 `runtime_cache_invalidate`；各 Uc 在自身 HOST 执行边界经 [runtime_cache_sync](cache.md#缓存同步控制流) 失效相交 TB 与对应 TLB。代码字节变化由[代码一致性](cache.md#代码一致性)中定义的写入或指令缓存刷新事件驱动，普通 TB 入口不比较代码字节。decommit 不改变 region 表，同样由完成点发布范围失效。执行交接见 [runtime](../execute.md#执行入口与宿主续行)。
 
