@@ -21,7 +21,7 @@ x64 Windows 已建立 IA-32e 模式。WoW64 的 x86 代码在其中的 compatibi
 
 段选择子通过 GDT/LDT 定位描述符，描述符的属性决定代码执行方式。重新装载 CS 的远控制转移可切换子模式；普通近跳转只改变指令位置。处理器按指令形式处理目标描述符、权限和返回帧，不依据 PE 头或目标地址是否高于 4 GB 选择译码方式。依据见 [Intel 架构手册](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)和 [CALL 指令](https://github.com/intel/SDM/blob/main/data/sdm/CALL.docbook)。
 
-所引 Windows 10 模块中的 x86 / x64 用户代码选择子为 `0x23` / `0x33`，两者 RPL 均为 3。模式转换与用户态进入内核态是两个执行边界。[模块观察](https://wbenny.github.io/2018/11/04/wow64-internals.html#entering-32-bit-mode)。
+N23-32 / C23 的 x86 / x64 用户代码选择子为 `0x23` / `0x33`，两者 RPL 均为 3；所引 Windows 10 模块也有相同观察。模式转换与用户态进入内核态是两个执行边界。[Windows 10 模块观察](https://wbenny.github.io/2018/11/04/wow64-internals.html#entering-32-bit-mode)。
 
 同一字节序列可有不同含义。例如 `48 89 C8` 在 x86 中可解释为 `dec eax; mov eax, ecx`，在 x64 中为 `mov rax, rcx`。混合代码区按到达该处的实际 CPU 模式解释。
 
@@ -77,6 +77,31 @@ WoW64 进程包含原生 ntdll 和 WoW64 运行环境。系统先建立原生启
 
 `wow64.dll` 通过 `BTCpu*` 接口族调用 `wow64cpu.dll`。本文将后者称为 WoW64 的 CPU 层：`BTCpuGetBopCode` 提供转换入口，`BTCpuSimulate` 衔接执行，另有初始化、现场读写和一致状态恢复接口。调用关系见 [Windows 10 build 18247 的 CPU 模块观察](https://wbenny.github.io/2018/11/04/wow64-internals.html#initialization-of-the-wow64-process)。
 
+#### 原生工作帧与首次安装现场
+
+C23 的 `BTCpuSimulate` 位于 RVA `0x11c0`，进入 `0x1d70` 的循环并调用 `RunSimulatedCode`（RVA `0x1650`）。后者先在原生工作栈保存调用者的非易失寄存器，再取得线程 CPU 保存区和分派表：
+
+```asm
+; C23，RVA 0x1650 起，x64 译码
+push r15
+push r14
+push r13
+push r12
+push rbx
+push rsi
+push rdi
+push rbp
+sub  rsp, 68h
+mov  r12, qword ptr gs:[30h]       ; TEB64
+lea  r15, [TurboThunkDispatch]     ; 表位于本模块 RVA 0x4770
+mov  r13, qword ptr [r12+1488h]    ; 本线程 CPU 保存区
+add  r13, 80h
+```
+
+上述 `lea` 用符号表示原指令的 RIP 相对目标。后文所有 `r13` 偏移均相对这里调整后的指针，不是 `WOW64_CONTEXT` 结构起点的偏移。此路径以 `[r13+3Ch]` 保存 x86 EIP、`[r13+48h]` 保存 ESP、`[r13+34h]` 保存 EAX、`[r13+44h]` 保存 EFLAGS；reset 标志位于 `[r13-80h]` 的 bit 0。
+
+首次进入时，CPU 保存区交付前面已准备的 x86 初始现场；后续普通服务往返则交付保存的续行及服务结果。两者都进入[返回 x86 与继续执行](#返回-x86-与继续执行)所述的安装路径，依据 reset 标志选择远跳转或 `iretq`，到达所需 x86 入口。
+
 ### 线程、栈和现场的归属
 
 | 对象或状态 | 维护者与用途 | 生命周期或有效边界 |
@@ -96,9 +121,11 @@ TEB32 与原生 TEB 是不同架构视图，改写 CS 不会自动复制其字�
 
 运行中的寄存器与边界保存区也不能无条件视为两份同步快照；读取哪份现场，要按相应接口及暂停状态解释。[Wow64GetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/wow64apiset/nf-wow64apiset-wow64getthreadcontext)。
 
+前述原生工作帧在本次 x86 执行期间保持存活。CPU 层进入 x86 前以 `r14` 持有原生工作栈位置；x86 普通指令无法直接使用 `r14`、`r13`、`r15`，系统转换入口沿这些寄存器重新定位原生栈、CPU 保存区和分派表。普通服务转换回到同一个原生工作帧继续；异常经过真实原生展开时，工作帧和重新进入循环的关系见[硬件异常的原生准备与展开](#硬件异常的原生准备与展开)。这些是系统 WoW64 路径的内部约定，应用自行进入 x64 不会自动取得同样的运行条件。
+
 ### 一次 x86 系统服务的完整往返
 
-下图是职责链，普通 C 调用、跳转、现场恢复和系统调用分别保留各自语义：
+完整执行从 x64 CPU 层安装 x86 现场开始，随后在同一真实线程上循环。下图是职责链，普通 C 调用、跳转、现场恢复和系统调用分别保留各自语义：
 
 ```mermaid
 sequenceDiagram
@@ -108,9 +135,13 @@ sequenceDiagram
     participant W as wow64 / wow64win
     participant N as 原生 ntdll
     participant K as x64 内核
+    C->>C: 建立原生工作帧、取得 CPU 保存区
+    C->>C: 安装 x86 现场，以远跳转 / iretq 进入 CS=0x23
+    C->>A: x86 装载初始化后执行应用
     A->>S: 按 x86 ABI 调用
     S->>C: 服务标识、x86 栈与转换入口
-    C->>C: 转入 x64、切换工作栈、保存所需 x86 现场
+    C->>C: 远跳转进入 CS=0x33，此时仍使用 x86 栈
+    C->>C: 交换 R14 / RSP，保存所需 x86 现场
     alt 通用服务转换
         C->>W: 服务标识与 x86 参数区
         W->>W: 按服务定义转换参数和结构体
@@ -125,14 +156,85 @@ sequenceDiagram
         K-->>C: 原生结果
         C->>C: 处理该服务的输出
     end
-    C->>C: 恢复本次 x86 续行现场
+    C->>C: 恢复本次 x86 续行，以远跳转 / iretq 进入 CS=0x23
     C-->>S: 返回 x86 服务入口的续行位置
     S-->>A: 按 x86 ABI 返回
 ```
 
 Microsoft 定义 WoW64 在用户态完成调用转换，再执行原生系统调用。[WoW64 实现细节](https://learn.microsoft.com/en-us/windows/win32/winprog64/wow64-implementation-details)。
 
-在公开系统模块观察中，`CpupReturnFromSimulatedCode` 是普通系统服务路径转回 x64 后的现场衔接位置。它取得 x86 参数区并保存续行状态；通用路径进入 `Wow64SystemServiceEx`，快速路径在 `wow64cpu` 内完成。`TurboThunkDispatch` 为快速转换分派提供目标，见 [Mandiant 模块分析](https://cloud.google.com/blog/topics/threat-intelligence/wow64-subsystem-internals-and-hooking-techniques/)。
+#### x86 服务入口与远跳转
+
+N23-32 的 `NtMapViewOfSection` 位于 RVA `0x770c0`，服务桩执行：
+
+```asm
+mov  eax, 28h                       ; 此版本的服务标识
+mov  edx, Wow64SystemServiceCall
+call edx
+ret  28h
+```
+
+这里 `Wow64SystemServiceCall` 表示服务桩实际调用的 RVA `0x9a9e0`，其机器码是经 `Wow64Transition` 槽（RVA `0x132224`）的间接跳转。槽由运行期初始化，磁盘映像中的初值不是可执行目标。服务号 `0x28` 只定位本版本的这个服务，不作为其他版本的编号依据。
+
+C23 的快速转换入口位于 RVA `0x7000`，包含两种模式的连续指令：
+
+```asm
+; RVA 0x7000，x86 译码；目标为本模块 RVA 0x7009
+jmp 33h:transition64
+
+; RVA 0x7009，x64 译码
+transition64:
+jmp qword ptr [r15+0F8h]
+```
+
+远跳转只将 CS 和指令位置改为 x64 目标，RSP 仍指向 x86 栈。`[r15+0F8h]` 将执行交给 `CpupReturnFromSimulatedCode` 对应的现场衔接路径，C23 中位于 RVA `0x1779`。这次模式变化仍在用户态，尚未进入内核。
+
+C23 还保留 RVA `0x3010` 的位置相对转换入口。它在 x86 栈上临时构造选择子 `0x33` 和本模块 RVA `0x3024` 的远指针，经 `jmp fword ptr [esp]` 进入 x64；落点用 `add rsp, 8` 消费临时操作数，再跳到同一个 `0x1779`。两种入口汇合后使用相同的工作栈交换和续行保存。
+
+#### 工作栈交换与 x86 续行保存
+
+设进入转换入口时 x86 ESP 为 `S`，栈上内容沿真实调用关系排列：
+
+| 地址 | 内容与消费者 |
+|---|---|
+| `S` | `call edx` 压入的返回地址；CPU 层保存为 x86 EIP，随后返回服务桩的 `ret 28h` |
+| `S+4` | 应用调用服务桩时压入的返回地址；由服务桩的 x86 `ret` 消费 |
+| `S+8` 起 | 服务实参；由具体服务转换例程按 x86 参数布局读取 |
+
+C23 的 RVA `0x1779` 起执行：
+
+```asm
+xchg r14, rsp                     ; RSP 恢复原生工作栈，R14 取得 S
+mov  r8d, dword ptr [r14]          ; 服务桩续行
+add  r14, 4
+mov  dword ptr [r13+3Ch], r8d      ; 保存 x86 EIP = [S]
+mov  dword ptr [r13+48h], r14d     ; 保存 x86 ESP = S+4
+lea  r11, [r14+4]                 ; 参数区 = S+8
+```
+
+之后将 EDI、ESI、EBX、EBP 写入保存区，通过 `pushfq / pop r8` 取得本路径标志并写入 `[r13+44h]`。此处保存的是服务转换边界所需的现场；普通路径并未捕获每个寄存器和全部扩展状态。x86 现场与保存区是否有效、由谁更新，须按当前边界解释。
+
+#### 服务分派与原生结果
+
+CPU 层以 EAX 中编码的高 16 位选择 TurboThunk 项：
+
+```asm
+mov ecx, eax
+shr ecx, 10h
+jmp qword ptr [r15+rcx*8]
+```
+
+该索引用于快速转换分派，不能将右移结果直接解释为 NT 服务号。通用路径在 C23 RVA `0x17af` 起执行：
+
+```asm
+mov  ecx, eax                     ; 编码的服务标识
+mov  rdx, r11                     ; 原 x86 参数区
+call qword ptr [Wow64SystemServiceEx]
+mov  dword ptr [r13+34h], eax      ; 保存 x86 可见返回值
+jmp  restore_x86                  ; 本模块 RVA 0x167f
+```
+
+`call` 的内存目标是导入的 `wow64!Wow64SystemServiceEx`。该函数按具体服务转换参数、调用原生服务并处理输出；TurboThunk 则在 `wow64cpu` 内完成对应服务的快速转换和系统调用。真正执行原生系统调用时才跨越用户态 / 内核态边界，内核返回后先继续原生转换代码，再恢复 x86。公开模块分析见 [Mandiant 的 WoW64 分派说明](https://cloud.google.com/blog/topics/threat-intelligence/wow64-subsystem-internals-and-hooking-techniques/)。
 
 因此，不能用“全部经过 `Wow64SystemServiceEx`”或“全部调用原生 ntdll 同名导出”概括 WoW64。快速路径改变实现经过的模块，不改变系统服务需要满足的参数与结果语义。
 
@@ -158,7 +260,49 @@ Windows 使用 LLP64：`int`、`long` 和 `DWORD` 在 x64 仍为 32 位，指针
 
 返回时必须同时衔接三件事：服务返回值和输出已经具有 x86 可见含义；恢复正确的 x86 PC/SP 与所需寄存器；服务入口按自身 x86 ABI 返回原调用方。原生函数的一次近返回，只会回到它的原生调用者，不会自动完成后两件事。
 
-所引模块的普通恢复使用远跳转，重置现场时可使用中断返回形式。CPU 层按本次状态恢复，而不是重新初始化线程。[Windows 10 返回路径观察](https://wbenny.github.io/2018/11/04/wow64-internals.html#entering-32-bit-mode)。
+#### 常规恢复：先安装 x86 栈，再远跳转
+
+C23 的恢复入口位于 RVA `0x167f`，先取出并清除 reset 标志，根据原值选择恢复路径：
+
+```asm
+restore_x86:
+btr dword ptr [r13-80h], 0
+jb  reset_state                   ; 本模块 RVA 0x16be
+```
+
+普通路径从保存区恢复 EDI、ESI、EBX、EBP、EAX，然后执行：
+
+```asm
+; C23，RVA 0x169b 起，仍按 x64 译码
+mov r14, rsp
+mov dword ptr [rsp+4], 23h         ; 远指针的 16 位 CS，其上两个字节不消费
+mov r8d, 2Bh
+mov ss, r8w
+mov r9d, dword ptr [r13+3Ch]       ; x86 EIP
+mov dword ptr [rsp], r9d
+mov esp, dword ptr [r13+48h]       ; 先恢复 x86 栈，RSP 高位随 32 位写入清零
+jmp fword ptr [r14]               ; RVA 0x16bb，装入 EIP32 与 CS16
+```
+
+远指针保留在原生工作栈，`r14` 指向它。`mov esp` 执行后，栈已是 x86 栈，但 CPU 仍在 x64 模式；最后的远跳转才装入 `CS=0x23`，以 32 位兼容模式执行保存的 EIP。栈恢复由前面的指令承担，远跳转本身不切换 RSP。
+
+对于前述 `NtMapViewOfSection`，保存的 EIP 为 N23-32 RVA `0x770cc`，对应 `ret 28h`；ESP 为 `S+4`，仍指向应用返回地址。服务桩的普通 x86 返回消费该地址并清理参数，应用由此继续原调用链。服务号、参数区和返回地址均沿本次真实调用使用，没有重新构造一条应用调用链。
+
+#### reset 恢复：构造机器帧并执行 iretq
+
+reset 路径从 C23 RVA `0x16be` 开始，恢复段相关状态、XMM0–XMM5、ECX、EDX 及普通路径恢复的通用寄存器，再在原生工作栈构造以下 `iretq` 帧。各槽宽度为 8 字节，CS / SS 消费槽中的选择子值：
+
+| 相对当前 RSP 的偏移 | 内容 |
+|---|---|
+| `0x00` | 目标 RIP，由保存的 x86 EIP 零扩展取得 |
+| `0x08` | CS，值为 `0x23` |
+| `0x10` | 目标 RFLAGS，取自保存的 x86 EFLAGS |
+| `0x18` | 目标 RSP，由保存的 x86 ESP 零扩展取得 |
+| `0x20` | SS，值为 `0x2b` |
+
+本路径也先以 `mov r14, rsp` 保留原生工作栈位置。RVA `0x1777` 的 `iretq`（字节 `48 CF`）消费机器帧，一起安装控制现场并进入 x86；与常规路径不同，目标 RSP 由这条指令从帧中安装。帧中 EFLAGS 使用进入该路径时读取的值，随后代码对保存区副本清除 TF，不能将两者误作同一次字段更新。
+
+异常是一条实际的 reset 来源：C23 `BTCpuResetToConsistentState` 在 RVA `0x1e02` 对 CPU 标志置 bit 0，先从异常交付的现场保存 x86 状态，再衔接原生异常处理。Windows 完成分派准备及实际展开后，CPU 循环读取准备好的 x86 现场并进入这条恢复路径；完整异常时序见[硬件异常的原生准备与展开](#硬件异常的原生准备与展开)。首次执行或其他现场安装也消费当次实际标志和目标现场，不根据“首次进入”另行推断恢复分支。[Windows 10 恢复路径观察](https://wbenny.github.io/2018/11/04/wow64-internals.html#entering-32-bit-mode)也记录了远跳转和 reset 两条路径。
 
 远返回的操作数宽度必须由实际指令形式解释。x64 近返回通常为 64 位操作，但远返回默认操作数大小仍为 32 位；不能只看到 `retf` 助记符就推断弹出槽位和帧形状。[Intel RET 指令](https://github.com/intel/SDM/blob/main/data/sdm/RET.docbook)。
 
@@ -274,6 +418,15 @@ WoW64 未捕获的系统 callback 异常还受该类 callback 边界的策略约
 
 | 模块 | 函数 / 数据位置 | RVA | 说明 |
 |---|---|---|---|
+| N23-32 | `NtMapViewOfSection` / 服务桩返回位置 | `0x770c0` / `0x770cc` | 本版本服务标识为 `0x28`，转换后从 `ret 28h` 继续 |
+| N23-32 | 服务桩调用的转换 helper / `Wow64Transition` 槽 | `0x9a9e0` / `0x132224` | helper 经运行期初始化的槽跳到 CPU 转换入口 |
+| C23 | `BTCpuSimulate` / 原生循环 | `0x11c0` / `0x1d70` | 调用 CPU 执行体，并提供真实原生异常处理帧 |
+| C23 | `RunSimulatedCode` / `TurboThunkDispatch` | `0x1650` / `0x4770` | 建立原生工作帧、定位 CPU 保存区和分派表 |
+| C23 | x86 恢复入口 / 常规远跳转 | `0x167f` / `0x16bb` | 消费 reset 标志、恢复现场并进入 `CS=0x23` |
+| C23 | reset 恢复 / `iretq` | `0x16be` / `0x1777` | 恢复相关状态并以机器帧安装控制现场 |
+| C23 | `CpupReturnFromSimulatedCode` 对应落点 / 通用分派 | `0x1779` / `0x17af` | 交换工作栈、保存续行，分派并接收服务结果 |
+| C23 | 位置相对 x86 转换入口 / x64 落点 | `0x3010` / `0x3024` | 消费临时远指针后汇合到 `0x1779` |
+| C23 | 快速 x86 转换入口 / x64 落点 | `0x7000` / `0x7009` | 远跳转进入 `CS=0x33`，再经分派表汇合 |
 | W23 | `Wow64NtRaiseException` | `0xcbb4` | x86 软件提交与记录转换 |
 | W23 | `Wow64pDispatchException` / `Wow64pSetupExceptionDispatch` | `0xb7ec` / `0xcf54` | 调试通知与 x86 用户帧建立 |
 | W23 | `Wow64PrepareForException` | `0x1b0f0` | 原生异常进入 WoW64 的转换准备 |
