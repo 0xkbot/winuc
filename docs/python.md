@@ -28,7 +28,7 @@ class Uc:
 | 参数 | 含义 |
 |---|---|
 | `arch` | Windows 接管使用 `UC_ARCH_X86`，同时覆盖 x86 和 x64 |
-| `mode` | 构造初态与承载 Windows Python 匹配：x86 用 `UC_MODE_32`，x64 用 `UC_MODE_64`；运行中的 GUEST 模式由同一 Uc 的实际 CS 状态决定 |
+| `mode` | 接管的执行位数与承载 Windows Python、后端及样本匹配：x86 用 `UC_MODE_32`，x64 用 `UC_MODE_64`；同一 Uc 保持该执行位数 |
 | `cpu` | 可选的 Unicorn CPU 型号；省略时使用默认型号，也可在首次 CPU 操作前用 `ctl_set_cpu_model` 设置 |
 | `path` | 字符串或 PathLike，可指向 EXE、DLL 或非 PE 原始二进制；相对路径由 Windows 按构造时的当前目录解析为完整路径，PE 的模块路径查询返回该原文件完整路径。省略时只准备实例和栈，由脚本分配并写入代码 |
 | `base` | `0` 由 Windows 选址；非零为 PE/raw 首选地址请求，实际地址读取 `uc.win_info.image_base`。PE 首选副本装载失败可按原文件装载；raw 首选地址不能取得时交 Windows 选址，实际分配失败才报错 |

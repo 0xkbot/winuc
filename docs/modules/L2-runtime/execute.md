@@ -111,7 +111,7 @@ uc_err uc_emu_start_internal(uc_engine * uc, uint64_t begin, uint64_t until,
 
 Windows 接管的执行位数由本构建与 `Uc` 创建模式共同确定：32 位 Python、后端和样本使用 `UC_MODE_32`，64 位配套使用 `UC_MODE_64`。同一 Uc 的逻辑 CPU 始终是该位数，不支持天堂之门、跨位数远转移或混合模式原生交接；普通 Unicorn 实例保留上游行为。
 
-CPU 传输类型 `runtime_cpu_segment_t`、`runtime_cpu_state_t` 归 `context.h`，完整定义见 [CPU 现场与平台类型](context.md#cpu-现场与平台类型)。每种构建只保存自身寄存器，Windows 输入按有效组合入同一 Uc，不创建另一套逻辑 CPU。
+CPU 传输类型 `runtime_cpu_segment_t`、`runtime_cpu_state_t` 归 `context.h`，完整定义见 [CPU 现场与平台类型](context.md#cpu-现场与平台类型)。传输值保留完整16项整数/向量寄存器；Windows 输入只合入本构建系统格式实际提供的有效组，未表示部分保留同一 Uc 原值，具体规则见[现场导出、导入与 HOST 续行捕获](context.md#现场导出导入与-host-续行捕获)。传输容量不改变上述执行位数及下述公开寄存器范围，也不创建另一套逻辑 CPU。
 
 #### 平台初态数据
 
