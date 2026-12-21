@@ -81,12 +81,20 @@ void context_env_open(context_env_origin_t origin)
 #endif
         break;
     }
+    context_thread_env_t * env = &tls->context;
+    env->host_allocation = common_alloc(g_context_size);
+    DWORD length = (DWORD)g_context_size;
+    DWORD flags = g_context_flags | CONTEXT_FLOATING_POINT | CONTEXT_DEBUG_REGISTERS;
+    if (!InitializeContext2(env->host_allocation, flags, &env->host_context, &length, g_context_xstate))
+        common_failure_fatal("runtime_failure operation=InitializeContext2(HOST) error=%u", (unsigned)GetLastError());
+    env->host_context->ContextFlags = 0;
     runtime_thread_record_t * record = common_alloc(sizeof(*record));
     HANDLE identity = NULL;
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
         &identity, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
         DWORD error = GetLastError();
         common_free(record);
+        common_free(env->host_allocation);
         common_failure_fatal("runtime_failure operation=DuplicateHandle(thread) error=%u", (unsigned)error);
     }
     record->identity_handle = (uintptr_t)identity;
@@ -107,7 +115,9 @@ void context_env_close(void)
     while (*link != record) link = &(*link)->next;
     *link = record->next;
     ReleaseSRWLockExclusive(&thread_index_lock);
-    if (record->suspended_host_allocation) common_free(record->suspended_host_allocation);
+    common_free(tls->context.host_allocation);
+    tls->context.host_allocation = NULL;
+    tls->context.host_context = NULL;
     if (!CloseHandle((HANDLE)(uintptr_t)record->identity_handle))
         common_failure_fatal("runtime_failure operation=CloseHandle(thread) error=%u", (unsigned)GetLastError());
     common_free(record);
@@ -115,47 +125,7 @@ void context_env_close(void)
     common_host_tls_slot = NULL;
 }
 
-__declspec(noreturn) void context_transfer(bool to_guest, const CONTEXT * next)
-{
-    runtime_host_tls_t * tls = common_thread_tls();
-    context_thread_env_t * env = &tls->context;
-    environment_save(env, !to_guest, (const BYTE *)NtCurrentTeb());
-    environment_install(env, to_guest, (BYTE *)NtCurrentTeb());
-    NTSTATUS status = NtContinue((CONTEXT *)next, FALSE);
-    environment_install(env, !to_guest, (BYTE *)NtCurrentTeb());
-    common_failure_fatal("runtime_failure operation=NtContinue status=0x%08x", (unsigned)status);
-}
-
-__declspec(noreturn) void context_first_landing(void)
-{
-    runtime_host_tls_t * tls = &runtime_host_tls_block;
-    if (!common_host_tls_slot || !tls->record->runtime_thread_uc) runtime_thread_open();
-    DWORD length = (DWORD)g_context_size;
-    BYTE * storage = __builtin_alloca((size_t)length);
-    CONTEXT * next = NULL;
-    if (!InitializeContext2(storage, CONTEXT_CONTROL | CONTEXT_INTEGER, &next, &length, 0))
-        common_failure_fatal("runtime_failure operation=InitializeContext2(first) error=%u", (unsigned)GetLastError());
-    context_host_capture(next);
-#if defined(_WIN64)
-    next->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-    next->Rip = (uintptr_t)runtime_thread_entry;
-    next->Rsp = (tls->context.host_stack_base & ~UINT64_C(15)) - 0x28;
-    *(uintptr_t *)(uintptr_t)next->Rsp = 0;
-#else
-    next->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-    next->Eip = (DWORD)(uintptr_t)runtime_thread_entry;
-    next->Esp = (DWORD)((tls->context.host_stack_base & ~UINT64_C(15)) - 4);
-    *(uintptr_t *)(uintptr_t)next->Esp = 0;
-#endif
-    next->EFlags &= ~0x100u;
-    context_transfer(false, next);
-}
-
-/* Assembly consumes compiler-derived offsets into the same native TLS object. */
-const uint32_t context_host_continuation_offset = offsetof(runtime_host_tls_t, context.context_host_continuation);
-const uint32_t context_syscall_gates_offset = offsetof(runtime_host_tls_t, syscall_gates);
-
-/* ThreadBasicInformation uses the native layout of this build. */
+/* ThreadBasicInformation and TLS pointers use this build's native layout. */
 typedef struct context_thread_basic_information {
     NTSTATUS exit_status;
     PVOID teb;
@@ -182,58 +152,88 @@ static runtime_host_tls_t * context_thread_target(runtime_thread_record_t *recor
     uintptr_t offset = (uintptr_t)&runtime_host_tls_block - (uintptr_t)local_root[_tls_index];
     return (runtime_host_tls_t *)(target_root[_tls_index] + offset);
 }
-void context_thread_suspend(runtime_thread_record_t *record)
+
+void context_transfer(runtime_thread_record_t * thread, bool to_guest, const CONTEXT * next)
 {
-    BYTE *teb = NULL;
-    runtime_host_tls_t *tls = context_thread_target(record, &teb);
-    DWORD length = (DWORD)g_context_size;
-    BYTE *storage = __builtin_alloca(length);
-    CONTEXT *current = NULL;
-    DWORD flags = g_context_flags | CONTEXT_FLOATING_POINT | CONTEXT_DEBUG_REGISTERS;
-    if (!InitializeContext2(storage, flags, &current, &length, g_context_xstate))
-        common_failure_fatal("runtime_failure operation=InitializeContext2(suspend) error=%u", (unsigned)GetLastError());
-    if (g_context_xstate && !SetXStateFeaturesMask(current, g_context_xstate))
-        common_failure_fatal("runtime_failure operation=SetXStateFeaturesMask(suspend) error=%u", (unsigned)GetLastError());
-    HANDLE thread = (HANDLE)(uintptr_t)record->identity_handle;
-    if (!GetThreadContext(thread, current))
-        common_failure_fatal("runtime_failure operation=GetThreadContext(suspend) error=%u", (unsigned)GetLastError());
+    runtime_host_tls_t * caller = common_thread_tls();
+    bool current = thread == caller->record;
+    BYTE * teb = (BYTE *)NtCurrentTeb();
+    runtime_host_tls_t * tls = current ? caller : context_thread_target(thread, &teb);
+    context_thread_env_t * env = &tls->context;
+    environment_save(env, !to_guest, teb);
+    environment_install(env, to_guest, teb);
+    if (current) {
+        NTSTATUS status = NtContinue((CONTEXT *)next, FALSE);
+        environment_install(env, !to_guest, teb);
+        common_failure_fatal("runtime_failure operation=NtContinue status=0x%08x", (unsigned)status);
+    }
+    if (!SetThreadContext((HANDLE)(uintptr_t)thread->identity_handle, next))
+        common_failure_fatal("runtime_failure operation=SetThreadContext(context) error=%u", (unsigned)GetLastError());
+    if (!to_guest) env->host_context->ContextFlags = 0;
+}
+
+__declspec(noreturn) void context_first_landing(void)
+{
+    runtime_host_tls_t * tls = &runtime_host_tls_block;
+    if (!common_host_tls_slot || !tls->record->runtime_thread_uc) runtime_thread_open();
+    CONTEXT * next = tls->context.host_context;
+    context_host_capture(next);
 #if defined(_WIN64)
-    uintptr_t sp = (uintptr_t)current->Rsp;
+    next->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    next->Rip = (uintptr_t)runtime_thread_entry;
+    next->Rsp = (tls->context.host_stack_base & ~UINT64_C(15)) - 0x28;
+    *(uintptr_t *)(uintptr_t)next->Rsp = 0;
 #else
-    uintptr_t sp = current->Esp;
+    next->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    next->Eip = (DWORD)(uintptr_t)runtime_thread_entry;
+    next->Esp = (DWORD)((tls->context.host_stack_base & ~UINT64_C(15)) - 4);
+    *(uintptr_t *)(uintptr_t)next->Esp = 0;
 #endif
-    if (sp < tls->context.host_deallocation_stack || sp >= tls->context.host_stack_base) return;
-    if (!record->suspended_host_allocation) record->suspended_host_allocation = common_alloc(g_context_size);
-    length = (DWORD)g_context_size;
-    if (!InitializeContext2(record->suspended_host_allocation, flags, &record->suspended_host_context,
-        &length, g_context_xstate))
-        common_failure_fatal("runtime_failure operation=InitializeContext2(saved HOST) error=%u", (unsigned)GetLastError());
-    if (g_context_xstate && !SetXStateFeaturesMask(record->suspended_host_context, g_context_xstate))
-        common_failure_fatal("runtime_failure operation=SetXStateFeaturesMask(saved HOST) error=%u", (unsigned)GetLastError());
-    if (!CopyContext(record->suspended_host_context, flags, current))
-        common_failure_fatal("runtime_failure operation=CopyContext(saved HOST) error=%u", (unsigned)GetLastError());
-    environment_save(&tls->context, false, teb);
-    context_guest_export(record->runtime_thread_uc, current);
+    next->EFlags &= ~0x100u;
+    context_transfer(tls->record, false, next);
+    __builtin_unreachable();
+}
+
+/* Assembly consumes compiler-derived offsets into the same native TLS object. */
+const uint32_t context_host_offset = offsetof(runtime_host_tls_t, context.host_context);
+const uint32_t context_record_offset = offsetof(runtime_host_tls_t, record);
+const uint32_t context_syscall_gates_offset = offsetof(runtime_host_tls_t, syscall_gates);
+
+/* The caller has already suspended this target through the original Windows API. */
+void context_thread_suspend(runtime_thread_record_t * record)
+{
+    BYTE * teb = NULL;
+    runtime_host_tls_t * tls = context_thread_target(record, &teb);
+    CONTEXT * host = tls->context.host_context;
+    DWORD flags = g_context_flags | CONTEXT_FLOATING_POINT | CONTEXT_DEBUG_REGISTERS;
+    host->ContextFlags = flags;
+    if (g_context_xstate && !SetXStateFeaturesMask(host, g_context_xstate))
+        common_failure_fatal("runtime_failure operation=SetXStateFeaturesMask(HOST) error=%u", (unsigned)GetLastError());
+    if (!GetThreadContext((HANDLE)(uintptr_t)record->identity_handle, host))
+        common_failure_fatal("runtime_failure operation=GetThreadContext(HOST) error=%u", (unsigned)GetLastError());
+    DWORD length = (DWORD)g_context_size;
+    BYTE * storage = __builtin_alloca(length);
+    CONTEXT * next = NULL;
+    if (!InitializeContext2(storage, flags, &next, &length, g_context_xstate))
+        common_failure_fatal("runtime_failure operation=InitializeContext2(GUEST) error=%u", (unsigned)GetLastError());
+    if (g_context_xstate && !SetXStateFeaturesMask(next, g_context_xstate))
+        common_failure_fatal("runtime_failure operation=SetXStateFeaturesMask(GUEST) error=%u", (unsigned)GetLastError());
+    context_guest_export(record->runtime_thread_uc, next);
     const int ids[] = {UC_X86_REG_DR0, UC_X86_REG_DR1, UC_X86_REG_DR2, UC_X86_REG_DR3, UC_X86_REG_DR6, UC_X86_REG_DR7};
     uint64_t debug[6] = {0};
     for (unsigned i = 0; i < 6; ++i) {
         uc_err error = uc_reg_read(record->runtime_thread_uc, ids[i], &debug[i]);
         if (error != UC_ERR_OK) common_failure_fatal("runtime_failure operation=uc_reg_read(suspend debug) error=%u", (unsigned)error);
     }
-    current->Dr0 = (uintptr_t)debug[0]; current->Dr1 = (uintptr_t)debug[1];
-    current->Dr2 = (uintptr_t)debug[2]; current->Dr3 = (uintptr_t)debug[3];
-    current->Dr6 = (uintptr_t)debug[4]; current->Dr7 = (uintptr_t)debug[5];
-    environment_install(&tls->context, true, teb);
-    if (!SetThreadContext(thread, current))
-        common_failure_fatal("runtime_failure operation=SetThreadContext(suspend GUEST) error=%u", (unsigned)GetLastError());
+    next->Dr0 = (uintptr_t)debug[0]; next->Dr1 = (uintptr_t)debug[1];
+    next->Dr2 = (uintptr_t)debug[2]; next->Dr3 = (uintptr_t)debug[3];
+    next->Dr6 = (uintptr_t)debug[4]; next->Dr7 = (uintptr_t)debug[5];
+    context_transfer(record, true, next);
 }
-void context_thread_resume(runtime_thread_record_t *record)
+
+void context_thread_resume(runtime_thread_record_t * record)
 {
-    if (!record->suspended_host_context || !record->suspended_host_context->ContextFlags) return;
-    BYTE *teb = NULL;
-    runtime_host_tls_t *tls = context_thread_target(record, &teb);
-    environment_install(&tls->context, false, teb);
-    if (!SetThreadContext((HANDLE)(uintptr_t)record->identity_handle, record->suspended_host_context))
-        common_failure_fatal("runtime_failure operation=SetThreadContext(resume HOST) error=%u", (unsigned)GetLastError());
-    record->suspended_host_context->ContextFlags = 0;
+    BYTE * teb = NULL;
+    runtime_host_tls_t * tls = context_thread_target(record, &teb);
+    context_transfer(record, false, tls->context.host_context);
 }

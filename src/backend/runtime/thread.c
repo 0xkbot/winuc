@@ -50,12 +50,12 @@ void runtime_thread_open(void)
             tls->context.host_deallocation_stack = (uintptr_t)stack.StackAllocationBase;
         }
     }
-    if (!tls->common.thread_log_file) {
+    if (!tls->thread_log_file) {
         size_t capacity = wcslen(g_trace_dir) + 48;
         wchar_t * path = common_alloc(capacity * sizeof(wchar_t));
         _snwprintf(path, capacity, L"%ls\\%lu-%lu.log", g_trace_dir,
             GetCurrentProcessId(), GetCurrentThreadId());
-        tls->common.thread_log_file = (uintptr_t)CreateFileW(path, GENERIC_WRITE,
+        tls->thread_log_file = (uintptr_t)CreateFileW(path, GENERIC_WRITE,
             FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         common_free(path);
     }
@@ -83,6 +83,7 @@ void runtime_tls_prepare(void)
 void runtime_thread_entry(void)
 {
     runtime_host_tls_t * tls = common_thread_tls();
+    tls->context.host_context->ContextFlags = 0;
     uc_engine * uc = tls->record->runtime_thread_uc;
     if (!uc) {
 #if defined(_WIN64)
@@ -147,6 +148,6 @@ void runtime_thread_detach(void)
     if (tls->runtime_tls_view.allocation) common_free(tls->runtime_tls_view.allocation);
     if (tls->runtime_thread_host_stack_allocation)
         RtlFreeUserStack((void *)(uintptr_t)tls->runtime_thread_host_stack_allocation);
-    if (tls->common.thread_log_file) CloseHandle((HANDLE)(uintptr_t)tls->common.thread_log_file);
+    if (tls->thread_log_file) CloseHandle((HANDLE)(uintptr_t)tls->thread_log_file);
     context_env_close();
 }

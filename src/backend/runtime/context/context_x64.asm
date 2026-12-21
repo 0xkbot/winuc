@@ -1,6 +1,7 @@
 EXTERN _tls_index:DWORD
 EXTERN common_host_tls_slot:BYTE
-EXTERN context_host_continuation_offset:DWORD
+EXTERN context_host_offset:DWORD
+EXTERN context_record_offset:DWORD
 EXTERN context_syscall_gates_offset:DWORD
 EXTERN common_thread_tls:PROC
 EXTERN context_transfer:PROC
@@ -43,11 +44,13 @@ context_landing PROC
     call common_thread_tls
     test rax, rax
     jz first_landing
-    mov r11d, [context_host_continuation_offset]
-    mov rdx, [rax+r11]
-    test rdx, rdx
-    jz first_landing
-    xor ecx, ecx
+    mov r11d, [context_host_offset]
+    mov r8, [rax+r11]
+    cmp DWORD PTR [r8+30h], 0
+    je first_landing
+    mov r11d, [context_record_offset]
+    mov rcx, [rax+r11]
+    xor edx, edx
     call context_transfer
 first_landing:
     call context_first_landing
@@ -142,8 +145,6 @@ context_access_call PROC FRAME
     mov r9, [rax+18h]
     mov r10, [rax+20h]
     mov [rsp+20h], r10
-    mov r10, [rax+28h]
-    mov [rsp+28h], r10
     call runtime_access_guest
 context_access_call ENDP
 
@@ -164,8 +165,6 @@ context_atomic_call PROC FRAME
     mov r9, [rax+18h]
     mov r10, [rax+20h]
     mov [rsp+20h], r10
-    mov r10, [rax+28h]
-    mov [rsp+28h], r10
     call runtime_atomic_guest
 context_atomic_call ENDP
 

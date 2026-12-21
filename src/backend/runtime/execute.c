@@ -70,74 +70,73 @@ void runtime_execute(uc_engine * uc)
     if (!InitializeContext2(fault_storage, g_context_flags, &fault, &length, g_context_xstate))
         common_failure_fatal("runtime_failure operation=InitializeContext2(fault) error=%u", (unsigned)GetLastError());
     for (;;) {
-        CONTEXT host = {0};
+        runtime_cache_sync(uc);
+        runtime_tls_prepare();
+        uc->cpu->halted = 0;
+        uc->vm_start(uc);
+        if (uc->stop_request || uc->invalid_error != UC_ERR_OK) break;
+        runtime_cpu_state_t cpu = {0};
+        uc_win_x86_state_get(uc, &cpu);
+        runtime_exit_kind_t kind = uc->win_exit.kind;
+        region_info_t region = {0};
+        if (kind == RUNTIME_EXIT_NONE && region_lookup(cpu.pc, &region)) continue;
+        EXCEPTION_RECORD64 record = {0};
+        EXCEPTION_RECORD native_record = {0};
+        bool first = true;
+        switch (kind) {
+        case RUNTIME_EXIT_NONE:
+            call_prepare(&tls->call, &cpu, cpu.pc);
+            break;
+        case RUNTIME_EXIT_SYSCALL: {
+            gaddr_t continuation = cpu.pc, arguments = 0;
+            const api_export_t * function = syscall_prepare(&cpu, uc->win_exit.gate, &arguments);
+            if (function && (function->hook || function->signature))
+                call_log_syscall(&tls->syscall, &cpu, function->name, function->signature, arguments, continuation);
+            break;
+        }
+        case RUNTIME_EXIT_CPU_FAULT:
+            first = runtime_exception_convert(uc, &uc->win_exit.cpu_fault, &record, &cpu);
+            break;
+        case RUNTIME_EXIT_MEMORY_FAULT:
+            record = uc->win_exit.memory_fault;
+            break;
+        case RUNTIME_EXIT_UNHANDLED:
+            __builtin_unreachable(); /* GUEST notification returns via the captured HOST continuation. */
+        }
+        uintptr_t raise_arguments[] = {(uintptr_t)&native_record, (uintptr_t)fault, first};
+        next->ContextFlags = g_context_flags;
+        context_cpu_write(&cpu, next);
+        if (kind == RUNTIME_EXIT_CPU_FAULT || kind == RUNTIME_EXIT_MEMORY_FAULT) {
+            fault->ContextFlags = g_context_flags;
+            context_cpu_write(&cpu, fault);
+            native_record.ExceptionCode = record.ExceptionCode;
+            native_record.ExceptionFlags = record.ExceptionFlags;
+            native_record.ExceptionAddress = (void *)(uintptr_t)record.ExceptionAddress;
+            native_record.NumberParameters = record.NumberParameters;
+            for (DWORD i = 0; i < record.NumberParameters; ++i)
+                native_record.ExceptionInformation[i] = (ULONG_PTR)record.ExceptionInformation[i];
+#if defined(_WIN64)
+            next->Rip = (uintptr_t)context_exception_call;
+            next->Rsp = cpu.gpr[4] - 8;
+            next->Rcx = (uintptr_t)raise_arguments;
+            next->Rdx = cpu.pc;
+#else
+            next->Eip = (DWORD)(uintptr_t)context_exception_call;
+            next->Esp = (DWORD)(cpu.gpr[4] - 4);
+            next->Ecx = (DWORD)(uintptr_t)raise_arguments;
+            next->Edx = (DWORD)cpu.pc;
+#endif
+            next->EFlags &= ~(0x100u | 0x400u);
+        }
+        uc->win_exit.kind = RUNTIME_EXIT_NONE;
         volatile bool resumed = false;
-        context_host_capture(&host);
+        context_host_capture(tls->context.host_context);
         if (!resumed) {
             resumed = true;
-            tls->context.context_host_continuation = &host;
-            runtime_cache_sync(uc);
-            runtime_tls_prepare();
-            uc->cpu->halted = 0;
-            uc->vm_start(uc);
-            if (uc->stop_request || uc->invalid_error != UC_ERR_OK) break;
-            runtime_cpu_state_t cpu = {0};
-            uc_win_x86_state_get(uc, &cpu);
-            runtime_exit_kind_t kind = uc->win_exit.kind;
-            region_info_t region = {0};
-            if (kind == RUNTIME_EXIT_NONE && region_lookup(cpu.pc, &region)) continue;
-            EXCEPTION_RECORD64 record = {0};
-            EXCEPTION_RECORD native_record = {0};
-            bool first = true;
-            switch (kind) {
-            case RUNTIME_EXIT_NONE:
-                call_prepare(&tls->call, &cpu, cpu.pc);
-                break;
-            case RUNTIME_EXIT_SYSCALL: {
-                gaddr_t continuation = cpu.pc, arguments = 0;
-                const api_export_t * function = syscall_prepare(&cpu, uc->win_exit.gate, &arguments);
-                if (function && (function->hook || function->signature))
-                    call_log_syscall(&tls->syscall, &cpu, function->name, function->signature, arguments, continuation);
-                break;
-            }
-            case RUNTIME_EXIT_CPU_FAULT:
-                first = runtime_exception_convert(uc, &uc->win_exit.cpu_fault, &record, &cpu);
-                break;
-            case RUNTIME_EXIT_MEMORY_FAULT:
-                record = uc->win_exit.memory_fault;
-                break;
-            case RUNTIME_EXIT_UNHANDLED:
-                __builtin_unreachable(); /* GUEST notification returns via the captured HOST continuation. */
-            }
-            uintptr_t raise_arguments[] = {(uintptr_t)&native_record, (uintptr_t)fault, first};
-            next->ContextFlags = g_context_flags;
-            context_cpu_write(&cpu, next);
-            if (kind == RUNTIME_EXIT_CPU_FAULT || kind == RUNTIME_EXIT_MEMORY_FAULT) {
-                fault->ContextFlags = g_context_flags;
-                context_cpu_write(&cpu, fault);
-                native_record.ExceptionCode = record.ExceptionCode;
-                native_record.ExceptionFlags = record.ExceptionFlags;
-                native_record.ExceptionAddress = (void *)(uintptr_t)record.ExceptionAddress;
-                native_record.NumberParameters = record.NumberParameters;
-                for (DWORD i = 0; i < record.NumberParameters; ++i)
-                    native_record.ExceptionInformation[i] = (ULONG_PTR)record.ExceptionInformation[i];
-#if defined(_WIN64)
-                next->Rip = (uintptr_t)context_exception_call;
-                next->Rsp = cpu.gpr[4] - 8;
-                next->Rcx = (uintptr_t)raise_arguments;
-                next->Rdx = cpu.pc;
-#else
-                next->Eip = (DWORD)(uintptr_t)context_exception_call;
-                next->Esp = (DWORD)(cpu.gpr[4] - 4);
-                next->Ecx = (DWORD)(uintptr_t)raise_arguments;
-                next->Edx = (DWORD)cpu.pc;
-#endif
-                next->EFlags &= ~(0x100u | 0x400u);
-            }
-            uc->win_exit.kind = RUNTIME_EXIT_NONE;
-            context_transfer(true, next);
+            context_transfer(tls->record, true, next);
+            __builtin_unreachable();
         }
-        tls->context.context_host_continuation = NULL;
+        tls->context.host_context->ContextFlags = 0;
         if (uc->emulation_done) break;
         /* Reconstitute only the source's effective groups in system layout, then
          * merge them with the same Uc; absent groups retain the existing CPU. */
@@ -158,12 +157,11 @@ void runtime_execute(uc_engine * uc)
             uc->invalid_error = UC_ERR_EXCEPTION;
             break;
         }
-        runtime_cpu_state_t cpu = {0};
         uc_win_x86_state_get(uc, &cpu);
         call_return(&tls->call, &cpu);
         syscall_return(&tls->syscall, &cpu);
     }
-    tls->context.context_host_continuation = NULL;
+    tls->context.host_context->ContextFlags = 0;
 }
 
 uc_err runtime_close(uc_engine * uc)

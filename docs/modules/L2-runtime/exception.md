@@ -270,7 +270,7 @@ SIMD 的 `simd_cause` 为本次操作未屏蔽的异常原因，不能从含历�
 
 两种后端共用 `runtime_exception_convert` 消费各自异常处理范围内的故障事实并填写 `EXCEPTION_RECORD64`；记录不带 UC 错误或自有阶段标记。该内部记录保留64位数值，不扩大异常处理范围；WoW64 只转换 x86 故障并沿 x86 异常入口投递，原生 x64 后端转换 AMD64 故障并沿 AMD64 异常入口投递，系统调用边界按各自格式转换记录和 CONTEXT。返回的 FirstChance 直接用于该次系统调用，不转存到自有结果包。转换不读取指令、不取得可执行槽。fast-fail 使用现有 `NtRaiseException` 的第二次分派输入，不进入用户首轮处理。
 
-初始化在 guest 执行前测量实际使用的断点 PC 调整。HOST 的原调用帧保留实际 ABI 续行；目标测量桩在所属 GUEST 调用环境执行，进入与交回都使用 context_transfer，不另设位数转换。结果直接填写 `runtime_breakpoint_delta`，随后全进程只读，不通过函数桥或专用 getter 取回。`runtime_exception_convert` 在当前 HOST 帧借用 fault、输出记录及 CPU，只准备系统投递输入，不消费或修复样本异常，不执行原生重放。薄投递桩的参数只在真实调用期有效，搜索、展开与续行由 Windows 执行，不持项目锁。`context_trap_raise_resume` 是测量使用的真实返回 PC。
+初始化在 guest 执行前测量实际使用的断点 PC 调整。测量所需的临时故障 CONTEXT 由 RtlCaptureContext 生成；HOST 的实际 ABI 续行另外捕获到 context 唯一槽，准备完成后再切出；目标测量桩在所属 GUEST 调用环境执行，进入与交回都使用 context_transfer，不另设位数转换。结果直接填写 `runtime_breakpoint_delta`，随后全进程只读，不通过函数桥或专用 getter 取回。`runtime_exception_convert` 在当前 HOST 帧借用 fault、输出记录及 CPU，只准备系统投递输入，不消费或修复样本异常，不执行原生重放。薄投递桩的参数只在真实调用期有效，搜索、展开与续行由 Windows 执行，不持项目锁。`context_trap_raise_resume` 是测量使用的真实返回 PC。
 
 ### 断点与单步
 
@@ -293,8 +293,8 @@ static gaddr_t previous_unhandled_filter;
 /* 系统未处理异常回调，使用实际回调 ABI；不增加公开 C 导出。
  * WoW64 只消费系统交付的 x86 异常记录与现场，不接收或补造 AMD64 故障现场。
  * info、ExceptionRecord、ContextRecord 均由本次 Windows 调用持有。
- * 本线程 GUEST 执行的 context_host_continuation 指向仍存活的 HOST 帧时，将通知交给同一 Uc；
- * 经 common_thread_tls() 借用该地址，以 HOST 帧真实 ABI 解释，不增加有效性标记或续行副本。
+ * 本线程 GUEST 执行时，唯一 host_context 保存了仍可恢复的 HOST 续行时，将通知交给同一 Uc；
+ * 经 common_thread_tls() 读取同一槽的有效 CPU 组，以 HOST 帧真实 ABI 解释，不增加有效性标记或续行副本。
  * 原过滤器先在实际 Windows 帧中执行；EXCEPTION_CONTINUE_EXECUTION 交系统恢复。
  * 原过滤器返回 EXCEPTION_CONTINUE_SEARCH/EXCEPTION_EXECUTE_HANDLER 时，有分析调用才转 UC 通知；
  * 无消费者时原样交回 Windows，没有原过滤器则返回 EXCEPTION_CONTINUE_SEARCH。
@@ -315,7 +315,7 @@ flowchart TD
     INIT["runtime_exception_init<br/>SetUnhandledExceptionFilter 登记一次<br/>借用原过滤器返回值"] --> READY["Windows/Wine 标准未处理入口"]
     READY --> OLD["有原应用过滤器时先执行<br/>真实受管回调仍使用同一 Uc"]
     OLD -->|要求继续执行| RESUME["向 Windows 返回继续执行<br/>系统恢复其选定现场"]
-    OLD -->|仍未恢复执行| CONSUMER{"本线程 GUEST 的 context_host_continuation<br/>是否指向仍存活 HOST 帧？"}
+    OLD -->|仍未恢复执行| CONSUMER{"本线程 GUEST 的 host_context<br/>是否保存有效 HOST 续行？"}
     CONSUMER -->|无| SEARCH["将原过滤器结果交回 Windows<br/>没有原过滤器则继续搜索"]
     CONSUMER -->|有| INPUT["借用本次 EXCEPTION_RECORD / CONTEXT<br/>复用实际交回现场与 HOST 续行"]
     INPUT --> SWITCH["context_transfer：GUEST → HOST"]
@@ -323,7 +323,7 @@ flowchart TD
     HOST --> PUBLIC["原 UC 收尾并返回 Python<br/>不丢弃 pending，不表示 GUEST 调用完成"]
 ```
 
-该回调是必要的系统入口接线，不接管 VEH/SEH 搜索、系统展开或其它终止路径。它不等于在 GUEST 栈底加入一层自有 `__except`。WoW64 的后端回调只消费系统 x86 分派链交付的 x86 异常记录和 CONTEXT；不从 x86 现场补造 AMD64 故障现场，也不因样本能执行 AMD64 指令而另外登记 x64 回调。HOST 续行地址由 context 模块在本次仍活跃的调用帧中持有，见 [HOST 续行定位槽](context.md#host-续行定位)。
+该回调是必要的系统入口接线，不接管 VEH/SEH 搜索、系统展开或其它终止路径。它不等于在 GUEST 栈底加入一层自有 `__except`。WoW64 的后端回调只消费系统 x86 分派链交付的 x86 异常记录和 CONTEXT；不从 x86 现场补造 AMD64 故障现场，也不因样本能执行 AMD64 指令而另外登记 x64 回调。HOST 续行由仍活跃的调用帧捕获到 context 唯一槽，见 [HOST 现场唯一槽](context.md#host-现场的唯一存储)。
 
 机制依据：[SetUnhandledExceptionFilter](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setunhandledexceptionfilter)（进程范围登记、原地址及故障线程回调）、[Windows 未处理异常与终止](../../windows/termination.md#未处理异常与终止)。
 
@@ -355,7 +355,7 @@ Windows/Wine 的分派、搜索、展开、恢复与终止沿系统原流程执�
 | UC 错误通知 | 系统到达[未处理异常回调](#未处理异常通知)后，消费其真实记录，经同一切换返回 `UC_ERR_EXCEPTION`；Python 仍沿原绑定呈现，不主动展开，不保证可靠恢复 |
 | 系统帧 ABI | WoW64 只处理 x86 异常，不处理跨位数异常；系统内部转换仍交 Windows/Wine。原生 x64 后端处理自己的 AMD64 异常；平台选择只读 `g_platform_wine` |
 
-GUEST 异常在实际 GUEST 栈上由系统搜索与展开；HOST 续行由本次仍活跃的调用帧持有，通过 [HOST 续行定位槽](context.md#host-续行定位)借用地址。未处理通知不依赖后端另造的库调用底部 SEH，也不因切回 HOST 而完成 GUEST 栈展开。后端实际失败的记录与终止见[失败边界](#失败边界)。
+GUEST 异常在实际 GUEST 栈上由系统搜索与展开；HOST 续行由仍活跃的调用帧捕获，保存在 [HOST 现场唯一槽](context.md#host-现场的唯一存储)。未处理通知不依赖后端另造的库调用底部 SEH，也不因切回 HOST 而完成 GUEST 栈展开。后端实际失败的记录与终止见[失败边界](#失败边界)。
 
 ## 平台约束
 

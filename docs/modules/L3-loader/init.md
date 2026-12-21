@@ -125,6 +125,8 @@ loader 作为最高组合点调用 runtime 各功能的初始化；handler 是 r
 
 `loader_run` 解释映像和公开 RUN 参数，在同一个真实 GUEST 启动调用帧中顺序执行初始化及目标。调用帧持有启动 CONTEXT、实际参数与返回关系；runtime 只执行准备好的现场，不按 HOST 阶段反复启动 TLS、DllMain 或目标。停止时该 GUEST 帧保留，后续 emu_start 从当前 CPU 和栈继续，不重新解释已经执行的初始化。
 
+布置执行现场前，`loader_run` 通过原寄存器读取入口触发 Unicorn 的延迟 CPU 初始化，实际失败沿原 `uc_err` 返回；读取的 PC 不用于选择目标。这次访问承担 CPU 建立，不能因 PC 未被后续消费而直接删除。
+
 ```c
 /* 当前线程 HOST 调用，不持项目锁，不在 VEH 中；可等待 Windows 调用及 callback。
  * entry == 0 使用默认目标，否则是相对实际 image_base 的 RVA。

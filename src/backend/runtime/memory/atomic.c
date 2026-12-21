@@ -21,10 +21,12 @@ void runtime_atomic_cmpxchg_direct(uint64_t address, unsigned size,
 
 __declspec(noreturn) void runtime_atomic_guest(uintptr_t address, unsigned size,
     const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value,
-    runtime_atomic_value_t * observed, const CONTEXT * return_host)
+    runtime_atomic_value_t * observed)
 {
     runtime_atomic_cmpxchg_direct(address, size, compare, value, observed);
-    context_transfer(false, return_host);
+    runtime_host_tls_t * tls = common_thread_tls();
+    context_transfer(tls->record, false, tls->context.host_context);
+    __builtin_unreachable();
 }
 
 void runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
@@ -41,9 +43,8 @@ void runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
         common_failure_fatal("runtime_failure operation=InitializeContext2(CAS) error=%u", (unsigned)GetLastError());
     context_cpu_write(&cpu, next);
     next->EFlags &= ~(0x100u | 0x400u);
-    CONTEXT host = {0};
     uintptr_t arguments[] = {(uintptr_t)address, size, (uintptr_t)compare,
-        (uintptr_t)value, (uintptr_t)observed, (uintptr_t)&host};
+        (uintptr_t)value, (uintptr_t)observed};
 #if defined(_WIN64)
     next->Rip = (uintptr_t)context_atomic_call;
     next->Rsp = cpu.gpr[4] - 8;
@@ -54,9 +55,11 @@ void runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
     next->Ecx = (DWORD)(uintptr_t)arguments; next->Edx = (DWORD)cpu.pc;
 #endif
     volatile bool resumed = false;
-    context_host_capture(&host);
+    context_host_capture(tls->context.host_context);
     if (!resumed) {
         resumed = true;
-        context_transfer(true, next);
+        context_transfer(tls->record, true, next);
+        __builtin_unreachable();
     }
+    tls->context.host_context->ContextFlags = 0;
 }

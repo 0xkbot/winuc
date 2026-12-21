@@ -23,8 +23,8 @@ void runtime_cache_sync(uc_engine * uc);
 void runtime_cache_attach(uc_engine * uc);
 void runtime_cache_detach(void);
 __declspec(noreturn) void runtime_access_guest(uintptr_t actual, unsigned size, bool write,
-    uint64_t value, uint64_t * result, const CONTEXT * return_host);
+    uint64_t value, uint64_t * result);
 __declspec(noreturn) void runtime_atomic_guest(uintptr_t address, unsigned size,
     const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value,
-    runtime_atomic_value_t * observed, const CONTEXT * return_host);
+    runtime_atomic_value_t * observed);
 #endif

@@ -150,7 +150,7 @@ CPU 传输类型 `runtime_cpu_segment_t`、`runtime_cpu_state_t` 归 `context.h`
 
 HOST/GUEST 使用本构建的同一 ABI、各自独立的栈和环境。context_transfer 安装目标现场及环境，到达真实续行即完成切换，其后的函数调用和返回沿该端真实调用帧执行。API 与系统门均按本构建 ABI 选择 handler、签名及日志，不保留未监控的另一位数执行通道。
 
-execute 一侧的边界：[执行入口与宿主续行](#执行入口与宿主续行)定义谁可以进入执行、宿主续行由哪个真实调用帧持有；[公开执行与返回](#公开执行与返回)定义正常返回、异常与停止条件的结果通道；[停止与继续](#停止与继续)定义停止后保留的现场及再次执行入口；[实例状态](#实例状态)与[实例关闭](#实例关闭)定义 Uc 自有资源的期限。现场采集、系统布局转换、续行槽存储、线程环境字段与 NX 归 context。
+execute 一侧的边界：[执行入口与宿主续行](#执行入口与宿主续行)定义谁可以进入执行、宿主续行由哪个真实调用帧捕获；[公开执行与返回](#公开执行与返回)定义正常返回、异常与停止条件的结果通道；[停止与继续](#停止与继续)定义停止后保留的现场及再次执行入口；[实例状态](#实例状态)与[实例关闭](#实例关闭)定义 Uc 自有资源的期限。现场采集、系统布局转换、续行槽存储、线程环境字段与 NX 归 context。
 
 ## 执行入口与宿主续行
 
@@ -160,11 +160,11 @@ execute 一侧的边界：[执行入口与宿主续行](#执行入口与宿主�
 | hook 内 emu_stop | 只是停止请求，不产生重入入口；不增加预检、拒绝码或外层执行保存恢复 |
 | Windows 真实 callback | Windows 调用受管代码时，经同一上下文切换恢复 HOST 并使用同一 Uc 仿真；回调离开受管代码后恢复 GUEST，继续原 Windows 调用帧 |
 | 原生交接 | 沿同一循环继续，不重新初始化执行限制 |
-| 调度 | 只控制当前 Uc；其它线程交 Windows，样本/脚本负责同步；Suspend 原调用成功后将 HOST CONTEXT 保存到身份记录，再安装目标 GUEST 上下文；Resume 从记录恢复 HOST（含硬件调试组）及既有环境，再调用原入口，见 [线程职责](handler/thread.md#线程职责) |
+| 调度 | 只控制当前 Uc；其它线程交 Windows，样本/脚本负责同步；Suspend 原调用成功后将 HOST CONTEXT 保存到配对环境的唯一 HOST 槽，再安装目标 GUEST 上下文；Resume 从同一槽恢复 HOST（含硬件调试组）及既有环境，再调用原入口，见 [线程职责](handler/thread.md#线程职责) |
 
 上层已准备的普通函数调用与 `uc_emu_start` 共用该执行核心；begin/until/count/timeout、hook 异常及 uc_err 沿原 UC 契约。
 
-宿主续行在每轮进入 Unicorn 内层前由本次实际 HOST 调用帧捕获；该帧覆盖仿真中按实际页面语义进入 GUEST 的访问，以及内层退出后的原生调用，其借用地址存放于 context 的 [HOST 续行定位](context.md#host-续行定位)；切回时安装同一份现场并沿原 C 调用链继续。公开执行返回后不再借用该帧，见[执行边界](#执行边界)。
+宿主续行在本次 GUEST 目标准备完成、实际切出 HOST 前，直接捕获到配对环境的[唯一 HOST 现场](context.md#host-现场的唯一存储)。运行 Unicorn 时不提前保留旧 HOST 续行；访存和原子访问中的同步 GUEST 调用也使用同一槽。恢复后沿原捕获点继续并清零 ContextFlags，公开返回结束本次现场有效期，不释放线程期存储。
 
 ## 公开执行与返回
 
@@ -238,7 +238,7 @@ Unicorn 执行循环以本线程内仍存活的捕获帧的专用跳转返回，
 
 | 状态 / 动作 | 保留与处理 |
 |---|---|
-| 分析停止（`emu_stop` / `runtime_exit_request`） | 保留 Uc CPU、TLS Uc 引用、GUEST 环境及真实在途栈；本次 HOST 调用返回前结束局部续行的地址借用（[HOST 续行定位](context.md#host-续行定位)）；pending 与在途 Windows 调用保留 |
+| 分析停止（`emu_stop` / `runtime_exit_request`） | 保留 Uc CPU、TLS Uc 引用、GUEST 环境及真实在途栈；本次 HOST 调用返回前结束唯一槽中该次现场的有效期（[HOST 现场唯一存储](context.md#host-现场的唯一存储)）；pending 与在途 Windows 调用保留 |
 | 原生调用阻塞时停止 | 保留停止请求，待控制返回后端再消费；不捕获任意 HOST/JIT 暂停点作为 guest CPU |
 | 继续同一次调用（再次 `emu_start`） | 从当前 PC、寄存器与栈继续；捕获新的 HOST 续行，不引用已返回帧，不恢复旧快照；普通 ret、分派及展开交 Windows |
 | 新 RUN | 沿既定布置准备新调用；不完成、取消或展开旧调用；不能覆盖仍被使用的资源 |
@@ -321,15 +321,15 @@ flowchart TD
 flowchart TD
     ENTRY["uc_emu_start"] --> CORE["uc_emu_start_internal<br/>原 UC 参数、停止条件、计时线程"]
     CORE --> EXEC["HOST：runtime_execute(uc)<br/>使用 TLS 中本线程唯一 Uc"]
-    EXEC --> CAPTURE["捕获本轮仍存活的 HOST 续行并借用到 context 槽"]
-    CAPTURE --> VM["Unicorn 内层执行、用户 hooks"]
+    EXEC --> VM["Unicorn 内层执行、用户 hooks"]
     VM -->|真实 Windows 页面访问| ACCESS["GUEST 完成本次实际读写；正常完成后交回内层调用点"]
     ACCESS -->|Windows 最终未处理| UNHANDLED
     VM --> REASON{"实际退出原因"}
     REASON -->|原生目标 / 系统门| INPUT["HOST：按本次 ABI 准备目标 CONTEXT<br/>调用准备、系统门参数适配、日志均为本端普通函数"]
     REASON -->|hook 未消费的仿真故障| FAULT["HOST：转换实际故障事实<br/>准备 Windows 记录与 GUEST 投递现场"]
-    INPUT --> SWITCH["context_transfer：HOST → GUEST<br/>安装目标执行模式、现场及独立环境"]
-    FAULT --> SWITCH
+    INPUT --> CAPTURE["准备完成后捕获 HOST 到唯一槽"]
+    FAULT --> CAPTURE
+    CAPTURE --> SWITCH["context_transfer：HOST → GUEST<br/>安装目标执行模式、现场及独立环境"]
     SWITCH --> GUEST["GUEST：真实目标函数 / 系统门 / 异常投递<br/>沿本端真实调用帧执行"]
     GUEST -->|执行受管代码，含 callback / 返回样本| BACK["受管 NX 保存 Windows 已捕获的必要现场<br/>context_transfer 直接恢复原 HOST 续行及环境"]
     BACK --> IMPORT["HOST：导入同一 Uc<br/>仅匹配真实返回时由 call_return / syscall_return 消费日志"]
@@ -340,7 +340,7 @@ flowchart TD
     NOTICE --> RETURN
     CALLER --> RESULT["HOST：合入来源现场<br/>沿原调用分支消费结果"]
     RESULT --> RETURN
-    REASON -->|原 UC 停止| RETURN["结束本次 HOST 续行借用，保留 TLS Uc<br/>原 UC 收尾并等待计时线程结束，返回 uc_err"]
+    REASON -->|原 UC 停止| RETURN["结束本次 HOST 现场有效期，保留 TLS Uc<br/>原 UC 收尾并等待计时线程结束，返回 uc_err"]
 ```
 
 系统未处理回调将本次记录按值写入 win_exit.memory_fault，kind 置 UNHANDLED，并在既有 context_nx_* 槽保存故障 CPU 的有效组。同一次切换恢复 HOST 后，execute 消费记录及 CPU，写线程通知日志并设置 UC_ERR_EXCEPTION；不再投递、不保存系统指针、不结束在途 GUEST 帧。

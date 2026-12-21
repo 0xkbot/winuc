@@ -10,13 +10,13 @@ flowchart TD
     hit -->|是| executable{current_x 为真？}
     executable -->|是| exec[按页面语义读取当前页指令字节]
     executable -->|否| fault[报告 guest 取指 AV，ExceptionInformation 第 0 项为 8<br/>不登记、不执行该页，交既有环境切换后的系统入口投递]
-    hit -->|否：普通模块| native[按当前 Uc CPU 准备原生续行<br/>context_transfer(true) 恢复 GUEST 现场及环境<br/>继续真实目标或原 Windows 调用帧]
+    hit -->|否：普通模块| native[按当前 Uc CPU 准备原生续行<br/>context_transfer(thread, true, next) 恢复 GUEST 现场及环境<br/>继续真实目标或原 Windows 调用帧]
     exec --> cache[交原 UC 翻译与执行<br/>缓存失效由实际变更触发]
 ```
 
 判定点在读取指令字节处。Unicorn 在执行前先检查 `until` / exits 并停止，取代码页阶段只填充 TLB，不读取指令字节，因此终点判断先于归属判定生效，见[执行主线](../../../architecture.md#执行主线)。真实返回与展开入口按普通原生目标执行；仿真 store 不触发登记，每次实际访问仍遵循[页面语义](#页面语义)。
 
-非受管取指经 `context_transfer(true, …)` 恢复 GUEST 的实际模式、CPU 现场、独立栈和线程环境，再执行真实 Windows 目标。样本 callback 由 NX 接管后使用同一 Uc 仿真，其原生调用和返回仍恢复 GUEST，沿原 Windows 调用帧继续；交接边界见 [context](../context.md#切换完成边界)。
+非受管取指经 `context_transfer(thread, true, …)` 恢复 GUEST 的实际模式、CPU 现场、独立栈和线程环境，再执行真实 Windows 目标。样本 callback 由 NX 接管后使用同一 Uc 仿真，其原生调用和返回仍恢复 GUEST，沿原 Windows 调用帧继续；交接边界见 [context](../context.md#切换完成边界)。
 
 ## 页面语义
 
@@ -69,10 +69,10 @@ void runtime_memory_fault(uc_engine * uc, const EXCEPTION_RECORD64 * record);
  * 借用限于本次真实调用期，不建立页面副本、探测请求、异常包或回切队列。 */
 uint64_t runtime_access_read(uc_engine * uc, uint64_t address, unsigned size);
 void runtime_access_write(uc_engine * uc, uint64_t address, unsigned size, uint64_t value);
-/* memory_int.h 声明，access.c 实现，仅固定汇编调用点使用。actual 为当前真实地址；return_host/result 由仍存活的本次 HOST 帧持有。
+/* memory_int.h 声明，access.c 实现，仅固定汇编调用点使用。actual 为当前真实地址；result 由仍存活的本次 HOST 帧持有；HOST 现场直接定位配对环境的唯一槽。
  * GUEST 按本构建 ABI 做一次 memcpy，系统成功后沿同一切换交回；不捕获、修补或重投递原生异常。 */
 __declspec(noreturn) void runtime_access_guest(uintptr_t actual, unsigned size, bool write, uint64_t value,
-    uint64_t * result, const CONTEXT * return_host);
+    uint64_t * result);
 /* HOST 保存续行及实际 ABI 参数；固定 GUEST 调用点在环境安装后建立真实调用帧。
  * 源 CPU 仍归同一 Uc，内部访问为实际 ABI 清除安装现场的 TF 和 DF，不修改 Uc 的原标志。 */
 static uint64_t access_guest_call(uc_engine * uc, uint64_t address, unsigned size,
@@ -85,8 +85,8 @@ static uint64_t access_guest_call(uc_engine * uc, uint64_t address, unsigned siz
 
 ```c
 /* context.h 的内部汇编入口，context_x86/x64.asm 实现。仅 access_guest_call 安装后到达。
- * arguments 借用 HOST 当前帧的本构建 ABI 实参：AMD64 为六个本机字；
- * x86 为七个本机字（uint64_t value 按低、高两字交付）。
+ * arguments 借用 HOST 当前帧的本构建 ABI 实参：AMD64 为五个本机字；
+ * x86 为六个本机字（uint64_t value 按低、高两字交付）。
  * origin_pc 是同一 Uc 的原调用位置，入口在 GUEST 写入返回槽，再按真实 ABI 调用 runtime_access_guest。
  * x64 以 RBP 锚定实际动态对齐帧并提供 unwind 信息；x86 使用实际 cdecl 参数位置。
  * 此入口不切换环境、不选择目标，不建立通用调用包、队列或异常重投递协议。 */

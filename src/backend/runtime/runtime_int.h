@@ -10,20 +10,11 @@ enum { TIME_UNITS_PER_SECOND = 10000000, TIME_UNITS_PER_MS = 10000 };
 /* runtime_int.h；配对建立时发布，解除配对时摘链；Uc 关闭不删除记录。
  * 身份叶锁保护链和 Uc 槽；缓存字段按 cache 模块的叶锁契约访问。
  * 本线程经 TLS 块 record 指针取得，不保存第二份 Uc，也不为系统 TLS 更新保存地址。
- * Suspend/Resume 在身份锁外读写暂停现场；样本负责这些调用及目标生命周期的同步，
+ * Suspend/Resume 在身份锁外访问目标 context 唯一现场；样本负责调用及目标生命周期的同步，
  * 身份锁不保护样本操作顺序，不跨原 Windows 调用或现场安装持有。 */
 typedef struct runtime_thread_record {
     uint64_t identity_handle;    /* 配对取得的真实当前线程句柄；解除配对摘链后锁外关闭。 */
     uc_engine * runtime_thread_uc;   /* 唯一 Uc 权威槽；Uc 建立写入，关闭或线程回收清除；执行开始/停止/返回不改写。 */
-    /* 首次需要保存暂停 HOST 现场时从 common 私有堆取得，按实际目标系统格式及
-     * g_context_size 初始化；可容纳本次恢复所需的 CPU/XSTATE 与调试组。
-     * allocation 拥有原分配，context 借用其中 InitializeContext2 定位的 CONTEXT。
-     * 配对建立时两指针为空；分配及布局初始化均在身份锁外完成。
-     * Suspend 捕获后写入现场，Resume 安装后该次内容结束使用；存储留待后续复用。
-     * 捕获成功后 ContextFlags 表示保存现场的有效组；Resume 安装消费后清零，旧内容不再安装。
-     * 这仅表示保存现场的有效期，不表示系统挂起状态或次数；Uc 关闭保留，解除配对在锁外释放 allocation。 */
-    void * suspended_host_allocation;
-    CONTEXT * suspended_host_context;
     struct runtime_thread_record * next; /* 身份链指针，身份叶锁内维护；仅借用各线程记录。 */
     runtime_cache_registration_t cache;      /* 缓存登记节点；cache 叶锁保护，见 [cache](memory/cache.md#缓存事件与登记内部声明)。 */
 } runtime_thread_record_t;
@@ -43,9 +34,9 @@ typedef struct runtime_tls_view {
  * 跨停止、继续及 Uc 关闭保留，线程 detach 仅释放 allocation。
  * 不以 root 的数值推断是否显式写入，也不释放 root 指向的 guest 自有对象。 */
 /* runtime_int.h；HOST 承载版本在 runtime/thread.c 唯一定义变量 runtime_host_tls_block。
- * 首字段为 common_host_tls_t（common.h，含 thread_log_file）；其余字段归各模块所有。 */
+ * thread_log_file 为首字段，trace 经 common_thread_tls 按 uint64_t 读取块首句柄；其余字段归各模块所有。 */
 typedef struct runtime_host_tls {
-    common_host_tls_t common;                        /* 块首：thread_log_file 归 trace；common 经 common_thread_tls 访问 */
+    uint64_t thread_log_file;                        /* thread 登记取得、detach 关闭；trace 借用写入，停止与返回保留。 */
     runtime_thread_record_t * record;        /* 本线程全局线程记录指针；配对建立时写 */
     runtime_tls_view_t runtime_tls_view;             /* thread：静态 TLS 寻址视图 */
     gaddr_t runtime_thread_host_stack_allocation;    /* thread：线程自有 HOST 栈分配基址 */

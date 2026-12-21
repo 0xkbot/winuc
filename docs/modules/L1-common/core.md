@@ -90,13 +90,6 @@ common 私有堆只承担后端自有存储，包括 thread 的固定样本寻�
 ### TLS 定位声明
 
 ```c
-/* HOST 后端模块 TLS 块的前导子结构；runtime_int.h 的 runtime_host_tls_t 以它为首字段。
- * 仅 thread_log_file 为 common 字段，其余字段属于 runtime 各模块。块由 runtime 持有；
- * 布局由承载 ABI 定义（PE32 指针字段为4字节），GUEST 经 common_thread_tls()
- * 与 offsetof 访问同一块。 */
-typedef struct common_host_tls {
-    uint64_t thread_log_file;
-} common_host_tls_t;
 /* common 的 TLS 定位槽（common 自有变量）：保存本线程 HOST 后端块地址。
  * 0 表示本线程尚未建立配对，是"是否已配对"的唯一依据。
  * context_env_open 把 &runtime_host_tls_block 的完整地址写入唯一真实模块槽；
@@ -106,6 +99,7 @@ extern __declspec(thread) void *common_host_tls_slot;
 /* 本真实线程 HOST/GUEST 均可调用，入口按实际 ABI 编译。
  * 按后端承载 PE 对应的系统 TLS 布局，从真实 TEB 当前原表定位本模块的同一槽，
  * 返回槽内 HOST 后端元数据地址，不读取仿真样本表。
+ * 块首为 uint64_t thread_log_file，trace 按该类型读取；完整组合布局归 runtime_int.h。
  * 不取锁、不分配、不阻塞、不切换上下文，借用至配对环境回收，不转移所有权。 */
 void * common_thread_tls(void);
 ```
@@ -122,7 +116,7 @@ HOST/GUEST 的同步文件输出、基本页查询、改权、分配释放、指
 
 CONTEXT 布局状态、初始化与存储接口由 context 唯一持有，common 不保存副本或转发入口；大小、组与有效 mask 的规则统一见[系统布局与复制](../L2-runtime/context.md#系统布局与复制)。
 
-trace 统一持有日志目录、诊断文件与线程日志句柄（[职责与输出](trace.md#职责与输出)），不另外保存目录或句柄副本。
+trace 持有日志目录和诊断文件，线程日志句柄直接存入 runtime 的 HOST 后端 TLS 首字段，由线程登记取得、退出关闭，trace 借用写入（[职责与输出](trace.md#职责与输出)），不另外保存目录或句柄副本。
 
 ### 初始化过程
 
@@ -179,7 +173,7 @@ HOST/GUEST 使用同位数的两套独立上下文，访问唯一后端元数据
 
 | 共同边界 | 约束 |
 |---|---|
-| 现场范围 | HOST 普通续行按本 ABI 保存，NX 按系统有效组消费；暂停 HOST CONTEXT 含硬件调试组，归线程身份记录 |
+| 现场范围 | HOST 普通续行按本 ABI 保存，NX 按系统有效组消费；暂停 HOST CONTEXT 含硬件调试组，与普通续行共用目标 context 的唯一 HOST 槽 |
 | 独立环境 | 切换保存来源并安装目标的栈边界、错误值及 x86 SEH；不复制系统 TLS 根 |
 | 数据访问 | 直接按本构建原生指针和对象布局访问，不因 HOST/GUEST 归属另建服务 |
 | 错误值 | 只随环境切换保存和安装，不逐函数保护 |

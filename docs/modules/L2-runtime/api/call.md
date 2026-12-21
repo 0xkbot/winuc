@@ -207,7 +207,7 @@ HOOK 不保存或恢复 LastError、TEB.LastStatusValue。handler 内部辅助�
 
 UI 的直接确认结果及保留真实回调的确认消息由 [ui](../handler/ui.md#ui-自动确认) 承担。call 不运行 GUI 策略，不合成 DLGPROC 或 TaskDialog 的生命周期与返回值。
 
-Suspend/Resume 按普通原生调用路径经同一线程上下文切换恢复调用方的 GUEST 实际现场、独立栈和线程环境，再进入同原型 handler。Suspend 原调用成功后，handler 将真实 HOST CONTEXT 保存到目标线程身份记录，再安装 Uc 表示的 GUEST；Resume 则先从该记录恢复 HOST CONTEXT（含硬件调试组）及既有 HOST 环境，再调用原入口，Windows 实际恢复后继续仿真。挂起计数和实际结果由 Windows 决定。受管 Get/Set 在 [thread handler](../handler/thread.md#控制流操作时序) 内直接读写目标 Uc CPU。样本的异常、继续、展开及线程退出/终止入口经 runtime 恢复样本环境和原调用帧后直入 Windows。
+Suspend/Resume 按普通原生调用路径经同一线程上下文切换恢复调用方的 GUEST 实际现场、独立栈和线程环境，再进入同原型 handler。Suspend 原调用成功后，handler 将真实 HOST CONTEXT 保存到目标 context 唯一槽，再安装 Uc 表示的 GUEST；Resume 则先从同一槽恢复 HOST CONTEXT（含硬件调试组）及既有 HOST 环境，再调用原入口，Windows 实际恢复后继续仿真。挂起计数和实际结果由 Windows 决定。受管 Get/Set 在 [thread handler](../handler/thread.md#控制流操作时序) 内直接读写目标 Uc CPU。样本的异常、继续、展开及线程退出/终止入口经 runtime 恢复样本环境和原调用帧后直入 Windows。
 
 ## 参数格式化
 

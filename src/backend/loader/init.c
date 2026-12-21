@@ -122,7 +122,8 @@ static void loader_guest_start(uc_engine * uc, uintptr_t target,
     uc->invalid_error = error;
     uc->emulation_done = true;
     runtime_host_tls_t * tls = common_thread_tls();
-    context_transfer(false, tls->context.context_host_continuation);
+    context_transfer(tls->record, false, tls->context.host_context);
+    __builtin_unreachable();
 }
 
 uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
@@ -133,6 +134,7 @@ uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
     bool pe = uc->win_image_kind == UC_WIN_IMAGE_PE_EXE || uc->win_image_kind == UC_WIN_IMAGE_PE_DLL;
     if (!entry && init && uc->win_image_kind == UC_WIN_IMAGE_PE_DLL) target = 0;
     if (!target && !(init && pe)) { *completed = 1; return UC_ERR_OK; }
+    /* 原寄存器入口建立 Unicorn 的延迟 CPU，随后才可直接访问其现场。 */
 #if defined(_WIN64)
     uint64_t pc = 0;
     uc_err error = uc_reg_read(uc, UC_X86_REG_RIP, &pc);

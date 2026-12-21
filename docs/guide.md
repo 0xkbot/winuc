@@ -8,7 +8,7 @@
 
 ## 运行环境
 
-执行控制只作用于当前 `Uc`：`emu_stop`、执行限制或 `run` 返回不自动挂起其它真实线程，继续执行也不更改它们的状态。其它线程按 Windows 调度，样本及分析脚本负责共享数据和 Windows 对象的同步；显式 SuspendThread/ResumeThread 的挂起计数和实际结果仍按原 API 执行，目标 HOST CONTEXT 由 [thread handler](modules/L2-runtime/handler/thread.md#线程职责) 在暂停后保存到身份记录、恢复前还原，交接覆盖硬件调试组。Get/SetContext 的调用时机、同步及使用由样本负责，包括目标正在执行原生 Windows 调用的情况。
+执行控制只作用于当前 `Uc`：`emu_stop`、执行限制或 `run` 返回不自动挂起其它真实线程，继续执行也不更改它们的状态。其它线程按 Windows 调度，样本及分析脚本负责共享数据和 Windows 对象的同步；显式 SuspendThread/ResumeThread 的挂起计数和实际结果仍按原 API 执行，目标 HOST CONTEXT 由 [thread handler](modules/L2-runtime/handler/thread.md#线程职责) 在暂停后保存到目标 context 的唯一 HOST 槽、恢复前从同一槽还原，交接覆盖硬件调试组。Get/SetContext 的调用时机、同步及使用由样本负责，包括目标正在执行原生 Windows 调用的情况。
 
 Unicorn 固定为 **2.1.4**。构建得到的后端是 Windows DLL，在 Windows 或 Wine 中，由与它同位数的 Windows Python 加载。后端普通结构和指针使用承载 ABI 的原生布局，PE32 为32位指针，原生 x64 为64位；GUEST 地址及 CPU 寄存器数值独立保留真实宽度，外部系统调用与回调在实际调用位置采用对应 ABI。
 

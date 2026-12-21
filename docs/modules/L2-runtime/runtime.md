@@ -64,7 +64,7 @@ flowchart TD
 
 execute 维护本次 HOST 执行续行，thread 定位该真实线程唯一 Uc。HOST 与 GUEST 各自使用独立栈和环境；唯一上下文切换恢复同位数目标的实际现场及环境，32 位构建使用 x86，64 位构建使用 AMD64。context_state 只做实际消费者需要的系统现场格式转换，context_veh 只接收所属契约明确的 NX 交接。
 
-跨线程控制区分真实目标和其逻辑 CPU：Suspend handler 先调用原 Windows 入口，成功后采集目标真实 HOST CONTEXT，保存到线程身份记录，再安装 Uc 表示的 GUEST 现场及环境；Resume 从该记录恢复 HOST CONTEXT 及既有 HOST 环境，再调用原入口。暂停交接覆盖硬件调试组，非 CPU 环境复用既有 context 字段，不维护另一套挂起计数或调度。Windows 实际恢复后，目标继续 HOST 中的后端和 Unicorn 执行。Get/SetContext handler 读写目标唯一 Uc 的 GUEST 逻辑 CPU，Resume 保留这些修改；调用时机、同步及上下文使用由样本负责，见[线程职责](handler/thread.md#线程职责)。
+跨线程控制区分真实目标和其逻辑 CPU：Suspend handler 先调用原 Windows 入口，成功后采集目标真实 HOST CONTEXT，保存到目标 context 唯一槽，再安装 Uc 表示的 GUEST 现场及环境；Resume 从同一槽恢复 HOST CONTEXT 及既有 HOST 环境，再调用原入口。暂停交接覆盖硬件调试组，非 CPU 环境复用既有 context 字段，不维护另一套挂起计数或调度。Windows 实际恢复后，目标继续 HOST 中的后端和 Unicorn 执行。Get/SetContext handler 读写目标唯一 Uc 的 GUEST 逻辑 CPU，Resume 保留这些修改；调用时机、同步及上下文使用由样本负责，见[线程职责](handler/thread.md#线程职责)。
 
 Windows 维护真实系统 TLS 原表、模块索引、数据块初始化、扩容及回收。thread 只为主 EXE 建立每线程一次的固定样本寻址表，供仿真槽 0 和实际模块索引访问同一个系统样本块；context 不更换系统 TLS 根，Uc 关闭保留线程样本表，见 [TLS 契约](thread.md#静态-tls-寻址视图)。
 

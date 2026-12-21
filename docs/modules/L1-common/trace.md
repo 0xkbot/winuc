@@ -19,7 +19,8 @@ trace_init 在 common_init 完成后由初始化线程调用，先形成初始�
 ### 线程日志句柄声明
 
 ```c
-/* 线程首次非 VEH 登记帧取得 <真实pid>-<真实tid>.log，保存到 HOST 后端块首的 common_host_tls_t.thread_log_file（见 core TLS 定位声明）。
+/* 线程首次非 VEH 登记帧取得 <真实pid>-<真实tid>.log，保存到 HOST 后端块首的 uint64_t thread_log_file。
+ * 完整组合布局归 runtime；trace 经 common_thread_tls() 按 uint64_t 读取块首句柄。
  * CreateFileW 使用 GENERIC_WRITE / FILE_SHARE_READ / CREATE_ALWAYS / FILE_ATTRIBUTE_NORMAL；
  * 同名旧文件截断，本线程独占写入。DLL_THREAD_DETACH 关闭并清除，停止与执行返回保留。
  * HOST/GUEST 定位同一字段，不各存一份日志句柄；执行归属与调用 ABI 分别处理。 */
@@ -141,7 +142,7 @@ flowchart TD
 
 ## 状态、所有权与期限
 
-线程日志文件的取得与回收时点由 runtime_thread_open 和 DLL_THREAD_DETACH 决定，存储及 IO 归 trace：线程首次非 VEH 登记帧取得本线程日志文件并保存到唯一 HOST 后端块首字段 `common_host_tls_t.thread_log_file`，DLL_THREAD_DETACH 关闭并清除。执行停止、返回和 callback 保留同一文件，不建立执行期日志对象；跨线程可用真实 QPC 对齐记录，不建立全局调用序列。完整取得与回收时序见 [runtime 线程登记与回收](../L2-runtime/thread.md#线程登记与回收)。
+线程日志文件由 runtime_thread_open 取得，DLL_THREAD_DETACH 关闭并清除；句柄直接存入唯一 HOST 后端块首的 `uint64_t thread_log_file`，trace 经 common_thread_tls() 借用该句柄同步写入。执行停止、返回、callback 和 Uc 关闭保留同一文件，不建立执行期日志对象；跨线程可用真实 QPC 对齐记录，不建立全局调用序列。完整取得与回收时序见 [runtime 线程登记与回收](../L2-runtime/thread.md#线程登记与回收)。
 
 `g_trace_dir` 由 `trace_init` 保存一次，指向初始化 cwd 下 trace 目录；guest 改变当前目录不改变日志输出位置。日志目录和诊断文件句柄由 trace 持有至进程结束，线程登记帧只借用目录。局部文本缓冲只在本帧同步写入前有效，本帧返回或系统展开后失效。
 

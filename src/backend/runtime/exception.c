@@ -120,7 +120,7 @@ static void exception_measure(void)
     record.ExceptionCode = EXCEPTION_BREAKPOINT;
     record.ExceptionAddress = (void *)context_trap_raise_resume;
     CONTEXT fault = {0};
-    context_host_capture(&fault);
+    RtlCaptureContext(&fault);
 #if defined(_WIN64)
     fault.Rip = (uintptr_t)context_trap_raise_resume;
 #else
@@ -132,7 +132,8 @@ static void exception_measure(void)
     if (status != 0)
         common_failure_fatal("runtime_failure operation=NtRaiseException(measure) status=0x%08x", (unsigned)status);
     runtime_host_tls_t * tls = common_thread_tls();
-    context_transfer(false, tls->context.context_host_continuation);
+    context_transfer(tls->record, false, tls->context.host_context);
+    __builtin_unreachable();
 }
 
 static LONG WINAPI runtime_unhandled_exception(EXCEPTION_POINTERS * info)
@@ -144,7 +145,7 @@ static LONG WINAPI runtime_unhandled_exception(EXCEPTION_POINTERS * info)
         if (result == EXCEPTION_CONTINUE_EXECUTION) return result;
     }
     runtime_host_tls_t * tls = common_thread_tls();
-    if (!tls || !tls->context.context_host_continuation) return result;
+    if (!tls || !tls->context.host_context->ContextFlags) return result;
     uc_engine * uc = tls->record->runtime_thread_uc;
     if (!uc) return result;
     const EXCEPTION_RECORD * source = info->ExceptionRecord;
@@ -164,7 +165,8 @@ static LONG WINAPI runtime_unhandled_exception(EXCEPTION_POINTERS * info)
         && !GetXStateFeaturesMask(info->ContextRecord, &env->context_nx_xstate))
         common_failure_fatal("runtime_failure operation=GetXStateFeaturesMask(unhandled) error=%u", (unsigned)GetLastError());
     context_cpu_read(&env->context_nx_cpu, info->ContextRecord, env->context_nx_flags, env->context_nx_xstate);
-    context_transfer(false, env->context_host_continuation);
+    context_transfer(tls->record, false, env->host_context);
+    __builtin_unreachable();
 }
 
 void runtime_exception_init(void)
@@ -176,25 +178,25 @@ void runtime_exception_init(void)
     tls->context.guest_stack_base = (uintptr_t)stack.StackBase;
     tls->context.guest_stack_limit = (uintptr_t)stack.StackLimit;
     tls->context.guest_deallocation_stack = (uintptr_t)stack.StackAllocationBase;
-    CONTEXT host = {0}, next = {0};
+    CONTEXT next = {0};
+    context_host_capture(&next);
+#if defined(_WIN64)
+    next.Rip = (uintptr_t)exception_measure;
+    next.Rsp = ((uintptr_t)stack.StackBase & ~(uintptr_t)15) - 0x28;
+    *(uintptr_t *)(uintptr_t)next.Rsp = 0;
+#else
+    next.Eip = (DWORD)(uintptr_t)exception_measure;
+    next.Esp = (DWORD)(((uintptr_t)stack.StackBase & ~(uintptr_t)15) - 4);
+    *(uintptr_t *)(uintptr_t)next.Esp = 0;
+#endif
     volatile bool resumed = false;
-    context_host_capture(&host);
+    context_host_capture(tls->context.host_context);
     if (!resumed) {
         resumed = true;
-        tls->context.context_host_continuation = &host;
-        context_host_capture(&next);
-#if defined(_WIN64)
-        next.Rip = (uintptr_t)exception_measure;
-        next.Rsp = ((uintptr_t)stack.StackBase & ~(uintptr_t)15) - 0x28;
-        *(uintptr_t *)(uintptr_t)next.Rsp = 0;
-#else
-        next.Eip = (DWORD)(uintptr_t)exception_measure;
-        next.Esp = (DWORD)(((uintptr_t)stack.StackBase & ~(uintptr_t)15) - 4);
-        *(uintptr_t *)(uintptr_t)next.Esp = 0;
-#endif
-        context_transfer(true, &next);
+        context_transfer(tls->record, true, &next);
+        __builtin_unreachable();
     }
-    tls->context.context_host_continuation = NULL;
+    tls->context.host_context->ContextFlags = 0;
     RtlFreeUserStack(stack.StackAllocationBase);
     tls->context.guest_stack_base = 0;
     tls->context.guest_stack_limit = 0;

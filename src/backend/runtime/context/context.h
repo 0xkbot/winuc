@@ -85,9 +85,11 @@ typedef struct context_thread_env {
 #if !defined(_WIN64)
     gaddr_t host_exception_list, guest_exception_list;
 #endif
-    /* HOST 续行地址槽；本次实际 HOST 帧完成续行捕获后写入，NX landing、实际交回及
-     * 标准未处理回调读取；NULL 表示没有可恢复的 HOST 调用帧，只借用不取得所有权。 */
-    const CONTEXT * context_host_continuation;
+    /* 配对取得唯一 HOST 系统现场存储，解除配对释放 allocation。
+     * host_context 借用 InitializeContext2 在同一块中定位的 CONTEXT。
+     * 普通切出和已暂停目标的采集均写此槽；恢复消费后 ContextFlags 清零。 */
+    void * host_allocation;
+    CONTEXT * host_context;
     /* 单次 NX 输入槽；WoW64 只保存 x86 异常现场，原生 x64 后端保存 AMD64 异常现场。
      * VEH 按来源有效组填值，HOST 导入同一 Uc 时消费，导入后结束。 */
     runtime_cpu_state_t context_nx_cpu;
@@ -108,14 +110,15 @@ typedef enum context_env_origin {
  * 记录及身份句柄实际取得失败沿 common 致命边界，不交付不完整配对。 */
 void context_env_open(context_env_origin_t origin);
 /* context.c；runtime_thread_detach 在自有资源消费者结束后调用，VEH 外、无项目锁。
- * 身份叶锁内摘除线程记录；锁外释放记录拥有的暂停 HOST 现场存储、关闭自有身份句柄
+ * 身份叶锁内摘除线程记录；锁外释放配对环境的唯一 HOST 存储、关闭身份句柄
  * 并释放记录，最后清除 common 定位槽。
  * 不释放系统 TLS 表、模块数据块或 guest 自有指针，不恢复 origin。
  * Windows 继续原通知和系统 TLS 最终回收；实际自有资源失败沿 common 致命边界。 */
 void context_env_close(void);
 typedef struct runtime_thread_record runtime_thread_record_t;
-/* 成功暂停后的目标现场转换、原 Resume 前恢复；调用方维持目标暂停和生命周期。
- * 无项目锁、非 VEH，保存CPU及环境到同一线程权威存储，实际内部失败沿 common。 */
+/* 成功暂停后采集唯一 HOST 槽并准备 GUEST；原 Resume 前安装同一 HOST 槽。
+ * 均进入 context_transfer；调用方维持目标暂停、同步与生命周期。
+ * 无项目锁、非 VEH，实际内部失败沿 common，不识别或补救目标在 GUEST 中的使用。 */
 void context_thread_suspend(runtime_thread_record_t * record);
 void context_thread_resume(runtime_thread_record_t * record);
 WINBASEAPI BOOL WINAPI InitializeContext2(PVOID buffer, DWORD flags, PCONTEXT * context, PDWORD length, ULONG64 compaction_mask);
@@ -131,10 +134,12 @@ void context_guest_import(uc_engine * uc, const CONTEXT * source, DWORD flags, u
  * No Uc access, allocation or locks; only groups present in flags/xstate are read or written. */
 void context_cpu_read(runtime_cpu_state_t * cpu, const CONTEXT * source, DWORD flags, uint64_t xstate);
 void context_cpu_write(const runtime_cpu_state_t * cpu, CONTEXT * target);
-/* 当前真实线程、无项目锁、非 VEH；来源 CPU 已由生产者保存。
- * 保存来源 TEB 字段，安装目标环境和 next；成功到目标续行，不沿本 C 调用返回。
- * next 属于实际调用方，借用至安装完成；安装实际返回时恢复来源环境并沿 common 终止。 */
-__declspec(noreturn) void context_transfer(bool to_guest, const CONTEXT * next);
+/* 无项目锁、非 VEH；thread/next 只借用本次，来源 CPU 已由实际生产者保存。
+ * 保存来源 TEB 字段并安装目标环境与 CPU；不改系统 TLS 根。
+ * 当前线程使用 NtContinue，成功到目标续行、不沿本次调用返回；实际返回则恢复来源环境并终止。
+ * 已暂停目标使用 SetThreadContext，成功返回且保持系统挂起；恢复 HOST 后清零其已消费的 ContextFlags。
+ * 目标同步与生命周期归调用方；系统采集和安装实际失败在发现处沿 common。 */
+void context_transfer(runtime_thread_record_t * thread, bool to_guest, const CONTEXT * next);
 void context_landing(void);
 __declspec(noreturn) void context_first_landing(void);
 bool context_veh_register(void);

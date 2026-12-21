@@ -45,7 +45,7 @@ runtime 内的硬件画像、时间API、CPUID/TSC和共享页使用同一份数
 
 | 现有能力或状态 | 所属整体与真实消费者 |
 |---|---|
-| trace_init、trace_log/vlog、common_failure_record/fatal 及日志句柄 | 全部归 common；调用方提供本次日志内容，common 维护自己的进程和线程日志资源，不读取 Uc 或 pending |
+| trace_init、trace_log/vlog、common_failure_record/fatal 及日志句柄 | 日志初始化、格式化与 IO 归 common；common 持有进程期目录与诊断文件，runtime 线程 TLS 直接持有线程日志句柄并负责取得、关闭，trace 借用写入，不读取 Uc 或 pending |
 | 真实计数器与 HOST 后端模块 TLS 块定位 | common 的通用系统和寻址能力；保留实际所需的既有接口，runtime 安装配对关系，common 日志只定位本单元字段，不依赖 runtime 执行实现 |
 | 唯一 Uc、CPU、配对环境、线程身份索引及静态 TLS 寻址视图 | runtime 内的唯一状态；现场、访存、异常和线程接入直接协作，不建立独立 state 对象或复制资源 |
 | reservation、region 表与锁、实际页面/NX、缓存事件 | runtime 内部协作；层内 handler 与 loader 使用实际需要的分配、查询、改权完成和失效发布接口，不取得内部表根或锁 |
@@ -76,8 +76,8 @@ runtime 内的硬件画像、时间API、CPUID/TSC和共享页使用同一份数
 | 我方 NX | 后端按[完整归属条件](modules/L2-runtime/context.md#nx-交接)认领的执行 AV；不据此恢复样本保护或内容 |
 | 原生执行 | 由真实线程直接运行机器指令，不经过 Unicorn 仿真；普通 Windows API 采用该路径 |
 | 原生交接 | 从仿真切到真实 Windows 调用的一次环境切换，经 `context_transfer` 进入 |
-| 宿主续行 | 进入 GUEST 前在真实 HOST 调用帧中捕获的 CONTEXT，配合切出时保存的 HOST 环境。返回时安装同一份续行，恢复 PC、SP 及 ABI 所需寄存器，沿原 C 调用链继续；由该调用帧持有 |
-| 暂停 HOST 现场 | 原 Suspend 成功后采集的真实 HOST CONTEXT，由线程身份记录拥有；Resume 安装以恢复被中断指令，包含硬件调试组，与普通调用帧的宿主续行区分 |
+| 宿主续行 | 进入 GUEST 前在真实 HOST 调用帧中捕获的 CONTEXT，配合切出时保存的 HOST 环境。返回时安装同一份续行，恢复 PC、SP 及 ABI 所需寄存器，沿原 C 调用链继续；存储由 context 唯一槽持有，真实调用帧保持存活 |
+| 暂停 HOST 现场 | 原 Suspend 成功后采集的真实 HOST CONTEXT，由 context 配对环境唯一持有；Resume 安装以恢复被中断指令，包含硬件调试组，与普通调用帧的宿主续行区分 |
 | handler / HOOK | 与目标函数同原型、在原调用前后执行自定义任务的内置 C 实现；模拟、重定向及结果改写以所属模块契约为准 |
 | 干预 / 接管 | 后端对执行、参数或目标施加的动作；样本自身行为不构成干预 |
 
@@ -141,7 +141,7 @@ sequenceDiagram
 
 HOST/GUEST 交接恢复本构建位数的目标 PC/SP 及独立环境；32 位后端的 HOST 续行来自仍存活的 x86 调用帧，64 位后端来自 AMD64 调用帧。采集、系统格式和完成边界见[线程上下文切换](modules/L2-runtime/context.md#线程上下文切换)。
 
-承载 ABI 的受监控 handler 在原函数前后执行任务，参数错误、句柄权限及原返回结果由真实原入口处理；Get/SetContext 对 Uc 的自定义 CPU 任务以原调用成功为前提。Suspend 先由 Windows 暂停目标真实线程，将真实 HOST CONTEXT 保存到线程身份记录，再安装 Uc 表示的 GUEST 现场及环境；Resume 先从记录恢复 HOST CONTEXT 及既有 HOST 环境，再调用原入口。暂停交接覆盖硬件调试寄存器，保存范围以恢复被中断指令为准，与普通函数 HOST 续行的 ABI 范围区分。Windows 实际恢复后继续 HOST 中的仿真器执行，见[线程职责](modules/L2-runtime/handler/thread.md#线程职责)。
+承载 ABI 的受监控 handler 在原函数前后执行任务，参数错误、句柄权限及原返回结果由真实原入口处理；Get/SetContext 对 Uc 的自定义 CPU 任务以原调用成功为前提。Suspend 先由 Windows 暂停目标真实线程，将真实 HOST CONTEXT 保存到目标 context 唯一槽，再安装 Uc 表示的 GUEST 现场及环境；Resume 先从同一槽恢复 HOST CONTEXT 及既有 HOST 环境，再调用原入口。暂停交接覆盖硬件调试寄存器，保存范围以恢复被中断指令为准，与普通函数 HOST 续行的 ABI 范围区分。Windows 实际恢复后继续 HOST 中的仿真器执行，见[线程职责](modules/L2-runtime/handler/thread.md#线程职责)。
 
 两种构建分别按本位数的真实函数地址登记 handler 和签名，并处理自身异常。PE32 静态登记保存 x86 入口，PE32+ 静态登记保存 AMD64 入口；API、日志和异常路径与实际调用 ABI 一致。完整范围见[异常处理范围](modules/L2-runtime/exception.md#异常处理范围)。
 
@@ -153,9 +153,9 @@ Windows 接管实例不支持在 Unicorn 用户 hook 中再次调用 `emu_start`
 
 执行、接口和结构体设计均遵循[线程上下文基础](#线程上下文基础)。HOST 执行 Unicorn、脚本 hooks 及后端自身的系统调用；样本的真实 Windows 调用、handler 与其中的异常处理属于 GUEST。Windows 的参数转换、异常分派和系统保存状态沿原调用流程执行；后端跨端操作只使用线程上下文切换。自有对象的数据操作留在当前上下文，详见[数据访问与执行上下文](#数据访问与执行上下文)。
 
-每个真实线程只有一个存活的接管 Uc，并与一对 HOST/GUEST 环境配对。身份句柄、唯一 Uc 槽、暂停 HOST 现场存储和缓存登记节点放在同一条全局线程记录中；环境、调用记录和视图由 HOST 后端模块 TLS 持有。执行开始、停止和返回不改变配对，Windows 的真实 callback 也复用同一 Uc。Uc 关闭只清槽及缓存登记，线程记录、身份句柄及暂停现场存储保留至解除配对。GUEST 通过 `common_thread_tls()` 定位同一份 HOST 后端存储；Windows 维护真实系统 TLS 表及模块块，不按 HOST/GUEST 另建系统表，定位见[后端 TLS 定位](modules/L2-runtime/thread.md#后端-tls-定位)。
+每个真实线程只有一个存活的接管 Uc，并与一对 HOST/GUEST 环境配对。身份句柄、唯一 Uc 槽和缓存登记节点放在同一条全局线程记录中；唯一 HOST 现场由 context 配对环境持有；环境、调用记录和视图由 HOST 后端模块 TLS 持有。执行开始、停止和返回不改变配对，Windows 的真实 callback 也复用同一 Uc。Uc 关闭只清槽及缓存登记，线程记录、身份句柄及 context 唯一 HOST 存储保留至解除配对。GUEST 通过 `common_thread_tls()` 定位同一份 HOST 后端存储；Windows 维护真实系统 TLS 表及模块块，不按 HOST/GUEST 另建系统表，定位见[后端 TLS 定位](modules/L2-runtime/thread.md#后端-tls-定位)。
 
-Uc 持有 GUEST 的唯一逻辑 CPU，以及确实由该 Uc 取得的栈分配。两端线程环境则属于真实线程，不因 Uc 使用 CPU 或栈而转移所有权。Windows 在途调用、callback 和展开状态保留在 GUEST 的真实调用帧中。本次 HOST 调用帧只保存自己的恢复续行；公开调用返回后，对该帧地址的借用随之结束。
+Uc 持有 GUEST 的唯一逻辑 CPU，以及确实由该 Uc 取得的栈分配。两端线程环境则属于真实线程，不因 Uc 使用 CPU 或栈而转移所有权。Windows 在途调用、callback 和展开状态保留在 GUEST 的真实调用帧中。HOST 在实际切出前把恢复续行保存到配对环境的唯一槽；恢复后结束本次现场有效期，原调用帧仍由真实调用链维持。
 
 `run` 的初始 TLS、DLL 初始化、改写后的自动启动入口与目标沿真实 GUEST 调用栈顺序执行，下一步由 PC 和返回地址表达。暂停后继续同一 CPU 与栈，不保存启动阶段枚举或由 HOST 逐步派发；调用时序及参数有效期见 [RUN 线性启动](modules/L3-loader/init.md#run-线性启动与-dll-context)。
 
@@ -170,7 +170,7 @@ Uc 持有 GUEST 的唯一逻辑 CPU，以及确实由该 Uc 取得的栈分配�
 │   └── runtime 缓存：登记节点及事件游标
 ├── GUEST 定位：common_thread_tls() 借用上述同一后端存储
 ├── Uc：唯一逻辑 CPU、原 UC hooks 与缓存
-├── HOST 实际调用帧：本次捕获的 HOST CONTEXT；公开返回后不再借用
+├── HOST 实际调用帧：原调用关系与续行；CPU 现场保存在 context 唯一槽
 └── GUEST 实际调用帧：Windows 在途调用、callback、展开、局部参数与续行
 ```
 
@@ -296,7 +296,7 @@ flowchart TD
 | 同步日志与后端诊断 | [trace](modules/L1-common/trace.md#函数控制流交接图) |
 | 各策略的原 API、输出、callback 与自有资源 | [handler 各功能模块](modules/L2-runtime/handler/handler.md) |
 
-首次 HOST 入口取得唯一 Uc 后，进入原 UC 执行核心 `uc_emu_start_internal`，再到 `runtime_execute`；沿用原执行限制和正常收尾，不直接绕过核心进入执行循环。已有 Uc 的 Windows callback 复用当前 Uc 和循环，不再次建立首次入口。首次接入和公开执行都使用真实 HOST 调用帧；TLS 线程环境、实例 CPU、Windows 栈与局部 CONTEXT 各有直接所有者，不建立中间执行层。首次接入取得的 HOST 栈仅归[线程模块 TLS](modules/L2-runtime/thread.md#线程自有-host-栈)，不并入 Uc 自有样本栈或 Windows 原 GUEST 栈的所有权。
+首次 HOST 入口取得唯一 Uc 后，进入原 UC 执行核心 `uc_emu_start_internal`，再到 `runtime_execute`；沿用原执行限制和正常收尾，不直接绕过核心进入执行循环。已有 Uc 的 Windows callback 复用当前 Uc 和循环，不再次建立首次入口。首次接入和公开执行都使用真实 HOST 调用帧；线程 TLS 持有环境与唯一 HOST 现场，Uc 持有逻辑 CPU，各 Windows 栈和实际调用帧的临时安装 CONTEXT 按其取得、使用关系归属，不建立中间执行层。首次接入取得的 HOST 栈仅归[线程模块 TLS](modules/L2-runtime/thread.md#线程自有-host-栈)，不并入 Uc 自有样本栈或 Windows 原 GUEST 栈的所有权。
 
 ## 数据访问与执行上下文
 
@@ -335,7 +335,7 @@ flowchart TD
 | 状态 | 权威所有者与契约 |
 |---|---|
 | HOST 后端线程 TLS 元数据 | `runtime_host_tls_t` 是 HOST 模块静态 TLS 中的单一元数据对象，采用承载 ABI 布局；GUEST 定位借用，不另建 GUEST 模板块（[完整布局](modules/L2-runtime/thread.md#后端线程-tls-统一布局)） |
-| 全局线程记录 | `runtime_thread_record_t` 服务身份定位、唯一 Uc 关联及暂停 HOST 现场保存；包含身份句柄、唯一 Uc 槽、暂停现场存储和缓存节点；配对建立发布，解除配对摘链并释放自有存储，Uc 关闭保留（[线程身份索引](modules/L2-runtime/thread.md#线程身份索引)） |
+| 全局线程记录 | `runtime_thread_record_t` 服务身份定位、唯一 Uc 关联及缓存登记；包含身份句柄、唯一 Uc 槽和缓存节点；配对建立发布，解除配对摘链并释放自有存储，Uc 关闭保留（[线程身份索引](modules/L2-runtime/thread.md#线程身份索引)） |
 | 系统静态 TLS | Windows 唯一维护真实根、模块块及后续更新；context 不保存、安装或回收系统 TLS（[系统边界](modules/L2-runtime/context.md#系统-tls-的寻址边界)） |
 | 内层退出输入（目标、门、故障） | `uc_struct` 的 `win_exit`，runtime_execute 消费；全部 `uc_struct` 后端成员见 execute 与 loader init 两处（[实例状态](modules/L2-runtime/execute.md#实例状态)） |
 | 公开执行调用、CPU、翻译缓存、用户 hooks | Unicorn 实例，见 [runtime](modules/L2-runtime/execute.md#执行入口与宿主续行) |
@@ -345,7 +345,7 @@ flowchart TD
 | 主 EXE 的静态 TLS 寻址别名 | HOST 后端 TLS 的 `runtime_tls_view` 持有每线程一次建立的固定样本表，仅槽 0 和样本实际索引借用同一个系统样本块；跨公开 Uc 关闭保留，见 [静态 TLS 寻址视图](modules/L2-runtime/thread.md#静态-tls-寻址视图) |
 | HOST 续行、GUEST 安装现场、NX 输入与样本 TEB 视图 | [runtime 现场存储](modules/L2-runtime/context.md#现场存储)、[线程环境字段](modules/L2-runtime/context.md#线程环境字段)及 [NX 交接](modules/L2-runtime/context.md#nx-交接) |
 | DLL 启动参数 CONTEXT | 本次 GUEST 调用帧持有；DLL 返回后消费启动字段即失效，见 [loader init](modules/L3-loader/init.md#dll-启动-context) |
-| 线程 Suspend/Resume 与 Get/Set | [thread](modules/L2-runtime/handler/thread.md#控制流操作时序)；Get/Set 读写唯一 Uc 的 GUEST 逻辑 CPU；Suspend 成功后将 HOST CONTEXT 保存到身份记录，再安装 GUEST；Resume 从记录恢复 HOST 后调用原入口，覆盖硬件调试组，保留 Uc 修改；非 CPU 环境复用既有字段 |
+| 线程 Suspend/Resume 与 Get/Set | [thread](modules/L2-runtime/handler/thread.md#控制流操作时序)；Get/Set 读写唯一 Uc 的 GUEST 逻辑 CPU；Suspend 成功后将 HOST CONTEXT 保存到配对环境的唯一 HOST 槽，再安装 GUEST；Resume 从同一槽恢复 HOST 后调用原入口，覆盖硬件调试组，保留 Uc 修改；非 CPU 环境复用既有字段 |
 | Windows/Wine 平台事实 g_platform_wine | [common 平台事实](modules/L1-common/core.md#平台事实声明)；init 第 3 步唯一写入，exception、syscall、thread 与 crypto 只读借用 |
 | CONTEXT/XSTATE 布局与 CPU 转换 | [context](modules/L2-runtime/context.md#context-访问)；布局状态和存储接口由 context 唯一持有并初始化，调用方持有本次存储 |
 | 私有分配器与内部辅助调用 | [common](modules/L1-common/core.md#私有资源接口) |

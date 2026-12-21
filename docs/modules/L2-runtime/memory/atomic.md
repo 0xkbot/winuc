@@ -23,16 +23,16 @@ void runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
 
 ### 同步 GUEST 调用帧
 
-GUEST 实际 CAS 在本线程普通 C 调用帧内同步完成；当前范围不考虑同一线程同时发生 NX 交接与 CAS。调用方在仍存活的 HOST 帧捕获续行，按真实 ABI 安装一次 GUEST 调用；正常完成后经同一 context_transfer 恢复该 HOST 帧，消费 observed，不新增操作状态或返回协议。
+GUEST 实际 CAS 在本线程普通 C 调用帧内同步完成；当前范围不考虑同一线程同时发生 NX 交接与 CAS。调用方在仍存活的 HOST 帧把续行捕获到配对环境的唯一 HOST 槽，按真实 ABI 安装一次 GUEST 调用；正常完成后经同一 context_transfer 恢复该 HOST 帧，消费 observed，不新增操作状态或返回协议。
 
 ```c
-/* memory_int.h 声明，atomic.c 实现；固定汇编调用点借用本次实参与 HOST 续行。
+/* memory_int.h 声明，atomic.c 实现；固定汇编调用点借用本次实参；HOST 现场直接定位配对环境的唯一槽。
  * 正常 CAS 完成后经 context_transfer 交回该 HOST 帧，原生异常交 Windows。 */
 __declspec(noreturn) void runtime_atomic_guest(uintptr_t address, unsigned size,
     const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value,
-    runtime_atomic_value_t * observed, const CONTEXT * return_host);
+    runtime_atomic_value_t * observed);
 /* context_x86/x64.asm 的固定实际调用点，在 GUEST 安装后建立本构建 ABI 调用帧。
- * arguments 为 address/size/compare/value/observed/return_host 六个本机字；
+ * arguments 为 address/size/compare/value/observed 五个本机字；
  * 借用限于本次 HOST 帧存活期，origin_pc 填入该 GUEST 调用点的返回槽。
  * x64 使用 RBP 锚定动态对齐帧并提供 unwind 信息；不切换环境或选择其它调用目标。 */
 __declspec(noreturn) void __fastcall context_atomic_call(

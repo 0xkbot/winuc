@@ -1,5 +1,4 @@
-#include "memory.h"
-#include "../context/context.h"
+#include "../runtime_int.h"
 #include <string.h>
 
 runtime_access_result_t runtime_access_result(uc_engine * uc, uint64_t address,
@@ -25,16 +24,19 @@ runtime_access_result_t runtime_access_result(uc_engine * uc, uint64_t address,
 }
 
 __declspec(noreturn) void runtime_access_guest(uintptr_t actual, unsigned size, bool write, uint64_t value,
-    uint64_t * result, const CONTEXT * return_host)
+    uint64_t * result)
 {
     if (write) memcpy((void *)actual, &value, size);
     else memcpy(result, (const void *)actual, size);
-    context_transfer(false, return_host);
+    runtime_host_tls_t * tls = common_thread_tls();
+    context_transfer(tls->record, false, tls->context.host_context);
+    __builtin_unreachable();
 }
 
 static uint64_t access_guest_call(uc_engine * uc, uint64_t address, unsigned size,
     bool write, uint64_t value)
 {
+    runtime_host_tls_t * tls = common_thread_tls();
     runtime_cpu_state_t cpu = {0};
     uc_win_x86_state_get(uc, &cpu);
     DWORD length = (DWORD)g_context_size;
@@ -45,26 +47,27 @@ static uint64_t access_guest_call(uc_engine * uc, uint64_t address, unsigned siz
     context_cpu_write(&cpu, next);
     next->EFlags &= ~(0x100u | 0x400u);
     uint64_t result = 0;
-    CONTEXT host = {0};
 #if defined(_WIN64)
     uintptr_t arguments[] = {(uintptr_t)address, size, write, (uintptr_t)value,
-        (uintptr_t)&result, (uintptr_t)&host};
+        (uintptr_t)&result};
     next->Rip = (uintptr_t)context_access_call;
     next->Rsp = cpu.gpr[4] - 8;
     next->Rcx = (uintptr_t)arguments; next->Rdx = cpu.pc;
 #else
     uintptr_t arguments[] = {(uintptr_t)address, size, write, (uintptr_t)value,
-        (uintptr_t)(value >> 32), (uintptr_t)&result, (uintptr_t)&host};
+        (uintptr_t)(value >> 32), (uintptr_t)&result};
     next->Eip = (DWORD)(uintptr_t)context_access_call;
     next->Esp = (DWORD)(cpu.gpr[4] - 4);
     next->Ecx = (DWORD)(uintptr_t)arguments; next->Edx = (DWORD)cpu.pc;
 #endif
     volatile bool resumed = false;
-    context_host_capture(&host);
+    context_host_capture(tls->context.host_context);
     if (!resumed) {
         resumed = true;
-        context_transfer(true, next);
+        context_transfer(tls->record, true, next);
+        __builtin_unreachable();
     }
+    tls->context.host_context->ContextFlags = 0;
     return result;
 }
 

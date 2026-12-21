@@ -46,17 +46,12 @@ void * common_alloc(uint64_t size);
 /* 同一调用约束；p 是取得或接手的私有存储，返回后所有权结束。 */
 void common_free(void * p);
 
-/* runtime 的 HOST 后端模块 TLS 块以此为首字段。
- * 首次非 VEH 线程登记取得文件，DLL_THREAD_DETACH 关闭并清除；停止和返回保留。 */
-typedef struct common_host_tls {
-    uint64_t thread_log_file;
-} common_host_tls_t;
-
 /* context_env_open 写入 HOST 后端块地址；消费者结束后 context_env_close 清除。
  * 0 是尚未配对的唯一表示；common 不解释 runtime 字段。 */
 extern __declspec(thread) void * common_host_tls_slot;
 
 /* 本真实线程 HOST/GUEST 均可调用，按承载 PE 的系统 TLS 布局借用同一块。
+ * 块首为 uint64_t 线程日志句柄，trace 按该类型读取；完整布局归 runtime。
  * 无锁、不分配、不阻塞、不切换上下文；借用到配对环境回收。 */
 void * common_thread_tls(void);
 

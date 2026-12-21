@@ -3,7 +3,8 @@
 .model flat
 EXTERN __tls_index:DWORD
 EXTERN _common_host_tls_slot:BYTE
-EXTERN _context_host_continuation_offset:DWORD
+EXTERN _context_host_offset:DWORD
+EXTERN _context_record_offset:DWORD
 EXTERN _context_syscall_gates_offset:DWORD
 EXTERN _common_thread_tls:PROC
 EXTERN _context_transfer:PROC
@@ -67,13 +68,16 @@ _context_landing PROC
     call _common_thread_tls
     test eax, eax
     jz first_landing
-    mov ecx, [_context_host_continuation_offset]
+    mov ecx, [_context_host_offset]
     mov edx, [eax+ecx]
-    test edx, edx
-    jz first_landing
-    sub esp, 8
+    cmp DWORD PTR [edx], 0
+    je first_landing
+    mov ecx, [_context_record_offset]
+    mov eax, [eax+ecx]
+    sub esp, 4
     push edx
     push 0
+    push eax
     call _context_transfer
 first_landing:
     call _context_first_landing
@@ -143,7 +147,6 @@ EXTERN _runtime_atomic_guest:PROC
 PUBLIC @context_access_call@8
 @context_access_call@8 PROC
     mov [esp], edx
-    push DWORD PTR [ecx+24]
     push DWORD PTR [ecx+20]
     push DWORD PTR [ecx+16]
     push DWORD PTR [ecx+12]
@@ -156,7 +159,6 @@ PUBLIC @context_access_call@8
 PUBLIC @context_atomic_call@8
 @context_atomic_call@8 PROC
     mov [esp], edx
-    push DWORD PTR [ecx+20]
     push DWORD PTR [ecx+16]
     push DWORD PTR [ecx+12]
     push DWORD PTR [ecx+8]

@@ -545,8 +545,8 @@ void trace_vlog(const char * format, va_list args)
     va_end(copy);
     uint64_t size = prefix_size + body_size;
     text[size++] = '\n';
-    const common_host_tls_t * tls = common_thread_tls();
-    HANDLE file = (HANDLE)(uintptr_t)tls->thread_log_file;
+    const uint64_t * thread_log_file = common_thread_tls();
+    HANDLE file = (HANDLE)(uintptr_t)*thread_log_file;
     uint64_t offset = 0;
     while (offset < size) {
         DWORD requested = size - offset > MAXDWORD ? MAXDWORD : (DWORD)(size - offset);
