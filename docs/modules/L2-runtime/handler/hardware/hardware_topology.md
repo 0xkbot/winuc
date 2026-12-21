@@ -13,7 +13,7 @@
 ```c
 /* out==NULL 只计算所需字节；否则调用方提供已按该长度取得的输出。
  * ex 选择本 ABI 的 Ex/旧记录，旧记录不消费 relation；返回写出/所需字节数。
- * 纯画像生成，无项目锁、无系统等待，不分配或保留输出；普通访存异常交 Windows。 */
+ * 普通访存异常交 Windows。 */
 uint64_t hardware_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, BYTE * out);
 /* 纯取值：判断是否覆盖 relation、从画像签名解出 family/model、生成本 ABI 亲和掩码。
  * 无锁、分配、等待或错误协议，不读取宿主硬件状态。 */

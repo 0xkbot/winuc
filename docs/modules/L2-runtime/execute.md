@@ -188,23 +188,7 @@ flowchart TD
     SYSTEM -->|未进入通知回调而实际终止| TERM["Windows/Wine 原终止流程"]
 ```
 
-| 真实执行位置 | WinUc 必要动作 | 完成边界 |
-|---|---|---|
-| 目标正常返回 | 在普通 helper 覆盖前取得所需来源现场，按 [context](context.md#guest-交回现场)合入同一 Uc | 真实 ABI 返回，不设置完成 PC 或伪造返回位置 |
-| 样本或系统处理成功 | 继续仿真实际恢复位置；受管处理器及 finally 经 NX 执行 | 不产生 UC 错误通知，不另设修复标记 |
-| 搜索、处理或展开期间停止 | 保留当前 CPU、GUEST 栈和 pending 日志 | 不跳过实际处理器、不提前认定调用结束 |
-| 系统未处理异常回调 | 消费系统交付的记录及故障 CONTEXT，经既有切换恢复仍有效的 HOST 续行 | 原 UC 错误通道返回 UC_ERR_EXCEPTION，详见 [未处理异常通知](exception.md#未处理异常通知) |
-| Python 获得异常通知 | 可读取 Uc 现场、记录或尝试修改后继续 | 不承诺可靠恢复，不表示异常展开或 Windows 调用已经完成；pending 保留 |
-| 系统实际终止 | 沿 Windows/Wine 原行为 | 不承诺返回 Python；不建立额外终止接管协议 |
-| until / count / timeout / stop | 沿原 UC 执行控制 | 不将停止等同于函数返回或异常处理完成 |
-
-| 结果与现场 | 约束 |
-|---|---|
-| 异常数据 | 系统 EXCEPTION_RECORD / CONTEXT 在本次交接中借用；公开返回前合入 Uc 并消费日志字段，不长期保留系统指针 |
-| 现场范围 | 只消费系统已交付的有效组，见 [现场范围](context.md#现场范围)；不为通知补采无人使用的全量快照 |
-| 异常帧 ABI | 使用实际 x86 SEH 链或 AMD64 展开帧；不伪造另一架构的展开链，见 [异常归属与执行边界](exception.md#异常归属与执行边界) |
-| 通知日志 | 系统异常码、地址及实际参数沿 [现有线程日志](exception.md#未处理异常通知日志)输出；不新增 Python 异常对象或专用通道 |
-| 禁止额外协议 | 不主动 RtlUnwind/RtlUnwindEx，不创建公共完成入口、完成 PC、异常包或回调收尾状态机；标准系统回调只承担必要交接 |
+系统异常输入仅在本次交接借用，公开返回前消费系统已交付的有效 CPU 组并形成[线程通知日志](exception.md#未处理异常通知日志)，不保留系统指针。通知允许 Python 读取、记录或尝试修改 Uc；不保证可靠恢复，不表示 GUEST 调用或 Windows 展开已经完成。处理器和 finally 仍通过 NX 执行，搜索或展开期间的停止遵守[停止与继续](#停止与继续)。
 
 系统机制依据：[Windows 未处理异常与终止](../../windows/termination.md#未处理异常与终止)、[SetUnhandledExceptionFilter](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setunhandledexceptionfilter)。
 
@@ -238,17 +222,20 @@ Unicorn 执行循环以本线程内仍存活的捕获帧的专用跳转返回，
 
 ## 停止与继续
 
-停止只影响当前 Uc，其它真实线程继续运行；停止不取消 Windows 调用，也不发起展开。停止与继续沿原 UC 执行控制和当前 CPU、栈进行，不保存另一层执行状态。
+```mermaid
+flowchart TD
+    REQUEST["HOST 用户 hook / Python：emu_stop<br/>或原 UC until / count / timeout 条件"] --> NATIVE{"目标仍阻塞在原生调用中？"}
+    NATIVE -->|是| WAIT["保留停止请求，待控制返回后端"]
+    WAIT --> STOP["HOST：原 UC 消费停止"]
+    NATIVE -->|否| STOP
+    STOP --> HOLD["保留 Uc CPU、TLS 引用、GUEST 环境和在途栈、pending<br/>其它真实线程按 Windows 调度继续"]
+    HOLD --> RETURN["结束本次 HOST 续行有效期<br/>原 UC 收尾，等待本次已启动计时线程，返回 uc_err"]
+    RETURN --> AGAIN["再次 emu_start：从当前 PC / 寄存器 / 栈继续<br/>实际切出 GUEST 前捕获新的 HOST 续行"]
+    AGAIN --> CONTINUE["普通返回、callback、异常分派与展开沿原 Windows 帧"]
+    RETURN --> RUN["新 RUN：按既定参数布置准备新调用<br/>调用方维持旧调用仍使用资源的有效期"]
+```
 
-| 状态 / 动作 | 保留与处理 |
-|---|---|
-| 分析停止（`emu_stop` / `runtime_exit_request`） | 保留 Uc CPU、TLS Uc 引用、GUEST 环境及真实在途栈；本次 HOST 调用返回前结束唯一槽中该次现场的有效期（[HOST 现场唯一存储](context.md#host-现场的唯一存储)）；pending 与在途 Windows 调用保留 |
-| 原生调用阻塞时停止 | 保留停止请求，待控制返回后端再消费；不捕获任意 HOST/JIT 暂停点作为 guest CPU |
-| 继续同一次调用（再次 `emu_start`） | 从当前 PC、寄存器与栈继续；捕获新的 HOST 续行，不引用已返回帧，不恢复旧快照；普通 ret、分派及展开交 Windows |
-| 新 RUN | 沿既定布置准备新调用；不完成、取消或展开旧调用；不能覆盖仍被使用的资源 |
-| 公开返回 | 沿原 UC 流程收尾，并等待本轮实际启动的计时线程结束 |
-| until / count / timeout / stop | 沿原 UC 执行控制；不将停止等同于函数返回或异常处理完成 |
-| 禁止附加动作 | 不取消 callback、不发起 RtlUnwind、不运行额外 finally、不另设跨线程停止集合 |
+停止只影响当前 Uc，不取消 Windows 调用或 callback，不主动展开或运行额外 finally。再次执行不引用已返回 HOST 帧；新 RUN 不完成或取消旧调用。同步及资源寿命属于样本/脚本，后端不捕获任意 HOST/JIT 暂停点作为 GUEST CPU。
 
 loader 启动帧正常完成时设置原 UC 的 `emulation_done` 并恢复当前 HOST 续行。`runtime_execute` 在导入 NX 输入之前消费完成位并退出循环；此时同一 Uc 已持有目标真实返回时取得的现场，不能用此前 NX 交接的现场覆盖。RUN 的目标限制及计时线程期限见 [启动帧与实际调用点](../L3-loader/init.md#启动帧与实际调用点)。
 
@@ -302,14 +289,6 @@ runtime_exit_input_t win_exit;
 
 资源已不再被 Windows 调用、callback 或其它线程使用，由脚本维持该生命周期；后端不增加预检或取消协议。跨资源关闭顺序与 loader 编排见 [init 的整体关闭](../L3-loader/init.md#整体关闭)。
 
-| 动作 | Uc 与自有资源 | 线程及 Windows 状态 |
-|---|---|---|
-| runtime_close 成功 | 清除记录 Uc 槽及缓存登记，释放自有实例栈、pending 记录的自有名称/实参存储及数组、脚本内存 | 配对记录、身份句柄、线程日志和固定样本表保留；系统 TLS 原表及模块块仍由 Windows 维护 |
-| uc.close 失败 | 返回实际 uc_err；Python 抛 UcError | 不报告关闭成功 |
-| Python close 成功 | 返回 None，对象随后不可执行 | 不运行 finally、不修复样本、不回滚对象或真实内存 |
-| 自动资源释放 | 只处理自有资源 | 不执行样本或取消 Windows 操作 |
-| DLL_THREAD_DETACH / 进程结束 | 线程自有资源 / 进程期后端资源分别按各自期限回收 | 不改变其它线程运行状态 |
-
 ```mermaid
 flowchart TD
     CLOSE["runtime_close：所属线程 HOST"] --> CACHE["runtime_cache_detach<br/>先摘除缓存登记，撤销事件引用"]
@@ -317,7 +296,8 @@ flowchart TD
     INDEX --> CALLS["释放统一 call_pending 记录的名称副本及自有实参存储<br/>释放 pending 数组，清零 TLS 内联日志状态"]
     CALLS --> MEMORY["memory_script_close(uc)<br/>按 Uc 身份释放自有 reservation"]
     MEMORY --> OWN["runtime 释放该 Uc 实际取得的栈等资源<br/>清除唯一 Uc 引用及登记"]
-    OWN --> THREAD["线程日志、配对环境、静态 TLS 视图<br/>继续按各自线程期限存活"]
+    OWN --> THREAD["线程日志、配对记录/身份句柄/HOST 现场、静态 TLS 视图<br/>继续按线程期限存活；系统 TLS 原表及模块块归 Windows"]
+    THREAD --> LOADER["交回 loader 整体关闭及原 UC 收尾"]
 ```
 
 ## 函数控制流交接图
@@ -354,9 +334,7 @@ flowchart TD
     REASON -->|原 UC 停止| RETURN["结束本次 HOST 现场有效期，保留 TLS Uc<br/>原 UC 收尾并等待计时线程结束，返回 uc_err"]
 ```
 
-系统未处理回调将本次记录按值写入 win_exit.memory_fault，kind 置 UNHANDLED，并在既有 context_nx_* 槽保存故障 CPU 的有效组。同一次切换恢复 HOST 后，execute 消费记录及 CPU，写线程通知日志并设置 UC_ERR_EXCEPTION；不再投递、不保存系统指针、不结束在途 GUEST 帧。
-
-CPU、访存与系统调用事件分别按所属契约生产事实；循环只消费实际结果，不把不同业务建立为不同切换协议。系统调用的原生执行与返回沿 Windows 流程，后端不保存按 SP 匹配的执行返回队列、不设置专用出口，也不把日志记录作为执行、栈恢复或续行选择的依据。正常返回与系统异常处理后的结果消费见[公开执行与返回](#公开执行与返回)。
+`win_exit` 只交付本次实际退出事实；系统未处理输入的复制及借用期归 [exception](exception.md#未处理异常通知)，日志匹配归 [call](api.md#待返回记录与范围)。二者均不决定栈恢复、执行续行或系统调用完成。
 
 ### 真实 callback 与域内函数调用
 

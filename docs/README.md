@@ -15,7 +15,7 @@ WinUc 用 Unicorn 仿真样本指令，在同一进程中复用真实 Windows/Wi
 
 ## 内部设计
 
-维护者先读 [AGENTS.md 的核心概念](../AGENTS.md#核心概念真实线程上下文与-abi)和[架构中的线程上下文基础](architecture.md#线程上下文基础)，再沿完整执行主线进入所属模块。模块文档集中说明职责、完整类型与接口、协作时序和失败边界，并标明源码归属及实际消费者。声明组织见[编码规范](../AGENTS.md#编码规范)，文档表达要求见[文档维护](../AGENTS.md#文档维护)。
+维护者先读 [AGENTS.md 的核心概念](../AGENTS.md#核心概念真实线程上下文与-abi)和[架构中的线程上下文基础](architecture.md#线程上下文基础)，再沿完整执行主线进入所属模块。模块文档用图交付执行流、交接和所有权关系，集中维护完整类型、接口及必要使用条件。声明组织见[编码规范](../AGENTS.md#编码规范)，文档表达要求见[文档维护](../AGENTS.md#文档维护)。
 
 文档按三个完整功能整体组织，职责及服务方向见[架构分层](architecture.md#功能整体与依赖层级)。各层同名文档说明职责与依赖，串联本层模块的功能链路、数据交付及结果消费，并提供实现索引；完整类型和接口在对应实现文档中定义；各实现文件按基本名对应文档，附属脚本随功能说明。
 
@@ -29,7 +29,7 @@ runtime 按完整模块集中维护：[现场与交接](modules/L2-runtime/conte
 
 Python 使用契约归 [python.md](python.md)。普通函数与 syscall 共用 [API 主题](modules/L2-runtime/api.md#调用准备与日志)的调用准备、handler、日志记录栈及返回观察；服务号定位、编号解析和 syscall 实际 ABI 差异也集中在同一篇。
 
-维护边界以[唯一环境切换契约](modules/L2-runtime/execute.md#唯一环境切换契约)为准：每个真实线程只有一个 Uc，唯一槽在同一全局线程记录中，HOST 后端 TLS 持有记录定位与配对环境；记录期限覆盖配对，Uc 关闭保留线程环境及固定样本寻址表。系统 TLS 交 Windows 维护；固定样本表的结构、寻址和回收归 [thread](modules/L2-runtime/thread.md#静态-tls-寻址视图)，非 TLS 环境交接归 [context](modules/L2-runtime/context.md#配对环境建立与回收)。沿函数流程从[架构函数总图](architecture.md#函数控制流交接图)进入各模块图；图描述设计接口、所属环境内的普通调用和真实完成边界。
+从[架构函数总图](architecture.md#函数控制流交接图)进入各模块流程；执行边界归[唯一环境切换契约](modules/L2-runtime/execute.md#唯一环境切换契约)，线程记录、固定样本表及回收归 [thread](modules/L2-runtime/thread.md)，非 TLS 环境交接归 [context](modules/L2-runtime/context.md#配对环境建立与回收)。
 
 32 位后端只执行 x86 样本，64 位后端只执行 AMD64 样本，Python 与后端位数一致。各自完整监控本位数 API、系统调用与异常，不支持天堂之门或跨位数执行，见[项目平台](architecture.md#平台范围)。
 

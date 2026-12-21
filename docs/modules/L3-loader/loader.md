@@ -22,11 +22,7 @@ flowchart TD
     RELEASE --> UC[原 uc_close 完成 Uc 销毁]
 ```
 
-首次 INIT 由 [C 控制接口](init.md#c-控制接口)与[后端生命周期](init.md#后端生命周期)串联：先完成进程期初始化，再取得实例资源并按 path 装载。image 把实际装载结果交还 init；构造不调用目标初始 TLS、DllMain 或入口，普通依赖 DLL 的装载初始化由 Windows 完成。装载和构造的实际失败通过既有 UC 结果或 common 的致命边界处理，输出有效条件见 init 的[接管构造](init.md#接管构造)。
-
-RUN 按装载结果准备同一个真实 GUEST 启动帧，初始化及目标在其中线性执行，见 [RUN 线性启动与 DLL CONTEXT](init.md#run-线性启动与-dll-context)。停止后保留该帧，继续执行不重新解释已执行的初始化。函数正常返回、Windows 异常及 Python hook 异常沿各自原流程处理，结果由原 UC 控制入口交付 Python。
-
-关闭先由 image 消费该 Uc 的主模块身份恢复责任，再交 runtime 释放实例资源，见[整体关闭](init.md#整体关闭)。进程期映像、依赖及 TLS 载体不随 Uc 关闭释放；真实 Windows 在途调用的同步与生命周期前提由调用方维持。线程首次 NX 接入属于 runtime，不再次进入 loader 构造或初始化 handler。
+构造与执行分别由脚本控制，普通依赖 DLL 的初始化由 Windows 装载流程完成。接口结果见 [C 控制接口](init.md#c-控制接口)，跨暂停参数和现场见[启动帧](init.md#启动帧与实际调用点)，资源期限和关闭前提见[整体关闭](init.md#整体关闭)。真实线程首次 NX 接入归 runtime。
 
 ## 实现索引
 

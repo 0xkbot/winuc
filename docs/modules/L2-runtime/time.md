@@ -4,10 +4,7 @@
 
 本页定义 `src/backend/runtime/time.c` 的进程唯一时间基准、单调视图、共享页编码和仿真 TSC。[时间 handler](handler/time.md#时间视图与纯延时)负责时间 API 的纯延时条件、原函数调用、Windows/CRT 输出及日志；它与本文件的时间基准、仿真 TSC 和共享页计算在 runtime 内直接协作。固定硬件事实归 [hardware](handler/hardware/hardware.md#固定硬件画像)。
 
-- `time_init` 在 guest 执行前的单线程初始化阶段，由初始化线程在 HOST 上下文调用一次；此后 `g_time_state` 唯一存在，供全部 ABI 共用。`offset` / `floor` 是 8 字节对齐的 64 位原子值，算法不持项目锁；64 位原子对齐要求见 [InterlockedCompareExchange64](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-interlockedcompareexchange64)。
-- 查询、推进及 clock 补差接口与 `time_shared_read` / `time_tsc` 在当前 HOST/GUEST 普通调用，无项目锁、非 VEH，不切 ABI 或上下文。内部接口采用承载 ABI 的原生指针表示，读取对象归属不触发 ABI 或上下文切换。
-- 100ns 是墙钟、uptime、经过时间和偏移的内部单位；QPC 对外仍用真实计数器的计数单位，`qpc_frequency` 不改写。
-- trace 前缀与 emu timeout 使用真实计时，不读取虚拟视图；真实 QPC 读取归 [common 的真实计数器读取](../L1-common/core.md#真实计数器读取)。纯延时是否缩短、何时调用补时由 [时间 handler](handler/time.md#纯延时) 决定，runtime 只提供共享视图与推进接口。
+100ns 是墙钟、uptime、经过时间和偏移的内部单位；QPC 对外保持真实频率的计数单位。`offset` / `floor` 使用 8 字节对齐的 64 位原子值，依据见 [InterlockedCompareExchange64](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-interlockedcompareexchange64)。trace 前缀与 emu timeout 使用真实计时，不消费虚拟视图。
 
 ## 类型与接口
 
@@ -17,8 +14,7 @@
 
 ```c
 #define TIME_SHARED_PAGE 0x7FFE0000u
-/* guest 执行前、初始化线程的 HOST 上下文调用一次；不持项目锁，非 VEH。
- * 读取真实QPC/频率、FILETIME和启动经过时间，作为各时间视图的共同基准。 */
+/* guest 执行前，初始化线程 HOST、无项目锁、非 VEH；进程期调用一次。 */
 void time_init(void);
 /* 以下查询及推进接口在当前HOST/GUEST普通调用，无项目锁、非VEH，不切ABI或上下文。 */
 /* 返回共享经过时间（100ns），查询以CAS推进单调下限。 */
@@ -65,11 +61,9 @@ typedef struct time_state {
 static time_state_t g_time_state;
 ```
 
-`g_time_state` 是进程期唯一权威存储，`time_init` 写入基准字段后只有 `offset` / `floor` 原子变化；无回收路径，承载 ABI 的查询和 handler、同一 Uc 的共享页读取与 TSC 都消费同一对象；WoW64 不编译 AMD64 时间 handler。
-
 ### 局部常量与私有声明
 
-下列函数与共享页偏移归 `src/backend/runtime/time.c` 文件私有。函数只借用进程期基准或真实共享页，返回标量或本次栈值；不分配资源、加项目锁、等待样本或运行用户 hook，普通访存异常交 Windows。单位常量 `TIME_UNITS_PER_SECOND` / `TIME_UNITS_PER_MS` 在 `runtime_int.h` 唯一定义，runtime 和 handler 共同消费。
+下列函数与共享页偏移归 `src/backend/runtime/time.c` 文件私有；普通访存异常交 Windows。单位常量 `TIME_UNITS_PER_SECOND` / `TIME_UNITS_PER_MS` 在 `runtime_int.h` 定义，runtime 和 handler 共同消费。
 
 ```c
 static uint64_t ksystem_time(uint64_t offset); /* 一致读取真实共享页 KSYSTEM_TIME 的三个字段。 */
@@ -96,21 +90,22 @@ enum {
 
 ## 时间基准与单调视图
 
-`time_init` 在 guest 执行前的单线程初始化阶段读取真实 QPC 起点/频率、FILETIME 墙钟与系统启动经过时间（uptime）。所有 ABI 使用同一状态。
-
 ```mermaid
-flowchart LR
-    raw[真实 QPC 减初始化起点] --> units[换算为 100ns]
-    units --> sum[加共享 offset]
-    sum --> floor[CAS 推进共享 floor 并返回单调经过时间]
-    delay[handler：缩短延时实际正常完成] --> advance[runtime_time_advance：补足到目标时点]
-    advance --> sum
-    floor --> outputs[wall / qpc / uptime / TSC / 共享页]
+flowchart TD
+    INIT["初始化线程 HOST：time_init<br/>读取真实 QPC 起点/频率、FILETIME、uptime"] --> STATE["time.c 唯一 g_time_state，进程期持有<br/>基准只读；offset / floor 原子变化，无释放或重置"]
+    QUERY["当前真实线程 HOST/GUEST 查询<br/>普通调用、无项目锁、非 VEH"] --> RAW["真实 QPC 减起点，换算为 100ns"]
+    STATE --> RAW
+    RAW --> VIEW["max(raw + offset, floor)<br/>CAS 推进 floor"]
+    VIEW --> OUT["wall / uptime / qpc / TSC / 共享页"]
+    START["GUEST handler：开始视图 + 原请求时长 → target"] --> DELAY["按纯延时契约调用原函数"]
+    DELAY --> DONE{"按原接口成功条件正常完成？"}
+    DONE -->|否| RETURN["返回原结果，不推进偏移"]
+    DONE -->|是| ADVANCE["runtime_time_advance(target)<br/>CAS 仅补当前视图与 target 的缺额<br/>竞争后按新值继续计算"]
+    ADVANCE --> STATE
+    ADVANCE --> RETURN
 ```
 
-经过时间为 `max(真实 QPC 经过时间换算的 100ns 数 + offset, floor)`。查询通过 CAS 将 floor 提升至本次结果，不能将另一查询已经推进的下限写回较小值。wall 为 `wall_base` 加经过时间，uptime 为 `uptime_base` 加经过时间，QPC 为 `qpc_base` 加经过时间按 `qpc_frequency` 换算的计数。
-
-handler 以开始时的共享经过时间加原请求时长形成 target；只有原延时按自身成功条件正常完成后，才调用 `runtime_time_advance(target)`（缩短条件与完成判定归 [时间 handler 的纯延时](handler/time.md#纯延时)）。该接口在当前视图低于 target 时以 CAS 增加缺额，竞争后按新值继续计算，避免并行延时把已经补足的同一时段重复相加。runtime 不保存延时请求或完成状态。
+wall 为 `wall_base` 加共享经过时间，uptime 为 `uptime_base` 加共享经过时间，QPC 为 `qpc_base` 加经过时间按 `qpc_frequency` 换算的计数。按目标时点补差使并行延时共用已经推进的时段；runtime 不保存延时请求或完成状态，缩短条件归[时间 handler](handler/time.md#纯延时)。
 
 QPC 频率不改写：系统频率固定，见 [QueryPerformanceFrequency](https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancefrequency)。
 
@@ -135,4 +130,3 @@ TickCount 按宿主 `TickCountMultiplier` 编码，粒度由该乘数决定：�
 - `time_init` 读取系统基准的实际失败按 [common 失败边界](../L1-common/common.md)处理；内部非法取址沿产生链修复，不用零值或默认画像替代。
 - 时间视图计算的内部取址错误不转换为观察失败、默认时间或日志占位值。
 - Windows/CRT 时间转换及其实际失败归 [时间 handler](handler/time.md)的实际调用流程；共享页写入的 AV 由 GUEST 探测按 Windows 语义取得（见[访问违例](exception.md#访问违例)）。
-- `g_time_state` 由初始化一次写入、进程期存活，无释放或重置路径；`offset` / `floor` 只增不减，查询不持项目锁。

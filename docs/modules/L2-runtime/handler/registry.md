@@ -6,8 +6,6 @@
 
 本模块负责注册表路径定位、A/W 编码、Win32/NT 输出布局与原 API 分派；命中固定画像目录后的应答范围见[固定画像直接应答](hardware/hardware.md#固定画像直接应答)。共享实现在 `src/backend/runtime/handler/registry.c`，声明位于 `src/backend/runtime/runtime.h`，由本文件实际同原型 handler 直接处理，原目标取自所属普通调用静态定义项的 function->target。
 
-handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、非 VEH；正常返回、异常和真实对象生命周期交 Windows，不建立通用 callback leave/post/abandon 协议。线程、栈、错误值与日志边界见 [API 调用](../api.md#同原型-hook-完成一次调用)。
-
 句柄对应的真实路径由系统查询，目录与字段内容由 hardware 提供；本模块只在既定目录内直接输出，表外调用继续交原 API。
 
 ## 2 类型与接口
@@ -17,9 +15,7 @@ handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、
 ### 同原型 API 入口与登记
 
 ```c
-/* registry.c：真实同原型 handler，在 GUEST 中调用，无项目锁、非 VEH。
- * 原函数取自所属普通调用静态定义项 function 指向的导出函数项 target；定义项的 function 由 api 在模块装载匹配时回填、卸载时清除。
- * Windows 负责等待、异常和真实对象生命周期。 */
+/* registry.c 文件私有入口。 */
 static LSTATUS WINAPI hook_advapi32_reg_query_value_ex_w(HKEY key, LPCWSTR name, LPDWORD reserved,
     LPDWORD type, LPBYTE output, LPDWORD length);
 static LSTATUS WINAPI hook_kernelbase_reg_query_value_ex_w(HKEY key, LPCWSTR name, LPDWORD reserved,
@@ -68,7 +64,7 @@ HANDLER_INSTRUCTION_ENTRY(registry_nt_query_value_key_instruction,
 
 ### 注册表输出的内部声明
 
-路径查询使用本次外部 ABI 的私有 NtQueryKey。下列私有函数按原请求类型、名称和容量形成本次画像输出。key 和 guest 输出均由样本持有，临时目录值按本模块所有权处理，原系统错误和 A/W 编码边界保持本模块契约。
+路径查询使用本次外部 ABI 的私有 NtQueryKey；下列函数按原请求类型、名称和容量生成画像输出。
 
 ```c
 /* runtime/handler/registry.c 的文件私有声明。 */
@@ -107,9 +103,7 @@ flowchart TD
     OUTPUT --> RETURN["按接口写类型、所需长度与实际输出<br/>返回 LSTATUS / NTSTATUS；记录结果"]
 ```
 
-路径和 ANSI/Wide 临时缓冲由当前调用取得并释放；只读目录由 hardware 持有。缺失字段、枚举终点、请求类型及缓冲不足按各接口契约处理，不另建注册表对象身份或长期值缓存。
-
-请求命中[画像目录](hardware/hardware_query.md#固定注册表目录)后，未知值返回不存在，枚举到目录末尾时返回结束；目录未命中或辅助 NtQueryKey 无法取得路径时执行原查询。HKLM 使用固定机器命名空间；其余预定义根不构造画像路径，直接交原 API。普通句柄通过 NtQueryKey 取得实际路径。路径所需的临时存储由本次调用释放，不缓存 HKEY 身份。
+请求命中[画像目录](hardware/hardware_query.md#固定注册表目录)后，未知值返回不存在，枚举到目录末尾时返回结束；目录未命中或辅助 NtQueryKey 无法取得路径时执行原查询。HKLM 使用固定机器命名空间；其余预定义根不构造画像路径，直接交原 API。普通句柄通过 NtQueryKey 取得实际路径。
 
 ### 输出与编码
 
@@ -125,15 +119,20 @@ flowchart TD
 
 目录定位与命名值生成的完整声明集中在 [hardware 输出接口](hardware/hardware.md#输出接口)。两者使用本构建的普通内部符号；find 返回静态目录借用，未命中返回 NULL。
 
-NtQueryKey 的长度协商和实际路径缓冲、按 UNICODE_STRING.Length 复制的值名及零初始化的 hardware_value_t 均归当前原生帧；计数字符串在本帧补终止 NUL，返回或 Windows 展开时结束存储寿命。目录和值生成没有 C32 包或辅助往返。普通参数仍按原执行路径直接访问，不增加预检；辅助路径查询失败调用原 NtQueryValueKey，内部自有资源失败仍沿 common 失败边界处理。
+计数字符串按 UNICODE_STRING.Length 复制并补终止 NUL；syscall 参数适配在实际 ABI 调用点完成，代码地址由所属静态 handler 定义项给出。
 
 KEY_NAME_INFORMATION.Name 与 UNICODE_STRING.Length 的计数语义见 [KEY_NAME_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_key_name_information) 和 [UNICODE_STRING](https://learn.microsoft.com/en-us/windows/win32/api/ntdef/ns-ntdef-_unicode_string)。
 
 ## 4 状态、所有权与期限
 
-注册表本身不保存跨调用状态：路径定位的临时存储由本次调用释放，不缓存 HKEY 身份、键句柄寿命或长期值缓存。只读目录由 hardware 持有，目录与值生成的静态借用只在本次调用中消费。
-
-原生入口的 key 和 guest 输出均由样本持有，handler 只借用原查询参数至真实 GUEST 返回，不取得 key 或输出缓冲的所有权；hardware_value_t 在每个原生帧零初始化，计数字符串在本帧补终止 NUL，返回或 Windows 展开时结束存储寿命。参数、输出和返回 NTSTATUS 沿本模块原生查询契约；syscall 的必要参数适配在实际 ABI 调用点完成，所属 ABI 代码地址由所属静态 handler 定义项给出。调用时不持有项目锁，也不在 VEH 中执行。原生 x64 后端的输出与干预日志只在当前 AMD64 帧内形成。
+```mermaid
+flowchart LR
+    CALL[路径定位 / A入口转换] --> ALLOC[取得临时路径或转换缓冲]
+    ALLOC --> USE[定位目录 / 生成编码输出]
+    USE --> FREE[common_free 本次临时存储]
+    FREE --> RETURN[原查询或画像结果返回]
+    H[hardware 静态只读目录] -.借用.-> USE
+```
 
 ## 5 失败边界
 

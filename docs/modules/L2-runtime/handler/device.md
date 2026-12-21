@@ -6,8 +6,6 @@
 
 本模块提供 SetupAPI 与设备 IO 的通用入口；handler 按请求类、属性或控制码调用硬件数据生成器，固定画像范围内的应答见[固定画像直接应答](hardware/hardware.md#固定画像直接应答)，表外请求按真实原型调用原 API。共享实现在 `src/backend/runtime/handler/device.c`，同原型入口和私有类型由本文件持有，登记宏与函数项使用 `api/api.h`，硬件数据接口使用 `hardware/hardware.h`，由本文件实际同原型 handler 直接处理，原目标取自所属普通调用静态定义项的 function->target。
 
-handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、非 VEH；正常返回、异常和真实对象生命周期交 Windows，不建立通用 callback leave/post/abandon 协议。线程、栈、错误值与日志边界见 [API 调用](../api.md#同原型-hook-完成一次调用)。
-
 命中画像的 IO 使用统一固定数据，按本次生成结果填写输出结构、字节数和状态，然后同步返回；不建立异步请求或通知流程。
 
 ## 2 类型与接口
@@ -17,9 +15,7 @@ handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、
 ### 同原型 API 入口与登记
 
 ```c
-/* device.c：真实同原型 handler，在 GUEST 中调用，无项目锁、非 VEH。
- * 原函数取自所属普通调用静态定义项 function 指向的导出函数项 target；定义项的 function 由 api 在模块装载匹配时回填、卸载时清除。
- * Windows 负责等待、异常和真实对象生命周期。 */
+/* device.c 文件私有入口。 */
 static BOOL WINAPI hook_setupapi_setup_di_get_device_registry_property_w(HDEVINFO devices,
     PSP_DEVINFO_DATA device, DWORD property, PDWORD type, PBYTE output, DWORD length, PDWORD returned);
 static BOOL WINAPI hook_setupapi_setup_di_get_device_registry_property_a(HDEVINFO devices,
@@ -104,12 +100,6 @@ PE32 原生入口只将本次参数转入同一个 NT API handler，不创建另
 
 这些入口在真实 GUEST 帧借用所属 ABI 的 IO 参数和 IOSB，直接完成同一个设备 API 的处理；syscall 的必要参数适配在实际 ABI 调用点完成，所属 ABI 代码地址由所属静态 handler 定义项给出。画像命中时填写固定结构与 IOSB 并同步返回，表外请求保留原 API 行为。
 
-## 4 状态、所有权与期限
-
-设备 handler 不保存跨调用状态：句柄、事件、文件与缓冲归 guest，本次只借用所属 ABI 的 IO 参数和 IOSB，不取得这些资源的所有权；输出写入本次调用帧，返回后不保留。命中画像的 IO 同步完成，不建立异步请求、事件、APC 或完成端口通知状态。
-
-硬件生成器的输入与同址输入输出只在本次调用内消费，借用期见[设备 IO 单次分派](hardware/hardware.md#设备-io-单次分派)；原生路径的 ACP 转换只消费固定画像，转换结果由本次输出消费。
-
 ## 5 失败边界
 
-表外请求按真实原型和原参数调用原 API：SetupAPI 交原 SetupAPI，设备 IO 交原 DeviceIoControl / NtDeviceIoControlFile 及其原系统完成流程。命中画像的 SetupAPI 入口以 BOOL 返回并按失败协议设置 LastError；命中画像的 IO 在当前 handler 写入 returned / OVERLAPPED 字段或 IO_STATUS_BLOCK，并按本接口转换 BOOL / NTSTATUS 与 LastError。调用时不持有项目锁，也不在 VEH 中执行。
+表外请求按真实原型和原参数调用原 API：SetupAPI 交原 SetupAPI，设备 IO 交原 DeviceIoControl / NtDeviceIoControlFile 及其原系统完成流程。命中画像的 SetupAPI 入口以 BOOL 返回并按失败协议设置 LastError；命中画像的 IO 在当前 handler 写入 returned / OVERLAPPED 字段或 IO_STATUS_BLOCK，并按本接口转换 BOOL / NTSTATUS 与 LastError。

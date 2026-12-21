@@ -4,8 +4,6 @@
 
 runtime 将执行、线程环境、上下文切换、异常、真实内存、region、缓存、API 索引、调用记录及完整 API handler 组织为同一 Uc 的执行链。它依赖 common，向 loader 提供执行与状态访问能力；动态注册的 handler 属于本层，同一 API 的全部干预保持一个完整处理过程。各模块按实际协作范围交付声明，具体归属见下表；完整类型和接口在各自行为文档中连续定义。
 
-执行主线为装载 → 执行 → 访存 → 原生交接 → 回调 → 异常 → 停止继续 → 关闭：loader 完成装载并准备执行输入；execute 运行当前 Uc；memory、region、cache 承担访存与范围发布；api 按地址或服务号定位目标，call 统一维护实际调用 ABI、handler 准备和调用日志；context 执行唯一的 HOST/GUEST 线程上下文切换；exception 投递故障并通知系统未处理异常；停止后保留现场供继续，关闭由 `runtime_close` 与 loader 承担。主线上的切换只有一个入口 `context_transfer`，HOST 与 GUEST 各自持有独立栈和线程环境（[线程上下文基础](../../architecture.md#线程上下文基础)）。
-
 异常转换与投递、NX 接管及未处理通知只在各后端的[异常处理范围](exception.md#异常处理范围)内执行：WoW64 为 x86，不处理跨位数异常；原生 x64 后端为 AMD64。下图中的异常与 NX 路径均受此范围约束。
 
 ## 源码声明归属
@@ -63,22 +61,16 @@ flowchart TD
 
 ## 协作链
 
-execute 维护本次 HOST 执行续行，thread 定位该真实线程唯一 Uc。HOST 与 GUEST 各自使用独立栈和环境；唯一上下文切换恢复同位数目标的实际现场及环境，32 位构建使用 x86，64 位构建使用 AMD64。context_state 只做实际消费者需要的系统现场格式转换，context_veh 只接收所属契约明确的 NX 交接。
+主线的实际调用、域与返回见上图；模块接口及数据交付从下表进入所属主题。
 
-跨线程控制区分真实目标和其逻辑 CPU：Suspend handler 先调用原 Windows 入口，成功后采集目标真实 HOST CONTEXT，保存到目标 context 唯一槽，再安装 Uc 表示的 GUEST 现场及环境；Resume 从同一槽恢复 HOST CONTEXT 及既有 HOST 环境，再调用原入口。暂停交接覆盖硬件调试组，非 CPU 环境复用既有 context 字段，不维护另一套挂起计数或调度。Windows 实际恢复后，目标继续 HOST 中的后端和 Unicorn 执行。Get/SetContext handler 读写目标唯一 Uc 的 GUEST 逻辑 CPU，Resume 保留这些修改；调用时机、同步及上下文使用由样本负责，见[线程职责](handler/thread.md#线程职责)。
-
-Windows 维护真实系统 TLS 原表、模块索引、数据块初始化、扩容及回收。thread 只为主 EXE 建立每线程一次的固定样本寻址表，供仿真槽 0 和实际模块索引访问同一个系统样本块；context 不更换系统 TLS 根，Uc 关闭保留线程样本表，见 [TLS 契约](thread.md#静态-tls-寻址视图)。
-
-访存由 uc_memory 接入，access 按真实页面和执行归属判断本次结果。memory 在 Windows 操作实际完成后更新 region 并发布缓存变更；region 为取指、NX 和查询提供读侧结果，cache 由所属 HOST 在执行边界消费。原子访问归 atomic；UC 自身故障沿原 hook 及必要系统投递处理；真实页访问的 guard、保护异常与续行先交 Windows，最终未处理才转换为 UC 错误。
-
-api 提供两种模式的函数项、签名及入口：普通函数按真实地址查询，直接系统调用按实际 ABI 和服务号查询；编号在实际 ntdll 登记时从真实入口解析，两类项复用原有结构。syscall 是实际 ABI 不同的特殊函数调用，与普通调用共用 call 的调用准备、handler、`call_state_t` / `call_pending_t` 记录和 `call_return` 返回观察。call 在进入真实调用前保存名称、实参值及返回边界，在实际返回现场按返回 PC 匹配后统一打印参数与结果；服务号解析与实际 ABI 差异也由 call 统一维护。未覆盖服务保持原服务号、寄存器、SP 和原参数区交 Windows 执行，不建立监控日志。停止及系统未处理异常通知保留在途记录。绑定 handler 时，两种入口的必要参数适配归实际 ABI 调用点，均进入同一 handler 主体；签名为空只影响观察格式化，不取消已有 handler 的既定干预。无 handler 或监控索引未命中时执行原调用。Windows 维护真实调用、返回、callback、异常分派与展开；系统正常返回后仍沿 GUEST 续行，到受管代码时经既有 NX 路径交回 HOST。日志记录仅观察入口实参与实际返回，不决定栈恢复、执行续行或调用完成，不另设系统调用专用返回协议。exception 只补齐仿真故障投递和系统未处理通知所需的转换与交接。
-
-停止、继续与关闭的边界：停止保留 TLS Uc、当前 CPU、GUEST 在途帧与 pending，继续从当前 PC 与栈经同一执行入口恢复；关闭由 execute 的 `runtime_close` 释放实例自有资源，loader 负责整体关闭编排（[执行入口与宿主续行](execute.md#执行入口与宿主续行)、[停止与继续](execute.md#停止与继续)、[实例关闭](execute.md#实例关闭)）。
-
-| 协作链 | 权威数据与实际消费者 |
+| 协作边界 | 语义与完整契约 |
 |---|---|
-| time → 指令、共享页与同层 handler | 共用唯一时间基准及单调视图；时间与画像合成直接在同层协作，API 的参数、干预和原调用归完整 handler |
-| execute → loader | 返回原 UC 结果并保留停止现场；映像初始化、RVA 和整体关闭仍由 loader 编排（[init](../L3-loader/init.md#整体关闭)） |
+| 真实线程与逻辑 CPU | Get/SetContext 读写目标唯一 Uc 的 GUEST 逻辑 CPU；Suspend/Resume 操作真实线程，同步及生命周期由样本负责，见[线程职责](handler/thread.md#线程职责) |
+| 系统 TLS 与样本寻址 | Windows 维护系统原表和模块块，固定样本表只服务仿真寻址，见[TLS 契约](thread.md#静态-tls-寻址视图) |
+| 监控与执行 | 地址/服务号索引只选择观察和干预，未命中仍按原 ABI 执行；日志不参与栈恢复或完成判定，见[API](api.md#调用与返回控制流) |
+| 实际访存与仿真故障 | 真实 guard、页保护及原子操作异常沿 Windows；UC 故障先交原 hook，再按[异常契约](exception.md#函数控制流交接图)投递 |
+| 时间视图 | 指令、共享页及同层 handler 消费唯一时间基准，见[time](time.md#时间基准与单调视图) |
+| 返回与关闭 | 停止、继续及实例资源回收见[execute](execute.md#停止与继续)；映像和整体关闭编排见[loader](../L3-loader/init.md#整体关闭) |
 
 ## 模块索引
 

@@ -75,8 +75,7 @@ typedef struct hardware_registry_directory hardware_registry_directory_t;
 
 ```c
 /* runtime/handler/hardware/hardware_query.c 的文件私有声明。 */
-/* 仅本次读取 GUID/终止字符串并比较、选目录或生成 value，无项目锁或系统等待。
- * path_after 返回输入 path 内的后缀借用（不匹配为 NULL）；其余输出属于调用方，不取得输入文本所有权。 */
+/* path_after 返回输入 path 内的后缀借用，不匹配为 NULL。 */
 static void value_string(hardware_value_t * value, DWORD type, const wchar_t * text);
 static const wchar_t * path_after(const wchar_t * path, const wchar_t * prefix);
 static bool single_component(const wchar_t * path);
@@ -100,7 +99,7 @@ enum {
 
 ```c
 /* hardware.h：无项目锁、非VEH；path为终止UTF-16路径；返回静态目录借用，表外为 NULL。
- * 以下目录操作无项目锁、无系统等待，调用方不释放目录或枚举名称。 */
+ * 调用方不释放目录或枚举名称。 */
 const hardware_registry_directory_t * hardware_registry_find(const wchar_t * path);
 uint64_t hardware_registry_count(const hardware_registry_directory_t * directory);
 /* 命名项命中才生成 value 并返回 true；false 表示该目录没有此固定值。

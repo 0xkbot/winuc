@@ -11,7 +11,7 @@ typedef struct runtime_atomic_value {
     uint64_t lo, hi; /* CAS的compare/new输入或observed输出；16字节用lo/hi，小宽度只用lo。 */
 } runtime_atomic_value_t;
 /* memory.h，调用方cputlb；本承载线程、无项目锁、非VEH。直接路径的R/W与对齐由实际TLB语义满足，宽度由当前HOST可执行的原子指令承担；其余使用既有GUEST实际CAS。 */
-/* compare/value 由调用方持有，observed 在正常返回写入真实旧值；不分配或等待。 */
+/* observed 正常返回时为真实旧值。 */
 void runtime_atomic_cmpxchg_direct(uint64_t address, unsigned size,
     const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value, runtime_atomic_value_t * observed);
 /* 同承载线程进入GUEST执行一次真实CAS；正常返回交付observed，匹配由observed与compare判断；异常交系统。 */
@@ -23,7 +23,24 @@ void runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
 
 ### 同步 GUEST 调用帧
 
-GUEST 实际 CAS 在本线程普通 C 调用帧内同步完成；当前范围不考虑同一线程同时发生 NX 交接与 CAS。调用方在仍存活的 HOST 帧把续行捕获到配对环境的唯一 HOST 槽，按真实 ABI 安装一次 GUEST 调用；正常完成后经同一 context_transfer 恢复该 HOST 帧，消费 observed，不新增操作状态或返回协议。
+```mermaid
+sequenceDiagram
+    participant H as 本线程 HOST 调用帧
+    participant C as context 配对环境
+    participant G as GUEST 实际 CAS
+    H->>C: 捕获续行到唯一 HOST 槽
+    H->>C: context_transfer 安装 GUEST 环境和实际 ABI 现场
+    C->>G: context_atomic_call 建立真实调用帧
+    G->>G: 原地址执行一次实际 CAS
+    alt 正常完成（含比较不匹配）
+        G->>C: observed；同一 context_transfer 恢复 HOST
+        C->>H: 继续原帧，消费 observed
+    else 原生异常
+        G->>G: Windows/Wine 原分派、恢复或展开
+    end
+```
+
+compare/value/observed 借用覆盖真实往返，HOST 帧须保持存活；当前范围不考虑同一线程同时发生 NX 交接与 CAS。
 
 ```c
 /* memory.h 声明，atomic.c 实现；固定汇编调用点借用本次实参；HOST 现场直接定位配对环境的唯一槽。
@@ -47,7 +64,7 @@ guest cmpxchg 直接以原比较值和替换值执行一次真实 CAS，以 obse
 
 ```mermaid
 flowchart LR
-    read[READ hook，stop 可取消] --> view[实际地址、权限与代码页交接]
+    read["READ hook<br/>stop 可取消提交，CAS 重试不重复 hook"] --> view[实际地址、权限与代码页交接]
     view --> cas{普通对齐 R/W 直接页？}
     cas -->|是| host[使用正确宽度的主机 CAS<br/>cmpxchg 执行一次，其余按提交需要循环]
     cas -->|否| guest[GUEST 实际访问执行真实 CAS]
@@ -55,8 +72,8 @@ flowchart LR
     fault -->|异常| event[Windows/Wine 原分派；标准未处理入口通知 Python]
     fault -->|完成| result[一次原子提交的 old/new]
     host --> result
-    result --> after[READ_AFTER 报告实际 old]
-    after --> write[WRITE 报告实际 new]
+    result --> after["READ_AFTER 报告一次实际 old"]
+    after --> write["WRITE 报告一次实际 new，保持原 hook 原型"]
     write --> use[本条结果寄存器与标志写回]
     use --> retire{实际退出请求？}
     retire -->|否| next[下一条指令]
@@ -65,8 +82,6 @@ flowchart LR
 
 | RMW hook / 退休阶段 | 时点与实际输出 | 停止及并发语义 |
 |---|---|---|
-| READ | 实际原子提交前，保持原 hook 原型 | stop 可取消本次提交 |
-| READ_AFTER → WRITE | 提交后、guest 使用结果前，各报告一次实际 old/new；WRITE 的 value=new，不增加 old 参数 | CAS 内部重试不重复触发 hook |
 | 16 字节事件 | 仍用 int64_t value，仅报告 old/new 低 64 位 | CPU 的 CAS 比较与结果保留完整 lo/hi，不新增长期快照 |
 | 提交后的回调 | hook 修改 CPU、同地址内存或请求 stop 时，原子操作已提交 | 不回滚、不重复提交；回调再次读内存可见其它线程新写入，不保证等于事件 new；hook 重入执行受 [runtime 执行入口约束](../execute.md#执行入口与宿主续行)限制 |
 | READ_AFTER / WRITE 请求停止 | 先写回本条实际结果寄存器及惰性 flags，再于下一条前退出 | PC 默认指向下一条，从该处恢复不重复 RMW；hook 显式改 PC 且设置 quit_request 时保留改写 |
@@ -102,23 +117,23 @@ bool win_atomic_rmw; /* 原子操作生成点置位；insn_start清除；正常�
 void helper_win_atomic_retire(CPUX86State *env, target_ulong next_eip);
 ```
 
-这些类型属于集成补丁中的真实共享内存 RMW。operation 由当前指令选择，result 在本次指令调用栈上保存实际 CAS 观察值与待提交值；无独立长期 CPU 或页面状态，指令完成或异常退出后失效。
+operation 由当前指令选择；result 保存实际 CAS 观察值与最终替换值。
 
 ```c
 typedef enum win_atomic_op {
-    WIN_ATOMIC_CMPXCHG, /* 按原比较值执行一次 CAS；由当前指令选择，仅本次 RMW 使用。 */
-    WIN_ATOMIC_XCHG, /* 无条件交换；由当前指令选择，仅本次 RMW 使用。 */
-    WIN_ATOMIC_ADD, /* 实际宽度加法；由当前指令选择，仅本次 RMW 使用。 */
-    WIN_ATOMIC_AND, /* 按位与；由当前指令选择，仅本次 RMW 使用。 */
-    WIN_ATOMIC_OR, /* 按位或；由当前指令选择，仅本次 RMW 使用。 */
-    WIN_ATOMIC_XOR, /* 按位异或；由当前指令选择，仅本次 RMW 使用。 */
-    WIN_ATOMIC_SMIN, /* 有符号最小值；由当前指令选择，仅本次 RMW 使用。 */
-    WIN_ATOMIC_UMIN, /* 无符号最小值；由当前指令选择，仅本次 RMW 使用。 */
-    WIN_ATOMIC_SMAX, /* 有符号最大值；由当前指令选择，仅本次 RMW 使用。 */
-    WIN_ATOMIC_UMAX, /* 无符号最大值；由当前指令选择，仅本次 RMW 使用。 */
+    WIN_ATOMIC_CMPXCHG, /* 按原比较值执行一次 CAS。 */
+    WIN_ATOMIC_XCHG, /* 无条件交换。 */
+    WIN_ATOMIC_ADD, /* 实际宽度加法。 */
+    WIN_ATOMIC_AND, /* 按位与。 */
+    WIN_ATOMIC_OR, /* 按位或。 */
+    WIN_ATOMIC_XOR, /* 按位异或。 */
+    WIN_ATOMIC_SMIN, /* 有符号最小值。 */
+    WIN_ATOMIC_UMIN, /* 无符号最小值。 */
+    WIN_ATOMIC_SMAX, /* 有符号最大值。 */
+    WIN_ATOMIC_UMAX, /* 无符号最大值。 */
 } win_atomic_op_t;
 typedef struct win_atomic_result {
-    runtime_atomic_value_t old_value, new_value; /* 最终 CAS 提交产生；本条 hook、结果与 flags 写回消费，指令结束即失效。 */
+    runtime_atomic_value_t old_value, new_value; /* 最终提交的 old/new，供 hook 和结果写回使用。 */
 } win_atomic_result_t;
 ```
 
@@ -152,7 +167,7 @@ static CPUTLBEntry *win_memory_access(CPUArchState *env, target_ulong address,
     unsigned size, TCGMemOpIdx oi, MMUAccessType type, uint64_t value,
     uintptr_t retaddr, bool *synced, uint64_t *completed_value);
 /* WINDOWS 分支已完成实际访问时返回 NULL，读值写 completed_value；store 不借用该输出。 */
-/* 按值比较完整 lo/hi，无锁、分配、状态修改或所有权转移。 */
+/* 比较完整 lo/hi。 */
 static bool win_atomic_equal(runtime_atomic_value_t a, runtime_atomic_value_t b);
 /* 按本条 size/op 转换值的字节序并按值返回，不读写真实 guest 内存。 */
 static runtime_atomic_value_t win_atomic_endian(runtime_atomic_value_t value,

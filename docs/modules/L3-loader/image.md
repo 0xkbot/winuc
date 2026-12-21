@@ -14,7 +14,7 @@ image 负责样本映像的实际装载和主模块身份恢复，由 [init 的 
  * 成功时 info 写入实际装载结果，并按实际路径写 owner->win_image_kind（PE EXE / PE DLL / RAW）；
  * 实际 IO 或装载失败返回 UC_ERR_MAP。
  * 文件 IO 和依赖初始化可以阻塞，Windows 回调沿本次真实装载帧执行。
- * raw 分配登记在 memory 的同一 owner 下；构造失败或正常关闭时由 memory_script_close 释放。 */
+ */
 uc_err loader_image_init(uc_engine * owner, const wchar_t * path,
     uint64_t base, uc_win_info * info);
 /* loader_close 关闭 owner 时在 HOST 中调用。
@@ -35,17 +35,16 @@ void loader_image_detach(uc_engine * owner);
 
 ### 路径解析与 MZ 分流
 
-装载入口通过 Windows [GetFullPathNameW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfullpathnamew) 解析输入路径；输出缓冲区不足时按本次系统返回的所需大小重新取得存储。取得完整 Win32 路径后，文件打开、PE 装载及原路径保存均使用同一结果，不再分别解释相对输入。路径解析的实际失败在已建立的线程诊断通道记录 `GetFullPathNameW` 与 Windows 错误值，返回 `UC_ERR_MAP`。本次解析缓冲由装载调用释放；PE 装载成功后，loader 保存完整路径的进程期副本，供模块路径应答使用。指定基址副本仍只用于映射，不能替换这份原样本路径。
+装载入口通过 Windows [GetFullPathNameW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfullpathnamew) 解析输入路径；输出缓冲区不足时按本次系统返回的所需大小重新取得存储。取得完整 Win32 路径后，文件打开、PE 装载及原路径保存均使用同一结果，不再分别解释相对输入。路径解析的实际失败在已建立的线程诊断通道记录 `GetFullPathNameW` 与 Windows 错误值，返回 `UC_ERR_MAP`。PE 装载成功后保存完整路径，供模块路径应答使用。指定基址副本仍只用于映射，不能替换这份原样本路径。
 
-loader 读取文件开头的两个字节：MZ 选择 PE 路径，其余内容选择原始二进制路径。这是装载格式分流，不增加 PE 合法性校验；MZ 文件继续交 Windows 决定实际装载结果，PE 装载失败不会退回原始二进制路径。实际文件打开、长度取得和读取失败沿本次 IO 失败边界记录并返回 UC_ERR_MAP，文件句柄由本次 loader 调用关闭。
+loader 读取文件开头的两个字节：MZ 选择 PE 路径，其余内容选择原始二进制路径。这是装载格式分流，不增加 PE 合法性校验；MZ 文件继续交 Windows 决定实际装载结果，PE 装载失败不会退回原始二进制路径。实际文件打开、长度取得和读取失败记录原错误并返回 UC_ERR_MAP。
 
 ### 原始二进制
 
-原始文件调用 [memory_script_allocate](../L2-runtime/memory/memory.md#脚本分配归属)，直接以本线程唯一 `uc_engine *` 为 owner、base 为 Windows 地址请求、文件长度为大小、UC_PROT_ALL 为 guest 权限取得内存。该 owner 与脚本 `memory_script_map`、`memory_script_close` 使用同一 Uc 身份，不经过统一实例聚合对象。Windows 返回的实际基址是唯一装载地址；随后以固定大小的 HOST 缓冲区分块调用 ReadFile，再以实际访存代码的原生源、目标指针调用 memcpy，把已读字节写入 guest 地址 base + offset。该路径覆盖 DWORD 单次 IO 长度，PE32 不把高位 guest 地址截断为宿主指针；普通复制不另设故障转换或致命终止包装，实际访存异常交 Windows 沿原调用帧处理。该分配沿现有 reservation 所有权、NX 和 region 流程执行，实际地址请求或资源分配失败返回 UC_ERR_MAP，非零首选请求不能取得时交 Windows 选址，直接消费实际返回地址，不自行枚举地址。
+原始文件调用 [memory_script_allocate](../L2-runtime/memory/memory.md#脚本分配归属)，直接以本线程唯一 `uc_engine *` 为 owner、base 为 Windows 地址请求、文件长度为大小、UC_PROT_ALL 为 guest 权限取得内存。该 owner 与脚本 `memory_script_map`、`memory_script_close` 使用同一 Uc 身份。Windows 返回的实际基址是唯一装载地址；随后以固定大小的 HOST 缓冲区分块调用 ReadFile，再以实际访存代码的原生源、目标指针调用 memcpy，把已读字节写入 guest 地址 base + offset。该路径覆盖 DWORD 单次 IO 长度，PE32 不把高位 guest 地址截断为宿主指针；实际访存异常交 Windows 沿原调用帧处理。该分配沿现有 reservation 所有权、NX 和 region 流程执行，实际地址请求或资源分配失败返回 UC_ERR_MAP，非零首选请求不能取得时交 Windows 选址，直接消费实际返回地址，不自行枚举地址。
 
 raw 路径没有 PE 重定位、导入、TLS 或 DllMain，也不替换 PEB 的主模块身份、不登记 Windows DLL 模块。info.image_base 和 info.entry 都是实际 raw 基址，TLS callback 为空；构造不执行字节。默认 run 从该基址调用且不传参数，显式非零 entry 仍表示相对该实际基址的 RVA，init=True 没有前置动作。显式 args、until 与 timeout 沿 runtime 的普通目标调用规则执行。
 
-allocation 一经取得就由 memory 的唯一 owner 记录持有；文件读取随后失败时也由既有构造关闭路径调用 memory_script_close 释放，loader 不增加第二份释放标志、地址副本或独立回滚。正常 uc_close 使用同一释放路径。
 
 ### PE 映像
 
@@ -67,7 +66,7 @@ DLL 的系统重定位与 EXE 的补充重定位采用不同职责：固定 Wine
 
 依赖与 TLS 载体均成功后，loader 才发布目标 region，并释放本次准备记录。loader 在装载期间不执行样本代码，也不提前仿真依赖对样本的回调。
 
-写入 IAT 或应用映像重定位前，loader 通过 `VirtualProtect` 取得写权限，写完恢复本次写入前的实际保护；IAT 写入不恢复准备阶段已撤掉的 X。失败或异常展开时，当前装载调用帧先释放已取得的依赖，再按准备记录恢复我方撤 X 前的实际保护，最后释放我方目标映像引用；已有外部引用不受我方残留 NX 影响。恢复 X 使用 `PAGE_TARGETS_NO_UPDATE` 保留原 CFG 目标信息，不恢复任何字节。当前调用帧同时释放准备记录与依赖数组；实际失败处立即记录原错误值；公开返回的错误由装载接口消费，不另建逐函数错误值快照。
+写入 IAT 或应用映像重定位前，以 `VirtualProtect` 临时取得写权限，写完恢复本次写入前的保护；IAT 写入保留准备阶段施加的 NX。失败清理顺序见[装载资源关系](#装载资源关系)。恢复 X 使用 `PAGE_TARGETS_NO_UPDATE` 保留原 CFG 目标信息，不恢复字节。
 
 ### 重定位地址与文件布局
 
@@ -106,7 +105,7 @@ flowchart TD
 
 `loader_image_init` 在 Windows 映射与导入绑定完成后，为带 TLS directory 的样本写入 `%TEMP%\uc-tls-<pid>.dll`，再正常调用 `LoadLibraryW` 装载该载体。载体是同架构的真实 PE DLL，只包含原生返回 TRUE 的 DllMain、TLS directory、一个后端原生回调、空导入描述符和内部地址的重定位。
 
-载体的模板起止、`AddressOfIndex`、`SizeOfZeroFill` 与 `Characteristics` 取自原样本，外部 VA 不参加载体重定位。模板仍使用原样本数据，索引仍写回原样本 `_tls_index`。Windows 负责为载入前已存在的线程及后续新线程分配 TLS 数据；载体与样本、依赖一起保留至进程结束。文件 IO 或 `LoadLibraryW` 实际失败时，loader 沿 `loader_image_init` 的 `UC_ERR_MAP` 路径释放已取得的依赖与样本。
+载体的模板起止、`AddressOfIndex`、`SizeOfZeroFill` 与 `Characteristics` 取自原样本，外部 VA 不参加载体重定位。模板仍使用原样本数据，索引仍写回原样本 `_tls_index`。Windows 负责为载入前已存在的线程及后续新线程分配 TLS 数据。
 
 载体使用上述空导入描述符和非零 DllMain 入口，TLS 模板及索引继续指向原样本。系统 TLS 分配、模板处理、通知及回收沿真实装载流程；context 不构造另一套表或模块块。loader 不另建零填充、索引分配或线程通知协议。
 
@@ -114,17 +113,36 @@ flowchart TD
 
 ## 状态
 
-loader 的 PE 路径将已装载样本映像地址和原文件的完整 Win32 路径写入 runtime 的唯一共享事实，并保留 TLS 载体的系统装载引用；路径由装载时的 Windows 解析结果复制取得，loader 是唯一写者，process 只读借用，映像保留期间不受后续当前目录变化影响。它们服务原生模块身份、线程通知和装载资源生命周期。原始二进制 allocation 属于 memory 的实例归属记录，不作为 PE 模块保存。系统 TLS 原表和共享 DLL 环境始终由 Windows 维护；非 TLS 环境交接归 context，loader 不承担环境切换。主 EXE 的映像与索引位置保持有效，供真实线程在公开 Uc 关闭后的 TLS 通知和 CRT 析构回调中继续定位同一数据块；runtime 拥有的寻址表不归 loader 或公开 Uc 回收。
+loader 的 PE 路径将已装载样本映像地址和原文件的完整 Win32 路径写入 runtime 的唯一共享事实，并保留 TLS 载体的系统装载引用；路径由装载时的 Windows 解析结果复制取得，loader 是唯一写者，process 只读借用，映像保留期间不受后续当前目录变化影响。它们服务原生模块身份、线程通知和装载资源生命周期。系统 TLS 原表和共享 DLL 环境始终由 Windows 维护；非 TLS 环境交接归 context，loader 不承担环境切换。主 EXE 的映像与索引位置保持有效，供真实线程在公开 Uc 关闭后的 TLS 通知和 CRT 析构回调中继续定位同一数据块；runtime 拥有的寻址表不归 loader 或公开 Uc 回收。
 
 样本模块地址和原路径只保留 runtime 的 `runtime_image_module`、`runtime_image_path` 两个唯一共享事实，完整声明及字段期限见[装载与启动字段归属](init.md#装载与启动字段归属)。loader 在 PE 构造及 TLS 载体装载成功后写入，process 策略和 loader 的后续调用直接读取同一存储。模块地址保持 gaddr_t，原路径借用 const wchar_t *；仅在真实外部 Windows 调用边界转换为系统类型。尚无成功 PE 时模块地址为 0；raw 不发布 PE 模块身份。
 
-loader 从 `runtime_image_module` 所指的存活样本映像读取 TLS directory 和当前 callback 数组；主 EXE 的 AddressOfIndex 仅在装载成功时发布到 runtime_main_tls_index_address，runtime 后续直接使用该唯一地址，不反向查询 loader 或重新解析 PE。不另存 callback 列表或 TLS 目录副本。`uc_win_info.tls_callbacks` 只交付本次查询地址，Python 元组是构造时的值；RUN 和真实 TLS 通知继续读取样本当前数组。TLS 载体装载取得的系统引用保留进程期，没有后续句柄消费者，因此不新增载体 HMODULE 存储；引用保留与保存一份句柄值分别处理。
+loader 从 `runtime_image_module` 所指的存活样本映像读取 TLS directory 和当前 callback 数组；主 EXE 的 AddressOfIndex 仅在装载成功时发布到 runtime_main_tls_index_address，runtime 后续直接使用该唯一地址，不反向查询 loader 或重新解析 PE。不另存 callback 列表或 TLS 目录副本。`uc_win_info.tls_callbacks` 只交付本次查询地址，Python 元组是构造时的值；RUN 和真实 TLS 通知继续读取样本当前数组。
 
-EXE 构造成功发布时，`loader_image_init(owner)` 只改写承载 ABI 的 PEB.ImageBaseAddress：先把实际字段地址和改写前原值分别写入 owner 的 `win_image_identity_slot`、`win_image_identity_original`，再写入样本实际地址。这两个直接 Uc 成员的完整声明归 [装载与启动字段归属](init.md#装载与启动字段归属)；loader 不保存 owner 镜像、第二份原身份或双 PEB 数组。系统字段宽度由承载 ABI 决定，不另存宽度。
+### 装载资源关系
 
-关闭 owner 时，`loader_image_detach(owner)` 消费该 Uc 的恢复责任：slot 为 0 表示该 Uc 未取得责任，无身份恢复动作；否则按承载 ABI 向保存的实际字段写回 original，再清除该 Uc 的责任字段。不比较当前 PEB 值，不因 guest 已改写该字段而增加预检、分流或另一份快照。DLL、raw 及无映像构造不取得此责任；恢复不清除进程期样本地址或路径，也不释放样本、依赖或载体引用。
+```mermaid
+flowchart TD
+    CALL[loader_image_init] --> LOCAL[文件句柄、路径解析缓冲]
+    LOCAL -->|返回或展开| FREE[关闭文件、释放缓冲]
+    CALL --> RAW[memory：唯一 Uc 的 raw reservation]
+    RAW -->|构造失败或 uc_close| RAWFREE[memory_script_close]
+    CALL --> PE[image_pe_init：样本与依赖系统引用]
+    PE --> ARRAY[deps 准备数组：记录已取得依赖]
+    ARRAY -->|成败及展开均经 finally| ARRAYFREE[释放 deps 数组；成功依赖引用仍保留]
+    PE --> PREPARED[NX prepared 记录]
+    PREPARED -->|成功：memory_mapping_publish| PUBLISH[发布 region 并回收 prepared 记录]
+    PE -->|失败或展开| DEPS[先 FreeLibrary 已取得依赖]
+    DEPS --> DISCARD[memory_mapping_discard<br/>恢复我方撤 X 前保护并回收 prepared 记录]
+    DISCARD --> SAMPLE[FreeLibrary 样本]
+    PE -->|成功| PROCESS[样本、依赖、TLS 载体引用与完整原路径<br/>保留进程期，Uc 关闭保留]
+    EXE[EXE 构造成功] --> SAVE[Uc 保存 PEB 实际字段地址及改写前值<br/>再写入样本基址]
+    SAVE -->|loader_image_detach| RESTORE[按承载 ABI 写回原值并清除责任字段]
+```
 
-真实线程通知按 `PIMAGE_TLS_CALLBACK` 原型直接调用样本 callback，不打印 TLS 回调日志，也不建立返回值采集或结果消费调用桩。正常返回、异常与展开沿 Windows 真实调用帧执行；TLS 内普通 API 的通用日志归 dispatch，尾调用 API 不在 TLS 返回处补记结果。
+PEB 恢复字段完整声明归 [init](init.md#装载与启动字段归属)。slot 为 0 表示该 Uc 未取得恢复责任；DLL、raw 和无映像构造属于此情况。恢复不比较当前 PEB 值，也不因 guest 已改写而改变恢复动作；调用方须先结束其它线程和在途调用对相关资源的使用，detach 不等待样本线程。
+
+真实线程通知使用 `PIMAGE_TLS_CALLBACK` 原型。初始 PROCESS_ATTACH 留给 RUN；后续通知读取样本当前数组，正常返回和异常展开均沿 Windows 真实通知帧。TLS callback 无专用日志；其中普通 API 的通用日志归 dispatch，尾调用 API 不在 TLS 返回处补记结果。
 
 ## 函数控制流交接图
 
@@ -139,7 +157,7 @@ flowchart TD
     PREP --> BIND["image_bind<br/>LoadLibraryA 依赖 → GetProcAddress → image_write IAT"]
     BIND --> TLS["image_tls_register<br/>写 TLS 载体 → LoadLibraryW"]
     TLS -->|成功| PUBLISH["memory_mapping_publish<br/>发布 runtime_image_module、runtime_image_path、info<br/>EXE 更新 PEB 主模块身份"]
-    BIND -->|失败或展开| CLEAN["image_pe_init 的 finally<br/>FreeLibrary 已取得依赖<br/>memory_mapping_discard → FreeLibrary 样本<br/>释放 deps"]
+    BIND -->|失败或展开| CLEAN["按装载资源关系清理本次取得资源"]
     TLS -->|失败或展开| CLEAN
     KIND -->|raw| RAW["image_raw_init<br/>GetFileSizeEx → memory_script_allocate<br/>ReadFile → 以本处原生指针 memcpy 到映像"]
     RAW --> INFO["填写 info：实际基址、入口、无 TLS"]
@@ -150,18 +168,16 @@ flowchart TD
     CALLBACK -->|实际 callback 返回| NOTIFYRET["返回 TLS 载体的 Windows 通知帧"]
 ```
 
-raw 文件由 `loader_image_init` 的实际文件帧关闭；分配一旦登记即由 memory 的实例 reservation 所有者回收。PE 成功后依赖、样本与载体引用保留进程期；临时数组不持有另一份长期所有权。`loader_image_detach` 恢复本模块曾改写的主模块身份，具体边界见[状态](#状态)。`image_tls_bridge` 跳过构造期间的 PROCESS_ATTACH，初始 TLS 由 [loader RUN 线性启动](init.md#run-线性启动与-dll-context)执行。
-
 ## 内部声明与局部常量
 
-这些私有函数组成同一次装载及真实 TLS 通知调用链。映像、文件缓冲、依赖和保护准备记录按前文取得及释放，const 视图只借用到调用返回。装载函数在 HOST 的实际构造帧中运行；可能装载依赖或执行 IO 的步骤可以阻塞，调用方不能持后端锁或位于 VEH 中。TLS 桥则由 Windows 的真实通知帧进入，按实际 reason 调用样本；返回和展开均由该系统帧处理，不另建调度或 callback 协议。
+装载私有函数在 HOST 构造帧执行，可因 IO 或依赖初始化阻塞；调用方不能持后端锁或位于 VEH 中。TLS 桥由 Windows 的真实通知帧调用。
 
-内部映像地址使用 gaddr_t，重定位差值、长度和记录数使用固定 64 位值，路径、缓冲和数组使用承载 ABI 的普通指针。PE 头及目录地址在实际装载帧按标准字段取得，PEB 身份字段在取得和归还责任处定位。`image_bind` 将依赖映像地址写入 deps，count 记录已取得项数，外层构造帧据此在失败时归还引用；成功后引用保留进程期。系统 PE 头和目录仍按实际映像 ABI 解释，普通内部指针不改变 SDK 结构布局；只有调用 Windows 时才转换成外部原型需要的 HMODULE、地址和长度。`image_tls_bridge` 的形参保持真实 Windows TLS 回调原型。
+内部映像地址使用 gaddr_t，重定位差值、长度和记录数使用固定 64 位值，路径、缓冲和数组使用承载 ABI 的普通指针。PE 头及目录地址在实际装载帧按标准字段取得，PEB 身份字段在取得和归还责任处定位。`image_bind` 以 deps/count 交付已取得引用，供[装载资源关系](#装载资源关系)中的清理使用。系统 PE 头和目录仍按实际映像 ABI 解释，普通内部指针不改变 SDK 结构布局；只有调用 Windows 时才转换成外部原型需要的 HMODULE、地址和长度。`image_tls_bridge` 的形参保持真实 Windows TLS 回调原型。
 
 ```c
 /* loader/image.c 的文件私有声明。 */
 /* 本次 HOST 装载帧、无后端锁；value 借用 size 字节，临时改权写入后恢复保护。
- * 改权系统调用实际失败沿 common；普通复制异常沿 Windows 原流程，不导出复制故障对象。 */
+ * 改权系统调用实际失败沿 common；普通复制异常沿 Windows 原流程。 */
 static void image_write(void * target, const void * value, uint64_t size);
 /* file_nt 为 NULL 时按已映射映像解释 RVA，否则按文件节表换算为文件位置。 */
 static BYTE * reloc_at(gaddr_t base, const IMAGE_NT_HEADERS * file_nt, DWORD rva);
@@ -172,15 +188,15 @@ static void reloc_apply(gaddr_t base, const IMAGE_NT_HEADERS * file_nt,
  * false 表示没有需要应用的差值，不表示装载失败。 */
 static bool image_relocate(gaddr_t base);
 /* 同步 LoadLibraryA/GetProcAddress，可执行依赖初始化并阻塞；无后端锁、非 VEH。
- * deps/count 为调用帧提供的引用数组及已取得项数；导入描述符数量在同一装载帧直接取得，成功引用保留进程期，失败由外层帧归还。 */
+ * deps/count 交付已取得的引用及数量。 */
 static bool image_bind(gaddr_t base, gaddr_t * deps, uint64_t * count);
 /* Windows 真实 TLS 通知帧调用，module/reason/reserved 来自该通知；不持项目锁。
  * 不转交初始 PROCESS_ATTACH，初始样本 callback 仍由 run 控制。
- * 按本节规则转交样本回调，可运行样本并阻塞；返回、异常和展开沿系统帧，不接手参数所有权。 */
+ * 可运行样本并阻塞；返回、异常和展开沿系统帧。 */
 static void NTAPI image_tls_bridge(PVOID module, DWORD reason, PVOID reserved);
 /* HOST 装载帧同步创建并装载本 ABI TLS 载体，可阻塞；无后端锁、非 VEH。
  * 模板和 AddressOfIndex 使用原样本地址，系统取得表及模块块的分配、更新和回收责任。
- * 成功载体引用保留进程期；实际 IO/装载失败返回 false，外层按 UC_ERR_MAP 处理本次资源。 */
+ * 实际 IO/装载失败返回 false，外层按 UC_ERR_MAP 处理。 */
 static bool image_tls_register(gaddr_t base);
 /* base 是首选地址请求；文件转换和同步装载可以阻塞。
  * 成功返回取得的映像完整地址，并由 relocated 写出文件转换事实；失败返回 0，
@@ -188,11 +204,11 @@ static bool image_tls_register(gaddr_t base);
 static gaddr_t load_preferred(const wchar_t * path, gaddr_t base, bool * relocated);
 /* 在 HOST 中同步装载，依赖初始化可以运行和阻塞。
  * 调用方不能持后端锁或位于 VEH 中。成功时发布实际映像并填写 info；
- * 实际装载失败返回 UC_ERR_MAP，本帧归还未转移的资源；发生异常时保留原展开。 */
+ * 实际装载失败返回 UC_ERR_MAP；发生异常时保留原展开。 */
 static uc_err image_pe_init(const wchar_t * path, uint64_t base, uc_win_info * info);
-/* owner 借用唯一 Uc，file 借用外层文件句柄；本帧按块读取文件，IO 可以阻塞。
+/* file 由外层装载帧保持打开；按块读取文件，IO 可以阻塞。
  * 调用方不能持后端锁或位于 VEH 中。成功时填写 info，分配归 memory 的 owner 记录；
- * 实际 IO 或分配失败返回 UC_ERR_MAP，文件仍由外层关闭。 */
+ * 实际 IO 或分配失败返回 UC_ERR_MAP。 */
 static uc_err image_raw_init(uc_engine * owner, HANDLE file, uint64_t base, uc_win_info * info);
 ```
 
@@ -205,14 +221,10 @@ enum { FILE_SIZE = 2048, TEXT_RAW = 512, DATA_RAW = 1024, RELOC_RAW = 1536,
 
 ## 失败边界
 
-- 路径解析、文件打开/长度取得/读取、`LoadLibraryExW`、依赖、TLS 载体写入或装载的实际失败在发现处记录系统调用与 Windows 错误值，沿本次调用返回 `UC_ERR_MAP`；文件句柄、本次解析缓冲和副本资源由装载调用帧关闭。PE 装载失败不退回原始二进制路径。
-- PE 构造失败或异常展开时，当前装载调用帧先释放已取得的依赖，再按准备记录恢复我方撤 X 前的实际保护，最后释放我方目标映像引用；准备记录与依赖数组由同一帧释放。异常展开在完成本帧清理后继续原展开，步骤见 [PE 映像](#pe-映像)。
-- 依赖初始化期间回调样本的取指发生在 region 发布前，不属接管范围，Windows 继续处理该异常及依赖装载结果。
-- raw 分配由 memory 的唯一 owner 记录持有，文件读取失败也由既有构造关闭路径调用 `memory_script_close` 释放，loader 不增加第二份释放标志或独立回滚。
-- 构造失败不交付 Python 对象，已取得实例由同一公开关闭路径回收；装载成功后保留的依赖、样本与 TLS 载体引用不随 Uc 关闭释放。
-- `loader_image_detach` 不等待样本线程、不预检当前 PEB 值，也不释放进程期样本地址、路径或映像引用。
-- `image_write` 改权系统调用失败沿 common；普通复制异常沿 Windows 原流程。`image_tls_bridge` 中样本 callback 的异常与展开沿 Windows 真实调用帧处理。
+路径、文件 IO、映像/依赖/TLS 载体装载的实际失败在发现处记录操作及原 Windows 错误后返回 `UC_ERR_MAP`，PE 失败不退回 raw。失败与展开的资源收尾集中见[装载资源关系](#装载资源关系)；异常完成清理后继续原展开。`image_write` 改权失败沿 common，普通复制和 TLS callback 异常沿 Windows 原流程。
+
+依赖初始化发生在 region 发布前，其样本 callback 的 NX 不属接管范围，由 Windows 处理异常及装载结果。构造失败不交付 Python 对象；成功保留的进程期资源不随 Uc 关闭释放。
 
 ### 执行职责边界
 
-映像装载函数只产生实际装载结果，不执行初始 TLS、DllMain 或样本入口；上层启动与整体关闭由 [init 的 RUN 线性启动](init.md#run-线性启动与-dll-context)和[整体关闭](init.md#整体关闭)编排。loader 将实际参数和初始化顺序留在本次真实 GUEST 启动帧，不保存另一套执行计划或停止状态，也不接管 Windows 样本线程的调度，不保留 mutex、永久停放或 callback 取消机制；停止、继续与资源释放见 [runtime 执行入口](../L2-runtime/execute.md#执行入口与宿主续行)。Python 的 `run` / `emu_start` 契约见 [Python 接口](../../python.md#run)。
+启动与整体关闭见 [RUN 线性启动](init.md#run-线性启动与-dll-context)和[整体关闭](init.md#整体关闭)；停止与继续归 [runtime](../L2-runtime/execute.md#执行入口与宿主续行)。Python 的 `run` / `emu_start` 契约见 [Python 接口](../../python.md#run)。

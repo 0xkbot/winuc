@@ -6,8 +6,6 @@
 
 本模块提供磁盘空间与 NT 卷查询的通用入口；表内容量类的结果直接使用[唯一画像](hardware/hardware.md#固定画像直接应答)生成，未列入画像范围的 NT 信息类查询按原请求调用 Windows。共享实现在 `src/backend/runtime/handler/volume.c`，同原型入口和私有类型由本文件持有，登记宏与函数项使用 `api/api.h`，硬件数据接口使用 `hardware/hardware.h`，由本文件实际同原型 handler 直接处理，原目标取自所属普通调用静态定义项的 function->target。
 
-handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、非 VEH；正常返回、异常和真实对象生命周期交 Windows，不建立通用 callback leave/post/abandon 协议。线程、栈、错误值与日志边界见 [API 调用](../api.md#同原型-hook-完成一次调用)。
-
 ## 2 类型与接口
 
 完整实际原型见[同原型 API 入口与登记](#同原型-api-入口与登记)，各入口直接完成下述输出及原调用流程。
@@ -15,9 +13,7 @@ handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、
 ### 同原型 API 入口与登记
 
 ```c
-/* volume.c：真实同原型 handler，在 GUEST 中调用，无项目锁、非 VEH。
- * 原函数取自所属普通调用静态定义项 function 指向的导出函数项 target；定义项的 function 由 api 在模块装载匹配时回填、卸载时清除。
- * Windows 负责等待、异常和真实对象生命周期。 */
+/* volume.c 文件私有入口。 */
 static BOOL WINAPI hook_kernel32_get_disk_free_space_ex_w(LPCWSTR directory, PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free);
 static BOOL WINAPI hook_kernel32_get_disk_free_space_ex_a(LPCSTR directory, PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free);
 static BOOL WINAPI hook_kernel32_get_disk_free_space_w(LPCWSTR root, LPDWORD sectors_per_cluster, LPDWORD bytes_per_sector, LPDWORD free_clusters, LPDWORD total_clusters);
@@ -77,13 +73,9 @@ union {
 
 ### 卷输出的内部声明
 
-这些私有函数读取固定容量和单元几何，输出只属于本次真实查询。原句柄、缓冲与返回长度归样本和 Windows 接口，不取得长期资源。
-
 ```c
 /* runtime/handler/volume.c 的文件私有声明。 */
-/* 这些函数在原线程的 GUEST 调用帧中执行，不持有项目锁，也不在 VEH 中执行。
- * 它们将画像换算值写入原接口的可选输出，并记录本次结果。
- * 输出均同步借用，ex 输出字节容量，clusters 输出 DWORD 单元数（按本章规则饱和）。 */
+/* ex 输出字节容量，clusters 输出 DWORD 单元数（按本章规则饱和）。 */
 static void disk_ex(PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free);
 static void disk_clusters(LPDWORD sectors_per_cluster, LPDWORD bytes_per_sector,
                           LPDWORD free_clusters, LPDWORD total_clusters);
@@ -108,15 +100,9 @@ flowchart TD
     STATUS --> RETURN
 ```
 
-局部卷结构与请求输出的布局由当前 ABI 决定，文件句柄生命周期仍由样本管理。图中的簇数换算与缓冲结果不另存长期卷状态。
-
 ### 卷的原生 x64 后端入口
 
 原生 x64 后端的 NtQueryVolumeInformationFile 在原 AMD64 帧生成同一只读画像、写原生 IO_STATUS_BLOCK，表外类调用准确原型的 Windows 入口。真实 GUEST 帧借用所属 ABI 的句柄、输出与 IOSB，syscall 的必要参数适配在实际 ABI 调用点完成；结果及长度按本模块真实卷查询契约。所属 ABI 代码地址由所属静态 handler 定义项给出。
-
-## 4 状态、所有权与期限
-
-卷 handler 不保存长期卷状态：局部卷结构与请求输出的布局由当前 ABI 决定，只属于本次真实查询，不保留到后续调用；文件句柄生命周期仍由样本管理。真实 GUEST 帧借用所属 ABI 的句柄、输出与 IOSB，不取得 guest 文件或输出缓冲的所有权；输出均同步借用，原句柄、缓冲与返回长度归样本和 Windows 接口。调用时不持有项目锁，也不在 VEH 中执行。
 
 ## 5 失败边界
 

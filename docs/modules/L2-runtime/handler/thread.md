@@ -54,8 +54,6 @@ RaiseException、NtRaiseException、NtContinue、RtlRestoreContext、RtlUnwind[E
 /* src/backend/runtime/handler/thread.c：实际同原型API入口，调用方为runtime分发，当前真实线程的GUEST帧。
  * 调用时无项目锁、非VEH；形参、系统输出及回调按实际外部ABI处理。
  * 普通入口从所属静态定义的 function 取得导出函数项，再取其 target；定义项的 function 在模块装载匹配时回填、卸载时清除。
- * 同址别名各登记名称并引用同一 handler，不注入函数项、不取定义项地址，不猜改后 PC 或保存 active 槽。
- * 原调用、全部干预、结果日志和自有资源收尾由同一handler完成；Windows处理正常返回和展开。
  * Suspend 先调用原入口，成功后采集目标 HOST CONTEXT 存入 context 唯一槽，再安装 GUEST 并保持挂起；
  * Resume 先从同一槽恢复 HOST CONTEXT，再调用原入口；保存、安装及恢复覆盖硬件调试组。
  * 非 CPU 环境使用目标既有 context 字段，与普通交接共用同一 HOST CPU 存储。

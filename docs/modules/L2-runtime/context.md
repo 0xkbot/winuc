@@ -26,18 +26,12 @@ syscall 是实际 ABI 不同的特殊函数调用，与普通 API 共用 call �
 
 ```c
 typedef struct runtime_thread_record runtime_thread_record_t;
-/* 无项目锁、非 VEH；thread/next 只借用本次，来源 CPU 已由实际生产者保存。
- * 保存来源 TEB 字段并安装目标环境与 CPU；不改系统 TLS 根。
- * 当前线程使用 NtContinue，成功到目标续行、不沿本次调用返回；实际返回则恢复来源环境并终止。
- * 已暂停目标使用 SetThreadContext，成功返回且保持系统挂起；恢复 HOST 后清零其已消费的 ContextFlags。
- * HOST 普通切出按 ABI 捕获，Suspend 按被中断指令采集含调试组的现场，共用唯一 host_context。
- * GUEST 输入从唯一 Uc 导出，普通安装不含调试组，暂停目标的安装包含调试组。
- * NX 在临时落点改写前保存有效输入，GUEST 的 TF 随其现场恢复。
- * 两端栈、LastError/LastStatusValue 和 x86 SEH 链分别保存安装；不保存 PEB、激活上下文或 CRT errno 镜像。
- * Windows 转换工作栈沿本端真实帧；API pending 只关联日志，DLL 启动 CONTEXT 由 GUEST 启动帧持有。
- * next 按本构建 CONTEXT 布局消费，调用 ABI 由目标续行后的普通调用点处理。
- * 不分配资源、不访问 Uc、不解释业务参数；不维护系统 TLS 表或样本寻址表。
- * 目标同步与生命周期归调用方；系统采集和安装实际失败在发现处沿 common。 */
+/* 无项目锁、非 VEH；thread/next 仅本次借用，来源 CPU 已由实际生产者保存。
+ * next 使用本构建 CONTEXT 布局，目标线程同步与生命周期归调用方。
+ * 当前线程成功安装后不沿本次调用返回；已暂停目标成功返回且保持系统挂起。
+ * 普通 GUEST 安装不含调试组，暂停安装包含调试组；GUEST TF 随现场恢复。
+ * 两端独立环境及唯一 HOST 槽的保存/安装见下文图，寄存器范围见现场范围。
+ * 不分配、不访问 Uc、不解释业务参数、不改系统 TLS 根；实际采集/安装失败沿 common。 */
 void context_transfer(runtime_thread_record_t * thread, bool to_guest, const CONTEXT * next);
 ```
 
@@ -57,37 +51,31 @@ typedef enum context_env_origin {
 } context_env_origin_t;
 
 /* context.c；当前真实线程、VEH 外、无项目锁；仅在 common_host_tls_slot 为 0 时调用。
- * 保存来源端非 TLS 环境，建立另一端实际需要的栈边界、错误值和异常环境初值。
- * 在 Windows 已创建的唯一后端模块块中取得 runtime_host_tls_block，
- * 将其完整地址写入本线程唯一 common_host_tls_slot，建立并发布线程身份记录。
- * 取得 host_allocation，并以 InitializeContext2 定位 host_context，ContextFlags 初始为零。
- * 首次 NX 输入仍位于同一模块块，不搬移、不复制整个 TLS 块，不取得另一份 Uc。
- * 记录及身份句柄实际取得失败沿 common 致命边界，不交付不完整配对。 */
+ * origin 仅本次借用；取得资源及发布顺序见配对图，实际失败沿 common 致命边界。
+ * 首次 NX 输入仍在同一模块块中原地消费。 */
 void context_env_open(context_env_origin_t origin);
-/* context.c；runtime_thread_detach 在自有资源消费者结束后调用，VEH 外、无项目锁。
- * 身份叶锁内摘除线程记录；锁外释放配对环境的唯一 HOST 现场存储、关闭自有身份句柄
- * 并释放记录，最后清除 common 定位槽。
- * 不释放系统 TLS 表、模块数据块或 guest 自有指针，不恢复 origin。
- * Windows 继续原通知和系统 TLS 最终回收；实际自有资源失败沿 common 致命边界。 */
+/* context.c；runtime_thread_detach 在自有消费者结束后调用，VEH 外、无项目锁。
+ * 结束后所有后端定位借用失效；只释放自有资源，不恢复 origin 或释放系统 TLS。 */
 void context_env_close(void);
 ```
 
-| 触发 | 调用方 | origin |
-|---|---|---|
-| 后端初始化线程 | InitOnce 中 runtime 基础初始化（早于 `runtime_exception_init`） | `CONTEXT_ENV_ORIGIN_HOST` |
-| 其它线程公开构造 | `runtime_init`（`common_host_tls_slot` 为 0 时） | `CONTEXT_ENV_ORIGIN_HOST` |
-| 首次受管 NX | `context_first_landing` → `runtime_thread_open` | `CONTEXT_ENV_ORIGIN_GUEST` |
-| 线程退出 | 后端镜像 DllMain 的 `DLL_THREAD_DETACH` → `runtime_thread_detach` 末尾 | 结束配对 |
-
 ```mermaid
 flowchart TD
-    OPEN["context_env_open(origin)"] --> ENV["保存来源非 TLS 环境<br/>建立目标端必要初值"]
-    ENV --> HOST["取得唯一 HOST 存储<br/>InitializeContext2 定位，ContextFlags 清零"]
-    HOST --> PUBLISH["写本线程唯一 common 定位槽<br/>发布身份记录，不改真实 TLS 根"]
-    CLOSE["DLL_THREAD_DETACH<br/>样本通知及自有资源消费者结束"] --> UNPAIR["身份叶锁内摘除记录"]
-    UNPAIR --> RELEASE["锁外释放 HOST 存储、关闭身份句柄及释放记录<br/>清 common 定位槽"]
+    INIT["HOST：InitOnce 基础初始化<br/>早于 runtime_exception_init"] --> OH["context_env_open(ORIGIN_HOST)"]
+    CTOR["HOST：其它线程公开构造<br/>common 定位槽为 0"] --> OH
+    NX["GUEST：首次 NX 的 VEH 外 landing<br/>runtime_thread_open"] --> OG["context_env_open(ORIGIN_GUEST)"]
+    OH --> ENV["保存来源非 TLS 环境<br/>建立另一端必要初值；origin 仅为本次输入"]
+    OG --> ENV
+    ENV --> ACQUIRE["锁外取得记录、身份句柄及 host_allocation<br/>InitializeContext2 定位 host_context，ContextFlags 清零"]
+    ACQUIRE --> PUBLISH["身份叶锁内发布记录<br/>TLS record 借用记录，common 槽指向唯一后端块"]
+    PUBLISH --> HOLD["配对持有至解除配对<br/>Uc 关闭保留存储及两端环境"]
+    HOLD --> CLOSE["DLL_THREAD_DETACH：自有资源消费者结束<br/>runtime_thread_detach → context_env_close"]
+    CLOSE --> UNPAIR["身份叶锁内摘记录"]
+    UNPAIR --> RELEASE["锁外释放 host_allocation、关闭身份句柄、释放记录<br/>最后清 common 定位槽"]
     RELEASE --> SYSTEM["Windows 继续原通知及系统 TLS 回收"]
 ```
+
+系统 TLS 根与模块块归 Windows；context 仅借用其模块块存储后端环境。实际资源失败在发现处经 [common](../L1-common/trace.md#致命终止)诊断并终止，配对失败释放本次已取得资源。
 
 ### 线程环境保存值声明
 
@@ -218,11 +206,7 @@ HOST 续行恢复本构建的原调用帧，其保存范围为 ABI 非易失状�
 
 ### 现场存储
 
-| 调用状态 | HOST 续行 | GUEST 栈与 Uc |
-|---|---|---|
-| 本次调用在途 | 实际 HOST 帧将续行捕获到 context 唯一槽；切回时恢复同一份现场 | GUEST 的在途调用留在其独立栈上，仿真仍使用同一 Uc CPU |
-| 公开停止并返回 | 本次 HOST 续行内容结束使用，ContextFlags 清零，线程期存储保留 | 保留实际在途帧与 CPU，不取消 callback 或发起展开 |
-| 再次 emu_start | 捕获新的 HOST 续行，不引用已返回帧 | 从当前 PC、寄存器与栈继续，不恢复旧快照 |
+HOST 存储及内容的不同期限见[HOST 现场的唯一存储](#host-现场的唯一存储)；GUEST 逻辑 CPU 归唯一 Uc，真实调用帧始终留在 GUEST 栈上。
 
 #### 现场范围
 
@@ -232,11 +216,30 @@ GUEST 安装和异常现场只选择各自实际需要的支持组；普通 cont
 
 ### HOST 现场的唯一存储
 
-HOST CPU 恢复现场唯一存于 `runtime_host_tls_t.context.host_context`；普通调用帧捕获和已暂停目标的系统采集直接写入同一存储。该槽恢复本线程真实 HOST 调用链，GUEST 逻辑 CPU 始终归唯一 Uc，二者不合并。
+`runtime_host_tls_t.context.host_context` 恢复本线程真实 HOST 调用链；GUEST 逻辑 CPU 归唯一 Uc。持有现场缓冲区不能延长已返回调用帧的寿命，ContextFlags 仅说明已保存的有效 CPU 组，不表达挂起次数或执行阶段。
 
-配对时从 common 私有堆取得 `host_allocation`，由 InitializeContext2 在其中定位 `host_context`；初始化时 ContextFlags 为零。普通切出在实际交接点按本构建 ABI 捕获 PC/SP、非易失寄存器及浮点控制，Suspend 后则采集被中断指令所需的易失寄存器、浮点/XSTATE 和硬件调试组，不以普通 ABI 范围缩减。NX landing、实际交回、未处理通知与 Resume 读取该槽完成恢复。消费结束后清零 ContextFlags；该字段仅表达保存现场的有效组，不表示系统挂起状态、次数或执行阶段。
+```mermaid
+flowchart TD
+    PAIR["配对：common 私有堆取得 host_allocation<br/>InitializeContext2 定位唯一 host_context"] --> EMPTY["线程期存储存在，ContextFlags 为 0"]
+    EMPTY --> ORDINARY["HOST 真实调用帧：按 ABI 捕获续行"]
+    EMPTY --> SUSPEND["已暂停目标：采集被中断指令的完整必要 HOST 现场"]
+    ORDINARY --> VALID["同一槽保存有效 CPU 组<br/>真实 HOST 帧仍须存活"]
+    SUSPEND --> VALID
+    VALID --> NX["NX landing / 实际交回 / 未处理通知<br/>安装同一 HOST 现场，恢复原调用帧"]
+    VALID --> RESUME["Resume：安装同一 HOST 现场<br/>再调用原 Windows Resume"]
+    NX --> USED["消费后清 ContextFlags；存储保留"]
+    RESUME --> USED
+    USED --> PUBLIC["公开执行返回：本次 HOST 帧及续行结束使用<br/>保留 Uc、GUEST 在途帧与 pending"]
+    PUBLIC --> NEXT["再次 emu_start：HOST 执行同一 Uc"]
+    NEXT --> EXIT["实际准备切出到 GUEST<br/>在本次真实 HOST 调用帧按 ABI 捕获续行"]
+    EXIT --> VALID
+    USED --> EMPTY
+    EMPTY --> UCCLOSE["Uc 关闭：保留配对存储与环境"]
+    UCCLOSE --> EMPTY
+    EMPTY --> UNPAIR["解除配对：消费者结束后释放 host_allocation"]
+```
 
-恢复仍需原 HOST 调用帧存活；持有现场存储不延长已结束调用帧的生命周期。公开执行返回前结束本次续行内容，保留存储、Uc、GUEST 在途帧和 pending。再次公开执行捕获自己的 HOST 续行。存储跨 Uc 关闭保留，解除配对时在自有消费者结束后释放 `host_allocation`，不新增续行链或执行期 Uc 绑定。
+普通捕获与暂停采集的寄存器范围见[现场范围](#现场范围)，线程解除配对的锁和资源顺序见[配对环境建立与回收](#配对环境建立与回收)。
 
 ### 转移入口
 
@@ -329,29 +332,39 @@ GUEST 仿真访问所用的状态、别名表准备及回收集中在[线程 TLS
 
 ### 执行帧与交接状态
 
-普通 HOST 续行和 GUEST 安装现场的保存范围在 context_transfer 声明旁定义；已暂停目标的 HOST 现场及调试组范围见[现场范围](#现场范围)；实际CPU及系统记录仍由各自生产者提供。API与系统调用的待返回记录仅关联日志，不参与环境切换；DLL启动记录归实际GUEST调用帧。
+普通交接和暂停目标的寄存器范围见[现场范围](#现场范围)；实际 CPU 及系统记录由各自生产者提供。API 待返回记录仅关联日志，DLL 启动记录归实际 GUEST 调用帧。
 
 ### 函数级现场交接图
 
 ```mermaid
 sequenceDiagram
     participant H as HOST 真实调用帧
-    participant T as 本线程配对环境
+    participant T as 本线程 TLS 配对环境
     participant S as context_transfer
+    participant W as Windows
     participant G as GUEST 真实调用帧
-    H->>H: 捕获本次 HOST CONTEXT；从 Uc 准备 GUEST 输入
-    H->>S: 目标 GUEST，目标 CONTEXT
+    H->>H: 将续行捕获到唯一 HOST 槽；从 Uc 准备 GUEST CONTEXT
+    H->>S: 借用记录与目标 CONTEXT，目标 GUEST
     S->>T: 保存 HOST 即时 TEB 字段，安装 GUEST 字段
-    S->>G: 系统安装目标 CPU / SP / PC
-    G->>G: 普通 Windows / handler / ABI 调用
-    G->>G: Windows NX 或实际交接处取得来源现场
-    G->>S: 目标 HOST，此前捕获的 HOST CONTEXT
-    S->>T: 保存 GUEST 即时 TEB 字段，安装 HOST 字段
-    S->>H: 系统恢复此前 HOST 续行
-    H->>H: 捕获点之后直接继续，消费实际 CPU / 函数结果
+    S->>W: NtContinue 安装目标 CPU/SP/PC
+    alt 安装成功
+        W->>G: 到达目标续行，切换完成
+        G->>G: 按真实 ABI 调用 Windows / handler
+        Note over G,W: 正常返回或异常搜索、展开均沿 GUEST 真实调用帧
+        G->>G: NX 在临时落点改写前保存有效来源输入
+        G->>S: VEH 外交接，目标 HOST
+        S->>T: 保存 GUEST 即时 TEB 字段，安装 HOST 字段
+        S->>W: 安装此前 HOST 续行
+        W->>H: 恢复原调用帧，导入同一 Uc 的有效组并消费实际结果
+    else 安装实际返回
+        W-->>S: 原始失败
+        S->>T: 恢复来源环境
+        S->>S: 发现处记录后端诊断并终止
+    end
+    Note over H,G: 两端同位数；参数、对齐、shadow space、返回值归恢复后的普通调用点
 ```
 
-图中每次切换均安装目标端自己的 SP、寄存器、执行模式和环境。恢复后的实参、对齐、shadow space 与返回帧由普通调用点处理，不属于 context_transfer 参数。HOST 恢复真实帧已捕获的原续行；切换不读取业务函数包、不持有通用函数结果，也不因异常、访存或日志建立专用路线。
+已暂停目标使用 `SetThreadContext` 安装而非 `NtContinue`：成功返回且保持系统挂起，目标的恢复由 Windows Resume 决定，见[线程 handler](handler/thread.md#线程职责)。切换不分配资源、不访问 Uc，也不改变系统 TLS 根。
 
 ### 仿真故障投递
 
@@ -655,18 +668,20 @@ extern const uint8_t context_atomic_cas_16[];
 
 ## 状态、所有权与期限
 
-| 状态 / 对象 | 权威存储与写者 | 消费者与期限 |
-|---|---|---|
-| `g_context_size` / `g_context_flags` / `g_context_xstate` | HOST 承载版本的 `context_init` 唯一写入；common 不保存副本 | 现场分配与安装按实际调用 ABI 读取；进程期有效 |
-| 线程环境保存值（栈边界、LastError/LastStatusValue、x86 SEH 链） | `runtime_host_tls_t.context`；切出采集真实 TEB、切入安装 | 跨公开停止及 Uc 关闭保留，栈地址只借用；不拥有系统 TLS |
-| `host_allocation` / `host_context` | `runtime_host_tls_t.context` 唯一持有；配对取得系统现场存储；普通切出与 Suspend 采集写同一槽 | NX、实际交回、未处理通知及 Resume 消费同一槽；消费后 ContextFlags 清零，Uc 关闭保留，解除配对释放 allocation |
+```mermaid
+flowchart LR
+    INIT["context_init"] -->|唯一写入| LAYOUT["进程期系统布局事实<br/>g_context_size / flags / xstate"]
+    LAYOUT -->|只读| INSTALL["实际分配、转换和安装调用点"]
+    TLS["本线程 runtime_host_tls_t.context"] -->|持有| ENV["两端非 TLS 环境保存值<br/>栈地址仅借用"]
+    TLS -->|持有| HOST["唯一 HOST 存储<br/>期限见 HOST 现场的唯一存储图"]
+    TLS -->|持有| INPUT["单次 NX 输入"]
+    VEH["VEH"] -->|填入来源有效组| INPUT
+    INPUT -->|HOST 导入同一 Uc 后结束本次有效期| CPU["Uc 的 GUEST 逻辑 CPU"]
+    FRAME["实际交接调用帧"] -->|持有，仅借用至交接完成| TEMP["临时 runtime_cpu_state_t / 系统 CONTEXT"]
+    IMAGE["后端映像"] -->|映像期持有| CHAIN["VEH 链句柄、叶锁及原子指令入口"]
+```
 
-| `context_nx_cpu` / `context_nx_flags` / `context_nx_xstate` | `runtime_host_tls_t.context`（`context_thread_env_t`）字段；首次 NX 即写本线程唯一后端模块块，VEH 外配对后原地消费 | HOST 导入同一 Uc 时按来源有效组消费；单次交接有效，导入后结束 |
-| VEH 链句柄与叶锁 | 各实际 ABI 分别持有（`context_veh.c` 共用算法） | 登记、链首维护与分派；随所属 ABI 在后端映像期有效 |
-| `runtime_cpu_state_t`、`runtime_x86_platform_t`、本次交接的临时系统 CONTEXT | 实际调用帧、环境模块单次输入槽或调用方持有 | 借用至本次交接完成；不成为长期 CPU 镜像或第二份执行现场 |
-| 原子指令入口（`context_atomic_cas_*`） | 后端映像只读数据 | 按本次 ABI 与宽度选择指令；期限随后端映像 |
-
-context 状态均按所属字段和线程期限保存；`context_transfer` 不持有资源所有权、不分配，失败边界见[失败边界](#失败边界)。
+配对资源的取得、锁及回收见[配对环境建立与回收](#配对环境建立与回收)；现场内容范围见[现场范围](#现场范围)。
 
 ## 失败边界
 

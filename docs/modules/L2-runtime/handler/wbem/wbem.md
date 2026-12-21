@@ -22,15 +22,13 @@ wbem 在 handler 中承担 [固定画像直接应答](../hardware/hardware.md#�
 | `wbem_enum.c` | 固定候选游标、Next/Skip/Reset/Clone和同步交付 |
 | `wbem_view.c` | 已交付对象、本地Put值、已完成CallResult及MOF文本 |
 
-查询计划、枚举对象和结果对象按实际引用存活，交付及回调在真实调用帧中完成，不建立后台请求或第二套完成协议。
-
 ## 类型与接口
 
 画像的完整类型、属性清单和取值接口见 [固定类与实例画像](wbem_profile.md#wmi-属性)。服务入口只消费该模块的实际结果。
 
 ### 服务路径的私有声明
 
-以下函数由 wbem.c 文件私有持有，解析原请求并选择本地画像对象或原服务；不增加对象状态。
+以下函数由 wbem.c 文件私有持有，解析原请求并选择本地画像对象或原服务。
 
 ```c
 static bool path_space(wchar_t c);
@@ -158,7 +156,7 @@ static HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum_async(IWbemServi
 ### 初始化接口
 
 ```c
-/* api_init 调用：初始化取得的真实接口仅在本帧借用；全部临时引用在本帧释放。 */
+/* api_init 在 guest 执行前调用；实际初始化失败沿 common 终止。 */
 void wbem_init(void);
 ```
 
@@ -166,87 +164,66 @@ void wbem_init(void);
 
 ### 真实方法初始化与登记
 
-取得真实方法并填写本文件静态模板后，在释放临时 COM 引用前调用 `api_methods_record(methods, count)`；完整声明及方法位置所有权归 [api](../../api.md#符号索引的内部声明)。
+```mermaid
+sequenceDiagram
+    participant I as HOST api_init / wbem_init
+    participant C as Windows COM
+    participant A as api 方法索引
+    I->>C: CoInitializeEx
+    Note over I,C: 已有不同 apartment 模式时沿现有 COM 执行
+    I->>C: CoCreateInstance(IWbemLocator)
+    I->>C: ConnectServer(ROOT\CIMV2)
+    C-->>I: Locator / Services 引用
+    I->>A: api_methods_record：真实方法模块与 RVA、target
+    Note over A: 位置期限由所属代码模块的索引维护
+    I->>C: finally：Release Services / Locator，释放 BSTR
+    opt 本次 CoInitializeEx 成功取得计数
+        I->>C: CoUninitialize
+    end
+```
 
-初始化在 guest 执行前、无项目锁且非 VEH 的真实调用帧中由 `api_init` 调用执行，主动创建真实 COM 对象取得接口和方法地址，释放临时接口前由 `api_init` 记录方法的模块名与 RVA，把实际地址写入方法函数项 target 并填入方法位置记录；不建立独立绑定单元或新的注册框架。CoCreateInstance、ConnectServer 等实际初始化失败在发现处直接以 common_failure_fatal 的格式串记录原 HRESULT 并终止，方法位置的模块期限由 runtime 的 api 索引管理。
-
-wbem_init 调用 CoInitializeEx 建立本次 COM 使用，已有不同 apartment 模式时沿当前已初始化 COM 执行；只有本次成功的初始化计数才以 CoUninitialize 配对。通过 CoCreateInstance 创建 IWbemLocator，再以 ROOT\CIMV2 调用 ConnectServer 取得 IWbemServices，读取既定服务方法槽；不执行硬件查询、不调用 CoInitializeSecurity 或改写样本 COM 安全设置。
-
-名称和静态属性名忽略大小写比较，BSTR 由输出点调用 SysAllocString/Len 取得。普通读取按[数据访问与执行上下文](../../../../architecture.md#数据访问与执行上下文)使用本处原生指针与 memcpy。Services、Locator 和 BSTR 由本帧取得并在正常返回或实际异常展开的 finally 中释放。依据见 [CoInitializeEx](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex)及 [WMI 命名空间连接](https://learn.microsoft.com/en-us/windows/wmisdk/creating-a-connection-to-a-wmi-namespace)。
+初始化不执行画像查询，也不调用 CoInitializeSecurity 改写样本 COM 安全设置。方法登记接口归 [api](../../api.md#符号索引的内部声明)；系统依据见 [CoInitializeEx](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex)和 [WMI 命名空间连接](https://learn.microsoft.com/en-us/windows/wmisdk/creating-a-connection-to-a-wmi-namespace)。
 
 ### WMI 函数控制流交接图
 
-初始化取得真实服务方法地址并填入方法函数项与位置记录；实际查询在 GUEST 的 COM 调用帧生成固定类的本地对象。同步、半同步和异步交付分别有自己的结果消费者。PROTOTYPE 分支与查询计划构造共用同一入口判断，见下图。
-
 ```mermaid
 flowchart TD
-    INIT["HOST：api_init → wbem_init<br/>CoInitializeEx → CoCreateInstance(IWbemLocator)<br/>ConnectServer；读取真实服务方法与本地 vtable 成员"] --> BIND["api_init 记录方法模块名与 RVA、填写方法函数项 target<br/>释放临时 services / locator / BSTR<br/>本次取得 COM 初始化时 CoUninitialize"]
-    CALL["GUEST：wbem_hook_exec_query / wbem_hook_create_instance_enum<br/>及对应 async 入口 / wbem_hook_get_object"] --> PROTOTYPE{"原 flags 含 WBEM_FLAG_PROTOTYPE？"}
-    PROTOTYPE -->|是：系统原型请求| ORIGINAL["原 IWbemServices 方法<br/>原 flags、参数、输出及系统时序"]
-    PROTOTYPE -->|否：普通实例请求| ROUTE{"请求种类"}
-    ROUTE -->|ExecQuery / Async| LANG{"语言为 WQL"}
-    LANG -->|否| ORIGINAL
-    LANG -->|是| HEAD["wbem_query_create_wql：parse_head 识别类"]
-    HEAD --> KNOWN{"命中固定类"}
-    KNOWN -->|否：返回 NULL| ORIGINAL
-    KNOWN -->|是| PARSE["构建期完整解析投影与条件"]
-    ROUTE -->|CreateInstanceEnum / Async| FULL["按原 BSTR 全长匹配固定类"]
-    FULL --> CLASS_KNOWN{"完整匹配"}
-    CLASS_KNOWN -->|否| ORIGINAL
-    CLASS_KNOWN -->|是| DIRECTCLASS["wbem_query_create_class：直接使用 klass"]
-    ROUTE -->|GetObject / Async| IMAGE["image_object：按路径选固定类、对象种类及实例 index"]
-    IMAGE --> DIRECTCLASS
-    PARSE -->|已选定固定类但 WQL 无法按契约生成| UNSUPPORTED["common_failure_fatal<br/>不回退到真实 provider"]
-    PARSE --> CAPTURE["原调用线程捕获 ProcessorId"]
-    DIRECTCLASS --> CAPTURE
-    CAPTURE --> PUBLISH["查询计划发布：初始引用交给发起调用<br/>发布后只读；枚举对象 / view 各持 query 引用"]
-    PUBLISH -->|同步 ExecQuery / CreateInstanceEnum| ENUM["wbem_enum_create(query, flags)：取得 query 引用<br/>调用方持有 IEnumWbemClassObject"]
-    ENUM --> NEXT["enum_next → next_index<br/>锁内领取 cursor；锁外 wbem_query_matches"]
-    NEXT --> OBJECT["wbem_view_create<br/>view_get / view_next → wbem_query_value<br/>→ wbem_profile_value"]
-    ENUM -->|NextAsync| ASYNC["enum_next_async → enum_emit"]
-    ASYNC --> SINK
-    PUBLISH -->|ExecQueryAsync / CreateInstanceEnumAsync| EMIT["wbem_enum_deliver：本次调用帧遍历<br/>wbem_query_matches → wbem_view_create"]
-    EMIT --> SINK["真实 sink.Indicate<br/>每对象 finally Release<br/>随后 sink.SetStatus；finally Release sink"]
-    PUBLISH -->|GetObject / GetObjectAsync| MODE{"交付方式"}
-    MODE -->|同步| VIEW["wbem_view_create：本地对象交调用方"]
-    MODE -->|RETURN_IMMEDIATELY| RESULT["wbem_call_result_create<br/>result_get_object / result_get_status<br/>已完成结果交调用方"]
-    MODE -->|GetObjectAsync| SINK
-    VIEW --> OUTPUT["VARIANT / BSTR / 输出对象交调用方<br/>HRESULT 沿原 ABI 返回"]
-    RESULT --> OUTPUT
-    OBJECT --> OUTPUT
-    SINK -->|sink 在受管代码| NX["NX → runtime 当前 Uc<br/>实际 callback 返回后继续原 COM 调用帧"]
+    CALL[GUEST ExecQuery / CreateInstanceEnum 及 Async] --> PROTOTYPE{WBEM_FLAG_PROTOTYPE？}
+    PROTOTYPE -->|是| ORIGINAL[原 IWbemServices 方法：原参数与系统时序]
+    PROTOTYPE -->|否| CLASS[WQL 解析类名 / 按 BSTR 全长匹配类名]
+    CLASS --> KNOWN{固定类？}
+    KNOWN -->|否 / 未知查询语言| ORIGINAL
+    KNOWN -->|是| PLAN[构造投影与条件；处理器类捕获 ProcessorId]
+    PLAN -->|画像语义无法执行| FATAL[common_failure_fatal]
+    GET[GetObject / Async] --> PATH[image_object：路径、对象种类与实例 index]
+    PATH -->|表外 / 空路径| ORIGINAL
+    PATH -->|命中| PLAN
+    PATH -->|表内路径非法 / 实例缺失| PATHFAIL[INVALID_OBJECT_PATH / NOT_FOUND；Async 直接 SetStatus]
+    PATHFAIL --> OUTPUT
+    PLAN --> MODE{交付方式}
+    MODE -->|同步查询 / 枚举| ENUM[wbem_enum_create：本地枚举器]
+    ENUM --> NEXT[next_index 锁内领取位置；锁外筛选]
+    NEXT --> VIEW[wbem_view_create：本地结果对象]
+    MODE -->|同步 GetObject| VIEW
+    MODE -->|GetObject RETURN_IMMEDIATELY| RESULT[已完成 wbem_call_result]
+    MODE -->|服务 Async / GetObjectAsync| SINK[sink.Indicate → SetStatus]
+    ENUM -->|NextAsync| SINK
+    SINK -->|受管 callback| NX[同一 Uc 仿真后回原 GUEST COM 帧]
     NX --> SINK
+    VIEW --> OUTPUT[对象 / 属性 / HRESULT 交原调用方]
+    RESULT --> OUTPUT
     SINK --> OUTPUT
 ```
 
 ### WMI 的固定序列与回调
 
-查询与实例枚举服务入口先消费原 flags 中的 WBEM_FLAG_PROTOTYPE。该标志表示系统原型请求，要求不执行实例查询；因此四个查询/枚举 handler 在创建本地 query、捕获 ProcessorId 或筛选候选之前，直接调用对应原 IWbemServices 方法，原 flags、语言、BSTR、context、sink 及输出参数全部保持原样，原对象引用、HRESULT 和系统回调时序交给原调用处理。WinUc 不生成本地原型对象，也不把某个固定实例当作原型。依据见 [ExecQuery 的 WBEM_FLAG_PROTOTYPE](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemservices-execquery)。
-
-只有请求明确携带该标志才进入上述系统原型分支；它不用于处理画像实例查询的解析失败、空结果或缺失字段。没有该标志的普通表内实例与属性查询继续完整走本地画像，FORWARD_ONLY 的枚举限制保持不变。原方法是否访问 provider、接受哪些标志组合及如何完成请求，均由实际 Windows/Wine 服务决定。
+WBEM_FLAG_PROTOTYPE 表示系统原型请求，只作用于四个查询/枚举服务入口，原方法是否访问 provider、接受哪些标志组合及如何完成由 Windows/Wine 决定。普通画像实例查询的解析失败、空结果或缺失字段不使用该分支；依据见 [ExecQuery 的 WBEM_FLAG_PROTOTYPE](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemservices-execquery)。
 
 普通实例查询中，WMI 表内十类统一使用固定序列。其中，Win32_PhysicalMemory 的条数为 `memory_modules`，其余九类各一条。过滤后的条数由画像条件求值决定，不通过枚举或丢弃宿主实例获得。原服务方法的 flags 直接交给对应结果构造或实际调用分支。枚举器只持有 Reset/Clone 跨调用所需的 forward_only 事实，其完整定义见 [枚举所有权](wbem_enum.md#枚举所有权)。查询标志保留 [ExecQuery](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemservices-execquery) 的语义：`WBEM_FLAG_FORWARD_ONLY` 不提供 Clone / Reset。各类固定属性和值继续使用同一份定义，SELECT 条件与投影也复用同一解析器及取值函数。
 
-| 请求 | 时序 |
-|---|---|
-| GetObject | 按请求中的类名或固定实例路径直接生成本地对象；半同步形式交付已完成的本地 IWbemCallResult，无后台请求 |
-| GetObjectAsync | 当前调用内向原 sink 交付本地对象并报告终态；表内不存在的实例直接报告 WBEM_E_NOT_FOUND，不查询 provider |
-| 查询/枚举方法的 WBEM_FLAG_PROTOTYPE 请求 | 原 flags 和全部参数交对应原服务方法，原样交付其对象与结果 |
-| 普通 ExecQuery / CreateInstanceEnum（含半同步标志） | 本次解析画像请求、建立 query 与枚举对象，直接交付本地枚举器 |
-| Next / Skip | 在枚举对象的固定索引上筛选并推进；Next 只为实际交付项创建本地结果对象，Skip 不创建对象 |
-| Reset / Clone | 双向枚举器复位游标，或复制当前游标到独立枚举对象；forward-only 枚举器遵循原接口限制 |
-| 普通 ExecQueryAsync / CreateInstanceEnumAsync | 在当前调用中完成筛选，直接调用原 sink 的 Indicate 交付画像，再调用 SetStatus 报告终态，随后返回；不提交真实异步查询 |
-| NextAsync | 在当前调用中消费同一枚举对象，交付至本次数量或序列结束，回调完成后返回 |
-| CancelAsyncCall | 画像请求在发起调用返回前已经完成，不保存取消记录；没有画像在途操作的取消按原服务接口执行 |
-| Get / GetNames / 属性 Next / GetObjectText | 从本地属性定义、已交付对象值与同一投影生成，不先取得 provider 属性或 MOF 再覆盖 |
+`Next / Skip` 在固定候选序列上筛选并推进；Skip 不创建对象。`Reset / Clone` 对双向枚举器复位游标或复制到独立枚举器，forward-only 遵循原接口限制。`NextAsync` 使用同一游标，交付本次数量或到序列结束。`CancelAsyncCall` 按原服务接口执行，本地画像在发起调用返回前完成，没有后台取消记录。
 
-回调在同一真实线程、样本环境和样本栈中按原型执行。回调进入受管 guest 代码时，使用统一环境切换和同一执行循环，不再次调用公开 emu_start，不创建线程或 apartment。
-
-进入本地画像分支的 Async 入口也在发起调用返回前交付固定结果，不留下后台任务。callback 的普通返回和异常展开沿真实 COM/Windows 调用帧完成。handler 为本次交付取得的 sink、对象和 query 临时引用，在相应 finally 中释放；调用 sink 时不持项目锁。对象属性枚举、Clone、Put 及 MOF 输出消费同一 query 与本地值，准确行为见[画像实例对象](wbem_view.md#画像实例对象)。传感器类也经过这条固定属性路径，不读取真实传感器 provider。
-
-本地对象的接口范围与 Clone 行为见[枚举所有权](wbem_enum.md#枚举所有权)及[画像实例对象](wbem_view.md#画像实例对象)。
-
-query 在发布前完成类、条件和投影的构造；处理器类的计划还在此时捕获 ProcessorId；发布后只读。GetObject 的路径选择和对象种类归[固定对象路径](#固定对象路径)，不经原生对象属性识别。表外类及未知查询语言直接交原服务；本地画像类中未定义的属性按本地 schema 缺席处理，不为补字段向 provider 查询。固定结果的系统属性、实例键及文本共用各类定义。
+对象属性、Clone、Put 与 MOF 的行为归[画像实例对象](wbem_view.md#画像实例对象)，固定序列的游标与引用归[枚举所有权](wbem_enum.md#枚举所有权)。传感器也使用本地 schema；未定义属性按缺席处理，不向 provider 补查。系统属性、实例键与文本共用各类定义。
 
 ### 固定对象路径
 
@@ -260,39 +237,58 @@ IWbemServices 的 GetObject / GetObjectAsync 在请求入口按静态类表识�
 
 GetObject 的同步形式返回最终 HRESULT。object 输出参数非 NULL 时，成功则交付一份对象引用，失败则将输出置 NULL；call_result 输出参数非 NULL 时，将输出置 NULL。带 WBEM_FLAG_RETURN_IMMEDIATELY 时，非 NULL 的 object 输出参数置 NULL，call_result 则交付已完成的 IWbemCallResult，发起方法返回 WBEM_S_NO_ERROR。
 
-GetCallStatus 自身返回 WBEM_S_NO_ERROR，并将最终 HRESULT 写到状态输出。GetResultObject 成功时 AddRef 并交付同一对象，失败时置空输出并返回最终 HRESULT。该接口只保存最终 HRESULT 和对象引用，不保存请求、等待、通知、取消或重试状态。GetResultServices / GetResultString 不用于本地 GetObject 结果；这两个方法置空输出并返回 WBEM_E_INVALID_OPERATION。本地调用结果仅支持 IUnknown / IWbemCallResult，最后一次 Release 归还其持有的对象。
+GetCallStatus 自身返回 WBEM_S_NO_ERROR，并将最终 HRESULT 写到状态输出。GetResultObject 成功时 AddRef 并交付同一对象，失败时置空输出并返回最终 HRESULT。该接口只保存最终 HRESULT 和对象引用，不保存请求、等待、通知、取消或重试状态。GetResultServices / GetResultString 不用于本地 GetObject 结果；这两个方法置空输出并返回 WBEM_E_INVALID_OPERATION。本地调用结果仅支持 IUnknown / IWbemCallResult。
 
 API 的输出接口依据 [GetObject](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemservices-getobject) 与 [IWbemCallResult](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nn-wbemcli-iwbemcallresult)；本地结果始终完成是本项目的固定画像契约。
 
-GetObjectAsync 直接回调 sink。成功时先调用一次 Indicate，再调用 SetStatus；表内实例缺失或路径非法时，不调用 Indicate，而是直接以 NOT_FOUND 或 INVALID_OBJECT_PATH 报告终态。SetStatus 成功时发起方法返回 WBEM_S_NO_ERROR；回调自身失败沿既有直接回调规则处理，返回前释放本次引用。接口定义见 [GetObjectAsync](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemservices-getobjectasync)，具体当前调用内完成的时序归本模块。
+GetObjectAsync 直接回调 sink。成功时先调用一次 Indicate，再调用 SetStatus；表内实例缺失或路径非法时，不调用 Indicate，而是直接以 NOT_FOUND 或 INVALID_OBJECT_PATH 报告终态。SetStatus 成功时发起方法返回 WBEM_S_NO_ERROR；回调自身失败沿既有直接回调规则处理。接口定义见 [GetObjectAsync](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemservices-getobjectasync)，具体当前调用内完成的时序归本模块。
 
 ## 状态、所有权与期限
 
 ### WMI 对象的状态与所有权
 
-查询计划、枚举对象、结果对象与已完成调用结果各由唯一 COM 身份或引用计数持有；最后 Release 沿下列链路归还引用和局部资源。
-
 ```mermaid
 flowchart TD
-    QUERY["query_create：本次查询引用"] --> ENUM["wbem_enum_create / enum_clone<br/>持有 query 引用及独立 cursor"]
-    QUERY --> VIEW["wbem_view_create / view_clone<br/>持有 query 引用及本地属性值"]
-    VIEW --> RESULT["wbem_call_result_create<br/>持有返回对象引用"]
-    ENUM -->|最后 Release| EFREE["enum_release → wbem_query_release<br/>释放枚举对象"]
-    VIEW -->|最后 Release| VFREE["view_release → VariantClear 本地值<br/>wbem_query_release；释放对象"]
-    RESULT -->|最后 Release| RFREE["result_release → 对象 Release<br/>释放已完成结果对象"]
-    EFREE --> QFREE["最后 wbem_query_release<br/>释放查询计划及其局部资源"]
-    VFREE --> QFREE
+    CALL[服务构造帧] -->|创建初始引用| QUERY[query：发布后只读，内部引用计数]
+    CALL -->|finally 归还初始引用| QUERY
+    ENUM[IEnumWbemClassObject 枚举器] -->|持一份引用；最后 Release 归还| QUERY
+    VIEW[IWbemClassObject 本地对象] -->|持一份引用；最后 Release 归还| QUERY
+    RESULT[IWbemCallResult 已完成结果] -->|持一份对象引用；最后 Release 归还| VIEW
+    ENUM -->|Clone| ENUMCOPY[独立 COM 身份与 cursor，共用 query]
+    VIEW -->|Clone| VIEWCOPY[独立 COM 身份和值记录，共用 query]
+    ENUM -->|Next 创建输出对象引用| VIEW
+    VIEW -->|同步 Next / GetObject 交付| CALLER[调用方持有输出引用]
+    ENUMCOPY -->|Clone 交付| CALLER
+    VIEWCOPY -->|Clone 交付| CALLER
+    CALLER -->|用完 Release| COM[对应 COM 对象]
+    VIEW --> VALUES[本地 VARIANT 值记录，最后内部引用归还时清理]
+    QUERY -->|最后 wbem_query_release| QFREE[清理条件树、投影、ProcessorId VARIANT 和计划]
 ```
 
-| 状态 | 权威所有者与期限 |
-|---|---|
-| 查询计划 | 构造帧取得初始引用，发布后只读；枚举对象与本地对象各持一份引用，最后 `wbem_query_release` 清理条件树、投影、VARIANT 及记录 |
-| WMI 枚举器 | 自有 IEnumWbemClassObject 身份，`wbem_enum.c` 的 `wbem_enum_t`；最后 Release 归还 query 并释放枚举器 |
-| WMI 结果对象 | 自有 IWbemClassObject 身份，`wbem_view.c` 的 `wbem_view_t`；最后 Release 清理本地值、query 引用与对象本体 |
-| WMI 已完成调用结果 | 自有 IWbemCallResult 身份，`wbem_call_result_t`；只保存最终 HRESULT 和对象引用，最后 Release 归还其持有的对象 |
-| 初始化临时接口 | Services、Locator 与 BSTR 只在 `wbem_init` 调用帧借用，正常返回或异常展开的 finally 中释放；方法位置归 runtime 的 api 索引按所属代码模块持有 |
+`ProcessorId` 仅在构造时从发起线程的当前 Uc 捕获，跨线程求值复制该值。对象种类随本地对象保存，供系统属性、文本与 Clone 消费。
 
-handler 为本次交付取得的 sink、对象和 query 临时引用在相应 finally 中释放，覆盖正常返回和 Windows 异常展开；sink 要在回调后保留对象须自行 AddRef。Async 入口在发起调用返回前完成全部交付，不留下后台请求、取消记录或第二套完成协议。`ProcessorId` 由发起线程的当前 Uc 捕获一次，跨线程求值只复制该值。对象种类随本地对象引用终止而释放。
+```mermaid
+sequenceDiagram
+    participant H as GUEST 画像 Async 入口
+    participant S as 原 sink
+    participant V as 本地对象
+    H->>S: AddRef
+    loop 筛选固定候选，至请求数量或序列结束
+        H->>V: 创建对象（初始引用）
+        H->>S: Indicate(object)，无项目锁
+        opt sink 在回调后保留对象
+            S->>V: AddRef
+        end
+        H->>V: finally Release 临时对象引用
+    end
+    H->>S: SetStatus（Indicate 失败则报告该 HRESULT）
+    H->>S: finally Release 临时 sink 引用
+    Note over H: 服务入口 finally 归还 query；NextAsync finally 归还自持枚举器引用
+    Note over H,S: 受管 callback 经 NX 使用同一 Uc；返回或异常沿原 COM/Windows 帧
+    H-->>H: 当前调用完成全部交付后返回，无后台请求
+```
+
+失败与异常同样经过相应 finally；Indicate 失败停止后续交付，SetStatus 的失败结果由发起方法返回。GetObjectAsync 在实例缺失或路径非法时跳过 Indicate，以对应终态调用 SetStatus。
 
 ## 失败边界
 
@@ -302,4 +298,4 @@ handler 为本次交付取得的 sink、对象和 query 临时引用在相应 fi
 - 本地调用结果的 GetResultServices / GetResultString 置空输出并返回 WBEM_E_INVALID_OPERATION；未支持的限定符、方法、派生等操作返回 WBEM_E_NOT_SUPPORTED；`InheritsFrom` 返回 WBEM_S_FALSE；`CompareTo` 等不向 provider 转发。
 - QI 仅支持 IUnknown 与所属 COM 接口，失败返回 E_NOINTERFACE；forward-only 枚举器对 Reset/Clone 返回 WBEM_E_INVALID_OPERATION，不改游标或创建对象。
 - Next 取得 count 项返回 WBEM_S_NO_ERROR，序列耗尽且数量不足返回 WBEM_S_FALSE；Next/Skip 不等待 timeout。Async 交付中 Indicate 失败即停止后续交付，并以该 HRESULT 调用 SetStatus；SetStatus 失败作为发起方法结果。回调自身失败沿既有直接回调规则处理。
-- 初始化时 CoCreateInstance、ConnectServer 等实际失败在发现处经 `common_failure_fatal` 记录原 HRESULT 并终止；CoUninitialize 只与本次成功的 CoInitializeEx 配对。回调的普通返回和异常按真实 COM/Windows 调用帧处理，异常展开覆盖 finally 中的临时引用归还。
+- 初始化时 CoCreateInstance、ConnectServer 等实际失败在发现处经 `common_failure_fatal` 记录原 HRESULT 并终止；引用归还与 COM 初始化配对见上图。

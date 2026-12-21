@@ -4,14 +4,18 @@
 
 ## 访存总览
 
-| 主题 | 权威数据与执行规则 |
-|---|---|
-| 地址 | guest 地址即本进程真实地址，不建立引擎私有 RAM、无需地址翻译；原生 API 使用同一地址，实际可访问性由 Windows 决定 |
-| 登记与权限 | region 持有 guest 归属和 X；Windows 持有提交、R/W、guard 及普通模块行为；脚本内存按 X 登记，见[接管内存接口](#接管内存接口) |
-| 受管取指 | region 命中且 current_x 为真则仿真；为假则投递取指 AV，`ExceptionInformation[0] = 8`，不执行该页 |
-| 非受管取指 | 交 dispatch 进入原生域；不查模块、不新增登记，见[取指归属判定](access.md#取指归属判定) |
-| 仿真访存 | 普通页直通；KUSER_SHARED_DATA、本线程 TEB 环境字段改道；其余真实页访问先交 Windows；UC 自身故障保留原 hook 与投递语义，见[真实地址访存模型](#真实地址访存模型) |
-| 原生访存 | 直接访问真实页 |
+guest 地址即本进程真实地址；原生 API 和仿真访问使用同一地址，页面实际可访问性由 Windows 决定。
+
+```mermaid
+flowchart LR
+    CPU["Unicorn 样本指令"] -->|取指归属与 X| ACCESS["access：region 判定"]
+    CPU -->|实际读写| TLB["Windows 页面视图 / TLB"]
+    TLB -->|普通页| REAL["真实地址"]
+    TLB -->|TEB / KUSER| REDIRECT["GUEST 环境字段 / 固定样本表<br/>time_shared_read"]
+    TLB -->|guard / 保护不允许 / 未提交| GUEST["GUEST 实际访问<br/>Windows 原异常分派"]
+    NATIVE["原生 API 与代码"] --> REAL
+    SCRIPT["公开 mem_read / mem_write"] -->|指定 VA，不经仿真字段改道| REAL
+```
 
 **静态 TLS：**Windows 维护真实系统表，样本与宿主模块通过不同模块索引使用各自数据块，其他 DLL 共用系统环境。受管主 EXE 的仿真 TEB 读取经 [固定样本寻址表](../thread.md#静态-tls-寻址视图)，槽 0 和样本实际索引借用同一个系统样本块。
 
@@ -46,15 +50,9 @@ uint64_t runtime_redirect_read(uint64_t address, unsigned size);
  * 包括显式写入 0；不写真实 TEB，不转移自定义根或其数据的释放责任。
  * PE32 字段按 4 字节消费，保存到内部地址时零扩展；其他环境字段沿原契约。 */
 void runtime_redirect_write(uint64_t address, unsigned size, uint64_t value);
-/* write选择读或写；按Windows当前连续区段以本处原生指针memcpy。
- * uc_mem_*使用prot=0，需要时临时取得R/W权限；只读/COW文件视图用PAGE_WRITECOPY，
- * 可共享写视图保持共享写。uc_vmem_*传单一READ/WRITE/EXEC，X取region.current_x，
- * R/W取Windows；guard/noaccess不可读，权限不足返回对应UC_ERR_*_PROT。
- * 每段完整复制后才推进；实际访问未完成返回UC_ERR_READ_UNMAPPED/WRITE_UNMAPPED，
- * 保留已完成前缀，读取失败不消费该段输出，不承诺精确部分完成量。
- * __finally恢复原保护，恢复X时使用PAGE_TARGETS_NO_UPDATE；我方恢复失败沿内部致命边界。
- * 写入及可能部分写入的尝试区段均失效相交TB；归还保护后刷新原生指令缓存。
- * 缓存刷新失败返回UC_ERR_WRITE_UNMAPPED，不回滚已写字节或已发生的TB失效。 */
+/* HOST、无项目锁、非 VEH；write 选择读写，size 为字节数。
+ * prot=0 表示公开 mem_* 权限处理，否则为单一 READ / WRITE / EXEC。
+ * 逐段复制、保护恢复及失败后的结果见脚本读写流程图。 */
 uc_err runtime_mem_access(uc_engine *uc, uint64_t address, uint32_t prot,
     void * bytes, uint64_t size, bool write);
 /* 严格按address映射：新范围按系统粒度保留，仅提交请求页；同Uc已有reservation内直接提交。
@@ -87,13 +85,29 @@ Python mem_map_ptr 使用请求perms，mmio_map 使用默认 UC_PROT_ALL。两�
 
 这两项首选地址分配直接消费 Windows 的实际分配结果，不预查地址是否空闲，不枚举备用地址。实际基址是后续访问、映射登记及解除映射的唯一地址来源；申请值与实际值不同不构成失败。这两项变更不改变 `uc_mem_map` 的指定地址契约。
 
-这两种鸭子方法取得的 reservation 直接归调用方 Uc，复用[脚本分配归属](memory.md#脚本分配归属)的唯一记录、NX、region 与关闭释放流程，不建立外部缓冲或 MMIO 对象的第二份所有权。调用方按返回地址执行 `mem_unmap`，关闭时释放剩余自有 reservation；ptr、回调及其用户数据不因本次调用而产生借用或回收责任。
+分配、解除映射和关闭的所有权见[脚本分配归属图](memory.md#脚本分配归属)；ptr、MMIO 回调及用户数据不参与本次分配的借用或回收。
 
 ### 脚本读写与页面权限
 
-读写、改权恢复和写入失效的完整接口约束见 runtime_mem_access 的声明。
+```mermaid
+flowchart TD
+    INPUT["HOST：runtime_mem_access<br/>按 Windows 当前区段推进"] --> CHECK{"prot"}
+    CHECK -->|0：公开 mem_*| TEMP["必要时临时取得 R/W<br/>只读或 COW 视图用 WRITECOPY，共享写保持共享"]
+    CHECK -->|READ / WRITE / EXEC：vmem_*| VIEW["R/W 取 Windows，X 取 region<br/>权限不足返回 UC_ERR_*_PROT"]
+    TEMP --> COPY["本处原生指针 memcpy"]
+    VIEW --> COPY
+    COPY -->|本段完整完成| ADVANCE["推进已完成前缀"]
+    COPY -->|实际访问失败| ERROR["返回 READ_UNMAPPED / WRITE_UNMAPPED<br/>保留已完成前缀，不消费失败段读输出"]
+    COPY -->|写入或可能部分写入| TB["失效本次尝试区段的相交 TB"]
+    TB --> FINALLY["finally 归还原保护<br/>恢复 X 使用 PAGE_TARGETS_NO_UPDATE"]
+    ADVANCE --> FINALLY
+    ERROR --> FINALLY
+    FINALLY -->|写入| FLUSH["刷新原生指令缓存<br/>失败返回 WRITE_UNMAPPED，保留字节与 TB 失效"]
+    FINALLY -->|读 / vmem 结果| RESULT["交付实际 UC 结果"]
+    FLUSH --> RESULT
+```
 
-实际复制及访存异常的 UC 错误转换由 runtime_mem_access 所属接口边界负责；内存复制使用本处原生指针和 memcpy，地址由本构建的原生指针消费，保持调用方归属；读取不建立 HOST/GUEST 代读或参数转换服务，不经 common 通用复制或故障对象中转。权限转换、恢复与失败后缓存处理仍由本接口负责。原生指令缓存和 UC TB 各有实际消费者，在写入完成边界分别处理；系统缓存刷新不能代替 TB 失效，依据见[动态代码与指令缓存](../../../windows/memory.md#动态代码与指令缓存)。
+每段复制完成才推进，不承诺失败段的精确部分完成量。原保护恢复失败沿内部致命边界。原生指令缓存刷新和 UC TB 失效各有消费者，不能互相替代，依据见[动态代码与指令缓存](../../../windows/memory.md#动态代码与指令缓存)。
 
 ## 真实地址访存模型
 
@@ -133,15 +147,7 @@ flowchart TD
     WINDOWS -->|系统实际终止| END["原线程 / 进程终止"]
 ```
 
-| 来源 / 动作 | 后端边界 |
-|---|---|
-| 仿真故障 | 保留向 Windows/Wine 投递的必要记录与样本现场；不直接以 UC 错误绕过系统分派 |
-| GUEST 原生异常 | 不由后端 VEH 抢先认领，不改 PC、码或参数，不截获后重新投递 |
-| 样本处理器修复 / 系统处理 | Windows/Wine 自动恢复其选定现场；不另设修复状态、接管标记或后端重试循环 |
-| Python hook 明确要求继续 | 保持原 UC 回调语义，重新读取其可能修改的 CPU、地址及 TLB 状态 |
-| 栈增长、写时复制、guard、SO | GUEST 原生访问交系统完成；不自行增长栈、清 guard 或重建原生异常 |
-| HOST/GUEST 交接 | 只使用已有 context_transfer，普通访存不另建跨端读写协议 |
-| 标准未处理异常通知 | 经已登记回调和同一 context_transfer 切回 HOST，返回 UC_ERR_EXCEPTION；供 Python 通知/介入，不保证可靠恢复，不自动丢弃 pending，不主动展开、不抢回注册；完整边界见 [runtime](../execute.md#真实调用返回与异常) |
+hook 明确要求继续时，重新读取可能被其修改的 CPU、地址和 TLB 状态。栈增长、写时复制、guard 与 SO 沿 Windows 原流程；通知消费者和未处理回调边界见 [runtime](../execute.md#真实调用返回与异常)。
 
 ### 虚拟内存适配入口
 
@@ -152,7 +158,7 @@ flowchart TD
 ```c
 /* page 为实际页地址，返回本次系统权限视图；HOST 无项目锁。 */
 static int page_permissions(uint64_t page);
-/* info 仅本次借用系统查询结果，executable 来自 region；返回 UC 权限位，无分配或状态发布。 */
+/* info 为系统查询结果，executable 来自 region；返回 UC 权限位。 */
 static uint32_t view_perms(const MEMORY_BASIC_INFORMATION64 *info, bool executable);
 /* HOST 调用方不持项目锁，且不在 VEH 回调中执行；按本次 address/size/prot 消费页面视图，权限不足返回相应 UC 错误，不改权。 */
 static uc_err view_check(uint64_t address, uint64_t size, uint32_t prot);

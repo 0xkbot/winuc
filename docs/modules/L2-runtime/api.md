@@ -600,12 +600,10 @@ flowchart TD
 ## 待返回状态与接口
 
 ```c
-/* call 私有记录：本线程 runtime_host_tls_t.call 持有 LIFO；只有 call 改写计数与容量。
- * 已识别调用在入口压入，包含 void 返回和无签名的名称记录；入口不打印。
- * 返回现场 PC 等于 return_pc 时，保存实参与实际结果统一格式化输出，随后释放该记录的自有存储。
- * 分析停止、执行返回及未处理异常通知均保留在途记录；Uc 关闭时回收。 */
+/* 本线程 runtime_host_tls_t.call 持有；只有 HOST 的 call 路径读写，无跨线程共享。
+ * 记录只观察日志，不控制调用、栈恢复或续行；生命周期见待返回记录与范围图。 */
 typedef struct call_pending {
-    char * name; // 入口复制实际绑定名称；返回打印，随记录消费、丢弃或关闭释放，不借用可卸载模块的名称区
+    char * name; // 实际绑定名称的自有副本，不借用可卸载模块的名称区
     const api_signature_t * signature; // 进程期生成签名的只读借用；无签名为 NULL
     uint8_t * arguments; // 入口保存的实参值字节区；布局及所有权见下文，不保存指针目标内容
     gaddr_t return_pc;      /* 入口提供的实际返回边界：普通调用取真实帧返回地址，系统调用取原续行；只供日志 PC 匹配 */
@@ -616,77 +614,52 @@ typedef struct call_pending {
 ```c
 typedef struct call_state call_state_t;
 struct call_state {
-    call_pending_t * pending; // call 拥有的私有数组；扩容更新，Uc 关闭直接释放
-    uint64_t pending_count, pending_capacity; // 入口追加/返回消费维护有效数；扩容维护容量，无跨线程共享
+    call_pending_t * pending;
+    uint64_t pending_count, pending_capacity;
 };
-/* call 唯一权威槽；
- * 为 runtime_host_tls_t.call 字段（见 thread 的后端线程 TLS 统一布局），仅 HOST 调用路径读写同一字段。
- * 初值为零；停止、执行返回、未处理异常通知不清除；Uc 关闭逐条释放 name/arguments，再释放 pending 并清零三个字段。
- * 每个存活Uc使用本线程唯一state；不因停止、执行返回或未处理异常通知回收pending。 */
 ```
 
-state 和 pending 的普通指针使用承载 ABI 宽度；返回 PC 与需要的数值保留其声明宽度。guest 地址只借用当前进程对象。name、arguments 及 pending 数组属于 call 自有存储。数组扩容只迁移记录条目并转移其中 name、arguments 的所有权，不重新采集实参，也不释放仍由迁移后记录持有的存储。签名图由当前调用的采集与返回格式化路径只读消费。同一真实线程按 UC 接口前提访问，不增加共享锁；跨线程 Uc 定位不转移 call 状态的所有权。
+state 和 pending 的普通指针使用承载 ABI 宽度；返回 PC 和 GUEST 地址保留其声明宽度。数组扩容转移记录及其自有指针，原实参不重新采集。跨线程定位 Uc 不转移 call 状态所有权。
 
 ### 待返回记录与范围
 
-共同 call_prepare 在进入 HOOK 或原目标前为已识别调用建立记录；地址与服务号查询未命中时均不建立记录，原路径继续执行。有签名时保存全部已声明实参；void 返回同样记录并在实际返回后打印参数，无签名时只保存名称及返回匹配信息，不猜测参数或返回类型。统一行文本见[调用结果记录](#调用结果记录)。
-
-`arguments` 是按形参声明顺序拼接的逻辑值字节区，第 i 项偏移为此前各项 `value.type->size` 之和；布局来自本条进程期签名，不另存一份索引或 CPU。标量、浮点、指针及按值聚合均保存本次真实实参值；指针参数保存地址数值，不在入口读取所指缓冲区。ABI 通过地址间接传递的按值聚合保存其实际逻辑值字节，这与展开一个 API 指针参数的目标不同。无签名或零形参时 arguments 为 NULL。名称与参数存储都来自 common 私有堆，只服务本次返回打印，不作为 API 参数包传给实际目标。
-
-记录只在 HOST 读写。调用准备追加记录，返回处理按返回现场 PC 匹配并消费；不保存指针目标的跨调用快照、结果标记或执行对象。实际返回边界由各入口提供，返回现场 PC 与它比较即可匹配本次已观察到的返回日志；该匹配不决定系统调用是否完成、如何返回或恢复哪个栈。返回时不再依赖原参数寄存器及已清理的参数栈。
-
-分析停止、执行返回与系统未处理异常通知均保留在途记录及其自有名称、实参值，通知没有完成系统展开或结束原调用。匹配到记录后，先完成统一打印，再释放该记录的 name、arguments；丢弃其上记录时逐条释放这些存储，不补打印未观察到返回的调用。Uc 关闭时逐条释放剩余 name、arguments，再释放 pending 数组并将同一 TLS 状态的指针、计数和容量清零。Windows callback 使用同一份记录，恢复执行直接使用原保存值。
-
-公开执行返回不改变 TLS Uc 引用及 `runtime_host_tls_t.call`，也不表示 Windows 调用结束。TLS callback 自身不建立额外的结果日志边界；其内部普通 API 仍使用本节规则。
+`arguments` 按形参声明顺序拼接逻辑值，第 i 项偏移为此前各项 `value.type->size` 之和。标量、浮点、指针及按值聚合保存真实逻辑值；ABI 间接传递的按值对象保存其内容，API 指针参数只保存地址，不在入口展开目标。无签名或零形参时 arguments 为 NULL；无签名不猜测参数和返回类型。它们只用于打印，不作为执行参数包。
 
 ```mermaid
-sequenceDiagram
-    participant D as call
-    participant P as runtime_host_tls_t.call 的待返回记录栈
-    participant H as HOOK / 原 Windows 函数
-    participant E as env NX landing
-    participant T as trace_log
-    D->>P: 保存 {名称, 签名, 实参值, 返回地址, 隐藏返回指针}
-    Note over D,P: void 与无签名调用同样记录；入口不打印、不展开 API 指针目标
-    D->>H: 进入 HOOK 或原目标
-    H-->>E: 按原 ABI 返回样本，受管落点经 NX
-    E->>D: call_return：本次实际返回现场
-    D->>P: 从栈顶向下找 return_pc 等于返回现场 PC 的首条记录
-    opt 找到
-        D->>P: 释放其上记录的自有存储，取出匹配记录
-        D->>T: 保存的参数与实际返回值统一一行打印
-        D->>P: 释放匹配记录的名称与实参存储
-    end
+flowchart TD
+    ENTER["HOST：内层退出后的 call_prepare<br/>输入函数项只借用至准备返回"] --> HIT{"地址 / 服务号监控项命中？"}
+    HIT -->|否| ORIGINAL["保持原调用，不建立记录"]
+    HIT -->|是| CAPTURE["common 私有堆取得 name / arguments<br/>复制实际名称，按签名保存逻辑实参<br/>void 及无签名名称调用同样记录，入口不打印"]
+    CAPTURE --> OWN["本线程 TLS 的 call_state 持有 pending 数组<br/>记录拥有名称、实参区；借用进程期 signature<br/>隐藏返回对象只保存借用地址"]
+    OWN --> NATIVE["恢复 GUEST，进入 handler / 原 Windows 目标<br/>真实调用帧与异常展开归 Windows"]
+    NATIVE -->|返回 / callback / 处理器进入受管代码| NX["NX → HOST：runtime 提供已有返回现场"]
+    NX --> MATCH{"call_return：从栈顶向下<br/>首条 return_pc 等于实际 PC？"}
+    MATCH -->|无| KEEP["记录栈不变，继续执行"]
+    MATCH -->|有| DROP["逐条释放其上记录的 name / arguments<br/>未观察到返回的调用不补打印"]
+    DROP --> PRINT["取出匹配记录：保存参数 + 实际返回值<br/>call_log_complete → trace 同步一行输出"]
+    PRINT --> FREE["释放匹配记录的 name / arguments<br/>结束隐藏返回地址的借用"]
+    NATIVE -->|分析停止 / 公开执行返回 / 未处理通知| STOP["同一 state 保留所有在途记录<br/>不认定原调用或 Windows 展开已经完成"]
+    STOP -->|继续执行 / Windows callback| NATIVE
+    OWN -->|Uc 关闭| CLOSE["逐条释放剩余 name / arguments<br/>释放 pending 数组，清零指针、计数和容量"]
+    STOP -->|Uc 关闭| CLOSE
+    CAPTURE -->|实际存储分配失败| FAIL["发现处沿 common 致命边界处理"]
 ```
 
-| 项 | 规则 |
-|---|---|
-| 写入 | 进入 HOOK 或原目标前保存实际绑定名称、实参值与返回边界；void 返回及无签名名称调用同样记录，入口不打印 |
-| 返回地址 | 普通函数从真实入口帧读取返回地址，系统调用从实际指令取得原续行，统一传入 `return_pc`；入口按签名 INDIRECT 位置读适用的隐藏缓冲区地址，写入 `result_address` |
-| 消费 | runtime 恢复 HOST 后调用 `call_return(state, returned)`。从栈顶向下找第一条 `return_pc` 等于返回现场 PC 的记录；找到则丢弃其上记录（外层调用已返回，内层调用已结束），取出该记录，以保存实参与实际返回值统一打印，再释放记录自有存储 |
-| 未匹配 | 没有记录的 `return_pc` 等于返回现场 PC 时（例如 Windows 调回样本 callback、异常处理落点），记录栈不变，不补打印未观察到实际返回的 API。系统未处理异常通知不清空记录 |
-| 停止 | 分析停止保留在途记录，包括展开期间的停止 |
+普通函数的 `return_pc` 来自真实入口帧，系统调用来自实际指令的原续行；`result_address` 按签名 INDIRECT 位置取隐藏缓冲区地址。返回匹配只决定日志消费，不决定系统调用是否完成或恢复哪个栈。TLS callback 自身没有额外结果边界，其内部普通 API 使用同一规则。统一输出格式见[调用结果记录](#调用结果记录)。
 
 ## 调用准备与日志
 
 ```c
-/* api.h；本线程在 Unicorn 内层退出后调用，非 VEH、无项目锁。
- * function 为实际入口按地址或服务号查询的借用结果，NULL 表示无监控项；只借用到返回。
- * context 是本次实际 GUEST 输入；无监控项或无 hook 时保留原路径目标、寄存器及参数。
- * 有 hook 时选择既定干预入口；handler 原型与实际调用函数一致，自行处理自身真实 ABI 参数。
- * stack 为原参数区，syscall 只选择入口日志取值位置，return_pc 为本次实际返回边界；
- * 三者只服务观察，不构造执行参数包、返回协议或自动回切，不写入持久模式字段。
- * 有监控项时在同一 call_pending 栈复制名称、按签名采集逻辑实参及适用的隐藏返回地址。
- * 无签名保留名称记录并照常执行已绑定干预；未覆盖项不建记录，也不阻止原调用。
- * 不查导出、不执行 sigdb_find，不展开 API 指针目标；存储实际分配失败沿 common 原边界。
- * state/context 只借用到返回；私有存储取得可阻塞，内部取址错误不转换成参数读取失败。 */
+/* api.h；本线程 HOST，Unicorn 内层退出后、非 VEH、无项目锁。
+ * state/context/function 仅本次借用；function 为地址或服务号查询结果，NULL 表示无监控项。
+ * 有 hook 时选择已登记入口，无项或无 hook 保持原目标、寄存器与参数。
+ * stack/syscall/return_pc 只决定日志取值及返回匹配，不驱动参数传递或自动回切。
+ * 不查导出或 sigdb_find；可阻塞于私有存储取得，实际失败沿 common，内部取址错误不转为参数读取失败。 */
 void call_prepare(call_state_t * state, runtime_cpu_state_t * context,
     const api_export_t * function, gaddr_t stack, bool syscall, gaddr_t return_pc);
-/* 本承载线程、非 VEH、无项目锁；只读返回现场的 PC 与返回值。
- * runtime 传入 &runtime_host_tls_block.call；按返回现场 PC 匹配记录栈，不读取 Uc。
- * returned 仅本次借用，来自已有 runtime CPU；不新增 callback 返回采集。
- * 匹配后使用记录保存的名称、实参值和实际结果统一打印；void 返回同样消费记录。
- * 返回 void，消费记录时释放其自有名称/实参存储；日志 IO 可阻塞，不捕获内部地址错误并伪装为日志结果。 */
+/* 本承载线程 HOST、非 VEH、无项目锁；state 为本线程 TLS 的 call 字段。
+ * returned 仅本次只读借用，来自 runtime 已有返回 CPU；不另行采集。
+ * 匹配与释放见待返回图；同步日志 IO 可阻塞，内部地址错误不伪装为日志结果。 */
 void call_return(call_state_t * state, const runtime_cpu_state_t * returned);
 ```
 
@@ -696,40 +669,11 @@ void call_return(call_state_t * state, const runtime_cpu_state_t * returned);
 char * call_format_wide(const wchar_t * text, uint64_t count);
 ```
 
-runtime 在用户 hook 返回、Unicorn 仿真循环退出后，把当前 Uc CPU 导出为本次调用帧拥有的 GUEST CPU 现场。普通函数先按实际地址查询，系统调用先按服务号查询，随后都进入同一个 `call_prepare`。本函数保存共同记录并关联已绑定 handler；无项或无 handler 时保持原路径，context 负责安装实际现场并切换执行域。初始化由 `api_init` 登记模块通知、建立模块及符号索引，之后才允许 guest 执行。函数项、签名图、调用记录、共同准备/返回及对外格式化声明统一归 `api.h`；实参采集、记录步骤及完成行格式化只由 call 内部使用。
-
-| 普通调用步骤 | 现场、参数与生命周期 |
-|---|---|
-| 导出包装 | 每个入口保持真实原型及清栈责任；handler 按所属静态 handler 定义的 `function` 取得所属 DLL 的导出函数项 |
-| 原目标定位 | 从所属静态 handler 定义的 `function` 取得函数项，再从 `function->target` 取得准确类型原函数指针；不从改写后 PC 或线程 active-binding 猜测目标 |
-| `call_prepare` 命中 | 统一保存名称、实参值及返回匹配信息；有 hook 时关联既定入口，实际参数及返回地址留在样本原调用环境 |
-| 包装执行与返回 | 在 GUEST 样本栈执行；返回受管代码时经 NX / landing 恢复 HOST |
-| syscall | [系统调用入口](#系统调用门与服务号索引)以服务号查询监控项，由既定 handler 自行处理其真实 ABI 参数；没有 handler 或查询未命中时保留原系统调用。执行、Windows 返回和 NX 交回与普通 API 共用主线；已覆盖服务进入本页同一调用记录栈，ABI 取值见[原参数位置](#指令种类与原参数位置)，返回边界仍由实际指令的原续行提供 |
+函数项、签名图、调用记录及共同准备/返回声明归 `api.h`；实参采集和完成行格式化归 call 内部。实际调用链见[同原型 HOOK 完成一次调用](#同原型-hook-完成一次调用)。
 
 ### 调用记录职责
 
-```mermaid
-flowchart LR
-    target[普通 API / COM 方法实际地址] --> match[api_match：模块范围二分，再按模块内精确匹配]
-    service[系统调用实际服务号] --> sysmatch[api_match_syscall：服务号监控查询]
-    match --> prepare[共同 call_prepare 接收匹配函数项]
-    sysmatch --> prepare
-    prepare --> log[保存名称、实际 ABI 实参值及返回匹配信息到同一栈]
-    log --> select{函数项 hook 非零？}
-    select -->|是| hook[选择本模式入口<br/>普通同原型入口 / handler 自身指令 ABI 入口]
-    select -->|否| native[沿原帧进入实际目标]
-    hook --> result[真实返回后 call_return 匹配<br/>保存参数与返回值统一打印]
-    native --> result
-```
-
-| 调用目标 / 数据 | api 提供 | call 消费与约束 |
-|---|---|---|
-| 需要接管的导出 | 按[直接导出规则](../L1-common/pe.md#导出解析)，在各 DLL 模块静态 handler 表中给出具体 HOOK、签名；装载时填入该 DLL 导出函数项 | 保持原 ABI 进入 handler；不保留业务类别枚举或普通调用参数个数 |
-| 普通 API / COM 方法 | [api_match](#注册与填表)按实际地址返回对应导出函数项 | 将匹配的 `function` 传入共同准备，借用 `name / signature / hook`；共用一次匹配 |
-| `hook != 0` | 已登记的普通同原型入口或同一 handler 的实际指令 ABI 入口 | 选择本模式入口，handler 自行处理自身真实 ABI 参数 |
-| `hook == 0` | 纯日志函数项 | 按 SDK 签名记录后直接执行原 `target`，不增加空转发 |
-| WMI / DXGI 方法 | 初始化时取得固定地址，见[方法绑定与地址查询](#方法绑定与地址查询) | 共用参数、返回与干预日志；This 只打印对象地址，不展开 vtable |
-| WMI 结果视图、枚举状态 | 由 [COM 接口 handler](handler/wbem/wbem.md#com-接口-handler)消费 | call 不读取；不在创建、连接或释放对象时重新取得方法 |
+地址和服务号查找选择监控项及干预入口，完整执行主线见[调用与返回控制流](#调用与返回控制流)；数据取得、持有及消费见[待返回记录与范围](#待返回记录与范围)。WMI/DXGI 方法地址在初始化时取得，This 只打印地址；call 不读取 WMI 对象状态，也不在业务调用中重新获取方法，见[方法绑定与地址查询](#方法绑定与地址查询)。
 
 ## 同原型 HOOK 完成一次调用
 
@@ -743,8 +687,9 @@ sequenceDiagram
     participant W as 原 Windows 函数
     participant S as 所属模块 / trace
     E->>E: hook 已返回、内层已停，把当前 CPU 导出为本次交接 CPU 现场
-    E->>D: emu 已停，本次确定的原目标及调用输入
-    D->>D: api_match 取得导出函数项；保存名称、实参值及返回边界，压入 TLS 待返回记录；入口不打印
+    E->>E: api_match / api_match_syscall 查询本次目标
+    E->>D: call_prepare：匹配函数项及原调用输入
+    D->>D: call_prepare 使用已查询的函数项，按待返回图保存本次日志输入
     D-->>E: 调用准备结束，同一 CPU 现场包含实际入口
     E->>H: context 安装现场并进入 GUEST 域
     H->>H: 真实形参；经所属静态 handler 定义的 function 取得导出函数项及其原目标
@@ -769,7 +714,7 @@ sequenceDiagram
     E->>E: 从实际返回现场继续仿真
 ```
 
-HOOK 的 C 帧保留在样本栈上；原 API、回调前后的执行以及结果处理均使用样本环境。真实形参、必要的原请求和局部返回值共同表达本次业务。公开分析停止时，Windows 在途调用帧保留在 GUEST 栈上，待返回日志记录仍由 `runtime_host_tls_t.call` 持有；记录由实际调用结束后的现场消费；系统未处理异常回调通知 Python 时，不据此认定调用完成或丢弃记录。完整线程上下文交接见 [runtime](context.md#线程上下文切换)。
+Windows 在途帧和停止后继续的责任见[待返回记录与范围](#待返回记录与范围)及 [context](context.md#线程上下文切换)。
 
 对于内存保护、延时、反调试、画像输出及 UI 自动确认等干预，具体 HOOK 在消费完本次输出和状态后，直接调用 `trace_log`（格式约定见[干预行为日志的输出约定](#干预行为日志的输出约定)），打印动作、必要的前后值和有效完成量；不打印本次调用的返回值，返回值由真实返回后的统一 API 日志给出。日志值来自准确原型的形参及局部返回值；没有取得的原值直接省略，不为日志额外执行原 API。干预日志不依赖 SDK 签名，按实际干预记录。
 
@@ -1037,8 +982,8 @@ UI 自动确认的行为归 [ui](handler/ui.md#ui-自动确认)。直接确认�
 - 两类静态登记均使用 `api_export_module_t` / `api_export_define_t`，名称、入口及签名进程期固定，`function` 按所属模式随实际模块登记回填、移除清零，不由 api 回收静态定义；方法静态模板与生成签名图同样不由 api 回收。COM 方法位置表（`api_method_locations`）由 api 主动获取后一次取得并持有至进程结束，模块名副本归 api。
 - `syscall_exports` / `syscall_export_count` 归 api；本 ABI 实际 ntdll 登记时解析编号、构造并发布，实际移除时撤销并锁外释放。元素复用 `api_export_t`，名称和签名借用 syscall 静态定义；Uc 关闭不改变索引。
 - `api_match` / `api_match_syscall` 返回所属模式函数项的只读借用，至所属模块实际移除有效；静态入口、名称及签名按各自来源期限使用。调用方不跨实际卸载保留动态函数项。
-- 本线程 HOST 后端块只有一份 `runtime_host_tls_t.call`，与本线程唯一 Uc 的生命周期配对；pending 数组由 call 私有分配并在扩容时更新，Uc 关闭时 `common_free` 后清零。只有 HOST 调用路径读写该状态，GUEST handler 不借用、不改写。
-- 每条 pending 保存本次名称、入口逻辑实参值及返回边界；name、arguments 是 call 自有存储，signature 借用进程期生成签名。不保存指针目标内容快照或导出函数项；匹配打印后、丢弃时或 Uc 关闭时逐条释放自有存储。
+调用记录的持有与回收见[待返回记录与范围](#待返回记录与范围)。
+
 - 返回格式化文本（text_t）、返回值临时字节区与 value_place_t 只活在本次格式化帧内；入口实参字节区由 pending 持有至消费。位置视图和 CPU 借用不写入 pending。
 - API 统一行由真实返回匹配路径唯一写出，干预动作行由所属 handler 写出；入口只保存数据，不设重复输出或去重标记。
 

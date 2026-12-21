@@ -4,9 +4,7 @@
 
 ## 用途与登记接口
 
-内存 handler 在样本经 Windows 调用内存 API 时，于 GUEST 的真实调用帧中按真实原型执行原目标，消费实际结果后向 memory/region 提交登记与权限，并由完成点发布缓存失效；它不持有第二套内存状态。region 表和脚本 reservation 均由 runtime 唯一维护，handler 使用统一内部布局在当前 GUEST 调用中直接更新它们，资源归属不要求访问者进入 HOST 或切换 ABI；不复制表、锁、归属记录或 Uc。外部系统调用在实际原型与布局边界处理，不为访问内部状态建立跨位数调用。loader 构造和公开 UC 接口仍在各自调用方的上下文中执行。
-
-登记与入口：`memory_hook.c` 持有本页完整同原型入口和所属 DLL 的静态 handler 表，在原线程、GUEST 环境和样本栈中完成原 Windows 调用、NX 干预、结果消费与日志；期间不持项目锁，也不在 VEH 中运行。原函数从所属静态 handler 定义项的 `function->target` 按真实原型取得。本文件以 `API_EXPORT` 宏按所属 DLL 静态登记实际 ABI 对应的 handler 与生成签名（见[实际同原型 API 入口](#实际同原型-api-入口)）；DLL 装载由 `api_register_module` 遍历原生模块并建立导出函数项，按 DLL 名和导出函数名匹配静态表并回填定义项的 `function` 指针，卸载时清除。两种构建使用同一套布局声明，各按承载 ABI 编译；原请求、旧保护和结果只在真实调用栈有效，正常返回与异常展开由 Windows 维护。
+内存 handler 消费 Windows 的实际操作结果，向 runtime 的 region、脚本 reservation 与缓存模块提交效果；调用和资源时序见[控制流图](#内存函数控制流交接图)。loader 构造和公开 UC 接口仍在各自调用方的上下文中执行。原目标与静态登记遵循[共同边界](handler.md)，由 `memory_hook.c` 的所属定义项 `function->target` 取得。
 
 具体导出与 handler 的对应关系见[导出名称记录](#导出名称记录)。导出入口为跳转桩时，仍以该入口地址绑定。Zw* 与 Nt* 为 ntdll 同址别名，经 [api_match](../api.md#注册与填表) 命中同一导出函数项；[syscall 监控](../api.md#同原型-hook-完成一次调用)按实际服务号查询，必要参数适配归实际 ABI 调用点，并进入同一 handler；不以函数地址匹配服务号。
 
@@ -23,18 +21,12 @@ flowchart LR
     module[普通模块自身写入与改权] --> windows
 ```
 
-内存 HOOK 以真实原型调用 Windows，消费实际结果后向 [region](../memory/region.md) 提交登记与权限，并由完成点按[变更失效发布](../memory/memory.md#变更失效发布)发布缓存失效。普通模块定义、登记来源与取指归属归 [memory 归属与登记](../memory/region.md#归属与登记)。
+登记来源与取指归属归 [region](../memory/region.md#归属与登记)，缓存发布契约归[变更失效发布](../memory/memory.md#变更失效发布)。
 
 ## 实际同原型 API 入口
 
 ```c
-/* src/backend/runtime/handler/memory_hook.c：实际同原型API入口，调用方为runtime分发，当前真实线程的GUEST帧。
- * 调用时无项目锁、非VEH；形参、系统输出及回调按实际外部ABI处理。
- * 普通入口从所属静态定义的 function 取得导出函数项，再取其 target；定义项的 function 在模块装载匹配时回填、卸载时清除。
- * 原调用、全部干预、结果日志和自有资源收尾由同一handler完成；Windows处理正常返回和展开。
- * Windows操作失败保留原结果；成功后在返回前提交实际范围、NX和region/缓存效果。
- * 跨进程写入正常返回后按归档契约保存原请求数据，输出完成量仍由Windows填写。
- */
+/* memory_hook.c 文件私有入口，按当前构建的 Windows ABI 调用。 */
 static LPVOID WINAPI hook_kernel32_virtual_alloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect);
 static LPVOID WINAPI hook_kernel32_virtual_alloc_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect);
 static LPVOID WINAPI hook_kernel32_virtual_alloc_ex_numa(HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect, DWORD node);
@@ -191,57 +183,63 @@ typedef NTSTATUS(NTAPI *nt_write_virtual_memory_t)(HANDLE, PVOID, PVOID, SIZE_T,
 
 ## 内存函数控制流交接图
 
-内存 handler 在 GUEST 真实调用帧执行原 API 与保护干预，元数据写入、缓存通知和归档在本次 GUEST 帧中普通执行。图示设计边界；原调用失败保留原返回结果，不经过成功完成点。
-
 ```mermaid
 flowchart TD
-    ALLOC["GUEST：hook_kernel32_virtual_alloc / hook_kernel32_virtual_alloc_ex / hook_kernel32_virtual_alloc_ex_numa<br/>hook_kernelbase_virtual_alloc2 / hook_kernelbase_virtual_alloc_from_app / hook_kernelbase_virtual_alloc2_from_app<br/>hook_ntdll_nt_allocate_virtual_memory / hook_ntdll_nt_allocate_virtual_memory_ex<br/>→ 原 Windows 分配 API"] --> ARESULT{"实际成功？"}
-    ARESULT -->|否| RETURN["原结果返回真实调用方"]
-    ARESULT -->|是| COMMIT["当前 handler 直接消费返回值 → alloc_commit<br/>需要时调用 memory_protect_host 撤 X"]
-    COMMIT --> META["region_allocate 更新 region<br/>完成点 runtime_cache_invalidate 发布实际范围失效"]
-    META --> LOG["记录实际干预 → 返回原 handler"]
+    CALL[GUEST handler：按真实原型执行原 Windows API] --> RESULT{实际结果}
+    RESULT -->|失败| RETURN[保留原返回值与错误值]
+    RESULT -->|异常| UNWIND[Windows 分派与展开]
+    RESULT -->|成功| KIND{操作}
+    KIND -->|分配| ALLOC[alloc_commit：撤 X；region_allocate]
+    KIND -->|改权| PROTECT[memory_commit_protection：撤 X、更新元数据并修正旧保护]
+    KIND -->|查询| QUERY[query_view：修正 Protect / AllocationProtect / RegionSize]
+    KIND -->|映射| MAP[memory_mapping_prepare / publish：按实际保护撤 X 并登记]
+    KIND -->|release| FREE[memory_release：撤销脚本归属、移除 region]
+    KIND -->|解除映射| UNMAP[region_remove]
+    KIND -->|decommit| DECOMMIT[保留 region 与 reservation]
+    ALLOC --> INVALIDATE[发布实际范围缓存失效]
+    PROTECT --> INVALIDATE
+    MAP --> INVALIDATE
+    FREE --> INVALIDATE
+    UNMAP --> INVALIDATE
+    DECOMMIT --> INVALIDATE
+    INVALIDATE --> LOG[记录实际干预并返回原结果]
+    QUERY --> RETURN
+    KIND -->|本进程 FlushInstructionCache| FLUSH[runtime_cache_flush 发布范围或全清事件]
+    FLUSH --> RETURN
     LOG --> RETURN
-    PROTECT["hook_kernel32_virtual_protect / hook_kernel32_virtual_protect_ex / hook_kernelbase_virtual_protect_from_app<br/>hook_ntdll_nt_protect_virtual_memory<br/>调用前借用 region 首页事实 → 原 Windows 改权 API"] --> PRESULT{"实际成功？"}
-    PRESULT -->|否| RETURN
-    PRESULT -->|是| PCOMMIT["memory_commit_protection<br/>本次普通调用完成撤 X、元数据与范围失效发布"]
-    PCOMMIT --> FINISH["本帧直接处理旧保护输出<br/>修正我方影子旧保护；记录干预"]
-    FINISH --> RETURN
-    QUERY["hook_kernel32_virtual_query / hook_kernel32_virtual_query_ex / hook_ntdll_nt_query_virtual_memory<br/>原 Windows 基本查询成功"] --> QCOMMIT["query_view<br/>修正可见 Protect / AllocationProtect 并截断 RegionSize"]
-    QCOMMIT --> RETURN
-    MAP["hook_kernel32_map_view_of_file / _ex / _ex_numa<br/>hook_kernelbase_map_view_of_file3 / _3_from_app / _from_app / _numa2<br/>hook_ntdll_nt_map_view_of_section / _ex<br/>原 Windows 映射成功"] --> MCOMMIT["当前 handler 直接消费实际映射范围 → memory_mapping_prepare / memory_mapping_publish<br/>按真实保护撤 X、登记范围并发布实际范围失效"]
-    MCOMMIT --> RETURN
-    FREE["hook_kernel32_virtual_free / hook_kernel32_virtual_free_ex / hook_ntdll_nt_free_virtual_memory<br/>或 hook_kernel32_unmap_view_of_file / hook_kernelbase_unmap_view_of_file2 / hook_kernelbase_unmap_view_of_file_ex<br/>hook_ntdll_nt_unmap_view_of_section / hook_ntdll_nt_unmap_view_of_section_ex<br/>原 Windows 释放或解除映射成功"] --> REMOVE["memory_release：撤销归属、移除 region 并发布范围失效<br/>解除映射：region_remove 后发布范围失效<br/>decommit：仅发布实际范围失效 → 返回"]
-    REMOVE --> RETURN
-    FLUSH["hook_kernel32_flush_instruction_cache / hook_ntdll_nt_flush_instruction_cache<br/>本进程原调用成功"] --> CACHE["runtime_cache_flush<br/>本帧直接发布事件 → 原调用方"]
 ```
 
 ```mermaid
 flowchart TD
-    WRITE["GUEST：hook_kernel32_write_process_memory<br/>或 hook_ntdll_nt_write_virtual_memory"] --> ORIGINAL["原 Windows 写入 API<br/>取得真实返回结果"]
-    ORIGINAL --> SELF{"是否本进程？"}
-    SELF -->|是| INVALIDATE["runtime_cache_invalidate<br/>当前帧发布请求范围"]
-    SELF -->|否且请求 size 大于 0x100| ARCHIVE["memory_archive_write<br/>普通类型化实参"]
-    SELF -->|否且不归档| RETURN["原结果返回调用方"]
-    ARCHIVE --> LOCAL["本次 GUEST handler 在 memory_archive_write 内完成归档<br/>内部数据访问保持当前执行环境"]
-    LOCAL --> IO["查询目标映像名 → 创建 dumps 文件<br/>按请求 size 读取源 buffer → WriteFile<br/>关闭文件、记录路径、释放临时资源"]
-    IO --> BACK["在当前 GUEST 帧返回 handler<br/>结束归档参数借用"]
-    BACK --> RETURN
+    WRITE[GUEST WriteProcessMemory / NtWriteVirtualMemory] --> ORIGINAL[原 Windows 写入 API]
+    ORIGINAL -->|异常| BEFORE[Windows 原帧分派与展开；不开始归档]
+    ORIGINAL -->|正常返回，成功或失败| SELF{本进程？}
+    SELF -->|是| INVALIDATE[runtime_cache_invalidate：请求范围]
+    SELF -->|否，size 大于 0x100| ARCHIVE[memory_archive_write]
+    SELF -->|否，size 不大于 0x100| RETURN[原 BOOL / NTSTATUS 返回]
+    ARCHIVE --> NAME[查询目标映像名，取得路径与缓冲]
+    NAME --> FILE[创建 dumps 文件，取得文件句柄]
+    FILE --> WRITEFILE[按请求 size 从源 buffer 写入文件]
+    WRITEFILE --> CLEAN[关闭句柄、记录路径；finally 释放 chunk / path / name_buffer]
+    WRITEFILE -->|普通源读取异常| EXCLEAN[finally 关闭仍持有的文件句柄，释放 chunk / path / name_buffer]
+    EXCLEAN --> UNWIND[继续 Windows 原展开，保留已产生的部分文件]
+    CLEAN --> RETURN
     INVALIDATE --> RETURN
-    IO -->|归档实际失败| FATAL["common_failure_fatal<br/>写诊断日志并终止"]
+    NAME -->|系统调用失败| FATAL[common 诊断日志并终止]
+    FILE -->|系统调用失败| FATAL
+    WRITEFILE -->|系统调用失败| FATAL
+    CLEAN -->|关闭句柄失败| FATAL
+    EXCLEAN -->|关闭句柄失败| FATAL
+    FATAL --> RECLAIM[Windows 终止进程并回收剩余系统资源]
 ```
 
 归档消费请求源缓冲、请求长度与原调用成功标记；不以实际写入字节数截断归档，也不以归档完成改变原 API 结果。准确产物与失败边界见[跨进程写入归档](#跨进程写入归档)。region、脚本 reservation 与缓存事件的所有权见 [memory 函数控制流交接图](../memory/memory.md#函数控制流交接图)。
 
 ## 内存 API 处理
 
-本次 HOOK 使用真实形参与局部值保存所需的原请求、原 X 和返回值；下文按操作定义完整的提交时序。分配、Protect、释放和映射的同原型 handler 在原 Windows 调用返回后消费本次结果。Windows 结果槽按实际外部 ABI 的宽度用本处原生指针和 memcpy 读取，再扩展为统一内部地址及长度；页面对齐使用系统页大小计算。当前进程身份通过本次调用 ABI 的私有 `NtCompareObjects` 判断。只读查询先形成同一 `MEMORY_BASIC_INFORMATION64` 内部视图，修正影子 X 后在实际输出边界转换为调用方布局。
+Windows 结果槽按实际外部 ABI 的宽度用本处原生指针和 memcpy 读取，再扩展为统一内部地址及长度；页面对齐使用系统页大小计算。当前进程身份通过本次调用 ABI 的私有 `NtCompareObjects` 判断。只读查询先形成同一 `MEMORY_BASIC_INFORMATION64` 内部视图，修正影子 X 后在实际输出边界转换为调用方布局。
 
-```mermaid
-flowchart LR
-    INPUT["真实 API 输入及 Windows 输出"] --> USE["在正确位数与 GUEST 帧直接消费"]
-    USE --> WINDOWS["Windows 决定实际操作与错误"]
-    WINDOWS --> RESULT["按真实结果完成干预与元数据发布"]
-```
+
 
 | API 组 | 实际效果的消费方式 |
 |---|---|
@@ -313,7 +311,7 @@ Win32 原调用返回非 NULL，或 Nt 原调用满足 `NT_SUCCESS`（含 `STATU
 
 ### 改权
 
-调用前，HOOK 用 `region_lookup` 读取首页状态。如果首页在 region 内且 `host_x` 为 false，HOOK 会在本次调用栈上保存该块的 `current_x`，用于在成功后修正旧保护输出。原调用前只保留“需要修正旧保护”和原 `current_x` 两个局部标量；输入事实来自唯一 region，局部值在本次原调用正常返回或展开后失效。
+调用前，HOOK 用 `region_lookup` 读取首页状态。如果首页在 region 内且 `host_x` 为 false，HOOK 会在本次调用栈上保存该块的 `current_x`，用于在成功后修正旧保护输出。
 
 原 Windows 调用成功后，`memory_commit_protection` 先对完整实际生效范围调用一次 `region_protect`，更新既有块的当前 X、保留 `allocation_x` 和 `host_x`，再遍历处理各块撤 X 与缺口登记，最后对完整实际生效范围发布一次缓存失效。Win32 入口根据原请求对齐范围；NT 入口读取系统回写的基址和长度。
 
@@ -382,21 +380,18 @@ handler 在 GUEST 的真实调用帧调用原目标，不改参数、返回值�
 
 原调用返回后，归档以相对路径 `dumps` 和 `dumps\文件名` 创建目录及文件，使用各次文件操作时进程的当前工作目录，不保存调用开始时的目录。`CreateDirectoryW` 失败且 `GetLastError() == ERROR_ALREADY_EXISTS` 时沿用已有目录。文件名为 `目标进程映像文件名_0x地址_0x请求大小_True或False.bin`，进程名保留扩展名，地址及大小使用无前导零的小写十六进制，例如 `notepad.exe_0x12340000_0x101_False.bin`。进程名从真实 `NtQueryInformationProcess(ProcessImageFileName)` 的路径末段取得，不使用样本主模块身份替换。
 
-同名文件以 `CREATE_ALWAYS` 覆盖；归档函数拥有本次文件句柄、路径和必要的读取缓冲，写完后关闭、释放，不建立进程名称缓存、文件索引或长期状态。
+同名文件以 `CREATE_ALWAYS` 覆盖。
 
 ```c
-/* 文件私有声明位于 memory_hook.c。原 API 已返回后，在当前 GUEST handler 帧调用；
- * 调用时不持项目锁，也不在 VEH 回调中执行。
- * 原参数、success 只借用至返回；process 保留完整句柄值，address/buffer/size 不按 HOST 位数收窄。
- * 本次真实 GUEST 归档帧取得并释放文件及缓冲，不转交 HOST，不保存跨端参数。
- * 查询与文件 IO 的实际系统调用失败沿 common 致命路径；普通源读取异常沿 Windows 原帧处理。 */
+/* memory_hook.c 文件私有。process 保留完整句柄值，address/buffer/size 保留完整数值宽度。
+ * 原 API 已正常返回；success 只决定产物命名，失败调用也按请求范围归档。 */
 static void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buffer,
     uint64_t size, bool success);
 ```
 
-归档接收真实原型的 process/address/buffer/size/success 实参，沿当前 GUEST 调用帧查询名称、创建并写入文件、关闭句柄和释放缓冲；没有跨端参数结构或 owner 入口，源缓冲与句柄由样本保持本次有效期，文件和必要缓冲由归档取得方在本帧释放。目标名称使用当前查询 ABI 的系统 `UNICODE_STRING`，不维护跨 ABI 的名称布局副本；原生 x64 后端的查询使用 AMD64 入口和系统输出，不经过通用跨位数调用包。
+目标名称使用当前查询 ABI 的系统 `UNICODE_STRING`，源读取使用本处原生指针与 memcpy。文件和缓冲资源按[归档流程图](#内存函数控制流交接图)取得与释放。
 
-归档辅助操作在当前 GUEST 帧完成，保留原 BOOL / NTSTATUS；外部辅助调用使用实际入口的真实原型与布局，不建立独立位数转换；源数据读取仍使用承载 ABI 的原生指针和 memcpy，不为读取切换位数。归档完成后打印包含实际文件路径的行为行；普通参数与结果日志仍沿原 dispatch 规则消费。进程名查询、目录/文件创建、写入及关闭发生实际系统调用失败时，在发现处向初始化已预开的 `trace/runtime-fault.log` 记录一次原始错误；写入失败还记录该块的源地址、请求大小与实际已写字节数。随后按 [common 致命终止](../../L1-common/trace.md#致命终止)结束；已经产生的部分文件保留，不静默漏档，不把归档失败伪装为原 API 的错误。普通源数据读取使用本处原生指针和 memcpy，原生访存异常交 Windows，不另设复制故障转换与终止分支。不能以未知进程名替代查询失败。Windows 完成进程终止时回收尚未释放的资源。
+进程名查询、目录/文件创建、写入及关闭发生实际系统调用失败时，在发现处向初始化已预开的 `trace/runtime-fault.log` 记录一次原始错误；写入失败还记录该块的源地址、请求大小与实际已写字节数。随后按 [common 致命终止](../../L1-common/trace.md#致命终止)结束；已经产生的部分文件保留，不静默漏档，不把归档失败伪装为原 API 的错误。普通源数据读取使用本处原生指针和 memcpy，原生访存异常交 Windows，不另设复制故障转换与终止分支。不能以未知进程名替代查询失败。Windows 完成进程终止时回收尚未释放的资源。
 
 原调用与查询字段依据：[WriteProcessMemory](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-writeprocessmemory)、[NtQueryInformationProcess 的 ProcessImageFileName](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryinformationprocess)。该归档是已确认的跨进程写入采集策略；其它脱壳、OEP、导入恢复与 dump 仍由仓库外代码承担。
 
@@ -404,20 +399,18 @@ static void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buff
 
 ## 本文件私有声明与局部常量
 
-这些私有函数在本次真实 GUEST 内存 handler 或归档帧中消费系统结果，完成既定 NX、region、输出和日志处理。参数只借用至返回，样本 Windows 对象生命周期不转交后端；实际资源失败、保护恢复和归档失败按本章对应边界处理。
-
 ```c
 /* runtime/handler/memory_hook.c 的文件私有声明。 */
 static bool alloc_commit(DWORD type, DWORD protect, gaddr_t base, uint64_t n); /* 提交实际分配效果；返回是否发生我方 NX 干预供日志使用。 */
-/* 当前调用帧中转换我方执行权限影子，无锁、分配或对象借用。 */
+/* 转换我方执行权限影子。 */
 static DWORD memory_host_protection(DWORD protection);
 static DWORD memory_guest_protection(DWORD protection, bool executable);
 /* 原缓存刷新已经成功；按请求的实际映射类型发布范围或全清事件。
- * 只借用本次地址和长度，不取得映射所有权；内部查询失败沿 common。 */
+ * 内部查询失败沿 common。 */
 static void cache_flush_request(const void *address, SIZE_T size);
 /* 在当前 GUEST handler 帧查询同一 AllocationBase 的完整连续范围，不持项目锁、非 VEH。
  * release / 解除映射在原调用前使用；Win32 零长度 decommit 在原调用成功后使用仍保留的 reservation。
- * base/n 仅借用本次调用栈的输出槽，不取得分配所有权、不建立分配副本；查询失败沿本章内部失败边界。 */
+ * 查询失败沿本章内部失败边界。 */
 static void allocation_range(gaddr_t address, gaddr_t *base, uint64_t *n);
 static void query_view(MEMORY_BASIC_INFORMATION64 * info); /* 统一64位内部查询值修正；外部32位输出仅在实际API交付处转换，不改系统查询结果状态。 */
 ```

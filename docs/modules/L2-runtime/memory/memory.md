@@ -40,29 +40,27 @@ bool memory_track_code(gaddr_t p, uint64_t n);
 typedef struct memory_mapping memory_mapping_t;
 /* 本线程、无项目锁、非 VEH；系统查询/撤 X 实际失败沿 common 致命边界。 */
 memory_mapping_t * memory_mapping_prepare(gaddr_t base, uint64_t size);
-/* 本次构造线程 HOST、无项目锁/非 VEH；借原保护发布 region 并消费整链所有权，之后调用方不再访问 mapping。 */
-void memory_mapping_publish(memory_mapping_t * mapping); /* 消费所有权 */
-/* 本次构造线程 HOST、无项目锁/非 VEH；恢复本次原保护并消费整链，实际恢复失败沿 common，不恢复内容字节。 */
-void memory_mapping_discard(memory_mapping_t * mapping); /* 消费所有权 */
+/* 本次构造线程 HOST、无项目锁、非 VEH；消费 mapping 整链。 */
+void memory_mapping_publish(memory_mapping_t * mapping);
+/* 同 publish 调用约束；消费 mapping 整链，保护恢复失败沿 common。 */
+void memory_mapping_discard(memory_mapping_t * mapping);
 
-/* 本线程、非 VEH、无后端锁。每段完成后更新 region。 */
-/* owner 仅作归属身份，地址/大小/权限按值输入；实际 Windows 分配失败返回 UC_ERR_MAP，成功范围由 owner 关闭时释放。 */
+/* 本线程、非 VEH、无后端锁；实际 Windows 分配失败返回 UC_ERR_MAP。 */
 uc_err memory_script_map(uc_engine * owner, gaddr_t address,
                          uint64_t size, uint32_t perms);
 /* 首选地址分配，供 loader 原始二进制和 Python 鸭子分配方法使用；本线程、非 VEH、无后端锁。
  * *base 为 0 时由 Windows 选址；非零先请求首选范围，不能取得时再请求 Windows 选址。
  * 成功后输出实际基址；size 为请求字节数，不枚举备用地址。
- * 按 perms 提交并完成 NX/region 登记；取得的 allocation 归 owner，memory_script_close 释放。
+ * 按 perms 提交并完成 NX/region 登记。
  * 最终 Windows 分配失败返回 UC_ERR_MAP；撤 X 等内部失败沿既有致命边界。 */
 uc_err memory_script_allocate(uc_engine * owner, gaddr_t * base,
                               uint64_t size, uint32_t perms);
 /* 本线程 HOST、无项目锁、非 VEH；逐段 MEM_DECOMMIT，成功返回 UC_ERR_OK，失败 UC_ERR_ARG，不转移 reservation。 */
 uc_err memory_script_unmap(gaddr_t address, uint64_t size);
-/* Uc 销毁前 HOST 调用，owner 仅作归属键；取得并释放自有记录及 reservation，实际释放失败沿 common。 */
+/* Uc 销毁前 HOST 调用；实际释放失败沿 common。 */
 void memory_script_close(uc_engine * owner);
 /* GUEST 的 MEM_RELEASE 已成功；本线程、调用方不持项目锁，且不在 VEH 回调中执行。
- * base/size 借用系统实际释放范围，在当前 GUEST 帧直接摘除脚本归属记录、
- * 移除 region 并发布缓存失效后返回，不拆出独立的“仅撤销归属”公共入口。
+ * base/size 为系统实际释放范围；归属及失效处理见脚本分配归属图。
  * 不再执行 Windows 释放；实际元数据资源失败沿 common 致命边界处理。 */
 void memory_release(gaddr_t base, uint64_t size);
 /* Windows 改权成功后共用：按完整范围提交 NX／region，并在实际范围发布缓存失效；返回是否撤 X。 */
@@ -71,7 +69,7 @@ bool memory_commit_protection(gaddr_t base, uint64_t size, DWORD protection);
 ```
 
 ```c
-/* 按值映射 UC 权限为 Windows 保护；无锁、分配、阻塞或所有权转移。 */
+/* 将 UC 权限映射为 Windows 保护。 */
 DWORD memory_uc_protection(uint32_t perms);
 ```
 
@@ -81,30 +79,29 @@ DWORD memory_uc_protection(uint32_t perms);
 /* 节点及 next 由 memory 的 `reservation_lock` 叶锁保护；Windows 保留状态不复制到节点，节点摘除后锁外释放。
  * GUEST 地址与范围保留数值宽度，owner 和链使用普通原生指针，按其真实成员确定对齐。 */
 typedef struct script_reservation {
-    gaddr_t base;       /* 实际保留基址；map 写，close/release 消费。 */
+    gaddr_t base;       /* 实际保留基址。 */
     uint64_t size;                  /* 实际保留范围，不复制页提交或保护状态。 */
-    uc_engine * owner;     /* map/allocate记录取得分配的Uc；close按它定位并释放，记录须在Uc销毁前清理。 */
-    struct script_reservation * next; /* memory 在 `reservation_lock` 内维护的链；close/release 摘除，节点由 memory 锁外释放。 */
+    uc_engine * owner;
+    struct script_reservation * next;
 } script_reservation_t;
-/* loader构造帧持有整链：成功publish后释放；失败discard恢复本次原保护再释放。 */
 struct memory_mapping {
-    gaddr_t base; /* prepare 记录本次改权区段首址；publish/discard 消费。 */
-    uint64_t size; /* 真实系统区段长度，记录只属于本次映像构造。 */
+    gaddr_t base;
+    uint64_t size; /* 系统区段长度。 */
     DWORD protection; /* prepare 读取原保护；publish 提取 X，discard 恢复保护。 */
-    memory_mapping_t * next; /* memory 串联构造记录；loader 持链，publish/discard 消费并释放整链。 */
+    memory_mapping_t * next;
 };
 ```
 
 ### 内存元数据内部声明
 
-这些文件私有函数只服务真实 reservation 所有权与构造准备。锁保护的具体字段、借用窗口及锁外系统调用和资源释放按受管范围章节定义，函数分解不增加事务或复制 Windows 页面状态。
+reservation_lock 只保护归属元数据；Windows 调用、堆分配释放及 region 更新均在锁外执行。
 
 ```c
 /* runtime/memory/memory.c 的文件私有声明。 */
 /* 文件私有叶锁：保护脚本 reservation 链的查询、发布与移除。
  * 只保护元数据，系统调用、私有堆分配释放及 region 更新均在锁外；不嵌套其它项目锁。 */
 static SRWLOCK reservation_lock;
-/* HOST/GUEST 普通调用；owner 为借用身份，base/size 为实际结果；锁外分配节点、`reservation_lock` 内发布，由 close/release 回收。 */
+/* base/size 为实际分配结果，owner 为归属键。 */
 static void script_reservation_add(uc_engine * owner, gaddr_t base, uint64_t size);
 /* HOST/GUEST 归属查询；address/end 为本次范围，命中时 next 给出本 owner 已保留段的推进边界，输出不延长记录寿命。 */
 static bool script_reservation_segment(uc_engine * owner, gaddr_t address,
@@ -123,31 +120,38 @@ enum { BASE_MASK = 0xFF };
 
 ### 脚本分配归属
 
-Windows 不持有“该保留范围由哪个 Uc 取得”的归属；Uc 关闭必须只释放自身取得的范围，因此 memory 模块唯一保存这项归属记录。记录包含实际 `base`、`size`、所属 `uc_engine *owner` 及链表链接，只回答资源归属。owner 直接借用取得该 reservation 的 Uc 身份，map、原始二进制分配及 close 使用同一指针，不经过额外实例对象、不增加 Uc 引用或复制 CPU 状态。Windows 仍持有提交、保护和内容，region 持有样本登记；后端不另存有效页 bitmap 或实例侧副本。`reservation_lock` 仅保护记录的查询、发布与移除，系统调用、私有堆分配释放及 region 更新均在锁外执行。
+Windows 不记录 reservation 所属的 Uc，memory 因此保存实际 base、size 和 owner；页面提交、保护及内容仍以 Windows 为准。reservation 按系统 allocation granularity 保留，只提交请求页；同一 owner 可提交其中邻页。地址冲突由真实分配结果决定，跨 reservation 请求逐段消费实际结果，已经完成的提交段保留。
 
 ```mermaid
-stateDiagram-v2
-    [*] --> 保留: Uc.mem_map 取得真实 reservation，登记 uc_engine *owner
-    保留 --> 已提交: 提交请求页，撤 X 并登记 region
-    已提交 --> 保留: mem_unmap 撤提交并移除目标 region
-    保留 --> 已提交: 同一 Uc 同址或邻页重新提交
-    保留 --> [*]: Uc 关闭，按实际 base 整块释放
-    已提交 --> [*]: Uc 关闭或样本真实 MEM_RELEASE 成功
+flowchart TD
+    MAP["memory_script_map：指定地址<br/>memory_script_allocate：首选地址，失败后交 Windows 选址"] --> WIN["Windows 保留 / 提交请求页"]
+    WIN -->|新 reservation 成功| ADD["锁外分配 script_reservation_t<br/>reservation_lock 内记录 base / size / owner"]
+    WIN -->|同 owner 现有 reservation| COMMIT["提交请求页"]
+    ADD --> COMMIT
+    COMMIT --> NX["处理 NX、登记 region<br/>完成点发布范围失效"]
+    COMMIT -->|提交失败| FAIL["释放本次新取得的 reservation<br/>返回 UC_ERR_MAP，保留先前已完成段"]
+    NX --> LIVE["memory 持有归属记录<br/>owner 借用 Uc 身份，须在 Uc 销毁前清理"]
+    LIVE -->|mem_unmap| DECOMMIT["MEM_DECOMMIT、移除目标 region<br/>发布范围失效，保留 reservation 与归属"]
+    DECOMMIT -->|同 owner 重新提交| COMMIT
+    LIVE -->|Uc 关闭| CLOSE["memory_script_close<br/>锁内摘除 owner 记录<br/>锁外释放剩余 reservation 与节点"]
+    LIVE -->|样本 MEM_RELEASE 已成功| RELEASE["memory_release<br/>摘除归属、移除 region、发布失效<br/>锁外释放节点，后续 close 不再释放该范围"]
+    LIVE -->|样本 MEM_DECOMMIT| KEEP["保留 reservation 归属和 region<br/>完成点发布范围失效"]
 ```
 
-memory_script_allocate 为 loader 原始二进制及 Python mem_map_ptr/mmio_map 鸭子方法提供同一套 reservation、NX 与 region 归属，不另建分配列表。base 为 0 时由 Windows 选址；非零先请求首选范围，不能取得时再请求 Windows 选址，不枚举备用地址。成功后按实际基址记录 owner 并将带 X 的页发布为 guest；两次系统请求均不能取得范围时返回 UC_ERR_MAP。loader 写入文件字节后仍由该唯一记录持有资源；构造中的后续 IO 失败或实例关闭均调用 memory_script_close 释放。`uc_mem_map` 的地址和权限契约见[接管内存接口](uc_memory.md#接管内存接口)。
-
-脚本两种分配入口均按系统 allocation granularity 保留范围，只提交本次请求页；归属记录覆盖实际 reservation，后续同一 Uc 可提交其中邻页，不再创建重叠 reservation。
-
-同一保留范围只属于一个实例，后端不建立跨 owner 的子分配协议；地址冲突由真实 Windows 分配结果处理。`mem_unmap` 后，该保留范围尚未释放，外部分配不能占用，同一 owner 可以重新提交。跨保留范围的脚本请求逐段完成，逐段消费实际结果，不增加事务或回滚。新取得且提交失败的 reservation 在失败出口释放；已经完成的提交段保留。
-
-样本真实调用 `VirtualFree`／`VirtualFreeEx`／`NtFreeVirtualMemory` 并成功完成 `MEM_RELEASE` 时，后端同时撤销对应的脚本归属和 region，之后 owner 关闭不会重复释放。同类 `MEM_DECOMMIT` 不改变 reservation 归属。
-
-实例关闭时，memory 直接释放记录中属于该实例的剩余保留范围，不以事前查询或静默跳过代替资源清理；实际释放失败沿后端内部失败边界处理。依据：[VirtualAlloc 的保留粒度与页提交](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc)、[VirtualFree 的撤提交与整块释放](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualfree)。
+分配结果是后续访问和解除映射的地址来源，loader 的 raw 文件 IO 失败同样由 `memory_script_close` 清理。`uc_mem_map` 的指定地址契约见[接管内存接口](uc_memory.md#接管内存接口)。释放实际失败沿后端内部失败边界处理。系统依据：[VirtualAlloc](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc)、[VirtualFree](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualfree)。
 
 ### 映像构造准备
 
-loader 构造映像使用以下一次性准备接口；不用于普通 API 的事务或回滚。memory 拥有记录布局，loader 仅在本次构造持有其所有权。准备按 Windows 实际区段记录范围及原保护、撤 X，但不修改 region。publish 从原保护取得 X，发布全部记录并消费存储；discard 先恢复本次撤 X 前的保护（恢复 X 带 NO_UPDATE 保留 CFG），再释放记录，不恢复字节。loader 在释放依赖后 discard，最后 FreeLibrary 自己取得的映像引用；外部引用的生命周期继续由 Windows 决定。
+准备记录服务 loader 的一次映像构造。实际保护是本次撤 X 前的值；discard 恢复 X 时使用 `PAGE_TARGETS_NO_UPDATE` 保留 CFG，内容字节保持不变。
+
+```mermaid
+flowchart LR
+    PREP["memory_mapping_prepare<br/>锁外按系统区段保存范围与原保护、撤 X<br/>此时不发布 region"] --> HOLD["loader 构造帧持有整链"]
+    HOLD -->|构造成功| PUB["memory_mapping_publish<br/>从原保护取得 X、发布 region<br/>消费并释放整链"]
+    HOLD -->|失败 / 展开| DEPS["loader 先释放已取得依赖"]
+    DEPS --> DISCARD["memory_mapping_discard<br/>恢复本次原保护，消费并释放整链"]
+    DISCARD --> IMAGE["loader 归还自身映像引用<br/>Windows 维护外部引用"]
+```
 
 ## 变更失效发布
 
@@ -167,15 +171,11 @@ loader 构造映像使用以下一次性准备接口；不用于普通 API 的�
 
 ```mermaid
 flowchart TD
-    MAP["memory_script_map / memory_script_allocate"] --> WINDOWS["请求真实Windows分配或提交"]
-    WINDOWS -->|实际成功| RECORD["记录同一Uc的reservation归属"]
-    RECORD --> NX["按请求权限处理NX并发布region"]
-    NX --> RETURN["返回实际分配结果"]
-    PREP["memory_mapping_prepare"] --> HOLD["保存本次实际区段与原保护，撤X但不发布region"]
-    HOLD --> PUBLISH["memory_mapping_publish：发布并消费记录"]
-    HOLD --> DISCARD["memory_mapping_discard：恢复本次原保护并消费记录"]
-    CLOSE["memory_script_close / 实际release完成"] --> REMOVE["按实际归属和范围回收自有资源、移除region<br/>完成点发布 runtime_cache_invalidate"]
-    CHANGE["实际完成的内存变更：Protect / 分配 / 映射 / release / 解除映射 / decommit"] --> INVALIDATE["完成点：runtime_cache_invalidate(系统实际完成范围)<br/>→ 所属 HOST runtime_cache_sync 失效相交 TB 与对应 TLB"]
+    SCRIPT["脚本分配与构造<br/>取得 / 交付 / 释放见上方资源图"] --> CHANGE
+    HANDLER["原 Windows 内存 API 实际完成"] --> CHANGE["memory 的权限 / 归属完成点"]
+    CHANGE --> META["NX 及 region 更新<br/>region 只维护范围元数据"]
+    META --> INVALIDATE["runtime_cache_invalidate<br/>仅发布系统实际完成范围"]
+    INVALIDATE --> SYNC["所属 Uc 的 HOST 执行边界<br/>runtime_cache_sync 失效相交 TB / TLB"]
 ```
 
 Windows 分配通过 `memory_script_*` 与真实 Windows 请求交互；handler 侧的同原型入口及结果消费见[内存函数控制流交接图](../handler/memory_hook.md#内存函数控制流交接图)。

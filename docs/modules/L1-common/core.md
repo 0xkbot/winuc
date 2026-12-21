@@ -6,9 +6,7 @@
 
 core 是 L1 common 的系统底座，向 loader 与 runtime 提供后端私有堆（`common_alloc` / `common_free`）、页面与分配粒度、平台事实（`g_platform_wine`）、HOST 后端模块 TLS 的基础定位，以及用户态 Windows SDK 未完整提供的系统补充声明。HOST/GUEST 的普通系统操作均直接调用实际 ABI 的 Windows API，core 不建立私有 NT 入口表或系统调用存根。
 
-进程期初始化由 [loader 唯一 InitOnce](../L3-loader/init.md#后端生命周期) 编排：先调用 `common_init` 建立私有堆并取得系统粒度，再由 `trace_init` 建立日志目录与诊断文件，最后 `common_platform_init` 发布平台事实；此后才能装载映像和执行 guest。WoW64 使用承载 ABI 的 x86 系统模块。真实计数由需要它的调用点直接调用 QueryPerformanceCounter；PE 导出读取归 [pe](pe.md#导出解析)，日志、诊断与终止归 [trace](trace.md#职责与输出)。
-
-初始化线程处于 HOST、不持项目锁；`common_alloc` / `common_free` 在 `common_init` 完成后使用，且只能在当前 HOST 或 GUEST 的普通调用帧中使用，不在 VEH 中调用；`g_platform_wine` 在 `common_platform_init` 之后只读有效。诊断文件尚未建立时的初始化失败沿[失败边界与错误值](#失败边界与错误值)的初始终止边界处理。
+进程期初始化由 [loader 唯一 InitOnce](../L3-loader/init.md#后端生命周期) 编排，顺序见[函数控制流图](#函数控制流交接图)。真实计数由调用点使用 QueryPerformanceCounter；PE 导出读取归 [pe](pe.md#导出解析)，日志与后端诊断归 [trace](trace.md#职责与输出)。
 
 ## 类型与接口
 
@@ -34,8 +32,6 @@ NTSYSAPI NTSTATUS NTAPI RtlCreateUserStack(SIZE_T commit, SIZE_T reserve,
 NTSYSAPI VOID NTAPI RtlFreeUserStack(PVOID allocation_base);
 ```
 
-OldInitialTeb 是系统布局的旧栈槽，不是后端另一份执行栈。StackBase、StackLimit 和 StackAllocationBase 来自真实系统结果；前两项供所属环境安装初始边界，最后一项由取得方保留用于 RtlFreeUserStack。后续即时边界和增长归 Windows，释放责任不因字段借用而转移。
-
 ### 地址、布局与粒度声明
 
 `gaddr_t` 保留样本地址的数值宽度；普通对象和函数指针使用承载 ABI 的原生宽度。两种位数独立构建，不建立跨位数对象视图。`common_init` 唯一初始化页面与分配粒度。
@@ -50,14 +46,11 @@ extern DWORD g_allocation_granularity;
 ### 初始化接口
 
 ```c
-/* loader 的唯一 InitOnce 回调先调用 common_init，再调用 trace_init 和 common_platform_init。
- * 初始化线程在 HOST 中调用，不持项目锁；私有堆取得可同步进入 Windows。
- * 只建立本模块资源，不执行样本，不编排执行核心或 handler。
- * 取得系统页面与分配粒度，不返回或保存模块基址，不解析高地址 ntdll。
- * 资源由 common 持有；诊断文件尚未建立时的实际初始化失败直接按原终止边界处理。 */
+/* 初始化线程 HOST、无项目锁；私有堆取得可同步阻塞。
+ * 诊断通道建立前的失败见初始化失败。 */
 void common_init(void);
 /* 同一初始化线程在 trace_init 后调用；不持项目锁、不执行 guest。
- * 唯一写平台事实并执行 DEP 策略，不切换 HOST/GUEST，不增加等待状态。
+ * 发布平台事实并执行 DEP 策略。
  * SetProcessDEPPolicy 的返回值按既定策略不作判定。 */
 void common_platform_init(void);
 ```
@@ -75,15 +68,12 @@ extern bool g_platform_wine;
 ```c
 /* 在当前 HOST 或 GUEST 的普通调用帧使用，不能在 VEH 中调用。
  * size 保留所需计数宽度，返回值为承载 ABI 的普通对象指针。
- * 不因私有堆归属切 ABI 或上下文；返回零初始化私有存储，所有权交调用方。
- * 实际分配失败沿 common 的既有致命边界处理，不返回默认指针。 */
+ * 返回零初始化私有存储，实际分配失败沿 common 致命边界处理。 */
 void * common_alloc(uint64_t size);
 /* 调用方不持项目锁，也不位于 VEH 中；p 为取得或已接手的私有堆存储。
- * 在当前环境同步 HeapFree，返回后所有权结束，不建立新的借用或失败状态。 */
+ * 在当前环境同步 HeapFree。 */
 void common_free(void * p);
 ```
-
-HeapAlloc 实际失败以 operation=HeapAlloc、STATUS_NO_MEMORY 记录并终止；普通错误值不逐函数保存恢复，HOST/GUEST 错误值只随环境交接。完整资源及错误值边界见 [资源与错误值](#资源与错误值)。
 
 common 私有堆只承担后端自有存储，包括 thread 的固定样本寻址数组。Windows 自行分配和释放系统 TLS 表及模块块，后端不取得系统 TLS 分配器或回收责任，见 [固定样本表](../L2-runtime/thread.md#静态-tls-寻址视图)。
 
@@ -100,7 +90,7 @@ extern __declspec(thread) void *common_host_tls_slot;
  * 按后端承载 PE 对应的系统 TLS 布局，从真实 TEB 当前原表定位本模块的同一槽，
  * 返回槽内 HOST 后端元数据地址，不读取仿真样本表。
  * 块首为 uint64_t thread_log_file，trace 按该类型读取；完整组合布局归 runtime_int.h。
- * 不取锁、不分配、不阻塞、不切换上下文，借用至配对环境回收，不转移所有权。 */
+ * 无锁、非阻塞；借用至配对环境回收，保持当前上下文。 */
 void * common_thread_tls(void);
 ```
 
@@ -116,11 +106,9 @@ HOST/GUEST 的同步文件输出、基本页查询、改权、分配释放、指
 
 CONTEXT 布局状态、初始化与存储接口由 context 唯一持有，common 不保存副本或转发入口；大小、组与有效 mask 的规则统一见[系统布局与复制](../L2-runtime/context.md#系统布局与复制)。
 
-trace 持有日志目录和诊断文件，线程日志句柄直接存入 runtime 的 HOST 后端 TLS 首字段，由线程登记取得、退出关闭，trace 借用写入（[职责与输出](trace.md#职责与输出)），不另外保存目录或句柄副本。
+日志资源归 [trace](trace.md#状态所有权与期限)。
 
-### 初始化过程
-
-common_init 在当前初始化帧用 GetSystemInfo 取得页面与分配粒度，用 HeapCreate 取得后端私有堆并保存唯一句柄，完成后直接返回。本模块不查找原生 ntdll、不生成系统调用存根，也不编排 context、loader、执行循环或 handler 的初始化；诊断日志尚未建立时的实际初始化失败见[失败边界与错误值](#失败边界与错误值)。
+<a id="初始化过程"></a>
 
 ### Windows/Wine 平台事实
 
@@ -139,8 +127,7 @@ HOST/GUEST 的 VirtualQuery / VirtualProtect 直接作用于本进程，不取�
 ## 实现状态
 
 ```c
-/* common_init 用 HeapCreate 取得唯一私有堆，common_alloc/free 使用该句柄；
- * 分配结果由调用方归还，堆本身由 Windows 在进程结束时回收。 */
+/* core.c 私有堆句柄；调用外部 API 时按 HANDLE 原型解释。 */
 static uint64_t g_private_heap;
 ```
 
@@ -153,7 +140,6 @@ flowchart TD
     TRACEINIT --> PLATFORM["common_platform_init：写入唯一平台事实，执行既定 DEP 策略"]
     ALLOC["普通调用帧：common_alloc / common_free"] --> HEAP["当前 ABI 的 HeapAlloc / HeapFree"]
     HEAP -->|实际完成| DONE["取得或归还调用方的私有堆存储"]
-    HEAP -->|"HeapAlloc 实际失败（operation=HeapAlloc、STATUS_NO_MEMORY）"| DIAG["trace 致命终止：记录后端诊断并终止"]
     ENV["配对环境建立 / 回收（runtime 线程环境）"] --> TLS["common_host_tls_slot / common_thread_tls 定位槽"]
     TLS -->|借用 HOST 后端模块 TLS 块地址| READER["各消费者读取自身字段"]
     COPY["本处原生指针与 memcpy 读取"] -->|实际访存异常| SYSTEM["Windows 原异常分派"]
@@ -196,9 +182,18 @@ HOST/GUEST 使用同位数的两套独立上下文，访问唯一后端元数据
 
 ### 资源与错误值
 
-后端私有堆由 common_init 唯一取得，进程结束时由 Windows 回收；g_private_heap 持有唯一句柄。后端私有堆不与第三方分配器混用。`common_alloc` 从私有堆取得零初始化存储，返回内存由调用方拥有并以 `common_free` 释放；跨接口转移所有权在声明处说明。HOST 执行帧与 GUEST handler 均在当前执行环境中使用同一内部接口与唯一私有堆；实际 HeapAlloc/HeapFree 调用才处理外部 ABI，不因堆的取得方切换位数或执行域。`HeapAlloc` 实际失败以 `operation=HeapAlloc`、`STATUS_NO_MEMORY` 沿[致命终止](trace.md#致命终止)处理，不返回默认指针。
+```mermaid
+flowchart TD
+    INIT[common_init：HeapCreate] --> HEAP[g_private_heap：唯一后端私有堆]
+    HEAP -->|common_alloc：HeapAlloc 零初始化| OWN[取得方持有存储]
+    OWN -->|跨接口明确转移| NEXT[接手方持有存储]
+    OWN --> FREE[common_free：HeapFree]
+    NEXT --> FREE
+    HEAP -->|进程结束| END[Windows 回收堆]
+    HEAP -->|HeapAlloc 实际失败| FAIL[记录 operation=HeapAlloc、STATUS_NO_MEMORY<br/>按 common 致命边界终止]
+```
 
-取得资源的一方负责释放。线程资源与公开实例的寿命归 [runtime](../L2-runtime/thread.md#线程登记与回收)，当前 Uc 的公开执行与停止归 [runtime](../L2-runtime/execute.md#执行边界)。
+后端私有堆不与第三方分配器混用；HOST/GUEST 均在当前环境使用同一堆。
 
 线程后端元数据的定位及字段归 [runtime 线程文档](../L2-runtime/thread.md#后端-tls-定位)，脚本 reservation 的取得与释放归 [memory](../L2-runtime/memory/memory.md#脚本分配归属)。标准未处理回调的登记、原样本处理及 UC_ERR_EXCEPTION 通知归 [异常交接](../L2-runtime/execute.md#真实调用返回与异常)，common 不增加第二套现场或收尾协议。
 
@@ -208,4 +203,4 @@ handler 内的查询、转换、日志和资源收尾属于对应 API 的处理�
 
 ### 初始化失败
 
-诊断日志尚未建立时，common 私有资源的实际初始化失败不尝试写日志，直接调用 TerminateProcess，以 STATUS_UNSUCCESSFUL（0xC0000001）终止。终止不依赖私有 NT 入口的初始化阶段，不增加备用目的地或日志建立协议。样本显式调用系统接口的错误和普通读取异常沿 Windows 原流程，内部 bug 不包装成样本错误或成功。
+诊断通道建立前，common 私有资源实际初始化失败直接以 STATUS_UNSUCCESSFUL（0xC0000001）终止；通道可用时的分流见 [trace 致命终止](trace.md#致命终止)。样本系统调用错误和普通读取异常沿 Windows 原流程。

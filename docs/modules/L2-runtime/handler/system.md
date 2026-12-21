@@ -6,7 +6,7 @@
 
 本模块提供系统信息、内存容量、处理器数量、拓扑、特性及 CPU 集合的通用入口；固定画像范围的结果由[唯一硬件画像](hardware/hardware.md#固定画像直接应答)直接应答，表外查询交 Windows。共享实现在 `src/backend/runtime/handler/system.c`，公共声明位于 `src/backend/runtime/runtime.h`，由本文件实际同原型 handler 直接处理，原目标取自所属普通调用静态定义项的 function->target。
 
-handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、非 VEH；正常返回、异常和真实对象生命周期交 Windows，不建立通用 callback leave/post/abandon 协议。线程、栈、错误值与日志边界见 [API 调用](../api.md#同原型-hook-完成一次调用)。`system_init` 在 guest 执行前的 HOST 调用中取得地址空间事实；系统查询 handler 在 GUEST 读取它与固定画像，按本次 ABI 直接生成输出。
+`system_init` 在 guest 执行前的 HOST 调用中取得地址空间事实；系统查询 handler 在 GUEST 读取它与固定画像，按本次 ABI 直接生成输出。
 
 普通 API 与直接系统调用进入同一个系统查询 handler，所属 ABI 代码地址由所属静态 handler 定义项给出。
 
@@ -17,9 +17,7 @@ handler 在 GUEST 真实调用帧中按实际绑定 ABI 执行，无项目锁、
 ### 同原型 API 入口与登记
 
 ```c
-/* system.c：真实同原型 handler，在 GUEST 中调用，无项目锁、非 VEH。
- * 原函数取自所属普通调用静态定义项 function 指向的导出函数项 target；定义项的 function 由 api 在模块装载匹配时回填、卸载时清除。
- * Windows 负责等待、异常和真实对象生命周期。 */
+/* system.c 文件私有入口。 */
 static VOID WINAPI hook_kernel32_get_system_info(LPSYSTEM_INFO info);
 static VOID WINAPI hook_kernel32_get_native_system_info(LPSYSTEM_INFO info);
 static BOOL WINAPI hook_kernel32_global_memory_status_ex(LPMEMORYSTATUSEX status);
@@ -77,7 +75,7 @@ HANDLER_INSTRUCTION_ENTRY(system_nt_query_system_information_ex_instruction,
 ```c
 /* guest 前由初始化线程在 HOST 调用一次，无项目锁、非 VEH。
  * 读取真实地址空间边界和架构事实，唯一写 system_platform，之后进程期只读。
- * 仅保存查询实际消费的元数据，不取得模块或地址空间所有权；实际系统查询失败沿 common。 */
+ * 仅保存查询实际消费的元数据，实际系统查询失败沿 common。 */
 void system_init(void);
 ```
 
@@ -126,12 +124,9 @@ union {
 
 ### 系统输出的内部声明
 
-这些私有函数借用当前导出函数项、画像和输出参数，生成或补全本次系统结果；输出缓冲由原调用方持有，真实长度、状态和固定覆盖范围沿本模块输出契约。
-
 ```c
 /* runtime/handler/system.c 的文件私有声明。 */
 /* topo_win32 更新调用方的 in/out length，topo_nt 填写 NT returned。
- * 两者均按实际容量交付本章定义的状态，只借用本次缓冲，不持有项目锁，也不等待系统对象。
  * memory_load 根据 total/available 计算百分比，不读取宿主内存状态。 */
 static BOOL topo_win32(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, void *buffer,
                        PDWORD length);
@@ -181,12 +176,8 @@ flowchart TD
 
 ## 4 状态、所有权与期限
 
-`system_platform_t` 由 `system_init` 唯一写入，之后进程期只读，承载 ABI 的查询共用；它只保存查询实际消费的元数据，不取得模块或地址空间所有权。
-
-本 ABI 输出布局的全部记录只表达真实系统输出，按本次外部 ABI 使用 ULONG_PTR / KAFFINITY 及系统对齐，不作为另一套内部状态；局部 `local` 联合体只属于本次 handler 帧，不保留到后续调用。输入输出缓冲由原调用方持有，本次只借用。基础信息的硬件字段由唯一画像生成，地址边界来自初始化时的真实系统结果。调试器固定事实归[进程反调试策略](process.md#反调试)。
-
-本 ABI 的系统查询 handler 只借用本次输入输出，状态、长度及画像覆盖范围沿本模块输出契约；调用时不持有项目锁，也不在 VEH 中执行，不取得额外系统状态。
+`system_platform_t` 由 `system_init` 在 guest 执行前取得真实地址边界，之后进程期只读；硬件字段来自唯一画像。外部输出的 ULONG_PTR / KAFFINITY 与对齐按当前 ABI，调试器固定事实归[进程反调试策略](process.md#反调试)。
 
 ## 5 失败边界
 
-表外信息类与表外查询按原参数调用 Windows 原目标，返回真实结果；实际系统查询失败沿 common。容量不足、返回长度和实际输出异常沿本模块输出契约处理，不增加内部快照或对象；输出缓冲归原调用方，真实长度、状态和固定覆盖范围由本次生成结果决定。调试器固定事实的外部输出布局与 NT 返回码由本模块处理。
+表外信息类与表外查询按原参数调用 Windows 原目标，返回真实结果；实际系统查询失败沿 common。容量不足、返回长度和实际输出异常沿本模块输出契约处理，真实长度、状态和固定覆盖范围由本次生成结果决定。调试器固定事实的外部输出布局与 NT 返回码由本模块处理。

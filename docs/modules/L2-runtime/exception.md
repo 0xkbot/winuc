@@ -100,14 +100,12 @@ static void exception_measure(void);
 
 ```c
 /* 当前执行线程在 HOST 的 Unicorn 故障生产处调用，调用时不持项目锁，也不位于 VEH 中。
- * cpu 仍由引擎拥有。
  * 收集本次 vector/software/pc/next_pc，走原 hook 消费与退出路径；不等待系统分派。 */
 static void win_cpu_exception(CPUState * cpu, int vector, bool software,
                               uint64_t pc, uint64_t next_pc);
 /* 读取本次 softfloat 状态，返回用于异常转换的原因位。 */
 static unsigned win_float_flags(float_status *status);
 /* 以下 x87/SSE helper 在本次指令的 HOST 调用帧中借用 CPU；调用时不持项目锁，也不在 VEH 中。
- * 它们不取得独立资源。
  * begin 开始本操作的异常原因采集；exception 消费操作结果，不能取历史 sticky 位代替。
  * x87 返回本次是否形成待交付异常；SSE 返回 allowed 范围内实际未屏蔽原因。 */
 static void win_x87_begin(CPUX86State *env);
@@ -151,7 +149,7 @@ flowchart TD
 
 ## 仿真指令故障向 Windows 投递
 
-CPU 指令事件先调用原用户 hook。事件得到处理后按原 Unicorn 语义继续；在本后端异常处理范围内，未消费的事件由公开实例与内部线程根投递 Windows。WoW64 的投递仅针对 x86 故障，不以 AMD64 逻辑现场构造 x86 投递。下图表示普通异常的首次机会投递；fast-fail 使用同一交接入口，但以第二次机会输入跳过用户首轮处理。UC 自身产生的访存故障先交给无效内存 hook，未消费时沿同一投递边界处理；真实页保护、guard 与原生 CAS 异常先交 Windows，系统修复后继续，最终未处理时才通知 UC，见[真实地址访存模型](memory/uc_memory.md#真实地址访存模型)。
+本节沿用[函数控制流交接图](#函数控制流交接图)中 UC hook 的消费及异常处理范围。普通故障使用首次机会投递；fast-fail 使用同一交接入口的第二次机会输入。真实页保护、guard 与原生 CAS 异常沿 Windows 当场捕获的记录处理，见[真实地址访存模型](memory/uc_memory.md#真实地址访存模型)。
 
 ```mermaid
 sequenceDiagram
@@ -290,46 +288,37 @@ SIMD 的 `simd_cause` 为本次操作未屏蔽的异常原因，不能从含历�
 /* runtime_exception_init 保存 SetUnhandledExceptionFilter 返回的原应用过滤器地址。
  * 内部扩展为 64 位，调用时按真实回调 ABI 解释；仍可能收到回调时后端必须保持加载。 */
 static gaddr_t previous_unhandled_filter;
-/* 系统未处理异常回调，使用实际回调 ABI；不增加公开 C 导出。
- * WoW64 只消费系统交付的 x86 异常记录与现场，不接收或补造 AMD64 故障现场。
- * info、ExceptionRecord、ContextRecord 均由本次 Windows 调用持有。
- * 本线程 GUEST 执行时，唯一 host_context 保存了仍可恢复的 HOST 续行时，将通知交给同一 Uc；
- * 经 common_thread_tls() 读取同一槽的有效 CPU 组，以 HOST 帧真实 ABI 解释，不增加有效性标记或续行副本。
- * 原过滤器先在实际 Windows 帧中执行；EXCEPTION_CONTINUE_EXECUTION 交系统恢复。
- * 原过滤器返回 EXCEPTION_CONTINUE_SEARCH/EXCEPTION_EXECUTE_HANDLER 时，有分析调用才转 UC 通知；
- * 无消费者时原样交回 Windows，没有原过滤器则返回 EXCEPTION_CONTINUE_SEARCH。
- * 不能仅凭 TLS 中存在 Uc 就使用旧 HOST 帧；故障现场取 info->ContextRecord 的有效组，
- * 不使用回调 helper 的 PC/SP。GUEST 经 common_thread_tls 定位 HOST 后端存储。
- * 将系统记录按值交入现有 win_exit.memory_fault，kind 置 RUNTIME_EXIT_UNHANDLED；
- * CPU 的有效组交既有 context_nx_* 槽，不借用回调 helper 的寄存器。
- * 经 context_transfer 恢复 HOST，execute 公开返回前消费记录与 CPU、打印通知并设置 UC_ERR_EXCEPTION；
- * 不保存系统记录指针，不沿本次回调 C 帧返回，也不代表 Windows 已展开。
- * 保留 GUEST 在途栈和 pending，真实返回或关闭仍按原流程处理；不保证脚本可以恢复执行。
- * 不持项目锁，不主动展开；应用后续替换过滤器或系统实际终止时沿原系统行为，
- * 不抢回登记或增加备用拦截。 */
+/* 系统未处理回调，实际回调 ABI、本线程 GUEST、无项目锁；不主动展开。
+ * WoW64 仅消费系统 x86 输入，原生 x64 消费 AMD64 输入。
+ * info 及其记录/CONTEXT 只在本次 Windows 回调帧借用，取故障现场有效组而非 helper PC/SP。
+ * 通知消费者须有仍存活的真实 HOST 帧，唯一 host_context 的有效 CPU 组表示可恢复续行；
+ * 只有 TLS Uc 存在不足以满足条件，流程及原过滤器结果见下图。
+ * 后端在仍可能收到回调时保持加载；应用替换过滤器或系统终止沿原行为，不抢回登记。 */
 static LONG WINAPI runtime_unhandled_exception(EXCEPTION_POINTERS *info);
 ```
 
 ```mermaid
 flowchart TD
-    INIT["runtime_exception_init<br/>SetUnhandledExceptionFilter 登记一次<br/>借用原过滤器返回值"] --> READY["Windows/Wine 标准未处理入口"]
-    READY --> OLD["有原应用过滤器时先执行<br/>真实受管回调仍使用同一 Uc"]
-    OLD -->|要求继续执行| RESUME["向 Windows 返回继续执行<br/>系统恢复其选定现场"]
-    OLD -->|仍未恢复执行| CONSUMER{"本线程 GUEST 的 host_context<br/>是否保存有效 HOST 续行？"}
-    CONSUMER -->|无| SEARCH["将原过滤器结果交回 Windows<br/>没有原过滤器则继续搜索"]
-    CONSUMER -->|有| INPUT["借用本次 EXCEPTION_RECORD / CONTEXT<br/>复用实际交回现场与 HOST 续行"]
-    INPUT --> SWITCH["context_transfer：GUEST → HOST"]
-    SWITCH --> HOST["HOST 合入 Uc 故障现场<br/>写现有线程日志，设置原 UC 错误 UC_ERR_EXCEPTION"]
-    HOST --> PUBLIC["原 UC 收尾并返回 Python<br/>不丢弃 pending，不表示 GUEST 调用完成"]
+    INIT["HOST：runtime_exception_init<br/>SetUnhandledExceptionFilter 登记后端入口<br/>保存原应用过滤器地址，映像期只借用"] --> READY["故障真实线程 GUEST<br/>Windows/Wine 标准未处理回调"]
+    READY --> OLD{"有原应用过滤器？"}
+    OLD -->|有| APP["沿真实 Windows 帧调用原过滤器<br/>受管回调使用同一 Uc"]
+    APP -->|EXCEPTION_CONTINUE_EXECUTION| RESUME["向 Windows 返回继续执行<br/>系统恢复选定现场"]
+    APP -->|CONTINUE_SEARCH / EXECUTE_HANDLER| CONSUMER
+    OLD -->|无| CONSUMER{"唯一 host_context 保存<br/>仍存活 HOST 帧的有效续行？"}
+    CONSUMER -->|无| SEARCH["将原过滤器结果交回 Windows<br/>无原过滤器则 CONTINUE_SEARCH"]
+    CONSUMER -->|有| INPUT["本次回调帧借用系统记录与故障 CONTEXT<br/>记录按值交 win_exit.memory_fault，kind=UNHANDLED<br/>有效 CPU 组交既有 NX 输入槽"]
+    INPUT --> SWITCH["context_transfer：GUEST → HOST<br/>本回调不沿 C 帧返回，GUEST 在途帧仍保留"]
+    SWITCH --> HOST["HOST：将故障现场合入同一 Uc<br/>execute 消费记录、同步打印线程通知<br/>设置原 UC 错误 UC_ERR_EXCEPTION"]
+    HOST --> PUBLIC["原 UC 收尾并返回 Python<br/>pending 保留，不宣称调用或展开完成"]
 ```
 
-该回调是必要的系统入口接线，不接管 VEH/SEH 搜索、系统展开或其它终止路径。它不等于在 GUEST 栈底加入一层自有 `__except`。WoW64 的后端回调只消费系统 x86 分派链交付的 x86 异常记录和 CONTEXT；不从 x86 现场补造 AMD64 故障现场，也不因样本能执行 AMD64 指令而另外登记 x64 回调。HOST 续行由仍活跃的调用帧捕获到 context 唯一槽，见 [HOST 现场唯一槽](context.md#host-现场的唯一存储)。
+系统搜索、展开及其它终止路径仍归 Windows；此回调仅交付已有错误的通知，不保证可靠恢复。HOST 续行的内容和存储期限见 [context](context.md#host-现场的唯一存储)。
 
 机制依据：[SetUnhandledExceptionFilter](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setunhandledexceptionfilter)（进程范围登记、原地址及故障线程回调）、[Windows 未处理异常与终止](../../windows/termination.md#未处理异常与终止)。
 
 ### 未处理异常通知日志
 
-Windows/Wine 与样本处理器未处理、实际进入[系统未处理回调](#未处理异常通知)后，经同一环境切换返回 HOST，再用现有 `trace_log` 向本线程日志同步写一条通知；不写后端致命故障通道，不新增 Python 接口。
+上图的 HOST 通知写入使用现有 `trace_log` 和本线程日志；后端致命故障通道与此不同。
 
 通知直接输出系统记录的实际字段：ExceptionCode 用 8 位小写十六进制，ExceptionAddress 和全部有效 ExceptionInformation 用 `0x` 十六进制，NumberParameters 用十进制；沿普通日志的真实 tid/QPC 前缀。示例：
 
@@ -337,7 +326,7 @@ Windows/Wine 与样本处理器未处理、实际进入[系统未处理回调](#
 [tid=4812 t=48213383001] 未处理异常：ExceptionCode=0xc0000005，ExceptionAddress=0x401530，NumberParameters=2，ExceptionInformation=[0x0, 0x12340000]
 ```
 
-系统回调提供的记录只在该回调帧仍有效时借用；HOST 导入故障现场及形成通知文本必须在其借用期内完成，不保存原记录指针或为日志增加长期快照。通知不代表原调用已经完成、系统已展开或 pending 已失效；`UC_ERR_EXCEPTION` 让 Python 获知当前失败，不保证可以可靠继续执行。系统回调、环境切换或崩溃现场未能到达写入点时，不承诺存在该行。日志设施按 [common 日志写入](../L1-common/trace.md#写入接口)的可用契约使用。
+系统回调、环境切换或崩溃现场未能到达写入点时，不承诺存在该行。日志设施按 [common 日志写入](../L1-common/trace.md#写入接口)的可用契约使用。
 
 ## 系统分派与未处理通知
 

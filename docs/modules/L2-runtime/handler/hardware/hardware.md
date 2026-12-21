@@ -233,7 +233,7 @@ void hardware_cpu_id(wchar_t id[256]);
 ```c
 /* 此函数由初始化线程在 guest 执行前的 HOST 上下文中调用。
  * 调用时不持有项目锁；函数不等待系统对象，也不分配内存。
- * 只将画像逻辑处理器数写入承载 PEB.NumberOfProcessors，无资源交付。 */
+ * 将画像逻辑处理器数写入承载 PEB.NumberOfProcessors。 */
 /* guest前将承载PEB.NumberOfProcessors设为24；WoW64同时处理真实PEB64字段。
  * 字段位置：PEB32+0x64、PEB64+0xB8。 */
 void hardware_init(void);
@@ -423,8 +423,6 @@ GUEST API、WMI 与 HOST 的共享页格式化都直接调用 `hardware_query_cp
 | 地址空间元数据 | 由 [system 的 `system_platform_t`](../system.md#系统信息与处理器查询) 持有，`system_init` 写入后只读；hardware 只提供固定画像及专项生成 |
 | `hardware_utf8` 返回值 | 私有堆 UTF-8 字符串，由调用方 `common_free` |
 | `hardware_value_t` 与注册表目录 | `value` 存储与生成内容归调用方；目录由 `hardware_registry_find` 返回静态借用，调用方不释放目录或枚举名称，`name` 只在调用中借用 |
-| 设备 IO、拓扑与画像输出 | 输出缓冲、`topo_record_t` 记录、`hardware_device_output` 的局部 `local` 缓冲都只属本次调用，本次写完即返回；函数只借用输入，不取得设备、对象或文本所有权 |
-| 受控查询的临时结果 | 只保留在本次 handler 调用帧；不创建请求表、后台任务或跨返回缓冲引用 |
 
 硬件生成器交付数据、状态和长度，device handler 写入本次结果并同步返回（范围见[直接完成与输出](#直接完成与输出)）；文件对象及输出内存归调用方。注册表子键的真实句柄、打开与关闭沿 Windows，不维护键句柄寿命状态。
 

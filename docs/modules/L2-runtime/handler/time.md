@@ -23,9 +23,7 @@ API 时间输出与仿真 TSC、KUSER_SHARED_DATA 读取使用同一 runtime 时
 ### 同原型 API 入口与登记
 
 ```c
-/* time.c：真实同原型 handler，在 GUEST 中调用，无项目锁、非 VEH。
- * 原函数取自所属普通调用静态定义项 function 指向的导出函数项 target；定义项的 function 由 api 在模块装载匹配时回填、卸载时清除。
- * Windows 负责等待、异常和真实对象生命周期。 */
+/* time.c 文件私有入口。 */
 /* 只缩短既定有限纯延时；原调用正常完成后才补足虚拟经过时间。 */
 static VOID WINAPI hook_kernel32_sleep(DWORD milliseconds);
 /* alertable为TRUE时保持原请求，让APC/WAIT_IO_COMPLETION由Windows处理。 */
@@ -106,7 +104,7 @@ typedef clock_t(__cdecl *crt_clock_t)(void);
 
 ### 时间换算与查询的内部声明
 
-这些私有函数消费 runtime 的时间值并处理本次 API 输出；本次查询和延时的参数只借用至返回。纯延时及日志只处理本章既定策略，其他等待交 Windows；不另存线程时间视图。
+时间值由 runtime 共享视图提供，handler 消费下列缩短门槛。
 
 ### 局部常量的匿名枚举
 
@@ -229,7 +227,7 @@ clock 时间改写
 
 ### 时间的原生 x64 后端入口
 
-原生 x64 后端的 NtDelayExecution、NtQuerySystemTime、NtQueryPerformanceCounter 和 RtlQueryPerformanceCounter 保留真实同原型 AMD64 调用帧，按原原型进入同一个时间 API handler；syscall 的必要参数适配在实际 ABI 调用点完成，原返回及错误按本章定义。handler 在当前 ABI 调用 runtime 的共享时间接口，时间基准及状态由 runtime 持有。原请求、替代 interval 和开始时点均由本次真实 GUEST 调用帧持有，interval 按实际原型读取。真实计数器由本 ABI 的 QueryPerformanceCounter 取得，规则见 [common 真实计数器读取](../../L1-common/core.md#真实计数器读取)。所属 ABI 代码地址记入登记数组；调用时不持有项目锁，也不在 VEH 中执行。正常缩短延时完成后本地补时；查询在实际输出写入后经 `trace_log` 记录改写动作，返回值由真实返回后的统一 API 日志记录。
+原生 x64 后端的 NtDelayExecution、NtQuerySystemTime、NtQueryPerformanceCounter 和 RtlQueryPerformanceCounter 保留真实同原型 AMD64 调用帧，按原原型进入同一个时间 API handler；syscall 的必要参数适配在实际 ABI 调用点完成，原返回及错误按本章定义。handler 在当前 ABI 调用 runtime 的共享时间接口，时间基准及状态由 runtime 持有。interval 按实际原型读取。真实计数器由本 ABI 的 QueryPerformanceCounter 取得，规则见 [common 真实计数器读取](../../L1-common/core.md#真实计数器读取)。所属 ABI 代码地址记入登记数组；调用时不持有项目锁，也不在 VEH 中执行。正常缩短延时完成后本地补时；查询在实际输出写入后经 `trace_log` 记录改写动作，返回值由真实返回后的统一 API 日志记录。
 
 ## 状态、所有权与期限
 

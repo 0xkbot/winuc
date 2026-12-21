@@ -16,9 +16,7 @@ pe 是 L1 common 的单文件能力，从已映射的 PE32 / PE32+ 映像查询�
 
 ```c
 /* 启动或模块登记路径调用，不持项目锁，也不在 VEH 中执行。
- * base/name/out 只借用本次调用；true 才填写直接导出地址。
- * 未找到、零 RVA 或 forwarder 返回 false，不消费 out。
- * 不分配、不调用 loader；实际读取异常沿 Windows 原帧，不变成复制致命失败。 */
+ * 查询期间映像须保持已映射；实际读取异常沿 Windows 原帧。 */
 bool pe_export_lookup(gaddr_t base, const char * name, gaddr_t * out);
 ```
 
@@ -37,14 +35,14 @@ flowchart TD
     RVA -->|直接导出| TRUE["向 out 写入实际导出地址，返回 true"]
 ```
 
-导出解析只读取已映射映像，以完整 gaddr_t 访问 PE32 / PE32+ 的导出名称、序号和地址表，不调用 GetProcAddress 或其它 loader 入口。零 RVA 没有入口，RVA 落在导出目录中的项是 forwarder，两者均按接口返回 false。依据见 [PE 导出地址表](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#export-address-table)。API 索引调用方决定如何登记查询到的直接入口。
+目录与导出地址表的解释依据见 [PE 导出地址表](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#export-address-table)；API 索引调用方消费直接入口查询结果。
 
 PE32 / PE32+ 的目录字段按实际映像格式解释，模块基址用 gaddr_t 保留数值，普通输出和名称指针使用本处原生宽度。实际字节读取使用本处原生指针和 memcpy，导出名称比较同样使用本处原生指针和 strcmp。WoW64 的 x86 调用方直接读取本 ABI 的映像，原生 x64 后端以自己的64位指针读取 AMD64 映像；不为 WoW64 增加高地址 ntdll 解析入口。映像格式与调用原型分别决定字段布局和传参方式，见 [core 访存与参数](core.md#访存与参数)。
 
 ## 状态、所有权与期限
 
-pe 不持有任何自有状态。base、name 与 out 只在本次调用内借用；返回 true 时写入调用方 out 的直接导出地址，所有权归调用方。解析不取得堆、模块引用或读取句柄，也没有后续关闭流程。模块内容由 Windows 持有，调用方按调用时机保证本次查询期间映像仍处于已映射状态。
+调用方按模块登记时机保证查询期间映像保持已映射；模块内容由 Windows 维护。
 
 ## 失败边界
 
-未找到、零 RVA 或 forwarder 按接口返回 false，且不消费 out；调用方据此决定是否登记。普通读取异常沿 Windows 原调用帧处理，不变成复制致命失败，也不调用 loader 入口。解析不取得堆、模块或读取句柄，不按页面状态预检可读性。
+查询结果分支见[导出解析](#导出解析)。普通读取异常沿 Windows 原调用帧处理，不按页面状态预检可读性或转换为后端复制故障。

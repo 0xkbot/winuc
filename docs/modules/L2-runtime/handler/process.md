@@ -34,8 +34,6 @@ WinUc 仍将原 NT 请求交给修补后的 Wine，不在 handler 中裁剪请�
 /* src/backend/runtime/handler/process.c：实际同原型API入口，调用方为runtime分发，当前真实线程的GUEST帧。
  * 调用时无项目锁、非VEH；形参、系统输出及回调按实际外部ABI处理。
  * 普通入口从所属静态定义的 function 取得导出函数项，再取其 target；定义项的 function 在模块装载匹配时回填、卸载时清除。
- * 同址别名各登记名称并引用同一 handler，不注入函数项、不取定义项地址，不猜改后 PC 或保存 active 槽。
- * 原调用、全部干预、结果日志和自有资源收尾由同一handler完成；Windows处理正常返回和展开。
  * 模块路径和样本身份来自runtime已发布事实；仅对既定对象范围改写查询。
  * 其它请求沿原Windows入口执行，输出长度、NUL、截断及错误值分别按该API处理。
  */
