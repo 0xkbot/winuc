@@ -33,6 +33,8 @@ Python 使用契约归 [python.md](python.md)。普通函数与 syscall 共用 [
 
 32 位后端只执行 x86 样本，64 位后端只执行 AMD64 样本，Python 与后端位数一致。各自完整监控本位数 API、系统调用与异常，不支持天堂之门或跨位数执行，见[项目平台](architecture.md#平台范围)。
 
+已确认、尚未实施的扩展见 [WoW64 双 ABI 执行设计草案](wow64-design.md)：两种 ABI 各自使用原生执行对象和 CPU 对象，在实际模式交接时延续同一逻辑 CPU；公开 Uc 身份与 HOST/GUEST 两套线程上下文保持不变。
+
 ### 执行机制阅读路径
 
 位数、API、HOST/GUEST 和数据布局沿不同机制起作用。先从架构中的[执行要素及其消费者](architecture.md#执行要素及其消费者)和[一次 API 往返](architecture.md#wow64-样本-api-调用的实际往返)建立执行关系，再进入所属模块；下面的“返回”和“模式变化”均按真实控制流解释。
