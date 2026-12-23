@@ -1,14 +1,16 @@
 # WoW64 跨模式执行：结构、接口与协作草案
 
-本文用于人工审阅本次 WoW64 扩展，尚未成为已实施契约。本次只修改设计文档；通过审阅后，再将具体变更纳入所属模块契约并实施代码。
+本文描述 PE32 后端的 WoW64 跨模式扩展，供设计审阅。当前实现仍按[平台范围](architecture.md#平台范围)分别执行 x86 和 AMD64。Windows 自身的服务转换和异常分派见[系统机制参考](windows/wow64.md)。
 
-本方案只有 HOST 和 GUEST 两套线程上下文。后端对真实线程现场的保存和恢复只属于两者之间的上下文切换，由 TLS 中唯一的 64 位 `context_thread_env` 管理。同一端内部的普通函数、helper、handler 及 x86↔x64 调用均按实际 ABI 交接，不另建线程上下文。同一 Uc 持有 GUEST 逻辑 CPU；AMD64 在执行中实时进入，不另建 AMD64 初态。涉及 x64 的原生恢复进入 AMD64 `NtContinue`，由目标系统现场中的 CS 决定恢复后执行 x86 还是 AMD64。AMD64 handler 的系统依赖直接连接原生 ntdll，跨 ABI 共享对象保持 PE32 布局及固定的分配释放配对。
+WoW64 保留现有 x86 路径。进程初始化时解析本进程已加载的 **x64 ntdll**，为 WoW64 专用代码绑定系统入口、登记 x64 向量异常处理器（VEH），并把受监控的 NT 导出及服务号关联到 x64 签名和 handler。WoW64 专用 x64 代码独立实现，全部系统函数只取自这次解析的 x64 ntdll。独立 PE32+ 后端保持原构建和功能。
 
-现有架构和模块文档用于定位已有功能、调用链、资源所有者及失败边界。其中“PE32 只执行 x86”“同一 Uc 模式固定”等范围由本次目标扩展。本文定义扩展所需的系统格式、调用边界和协作变化；完整结构及生命周期仍归 context、thread、exception，不建立另一套 HOST/GUEST 模型。
+当前线程切换时，context 按**目标 CS 描述符**选择现场格式和 `NtContinue`。x86 HOST 和 x86 GUEST 使用 x86 入口，AMD64 GUEST 使用 x64 入口。64 位 `CONTEXT` 由后端静态 TLS 的 `wow64` 专属字段持有。每个真实线程仍只有 HOST 和 GUEST 两套上下文，同一 Uc 持有 GUEST 逻辑 CPU。
+
+阅读顺序为[源码与头文件](#111-源码与头文件) → [初始化](#12-初始化与模块协作) → [TLS 与现场](#3-数据归属tls-与共享对象) → [NT 签名](#52-目标签名和签名图布局) → [异常交回](#104-输入保存交回和结果消费) → [按目标 CS 恢复](#105-按目标-cs-选择-ntcontinue)。
 
 ## 1. 目标和执行模型
 
-PE32 Python、Unicorn 和普通后端代码继续以 x86 HOST 执行。同一 Uc 的 GUEST 从 x86 创建，沿当前 CS 描述符及架构状态执行 x86 或 AMD64 指令；停止、继续和公开 context 保存恢复始终消费同一个逻辑 CPU。独立编译的 AMD64 OBJ 承载必要的原生代码，原生 x64 后端继续复用共用实现。
+PE32 Python、Unicorn 和普通后端代码继续以 x86 HOST 执行。同一 Uc 从 x86 创建，沿 GUEST 当前 CS 描述符及架构状态执行 x86 或 AMD64 指令。停止、继续和公开 context 保存恢复始终操作同一个逻辑 CPU。PE32 只承载本扩展所需的 WoW64 专用 AMD64 代码。
 
 | 要素 | 决定的事情 | 权威来源 |
 |---|---|---|
@@ -24,7 +26,7 @@ HOST/GUEST 是线程上下文的唯一划分，x86/AMD64 是各端内部实际�
 
 x86 和 AMD64 延续当前端的 CPU 现场。远转移按处理器指令语义改变 CS、PC 等状态，不自动打包寄存器、转换函数参数或保存另一模式的环境。完整 GPR、XMM/YMM 高寄存器及 x87 状态保留在同一 Uc 中，不增加第二套逻辑 CPU。
 
-WoW64 下保留全部 x86 监控；AMD64 只接入现有 NT 函数的 handler、签名和日志，覆盖普通 NT 函数入口及直接 syscall。不将其他 64 位 DLL 的加载、装卸通知或导出监控纳入本方案，也不据此承诺其装载和执行行为。原生 x64 后端继续保留原有完整能力，不受这一 WoW64 范围限制。没有 handler、没有签名或索引未命中均不阻止原调用沿既有执行路径继续，签名只服务观察和格式化。
+WoW64 保留全部 x86 监控。AMD64 部分只对 x64 ntdll 中原有监控范围内的 NT 函数提供专用 handler、签名和日志，覆盖普通函数入口和直接 syscall。其他 64 位 DLL 的装载、通知和导出监控不在扩展范围内。原生 x64 后端继续保留原有完整能力。没有 handler、没有签名或索引未命中均不阻止执行，签名只服务观察和格式化。
 
 ## 2. 模式变化、函数调用与上下文切换
 
@@ -40,8 +42,10 @@ HOST 中的 x86 Unicorn 仿真 AMD64 指令时，实际 CPU 没有进入 AMD64 G
 
 ```mermaid
 flowchart LR
-    H32["HOST：x86 Python / Unicorn"] -->|具体函数的 ABI 适配| H64["HOST：AMD64 helper"]
-    H64 -->|本次函数返回| H32
+    H32["HOST：x86 Python / Unicorn"] -->|x86 调用方负责 ABI 交接| H64["HOST：AMD64 helper"]
+    H64 -->|返回原 x86 调用点| H32
+    H64 -->|AMD64 调用方负责 ABI 交接| CACHE["HOST：x86 缓存函数"]
+    CACHE -->|返回原 AMD64 调用点| H64
     H32 -.->|仿真指令，更新同一逻辑 CPU| U["同一 Uc：GUEST x86 / AMD64"]
     H32 -->|context：保存 HOST，安装 GUEST| G["GUEST：真实 Windows 调用链"]
     G -->|NX 等既有交回边界：保存 GUEST，恢复 HOST| H32
@@ -50,24 +54,60 @@ flowchart LR
 
 ### 2.2 实际函数调用边界
 
-只有实际调用双方 ABI 不一致时才适配；一致时直接调用。判断跟随真实调用点，不能只看函数名称、HOST/GUEST 归属、目标位数、对象所有者或地址是否超过 4 GB。
+**跨位数函数调用由调用方负责 ABI 交接。** 每个调用点按调用方与目标函数的实际 ABI 决定是否需要交接。同 ABI 直接调用。被调函数始终按自己的原型接收参数、保留寄存器并交付返回值，无需识别调用方位数。
+
+| 调用方向 | 调用方发起交接的源码 | 正常返回 |
+|---|---|---|
+| x86 → x64 | `src/backend/runtime/wow64/wow64_x86.asm` | x86 调用方的交接代码接收 AMD64 返回值，回到原 x86 调用点 |
+| x64 → x86 | `src/backend/runtime/wow64/wow64_x64.asm` | AMD64 调用方的交接代码接收 x86 返回值，回到原 AMD64 调用点 |
+
+调用方负责一次完整交接，包括进入目标模式、按目标 ABI 调用以及正常返回后的收尾。汇编按实际执行位数分别编译。一次交接可以同时包含两个文件中的代码，目标模式下的落点仍属于发起方的这次调用。被调函数按本机 ABI 普通返回，返回过程不发起反方向的新调用。目标不返回或发生异常展开时，沿实际系统控制流继续。
+
+#### 双向 ABI 交接代码
+
+两个方向共用以下编排。汇编在构建时按具体原型展开。调用点确定目标符号、参数类型和位置、返回类型及清栈约定。交接代码只处理这些 ABI 差异，不查询 Uc、API 签名图或 handler，不接收运行期参数包，也不限定统一的参数个数。
+
+```mermaid
+sequenceDiagram
+    participant C as 调用函数
+    participant S as 调用方原模式代码
+    participant T as 调用方目标模式落点
+    participant F as 被调函数
+    C->>S: 按原型交付实参
+    S->>S: 保留调用方续用的寄存器和原栈位置
+    S->>T: 沿本次调用帧进入目标模式
+    T->>F: 按目标 ABI 交付参数并调用
+    opt 目标正常返回
+        F-->>T: 按目标 ABI 交付返回值
+        T-->>S: 按清栈约定结束调用并回到原模式
+        S-->>C: 恢复本帧保留值，按调用方 ABI 返回
+    end
+```
+
+| 调用帧责任 | x86 调用 AMD64 | AMD64 调用 x86 |
+|---|---|---|
+| 发起与落点 | `wow64_x86.asm` 发起，`wow64_x64.asm` 执行 AMD64 落点 | `wow64_x64.asm` 发起，`wow64_x86.asm` 执行 x86 落点 |
+| 参数位置 | 前四个整数或指针参数依次使用 RCX、RDX、R8、R9，后续参数从调用前的 `RSP+0x20` 起按 8 字节槽排列 | 按目标声明确定寄存器和栈位置。普通 x86 C 函数按 `__cdecl` 从右向左传栈参数，64 位整数仍占 8 字节 |
+| 栈与寄存器 | 调用前 RSP 按 16 字节对齐，预留 32 字节 shadow space 及实际栈参数空间。保留 x86 调用方需跨调用保有的值 | x86 调用帧和被解引用的指针须能由 x86 寻址。交接代码保留 AMD64 调用方要求、而 x86 ABI 不保证保留的寄存器内容 |
+| 正常返回 | 释放本次 AMD64 调用空间。64 位整数由 RAX 交给 x86 的 EDX:EAX | 按 x86 调用约定清栈。64 位整数由 EDX:EAX 交给 AMD64 的 RAX |
+
+表中整数返回只适用于相应原型。窄整数按声明宽度消费，`void` 无返回值搬运。栈偏移以实际调用指令执行前为基准，AMD64 被调函数入口多出 8 字节返回地址，因此第 5 参数在入口处位于 `RSP+0x28`。依据见 [Microsoft x64 调用约定](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)、[x86 参数传递](https://learn.microsoft.com/en-us/cpp/cpp/argument-passing-and-naming-conventions)和 [__cdecl](https://learn.microsoft.com/en-us/cpp/cpp/cdecl)。
+
+#### 交接代码的使用边界
 
 | 实际场景 | 处理方式 |
 |---|---|
 | x86 HOST 调用 x86 后端函数或 x86 API | 直接使用原 x86 ABI |
-| x86 HOST 调用 AMD64 helper | 在该调用边界适配参数、调用帧及返回值 |
+| x86 HOST 调用 AMD64 访存函数 | x86 调用方通过 `wow64_x86.asm` 交接 |
+| AMD64 HOST 访存函数调用 x86 缓存函数 | AMD64 调用方通过 `wow64_x64.asm` 交接，见[第 7.2 节](#72-调用链的完成与错误边界) |
 | AMD64 helper 调用 AMD64 系统 API 或其他 AMD64 helper | 直接使用 AMD64 ABI，不绕回 PE32 入口 |
 | AMD64 GUEST 调用 NT handler，handler 调用同 ABI 的原 NT 函数 | 保持原生调用链 |
 | 系统 AMD64 异常分派调用 AMD64 VEH | 按系统交付的原型直接进入 |
 | 原生 syscall 执行 | 消费原系统调用 ABI；只有转入不同 ABI 的 handler 时才适配对应差异 |
 | GUEST 自身 x86/AMD64 远转移 | 执行样本原指令及其已有约定，不自动转换参数 |
-| HOST/GUEST 交接 | context 恢复目标现场与环境；涉及 x64 时使用原生恢复路径，具体函数调用仍按该处实际 ABI 连接 |
+| HOST/GUEST 交接 | context 恢复目标现场与环境；当前线程按目标 CS 选择恢复入口，具体函数调用仍按该处实际 ABI 连接 |
 
-固定汇编入口服务具体原型，只处理这次调用实际不同的参数位置、栈对齐、shadow space、寄存器使用及返回值。普通 ABI 要求的寄存器保留属于真实调用帧，不扩大为线程上下文保存；不增加通用函数调用包、备用栈或自动回切协议。
-
-本端 helper 使用本次真实调用帧完成参数交付和返回。不能因进入 AMD64 就借用系统 WoW64 服务工作栈或 R14 中的私有栈约定，也不能先恢复另一个 HOST64 续行再把结果交给 HOST32。实际调用点的栈地址和原型必须适合被调用 ABI；同源编译的 AMD64 函数直接连接其 AMD64 依赖，不能把 PE32 符号地址当成同 ABI 函数调用。
-
-x86 HOST 的本端 helper 从原低地址 HOST 栈进入 AMD64；这不能反向证明 AMD64 GUEST 可以调用 PE32 依赖。GUEST 的 RSP 可以高于 4 GB，x86 调用者无法在该地址形成实际栈帧。本方案不为这种调用另配 ABI 栈或切回 HOST；该路径的必要依赖必须在其实际可执行 ABI 内闭合，不能仅留下“增加固定适配”的说明。
+交接代码使用本次真实调用帧，保持当前 HOST/GUEST 归属，不借用系统 WoW64 工作栈，不增加备用栈或自动回切协议。AMD64 HOST 访存函数沿原 PE32 低地址栈调用 x86 缓存函数，x86 被调方可以寻址该调用帧。AMD64 GUEST 的 RSP 可以高于 4 GB，该路径的 handler 及系统依赖按 AMD64 ABI 直接连接。
 
 参数声明区分对象地址和地址数值：PE32 对象指针按真实 32 位地址传入 AMD64；`gaddr_t` 地址值保留完整 64 位。句柄按具体 Windows 接口解释，伪句柄保留其约定值；不能把所有 32 位参数统一按无符号地址扩展。返回值也按真实原型交付，例如 NTSTATUS 保留系统状态，不能通过通用窄化规则处理。
 
@@ -87,20 +127,24 @@ ABI 适配只交付具体原型的参数、调用帧和返回值，不隐式调�
 sequenceDiagram
     participant H as x86 HOST 原执行帧
     participant U as 同一 Uc
-    participant C as context / TLS 64 位 context_thread_env
+    participant C as context / 后端 TLS.context 与 TLS.wow64
     participant G as GUEST 原 Windows 调用链
     H->>U: vm_start，按逻辑 CS 仿真
     U-->>H: 原生目标 / syscall / 未消费故障退出
     H->>H: 按实际模式选择监控，保存日志实参
     Note over H,U: 有 handler 只选择其入口；无 handler 保留原 PC 或服务号
-    H->>C: 同一 Uc 直接导出至 GUEST 槽，捕获 HOST 续行至 HOST 槽
+    H->>C: 按 Uc 的目标 CS 导出 GUEST，捕获 x86 HOST 续行
     C->>C: 保存 HOST 环境，安装 GUEST 环境
-    C->>G: 原生 NtContinue；涉及 x64 时使用 AMD64 入口
+    alt 目标为 x86 GUEST
+        C->>G: x86 NtContinue，消费 TLS.context.guest_context
+    else 目标为 AMD64 GUEST
+        C->>G: x64 NtContinue，消费 TLS.wow64.context64
+    end
     G->>G: 真实调用、callback、返回、异常搜索及展开
-    G->>C: 受管入口 NX；系统现场按有效组保存至 GUEST 槽
+    G->>C: 受管入口触发 NX，对应 VEH 按来源格式保存有效组
     C->>C: landing 保存 GUEST 环境，安装 HOST 环境
-    C->>H: 恢复唯一 HOST 槽，到原捕获点续行
-    C->>U: GUEST 槽的本次来源有效组直接合入同一 Uc
+    C->>H: x86 NtContinue，消费 TLS.context.host_context，回到原捕获点
+    H->>U: context_guest_import 将本次来源有效组合入同一 Uc
     H->>H: call_return 观察实际返回
     H->>U: 继续同一逻辑 CPU
 ```
@@ -124,20 +168,18 @@ sequenceDiagram
 
 ### 3.1 既有状态与共享元数据
 
-ABI 适配只消费本次函数调用的实参、调用帧和返回值，不取得或保存 GUEST CPU，不新增线程上下文。静态 TLS 块及其生命周期仍由原 thread/context 所有者管理；PE32 TLS 保留唯一 `context` 引用，指向按 AMD64 布局定义的 `context_thread_env`。其他后端元数据保持各自原 PE32 布局，不能将整个 TLS 块改按 AMD64 布局解释。
-
-HOST/GUEST 切换统一使用该环境对象持有的 HOST 槽、GUEST 槽及两端环境字段，系统大小、对齐和扩展布局由原生 SDK 入口确定。HOST 槽保存实际 HOST 续行；GUEST 槽在 HOST 切出时接收同一 Uc 的安装现场，在 NX 交回时接收实际系统来源，恢复 HOST 后直接合入 Uc。两种用途处于同一次交接的不同边界，不并行保留安装副本和 NX CPU 副本，不再使用通用 CPU 中间结构。
+`runtime_host_tls_t` 是 PE32 后端模块的静态 TLS。原 `context` 字段持有 x86 系统现场和 TEB32 保存值，`wow64` 字段持有 AMD64 系统现场和 TEB64 保存值。两者均随本线程的后端 TLS 定位。系统 WoW64 CPU area、系统 TLS 槽和样本的静态 TLS 表各有原用途，后端不借用它们存放 `CONTEXT`。
 
 | 数据 | 所有者及使用方式 |
 |---|---|
-| GUEST 寄存器、段状态和当前逻辑模式 | 同一 Uc 持有；公开接口、监控及实际现场转换按需读取 |
-| HOST/GUEST 线程上下文与系统槽 | TLS 的 64 位 `context_thread_env` 唯一持有；context 保存、安装和恢复 |
-| 本次 GUEST 安装输入 | 同一 Uc 直接导出到环境对象的 GUEST 系统槽，切换安装消费 |
-| NX 交回输入 | 系统实际来源写入同一 GUEST 槽，来源有效组事实随槽保存，HOST 恢复后直接合入 Uc |
-| 后端 TLS、线程记录、唯一 Uc 引用 | PE32 thread 唯一定义；TLS 以原生 PE32 指针引用唯一的 64 位环境对象，保持原线程资源责任 |
-| x86 模块索引、AMD64 NT 索引及签名 | PE32 HOST 的 API 所有者维护；AMD64 只登记 NT 入口及服务号 |
-| call 记录 | 原 HOST call 唯一栈；只保存日志需要的名称、实参值和返回边界 |
-| region 表及读者计数 | 原 PE32 region 所有者维护，AMD64 读侧借用同一份 |
+| GUEST 寄存器、段状态及当前逻辑模式 | 同一 Uc 持有，公开接口、监控及现场转换按需读写 |
+| x86 HOST 续行 | `context.host_context` 由普通切出与暂停采集共用，恢复到原 HOST 调用帧或被中断指令 |
+| GUEST 的 x86 / AMD64 系统表示 | `context.guest_context` / `wow64.context64` 按本次安装目标或实际交回来源择一使用，另一槽的旧内容无消费者 |
+| NX 有效组及扩展特性 | `context.guest_source_flags` 和 `guest_source_xstate` 只描述本次实际来源，HOST 导入后结束使用 |
+| 后端线程记录、唯一 Uc 引用 | thread 持有身份记录，TLS.record 定位该记录 |
+| x86 模块索引与 AMD64 NT 索引 | PE32 HOST 的 API 模块分别维护，签名图按目标 ABI 生成 |
+| call 记录 | 两种 ABI 的调用共用本线程的 HOST 日志栈 |
+| region 表及读者计数 | PE32 region 所有者维护，AMD64 读侧借用同一份 |
 | 系统 TEB、TLS/FLS 根、WoW64 CPU area 和转换帧 | Windows/Wine 继续管理 |
 
 x64 OBJ 需要访问 PE32 元数据时，使用对象实际字段宽度及偏移。PE32 TLS 模块索引、外层记录指针和 TLS 表项继续按 PE32 布局读取，不能重编译整份结构后按 x64 指针布局解引用。低地址 PE32 对象在 AMD64 中可被寻址，不意味着其指针字段变成 8 字节。
@@ -146,23 +188,30 @@ x64 OBJ 需要访问 PE32 元数据时，使用对象实际字段宽度及偏移
 
 ### 3.2 唯一 HOST 槽与实际续行
 
-本方案的 PE32 WoW64 构建中，TLS 唯一引用的 `context_thread_env` 按 AMD64 布局定义，内部 HOST 和 GUEST 槽固定使用 AMD64 SDK 布局，即使目标 CS 是 x86。布局在原 context 初始化时确定，不随 GUEST 当前模式重建存储或切换格式；x86 系统交回输入仍按其实际来源格式解释。PE32 代码借用低地址的不透明对象和系统存储，AMD64 实现按真实 SDK 字段操作。普通交接与 Suspend/Resume 共用唯一 HOST 槽，不另建 HOST32/HOST64 槽、bridge 或中间 HOST 续行。
+普通 HOST 续行在 x86 调用点捕获。`context.host_context` 使用 PE32 SDK 的 `CONTEXT`，保存目标 CS、返回 PC/SP、ABI 非易失现场及浮点控制。AMD64 GUEST 交回时，恢复的仍是这个 x86 调用点。WoW64 专用函数的正常 ABI 返回不写 HOST 槽。
 
-普通捕获服务真实 HOST 调用帧：保存返回 PC/SP、ABI 非易失现场、浮点控制及恢复后实际系统转换继续消费的原生寄存器。固定 Wine 的 x86 服务入口实际消费 R13、R14；它们在 AMD64 GUEST 中可被样本使用，回 HOST 时必须从 HOST 自己的捕获值恢复，不能从 Uc 或 GUEST 的 NX 输入取得。捕获和恢复继续由原 `context_host_capture` 与 `context_transfer` 承担，ABI 适配入口不顺带建立另一份现场。
+固定 Wine 的 x86 服务转换还实际消费 R13、R14。进入 AMD64 GUEST 前，context 将 HOST 自己的这两个值保存在 `wow64` 字段，回到 x86 系统调用路径前恢复。它们补充 x86 系统格式未表示的续行值，不能取自样本或 NX 输入。
 
 Suspend 的来源是被中断的真实 HOST 指令，系统采集覆盖该指令续行所需现场及调试组，不以普通调用 ABI 的保存范围缩减。Resume 只消费同一 HOST 槽，不把暂停时安装到真实线程的 GUEST 值反向覆盖 Uc。
 
 ```mermaid
 flowchart LR
-    TLS["PE32 后端 TLS.context<br/>唯一引用"] --> ENV["64 位 context_thread_env"]
-    ENV --> HS["HOST 系统槽"]
-    ENV --> GS["GUEST 系统槽"]
-    HC["HOST 实际调用点 / 已暂停 HOST"] -->|捕获或系统采集| HS
-    HS -->|原生恢复入口，目标可为 x86 CS| H["原 HOST 续行"]
-    U["同一 Uc：GUEST 逻辑 CPU"] -->|切换时直接导出| GS
-    GS -->|同一次 context 切换安装| G["GUEST 原生续行"]
-    N["Windows NX 有效现场"] -->|来源借用期内保存| GS
-    GS -->|HOST 恢复后按来源有效组直接导入| U
+    TLS["PE32 后端静态 TLS"] --> C["context"]
+    TLS --> W["wow64"]
+    C --> H["host_context · x86"]
+    HC["HOST 调用点 / 已暂停 HOST"] -->|捕获或系统采集| H
+    H -->|恢复原续行| HOST["x86 HOST"]
+    W --> R["固定 Wine 的 host_r13 / host_r14"]
+    HC -->|进入 AMD64 GUEST 前保存| R
+    R -->|恢复 x86 服务转换所需值| HOST
+    C --> X["guest_context · x86"]
+    W --> A["context64 · AMD64"]
+    U["同一 Uc"] -->|目标 x86| X
+    U -->|目标 AMD64| A
+    N["系统 NX 来源"] -->|x86 VEH 保存| X
+    N -->|AMD64 VEH 保存| A
+    X -->|x86 来源有效组| U
+    A -->|AMD64 来源有效组| U
 ```
 
 ### 3.3 TEB 视图与环境消费
@@ -178,7 +227,7 @@ TEB32/TEB64 是同一真实线程的系统视图，不分别对应 HOST/GUEST。
 
 字段范围沿 context 的栈边界、DeallocationStack、GuaranteedStackBytes、LastError、LastStatus 和 x86 SEH 契约，不复制整个 TEB，也不交接 x64 ExceptionList、系统 TLS/FLS 根或 CPU area。相同字段名不能证明两种视图中的值可以合并；每次交接明确来源字段、目标字段及实际消费者，完整布局归 context。两种视图的环境保存与恢复都属于同一次 `context_transfer`，不因多访问一个视图形成第二次切换。
 
-以下为 WoW64 的完整环境声明，只在 AMD64 context 编译单元定义；`CONTEXT` 使用该编译单元的真实 SDK 类型。段描述符类型继续服务平台事实和同一 Uc 的段缓存，不组织整份寄存器传输值：
+下列声明归 WoW64 的 PE32 编译单元。`CONTEXT` 在此表示 x86 SDK 类型。`context64` 是 PE32 可寻址的借用指针，所指的 AMD64 `CONTEXT` 及其扩展区只由 WoW64 专用 AMD64 代码按 SDK 布局访问。段描述符类型只服务平台事实和同一 Uc 的段缓存。
 
 ```c
 typedef struct runtime_cpu_segment {
@@ -199,12 +248,10 @@ typedef struct context_teb64_values {
     uint32_t guaranteed_stack, last_error, last_status;
 } context_teb64_values_t;
 
-/* WoW64：由 PE32 TLS.context 唯一引用，实际对象按 AMD64 布局定义。
- * HOST/GUEST 各有一份必要环境及一个系统现场槽；不是按模式另建上下文。
- * allocation 持有原生系统要求的完整容量，context 借用其中的 SDK 定位地址。 */
+/* PE32 后端内嵌的环境。两块 x86 存储分别保存 HOST 和 GUEST。
+ * allocation 为分配基址，context 借用 SDK 在该块内定位的地址。 */
 typedef struct context_thread_env {
     context_teb32_values_t host_teb32, guest_teb32;
-    context_teb64_values_t host_teb64, guest_teb64;
     void *host_allocation;
     CONTEXT *host_context;
     void *guest_allocation;
@@ -212,68 +259,84 @@ typedef struct context_thread_env {
     DWORD guest_source_flags;
     uint64_t guest_source_xstate;
 } context_thread_env_t;
-```
 
-PE32 头文件只前置声明环境类型，保持外层后端 TLS 的 PE32 承载布局。以下交付其完整组合声明；`runtime_thread_record_t`、`runtime_tls_view_t` 和 `call_state_t` 分别沿原 thread 与 call 的完整定义使用：
+/* 后端 TLS 的 WoW64 专属字段。context64 在 allocation64 内，
+ * 容量包含 AMD64 SDK 的对齐和扩展区要求。 */
+typedef struct context_wow64 {
+    void *allocation64;
+    void *context64;
+    context_teb64_values_t host_teb64, guest_teb64;
+    uint64_t host_r13, host_r14;
+} context_wow64_t;
 
-```c
-typedef struct context_thread_env context_thread_env_t;
-
-/* PE32 thread 唯一定义；AMD64 定位时读取 PE32 指针字段及其实际偏移。
- * context 是低地址不透明引用，不在 PE32 编译单元重定义其内部布局。 */
+/* PE32 thread 唯一定义。AMD64 按 PE32 字段宽度和实际偏移定位。 */
 typedef struct runtime_host_tls {
     uint64_t thread_log_file;
     runtime_thread_record_t *record;
     runtime_tls_view_t runtime_tls_view;
     gaddr_t runtime_thread_host_stack_allocation;
-    context_thread_env_t *context;
+    context_thread_env_t context;
+    context_wow64_t wow64;
     call_state_t call;
 } runtime_host_tls_t;
 
 extern __declspec(thread) runtime_host_tls_t runtime_host_tls_block;
 ```
 
-环境对象及两个 SDK 槽属于线程 TLS 的自有资源。context 在原线程装载初始化边界准备它们：进程初始化线程在 `context_init` 内取得，后续线程在后端 `DLL_THREAD_ATTACH` 路径取得；公开构造沿本线程已有对象继续。此时只分配存储、初始化系统布局和发布 TLS 引用，不捕获 GUEST 寄存器、不建立 Uc。两槽在该线程首次 NX 前可用，VEH 只在已有槽中保存实际来源，不分配。首次 NX 的身份配对及 Uc 建立仍留在原 VEH 外的接入流程。
-
-存储通过第 5.5 节的共享分配取得，环境和系统槽保持 PE32 可传递的地址；SDK 内部指针仍使用 AMD64 宽度。线程退出时，原 thread 消费者结束后由 context 先归还两槽的 allocation，再释放唯一环境对象并清除 TLS 引用。Uc 关闭不释放这些线程资源。原生 x64 后端仍使用自身完整环境布局，保持相同 HOST/GUEST 职责。
+`runtime_thread_record_t`、`runtime_tls_view_t` 和 `call_state_t` 沿用 thread 与 call 的定义。初始化线程由 `context_init` 调用 `context_env_prepare`，后续线程在后端 `DLL_THREAD_ATTACH` 准备本线程存储。PE32 context 取得和归还各块内存。x86 槽用本位数 SDK 初始化，`wow64_context_prepare` 在 `allocation64` 内定位 AMD64 现场并交付 `context64`。这些存储在第一次受管 NX 前已可用。准备存储不采集现场、不创建 Uc，身份配对及首次执行仍在 VEH 外进行。
 
 ```mermaid
 flowchart LR
-    INIT["context_init / 后端 DLL_THREAD_ATTACH"] -->|取得并初始化存储| ENV["TLS.context 唯一引用<br/>64 位 context_thread_env"]
-    ENV --> HOST["host_allocation / host_context"]
-    ENV --> GUEST["guest_allocation / guest_context"]
-    NX["系统 NX 来源；借用期内"] -->|保存实际有效组| GUEST
-    GUEST -->|恢复 HOST 后直接导入| UC["同一 Uc"]
-    EXIT["原线程退出；消费者结束"] -->|context 归还两槽及环境对象| RELEASE["清除 TLS 引用"]
+    INIT["context_init / DLL_THREAD_ATTACH"] --> PREP["context_env_prepare"]
+    PREP --> X["TLS.context<br/>host_allocation / guest_allocation"]
+    PREP --> W["TLS.wow64.allocation64"]
+    W -->|wow64_context_prepare| A["TLS.wow64.context64"]
+    X -->|借用两个 x86 SDK 地址| USE["context 切换 / 对应 VEH"]
+    A -->|借用 AMD64 SDK 地址| USE
+    USE -->|线程退出，消费者结束| FREE["context 按分配基址归还存储"]
 ```
 
-两组 TEB 值服务两组不同的真实字段，归并在原环境对象中；不按 x86/AMD64 执行模式各存一套 HOST/GUEST。`context_env_open` 在真实线程接入时保存实际来源端的环境，另一端新栈的边界由实际取得栈的原所有者交付。后续在进入和交接时保存当前端、恢复目标端，不为 AMD64 另造一组初态。系统原生工作栈仍归系统，不能把 TEB32 栈值直接扩宽后当作 TEB64 值，也不能因普通 ABI 调用临时改变 SP 就重写这些保存值。首次接入的来源保存及执行顺序见第 10.4 节。
+Uc 关闭不释放线程存储。线程退出时 context 归还三个分配基址，SDK 定位地址随所属存储失效。`context` 和 `wow64` 内嵌在同一 TLS 块中，随该块回收。原生 x64 后端保持自身布局。
+
+`context_env_open` 在真实线程接入时保存来源端环境，另一端新栈的边界由取得栈的所有者交付。两种 TEB 视图按实际字段分别保存和安装。系统原生工作栈归系统，TEB64 的栈值不能由 TEB32 的值扩宽得到。首次接入见第 10.4 节。
 
 真实 `environment_save/install` 以及 `runtime_redirect_read/write` 一起迁移以上字段。仿真改道按实际线性地址落在哪个 TEB 字段选择对象，不按当前 CS 选择整套 TEB；因此 AMD64 代码显式访问 TEB32 时仍读写其 4 字节字段。TLS/FLS 根及未纳入环境隔离的字节沿原系统存储消费。
 
-GUEST 槽中的 NX 来源从保存至 HOST 导入 Uc 期间有效；`guest_source_flags` 保留实际来源体系及有效组，`guest_source_xstate` 保留其有效扩展特性。两字段只表达本次输入，消费结束后不作为持久模式或执行状态使用。AMD64 来源按 SDK 有效组复制；x86 来源在其真实 SDK 边界直接转换到 GUEST 槽，槽内 `ContextFlags` 按 AMD64 SDK 表示填写，原 x86 flags 只作为来源事实保存，不能直接写入该字段。导入时仍只更新来源实际表示的寄存器和浮点字段。FXSAVE/x87 的语义转换继续归 context，不经通用 CPU 值结构往返，也不将 CONTEXT32 强转为 AMD64 CONTEXT。
+NX 来源从 VEH 保存至 HOST 导入 Uc 期间有效。x86 VEH 写 `context.guest_context`，AMD64 VEH 写 `wow64.context64`，分别保留本次来源的 `ContextFlags` 和 XSTATE 有效特性。HOST 按生产接口交付的体系及有效组读取对应槽。x86 输入未表示的高位保留 Uc 原值。FXSAVE/x87 的语义转换归 context，两种 SDK 对象之间不作指针强转。
 
 ## 4. AMD64 OBJ、SDK 接口和构建
 
-### 4.1 直接复用现有 x64 实现
+### 4.1 WoW64 专用实现与系统入口
 
-以现有 x64 后端的 context、异常、访存和 NT handler 实现为基础，沿原模块修改后独立编译 AMD64 OBJ。原函数继续完成原来的工作，不再增加一组 `context_native_*` 转发函数或统一原生调用层；实际跨 ABI 的入口和共享数据访问仍须给出明确接口。
+WoW64 的 AMD64 异常入口、现场转换、高地址访存、NT handler 及其必要依赖由扩展独立实现。PE32 构建只连接这些专用 AMD64 OBJ，不编入原生 PE32+ 后端的模块或依赖其构建产物。PE32 继续持有 Uc、线程记录、监控索引、签名元数据及 call 记录。保持这些对象的唯一所有者和原有行为，也保持原生 x64 后端的独立性。
 
-共用部分修改 PE32 承载所需的符号连接、共享对象的真实字段访问，以及调用双方 ABI 不一致的具体调用点；接口边界见第 10 节。AMD64 内部调用和系统调用 AMD64 异常处理器时直接使用原 ABI。确有 x86 调用者的操作才增加固定汇编适配，适配不另存线程上下文。
+进程初始化时，`loader_backend_init` 调用 `wow64_ntdll_init` 定位系统已加载的 x64 ntdll，解析所需导出。WoW64 专用代码在 AMD64 模式下使用的所有系统函数都取自这一映像。各模块在初始化期间绑定自己的入口，运行期直接使用绑定结果。x86 路径继续使用本位数系统入口，包含恢复 x86 目标的 32 位 `NtContinue`。
 
-原 x64 实现直接使用 SDK CONTEXT 和异常类型，保留原返回值及实际失败处理边界。PE32 只传递明确的存储地址或定位必要代码符号，不声明 AMD64 系统字段镜像。复用代码不等于可以直接按 x64 布局读取 PE32 TLS、Uc 或线程记录。
+```c
+/* wow64/wow64.h，PE32 HOST 进程初始化调用一次，非 VEH、无项目锁。
+ * 返回时 x64 ntdll 入口及专用 AMD64 代码的展开信息可用。
+ * 实际失败在取得方沿初始化诊断边界终止。 */
+void wow64_ntdll_init(void);
+```
+
+| 消费者 | x64 ntdll 解析结果的用途 |
+|---|---|
+| context 与 exception | 初始化扩展现场、登记 AMD64 VEH、投递异常、恢复 AMD64 目标 |
+| API 与 call | 由 NT 导出取得原函数地址及服务号，关联构建期生成的 x64 目标签名 |
+| memory、线程控制、归档和 trace | 完成实际 VM、线程、文件、计时和终止操作 |
+| 展开 | 在专用 AMD64 代码使用前登记其函数表 |
+
+上述系统支持入口与样本监控范围分开。绑定一个 Rtl 支持函数不会自动将它加入样本 NT 监控索引。
 
 ### 4.2 承载、重定位和展开
 
-现有 x64 模块保留原职责及调用关系，按上述实际差异修改后为 WoW64 编译 AMD64 OBJ；原生 x64 仍沿原构建编译。PE32 普通对象及其所有者继续按原构建 ABI 编译。
+WoW64 专用 AMD64 OBJ 和 PE32 普通对象分别按实际 ABI 编译。跨 ABI 的固定入口只适配实际原型。AMD64 内部调用和系统对 AMD64 VEH 的回调直接使用 AMD64 ABI。
 
 COFF 承载转换处理实际节、符号、重定位及 `.pdata/.xdata` 引用，仅修改 Machine 字段不能完成连接。函数表 RVA 按实际原生代码基址解释，原生展开信息在代码进入前登记；代码和展开信息的使用期覆盖所有实际消费者。不能把所有原生入口都当作无调用帧的 leaf 函数。
 
-构建按实际产出的 COFF 重定位解释 addend 和目标符号，包括 `REL32_n` 的位移差异、RVA 引用及展开记录引用；原生与 PE32 实现使用各自实际符号，保留原模块及文件私有边界。编译器生成的 `memcpy/memset`、`__chkstk`、`__C_specific_handler` 同样是实际 ABI 依赖，必须连接 AMD64 实现或对应原生系统入口，不能落到 PE32 CRT/IAT。展开表只描述实际 AMD64 调用帧，不将跨 ABI 适配解释成系统自动建立的混合调用协议。
+构建按实际 COFF 重定位解释 addend 和目标符号，包括 `REL32_n` 的位移差异、RVA 引用及展开记录引用。编译器引入的内存操作、栈探测及异常处理依赖也必须满足 AMD64 ABI。由 WoW64 专用代码提供本地实现，所需系统函数仅绑定 x64 ntdll 的实际导出。PE32 CRT/IAT 中的同名符号不能供 AMD64 直接调用。
 
-NT 函数及 AMD64 后端必要的系统支持入口从系统已有原生 ntdll 定位，调用实际导出函数，不能连接 PE32 IAT 中同名 x86 地址。必要系统支持接口与样本 DLL 监控分别处理，不建立通用 64 位 DLL 装卸管理、NT 入口表或可传任意目标的调用器。实际入口定位、服务编号解析及函数表登记失败，沿原初始化边界处理。
-
-初始化按消费者取得实际入口：context 使用原生现场、段及线程操作；memory 使用查询、VM 和缓存操作；exception 使用异常投递和 NX 所需入口；common/trace 使用原生资源、输出、计时及终止入口；归档使用原生文件入口。每个入口由实际使用模块持有，不复制 NT 存根，不把它们汇总成可执行任意操作的运行期接口。WoW64 AMD64 不取得或装载 `SetUnhandledExceptionFilter` 所在模块。
+入口定位、展开登记及服务号解析的实际失败由取得方沿初始化失败边界处理。绑定流程不复制 NT 存根，不提供任意目标调用器，也不装载其他 x64 DLL。初始化顺序见[第 12 节](#12-初始化与模块协作)。
 
 ### 4.3 Windows 代码可借鉴的边界
 
@@ -296,11 +359,11 @@ NT 函数及 AMD64 后端必要的系统支持入口从系统已有原生 ntdll 
 
 上述保存区服务系统的 x86 异常转换，不能据此为本项目 ABI 适配增加线程结构或现场缓存。同版本 `+0x1779` 保存的是本次系统服务的 x86 续行，随后调用原生服务并沿 `+0x167F` 的返回流程消费；这些动作属于真实系统调用和 ABI 责任，不使 x86/AMD64 成为两套 WinUc 线程上下文。我方只有 HOST/GUEST 切换使用自己的 TLS 环境系统槽；系统 CPU area 仍归 Windows，不借用它，也不另建一份通用 CPU 传输结构。
 
-固定修补 Wine 的对应代码也按来源模式区分：`BTCpuResetToConsistentState` 对原生 AMD64 来源直接返回，对 x86 来源转换并更新 CPU area；`Wow64PrepareForException` 另按其真实原生工作栈流程处理分派数据。这里以项目实际源码及补丁为依据，不将 Wine 的实现细节当作 Windows 私有布局证明。
+固定 Wine 自带的异常桥也按来源模式区分：`BTCpuResetToConsistentState` 对原生 AMD64 来源直接返回，对 x86 来源转换并更新 CPU area；`Wow64PrepareForException` 另按其真实原生工作栈流程处理分派数据。这里以项目实际源码及补丁为依据，不将 Wine 的实现细节当作 Windows 私有布局证明。
 
 系统工作栈、CPU area、私有寄存器约定及返回帧属于系统流程。WinUc 保持真实调用、callback、异常搜索与展开，不照搬这些私有状态。固定 Wine 从项目补丁及实际构建入口分析，不以其他版本的上游实现替代依据。
 
-### 4.4 历史实现的使用范围与 Wine 恢复适配
+### 4.4 历史实现的使用范围与 WinUc 恢复职责
 
 Git 提交 `0c643ff` 中的 `src/backend_del/` 保留了旧跨模式实现。它混合了模式变化、函数 ABI 和线程上下文交接，不能按旧调用层次迁移。只按当前消费者借鉴局部机制：
 
@@ -310,17 +373,17 @@ Git 提交 `0c643ff` 中的 `src/backend_del/` 保留了旧跨模式实现。它
 | `context_native_x64.asm` | SDK 现场读写、实际调用帧 PC/SP 修正、原生展开声明 | 原 context 捕获及实际 ABI 调用点 |
 | `common_access.c` 与 AMD64 编译选项 | 在实际 AMD64 复制帧中使用局部 SEH，按原接口返回结果 | 公开 UC 内存访问边界 |
 | `pack-native-object.ps1` 与构建规则 | 节、符号、重定位转换及动态函数表登记 | 当前 AMD64 OBJ 构建 |
-| 同源编译的 NT handler 与 region 读侧 | 复用算法，连接同 ABI 入口，访问唯一状态 | 当前 API、handler、memory 所有者 |
+| NT handler 与 region 读侧 | 根据对象实际布局访问同一份状态 | WoW64 专用实现与 PE32 元数据所有者 |
 
 旧的 `runtime_execution_t`、HOST64 bridge、通用参数调用包、借用系统转换工作栈、辅助异常 PC 改写和主动展开不属于上述局部机制；它们的旧消费者不能作为当前方案增加状态或协议的理由。旧 `__ptr64` 对象布局也不替代本稿的 PE32 原生布局及实际偏移访问。
 
-固定 Wine 的 `signal_set_full_context` 当前经 `NtSetContextThread` 写入寄存器及续行 PC/SP，但没有把输入 `SegCs/SegSs` 写入实际 syscall 返回帧。涉及 x64 的 `NtContinue` 要恢复 x86 CS 时，平台适配必须把本次有效 CONTROL 组中的 CS/SS 交付该返回帧。历史 `4a3e760` 的 `patches/wine-amd64-continue-segments.patch` 提供了这一步的具体写法，后在 `5c3fbcb` 随跨模式实现移除。实施时按固定源码恢复对应语义并接入 Wine 获取、构建入口；不把适配放进后端的参数预检、备用恢复器或另一套切换流程。已暂停线程的安装另沿其真实采集、安装和恢复路径解释，不能由当前线程的 `NtContinue` 补丁推定已经完成。
+WinUc 的 context 负责在 HOST/GUEST 交接时恢复目标端的执行模式、PC、SP 和线程环境。[固定 Wine](guide.md#wine-构建与运行) 的 `dlls/ntdll/unix/signal_x86_64.c` 中，`signal_set_full_context` 经 `NtSetContextThread` 安装 AMD64 控制组时，写入 PC、SP 和 EFlags，未将输入的 `SegCs/SegSs` 写入系统调用返回帧。因此不能仅凭传入的 CS 认定已恢复到 x86。交接以实际到达目标续行为准。Wine 保留自身的 WoW64 系统转换和异常桥，构建不为 WinUc 改写其返回帧。
 
 ## 5. AMD64 NT handler、签名与统一日志
 
 ### 5.1 只登记原生 NT 函数
 
-x86 沿用现有完整模块和 API 登记。AMD64 只从系统已有原生 ntdll 取得现有监控范围内的 NT 函数地址及实际服务号，建立对应地址索引和 syscall 索引。普通 NT 调用与直接 syscall 复用同一 NT handler 主体及对应签名；不遍历其他 64 位 DLL，不登记装卸通知或通用模块表。
+x86 沿用现有完整模块和 API 登记。`api_init` 调用 `wow64_api_init`，消费初始化前段已经解析的 x64 ntdll 导出。它为受监控的 NT 函数建立 AMD64 地址索引，由实际服务入口取得编号建立 AMD64 syscall 索引，并关联各入口对应的签名和 WoW64 专用 handler。普通调用和直接 syscall 进入同一 NT 业务主体。扩展不遍历其他 x64 DLL，也不登记其装卸通知。
 
 PE32 HOST 持有 AMD64 NT 元数据。两种 ABI 的普通项和 syscall 项复用原 `api_export_t`、`api_export_define_t`、`api_export_module_t`，各自索引负责区分查询空间。现有 `target/hook` 是 `uintptr_t`，不能表示高地址原生目标；仅将这两类实际代码地址数值改为 `gaddr_t`。名称、签名、定义引用和数组仍使用 PE32 原生指针，不另建 WoW64 同义类型。完整拟议布局为：
 
@@ -358,10 +421,10 @@ typedef struct api_export_module {
 HOST 初始化及查询接口使用 PE32 ABI：
 
 ```c
-/* HOST 初始化，非 VEH、无项目锁；仅初始化已有原生 ntdll 的 NT 监控项。
- * 复用现有 x64 NT 登记逻辑，实际入口读取失败沿原初始化边界处理。
+/* HOST 初始化，非 VEH、无项目锁。消费已解析的 x64 ntdll 导出及
+ * WoW64 的 AMD64 NT 签名。实际入口读取失败沿原初始化边界处理。
  * 索引和定义随后端存活，不登记其他 AMD64 DLL 的装卸。 */
-static void wow64_api_init(void);
+void wow64_api_init(void);
 
 /* HOST、非 VEH；返回上述 NT 元数据的进程期借用。
  * 未命中只表示不在该 NT 监控索引内，不限制原执行。 */
@@ -373,15 +436,26 @@ const api_export_t *wow64_api_match_syscall(uint32_t number);
 static uint32_t wow64_syscall_number(gaddr_t target);
 ```
 
-初始化和原生服务号解析留在 api.c 文件私有范围，由原 `api_init` 调用；跨模块只交付实际执行循环需要的两项查询。这里只定位系统已有原生 ntdll 并绑定所需 NT 入口；元数据的进程期寿命覆盖原函数定位和监控消费者，不登记其他 AMD64 DLL 的通知链。
+`wow64/wow64_api.c` 实现以上接口。`wow64/wow64.h` 向 `api/api.c` 声明 `wow64_api_init`，向执行循环声明两个查询接口。`wow64_syscall_number` 只在 `wow64_api.c` 内使用。查询结果借用进程期元数据，运行时按 GUEST 当前模式选择对应索引，不重新定位模块或解析导出。
 
 ### 5.2 目标签名和签名图布局
 
-x86 保留现有完整签名范围；WoW64 的 AMD64 部分只复用 NT 函数的 SDK/Clang 目标原型、对象布局及 ABI 位置。两种签名图均作为 PE32 HOST 的只读元数据编译；AMD64 NT 图描述 8 字节目标指针和对应字段偏移，其内部节点链接仍为 PE32 指针。
+构建期按[签名生成器](modules/L2-runtime/api.md#签名生成器)的 SDK/Clang 规则，为 WoW64 单独生成 AMD64 NT 签名。x86 仍生成完整签名集。两份图都由 PE32 HOST 作为只读元数据持有，沿用 `api_signature_t` 和[签名图类型](modules/L2-runtime/api.md#签名图与查询)。AMD64 图以目标 ABI 描述 8 字节指针、结构偏移、参数和返回位置，图内节点链接使用 PE32 指针。生成过程无需原生 x64 后端的代码或签名表。
 
-现有 `api_signature_t` 及签名图类型沿 [API](modules/L2-runtime/api.md) 定义使用，不新增同义结构。不能将 x64 OBJ 内按 8 字节指针编译的图当作 PE32 图读取。原生 x64 后端继续按自身承载 ABI 编译 AMD64 目标签名。
+```mermaid
+flowchart LR
+    SDK["构建期 SDK / Clang<br/>AMD64 NT 原型与 ABI 位置"] --> SIG["PE32 持有的 x64 签名图"]
+    DLL["初始化时解析的 x64 ntdll"] --> EX["真实 NT 导出地址"]
+    EX --> NUM["实际服务号"]
+    EX --> REG["wow64_api_init<br/>分别关联普通入口与 syscall 定义"]
+    NUM --> REG
+    SIG --> REG
+    REG --> MATCH["执行时按地址或完整 EAX 查询"]
+    MATCH --> CALL["call_prepare 保存原始实参"]
+    CALL -->|实际返回| RET["call_return 按登记签名打印参数与结果"]
+```
 
-签名只用于读取和格式化实际值，不组织执行参数，不决定能否执行。没有签名时保留既定名称日志，有 handler 时仍执行既定干预；未覆盖 syscall 不新增日志。AMD64 NT handler 沿用现有 x64 版本编译为 AMD64 代码；不将其他 DLL 的 handler 或签名纳入 WoW64 适配。
+ntdll 提供入口和编号，函数原型来自构建期签名图。签名只服务取值和格式化。缺少签名时保留名称日志及已有 handler 干预，未覆盖 syscall 不新增日志。原生 x64 后端继续生成自身完整的签名集。
 
 ### 5.3 直接读取同一 Uc，共用 call 栈
 
@@ -434,11 +508,11 @@ call 持有名称、原始实参值及指针地址，不在入口解引用指针
 
 日志按记录中的目标签名解释返回值，不能仅凭返回点当前模式重解释已有记录。停止、执行返回、callback、展开及未处理异常通知不自动表示调用完成，不清除在途日志。`return_pc` 只服务日志匹配，不控制栈恢复或执行续行。
 
-### 5.4 复用现有 x64 NT handler
+### 5.4 WoW64 专用 AMD64 NT handler
 
-直接采用现有 x64 NT handler，修改它实际依赖的入口绑定和 PE32 共享数据访问。普通 NT 函数和 syscall 继续进入同一业务主体，原 NT 函数调用保持原生 ABI；不另写一套业务 handler 或通用参数调用器。
+WoW64 为监控范围内的 NT 函数独立实现 AMD64 handler。普通 NT 调用和直接 syscall 的实际参数差异由各自入口处理，同一 API 只有一个业务主体。原函数地址取自初始化时用 x64 ntdll 绑定的普通定义。handler 的其他系统依赖也只使用同次解析的 x64 ntdll 入口。
 
-原函数仍从普通定义的函数项取得。AMD64 代码读取 PE32 定义及索引时，按对象实际字段偏移、4 字节指针字段和完整地址字段访问；复用原定位逻辑处理这些差异，不再新增专门读取一个字段的公共函数。
+AMD64 代码读取 PE32 定义及索引时，按对象实际字段偏移、4 字节指针字段和完整地址字段访问。
 
 仅梳理这些 NT handler 实际依赖的线程、Uc、region、缓存、日志和策略状态，沿原所有者访问，不复制状态或扩大成全部 x64 handler 的移植工程。WMI、DXGI 及其他 DLL 的 AMD64 handler 不属于 WoW64 本次范围；原 x86 和原生 x64 后端的能力继续保留。
 
@@ -450,13 +524,13 @@ call 持有名称、原始实参值及指针地址，不在入口解引用指针
 | NT 线程控制 | 按实际原型调用系统，成功后定位同一线程记录和 Uc；Suspend/Resume 消费同一 context HOST 槽及环境 |
 | NT 时间、硬件与反调试 | 读取并按既有规则更新同一策略状态，输出对象按 AMD64 目标 SDK 布局解释 |
 | NT 写入归档 | 保持原 handler 调用帧中的归档和资源收尾，以完整地址读取源内容，文件操作直接进入原生 NT 入口 |
-| 干预日志和后端诊断 | 格式化实现按 AMD64 编译并消费本 ABI 的变参，借用原日志状态，通过原生 NT 入口输出 |
+| 干预日志和后端诊断 | 专用格式化代码消费 AMD64 变参，借用原日志状态，通过已绑定的 x64 ntdll 入口输出 |
 
-必要依赖沿原模块同源编译为 AMD64；全局状态仍由 PE32 所有者唯一定义，并按实际布局访问。AMD64 handler、归档和诊断在本次真实 GUEST 帧内直接调用同 ABI 的原生系统入口，其栈可以位于高地址。原 HOST 的低地址栈不参与这些调用，不增加 `context_call_host`、owner 调用包或另一个 HOST 执行层。元数据同步继续归原模块叶锁；共享存储及原生输出参数按以下实际消费者交付。
+依赖的 AMD64 代码随 WoW64 专用单元构建。全局状态仍由 PE32 所有者唯一定义，并按实际布局访问。AMD64 handler、归档和诊断在本次真实 GUEST 帧内直接调用同 ABI 的原生系统入口，其栈可以位于高地址。原 HOST 的低地址栈不参与这些调用，不增加 `context_call_host`、owner 调用包或另一个 HOST 执行层。元数据同步继续归原模块叶锁；共享存储及原生输出参数按以下实际消费者交付。
 
 ### 5.5 共享存储与原生系统资源
 
-共享对象的布局和所有权不随分配代码的 ABI 改变。原来只由 PE32 服务取得和归还的对象继续使用 `common_alloc/free` 及原私有堆。region 表、缓存事件等需要由两种 ABI 取得或归还的对象，按对象类别将全部取得和释放调用迁移到同一共享资源接口；不在同一类对象中混用私有堆和虚拟内存。这些 PE32 元数据的容量及字段偏移由 PE32 编译单元交付，AMD64 不能用自身的 `sizeof` 重新决定。第 3 节的 64 位环境对象则由 AMD64 定义容量和布局，系统槽的大小由原生 SDK 入口给出；PE32 仅持有其不透明引用。
+共享对象的布局和所有权不随分配代码的 ABI 改变。原来只由 PE32 服务取得和归还的对象继续使用 `common_alloc/free` 及原私有堆。region 表、缓存事件等需要由两种 ABI 取得或归还的对象，按对象类别将全部取得和释放调用迁移到同一共享资源接口；不在同一类对象中混用私有堆和虚拟内存。这些 PE32 元数据的容量及字段偏移由 PE32 编译单元交付，AMD64 不能用自身的 `sizeof` 重新决定。第 3 节的后端 TLS 由 PE32 定义。现场存储由 PE32 context 取得和归还，AMD64 代码只借用其中的 64 位现场，容量由 x64 ntdll 的布局查询给出。
 
 拟议接口归 common，分别按实际调用方 ABI 编译，PE32 与 AMD64 符号由构建规则区分：
 
@@ -501,7 +575,7 @@ AMD64 归档及 trace 的系统依赖按下表连接原生 ntdll，原函数继�
 | 归档路径与目录 | 按原路径语义准备原生 SDK 对象；目录使用 `NtCreateFile` 的 `FILE_OPEN_IF` 和 `FILE_DIRECTORY_FILE`，文件使用 `FILE_OVERWRITE_IF`、`FILE_NON_DIRECTORY_FILE` 及同步文件选项，保持原共享访问语义 |
 | 归档写入与关闭 | 以完整地址读取源内容到本帧归档缓冲；`NtWriteFile` 使用该缓冲及本帧原生 `IO_STATUS_BLOCK`，保持原分段、同步完成及实际写入结果；`NtClose` 在原真实帧及 `finally` 归还句柄 |
 | 归档临时存储 | 本函数通过原生 VM 入口取得和归还，仅由 AMD64 消费的对象可以位于高地址，不写入 PE32 指针字段 |
-| 干预日志与诊断 | 原格式化算法按 AMD64 编译，消费本 ABI 的 `va_list`；读取同一 PE32 TLS 中已有日志句柄，以原生 `NtWriteFile` 输出 |
+| 干预日志与诊断 | WoW64 专用格式化代码，消费本 ABI 的 `va_list`；读取同一 PE32 TLS 中已有日志句柄，以原生 `NtWriteFile` 输出 |
 | 计时、线程标识与致命终止 | 原生 `NtQueryPerformanceCounter`、实际 TEB64 线程标识和 `NtTerminateProcess`，保留原输出及致命边界 |
 
 原生 SDK 输出对象由实际 AMD64 调用帧持有，系统指针不先缩为 PE32 指针。路径转换如由原生 Rtl 入口取得存储，沿该入口配套的原生释放函数归还。归档的 NTSTATUS、写入长度和资源失败由原归档边界处理；trace 保持原日志输出契约，不增加失败处理、重试或备用输出。相同句柄引用真实系统对象，参数扩展仍按实际接口解释伪句柄与普通句柄。
@@ -516,13 +590,13 @@ AMD64 syscall 的首四参数来自 R10、RDX、R8、R9，后续参数从原 RSP
 
 有 handler 时执行原有模拟、重定向或结果改写；无 handler 时保留原服务号和参数交系统。无签名、索引未命中均不能拒绝、跳过或默认成无参调用。普通函数与 syscall 共用 call 记录和实际 GUEST 调用链，不增加固定 gate、专用执行返回队列或按 SP 选择续行的协议。
 
-无 handler 的 syscall 沿既有 x86/x64 共用的实际执行机制继续，本次只接入模式对应的索引、现场与必要 ABI 差异，不另设计执行服务。系统实际返回后仍属于 GUEST；到达既有 NX 等交回边界时，由 context 恢复原 HOST 续行。该恢复属于 HOST/GUEST 上下文切换，与函数 ABI 转换无关。
+无 handler 的 syscall 按实际模式交系统执行。系统实际返回后仍属于 GUEST；到达既有 NX 等交回边界时，由 context 恢复原 HOST 续行。该恢复属于 HOST/GUEST 上下文切换，与函数 ABI 转换无关。
 
 ## 7. 高地址访存与公开 UC 内存
 
 ### 7.1 固定操作入口
 
-以下是 PE32 调用方使用的具体入口，在 ABI 不一致处连接原生实现；AMD64 调用方直接使用相同 ABI 的实现，不绕回 PE32。地址及长度保留完整数值，输出对象由实际调用帧持有。
+以下是 PE32 调用方使用的具体入口，在 ABI 不一致处连接 WoW64 专用 AMD64 实现；AMD64 调用方直接使用相同 ABI 的实现，不绕回 PE32。地址及长度保留完整数值，输出对象由实际调用帧持有。
 
 ```c
 /* HOST 系统区间查询，非 VEH、无项目锁；输出直接使用 SDK 类型。
@@ -569,7 +643,7 @@ void wow64_atomic_cmpxchg(gaddr_t address, unsigned size,
     runtime_atomic_value_t *observed);
 ```
 
-普通 HOST 高地址读取只需要实际寻址能力及必要 ABI 适配。`wow64_mem_access` 是 PE32 公共内存路径连接原 AMD64 完整处理体的固定边界，和 void 复制入口承担不同的实际结果契约，不能互相替代。GUEST 实际访问需要哪个环境及何时交接，由既有 [access](modules/L2-runtime/memory/access.md) 和 [atomic](modules/L2-runtime/memory/atomic.md) 契约决定；沿原 runtime 入口实施，不增加一套 WoW64 的 GUEST 访问转发接口。进入 AMD64 GUEST 后，实际访存和 CAS 直接调用同 ABI 的原生实现，不绕回上述 PE32 入口。
+普通 HOST 高地址读取只需要实际寻址能力及必要 ABI 适配。`wow64_mem_access` 是 PE32 公共内存路径连接 WoW64 专用 AMD64 访存实现的固定边界，和 void 复制入口承担不同的实际结果契约，不能互相替代。GUEST 实际访问需要哪个环境及何时交接，由既有 [access](modules/L2-runtime/memory/access.md) 和 [atomic](modules/L2-runtime/memory/atomic.md) 契约决定；沿原 runtime 入口实施，不增加一套 WoW64 的 GUEST 访问转发接口。进入 AMD64 GUEST 后，实际访存和 CAS 直接调用同 ABI 的原生实现，不绕回上述 PE32 入口。
 
 ### 7.2 调用链的完成与错误边界
 
@@ -590,7 +664,7 @@ UC 判定的仿真故障先交原 hook；实际 GUEST 访问的 guard、NOACCESS
 
 公开高地址读写沿原 `runtime_mem_access` 的完整处理单元接入：实际 AMD64 复制在 AMD64 局部 SEH 中执行，复制结果交回原 UC 返回点；临时改权在本次真实处理帧的 `finally` 中归还。PE32 外层的 SEH 不作为 AMD64 故障的处理边界。区间推进、失败段读输出、可能部分写入的失效及缓存刷新仍沿原契约，不新增通用故障对象、异常重投递或失败后重放。PE32 入口只在实际函数 ABI 边界适配，本次操作始终属于 HOST，不运行 Uc 或 hook，也不因此切换到 GUEST。第 7.1 节的 void 读写入口只用于其注释限定的普通可访问内容。
 
-该 HOST 操作从原 PE32 低地址栈进入 AMD64，必要的缓存协作可按原型在同一 HOST 调用链连接 PE32 实现，不必把 Unicorn 的缓存操作重编译成按 x64 对象布局运行的代码。实际接口保持：
+同一条 HOST 调用链可以包含两个独立的跨位数调用。PE32 访存调用方通过 `wow64_x86.asm` 调用 AMD64 访存函数。该函数需要调用 PE32 缓存接口时，它成为新的调用方，通过 `wow64_x64.asm` 完成反向调用。缓存函数先返回 AMD64 访存调用点，访存函数完成后再返回最初的 x86 调用点。缓存接口保持原型。
 
 ```c
 /* 原 memory/cache 接口；AMD64 HOST 处理体的调用只适配其实际 ABI。
@@ -635,7 +709,7 @@ VEH 不等待写者、不取得叶锁、不分配或复制 region 表。PE32 写
 
 ## 9. Unicorn 动态模式及公开接口
 
-完整 16 项整数/向量寄存器由同一 Uc 持有。[有效组合并规则](modules/L2-runtime/context.md#现场导出导入与-host-续行捕获)继续保留 x86 系统输入未表示的高位状态。上下文切换直接在同一 Uc 与 TLS 中 64 位 `context_thread_env` 的系统槽之间转换，删除通用 CPU 传输结构及整份 get/set 接口。日志及普通状态操作读取同一 Uc，ABI 适配不采集逻辑 CPU。
+完整 16 项整数/向量寄存器由同一 Uc 持有。[有效组合并规则](modules/L2-runtime/context.md#现场导出导入与-host-续行捕获)继续保留 x86 系统输入未表示的高位状态。上下文切换直接在同一 Uc 与 TLS 中按格式选定的 `context.guest_context` 或 `wow64.context64`之间转换，删除通用 CPU 传输结构及整份 get/set 接口。日志及普通状态操作读取同一 Uc，ABI 适配不采集逻辑 CPU。
 
 Unicorn 改动沿实际消费者展开，不能仅扩大某个传输结构或改写初始 `uc->mode`：
 
@@ -649,51 +723,46 @@ Unicorn 改动沿实际消费者展开，不能仅扩大某个传输结构或改
 
 `run` 按本次同一 Uc 当前逻辑模式准备参数；入口地址本身不用于推测函数 ABI，也不自动改变 CS。需要按另一模式启动时，脚本先按公开寄存器/context 契约准备该模式及现场。装载与执行分开，构造不提前调用映像入口、初始 TLS callback 或 DllMain。Python 始终操作同一 Uc，不增加会话、RPC 或另一套执行控制模型。
 
-实际进入和切换处按来源保存续行所需值，再恢复目标已有现场。固定 Wine 的 x86 系统服务会消费 R13/R14；HOST 进入 GUEST 前将自己的所需值保存在唯一 HOST 槽，GUEST 的完整寄存器留在同一 Uc 或本次真实来源输入中。恢复时分别消费所属端的保存值，不能临时从另一端覆盖。这是实际现场的保存和消费时序，不构成额外 AMD64 初态，也不使普通 ABI 调用隐式捕获线程上下文。
+交接期间 HOST 的续行值由[唯一 HOST 槽及其补充字段](#32-唯一-host-槽与实际续行)保存。GUEST 的寄存器来自同一 Uc 或本次真实来源。普通 ABI 调用只承担本次调用的寄存器保留责任。
 
 ## 10. 原生现场、异常与同一次上下文交接
 
-### 10.1 范围与复用点
+### 10.1 x64 异常登记与处理范围
 
-WoW64 的 AMD64 API 监控只覆盖 NT 函数；AMD64 异常复用现有 x64 实现的 NX 交回、仿真故障投递及断点 PC 语义。本次不接入 AMD64 未处理异常过滤器注册及其通知路径。既有 x86 和原生 x64 后端的未处理异常行为保持原契约。
+`context_init` 保留 x86 VEH 登记，并通过初始化时解析的 x64 ntdll 中的 `RtlAddVectoredExceptionHandler` 在 AMD64 异常链登记 WoW64 专用 VEH。两条链分别使用本 ABI 的回调、登记句柄及系统现场。首次受管 NX 前，线程上的两种 GUEST 现场存储均已准备。登记失败由 context 沿原初始化失败边界处理。
 
-系统回调沿 64 位系统调用 handler 所在的真实 GUEST 调用链，按 AMD64 ABI 接入；handler 对原函数的调用、系统到 callback 的调用及实际返回均由原生 ABI 和 Windows/Wine 维护。受管 callback 入口触发既有 NX 后保存实际来源，恢复 HOST 并由同一 Uc 仿真；后续恢复 GUEST 时继续原调用帧。该系统回调接入不依赖新增未处理异常注册。
-
-以现有 `context_veh.c`、`context_x64.asm`、`exception.c` 和 `execute.c` 为基础修改实际差异。已有异常代码的责任保留：
-
-| 原实现 | WoW64 下的实际连接 |
+| 实际来源 | 处理与交付 |
 |---|---|
-| `context_veh` / `context_veh_register` | 在原生异常链登记 AMD64 回调；按有效组写入原 context 的 NX 输入，再改至原 landing |
-| `context_landing` | VEH 外进入既有 context 交接，读取 PE32 指针字段，恢复 x86 HOST；不是普通 ABI 返回入口 |
-| `context_first_landing` | 首次受管线程在来源失效前保存 GUEST 输入及实际环境，沿线程接入流程建立 x86 HOST 执行帧，再导入同一 Uc；Uc 创建仍为 x86 |
-| `runtime_exception_convert` | HOST 从同一 Uc 的实际模式及故障事实形成记录，保留高地址；不为故障分类增加另一份持久现场 |
-| `context_exception_call` / `runtime_exception_raise` | 在实际 AMD64 GUEST 环境构造原异常调用帧，调用原生 NtRaiseException，实际失败沿原诊断边界终止 |
-| 64 位 NT handler 与系统 callback | 以 AMD64 ABI 进入真实调用链，受管 callback 通过原 NX 保存来源并交回同一 Uc |
+| x86 NX | 原 x86 VEH 按归属条件保存 x86 现场，进入 x86 landing |
+| AMD64 NX | WoW64 专用 AMD64 VEH 按同一归属条件保存 AMD64 现场，进入 AMD64 landing |
+| 其他原生异常 | 交所属 Windows/Wine 分派链继续搜索和展开 |
+| Uc 未消费的仿真故障 | HOST 按故障发生时的 GUEST 模式准备记录和故障现场，GUEST 按对应 ABI 投递。AMD64 路径使用已绑定的 x64 ntdll `NtRaiseException` |
+| 系统 callback | 沿实际 GUEST 调用帧进入。受管入口由对应 VEH 交回，恢复 GUEST 后沿原调用帧继续 |
 
-这些原函数继续完成原来的动作；构建只区分 PE32 与 AMD64 符号的连接，不为每个函数再加转发壳。原文件私有函数仍由原文件持有，其地址由同 ABI 的初始化代码登记。
+`runtime_exception_init` 继续负责既有 x86 未处理异常通知。新增的 x64 VEH 服务 NX 交回，不为 WoW64 另行注册 x64 `SetUnhandledExceptionFilter`。原生 PE32+ 后端的异常处理范围保持不变。
 
 ### 10.2 PE32 调用方需要的具体接口
 
 以下是确有 PE32 调用者的固定边界。它们连接具体 AMD64 SDK 操作，不接受通用操作号或任意函数地址；AMD64 调用者直接调用同 ABI 实现。原 `context_init`、`runtime_exception_init` 继续由所属模块组织初始化，不再增加包办入口定位、布局、NX 和异常的 `wow64_init`，也不建立第二个异常初始化总入口。
 
 ```c
-/* 原 context 初始化给出原生安装布局所需的系统大小、组和特性。
- * size 覆盖 HOST 普通捕获、暂停及 GUEST 安装需要的实际组与对齐余量。 */
+/* PE32 context 的 x86 SDK 容量、有效组与扩展特性。 */
 extern uint64_t g_context_size;
 extern DWORD g_context_flags;
 extern uint64_t g_context_xstate;
-/* AMD64 编译单元给出的 offsetof(CONTEXT, ContextFlags)。
- * PE32 执行循环只在 TLS 环境内唯一 HOST 槽的既有消费边界使用。 */
-extern const uint32_t context_system_flags_offset;
 
-/* 原线程装载初始化边界，非 VEH、无项目锁；按本次实际调用 ABI 进入。
- * 进程级系统布局已取得；为本线程取得唯一 64 位环境对象及 HOST/GUEST
- * 系统槽，初始化 SDK 布局，并将不透明低地址写入 PE32 TLS.context。
- * 不采集寄存器、不创建 Uc、不执行样本；线程退出由 context 归还资源。
- * 实际分配及 SDK 初始化失败沿已建立的 common 诊断边界处理。 */
+/* WoW64 专用 AMD64 现场的布局参数，由 context 初始化取得。
+ * 两种容量均以字节计，包含 SDK 要求的对齐余量。 */
+extern uint64_t g_wow64_context_size;
+extern DWORD g_wow64_context_flags;
+extern uint64_t g_wow64_context_xstate;
+
+/* 原线程初始化边界，非 VEH、无项目锁。准备 TLS.context 的 x86 槽和
+ * TLS.wow64 的 AMD64 存储。不采集寄存器、不创建 Uc、不执行样本。
+ * 分配及 SDK 初始化失败沿已有 common 诊断边界处理。 */
 void context_env_prepare(void);
 
-/* HOST、非 VEH、无项目锁；storage 由 context 按 g_context_size 取得。
+/* 线程初始化时调用，storage 容量为 g_wow64_context_size。
  * 调用原生 RtlInitializeExtendedContext2，在本帧用 SDK CONTEXT_EX
  * 定位 legacy CONTEXT，再将其低地址写入 PE32 的 *target。
  * target 与 storage 的起始地址不假定相同；不能向 void ** 写 8 字节。
@@ -701,11 +770,9 @@ void context_env_prepare(void);
 NTSTATUS wow64_context_prepare(void *storage, DWORD flags,
     uint64_t xstate, void **target);
 
-/* 涉及 x64 的当前线程交接，由 context 完成目标环境安装后调用。
- * 使用原生 64 位 NtContinue；target 的有效 CS 可为 x86 或 AMD64。
- * 成功到目标续行、不返回，不以目标 CS 选择 x86 NtContinue。
- * 实际失败原样返回 NTSTATUS，由 context 恢复来源环境并处理。
- * target 为实际有效的 AMD64 SDK 系统表示，存储由调用方持有。 */
+/* 仅当目标 CS 对应 AMD64 时，由 PE32 context 调用。
+ * target 借用 TLS.wow64.context64，按 AMD64 ABI 调用已绑定的
+ * x64 ntdll!NtContinue。成功到目标续行，失败返回实际 NTSTATUS。 */
 NTSTATUS wow64_continue(const void *target);
 
 /* AMD64 系统格式的真实采集与安装，调用者保持目标暂停及生命周期。
@@ -716,41 +783,37 @@ NTSTATUS wow64_get_thread_context(HANDLE thread, void *target);
 NTSTATUS wow64_set_thread_context(HANDLE thread, const void *source);
 ```
 
-`wow64_continue` 是 PE32 调用方进入原生 64 位 `NtContinue` 的具体 ABI 入口，保持 `alert=FALSE`。AMD64 调用方直接调用同 ABI 的原生函数。它不选择 HOST/GUEST、不捕获来源现场，也不决定恢复后的模式；这些分别由 context 的实际交接和目标系统现场决定。
+`wow64_continue` 是 PE32 调用方在 `wow64_x86.asm` 中使用的固定 ABI 交接入口，目标为 AMD64 `NtContinue`。x86 目标沿 x86 `NtContinue` 路径恢复。两者均用 `alert=FALSE`，入口选择及完成边界见[第 10.5 节](#105-按目标-cs-选择-ntcontinue)。
 
-`g_context_size` 由原 context 初始化调用原生 `RtlGetExtendedContextLength2` 取得，包含系统要求的对齐余量，不能以 `sizeof(CONTEXT)` 或固定数组代替。`context_env_prepare` 分别将 HOST/GUEST 的 allocation 和 SDK 定位地址交付唯一环境对象；它建立存储，不形成另一套线程上下文。原异常投递和 Get/Set 所需的 SDK 参数缓冲仍按其真实调用帧持有，不作为 HOST/GUEST 的保存槽。系统大小查询失败沿初始化边界处理，布局初始化失败由取得存储的实际所有者处理。
+`g_context_size` 仍由 x86 SDK 查询取得。`g_wow64_context_size` 由初始化时绑定的 x64 ntdll `RtlGetExtendedContextLength2` 给出。`wow64_context_prepare` 使用同一映像的 `RtlInitializeExtendedContext2`。两种格式分别取得容量及定位地址。异常投递与 Get/Set 的 SDK 参数缓冲由各自调用帧持有，不占用在途现场槽。大小查询失败沿初始化边界处理，布局初始化失败由取得存储的所有者处理。
 
-HOST 捕获有效性仍由原槽的 `ContextFlags` 表达，恢复后在原消费点清零，不另设 active 字段。原 PE32 执行循环和 landing 不把环境对象或系统槽按 CONTEXT32 解引用；实际需要的定位由 AMD64 编译单元交付字段偏移和宽度，普通执行循环对这一 DWORD 的必要访问使用上述 SDK 偏移。该常量只交付真实布局事实，不形成系统字段读写服务或现场镜像。
+PE32 直接读写 `context.host_context->ContextFlags`，在恢复消费后清零。该字段只表达本次 HOST 捕获的有效组。
 
 调试寄存器继续在原线程控制的 Get/Set/Suspend 转换处按实际 SDK 字段处理，不保留独立的 `wow64_debug_read/write` 字段服务或中转数组。原 context 的 CPU/系统格式转换已有这些实际消费者，应随完整转换单元适配。
 
-HOST 槽与转移接口仍归 context，本方案将接收系统存储的参数改为 PE32 可传递的不透明地址，完整迁移原调用方：
+下列 PE32 接口在切换前按目标 CS 选择 SDK 表示。`target_amd64` 是本次目标 CS 描述符的判定结果，只在当前调用中传递。
 
 ```c
 typedef struct runtime_thread_record runtime_thread_record_t;
 
-/* 当前实际 HOST 调用点，写入 context 唯一 HOST 系统槽；可从同一捕获点再次续行。
- * 涉及 x64 的 WoW64 槽使用 AMD64 SDK 格式，返回目标 CS 仍可为 x86。
- * WoW64 的 PC/SP 指向原 x86 调用者捕获点之后，不能保留 AMD64 helper 内部续行；
- * 原生 x64 后端仍捕获自己的 AMD64 调用点。
- * 捕获范围见第 3.2 节；不是每次 ABI 适配的快照。 */
-void context_host_capture(void *out) __attribute__((returns_twice));
+/* 捕获原 x86 HOST 调用点，out 为 TLS.context.host_context。
+ * PC/SP 指向捕获点的真实续行，恢复后可从该调用点再次返回。 */
+void context_host_capture(CONTEXT *out) __attribute__((returns_twice));
 
-/* 来源现场已保存在 TLS 环境的所属槽；保存来源环境并安装目标环境。
- * next 借用该线程环境内目标端的 AMD64 SDK 槽，切换安装消费。
- * 当前线程安装成功到目标续行；实际返回先恢复来源环境，再沿原致命边界处理。
- * 已暂停目标安装成功返回并保持挂起；同步与生命周期归调用方。 */
+/* thread 定位目标真实线程的 TLS。to_guest 选择执行归属，
+ * target_amd64 选择本次目标 CS 对应的现场与安装入口。
+ * 当前线程安装成功到目标续行，失败先恢复来源环境再诊断终止。
+ * 已暂停目标安装成功仍保持挂起，同步和生命周期归调用方。 */
 void context_transfer(runtime_thread_record_t *thread,
-    bool to_guest, const void *next);
+    bool to_guest, bool target_amd64);
 
-/* HOST 切出前的实际现场转换；out 通常为 TLS 环境的 GUEST 系统槽。
- * 原异常投递需要的 fault SDK 参数缓冲也可直接接收同一 Uc 的值。
- * 只写本次系统输入要求的有效组，不运行 Uc 或 hook。
- * 这是上下文/系统参数准备，普通函数 ABI 交接不隐式调用。 */
+/* 按目标 CS 将同一 Uc 导出至本次选定的 SDK 存储。
+ * out 借用 x86 guest_context、AMD64 context64 或故障参数缓冲。
+ * 只写请求的有效组，不运行 Uc 或 hook。 */
 void context_guest_export(uc_engine *uc, void *out);
 
 /* 原 NX 的上下文切换输入保存，系统 source 仅在实际生产者借用期有效。
- * 来源布局由生产接口及其编译 ABI 确定，直接复制/转换至 TLS GUEST 槽，
+ * x86 和 AMD64 各自由本 ABI 的生产者写同格式的 TLS 槽，
  * 同时保存 guest_source_flags/xstate；x86 输入不补造缺席高位。
  * 不访问 Uc、不分配、不持项目锁，不能保留原系统指针。 */
 void context_guest_save(const void *source, DWORD flags, uint64_t xstate);
@@ -762,15 +825,14 @@ void context_guest_save(const void *source, DWORD flags, uint64_t xstate);
 void context_guest_import(uc_engine *uc);
 ```
 
-上述接口修改连同原调用方迁移，原通用 CPU read/write 及全量 state get/set 接口删除。`context_guest_save` 取代 NX 生产者对 CPU 中间结构的写入，直接写环境的 GUEST 槽；`context_guest_import` 只消费该槽，不接受另一份 CPU 值。来源布局由实际生产接口确定，来源有效组单独保留；统一的 AMD64 保存格式不使 CONTEXT32 可被强转为 CONTEXT64。
+`context_guest_save` 在各自 ABI 下接收本次异常来源，AMD64 生产者直接消费系统指针。`context_guest_import` 根据本次来源有效组中的体系信息选择相同格式的槽，在 HOST 中将有效组合入同一 Uc。原通用 CPU read/write 及全量 state get/set 接口随调用方迁移一起删除。
 
 Unicorn 集成直接转换自身实际字段与真实 SDK 输入输出，接口分别按实际 SDK ABI 编译，构建连接对应符号。这里的 SDK 参数对象可以是环境系统槽或原 Get/Set 的调用参数；布局由该接口编译使用的 SDK 类型确定，不按目标 CS 或 flags 猜测 C 对象布局：
 
 ```c
 /* 本编译 ABI 的 SDK CONTEXT 输入输出；只访问同一 Uc 的逻辑 CPU。
  * get 写 out 所请求的组；set 按来源 flags/xstate 合入有效组，保留其余。
- * 若来源为 x86，有效整数/向量组只覆盖实际表示的低 8 项，
- * 即使保存对象已规范化为 AMD64 布局，也不把缺席高位写入 Uc。
+ * x86 来源只覆盖实际表示的低 8 项，不把缺席高位写入 Uc。
  * 无分配、项目锁、样本或 hook 执行；跨线程使用由样本维持同步和寿命。 */
 void uc_win_x86_context_get(uc_engine *uc, CONTEXT *out);
 void uc_win_x86_context_set(uc_engine *uc, const CONTEXT *source,
@@ -779,26 +841,23 @@ void uc_win_x86_context_set(uc_engine *uc, const CONTEXT *source,
 
 HOST/GUEST 切换的 export/import 调用对应的 SDK 转换实现；thread Get/Set 在自身实际 SDK 边界使用相同转换算法，直接读写目标唯一 Uc，不借用或改写目标在途 GUEST 保存槽。Get/Set 原调用及来源请求组仍按原线程控制契约处理。loader 参数准备、调用日志、返回观察及普通状态读写只读写所需 Uc 寄存器，不为此构造整份现场，也不安装真实线程上下文。
 
-由 PE32 传递的环境及系统槽地址指向实际所有者取得的低地址存储。系统交付的高地址 SDK 指针在其 AMD64 生产者借用期内直接消费，将必要有效组写入已有 GUEST 槽，不能先缩成 PE32 `void *`。SDK 布局初始化和组复制复用原生 ntdll 的实际 Rtl 入口；不能把 PE32 的 `void **`、对象字段或 Windows 错误值位置直接当作 AMD64 输出参数使用。适配在真实参数读写处完成，不定义系统字段镜像。
-
-原 context 的实际转换按 SDK 格式及 PE32 Uc 的真实字段访问，AMD64 编译单元使用 Unicorn 集成交付的实际偏移和宽度，不能按自身编译出的 `uc_engine` / CPU 结构强转。这里只适配原转换实现及其真实调用点，不为 WoW64 再设导入导出层。x86 系统输入由其真实生产者解析后按有效组合入；原生安装表示统一不等于所有输入格式统一。
+PE32 传递的槽地址指向可寻址的存储。高地址异常指针只在 AMD64 生产者的借用期内消费。AMD64 实现通过已解析的 x64 ntdll Rtl 入口初始化和复制 SDK 现场，按 PE32 字段宽度回填定位地址。读取 Uc 时使用 PE32 编译单元交付的实际字段偏移及宽度。
 
 ### 10.3 系统实际调用的原生入口
 
-以下是从现有 x64 代码复用的真实原型，只在 AMD64 单元声明；PE32 不以这些函数原型直接调用它们。它们不是新增的 `context_native_*` 包装层。
+以下原型属于 WoW64 专用 AMD64 编译单元。构建时与 PE32 同名符号分开连接。系统按 AMD64 ABI 调用 VEH，PE32 初始化调用点只为登记操作适配实际 ABI。
 
 ```c
-/* context_veh.c 私有；原始 info 仅本次借用，VEH 内不分配、不运行 Uc。 */
+/* WoW64 专用 VEH。info 仅本次借用，VEH 内不分配、不运行 Uc。 */
 static LONG CALLBACK context_veh(EXCEPTION_POINTERS *info);
 bool context_veh_register(void);
 
-/* context_x64.asm / context.c；VEH 外落点，按实际 PE32 元数据定位。
- * HOST/GUEST 环境及 HOST 槽继续由 context 唯一管理。 */
+/* AMD64 VEH 外落点，按 PE32 元数据定位，交回原 x86 HOST。 */
 void context_landing(void);
 __declspec(noreturn) void context_first_landing(void);
 
-/* execute.c；实际 GUEST 帧，直接调用同 ABI 的原生 NtRaiseException。
- * 系统接受后沿原异常流程继续；实际返回在此处按原失败边界记录并终止。 */
+/* 实际 AMD64 GUEST 帧，调用已绑定的 x64 ntdll!NtRaiseException。
+ * 系统接受后沿原异常流程继续，实际返回沿原失败边界记录并终止。 */
 __declspec(noreturn) void runtime_exception_raise(
     EXCEPTION_RECORD *record, CONTEXT *fault, BOOLEAN first);
 
@@ -821,145 +880,147 @@ bool runtime_exception_convert(uc_engine *uc,
     const runtime_exception_facts_t *fault, EXCEPTION_RECORD64 *exception);
 ```
 
-`context_exception_call` 的参数是原异常调用帧已持有的三个实参，使用该 AMD64 入口实际消费的 8 字节字段，不指向 PE32 本机字数组，也不形成通用调用包。`runtime_exception_raise` 原本就承担系统实际返回后的致命边界，无需再套一层返回状态函数。断点与其它仿真故障均使用同一 Uc 的实际生产事实准备输入，不应用初始化探测得到的 PC 偏移。
+`context_exception_call` 的参数是原异常调用帧已持有的三个实参，使用该 AMD64 入口实际消费的 8 字节字段，不指向 PE32 本机字数组，也不形成通用调用包。`runtime_exception_raise` 承担系统实际返回后的致命边界，无需再套一层返回状态函数。断点与其它仿真故障均使用同一 Uc 的实际生产事实准备输入，不应用初始化探测得到的 PC 偏移。
 
 PE32 生产这些原固定 GUEST 调用点的实参时，分别使用 3 项、5 项、5 项的 `uint64_t` 本帧数组：异常为 record/fault/first；访问为 address/size/write/value/result；原子为 address/size/compare/value/observed。低地址对象指针转成完整实参值，GUEST 地址和 value 保留原宽度。这些数组只在实际 HOST 调用帧存活期内借用，直接由对应汇编入口消费，不加函数目标、操作号、参数数量或回切字段。源 GUEST 为 x86 时，仍使用原 x86 入口实际要求的字段排列；不能只扩大原 `uintptr_t` 数组后继续交给 x86 汇编。
 
-真实原生异常的记录和故障 `CONTEXT` 直接读取 Windows 从原生异常栈交付的 `EXCEPTION_POINTERS`，在借用期内保存到已有环境的 GUEST 槽；不重新制造断点、分配测量栈或设置持久 PC 偏移。上下文切换只服务实际 HOST/GUEST 续行，普通 ABI 入口不附带初始化探测。
+原生 VEH 只在分派期间借用系统交付的 `EXCEPTION_POINTERS`。仅认领的 NX 需要将故障现场写入对应的 GUEST 槽，其他异常沿系统分派链继续。
 
 ### 10.4 输入保存、交回和结果消费
 
-原生 NX 的原始 SDK 现场只在分派借用期内有效。满足既有 NX 归属的实际 GUEST 输入，由 `context_guest_save` 在其真实 SDK 边界直接保存到 TLS 环境的 GUEST 槽，记录来源有效组后再改写实际 landing；原系统记录及扩展区指针不跨交回借用，也不在 VEH 中调用 Uc。环境对象通过原后端静态 TLS 定位，首次输入保存不要求身份记录或 Uc 已经建立。x86 故障在系统 WoW64 转换后形成的原生工作现场供系统分派消费，不能因为它使用 AMD64 SDK 布局就当成原 GUEST AMD64 CPU 导入。
-
-landing 经原 `context_transfer` 消费同一环境对象的 HOST 槽并恢复 HOST，原执行流程调用 `context_guest_import`，将 GUEST 槽的来源有效组直接合入同一 Uc，随后结束本次输入有效期。下次 HOST 切出时，`context_guest_export` 用当前 Uc 的实际值重新填写同一 GUEST 槽；其安装用途已经在此前交接完成后结束，不与本次 NX 来源并行持有。普通函数、helper 和 handler 的 ABI 交接不写这些槽，也不进入上述保存和恢复流程。
-
-首次受管线程的 GUEST 系统槽已在原线程 TLS 初始化时准备，VEH 在来源失效前将实际输入写入该槽，来源环境在实际接入处保存。随后 `context_first_landing` 沿原 thread/context 配对取得 HOST 栈及线程记录，借用环境已有的唯一 HOST 槽建立本线程 x86 HOST 执行帧，经同一 `context_transfer` 进入 `runtime_thread_entry`，建立唯一 Uc 后直接导入 GUEST 槽的来源有效组。来源可能处于 AMD64；它决定本次导入内容，不要求预先创建 AMD64 初态。建立 HOST 执行帧和普通 HOST 捕获分别消费自己的实际输入，不能把已保存的 GUEST 值作为旧 HOST 续行。
-
-已配对线程每次进入 GUEST 前，将同一 Uc 的安装输入写入 TLS 环境的 GUEST 槽，由 `context_host_capture` 将实际 HOST 续行及其系统转换所需值写入唯一 HOST 槽，然后执行唯一交接；实际 NX 交回将来源有效组保存回 GUEST 槽，再恢复唯一 HOST 槽。系统线程初始化及转换帧仍由真实 Windows/Wine 流程维护，不另起 `BTCpuSimulate` 循环、HOST64 根帧或异常转发包装。
-
-系统 callback 使用 64 位系统调用 handler 和 AMD64 实际回调原型，沿该 GUEST 调用链继续；受管入口使用上述 NX 生产和消费路径。WoW64 AMD64 不新增 `SetUnhandledExceptionFilter`、原生旧过滤器状态、模块装载或通知队列，也不把它们列为执行前提。既有 x86 及原生 x64 的未处理通知仍按各自原契约处理。
-
-x86 保留原分派和 CONTEXT32 转换；AMD64 原场不先转为 x86 CONTEXT 再补造高位。来源格式由生产接口确定，目标模式由 CS 决定。实际 GUEST callback、异常搜索、恢复及展开继续交系统，不据此判定在途调用已经完成或丢弃日志。
-
-普通 HOST 和 Suspend 共用原 context HOST 槽，调试组由线程任务单独消费。HOST 续行恢复沿既有上下文切换完成，与 ABI 转换无关。
-
-### 10.5 原生恢复入口与目标执行模式
-
-涉及 x64 的当前线程恢复进入 AMD64 `NtContinue`，输入为 AMD64 SDK 系统现场。`SegCs` 描述目标恢复后执行的子模式，不决定 `NtContinue` 自身的调用 ABI 或系统存储格式。因此 AMD64 GUEST 交回 x86 HOST 时仍走原生 64 位入口，消费 HOST 自己的保存值；不先进入 x86 ntdll 再借系统服务转换恢复 HOST。
-
-| 实际动作 | 系统输入与入口 | 目标与完成 |
-|---|---|---|
-| HOST 恢复 AMD64 GUEST | 从同一 Uc 准备 AMD64 SDK 现场，调用原生 64 位 `NtContinue` | 目标 CS 为 AMD64，进入原 GUEST 续行 |
-| AMD64 GUEST 恢复 x86 HOST | 消费唯一 HOST 槽中的 AMD64 SDK 现场，调用同一原生 64 位入口 | 目标 CS 为 x86，恢复原 HOST PC/SP 及其实际原生续行状态 |
-| 跨模式执行链恢复 x86 GUEST | 将来源实际有效组合入同一 Uc，准备原生系统安装输入 | 目标 CS 为 x86，沿 GUEST 的真实 Windows 调用链继续 |
-| 已暂停 HOST 的采集、GUEST 安装及 HOST 恢复 | 原生现场用原生 Get/Set 系统路径；WOW64_CONTEXT 请求按所属真实接口解释 | 安装成功仍保持挂起，实际恢复由 Windows Resume 决定 |
-
-原生 x64 后端沿自己的既有执行主线。本方案 PE32 WoW64 的 HOST 槽及安装输入固定为原生格式，不能在同一槽上按本次 CS 选择 CONTEXT32 或 CONTEXT64。目标模式由目标现场确定，来源格式由真实生产接口确定，系统入口消费它要求的格式；三者不能用“目标是 x86”合并成一次分派。Suspend/Resume 中采集被中断 HOST、安装 GUEST 和恢复 HOST 也分别按实际系统现场解释，不从调用方位数或 HOST/GUEST 名称推断。
-
-以下只画涉及 x64 的交接，函数参数及调用帧仍由实际调用点处理：
+两种 VEH 都只在系统分派的借用期内读原始现场。满足[我方 NX 归属条件](modules/L2-runtime/context.md#nx-交接)后，`context_guest_save` 把有效组写入与来源相同格式的 TLS 槽，再将系统续行改至对应 landing。x86 故障经过系统 WoW64 转换时产生的 AMD64 工作现场由系统消费，不能作为 AMD64 GUEST 来源导入。
 
 ```mermaid
 flowchart TD
-    EXEC["runtime_execute(uc)"] -->|进入 GUEST| TRANSFER
-    LAND["context_landing()"] -->|恢复 HOST| TRANSFER
-    SUSPEND["context_thread_suspend(record)"] -->|安装 GUEST| TRANSFER
-    RESUME["context_thread_resume(record)"] -->|恢复 HOST| TRANSFER
-
-    TRANSFER["context_transfer(thread, to_guest, next)"] --> SAVE["environment_save(...)"]
-    SAVE --> ENV["environment_install(...)"]
-
-    ENV -->|当前线程；调用方 x86| WCONT["wow64_continue(target)<br/>PE32 ABI"]
-    WCONT -->|固定 ABI 适配| CONT64["AMD64 ntdll!NtContinue(...)"]
-    ENV -->|当前线程；调用方 AMD64| CONT64
-    CONT64 -->|目标 CS 为 AMD64| G64["AMD64 GUEST 续行"]
-    CONT64 -->|目标 CS 为 x86| C32["x86 HOST 或 GUEST 续行"]
-
-    ENV -->|已暂停线程，原生系统现场；调用方 x86| WSET["wow64_set_thread_context(thread, source)<br/>PE32 ABI"]
-    WSET -->|固定 ABI 适配| SET64["AMD64 ntdll!NtSetContextThread(...)"]
-    ENV -->|已暂停线程，原生系统现场；调用方 AMD64| SET64
-
-    CONT64 -->|实际返回失败| RESTORE["恢复来源环境"]
-    RESTORE --> FATAL["common_failure_fatal(...)"]
-    SET64 -->|实际安装失败| FATAL
+    X["x86 VEH"] -->|保存 x86 现场| XC["TLS.context.guest_context"]
+    A["WoW64 AMD64 VEH"] -->|保存 AMD64 现场| AC["TLS.wow64.context64"]
+    XC --> XL["x86 landing"]
+    AC --> AL["AMD64 landing"]
+    XL --> H{"已有 HOST 续行？"}
+    AL --> H
+    H -->|有| R["context_transfer 恢复 x86 HOST"]
+    H -->|首次接入| F["context_first_landing 在 VEH 外建立配对和 HOST 栈"]
+    F --> T["context_transfer 进入 x86 runtime_thread_entry"]
+    T --> NEW["创建本线程唯一 Uc"]
+    NEW --> I["context_guest_import 按来源有效组导入"]
+    R --> I
+    I --> U["同一 Uc 继续仿真"]
 ```
 
-`environment_save/install` 是原 context 文件内的环境函数；图中没有新增分派函数或通用调用器。AMD64 调用方直接进入同 ABI 的原生系统函数，不绕回 PE32 的 `wow64_continue` 或 `wow64_set_thread_context`。当前线程安装失败时，`context_transfer` 按原边界先恢复来源环境，再进入致命诊断。
+首次接入时，`context_first_landing` 在 `context.host_context` 准备 x86 HOST 入口。即使首次来源是 AMD64，创建 Uc 也沿原 x86 入口，随后由真实来源确定 GUEST 逻辑模式。已配对线程恢复原捕获点。两种情况都在 HOST 取得本次输入后结束该来源的有效期。
 
-目标环境安装至系统安装调用之间只执行必要字段操作及固定 ABI 边界，不再定位模块、分配、初始化、记录日志或运行 Uc。入口地址、系统布局、存储和目标续行均须在该窗口之前由其原所有者准备；这是一条真实执行时序，不新增 ready 字段或预检。
+下一次进入 GUEST 时，根据同一 Uc 当前的目标 CS 重新选槽并导出。上次 NX 来源的格式不限制新目标。实际 callback、异常搜索、恢复和展开归 Windows/Wine，交回本身不结束在途调用，也不清除待返回日志。
 
-## 11. 已确定的行为与实施适配点
+### 10.5 按目标 CS 选择 NtContinue
 
-本稿只有 HOST 和 GUEST 两套线程上下文，仅两者之间的切换保存和恢复真实线程现场；同一端内部的普通函数、helper、handler 及 x86↔x64 按实际 ABI 交接。TLS 的 64 位 `context_thread_env` 持有两端系统槽及环境，寄存器在该系统表示与同一 Uc 之间直接转换，不另设通用 CPU 中间结构。AMD64 在实际执行中实时进入，不另建初态。涉及 x64 的当前线程恢复使用原生 64 位 `NtContinue`，目标 CS 可以是 x86 或 AMD64。无 handler 的 syscall 保持既有执行方式；系统 callback 沿 64 位系统调用 handler 的实际调用链及 NX 接入，WoW64 AMD64 不增加未处理异常注册。
+当前线程的恢复入口由**目标续行**决定。进入 GUEST 时读取同一 Uc 的目标 CS 描述符，回 HOST 时使用保存的 HOST 续行，首次接入使用已准备的 x86 HOST 入口。按[代码段属性](windows/wow64.md#处理器如何执行两种代码)区分 x86 兼容模式（`CS.L=0, CS.D=1`）与 AMD64（`CS.L=1`）。`SegCs` 保存选择子，模式位属于描述符。判断不依赖固定选择子数值、来源位数或地址高低。
 
-现有 x64 实现直接复用，重点审阅第 3、5、7、10 节类型和接口的必要差异。WoW64 的 AMD64 监控限定为 NT 函数项、NT 签名和同一 call 栈；handler 所需系统操作、共享存储及输出沿各所属模块直接连接原生 ntdll，不扩张样本 DLL 的监控范围。
+| 目标续行 | 本线程 TLS 中的输入 | 实际恢复入口 |
+|---|---|---|
+| x86 HOST，含从 AMD64 NX 交回 | `context.host_context`，x86 CONTEXT | 32 位 ntdll 的 `NtContinue` |
+| x86 GUEST | `context.guest_context`，x86 CONTEXT | 32 位 ntdll 的 `NtContinue` |
+| AMD64 GUEST | `wow64.context64`，AMD64 CONTEXT | 初始化解析的 64 位 ntdll 的 `NtContinue` |
 
-| 实施位置 | 适配内容 |
-|---|---|
-| NT handler | 保留原 x64 业务主体和资源责任，修改实际 NT 入口绑定和共享数据访问 |
-| PE32 共享对象 | x64 代码按实际字段宽度和偏移访问 PE32 TLS、Uc、线程记录和 region；TLS.context 引用的 64 位环境按其自身布局解释 |
-| 系统现场转换 | TLS 的唯一环境持有 HOST/GUEST 系统槽；同一 Uc 与 SDK 槽直接转换，NX 在来源借用期内保存到 GUEST 槽 |
-| 上下文系统入口 | 涉及 x64 的当前线程恢复走原生 NtContinue；目标 CS、来源格式、系统入口 ABI 分别解释；固定 Wine 完成实际 CS/SS 恢复适配 |
-| 实际跨 ABI 函数调用 | 固定入口只处理本次原型所需的参数、调用帧及返回值差异；同 ABI 调用直接连接 |
-| 线程环境 | 明确 TEB32/TEB64 的字段、实际消费者及同一次交接中的保存安装时序 |
-| 系统 callback | 使用 64 位系统调用 handler 及 AMD64 回调原型，受管入口沿 NX 保存实际来源并交回同一 Uc |
-| 共享对象与资源 | 保留 PE32 布局及原所有权；跨 ABI 取得归还的对象使用统一低地址 VM 分配释放，其他对象保留原 PE32 服务 |
-| 元数据与日志 | 原模块维护唯一元数据及同步责任；格式化按本 ABI 编译，原生输出借用原日志状态 |
+```mermaid
+flowchart TD
+    H["恢复 HOST<br/>保存的 x86 续行或首次入口"] --> MODE
+    G["恢复 GUEST<br/>同一 Uc 的目标 CS"] --> MODE
+    MODE{"目标 CS 描述符"} -->|x86| X["准备 x86 CONTEXT 与 32 位入口"]
+    MODE -->|AMD64| A["准备 TLS.wow64.context64 与 64 位入口"]
+    X --> TRANSFER["context_transfer<br/>保存来源环境，安装目标环境"]
+    A --> TRANSFER
+    TRANSFER -->|x86 调用 x86| N32["x86 ntdll!NtContinue"]
+    TRANSFER -->|AMD64 调用 x86| A64["AMD64 调用方<br/>wow64_x64.asm"]
+    A64 --> X86["x86 调用落点<br/>wow64_x86.asm"]
+    X86 --> N32
+    TRANSFER -->|x86 调用 AMD64| A32["x86 调用方<br/>wow64_x86.asm"]
+    A32 --> X64["AMD64 调用落点<br/>wow64_x64.asm"]
+    X64 --> N64["x64 ntdll!NtContinue"]
+    N32 -->|成功| C32["x86 HOST 或 GUEST 续行"]
+    N64 -->|成功| C64["AMD64 GUEST 续行"]
+    N32 -->|实际失败| RESTORE["恢复来源环境"]
+    N64 -->|实际失败| RESTORE
+    RESTORE --> FATAL["common_failure_fatal"]
+```
 
-以上是实施时对既有代码的适配责任，不增加无 handler 执行服务、HOST 恢复协议、运行期预检或额外状态。
+目标 CS 决定选用哪个 `NtContinue`，实际调用方的 ABI 决定由谁完成[函数调用交接](#22-实际函数调用边界)。例如，AMD64 GUEST 触发受管 NX 时，AMD64 VEH 把来源保存在 `wow64.context64`。landing 交回 x86 HOST，AMD64 调用方通过 `wow64_x64.asm` 交接到 x86 调用点，按 x86 ABI 调用 32 位 `NtContinue`，消费 `context.host_context`。调用帧须能由 x86 寻址，不能截断 AMD64 GUEST 的高地址栈指针。x86 入口之后的[系统转换](windows/wow64.md#恢复现场与-callback-边界)归 Windows/Wine。固定 Wine 的返回帧边界见[第 4.4 节](#44-历史实现的使用范围与-winuc-恢复职责)。
 
-接口和结构按实际用途作以下取舍，删除项连同原调用者设计一起移除：
+环境安装前准备好目标现场、入口及实际调用帧。限制窗口从 `environment_install` 安装目标环境开始，到调用 `NtContinue` 为止，其间只进行必要字段操作和该入口所需的 ABI 交接。成功时控制流直接到达目标续行，不执行普通函数的返回收尾。若 `NtContinue` 实际返回，交接代码将 NTSTATUS 交回调用方，由 `context_transfer` 先恢复来源环境，再按[致命终止](modules/L1-common/trace.md#致命终止)处理。
 
-| 对象或接口 | 结论与实际消费者 |
-|---|---|
-| `api_export_t/define_t/module_t` | 保留原类型，只扩宽实际代码地址数值；x86 与 AMD64 NT 的索引及原函数定位共同消费 |
-| `call_prepare/call_return`、`call_state_t` | 合并为原唯一调用与返回观察；入口查询使用同一项布局，日志按保存签名解释 |
-| `context_thread_env_t` | TLS 唯一引用的 64 位对象，持有 HOST/GUEST 系统槽、两端环境及本次 GUEST 来源有效组 |
-| `context_guest_save/import` | 系统来源直接保存到环境 GUEST 槽，HOST 恢复后直接导入同一 Uc，不经过 CPU 值副本 |
-| `uc_win_x86_context_get/set` | 直接转换同一 Uc 与本 ABI 的 SDK 对象；Get/Set 的参数处理沿原系统边界，不安装线程现场 |
-| `runtime_cpu_state_t`、`uc_win_x86_state_get/set`、`context_cpu_read/write` | 删除类型、全量中转接口及全部消费者；上下文保存归 TLS 环境，普通观察读所需 Uc 寄存器 |
-| `wow64_context_prepare` | 保留实际 SDK 初始化边界，明确系统容量及返回定位地址，不假定缓冲起点就是 CONTEXT |
-| 内存、VM、CAS 及现场系统操作入口 | 只保留有实际 PE32 调用者的固定原型；结果、错误和资源责任归原模块 |
-| `common_shared_alloc/free` | 服务实际跨 ABI 取得归还的对象；地址范围由系统分配参数约束，容量和字段按 PE32 布局解释 |
-| 独立 WoW64 导出/定义结构、`wow64_call_prepare` | 删除，原类型和主线已覆盖，不能因 ABI 不同复制调用层 |
-| `wow64_init`、独立异常初始化总入口、调试字段读写服务 | 删除，初始化与转换归实际 context/exception/thread 消费者 |
-| ABI 层 GUEST 现场、独立模式值、HOST64 槽及执行层 | 删除，分别已有同一 Uc、实际 CS、唯一 HOST 槽和真实调用帧 |
+已暂停目标继续使用对应线程现场接口采集和安装，由 `context_transfer` 交接环境。安装成功仍保持挂起，Resume 恢复同一 HOST 槽后调用原系统入口。该流程不调用当前线程的 `NtContinue`。
 
-模式及来源现场由同一 Uc 和 context 的实时保存恢复处理；系统 callback 按 64 位 handler 接入，WoW64 AMD64 不增加未处理异常注册；共享对象、归档及日志依赖按第 5 节的分配释放配对和原生系统入口实施。具体行为及协作由以上所属模块承担。
+## 11. 模块与接口归属
 
-固定 Wine 的 CS/SS 恢复补丁按第 4.4 节接入。上述内容定义本次设计及实施责任，不表示代码已经完成或实际路径已经运行；实际结果以第 13 节所列环境及功能回归为准。
+### 11.1 源码与头文件
 
-## 12. 模块归属与实施顺序
+WoW64 扩展的手写源码、头文件和汇编统一放在 `src/backend/runtime/wow64/`，归 L2 runtime。下表确定实施时的文件名、编译 ABI 和职责。所有文件只服务 PE32 的 WoW64 构建，原生 PE32+ 后端不编入这些文件。
 
-| 内容 | 所属模块及构建责任 |
-|---|---|
-| ABI 不一致的固定调用入口 | `runtime/wow64/`，只处理具体原型的调用边界 |
-| HOST/GUEST 线程现场与环境 | context/thread/exception 保持原所有者；TLS 64 位环境唯一持有两端槽及环境，同一 Uc 与 SDK 直接转换 |
-| 原生系统操作、异常及访存实现 | 直接采用相应 x64 实现，按 PE32 承载和实际调用点修改后编译 AMD64 OBJ |
-| 共享分配 | common 交付同 ABI 实现；原模块持有对象，迁移同类对象的全部取得归还调用 |
-| 归档、trace 及诊断 | 原归档和 trace 所有者维护资源及格式化，AMD64 实现连接原生文件、计时和终止入口 |
-| AMD64 NT 地址及服务号索引、签名、call | 复用原 x64 NT 主线，PE32 持有必要元数据和唯一 call 状态；x86 范围不变 |
-| AMD64 NT handler | 直接采用现有 x64 NT handler，修改入口绑定及实际共享数据访问 |
-| 高地址访问、原子、region 和缓存 | memory 原有完成与回收边界 |
-| 动态模式及公开 CPU/context 接口 | Unicorn 集成，不增加逻辑 CPU 副本 |
-| COFF 转换、符号及展开登记 | 随上述功能维护构建规则，连接实际 AMD64 编译器依赖，不建立运行期通用调用框架 |
-| 固定 Wine 原生恢复 | 平台补丁交付实际 CS/SS 返回语义，获取与构建脚本应用；后端沿原生系统入口使用 |
+| 文件 | 编译或使用方 | 负责的内容 |
+|---|---|---|
+| `wow64.h` | PE32 | 交付 `context_wow64_t`、AMD64 现场布局参数及 PE32 调用方使用的初始化、索引查询、现场和内存接口 |
+| `wow64_x64.h` | AMD64 | 交付专用 AMD64 编译单元之间使用的 x64 ntdll 入口声明、SDK 现场操作、异常与访存入口声明 |
+| `wow64_ntdll.c` | AMD64 | 定位本进程 x64 ntdll、解析实际导出、绑定系统入口并登记专用代码的展开信息 |
+| `wow64_api.c` | PE32 | 持有 AMD64 NT 定义及两类索引，解析服务号、关联目标签名和专用 handler，实现第 5.1 节的登记与查询 |
+| `wow64_context.c` | AMD64 | 准备和读写 AMD64 SDK 现场，访问 TEB64 保存值，处理现场转换、64 位恢复及线程现场操作 |
+| `wow64_exception.c` | AMD64 | 登记和实现 AMD64 VEH，认领受管 NX，保存来源现场，处理首次接入与仿真故障投递 |
+| `wow64_memory.c` | AMD64 | 高地址查询和访存、VM 操作、原子操作、公开 UC 访问的局部异常处理，以及 region 的 AMD64 读写 |
+| `wow64_handler.c` | AMD64 | 实现受监控 NT 函数的普通及 syscall 入口、同一 API 的干预主体、原函数调用与归档收尾 |
+| `wow64_common.c` | AMD64 | 实现专用代码使用的共享分配与释放、格式化、日志输出和致命诊断 |
+| `wow64_x86.asm` | x86 | x86 → x64 的发起与返回收尾、x64 → x86 的目标模式落点，含 `wow64_continue` 的 x86 调用点 |
+| `wow64_x64.asm` | AMD64 | x64 → x86 的发起与返回收尾、x86 → x64 的目标模式落点，另含 AMD64 异常 landing、异常与访存汇编调用点及展开声明 |
 
-实施顺序为：
+[双向 ABI 交接代码](#双向-abi-交接代码)和第 10.4 节的异常 landing 有不同的调用关系。普通交接落点由调用方进入，正常返回时继续原调用帧。异常 landing 由系统分派后的实际现场进入，消费 NX 输入并交回 HOST。
 
-1. 按第 3、5、10 节整理实际进入和交接的来源保存、64 位 handler 的 callback 接入、共享对象取得归还及原生系统依赖。
-2. 将确认后的类型、接口和时序纳入架构、context、execute、thread、exception、memory（含 uc_memory、access、atomic、region、cache）、API、handler、Python 及构建契约，再实施代码。
-3. 接通 AMD64 OBJ、实际符号及编译器依赖、原生系统入口和展开登记；完成固定 Wine 原生恢复的 CS/SS 适配。
-4. 删除通用 CPU 传输结构及其接口和消费者，接通 TLS 64 位环境的两端系统槽、同一 Uc 的实时模式变化及 SDK 直接转换；只有 HOST↔GUEST 保存和恢复线程现场，完成原生往返。
-5. 完成停止继续、公开寄存器/context、真实 callback、首次线程接入及异常生产消费，使用第 10 节的实际系统边界。
-6. 接通高地址取指、读写、原子及公开 UC 内存接口，保持 AMD64 局部异常返回、原保护恢复和缓存完成点。
-7. 保留完整 x86 监控，接通 AMD64 NT 索引、签名、已有 NT handler 的必要同 ABI 依赖；完成共享对象跨端分配释放、原生归档和共用日志。
-8. 在下节三个环境完成实际功能回归。
+两个头文件按实际调用方交付声明。PE32 调用方通过 `wow64.h` 使用第 4、5、7、10 节的固定接口，AMD64 实现通过 `wow64_x64.h` 使用本 ABI 的系统类型。仅在一个源文件使用的符号留在该文件，例如 `wow64_api.c` 的 `wow64_syscall_number` 和 `wow64_exception.c` 的 `context_veh`。
 
-进程初始化先取得 PE32 common/trace 基础资源及共享地址上限，准备共享分配入口并发布 region 初表，再准备原生代码及展开登记；按实际消费者绑定 common/trace、memory 和归档的原生 NT 入口。原 `context_init` 取得原生现场入口及系统布局大小，调用 `context_env_prepare` 建立初始化线程的唯一 64 位环境及两槽，完成初始化线程配对后登记两种 ABI 的 NX 处理器。原 `runtime_exception_init` 只沿既有后端范围登记标准未处理回调，不执行断点探测或临时 GUEST 切换；WoW64 AMD64 不增加未处理异常过滤器注册。原 `api_init` 初始化原生 NT 监控索引。所属功能初始化完成后，沿原流程建立 Uc 并允许样本执行。
+第 5.2 节的签名图沿[签名生成器](modules/L2-runtime/api.md#签名生成器)写入构建目录下的 `wow64/sigdb.c` 和 `wow64/sigdb_exports.h`。生成表按 PE32 编译，`wow64_api.c` 引用其中的 AMD64 NT 具名签名。生成文件与手写源码分开存放。
 
-后续线程的后端 `DLL_THREAD_ATTACH` 在原线程装载初始化边界调用 `context_env_prepare`，只取得本线程环境及系统存储，不采集执行现场、不建立身份配对或 Uc。进程级入口、系统容量和诊断资源在该线程初始化路径投入使用前由上述进程初始化交付，不在 VEH 中补建存储，也不以运行期 ready 字段分派。原生代码、函数表和 NT 元数据的期限覆盖实际消费者；线程槽和实例资源分别由原所有者回收。x86↔x64 的 ABI 交接不重复初始化或捕获线程上下文。
+### 11.2 与既有模块的分工
 
-初始化的实际系统失败沿取得方已有异常边界处理，不把上述协作顺序实现成运行期预检、ready 字段或另一套执行状态机。首次真实线程接入沿第 10.4 节保存来源、建立 HOST 执行帧并导入同一 Uc；进入另一 CPU 模式不建立额外初始化协议。
+现有 `runtime.h` 引用 `wow64/wow64.h` 中的 `context_wow64_t`，继续定义唯一的 `runtime_host_tls_t`。`context/context.c` 持有线程存储的取得、释放和 `context_transfer`，`api/api.c` 在原初始化流程调用 `wow64_api_init`，`api/call.c` 继续维护统一的调用记录和返回观察。各模块只在原调用点接入专用实现。
+
+| 所有者 | WoW64 扩展职责 | 与现有接口的关系 |
+|---|---|---|
+| loader | 沿 `loader_backend_init` 组织进程期初始化 | 完成后才进入实例构造，装载和启动仍分开 |
+| thread / context | PE32 后端 TLS、两种系统现场及目标入口选择 | `context_env_prepare` 准备存储，`context_transfer` 交接环境和现场，普通交接与暂停共用唯一 HOST 槽 |
+| context / exception | 独立实现 AMD64 VEH、landing 和故障投递 | 两种 VEH 写各自的 SDK 槽，`context_guest_import` 把有效组合入同一 Uc |
+| API / call | 登记 AMD64 NT 地址、服务号及签名 | `api_export_t` 等类型的代码地址使用 `gaddr_t`，`call_prepare` 和 `call_return` 继续使用唯一日志栈 |
+| WoW64 专用 handler | 实现受监控 NT 函数及其 AMD64 依赖 | 同一函数的普通入口与 syscall 入口共用业务主体，保持原有干预语义 |
+| Unicorn / execute | 维护实际 CS 描述符、译码、寄存器和公开 context | 同一 Uc 与对应 SDK 现场直接转换，移除 `runtime_cpu_state_t`、`uc_win_x86_state_get/set`、`context_cpu_read/write` 及原中转消费者 |
+| memory / region / cache | 高地址访存、原子操作、region 读写与缓存同步 | 保持原有错误边界、所有者和实际完成点 |
+| common / trace / 归档 | 跨 ABI 资源取得与归还、日志和文件输出 | 专用 AMD64 代码借用原有状态，系统调用目标只取自初始化解析的 x64 ntdll |
+| WoW64 构建 | 专用 AMD64 OBJ、固定 ABI 调用点、重定位及展开信息 | PE32 持有共享对象，PE32+ 后端独立构建 |
+
+## 12. 初始化与模块协作
+
+扩展接入现有[进程初始化顺序](modules/L3-loader/init.md#初始化顺序)。x64 ntdll 的解析必须早于 AMD64 展开登记、现场布局查询和 VEH 注册。`api_init` 在后续登记 NT 监控项时消费同一批解析结果。进程初始化完成前不执行样本。
+
+```mermaid
+sequenceDiagram
+    participant L as PE32 loader_backend_init
+    participant W as WoW64 专用代码
+    participant N as 本进程 x64 ntdll
+    participant C as context / exception
+    participant A as API / call
+    L->>L: common、trace、平台与 region 初始化
+    L->>W: wow64_ntdll_init，定位已加载的 x64 ntdll 并解析导出
+    W->>N: 登记专用 AMD64 代码的展开信息
+    W-->>C: 交付现场、异常及线程操作入口
+    L->>C: context_init，查询两种 SDK 布局
+    C->>C: 准备当前线程 TLS，完成配对并登记 x86 VEH
+    C->>W: 登记 WoW64 专用 AMD64 VEH
+    W->>N: RtlAddVectoredExceptionHandler
+    L->>C: runtime_exception_init，保留 x86 未处理异常通知
+    L->>L: 完成原有系统、时间、硬件及进程初始化
+    L->>A: api_init，保留 x86 模块、handler 与签名
+    W-->>A: 交付同一 x64 ntdll 的 NT 导出
+    A->>A: wow64_api_init，按地址和服务号关联 AMD64 签名及 handler
+    A-->>L: 初始化返回，进入原 Uc 构造流程
+```
+
+系统入口、展开信息、异常登记和监控元数据按各自进程期消费者持有。后续线程只在后端 `DLL_THREAD_ATTACH` 中准备自己的[现场存储](#33-teb-视图与环境消费)，不重复解析模块、注册 VEH 或建立签名索引。首次受管入口按[第 10.4 节](#104-输入保存交回和结果消费)配对并建立本线程唯一 Uc。执行中改变 CS 不触发初始化。
+
+实际入口解析、布局查询、展开或 VEH 登记失败时，由取得方在已有诊断边界记录并终止。VEH 和上下文切换期间不补建资源、不重新解析导出。
 
 ## 13. 实际回归范围
 
@@ -969,10 +1030,12 @@ flowchart TD
 |---|---|
 | 同一 Uc 反复跨模式 | CS、译码及寻址随实际转移改变，寄存器和样本调用关系连续 |
 | ABI 一致的调用链 | AMD64 helper、handler 与系统 API 直接调用，不绕回 PE32 适配入口 |
-| ABI 不一致的调用边界 | 参数、对齐、返回值和寄存器责任符合实际原型，本端调用沿本次真实调用帧返回 |
+| x86 → x64 → x86 的 HOST 访存与缓存调用 | 两次调用各由调用方交接，缓存函数返回 AMD64 访存调用点，访存函数再返回原 x86 调用点，参数、对齐、寄存器和返回值符合各自原型 |
 | 两套上下文与 TLS 系统槽 | 只有 HOST↔GUEST 保存恢复线程现场；普通函数、helper、handler 及 x86↔x64 ABI 调用不写两端保存槽 |
-| 首次 NX 的来源期限 | 两槽在原线程初始化时准备，VEH 无分配地保存实际 SDK 来源；进入 HOST 后直接导入同一 Uc |
-| 原生恢复与目标 CS | 涉及 x64 的恢复进入原生 64 位 NtContinue；AMD64 GUEST 和 x86 HOST 分别按目标 CS 续行，不按目标子模式改走 x86 NtContinue |
+| 初始化与线程接入 | 进程初始化完成 x64 ntdll 解析、AMD64 VEH 登记及 NT 签名关联，后续线程只准备自己的 TLS 存储 |
+| 首次 NX 的来源期限 | x86 和 AMD64 VEH 在系统来源失效前分别保存到 `context.guest_context` 和 `wow64.context64`，HOST 只导入本次来源有效组 |
+| 目标 CS 与当前线程恢复 | x86 HOST、x86 GUEST 都经 32 位 `NtContinue` 恢复，AMD64 GUEST 经 64 位 `NtContinue` 恢复，分别到达目标 PC/SP |
+| AMD64 NX 交回 x86 HOST | 来源保留在 `wow64.context64`，x86 入口消费 `context.host_context`，原 HOST 恢复后导入 AMD64 来源 |
 | HOST 实际续行 | GUEST 使用原生高寄存器后，恢复 HOST 自己的系统续行值，HOST 的后续普通 Windows 调用正常 |
 | 双 TEB 视图 | 各按实际字段宽度保存、安装和仿真改道；GUEST 看到自己的栈边界、错误值及 x86 SEH，系统 TLS 根保持系统管理 |
 | 停止继续与 Unicorn context | 两种模式、callback 和展开中停止后恢复同一逻辑 CPU |
@@ -980,7 +1043,7 @@ flowchart TD
 | R12–R15 与后端定位 | 样本可自由使用这些寄存器，原生交回仍由 TLS 定位同一 Uc |
 | 高地址访存与原子 | 无地址截断，保留跨页、向量、16 字节 CAS、hook 及实际故障语义 |
 | 连续区间与视图有效期 | 同语义跨页保留原宽度及 hook 范围；语义变化才分段，hook 重试与原生往返后的后续访问使用当前区间 |
-| 两种模式调用、callback 和 NX | 系统 callback 使用 64 位系统调用 handler 及 AMD64 实际回调原型，原调用帧、参数和返回关系连续，受管入口交回同一 Uc |
+| 两种模式调用、callback 和 NX | 系统 callback 按实际 ABI 沿 GUEST 调用帧继续，受管入口通过对应的 VEH 交回同一 Uc |
 | 普通 NT 调用和直接 syscall | 按当前 CS 选择对应 NT 索引及 handler；无 handler、未覆盖或无签名均沿原路径正常执行，x86/AMD64 行为一致 |
 | 两种模式的相同 EAX 编号 | 不跨 ABI 串用服务号索引、handler 或签名 |
 | 监控范围 | WoW64 的 AMD64 仅初始化已有 ntdll 的 NT 项，不登记其他 64 位 DLL 装卸或通用导出监控 |
@@ -991,7 +1054,7 @@ flowchart TD
 | Suspend/Get/Set/Resume | 延续原线程控制契约，保留 Uc 修改与实际调试组 |
 | 公开 UC 内存接口 | 高地址复制的实际失败在 AMD64 局部边界返回原 UC 结果，保护恢复、已完成前缀、映射及关闭保持原完成点 |
 | x86 及原生 x64 后端 | 保留原有完整 API/syscall、反调试、时间、硬件、WMI/DXGI、传感器及日志能力 |
-| WoW64 的 AMD64 NT 监控 | 复用已有 x64 NT handler 的干预及签名日志，不扩展到其他 64 位 DLL handler |
+| WoW64 的 AMD64 NT 监控 | WoW64 专用 handler 保持原有干预语义，日志按 AMD64 签名取值，所有 AMD64 系统函数取自同一 x64 ntdll |
 
 本表定义实施后的功能回归，不表示本轮已经实施或运行这些场景。本轮只有设计文档变更。
 
@@ -1004,9 +1067,8 @@ flowchart TD
 - [uc_memory](modules/L2-runtime/memory/uc_memory.md)、[access](modules/L2-runtime/memory/access.md)、[atomic](modules/L2-runtime/memory/atomic.md)、[cache](modules/L2-runtime/memory/cache.md)：连续区间查询、TLB 交付、实际访问、公开 UC 内存、原子及代码变更同步。
 - [Python 接口](python.md)、[构建与运行](guide.md)：当前脚本使用方式、固定位数范围及实际构建入口；动态模式与 AMD64 OBJ 承载按本文迁移。
 - [WoW64 系统参考](windows/wow64.md)、[平台与版本](windows.md#平台与版本依据)：系统转换、实际调用帧及第 4.3 节版本观察的适用范围。
-- [Wine 补丁](../patches/wine-wow64-context.patch)、[Wine 构建](../scripts/build-wine.sh)：固定平台的源码与构建入口。
+- [Wine 源码获取](../scripts/fetch-wine.sh)、[Wine 构建](../scripts/build-wine.sh)及[项目补丁范围](guide.md#wine-构建与运行)。
 - Git `0c643ff:src/backend_del/`、`0c643ff:scripts/pack-native-object.ps1`：第 4.4 节限定的局部寻址、调用、SEH 与 COFF 操作参考；不作为当前执行模型的依据。
-- Git `4a3e760:patches/wine-amd64-continue-segments.patch` 及删除提交 `5c3fbcb`：固定 Wine 原生 CONTEXT 的 CS/SS 返回适配参考；当前实施按实际源码接入。
 - [Microsoft x64 调用约定](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)、[XSTATE 定位](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-locatexstatefeature)、[动态函数表](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-rtladdfunctiontable)：实际 ABI、系统扩展现场及展开接口依据。
 
 通过审阅的完整声明和流程最终纳入各所属模块；本文不长期与模块契约并列维护另一套权威定义。

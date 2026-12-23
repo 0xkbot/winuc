@@ -33,6 +33,8 @@ Python 使用契约归 [python.md](python.md)。普通函数与 syscall 共用 [
 
 32 位后端只执行 x86 样本，64 位后端只执行 AMD64 样本，Python 与后端位数一致。各自完整监控本位数 API、系统调用与异常，不支持天堂之门或跨位数执行，见[项目平台](architecture.md#平台范围)。
 
+[WoW64 跨模式扩展设计草案](wow64-design.md)单独说明 PE32 后端拟增加的能力，包括[初始化时解析 x64 ntdll、注册异常处理器及关联签名](wow64-design.md#12-初始化与模块协作)、[后端 TLS 的 WoW64 专属字段](wow64-design.md#33-teb-视图与环境消费)和[按目标 CS 选择 NtContinue](wow64-design.md#105-按目标-cs-选择-ntcontinue)。拟新增的 `src/backend/runtime/wow64/` 目录及文件分工见[源码与头文件](wow64-design.md#111-源码与头文件)。草案尚未实施。
+
 ### 执行机制阅读路径
 
 位数、API、HOST/GUEST 和数据布局沿不同机制起作用。先从架构中的[执行要素及其消费者](architecture.md#执行要素及其消费者)和[一次 API 往返](architecture.md#wow64-样本-api-调用的实际往返)建立执行关系，再进入所属模块；下面的“返回”和“模式变化”均按真实控制流解释。
