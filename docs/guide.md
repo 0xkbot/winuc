@@ -241,11 +241,11 @@ bash scripts/build-wine.sh src/third_party/wine build/wine-context
 
 | 补丁 | 当前固定源码中的职责 |
 |---|---|
-| `wine-wow64-context.patch` | [现场安装与异常桥](modules/L2-runtime/exception.md#wine-现场安装与异常桥)中的 FP/XSTATE 和异常交接 |
+| `wine-amd64-exception-flags.patch` | [AMD64 软件异常分派](modules/L2-runtime/exception.md#wine-amd64-软件异常分派)时清除分派器的 TF、DF、AC，保留故障现场 |
 | `wine-registry-output.patch` | [注册表失败输出](modules/L2-runtime/handler/registry.md#输出与编码) |
 | `wine-peb-affinity.patch` | [Wine 亲和性兼容](modules/L2-runtime/handler/process.md#wine-亲和性兼容) |
 
-后端使用相同的系统现场、异常、注册表与亲和性接口，修补运行目录由上述构建统一取得。
+新 WoW64 使用固定 Wine 自带的系统转换、现场处理和异常桥。WinUc 的 [context](modules/L2-runtime/context.md#线程上下文切换) 负责 HOST/GUEST 交接。
 
 ### 启动 Windows Python
 
@@ -370,7 +370,7 @@ Windows 接管下，API 调用名称、参数、结果、干预行为和后端�
 
 干净 prefix 保留默认 Wine Mono 初始化，并通过真实 msiexec 静默安装两种架构的配套 Gecko MSI，使任务直接使用镜像中已安装的 HTML 引擎。安装失败使本次镜像构建失败，沿构建进程的退出状态和输出返回。
 
-Wine 编译产物按版本固定复用。后续 WinUc 更新只替换对应 wheel 和运行文件，不重复编译 Wine；Wine 本身升级时才重新构建其运行目录。宿主只保留 Wine 指南指定的正式修补运行目录；Docker 构建时将它复制到本次临时构建上下文，构建结束删除该副本，不在部署目录长期保存第二份 Wine。正式镜像从干净 prefix 构建，不继承安装第三方应用的试验前缀。
+Wine 编译产物按固定源码和项目补丁复用。仅更新 WinUc 时替换对应 wheel 和运行文件。Wine 源码或补丁变化时，按 [Wine 构建与运行](#wine-构建与运行) 重新取得源码并构建运行目录。宿主只保留 Wine 指南指定的正式修补运行目录；Docker 构建时将它复制到本次临时构建上下文，构建结束删除该副本，不在部署目录长期保存第二份 Wine。正式镜像从干净 prefix 构建，不继承安装第三方应用的试验前缀。
 
 镜像构建阶段在一次独立的 Wine Python 进程中访问配置的常见国内网站，通过真实 Winsock 解析取得当时的 IPv4 地址，保留原始 HTTP 状态和访问错误记录。构建结果将域名到地址的映射固化为最终镜像的 WINUC_DNS_CACHE 环境配置；不保存构建进程的内存，也不把访问网站后的 Wine prefix 装入正式镜像。
 
