@@ -98,9 +98,8 @@ uc_err runtime_mem_protect(uc_engine *uc, uint64_t address, uint64_t size, uint3
 /* 按Windows当前区段与请求范围的交集逐段MEM_DECOMMIT，移除实际完成段的region并发布该范围失效。
  * reservation保留至uc关闭，同Uc可重新提交；失败返回UC_ERR_ARG，已完成段不回滚。 */
 uc_err runtime_mem_unmap(uc_engine *uc, uint64_t address, uint64_t size);
-/* 将region块与Windows属性区段取交集，输出分段样本视图；不改变系统状态。
- * R/W取该段实际可访问性，X取可访问性与current_x的交集，guard/noaccess与uc_vmem_*一致，
- * 不用首页属性代表整块。 */
+/* 本线程 HOST、无项目锁、非 VEH。按 uc 的 GUEST 逻辑模式取得本次可见范围。
+ * 成功时 count 为输出区段数，regions 按地址升序，末地址包含在内。调用方用 uc_free 释放。 */
 uc_err runtime_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count);
 ```
 
@@ -118,6 +117,20 @@ Python mem_map_ptr 使用请求perms，mmio_map 使用默认 UC_PROT_ALL。两�
 
 分配、解除映射和关闭的所有权见[脚本分配归属图](memory.md#脚本分配归属)；ptr、MMIO 回调及用户数据不参与本次分配的借用或回收。
 
+### 公开内存枚举
+
+`runtime_mem_regions` 每次调用开始时只查询一次 [`uc_win_x86_is_amd64(uc)`](../execute.md#创建配置与当前模式)，调用内部接口 [`region_snapshot(amd64, &blocks)`](region.md#读侧查询与借用接口)。`amd64` 是本次查询结果。CPU 尚未初始化时按创建模式取值，枚举不触发初始化。已交付的快照独立于后续模式和范围变更。PE32 的 x86 模式只取低于 4 GiB 的低表，AMD64 模式有序取两张表。PE32+ 取本构建的表。
+
+在 [WoW64 扩展设计](region.md#wow64-扩展的分表与回收)中，同一 Uc 的逻辑模式可能变化，枚举必须以当前 GUEST 状态为准。x86 只列出低表，AMD64 按地址顺序先列出低表再列出高表。Python 位数和 Uc 创建配置均不足以区分这两种结果。
+
+1. 按地址顺序取得范围值副本，结束表借用后再查询 Windows。枚举不改动登记、页面状态或权限。
+2. 将每个块与 Windows 同属性区段取交集。先将区段基址提升到 `gaddr_t` 再加区段长度，保证 PE32 的排他上界可达 `0x1_0000_0000`。每段 `[begin, stop)` 输出为 `(begin, stop - 1, perms)`。R/W 取本段实际可访问性，X 取可访问性与 `current_x` 的交集，guard 和 NOACCESS 与 `uc_vmem_*` 一致。
+3. `runtime_mem_regions` 用 `common_free` 释放内部快照。成功时把结果数组交给 UC 调用方，`count` 只计输出区段，无可见段时为 0。结果数组分配或扩容失败时释放已取得的数组及快照，返回 `UC_ERR_NOMEM`。系统区段查询实际失败沿[致命终止](../../L1-common/trace.md#致命终止)处理。
+
+以纯范围数据为例，起址 `0xFFFF_F000`、长度 `0x2000` 的登记，x86 快照只保留前 `0x1000` 字节，末地址为 `0xFFFF_FFFF`。AMD64 快照覆盖到 `0x1_0000_0FFF`。若只有高地址登记，x86 枚举为空，AMD64 仍能列出该登记。区段中的权限变化会继续细分结果。
+
+显式地址读写、查询、改权及解除映射按各自接口传入的地址和长度处理，不以枚举结果作为访问范围。地址保留完整数值宽度，实际寻址能力仍受[当前构建](#真实地址访存模型)约束。
+
 ### 脚本读写与页面权限
 
 ```mermaid
@@ -128,7 +141,8 @@ flowchart TD
     TEMP --> COPY["本处原生指针 memcpy"]
     VIEW --> COPY
     COPY -->|本段完整完成| ADVANCE["推进已完成前缀"]
-    COPY -->|实际访问失败| ERROR["返回 READ_UNMAPPED / WRITE_UNMAPPED<br/>保留已完成前缀，不消费失败段读输出"]
+    COPY -->|局部处理器捕获访问异常| ERROR["返回 READ_UNMAPPED / WRITE_UNMAPPED<br/>保留已完成前缀，不消费失败段读输出"]
+    COPY -->|原生异常保持未处理| SYSTEM["沿系统异常分派与终止流程"]
     COPY -->|写入或可能部分写入| TB["失效本次尝试区段的相交 TB"]
     TB --> FINALLY["finally 归还原保护<br/>恢复 X 使用 PAGE_TARGETS_NO_UPDATE"]
     ADVANCE --> FINALLY
@@ -142,14 +156,22 @@ flowchart TD
 
 ## 真实地址访存模型
 
-接管实例没有引擎私有 RAM。Unicorn 的软件访存映射使用 guest 地址直接定位本进程真实页：页面的提交和读写权限取自 Windows 的基本页面查询结果，样本可见执行权限取自 region。HOST 的原 x86 页查询继续沿 WoW64 原系统路径使用。高地址访问由64位后端承担；查询地址、长度和结果布局再按实际系统入口的 ABI 无损交付，见 [实际系统调用边界](../../L1-common/core.md#初始化与状态)。runtime_memory_query 交付连续范围，TLB 按页安装下表的直接访问、字段改道或实际访问路径；无直接权限的项不能命中对应快路径。
+### AMD64 HOST 地址访问
+
+PE32 的显式内存接口保留完整地址和长度。在 4 GiB 及以上执行查询、保留、提交、改权、解除提交和释放时，调用实际的 AMD64 HOST 函数。横跨分界线的一次 Windows VM 请求仍使用完整范围。系统操作返回后，原 PE32 所有者按完成范围更新 region 和缓存，Uc 关闭释放其保留范围。内存枚举在 x86 模式只读取低表，在 AMD64 模式依地址读取两张表。
+
+取指、读写和对齐的直接 CAS 按本次实际地址和操作宽度选择 HOST 函数。高地址代码页用完整 GUEST 地址参与缓存，Unicorn 通过原访存 helper 取得字节。公开读写由原 HOST 路径选取 Windows 区间和权限，AMD64 调用点在原 PE32 HOST 栈上建立实际调用帧并执行复制。返回后原 UC 调用点消费结果，原缓存所有者发布并消费失效。
+
+AMD64 复制的硬件异常沿系统原生分派。系统执行局部处理器及其 `finally` 时，原 UC 调用点处理错误，临时保护沿该帧恢复。如果原 PE32 HOST 栈超出系统接受的 AMD64 展开范围且异常保持未处理，系统沿第二次机会和终止流程处理，UC 调用可能随进程终止。见 [Windows 用户态分派](../../../windows/exception.md#首次机会如何交付用户态)和[第二次机会](../../../windows/termination.md#第二次机会与系统错误处理通道)。需要真实 GUEST 环境的原生访问与异常归 [WoW64 原生交接](../../../wow64-design.md#10-原生现场异常与同一次上下文交接)。
+
+接管实例没有引擎私有 RAM。Unicorn 的软件访存映射使用 guest 地址直接定位本进程真实页：页面的提交和读写权限取自 Windows 的基本页面查询结果，样本可见执行权限取自 region。HOST 的原 x86 页查询继续沿 WoW64 原系统路径使用。PE32 HOST 通过 AMD64 内存函数查询和访问高地址，PE32+ 直接用本 ABI 查询和访问。runtime_memory_query 交付连续范围，TLB 按页安装下表的直接访问、字段改道或实际访问路径；无直接权限的项不能命中对应快路径。
 
 本线程 TEB 的栈边界、错误值和 x86 SEH 字段对应配对的 GUEST 保存值；静态 TLS 指针只提供仿真样本寻址，系统原根保持不变。改道不使实例取得线程环境所有权，也不另建切换机制。
 
 | 页 | TLB 项 | 访问 |
 |---|---|---|
 | 已提交、无 `PAGE_GUARD`、非 `PAGE_NOACCESS` 的普通页 | 直接项，读写权限取 Windows 当前保护（`PAGE_WRITECOPY` 系列视为可写，写时复制由 Windows 完成），取指另按 [region 取指归属](access.md#取指归属判定) | 生成代码直接读写真实地址 |
-| KUSER_SHARED_DATA 页；本线程真实 TEB 中含环境字段的页（32 位构建使用 TEB32，64 位构建使用 TEB64） | 改道项，每次访问进入回调 | KUSER 读交 `time_shared_read`，写在 GUEST 交 Windows 处理；TEB 栈、错误值及 x86 SEH 字段读写 GUEST 保存值；样本静态 TLS 根按本页 `runtime_redirect_read/write` 的默认样本表、真实根和显式写入规则处理；其余字节读写真实页 |
+| KUSER_SHARED_DATA 页；本线程 TEB 中含环境字段的页（PE32 接管 TEB32 和 TEB64，PE32+ 接管 TEB64） | 改道项，每次访问进入回调 | KUSER 读交 `time_shared_read`，写在 GUEST 交 Windows 处理；访问按实际线性地址选择 TEB 视图及字段宽度。TEB 栈、错误值及 x86 SEH 字段读写 GUEST 保存值。样本静态 TLS 根按承载 ABI 的默认样本表、真实根和显式写入规则处理。其余字节读写真实页 |
 | `PAGE_GUARD` | 不建立直接访问项 | 经 GUEST 实际访问路径在 GUEST 完成本次真实访存；Windows 消费 guard、处理栈增长及实际异常，正常完成后直接交付结果，不再走 UC 无效访存与投递路径 |
 | 其余页：`PAGE_NOACCESS`、未提交、保留或实际 R/W 不允许 | 不建立对应的直接访问项 | 经 GUEST 实际访问路径完成本次真实访问；Windows 修复后直接交付结果，最终未处理才通知 UC |
 
@@ -160,6 +182,8 @@ TEB 环境字段偏移属于 Windows 10/11 x64 与 WoW64 x86 平台观察依据�
 TEB32 另含 ExceptionList `0x0`，其余字段按相同顺序依次为 `0x4`、`0x8`、`0x34`、`0xBF4`、`0xE0C`、`0xF78`。这些是当前后端环境读写及访存改道共同使用的字段偏移，不将它们扩展为完整 TEB 布局。静态 TLS 按样本固定 PE 字段寻址，仿真读取使用 thread 定义的固定样本表或当前系统根，不保存系统表镜像。GuaranteedStackBytes 的交接见[线程环境字段](../context.md#线程环境字段)。FLS 根字段不改道，读写真实 TEB 字节，边界见 [context 配对环境](../context.md#配对环境建立与回收)。
 
 后端不保存、安装或改道 x64 TEB.ExceptionList，仿真与原生代码直接读写其真实字节。[x64 异常分派](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64)使用函数表与展开数据，该字段没有后端交接消费者。上述环境字段只对当前承载线程自身改道；仿真读取其它线程的 TEB 时，访问真实页。
+
+PE32 的 TEB64 字段由 [AMD64 context](../context.md#已配对线程的-amd64-原生往返) 读写，TEB64 的 TLS 和 FLS 字段沿系统真实存储。样本显式访问 TEB32 时使用同一 PE32 样本 TLS 逻辑。公开 UC 内存接口读写指定真实地址，仿真中的 TEB 环境改道只由 guest 指令触发。
 
 仿真故障使用同一 Uc 的样本指令现场及实际故障地址投递。GUEST 原生代码触发 guard、栈增长或其它异常时，Windows 已经拥有原生现场并按原流程处理及续行；仿真无法直接访问的真实页由 access 在 GUEST 完成本次操作，不预先做一次探测；系统现场保留实际访问位置，不截获后重投递为 UC 故障。
 
@@ -189,7 +213,7 @@ hook 明确要求继续时，重新读取可能被其修改的 CPU、地址和 T
 ```c
 /* Windows 查询结果为本帧借用；组合 region 与改道区间，不再次查询系统。 */
 static runtime_memory_view_t memory_view(gaddr_t address,
-    const MEMORY_BASIC_INFORMATION64 *info);
+    const MEMORY_BASIC_INFORMATION *info);
 /* size 为区间上限；按当前线程已知 TEB/KUSER 边界交付 redirect 及连续长度。 */
 static uint64_t redirect_segment(gaddr_t address, uint64_t size, bool *redirect);
 /* state/protection 为系统查询结果，executable 来自 region；返回 UC 权限位。 */
@@ -204,13 +228,3 @@ static uint32_t view_perms(DWORD state, DWORD protection, bool executable);
 uint64_t win_size; /* 从本 TLB 页首开始的连续同语义长度。 */
 uint8_t win_fetch; /* runtime_fetch_t。 */
 ```
-
-## WoW64 高地址公开访问
-
-PE32 `runtime_mem_access` 使用固定 `wow64_mem_access` ABI 边界进入同源 AMD64 完整处理体；prot、写入方向、完整地址及长度、Uc 和缓冲借用保持原原型。系统区间查询输出 `MEMORY_BASIC_INFORMATION64`，按完整数值消费 BaseAddress，PE32 不以自身指针宽度解释高地址。
-
-实际复制、局部 `__except`、保护恢复 `__finally`、写入尝试区段失效和原生指令缓存刷新均留在原 AMD64 处理体。HOST 公开访问使用已有低地址 HOST 栈，失效与 sync 的固定普通 ABI 边界立即调用原 PE32 缓存消费，不推迟每段完成点，也不在原生端重编 PE32 Uc 函数指针。GUEST64 NT handler 的元数据发布仍调用共源 native cache 发布者，高地址 GUEST 栈不进入上述 HOST 固定调用。异常沿实际 SEH 帧返回既定 UC 结果，不用 void 复制入口替代。
-
-PE32 HOST 在仿真 AMD64 的 TEB64 改道页时，隔离字段仍定位同一低地址线程环境；其余真实字节（包括 PEB64 指针、系统 TLS 根等）使用已有固定 `wow64_memory_read/write` 执行实际 AMD64 memcpy，不在 PE32 将线性地址缩为普通指针。字段归属及异常传播保持原契约，不扩大隔离范围。
-
-字段改道 `redirect_field/runtime_redirect_read/write` 由 HOST 内 Unicorn 的 cputlb 调用，只按 HOST 构建编译。WoW64 的 AMD64 公开访问处理体继续共源使用 `memory_view/redirect_segment` 分段及真实 memcpy、局部 SEH，不调用字段改道；因此不为该处理体另编时间共享页改道或 CPUID 观察链。

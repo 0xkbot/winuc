@@ -440,5 +440,3 @@ GUEST API、WMI 与 HOST 的共享页格式化都直接调用 `hardware_query_cp
 ### 画像范围之外
 
 普通 Windows 对象、资源、调度和非画像查询仍归 Windows。只接管已登记入口，不增加 RPC、会话、虚拟设备或脱壳策略。Wine 的非画像属性和 wine_get_version 等入口继续使用原结果；固定画像不扩展为完整系统仿真。
-
-PE32 硬件初始化从真实 TEB64 字段取得完整 native PEB 地址后，通过原生写入入口更新 NumberOfProcessors，不将地址收窄为 PE32 普通指针后解引用。

@@ -2,29 +2,9 @@
 #define WINUC_MEMORY_H
 #include "backend/common/common.h"
 #include <unicorn/unicorn.h>
-#if defined(WINUC_WOW64_NATIVE)
-/* 当前真实AMD64帧，非VEH、无锁；系统SDK输出仅借用本次调用。 */
-NTSTATUS memory_bind_ntdll(gaddr_t ntdll);
-NTSTATUS memory_query_system(gaddr_t address, MEMORY_BASIC_INFORMATION64 *information);
-NTSTATUS memory_allocate_system(gaddr_t *base, uint64_t *size, DWORD type, DWORD protection);
-NTSTATUS memory_protect_system(gaddr_t *base, uint64_t *size, DWORD protection, DWORD *old);
-NTSTATUS memory_free_system(gaddr_t *base, uint64_t *size, DWORD type);
-NTSTATUS memory_flush_system(gaddr_t base, uint64_t size);
-void memory_read_system(gaddr_t address, void *bytes, uint64_t size);
-void memory_write_system(gaddr_t address, const void *bytes, uint64_t size);
-#endif
 typedef struct runtime_atomic_value {
     uint64_t lo, hi; /* CAS的compare/new输入或observed输出；16字节用lo/hi，小宽度只用lo。 */
 } runtime_atomic_value_t;
-#if !defined(_WIN64)
-/* PE32 HOST调用的具体ABI边界；完整访问结果及消费者期限同原入口。 */
-uc_err wow64_mem_access(uc_engine *uc, uint64_t address, uint32_t prot,
-    void *bytes, uint64_t size, bool write);
-void wow64_atomic_cmpxchg(gaddr_t address, unsigned size,
-    const runtime_atomic_value_t *compare, const runtime_atomic_value_t *value,
-    runtime_atomic_value_t *observed);
-#endif
-
 /* memory.h，调用方cputlb；本承载线程、无项目锁、非VEH。直接路径的R/W与对齐由实际TLB语义满足，宽度由当前HOST可执行的原子指令承担；其余使用既有GUEST实际CAS。 */
 /* compare/value 由调用方持有，observed 在正常返回写入真实旧值；不分配或等待。 */
 void runtime_atomic_cmpxchg_direct(uint64_t address, unsigned size,
@@ -48,9 +28,28 @@ typedef struct runtime_memory_view {
     runtime_fetch_t fetch;
     bool redirect;
 } runtime_memory_view_t;
+typedef enum memory_copy_result {
+    MEMORY_COPY_UNAVAILABLE,
+    MEMORY_COPY_COMPLETE,
+    MEMORY_COPY_FAULT,
+} memory_copy_result_t;
 /* 本线程 HOST、无项目锁、非 VEH；从 address 开始返回连续同语义区间。
  * 结果按值交付，不取得内存引用；系统查询实际失败沿既有致命边界。 */
 runtime_memory_view_t runtime_memory_query(gaddr_t address);
+/* Internal HOST query with full-width range and allocation base. A failed
+ * system query follows the existing fatal diagnostic boundary. */
+void memory_query_information(gaddr_t address, MEMORY_BASIC_INFORMATION64 * info);
+bool memory_protect_range(gaddr_t address, uint64_t size, DWORD protection, DWORD * old);
+#if !defined(_WIN64)
+static inline bool memory_uses_amd64(gaddr_t address, uint64_t size)
+{
+    return address > UINTPTR_MAX || size > UINTPTR_MAX || size > UINT64_C(0x100000000) - address;
+}
+#endif
+/* Direct HOST copy after the current memory view has selected a readable or
+ * writable span. The buffers are ordinary HOST pointers. */
+void runtime_memory_read(gaddr_t address, void * bytes, uint64_t size);
+void runtime_memory_write(gaddr_t address, const void * bytes, uint64_t size);
 /* invalid-memory hook 未消费后，调用方用同一Uc同步后的样本PC、真实故障地址及原UC访问类别
  * 填写EXCEPTION_RECORD64，再由本入口写入 uc->win_exit（RUNTIME_EXIT_MEMORY_FAULT）并请求退出内层。
  * 跨页时故障地址取失败片段，不能用请求首址覆盖；ExceptionAddress取样本故障PC，
@@ -84,7 +83,7 @@ void memory_mapping_discard(memory_mapping_t * mapping); /* 消费所有权 */
 /* owner 仅作归属身份，地址/大小/权限按值输入；实际 Windows 分配失败返回 UC_ERR_MAP，成功范围由 owner 关闭时释放。 */
 uc_err memory_script_map(uc_engine * owner, gaddr_t address,
                          uint64_t size, uint32_t perms);
-/* 首选地址分配，供 loader 原始二进制和 Python 鸭子分配方法使用；本线程、非 VEH、无后端锁。
+/* 在 loader 承载 ABI 中为原始映像分配首选地址；本线程、非 VEH、无后端锁。
  * *base 为 0 时由 Windows 选址；非零先请求首选范围，不能取得时再请求 Windows 选址。
  * 成功后输出实际基址；size 为请求字节数，不枚举备用地址。
  * 按 perms 提交并完成 NX/region 登记；取得的 allocation 归 owner，memory_script_close 释放。
@@ -124,8 +123,9 @@ void runtime_redirect_write(uint64_t address, unsigned size, uint64_t value);
  * uc_mem_*使用prot=0，需要时临时取得R/W权限；只读/COW文件视图用PAGE_WRITECOPY，
  * 可共享写视图保持共享写。uc_vmem_*传单一READ/WRITE/EXEC，X取region.current_x，
  * R/W取Windows；guard/noaccess不可读，权限不足返回对应UC_ERR_*_PROT。
- * 每段完整复制后才推进；实际访问未完成返回UC_ERR_READ_UNMAPPED/WRITE_UNMAPPED，
- * 保留已完成前缀，读取失败不消费该段输出，不承诺精确部分完成量。
+ * 每段完整复制后才推进；局部处理器捕获的访问异常返回 UC_ERR_READ_UNMAPPED/WRITE_UNMAPPED，
+ * 保留已完成前缀。读取失败时本段输出无效，精确部分完成量由系统访问决定。
+ * 未处理的原生异常沿系统分派与终止流程。
  * __finally恢复原保护，恢复X时使用PAGE_TARGETS_NO_UPDATE；我方恢复失败沿内部致命边界。
  * 写入及可能部分写入的尝试区段均失效相交TB；归还保护后刷新原生指令缓存。
  * 缓存刷新失败返回UC_ERR_WRITE_UNMAPPED，不回滚已写字节或已发生的TB失效。 */
@@ -143,7 +143,7 @@ uc_err runtime_mem_protect(uc_engine *uc, uint64_t address, uint64_t size, uint3
 /* 按Windows当前区段与请求范围的交集逐段MEM_DECOMMIT，移除实际完成段的region并发布该范围失效。
  * reservation保留至uc关闭，同Uc可重新提交；失败返回UC_ERR_ARG，已完成段不回滚。 */
 uc_err runtime_mem_unmap(uc_engine *uc, uint64_t address, uint64_t size);
-/* 将region块与Windows属性区段取交集，输出分段样本视图；不改变系统状态。
+/* 按传入 Uc 的模式枚举，将 region 块与 Windows 属性区段取交集，输出分段样本视图。
  * R/W取该段实际可访问性，X取可访问性与current_x的交集，guard/noaccess与uc_vmem_*一致，
  * 不用首页属性代表整块。 */
 uc_err runtime_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count);
@@ -161,7 +161,10 @@ bool region_lookup(gaddr_t p, region_info_t * out);
  * 返回 managed/current_x 一致的连续长度；缺口输出 false/false，不取得资源。 */
 uint64_t region_access_segment(gaddr_t address, uint64_t size,
     bool * managed, bool * current_x);
-region_info_t * region_snapshot(uint64_t * count);
+/* HOST 或 GUEST 普通帧，无项目锁、非 VEH。按地址升序复制本次枚举的可见范围。
+ * x86 只取 4 GiB 以下的部分，AMD64 取全部。count 是已复制块数。
+ * 返回前结束表借用，调用方用 common_free 释放数组。 */
+region_info_t * region_snapshot(bool amd64, uint64_t * count);
 /* Current instruction's HOST frame; native page access executes once in GUEST.
  * Normal return carries the actual value/completed store; native exceptions stay with Windows. */
 uint64_t runtime_access_read(uc_engine * uc, uint64_t address, unsigned size);

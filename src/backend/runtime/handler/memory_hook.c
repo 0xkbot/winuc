@@ -28,19 +28,10 @@ NTSYSAPI NTSTATUS NTAPI NtUnmapViewOfSection(HANDLE process, PVOID address);
 NTSYSAPI NTSTATUS NTAPI NtUnmapViewOfSectionEx(HANDLE process, PVOID address, ULONG flags);
 NTSYSAPI NTSTATUS NTAPI NtWriteVirtualMemory(HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written);
 
-#if !defined(WINUC_WOW64_NATIVE)
 static api_export_define_t kernel32_exports[15];
-
 static api_export_define_t kernelbase_exports[25];
-
 static api_export_define_t ntdll_exports[11];
-#endif
 
-#if defined(WINUC_WOW64_NATIVE)
-#define HANDLER_PROCESS() ((HANDLE)(LONG_PTR)-1)
-#else
-#define HANDLER_PROCESS() GetCurrentProcess()
-#endif
 /* These scalar transformations describe only the backend's execution shadow. */
 static DWORD memory_host_protection(DWORD protection)
 {
@@ -59,14 +50,14 @@ static DWORD memory_guest_protection(DWORD protection, bool executable)
 static void allocation_range(gaddr_t address, gaddr_t *base, uint64_t *size)
 {
     MEMORY_BASIC_INFORMATION info = {0};
-    NTSTATUS status = NtQueryVirtualMemory(HANDLER_PROCESS(), (void *)(uintptr_t)address,
+    NTSTATUS status = NtQueryVirtualMemory(GetCurrentProcess(), (void *)(uintptr_t)address,
         MemoryBasicInformation, &info, sizeof(info), NULL);
     if (!NT_SUCCESS(status)) common_failure_fatal("runtime_failure operation=NtQueryVirtualMemory(range) status=0x%x", (unsigned)status);
     *base = (uintptr_t)info.AllocationBase; *size = 0;
     if (info.State == MEM_FREE) return;
     gaddr_t cursor = *base;
     for (;;) {
-        status = NtQueryVirtualMemory(HANDLER_PROCESS(), (void *)(uintptr_t)cursor,
+        status = NtQueryVirtualMemory(GetCurrentProcess(), (void *)(uintptr_t)cursor,
             MemoryBasicInformation, &info, sizeof(info), NULL);
         if (!NT_SUCCESS(status)) {
             common_failure_fatal("runtime_failure operation=NtQueryVirtualMemory(range) status=0x%x", (unsigned)status);
@@ -84,7 +75,7 @@ static bool alloc_commit(DWORD type, DWORD protect, gaddr_t base, uint64_t size)
     bool removed = false;
     if ((type & MEM_COMMIT) && (protect & 0xf0)) {
         DWORD old = 0;
-        NTSTATUS status = NtProtectVirtualMemory(HANDLER_PROCESS(), &(void *){(void *)(uintptr_t)base},
+        NTSTATUS status = NtProtectVirtualMemory(GetCurrentProcess(), &(void *){(void *)(uintptr_t)base},
             &(SIZE_T){(SIZE_T)span}, memory_host_protection(protect), &old);
         if (!NT_SUCCESS(status)) common_failure_fatal("runtime_failure operation=NtProtectVirtualMemory status=0x%x address=0x%llx size=0x%llx", (unsigned)status, (unsigned long long)base, (unsigned long long)span);
         removed = true;
@@ -124,46 +115,14 @@ static void cache_flush_request(const void *address, SIZE_T size)
     gaddr_t cursor = (uintptr_t)address, end = cursor + size;
     while (cursor < end) {
         MEMORY_BASIC_INFORMATION info = {0};
-        NTSTATUS status = NtQueryVirtualMemory(HANDLER_PROCESS(), (void *)(uintptr_t)cursor,
-            MemoryBasicInformation, &info, sizeof(info), NULL);
-        if (status < 0) common_failure_fatal("runtime_failure operation=NtQueryVirtualMemory(flush) status=0x%08x", (unsigned)status);
+        if (!VirtualQuery((void *)(uintptr_t)cursor, &info, sizeof(info)))
+            common_failure_fatal("runtime_failure operation=VirtualQuery(flush) error=%u", (unsigned)GetLastError());
         if (info.Type == MEM_IMAGE || info.Type == MEM_MAPPED) { runtime_cache_flush(); return; }
         cursor = (uintptr_t)info.BaseAddress + info.RegionSize;
     }
     runtime_cache_invalidate((uintptr_t)address, size);
 }
 
-#if defined(WINUC_WOW64_NATIVE)
-NTSYSAPI NTSTATUS NTAPI RtlDosPathNameToNtPathName_U_WithStatus(PCWSTR, PUNICODE_STRING, PWSTR *, PVOID);
-VOID NTAPI RtlFreeUnicodeString(PUNICODE_STRING);
-NTSTATUS NTAPI NtCreateFile(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
-    PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
-NTSYSAPI NTSTATUS NTAPI NtWriteFile(HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID, PIO_STATUS_BLOCK,
-    PVOID, ULONG, PLARGE_INTEGER, PULONG);
-static HANDLE archive_open(const wchar_t *path, bool directory)
-{
-    UNICODE_STRING name = {0};
-    NTSTATUS status = RtlDosPathNameToNtPathName_U_WithStatus(path, &name, NULL, NULL);
-    if (status < 0) common_failure_fatal("runtime_failure operation=RtlDosPathNameToNtPathName_U_WithStatus(archive) status=0x%08x", (unsigned)status);
-    OBJECT_ATTRIBUTES attributes = {0};
-    attributes.Length = sizeof(attributes);
-    attributes.ObjectName = &name;
-    attributes.Attributes = 0x40;
-    IO_STATUS_BLOCK io = {0};
-    HANDLE file = NULL;
-    status = NtCreateFile(&file, directory ? FILE_LIST_DIRECTORY | SYNCHRONIZE : GENERIC_WRITE | SYNCHRONIZE,
-        &attributes, &io, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
-        directory ? 3 : 5, 0x20 | (directory ? 1 : 0x40), NULL, 0);
-    RtlFreeUnicodeString(&name);
-    if (status < 0) common_failure_fatal("runtime_failure operation=NtCreateFile(archive) status=0x%08x", (unsigned)status);
-    return file;
-}
-static void archive_close(HANDLE file)
-{
-    NTSTATUS status = NtClose(file);
-    if (status < 0) common_failure_fatal("runtime_failure operation=NtClose(archive) status=0x%08x", (unsigned)status);
-}
-#endif
 enum { NAME_BYTES = 0x10000, WRITE_CHUNK = 0x10000 };
 static void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buffer,
     uint64_t size, bool success)
@@ -182,50 +141,31 @@ static void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buff
     path = common_alloc(((uint64_t)(length - begin) + 128) * sizeof(wchar_t));
     _snwprintf(path, length - begin + 128, L"dumps\\%.*ls_0x%llx_0x%llx_%ls.bin", (int)(length - begin), name->Buffer + begin,
         (unsigned long long)address, (unsigned long long)size, success ? L"True" : L"False");
-#if defined(WINUC_WOW64_NATIVE)
-    archive_close(archive_open(L"dumps", true));
-    file = archive_open(path, false);
-#else
     if (!CreateDirectoryW(L"dumps", NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
         common_failure_fatal("runtime_failure operation=CreateDirectoryW(archive) error=%u", (unsigned)GetLastError());
     file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) common_failure_fatal("runtime_failure operation=CreateFileW(archive) error=%u", (unsigned)GetLastError());
-#endif
     chunk = common_alloc(WRITE_CHUNK);
     for (uint64_t offset = 0; offset < size;) {
         DWORD request = (DWORD)(size - offset > WRITE_CHUNK ? WRITE_CHUNK : size - offset), written = 0;
         const void *source = (const void *)(uintptr_t)(buffer + offset);
         memcpy(chunk, source, request);
-#if defined(WINUC_WOW64_NATIVE)
-        IO_STATUS_BLOCK io = {0};
-        NTSTATUS write_status = NtWriteFile(file, NULL, NULL, NULL, &io, chunk, request, NULL, NULL);
-        if (write_status < 0) common_failure_fatal("runtime_failure operation=NtWriteFile(archive) status=0x%08x", (unsigned)write_status);
-        written = (DWORD)io.Information;
-#else
         if (!WriteFile(file, chunk, request, &written, NULL) || written != request)
             common_failure_fatal("runtime_failure operation=WriteFile(archive) error=%u source=0x%llx request=%u written=%u", (unsigned)GetLastError(), (unsigned long long)(buffer + offset), (unsigned)request, (unsigned)written);
-#endif
         offset += written;
     }
-#if defined(WINUC_WOW64_NATIVE)
-    archive_close(file);
-#else
     if (!CloseHandle(file)) common_failure_fatal("runtime_failure operation=CloseHandle(archive) error=%u", (unsigned)GetLastError());
-#endif
     file = INVALID_HANDLE_VALUE;
-    trace_log("跨进程写入归档：%ls", path);
+    char *utf8 = call_format_wide(path, wcslen(path));
+    trace_log("跨进程写入归档：%s", utf8);
+    common_free(utf8);
     } __finally {
-#if defined(WINUC_WOW64_NATIVE)
-        if (file != INVALID_HANDLE_VALUE) archive_close(file);
-#else
         if (file != INVALID_HANDLE_VALUE && !CloseHandle(file))
             common_failure_fatal("runtime_failure operation=CloseHandle(archive) error=%u", (unsigned)GetLastError());
-#endif
         common_free(chunk); common_free(path); common_free(name_buffer);
     }
 }
 
-#if !defined(WINUC_WOW64_NATIVE)
 static LPVOID WINAPI hook_kernel32_virtual_alloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect)
 {
     LPVOID result = ((__typeof__(&VirtualAlloc))(uintptr_t)kernel32_exports[0].function->target)(address, size, type, protect);
@@ -236,14 +176,14 @@ static LPVOID WINAPI hook_kernel32_virtual_alloc(LPVOID address, SIZE_T size, DW
 static LPVOID WINAPI hook_kernel32_virtual_alloc_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect)
 {
     LPVOID result = ((__typeof__(&VirtualAllocEx))(uintptr_t)kernel32_exports[1].function->target)(process, address, size, type, protect);
-    if (result != 0 && (NtCompareObjects(process, HANDLER_PROCESS()) == 0)) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
+    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
     return result;
 }
 
 static LPVOID WINAPI hook_kernel32_virtual_alloc_ex_numa(HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect, DWORD node)
 {
     LPVOID result = ((__typeof__(&VirtualAllocExNuma))(uintptr_t)kernel32_exports[2].function->target)(process, address, size, type, protect, node);
-    if (result != 0 && (NtCompareObjects(process, HANDLER_PROCESS()) == 0)) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
+    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
     return result;
 }
 
@@ -268,7 +208,7 @@ static BOOL WINAPI hook_kernel32_virtual_protect(LPVOID address, SIZE_T size, DW
 
 static BOOL WINAPI hook_kernel32_virtual_protect_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD protect, PDWORD previous)
 {
-    bool self = NtCompareObjects(process, HANDLER_PROCESS()) == 0;
+    bool self = NtCompareObjects(process, GetCurrentProcess()) == 0;
     region_info_t before = {0};
     bool fix = self && region_lookup((uintptr_t)address, &before) && !before.host_x;
     BOOL result = ((__typeof__(&VirtualProtectEx))(uintptr_t)kernel32_exports[4].function->target)(process, address, size, protect, previous);
@@ -302,7 +242,7 @@ static BOOL WINAPI hook_kernel32_virtual_free(LPVOID address, SIZE_T size, DWORD
 static BOOL WINAPI hook_kernel32_virtual_free_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD type)
 {
     gaddr_t base = 0; uint64_t span = 0;
-    bool self = NtCompareObjects(process, HANDLER_PROCESS()) == 0;
+    bool self = NtCompareObjects(process, GetCurrentProcess()) == 0;
     if (self && (type & MEM_RELEASE) && size == 0) allocation_range((uintptr_t)address, &base, &span);
     BOOL result = ((__typeof__(&VirtualFreeEx))(uintptr_t)kernel32_exports[6].function->target)(process, address, size, type);
     if (result != 0 && self) {
@@ -316,7 +256,7 @@ static BOOL WINAPI hook_kernel32_virtual_free_ex(HANDLE process, LPVOID address,
 static BOOL WINAPI hook_kernel32_flush_instruction_cache(HANDLE process, LPCVOID address, SIZE_T size)
 {
     BOOL result = ((__typeof__(&FlushInstructionCache))(uintptr_t)kernel32_exports[7].function->target)(process, address, size);
-    if (result != 0 && (NtCompareObjects(process, HANDLER_PROCESS()) == 0)) cache_flush_request(address, size);
+    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) cache_flush_request(address, size);
     return result;
 }
 
@@ -337,7 +277,7 @@ static SIZE_T WINAPI hook_kernel32_virtual_query(LPCVOID address, PMEMORY_BASIC_
 static SIZE_T WINAPI hook_kernel32_virtual_query_ex(HANDLE process, LPCVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T length)
 {
     SIZE_T result = ((__typeof__(&VirtualQueryEx))(uintptr_t)kernel32_exports[9].function->target)(process, address, info, length);
-    if (result != 0 && (NtCompareObjects(process, HANDLER_PROCESS()) == 0)) {
+    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) {
         MEMORY_BASIC_INFORMATION *native = info;
         MEMORY_BASIC_INFORMATION64 view = {0};
         view.BaseAddress = (uintptr_t)native->BaseAddress; view.AllocationBase = (uintptr_t)native->AllocationBase;
@@ -351,7 +291,7 @@ static SIZE_T WINAPI hook_kernel32_virtual_query_ex(HANDLE process, LPCVOID addr
 static PVOID WINAPI hook_kernelbase_virtual_alloc2(HANDLE process, PVOID address, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count)
 {
     PVOID result = ((__typeof__(&VirtualAlloc2))(uintptr_t)kernelbase_exports[0].function->target)(process, address, size, type, protect, parameters, count);
-    if (result != 0 && (process == NULL || NtCompareObjects(process, HANDLER_PROCESS()) == 0)) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
+    if (result != 0 && (process == NULL || NtCompareObjects(process, GetCurrentProcess()) == 0)) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
     return result;
 }
 
@@ -365,7 +305,7 @@ static PVOID WINAPI hook_kernelbase_virtual_alloc_from_app(PVOID address, SIZE_T
 static PVOID WINAPI hook_kernelbase_virtual_alloc2_from_app(HANDLE process, PVOID address, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count)
 {
     PVOID result = ((__typeof__(&VirtualAlloc2FromApp))(uintptr_t)kernelbase_exports[2].function->target)(process, address, size, type, protect, parameters, count);
-    if (result != 0 && (process == NULL || NtCompareObjects(process, HANDLER_PROCESS()) == 0)) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
+    if (result != 0 && (process == NULL || NtCompareObjects(process, GetCurrentProcess()) == 0)) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
     return result;
 }
 
@@ -387,28 +327,27 @@ static BOOL WINAPI hook_kernelbase_virtual_protect_from_app(PVOID address, SIZE_
     }
     return result;
 }
-#endif
 
-HANDLER_LOCAL NTSTATUS NTAPI hook_ntdll_nt_allocate_virtual_memory(HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect)
+static NTSTATUS NTAPI hook_ntdll_nt_allocate_virtual_memory(HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect)
 {
-    NTSTATUS result = ((__typeof__(&NtAllocateVirtualMemory))(uintptr_t)HANDLER_ORIGINAL(NtAllocateVirtualMemory, ntdll_exports[0]))(process, address, zero_bits, size, type, protect);
-    if (NT_SUCCESS(result) && (NtCompareObjects(process, HANDLER_PROCESS()) == 0)) alloc_commit(type, protect, (uintptr_t)*address, (uint64_t)*size);
+    NTSTATUS result = ((__typeof__(&NtAllocateVirtualMemory))(uintptr_t)ntdll_exports[0].function->target)(process, address, zero_bits, size, type, protect);
+    if (NT_SUCCESS(result) && (NtCompareObjects(process, GetCurrentProcess()) == 0)) alloc_commit(type, protect, (uintptr_t)*address, (uint64_t)*size);
     return result;
 }
 
-HANDLER_LOCAL NTSTATUS NTAPI hook_ntdll_nt_allocate_virtual_memory_ex(HANDLE process, PVOID *address, PSIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count)
+static NTSTATUS NTAPI hook_ntdll_nt_allocate_virtual_memory_ex(HANDLE process, PVOID *address, PSIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count)
 {
-    NTSTATUS result = ((__typeof__(&NtAllocateVirtualMemoryEx))(uintptr_t)HANDLER_ORIGINAL(NtAllocateVirtualMemoryEx, ntdll_exports[1]))(process, address, size, type, protect, parameters, count);
-    if (NT_SUCCESS(result) && (NtCompareObjects(process, HANDLER_PROCESS()) == 0)) alloc_commit(type, protect, (uintptr_t)*address, (uint64_t)*size);
+    NTSTATUS result = ((__typeof__(&NtAllocateVirtualMemoryEx))(uintptr_t)ntdll_exports[1].function->target)(process, address, size, type, protect, parameters, count);
+    if (NT_SUCCESS(result) && (NtCompareObjects(process, GetCurrentProcess()) == 0)) alloc_commit(type, protect, (uintptr_t)*address, (uint64_t)*size);
     return result;
 }
 
-HANDLER_LOCAL NTSTATUS NTAPI hook_ntdll_nt_protect_virtual_memory(HANDLE process, PVOID *address, PSIZE_T size, ULONG protect, PULONG previous)
+static NTSTATUS NTAPI hook_ntdll_nt_protect_virtual_memory(HANDLE process, PVOID *address, PSIZE_T size, ULONG protect, PULONG previous)
 {
-    bool self = NtCompareObjects(process, HANDLER_PROCESS()) == 0;
+    bool self = NtCompareObjects(process, GetCurrentProcess()) == 0;
     region_info_t before = {0};
     bool fix = self && region_lookup((uintptr_t)*address, &before) && !before.host_x;
-    NTSTATUS result = ((__typeof__(&NtProtectVirtualMemory))(uintptr_t)HANDLER_ORIGINAL(NtProtectVirtualMemory, ntdll_exports[2]))(process, address, size, protect, previous);
+    NTSTATUS result = ((__typeof__(&NtProtectVirtualMemory))(uintptr_t)ntdll_exports[2].function->target)(process, address, size, protect, previous);
     if (NT_SUCCESS(result) && self) {
         gaddr_t base = (uintptr_t)*address & ~(uint64_t)(g_page_size - 1);
         uint64_t span = (((uintptr_t)*address + *size + g_page_size - 1) & ~(uint64_t)(g_page_size - 1)) - base;
@@ -423,11 +362,11 @@ HANDLER_LOCAL NTSTATUS NTAPI hook_ntdll_nt_protect_virtual_memory(HANDLE process
     return result;
 }
 
-HANDLER_LOCAL NTSTATUS NTAPI hook_ntdll_nt_free_virtual_memory(HANDLE process, PVOID *address, PSIZE_T size, ULONG type)
+static NTSTATUS NTAPI hook_ntdll_nt_free_virtual_memory(HANDLE process, PVOID *address, PSIZE_T size, ULONG type)
 {
     gaddr_t base = 0; uint64_t span = 0;
-    bool self = NtCompareObjects(process, HANDLER_PROCESS()) == 0;
-    NTSTATUS result = ((__typeof__(&NtFreeVirtualMemory))(uintptr_t)HANDLER_ORIGINAL(NtFreeVirtualMemory, ntdll_exports[3]))(process, address, size, type);
+    bool self = NtCompareObjects(process, GetCurrentProcess()) == 0;
+    NTSTATUS result = ((__typeof__(&NtFreeVirtualMemory))(uintptr_t)ntdll_exports[3].function->target)(process, address, size, type);
     if (NT_SUCCESS(result) && self) {
         base = (uintptr_t)*address; span = *size;
         if (type & MEM_RELEASE) memory_release(base, span); else runtime_cache_invalidate(base, span);
@@ -435,17 +374,17 @@ HANDLER_LOCAL NTSTATUS NTAPI hook_ntdll_nt_free_virtual_memory(HANDLE process, P
     return result;
 }
 
-HANDLER_LOCAL NTSTATUS NTAPI hook_ntdll_nt_flush_instruction_cache(HANDLE process, PVOID address, SIZE_T size)
+static NTSTATUS NTAPI hook_ntdll_nt_flush_instruction_cache(HANDLE process, PVOID address, SIZE_T size)
 {
-    NTSTATUS result = ((__typeof__(&NtFlushInstructionCache))(uintptr_t)HANDLER_ORIGINAL(NtFlushInstructionCache, ntdll_exports[4]))(process, address, size);
-    if (NT_SUCCESS(result) && (NtCompareObjects(process, HANDLER_PROCESS()) == 0)) cache_flush_request(address, size);
+    NTSTATUS result = ((__typeof__(&NtFlushInstructionCache))(uintptr_t)ntdll_exports[4].function->target)(process, address, size);
+    if (NT_SUCCESS(result) && (NtCompareObjects(process, GetCurrentProcess()) == 0)) cache_flush_request(address, size);
     return result;
 }
 
-HANDLER_LOCAL NTSTATUS NTAPI hook_ntdll_nt_query_virtual_memory(HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length, PSIZE_T returned)
+static NTSTATUS NTAPI hook_ntdll_nt_query_virtual_memory(HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length, PSIZE_T returned)
 {
-    NTSTATUS result = ((__typeof__(&NtQueryVirtualMemory))(uintptr_t)HANDLER_ORIGINAL(NtQueryVirtualMemory, ntdll_exports[5]))(process, address, info_class, info, length, returned);
-    if (NT_SUCCESS(result) && (NtCompareObjects(process, HANDLER_PROCESS()) == 0) && info_class == MemoryBasicInformation) {
+    NTSTATUS result = ((__typeof__(&NtQueryVirtualMemory))(uintptr_t)ntdll_exports[5].function->target)(process, address, info_class, info, length, returned);
+    if (NT_SUCCESS(result) && (NtCompareObjects(process, GetCurrentProcess()) == 0) && info_class == MemoryBasicInformation) {
         MEMORY_BASIC_INFORMATION *native = info;
         MEMORY_BASIC_INFORMATION64 view = {0};
         view.BaseAddress = (uintptr_t)native->BaseAddress; view.AllocationBase = (uintptr_t)native->AllocationBase;
@@ -456,20 +395,13 @@ HANDLER_LOCAL NTSTATUS NTAPI hook_ntdll_nt_query_virtual_memory(HANDLE process, 
     return result;
 }
 
-#if !defined(WINUC_WOW64_NATIVE)
 static LPVOID WINAPI hook_kernel32_map_view_of_file(HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size)
 {
     LPVOID result = ((__typeof__(&MapViewOfFile))(uintptr_t)kernel32_exports[10].function->target)(mapping, access, offset_high, offset_low, size);
     if (result != 0) {
         gaddr_t base = 0; uint64_t span = 0; allocation_range((uintptr_t)result, &base, &span);
         MEMORY_BASIC_INFORMATION info = {0};
-        #if defined(WINUC_WOW64_NATIVE)
-        NTSTATUS query_status = NtQueryVirtualMemory(HANDLER_PROCESS(), (void *)(uintptr_t)base,
-            MemoryBasicInformation, &info, sizeof(info), NULL);
-        if (query_status < 0) common_failure_fatal("runtime_failure operation=NtQueryVirtualMemory(map) status=0x%08x", (unsigned)query_status);
-#else
         if (!VirtualQuery((void *)(uintptr_t)base, &info, sizeof(info))) common_failure_fatal("runtime_failure operation=VirtualQuery(map) error=%u", (unsigned)GetLastError());
-#endif
         if (info.Type == MEM_IMAGE) {
             const IMAGE_DOS_HEADER *dos = (void *)(uintptr_t)base;
             const IMAGE_NT_HEADERS *headers = (void *)(uintptr_t)(base + dos->e_lfanew);
@@ -486,13 +418,7 @@ static LPVOID WINAPI hook_kernel32_map_view_of_file_ex(HANDLE mapping, DWORD acc
     if (result != 0) {
         gaddr_t base = 0; uint64_t span = 0; allocation_range((uintptr_t)result, &base, &span);
         MEMORY_BASIC_INFORMATION info = {0};
-        #if defined(WINUC_WOW64_NATIVE)
-        NTSTATUS query_status = NtQueryVirtualMemory(HANDLER_PROCESS(), (void *)(uintptr_t)base,
-            MemoryBasicInformation, &info, sizeof(info), NULL);
-        if (query_status < 0) common_failure_fatal("runtime_failure operation=NtQueryVirtualMemory(map) status=0x%08x", (unsigned)query_status);
-#else
         if (!VirtualQuery((void *)(uintptr_t)base, &info, sizeof(info))) common_failure_fatal("runtime_failure operation=VirtualQuery(map) error=%u", (unsigned)GetLastError());
-#endif
         if (info.Type == MEM_IMAGE) {
             const IMAGE_DOS_HEADER *dos = (void *)(uintptr_t)base;
             const IMAGE_NT_HEADERS *headers = (void *)(uintptr_t)(base + dos->e_lfanew);
@@ -509,13 +435,7 @@ static LPVOID WINAPI hook_kernel32_map_view_of_file_ex_numa(HANDLE mapping, DWOR
     if (result != 0) {
         gaddr_t base = 0; uint64_t span = 0; allocation_range((uintptr_t)result, &base, &span);
         MEMORY_BASIC_INFORMATION info = {0};
-        #if defined(WINUC_WOW64_NATIVE)
-        NTSTATUS query_status = NtQueryVirtualMemory(HANDLER_PROCESS(), (void *)(uintptr_t)base,
-            MemoryBasicInformation, &info, sizeof(info), NULL);
-        if (query_status < 0) common_failure_fatal("runtime_failure operation=NtQueryVirtualMemory(map) status=0x%08x", (unsigned)query_status);
-#else
         if (!VirtualQuery((void *)(uintptr_t)base, &info, sizeof(info))) common_failure_fatal("runtime_failure operation=VirtualQuery(map) error=%u", (unsigned)GetLastError());
-#endif
         if (info.Type == MEM_IMAGE) {
             const IMAGE_DOS_HEADER *dos = (void *)(uintptr_t)base;
             const IMAGE_NT_HEADERS *headers = (void *)(uintptr_t)(base + dos->e_lfanew);
@@ -540,16 +460,10 @@ static BOOL WINAPI hook_kernel32_unmap_view_of_file(LPCVOID address)
 static PVOID WINAPI hook_kernelbase_map_view_of_file3(HANDLE mapping, HANDLE process, PVOID address, ULONG64 offset, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count)
 {
     PVOID result = ((__typeof__(&MapViewOfFile3))(uintptr_t)kernelbase_exports[4].function->target)(mapping, process, address, offset, size, type, protect, parameters, count);
-    if (result != 0 && (NtCompareObjects(process, HANDLER_PROCESS()) == 0)) {
+    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) {
         gaddr_t base = 0; uint64_t span = 0; allocation_range((uintptr_t)result, &base, &span);
         MEMORY_BASIC_INFORMATION info = {0};
-        #if defined(WINUC_WOW64_NATIVE)
-        NTSTATUS query_status = NtQueryVirtualMemory(HANDLER_PROCESS(), (void *)(uintptr_t)base,
-            MemoryBasicInformation, &info, sizeof(info), NULL);
-        if (query_status < 0) common_failure_fatal("runtime_failure operation=NtQueryVirtualMemory(map) status=0x%08x", (unsigned)query_status);
-#else
         if (!VirtualQuery((void *)(uintptr_t)base, &info, sizeof(info))) common_failure_fatal("runtime_failure operation=VirtualQuery(map) error=%u", (unsigned)GetLastError());
-#endif
         if (info.Type == MEM_IMAGE) {
             const IMAGE_DOS_HEADER *dos = (void *)(uintptr_t)base;
             const IMAGE_NT_HEADERS *headers = (void *)(uintptr_t)(base + dos->e_lfanew);
@@ -563,16 +477,10 @@ static PVOID WINAPI hook_kernelbase_map_view_of_file3(HANDLE mapping, HANDLE pro
 static PVOID WINAPI hook_kernelbase_map_view_of_file3_from_app(HANDLE mapping, HANDLE process, PVOID address, ULONG64 offset, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count)
 {
     PVOID result = ((__typeof__(&MapViewOfFile3FromApp))(uintptr_t)kernelbase_exports[5].function->target)(mapping, process, address, offset, size, type, protect, parameters, count);
-    if (result != 0 && (NtCompareObjects(process, HANDLER_PROCESS()) == 0)) {
+    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) {
         gaddr_t base = 0; uint64_t span = 0; allocation_range((uintptr_t)result, &base, &span);
         MEMORY_BASIC_INFORMATION info = {0};
-        #if defined(WINUC_WOW64_NATIVE)
-        NTSTATUS query_status = NtQueryVirtualMemory(HANDLER_PROCESS(), (void *)(uintptr_t)base,
-            MemoryBasicInformation, &info, sizeof(info), NULL);
-        if (query_status < 0) common_failure_fatal("runtime_failure operation=NtQueryVirtualMemory(map) status=0x%08x", (unsigned)query_status);
-#else
         if (!VirtualQuery((void *)(uintptr_t)base, &info, sizeof(info))) common_failure_fatal("runtime_failure operation=VirtualQuery(map) error=%u", (unsigned)GetLastError());
-#endif
         if (info.Type == MEM_IMAGE) {
             const IMAGE_DOS_HEADER *dos = (void *)(uintptr_t)base;
             const IMAGE_NT_HEADERS *headers = (void *)(uintptr_t)(base + dos->e_lfanew);
@@ -589,13 +497,7 @@ static PVOID WINAPI hook_kernelbase_map_view_of_file_from_app(HANDLE mapping, UL
     if (result != 0) {
         gaddr_t base = 0; uint64_t span = 0; allocation_range((uintptr_t)result, &base, &span);
         MEMORY_BASIC_INFORMATION info = {0};
-        #if defined(WINUC_WOW64_NATIVE)
-        NTSTATUS query_status = NtQueryVirtualMemory(HANDLER_PROCESS(), (void *)(uintptr_t)base,
-            MemoryBasicInformation, &info, sizeof(info), NULL);
-        if (query_status < 0) common_failure_fatal("runtime_failure operation=NtQueryVirtualMemory(map) status=0x%08x", (unsigned)query_status);
-#else
         if (!VirtualQuery((void *)(uintptr_t)base, &info, sizeof(info))) common_failure_fatal("runtime_failure operation=VirtualQuery(map) error=%u", (unsigned)GetLastError());
-#endif
         if (info.Type == MEM_IMAGE) {
             const IMAGE_DOS_HEADER *dos = (void *)(uintptr_t)base;
             const IMAGE_NT_HEADERS *headers = (void *)(uintptr_t)(base + dos->e_lfanew);
@@ -609,16 +511,10 @@ static PVOID WINAPI hook_kernelbase_map_view_of_file_from_app(HANDLE mapping, UL
 static PVOID WINAPI hook_kernelbase_map_view_of_file_numa2(HANDLE mapping, HANDLE process, ULONG64 offset, PVOID address, SIZE_T size, ULONG type, ULONG protect, ULONG node)
 {
     PVOID result = ((__typeof__(&MapViewOfFileNuma2))(uintptr_t)kernelbase_exports[7].function->target)(mapping, process, offset, address, size, type, protect, node);
-    if (result != 0 && (NtCompareObjects(process, HANDLER_PROCESS()) == 0)) {
+    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) {
         gaddr_t base = 0; uint64_t span = 0; allocation_range((uintptr_t)result, &base, &span);
         MEMORY_BASIC_INFORMATION info = {0};
-        #if defined(WINUC_WOW64_NATIVE)
-        NTSTATUS query_status = NtQueryVirtualMemory(HANDLER_PROCESS(), (void *)(uintptr_t)base,
-            MemoryBasicInformation, &info, sizeof(info), NULL);
-        if (query_status < 0) common_failure_fatal("runtime_failure operation=NtQueryVirtualMemory(map) status=0x%08x", (unsigned)query_status);
-#else
         if (!VirtualQuery((void *)(uintptr_t)base, &info, sizeof(info))) common_failure_fatal("runtime_failure operation=VirtualQuery(map) error=%u", (unsigned)GetLastError());
-#endif
         if (info.Type == MEM_IMAGE) {
             const IMAGE_DOS_HEADER *dos = (void *)(uintptr_t)base;
             const IMAGE_NT_HEADERS *headers = (void *)(uintptr_t)(base + dos->e_lfanew);
@@ -632,7 +528,7 @@ static PVOID WINAPI hook_kernelbase_map_view_of_file_numa2(HANDLE mapping, HANDL
 static BOOL WINAPI hook_kernelbase_unmap_view_of_file2(HANDLE process, PVOID address, ULONG flags)
 {
     gaddr_t base = 0; uint64_t span = 0;
-    bool self = NtCompareObjects(process, HANDLER_PROCESS()) == 0;
+    bool self = NtCompareObjects(process, GetCurrentProcess()) == 0;
     if (self) allocation_range((uintptr_t)address, &base, &span);
     BOOL result = ((__typeof__(&UnmapViewOfFile2))(uintptr_t)kernelbase_exports[8].function->target)(process, address, flags);
     if (result != 0 && self) {
@@ -651,21 +547,14 @@ static BOOL WINAPI hook_kernelbase_unmap_view_of_file_ex(PVOID address, ULONG fl
     }
     return result;
 }
-#endif
 
-HANDLER_LOCAL NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section(HANDLE section, HANDLE process, PVOID *address, ULONG_PTR zero_bits, SIZE_T commit_size, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG inherit, ULONG type, ULONG protect)
+static NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section(HANDLE section, HANDLE process, PVOID *address, ULONG_PTR zero_bits, SIZE_T commit_size, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG inherit, ULONG type, ULONG protect)
 {
-    NTSTATUS result = ((__typeof__(&NtMapViewOfSection))(uintptr_t)HANDLER_ORIGINAL(NtMapViewOfSection, ntdll_exports[6]))(section, process, address, zero_bits, commit_size, offset, view_size, inherit, type, protect);
-    if (NT_SUCCESS(result) && (NtCompareObjects(process, HANDLER_PROCESS()) == 0)) {
+    NTSTATUS result = ((__typeof__(&NtMapViewOfSection))(uintptr_t)ntdll_exports[6].function->target)(section, process, address, zero_bits, commit_size, offset, view_size, inherit, type, protect);
+    if (NT_SUCCESS(result) && (NtCompareObjects(process, GetCurrentProcess()) == 0)) {
         gaddr_t base = (uintptr_t)*address; uint64_t span = *view_size;
         MEMORY_BASIC_INFORMATION info = {0};
-        #if defined(WINUC_WOW64_NATIVE)
-        NTSTATUS query_status = NtQueryVirtualMemory(HANDLER_PROCESS(), (void *)(uintptr_t)base,
-            MemoryBasicInformation, &info, sizeof(info), NULL);
-        if (query_status < 0) common_failure_fatal("runtime_failure operation=NtQueryVirtualMemory(map) status=0x%08x", (unsigned)query_status);
-#else
         if (!VirtualQuery((void *)(uintptr_t)base, &info, sizeof(info))) common_failure_fatal("runtime_failure operation=VirtualQuery(map) error=%u", (unsigned)GetLastError());
-#endif
         if (info.Type == MEM_IMAGE) {
             const IMAGE_DOS_HEADER *dos = (void *)(uintptr_t)base;
             const IMAGE_NT_HEADERS *headers = (void *)(uintptr_t)(base + dos->e_lfanew);
@@ -676,19 +565,13 @@ HANDLER_LOCAL NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section(HANDLE section, H
     return result;
 }
 
-HANDLER_LOCAL NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section_ex(HANDLE section, HANDLE process, PVOID *address, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count)
+static NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section_ex(HANDLE section, HANDLE process, PVOID *address, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count)
 {
-    NTSTATUS result = ((__typeof__(&NtMapViewOfSectionEx))(uintptr_t)HANDLER_ORIGINAL(NtMapViewOfSectionEx, ntdll_exports[7]))(section, process, address, offset, view_size, type, protect, parameters, count);
-    if (NT_SUCCESS(result) && (NtCompareObjects(process, HANDLER_PROCESS()) == 0)) {
+    NTSTATUS result = ((__typeof__(&NtMapViewOfSectionEx))(uintptr_t)ntdll_exports[7].function->target)(section, process, address, offset, view_size, type, protect, parameters, count);
+    if (NT_SUCCESS(result) && (NtCompareObjects(process, GetCurrentProcess()) == 0)) {
         gaddr_t base = (uintptr_t)*address; uint64_t span = *view_size;
         MEMORY_BASIC_INFORMATION info = {0};
-        #if defined(WINUC_WOW64_NATIVE)
-        NTSTATUS query_status = NtQueryVirtualMemory(HANDLER_PROCESS(), (void *)(uintptr_t)base,
-            MemoryBasicInformation, &info, sizeof(info), NULL);
-        if (query_status < 0) common_failure_fatal("runtime_failure operation=NtQueryVirtualMemory(map) status=0x%08x", (unsigned)query_status);
-#else
         if (!VirtualQuery((void *)(uintptr_t)base, &info, sizeof(info))) common_failure_fatal("runtime_failure operation=VirtualQuery(map) error=%u", (unsigned)GetLastError());
-#endif
         if (info.Type == MEM_IMAGE) {
             const IMAGE_DOS_HEADER *dos = (void *)(uintptr_t)base;
             const IMAGE_NT_HEADERS *headers = (void *)(uintptr_t)(base + dos->e_lfanew);
@@ -699,12 +582,12 @@ HANDLER_LOCAL NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section_ex(HANDLE section
     return result;
 }
 
-HANDLER_LOCAL NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section(HANDLE process, PVOID address)
+static NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section(HANDLE process, PVOID address)
 {
     gaddr_t base = 0; uint64_t span = 0;
-    bool self = NtCompareObjects(process, HANDLER_PROCESS()) == 0;
+    bool self = NtCompareObjects(process, GetCurrentProcess()) == 0;
     if (self) allocation_range((uintptr_t)address, &base, &span);
-    NTSTATUS result = ((__typeof__(&NtUnmapViewOfSection))(uintptr_t)HANDLER_ORIGINAL(NtUnmapViewOfSection, ntdll_exports[8]))(process, address);
+    NTSTATUS result = ((__typeof__(&NtUnmapViewOfSection))(uintptr_t)ntdll_exports[8].function->target)(process, address);
     if (NT_SUCCESS(result) && self) {
         /* Unmap range was captured before the native call. */
         region_remove(base, span); runtime_cache_invalidate(base, span);
@@ -712,12 +595,12 @@ HANDLER_LOCAL NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section(HANDLE process,
     return result;
 }
 
-HANDLER_LOCAL NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section_ex(HANDLE process, PVOID address, ULONG flags)
+static NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section_ex(HANDLE process, PVOID address, ULONG flags)
 {
     gaddr_t base = 0; uint64_t span = 0;
-    bool self = NtCompareObjects(process, HANDLER_PROCESS()) == 0;
+    bool self = NtCompareObjects(process, GetCurrentProcess()) == 0;
     if (self) allocation_range((uintptr_t)address, &base, &span);
-    NTSTATUS result = ((__typeof__(&NtUnmapViewOfSectionEx))(uintptr_t)HANDLER_ORIGINAL(NtUnmapViewOfSectionEx, ntdll_exports[9]))(process, address, flags);
+    NTSTATUS result = ((__typeof__(&NtUnmapViewOfSectionEx))(uintptr_t)ntdll_exports[9].function->target)(process, address, flags);
     if (NT_SUCCESS(result) && self) {
         /* Unmap range was captured before the native call. */
         region_remove(base, span); runtime_cache_invalidate(base, span);
@@ -725,25 +608,22 @@ HANDLER_LOCAL NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section_ex(HANDLE proce
     return result;
 }
 
-#if !defined(WINUC_WOW64_NATIVE)
 static BOOL WINAPI hook_kernel32_write_process_memory(HANDLE process, LPVOID address, LPCVOID buffer, SIZE_T size, SIZE_T *written)
 {
     BOOL result = ((__typeof__(&WriteProcessMemory))(uintptr_t)kernel32_exports[14].function->target)(process, address, buffer, size, written);
-    if (NtCompareObjects(process, HANDLER_PROCESS()) == 0) runtime_cache_invalidate((uintptr_t)address, size);
+    if (NtCompareObjects(process, GetCurrentProcess()) == 0) runtime_cache_invalidate((uintptr_t)address, size);
     else if (size > 0x100) memory_archive_write((uintptr_t)process, (uintptr_t)address, (uintptr_t)buffer, size, result != 0);
     return result;
 }
-#endif
 
-HANDLER_LOCAL NTSTATUS NTAPI hook_ntdll_nt_write_virtual_memory(HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written)
+static NTSTATUS NTAPI hook_ntdll_nt_write_virtual_memory(HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written)
 {
-    NTSTATUS result = ((__typeof__(&NtWriteVirtualMemory))(uintptr_t)HANDLER_ORIGINAL(NtWriteVirtualMemory, ntdll_exports[10]))(process, address, buffer, size, written);
-    if (NtCompareObjects(process, HANDLER_PROCESS()) == 0) runtime_cache_invalidate((uintptr_t)address, size);
+    NTSTATUS result = ((__typeof__(&NtWriteVirtualMemory))(uintptr_t)ntdll_exports[10].function->target)(process, address, buffer, size, written);
+    if (NtCompareObjects(process, GetCurrentProcess()) == 0) runtime_cache_invalidate((uintptr_t)address, size);
     else if (size > 0x100) memory_archive_write((uintptr_t)process, (uintptr_t)address, (uintptr_t)buffer, size, NT_SUCCESS(result));
     return result;
 }
 
-#if !defined(WINUC_WOW64_NATIVE)
 static api_export_define_t kernel32_exports[15] = {
     API_EXPORT(VirtualAlloc, hook_kernel32_virtual_alloc),
     API_EXPORT(VirtualAllocEx, hook_kernel32_virtual_alloc_ex),
@@ -761,7 +641,6 @@ static api_export_define_t kernel32_exports[15] = {
     API_EXPORT(UnmapViewOfFile, hook_kernel32_unmap_view_of_file),
     API_EXPORT(WriteProcessMemory, hook_kernel32_write_process_memory),
 };
-
 API_EXPORT_MODULE(L"kernel32.dll", kernel32_exports);
 
 static api_export_define_t kernelbase_exports[25] = {
@@ -791,7 +670,6 @@ static api_export_define_t kernelbase_exports[25] = {
     API_EXPORT(UnmapViewOfFile, hook_kernel32_unmap_view_of_file),
     API_EXPORT(WriteProcessMemory, hook_kernel32_write_process_memory),
 };
-
 API_EXPORT_MODULE(L"kernelbase.dll", kernelbase_exports);
 
 static api_export_define_t ntdll_exports[11] = {
@@ -807,9 +685,7 @@ static api_export_define_t ntdll_exports[11] = {
     API_EXPORT(NtUnmapViewOfSectionEx, hook_ntdll_nt_unmap_view_of_section_ex),
     API_EXPORT(NtWriteVirtualMemory, hook_ntdll_nt_write_virtual_memory),
 };
-
 API_EXPORT_MODULE(L"ntdll.dll", ntdll_exports);
-#endif
 
 HANDLER_INSTRUCTION_ENTRY(memory_nt_allocate_virtual_memory_instruction,
     hook_ntdll_nt_allocate_virtual_memory, (HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect), 6, 2)
@@ -834,7 +710,6 @@ HANDLER_INSTRUCTION_ENTRY(memory_nt_unmap_view_of_section_ex_instruction,
 HANDLER_INSTRUCTION_ENTRY(memory_nt_write_virtual_memory_instruction,
     hook_ntdll_nt_write_virtual_memory, (HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written), 5, 1)
 
-#if !defined(WINUC_WOW64_NATIVE)
 static api_export_define_t ntdll_syscalls[] = {
     API_SYSCALL(NtAllocateVirtualMemory, memory_nt_allocate_virtual_memory_instruction),
     API_SYSCALL(NtAllocateVirtualMemoryEx, memory_nt_allocate_virtual_memory_ex_instruction),
@@ -848,6 +723,4 @@ static api_export_define_t ntdll_syscalls[] = {
     API_SYSCALL(NtUnmapViewOfSectionEx, memory_nt_unmap_view_of_section_ex_instruction),
     API_SYSCALL(NtWriteVirtualMemory, memory_nt_write_virtual_memory_instruction),
 };
-
 API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);
-#endif

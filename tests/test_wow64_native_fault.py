@@ -1,0 +1,126 @@
+"""PE32 emulation faults delivered through the AMD64 system dispatcher."""
+
+import ctypes
+import runpy
+import struct
+import subprocess
+import sys
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+from unicorn import Uc, UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_32, UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE
+from unicorn import x86_const as x86
+
+
+BASE = 0x30000000
+HIGH = 0x241000000
+PAGE = 0x1000
+DIVIDE_BY_ZERO = bytes.fromhex("31 c9 31 d2 b8 01 00 00 00 48 f7 f1")
+
+
+def install_sample_entry(uc):
+    entry64, gdt = BASE + 0x20, BASE + 0x100
+    compat, amd64 = 0x23, 0x33
+    uc.mem_map(BASE, PAGE)
+    descriptors = bytearray(7 * 8)
+    struct.pack_into("<Q", descriptors, compat & ~7, 0x00CFFB000000FFFF)
+    struct.pack_into("<Q", descriptors, amd64 & ~7, 0x00AFFB000000FFFF)
+    uc.mem_write(gdt, bytes(descriptors))
+    uc.reg_write(x86.UC_X86_REG_GDTR, (0, gdt, len(descriptors) - 1, 0))
+    uc.reg_write(x86.UC_X86_REG_CS, compat)
+    uc.mem_write(BASE, b"\xea" + struct.pack("<IH", entry64, amd64))
+    return entry64
+
+
+def run_fault(fetch_fault):
+    ctypes.windll.kernel32.SetErrorMode(0x0002)  # SEM_NOGPFAULTERRORBOX
+    with closing(Uc(UC_ARCH_X86, UC_MODE_32)) as uc:
+        entry64 = install_sample_entry(uc)
+        uc.mem_write(entry64, b"\x49\xb9" + struct.pack("<Q", HIGH) + b"\x41\xff\xe1")
+        perms = UC_PROT_READ | UC_PROT_WRITE
+        if not fetch_fault:
+            perms |= UC_PROT_EXEC
+        uc.mem_map(HIGH, PAGE, perms)
+        uc.mem_write(HIGH, b"\x90" if fetch_fault else DIVIDE_BY_ZERO)
+        uc.emu_start(BASE, HIGH + PAGE)
+
+
+def divide_fault_handler(output):
+    # AMD64 EXCEPTION_POINTERS: copy ExceptionRecord->ExceptionAddress and ContextRecord->Rip.
+    handle = (bytes.fromhex("48 8b 51 08 49 b8") + struct.pack("<Q", output)
+              + bytes.fromhex("4c 8b 48 10 4d 89 08 4c 8b 8a f8 00 00 00 4d 89 48 08")
+              # Supply the divisor in ContextRecord->Rcx and request retry at the original RIP.
+              + bytes.fromhex("48 c7 82 80 00 00 00 01 00 00 00 b8 ff ff ff ff c3"))
+    return (bytes.fromhex("48 8b 01 81 38 94 00 00 c0 75") + bytes([len(handle)])
+            + handle + bytes.fromhex("31 c0 c3"))
+
+
+@unittest.skipUnless(struct.calcsize("P") == 4, "requires the PE32 WoW64 backend")
+class TestWow64NativeFault(unittest.TestCase):
+    def assert_probe_status(self, expression, expected):
+        probe = ("import runpy, sys\n"
+                 f"sys.path[:] = {sys.path!r}\n"
+                 f"probes = runpy.run_path({__file__!r})\n"
+                 f"{expression}\n")
+        result = subprocess.run([sys.executable, "-B", "-c", probe], capture_output=True)
+        self.assertEqual(result.returncode, expected, result.stderr.decode(errors="replace"))
+
+    def test_divide_by_zero(self):
+        self.assert_probe_status("probes['run_fault'](False)", 0xc0000094)
+
+    def test_non_executable_page(self):
+        self.assert_probe_status("probes['run_fault'](True)", 0xc0000005)
+
+    def test_native_handler_observes_full_fault_and_uc_resumes(self):
+        self.assert_probe_status("probes['TestWow64NativeFault']().exercise_native_handler()", 0)
+
+    def exercise_native_handler(self):
+        helpers = runpy.run_path(str(Path(__file__).with_name("test_wow64_nt_observation.py")))
+        native_ntdll_address = helpers["native_ntdll_address"]
+        add_handler = native_ntdll_address("RtlAddVectoredExceptionHandler")
+        remove_handler = native_ntdll_address("RtlRemoveVectoredExceptionHandler")
+        kernel32 = ctypes.windll.kernel32
+        kernel32.SetErrorMode(0x0002)  # SEM_NOGPFAULTERRORBOX
+        kernel32.VirtualAlloc.restype = ctypes.c_void_p
+        kernel32.VirtualProtect.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_void_p)
+        kernel32.FlushInstructionCache.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+        # Keep the handler and its writable output alive until the probe process exits.
+        native = kernel32.VirtualAlloc(None, PAGE * 2, 0x3000, 0x04)
+        self.assertTrue(native)
+        output = native + PAGE
+        handler = divide_fault_handler(output)
+        ctypes.memmove(native, handler, len(handler))
+        old_protection = ctypes.c_ulong()
+        self.assertTrue(kernel32.VirtualProtect(native, PAGE, 0x20, ctypes.byref(old_protection)))
+        self.assertTrue(kernel32.FlushInstructionCache(ctypes.c_void_p(-1), native, len(handler)))
+        with closing(Uc(UC_ARCH_X86, UC_MODE_32)) as uc:
+            entry64 = install_sample_entry(uc)
+            uc.mem_map(HIGH, PAGE)
+            register = (
+                bytes.fromhex("48 83 ec 20 31 c9 48 ba") + struct.pack("<Q", native)
+                + b"\x48\xb8" + struct.pack("<Q", add_handler) + bytes.fromhex("ff d0 49 89 c4")
+                + b"\x49\xb9" + struct.pack("<Q", HIGH) + b"\x41\xff\xe1"
+            )
+            uc.mem_write(entry64, register)
+            unregister = (bytes.fromhex("4c 89 e1 48 b8") + struct.pack("<Q", remove_handler)
+                          + bytes.fromhex("ff d0 48 83 c4 20 90"))
+            uc.mem_write(HIGH, DIVIDE_BY_ZERO + unregister)
+            after_divide = HIGH + len(DIVIDE_BY_ZERO)
+            continued = []
+
+            def observe_resume(engine, address, _size, _data):
+                if address == after_divide:
+                    self.assertIs(engine, uc)
+                    continued.append(engine.reg_read(x86.UC_X86_REG_RAX))
+
+            uc.hook_add(UC_HOOK_CODE, observe_resume)
+            uc.emu_start(BASE, after_divide + len(unregister))
+            fault_pc = after_divide - 3  # div rcx
+            self.assertEqual(struct.unpack("<QQ", ctypes.string_at(output, 16)), (fault_pc, fault_pc))
+            self.assertEqual(continued, [1])
+            self.assertEqual(uc.reg_read(x86.UC_X86_REG_RAX), 1)  # VEH removal succeeded.
+
+
+if __name__ == "__main__":
+    unittest.main()

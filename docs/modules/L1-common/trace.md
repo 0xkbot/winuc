@@ -78,6 +78,8 @@ WriteFile 使用 `lpOverlapped=NULL`，按 DWORD 长度分段并以实际完成�
 
 ### 格式化与文本期限
 
+API 的[调用结果行](../L2-runtime/api.md#调用结果记录)由 runtime 在匹配返回后组成。trace 只在同步写入期间借用正文。写入返回后，runtime 释放本次格式化文本及匹配记录的自有存储。[调用记录释放](../L2-runtime/api.md#调用记录释放)与[线程日志句柄](#线程日志句柄声明)的期限各自独立，关闭 Uc 后同一线程后续写入仍使用原句柄。
+
 普通日志前缀为 `[tid=<真实线程 ID，十进制> t=<真实 QPC 计数>]`。不同线程可用真实 QPC 对齐记录，不建立全局调用序列。诊断日志仅含调用方正文与换行。
 
 共源格式化算法不依赖 CRT，按本构建 Windows C ABI 解释 printf 的整数、浮点、字符、字符串、指针和 `%n`，支持标志、字段宽度、精度及长度修饰符；`%p` 使用本 ABI 固定宽度大写十六进制。窄字符串为 UTF-8；显式 `%ls` / `%lc` 在输出边界编码为 UTF-8，孤立 UTF-16 代理项保留为 `\uXXXX`。浮点十进制从 binary64 实际值生成并按最近偶数舍入，不修改浮点环境。计长遍只计算 `%n` 的输出位置，填写遍才写入目标。API 参数和 handler 的 UTF-16 文本同样在各自输出边界转换。
@@ -96,14 +98,14 @@ flowchart TD
     THREAD --> HANDLE[HOST 后端 TLS 块首<br/>uint64_t thread_log_file]
     HANDLE -->|HOST/GUEST 经 common_thread_tls 借用| LOG[本线程同步写入]
     HANDLE -->|停止、返回、callback、Uc 关闭| KEEP[保留同一句柄]
-    HANDLE -->|DLL_THREAD_DETACH| CLOSE[关闭并清除]
+    HANDLE -->|DLL_THREAD_DETACH| CLOSE[线程收尾时关闭句柄]
     DIR --> END[Windows 进程结束时回收]
     FAULT --> END
 ```
 
 ```c
 /* trace.c 文件私有；调用外部 API 时按 HANDLE 原型取回。 */
-uint64_t trace_fault_file; /* PE32所有者定义，native只读借用原句柄。 */
+static uint64_t trace_fault_file;
 ```
 
 ## 失败边界
@@ -131,9 +133,3 @@ common_failure_record("runtime_failure operation=RtlCreateUserStack status=0x%01
 ```
 
 自有现场安装或正式故障投递的 NtContinue / NtRaiseException 实际返回、无法完成既定 NX 交接，均沿不可返回分支；断点初始化测量仍由 exception 消费真实返回。UC_CTL_WIN_INIT 创建 guest 栈失败记录 RtlCreateUserStack 原状态后返回 UC_ERR_NOMEM。其余后端资源和系统调用失败的分支由所属接口决定，日志不承担分类或恢复。诊断建立前的边界见 [core 初始化失败](core.md#初始化失败)。
-
-## WoW64 原生输出与同源格式化
-
-WoW64 的 AMD64 `trace.c` 沿原函数编译，完整复用格式化及 UTF-16 输出转换；`va_list` 只由本 ABI 的真实调用帧消费。线程日志句柄仍借用 PE32 TLS 首字段，`trace_fault_file` 仍由 PE32 `trace_init` 唯一定义并持有，原生端只读同一 64 位句柄值。原生帧用自身 `IO_STATUS_BLOCK` 调用已有 ntdll 的 `NtWriteFile`，QPC 用 `NtQueryPerformanceCounter`，tid 读实际 TEB64，致命终止用 `NtTerminateProcess`。不加载 kernelbase64，不复制格式化算法，不增加输出失败分支或备用输出。
-
-`trace_bind_ntdll` 在进程初始化、原生消费者进入前绑定本模块的三个实际入口。导出定位实际失败返回 `STATUS_ENTRYPOINT_NOT_FOUND`，由已有 PE32 初始化帧诊断；绑定成功后沿原时序直接使用，不添加 ready 状态。原生输出对象只在当前调用帧借用，系统指针不缩为 PE32 指针。

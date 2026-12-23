@@ -24,14 +24,6 @@ uc_err loader_image_init(uc_engine * owner, const wchar_t * path,
 /* HOST、无项目锁、非 VEH；仅消费 owner 的 PEB 身份恢复责任，不等待线程。 */
 void loader_image_detach(uc_engine * owner);
 
-/* WoW64 AMD64 RUN 只在原 guest_stack_base 的低地址调用帧中反向适配
- * 这两个 PE32 映像启动函数；不接收任意 AMD64 GUEST 高栈。 */
-uc_err loader_image_initialize(uc_engine *uc);
-bool loader_dll_start(uc_engine *uc, gaddr_t entry, bool requested);
-/* 同源编译的实际 GUEST 启动入口；本构建 ABI 消费本次调用帧。
- * PE32 HOST 只使用 AMD64 实现地址安装同一 Uc 的 PC，不以 PE32 ABI 调用。 */
-void loader_guest_start(uc_engine *uc, gaddr_t target, const uint64_t *arguments,
-    size_t count, bool init, uint64_t until, uint64_t timeout);
 /* GUEST 普通 ABI 调用；参数借用到真实返回，Windows 管理 callback 与展开。 */
 uintptr_t loader_invoke(uintptr_t target, const uintptr_t * arguments, size_t count);
 /* 当前公开控制为 RUN 时，目标调用前安装限制，实际返回以 0/0 结束限制及原计时线程。

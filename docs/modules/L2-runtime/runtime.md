@@ -4,7 +4,7 @@
 
 runtime 将执行、线程环境、上下文切换、异常、真实内存、region、缓存、API 索引、调用记录及完整 API handler 组织为同一 Uc 的执行链。它依赖 common，向 loader 提供执行与状态访问能力；动态注册的 handler 属于本层，同一 API 的全部干预保持一个完整处理过程。各模块按实际协作范围交付声明，具体归属见下表；完整类型和接口在各自行为文档中连续定义。
 
-异常转换与投递、NX 接管及未处理通知只在各后端的[异常处理范围](exception.md#异常处理范围)内执行：WoW64 为 x86，不处理跨位数异常；原生 x64 后端为 AMD64。下图中的异常与 NX 路径均受此范围约束。
+异常转换与投递、NX 接管及未处理通知沿各后端的[异常处理范围](exception.md#异常处理范围)执行。PE32 按 GUEST 逻辑模式选择 x86 或 AMD64 投递，已配对线程的普通 AMD64 原生往返经 AMD64 NX 交回，未处理通知沿 PE32 的 x86 回调。PE32+ 使用本构建的 AMD64 链。
 
 ## 源码声明归属
 
@@ -13,7 +13,7 @@ runtime 将执行、线程环境、上下文切换、异常、真实内存、reg
 | 源码声明位置 | 所属功能与消费者 |
 |---|---|
 | `runtime.h` | 统一交付 [execute](execute.md) 的执行与 Unicorn 集成声明、[thread](thread.md) 的真实线程记录、唯一 TLS 组合布局及跨模块执行协作声明 |
-| `context/context.h` | [context](context.md) 的 SDK 系统格式、唯一环境引用、切换与原生调用点声明 |
+| `context/context.h` | [context](context.md) 的 CPU 格式、环境、切换与原生调用点声明 |
 | `memory/memory.h` | [memory](memory/memory.md) 的内存与 region 接口；[cache](memory/cache.md) 的登记布局及 HOST 消费接口、实际访存辅助调用 |
 | `api/api.h` | [api](api.md) 的函数项、登记宏、查询及通用格式化入口；签名图与 call 的服务号解析、实际 ABI、统一调用记录、准备和返回观察 |
 | `handler/hardware/hardware.h` | [hardware](handler/hardware/hardware.md) 的唯一画像与跨入口数据生成接口；目录内部类型归 hardware_query.c |
@@ -21,9 +21,6 @@ runtime 将执行、线程环境、上下文切换、异常、真实内存、reg
 | `handler/dxgi.h` | [dxgi](handler/dxgi.md) 的初始化、方法槽索引与同原型 GetDesc 接口 |
 
 region 的表根、读者计数和叶锁由 region.c 文件私有持有；时间基准由 time.c 文件私有持有。
-
-进程级资源沿 loader 原 `InitOnce` 初始化；公开构造在实际交接前按需取得线程环境及两槽。未接入线程首次认领受管 NX 后，在 SDK 来源借用期内调用同一 prepare 取得环境及系统存储，随即保存来源；身份配对、HOST 栈和唯一 Uc 在 VEH 外建立。DLL 装载通知不预分配环境，线程退出只清理实际配对的本线程资源，见 [thread 的初始化与线程存储](thread.md#进程初始化与线程存储)。
-
 
 ## 主线位置与协作图
 
@@ -58,7 +55,7 @@ flowchart TD
     STOP -->|继续：emu_start| EXEC
     STOP -->|关闭：runtime_close| CLOSE["runtime_close：释放实例自有资源<br/>→ loader 整体关闭（init.md#整体关闭）"]
     ERROR --> STOP
-    WINDOWS["未接入线程首次认领受管 NX<br/>SDK 借用期内 prepare 并保存"] --> ROOT["context_first_landing：VEH 外 runtime_thread_open<br/>取得唯一 Uc 并 runtime_thread_register"]
+    WINDOWS["Windows 新线程首次受管 NX"] --> ROOT["context_first_landing：VEH 外 runtime_thread_open<br/>取得唯一 Uc 并 runtime_thread_register"]
     ROOT --> EXEC
 ```
 

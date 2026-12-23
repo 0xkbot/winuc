@@ -204,7 +204,3 @@ static void win_access_exit(struct uc_struct *uc, uintptr_t retaddr, bool synced
 Int128 uc_win_atomic_cmpxchg16(CPUArchState *env, target_ulong address,
                               Int128 compare, Int128 value, uintptr_t retaddr);
 ```
-
-## WoW64 原子调用边界
-
-原子 probe 的 Uc/SDK 槽、实际模式和 HOST 续行准备共用 [真实访问与 ABI](access.md#wow64-真实访问与-abi) 的交接方式。PE32 HOST 普通直接 CAS 经 `wow64_atomic_cmpxchg` 连接原 AMD64 主体，保留完整地址、16字节 compare/value 与 observed；AMD64 内部直接调用同 ABI 的原子主体。该入口不安装线程上下文，GUEST 实际 CAS 仍由既有 GUEST probe/helper 完成并沿真实异常边界返回。

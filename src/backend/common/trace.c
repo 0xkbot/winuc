@@ -1,39 +1,8 @@
 #include "common.h"
 #include <malloc.h>
 
-#if !defined(WINUC_WOW64_NATIVE)
 const wchar_t * g_trace_dir = NULL;
-uint64_t trace_fault_file = 0;
-#else
-extern uint64_t trace_fault_file;
-static NTSTATUS (NTAPI *trace_write)(HANDLE, HANDLE, PVOID, PVOID,
-    PIO_STATUS_BLOCK, PVOID, ULONG, PLARGE_INTEGER, PULONG);
-static NTSTATUS (NTAPI *trace_counter)(PLARGE_INTEGER, PLARGE_INTEGER);
-static NTSTATUS (NTAPI *trace_terminate)(HANDLE, NTSTATUS);
-
-NTSTATUS trace_bind_ntdll(gaddr_t ntdll)
-{
-    gaddr_t address = 0;
-    if (!pe_export_lookup(ntdll, "NtWriteFile", &address))
-        return (NTSTATUS)0xc0000139;
-    trace_write = (__typeof__(trace_write))(uintptr_t)address;
-    if (!pe_export_lookup(ntdll, "NtQueryPerformanceCounter", &address))
-        return (NTSTATUS)0xc0000139;
-    trace_counter = (__typeof__(trace_counter))(uintptr_t)address;
-    if (!pe_export_lookup(ntdll, "NtTerminateProcess", &address))
-        return (NTSTATUS)0xc0000139;
-    trace_terminate = (__typeof__(trace_terminate))(uintptr_t)address;
-    return 0;
-}
-
-static void trace_native_write(HANDLE file, const void *bytes,
-    DWORD size, DWORD *written)
-{
-    IO_STATUS_BLOCK result = {0};
-    trace_write(file, NULL, NULL, NULL, &result, (void *)bytes, size, NULL, NULL);
-    *written = (DWORD)result.Information;
-}
-#endif
+static uint64_t trace_fault_file = 0;
 
 /* bytes == NULL 只计长；否则调用方提供计长所得空间，不追加 NUL。 */
 static uint64_t trace_format_number(char * bytes, uint64_t value, unsigned base)
@@ -534,7 +503,6 @@ static uint64_t trace_format_prefix(char * bytes, uint32_t tid, uint64_t counter
     return size + 2;
 }
 
-#if !defined(WINUC_WOW64_NATIVE)
 void trace_init(void)
 {
     DWORD required = GetCurrentDirectoryW(0, NULL);
@@ -560,18 +528,11 @@ void trace_init(void)
     g_trace_dir = directory;
 }
 
-#endif
-
 void trace_vlog(const char * format, va_list args)
 {
-    LARGE_INTEGER counter = {0};
-#if defined(WINUC_WOW64_NATIVE)
-    DWORD tid = *(const DWORD *)((const BYTE *)NtCurrentTeb() + 0x48);
-    trace_counter(&counter, NULL);
-#else
     DWORD tid = GetCurrentThreadId();
+    LARGE_INTEGER counter = {0};
     QueryPerformanceCounter(&counter);
-#endif
     uint64_t prefix_size = trace_format_prefix(NULL, tid, (uint64_t)counter.QuadPart);
     va_list copy;
     va_copy(copy, args);
@@ -590,11 +551,7 @@ void trace_vlog(const char * format, va_list args)
     while (offset < size) {
         DWORD requested = size - offset > MAXDWORD ? MAXDWORD : (DWORD)(size - offset);
         DWORD written = 0;
-#if defined(WINUC_WOW64_NATIVE)
-        trace_native_write(file, text + offset, requested, &written);
-#else
         WriteFile(file, text + offset, requested, &written, NULL);
-#endif
         offset += written;
     }
 }
@@ -622,13 +579,8 @@ void common_failure_record(const char * format, ...)
     while (offset < size) {
         DWORD requested = size - offset > MAXDWORD ? MAXDWORD : (DWORD)(size - offset);
         DWORD written = 0;
-#if defined(WINUC_WOW64_NATIVE)
-        trace_native_write((HANDLE)(uintptr_t)trace_fault_file, text + offset,
-            requested, &written);
-#else
         WriteFile((HANDLE)(uintptr_t)trace_fault_file, text + offset,
             requested, &written, NULL);
-#endif
         offset += written;
     }
 }
@@ -648,19 +600,10 @@ __declspec(noreturn) void common_failure_fatal(const char * format, ...)
     while (offset < size) {
         DWORD requested = size - offset > MAXDWORD ? MAXDWORD : (DWORD)(size - offset);
         DWORD written = 0;
-#if defined(WINUC_WOW64_NATIVE)
-        trace_native_write((HANDLE)(uintptr_t)trace_fault_file, text + offset,
-            requested, &written);
-#else
         WriteFile((HANDLE)(uintptr_t)trace_fault_file, text + offset,
             requested, &written, NULL);
-#endif
         offset += written;
     }
-#if defined(WINUC_WOW64_NATIVE)
-    trace_terminate((HANDLE)(intptr_t)-1, (NTSTATUS)0xc0000001);
-#else
     TerminateProcess(GetCurrentProcess(), (UINT)0xc0000001);
-#endif
     __builtin_unreachable();
 }

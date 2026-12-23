@@ -1,110 +1,6 @@
 #include "memory.h"
+#include "../wow64/wow64.h"
 #include <string.h>
-
-#if defined(WINUC_WOW64_NATIVE)
-static NTSTATUS (NTAPI *memory_query_nt)(HANDLE, PVOID, MEMORY_INFORMATION_CLASS, PVOID, SIZE_T, PSIZE_T);
-static NTSTATUS (NTAPI *memory_allocate_nt)(HANDLE, PVOID *, ULONG_PTR, PSIZE_T, ULONG, ULONG);
-static NTSTATUS (NTAPI *memory_protect_nt)(HANDLE, PVOID *, PSIZE_T, ULONG, PULONG);
-static NTSTATUS (NTAPI *memory_free_nt)(HANDLE, PVOID *, PSIZE_T, ULONG);
-static NTSTATUS (NTAPI *memory_flush_nt)(HANDLE, PVOID, SIZE_T);
-static ULONG (NTAPI *memory_dos_error_nt)(NTSTATUS);
-static void memory_error_set(NTSTATUS status)
-{ *(DWORD *)((BYTE *)NtCurrentTeb() + 0x68) = memory_dos_error_nt(status); }
-
-NTSTATUS memory_bind_ntdll(gaddr_t ntdll)
-{
-    gaddr_t address = 0;
-#define BIND_MEMORY(target, name) do { \
-    if (!pe_export_lookup(ntdll, name, &address)) return (NTSTATUS)0xc0000139; \
-    target = (__typeof__(target))(uintptr_t)address; \
-} while (0)
-    BIND_MEMORY(memory_query_nt, "NtQueryVirtualMemory");
-    BIND_MEMORY(memory_allocate_nt, "NtAllocateVirtualMemory");
-    BIND_MEMORY(memory_protect_nt, "NtProtectVirtualMemory");
-    BIND_MEMORY(memory_free_nt, "NtFreeVirtualMemory");
-    BIND_MEMORY(memory_flush_nt, "NtFlushInstructionCache");
-    BIND_MEMORY(memory_dos_error_nt, "RtlNtStatusToDosError");
-#undef BIND_MEMORY
-    return 0;
-}
-
-NTSTATUS memory_query_system(gaddr_t address, MEMORY_BASIC_INFORMATION64 *information)
-{
-    MEMORY_BASIC_INFORMATION result = {0};
-    NTSTATUS status = memory_query_nt((HANDLE)(intptr_t)-1, (void *)(uintptr_t)address,
-        MemoryBasicInformation, &result, sizeof(result), NULL);
-    if (status >= 0) {
-        *information = (MEMORY_BASIC_INFORMATION64){0};
-        information->BaseAddress = (uintptr_t)result.BaseAddress;
-        information->AllocationBase = (uintptr_t)result.AllocationBase;
-        information->AllocationProtect = result.AllocationProtect;
-        information->RegionSize = result.RegionSize;
-        information->State = result.State;
-        information->Protect = result.Protect;
-        information->Type = result.Type;
-    }
-    if (status < 0) memory_error_set(status);
-    return status;
-}
-NTSTATUS memory_allocate_system(gaddr_t *base, uint64_t *size, DWORD type, DWORD protection)
-{
-    void *address = (void *)(uintptr_t)*base;
-    SIZE_T length = (SIZE_T)*size;
-    NTSTATUS status = memory_allocate_nt((HANDLE)(intptr_t)-1, &address, 0,
-        &length, type, protection);
-    *base = (uintptr_t)address; *size = length;
-    return status;
-}
-NTSTATUS memory_protect_system(gaddr_t *base, uint64_t *size, DWORD protection, DWORD *old)
-{
-    void *address = (void *)(uintptr_t)*base;
-    SIZE_T length = (SIZE_T)*size;
-    NTSTATUS status = memory_protect_nt((HANDLE)(intptr_t)-1, &address,
-        &length, protection, old);
-    *base = (uintptr_t)address; *size = length;
-    return status;
-}
-NTSTATUS memory_free_system(gaddr_t *base, uint64_t *size, DWORD type)
-{
-    void *address = (void *)(uintptr_t)*base;
-    SIZE_T length = (SIZE_T)*size;
-    NTSTATUS status = memory_free_nt((HANDLE)(intptr_t)-1, &address, &length, type);
-    *base = (uintptr_t)address; *size = length;
-    return status;
-}
-NTSTATUS memory_flush_system(gaddr_t base, uint64_t size)
-{ return memory_flush_nt((HANDLE)(intptr_t)-1, (void *)(uintptr_t)base, (SIZE_T)size); }
-void *memory_native_allocate(void *address, SIZE_T size, DWORD type, DWORD protection)
-{
-    NTSTATUS status = memory_allocate_nt((HANDLE)(intptr_t)-1, &address, 0, &size, type, protection);
-    if (status < 0) { memory_error_set(status); return NULL; }
-    return address;
-}
-BOOL memory_native_protect(void *address, SIZE_T size, DWORD protection, DWORD *old)
-{
-    NTSTATUS status = memory_protect_nt((HANDLE)(intptr_t)-1, &address, &size, protection, old);
-    if (status < 0) { memory_error_set(status); return FALSE; }
-    return TRUE;
-}
-BOOL memory_native_free(void *address, SIZE_T size, DWORD type)
-{
-    NTSTATUS status = memory_free_nt((HANDLE)(intptr_t)-1, &address, &size, type);
-    if (status < 0) { memory_error_set(status); return FALSE; }
-    return TRUE;
-}
-BOOL memory_native_flush(HANDLE process, const void *address, SIZE_T size)
-{
-    NTSTATUS status = memory_flush_nt(process, (void *)address, size);
-    if (status < 0) { memory_error_set(status); return FALSE; }
-    return TRUE;
-}
-void memory_read_system(gaddr_t address, void *bytes, uint64_t size)
-{ memcpy(bytes, (const void *)(uintptr_t)address, (size_t)size); }
-void memory_write_system(gaddr_t address, const void *bytes, uint64_t size)
-{ memcpy((void *)(uintptr_t)address, bytes, (size_t)size); }
-#endif
-
-#include "platform.h"
 
 /* 节点及 next 由 memory 的 `reservation_lock` 叶锁保护；Windows 保留状态不复制到节点，节点摘除后锁外释放。
  * GUEST 地址与范围保留数值宽度，owner 和链使用普通原生指针，按其真实成员确定对齐。 */
@@ -124,63 +20,83 @@ struct memory_mapping {
 
 
 enum { BASE_MASK = 0xff };
-#if !defined(WINUC_WOW64_NATIVE)
-static common_leaf_lock_t reservation_lock = COMMON_LEAF_LOCK_INIT;
-static script_reservation_t *reservations = NULL;
-const void *const memory_reservations_address = &reservations;
-const void *const memory_reservation_lock_address = &reservation_lock;
-const uint32_t memory_reservation_size = sizeof(script_reservation_t);
-const uint32_t memory_reservation_base_offset = offsetof(script_reservation_t, base);
-const uint32_t memory_reservation_size_offset = offsetof(script_reservation_t, size);
-const uint32_t memory_reservation_owner_offset = offsetof(script_reservation_t, owner);
-const uint32_t memory_reservation_next_offset = offsetof(script_reservation_t, next);
-const uint32_t memory_mapping_size = sizeof(memory_mapping_t);
-const uint32_t memory_mapping_base_offset = offsetof(memory_mapping_t, base);
-const uint32_t memory_mapping_size_offset = offsetof(memory_mapping_t, size);
-const uint32_t memory_mapping_protection_offset = offsetof(memory_mapping_t, protection);
-const uint32_t memory_mapping_next_offset = offsetof(memory_mapping_t, next);
-typedef script_reservation_t *reservation_link_t;
-#define RESERVATION_BASE(node) ((node)->base)
-#define RESERVATION_SIZE(node) ((node)->size)
-#define RESERVATION_OWNER(node) ((node)->owner)
-#define RESERVATION_ROOT (&reservations)
-#define MAPPING_BASE(node) ((node)->base)
-#define MAPPING_SIZE(node) ((node)->size)
-#define MAPPING_PROTECTION(node) ((node)->protection)
-static reservation_link_t *reservation_next_slot(script_reservation_t *node) { return &node->next; }
-static void reservation_set_owner(script_reservation_t *node, uc_engine *owner) { node->owner = owner; }
-static memory_mapping_t *mapping_next(const memory_mapping_t *node) { return node->next; }
-static void mapping_set_next(memory_mapping_t *node, memory_mapping_t *next) { node->next = next; }
-#else
-extern const uint32_t memory_reservations_address, memory_reservation_lock_address;
-extern const uint32_t memory_reservation_size, memory_reservation_base_offset;
-extern const uint32_t memory_reservation_size_offset, memory_reservation_owner_offset, memory_reservation_next_offset;
-extern const uint32_t memory_mapping_size, memory_mapping_base_offset, memory_mapping_size_offset;
-extern const uint32_t memory_mapping_protection_offset, memory_mapping_next_offset;
-typedef uint32_t reservation_link_t;
-#define reservation_lock (*(common_leaf_lock_t *)(uintptr_t)memory_reservation_lock_address)
-#define RESERVATION_ROOT ((reservation_link_t *)(uintptr_t)memory_reservations_address)
-#define RESERVATION_BASE(node) (*(gaddr_t *)((BYTE *)(node) + memory_reservation_base_offset))
-#define RESERVATION_SIZE(node) (*(uint64_t *)((BYTE *)(node) + memory_reservation_size_offset))
-#define RESERVATION_OWNER(node) ((uc_engine *)(uintptr_t)*(const uint32_t *)((const BYTE *)(node) + memory_reservation_owner_offset))
-#define MAPPING_BASE(node) (*(gaddr_t *)((BYTE *)(node) + memory_mapping_base_offset))
-#define MAPPING_SIZE(node) (*(uint64_t *)((BYTE *)(node) + memory_mapping_size_offset))
-#define MAPPING_PROTECTION(node) (*(DWORD *)((BYTE *)(node) + memory_mapping_protection_offset))
-static reservation_link_t *reservation_next_slot(script_reservation_t *node)
-{ return (reservation_link_t *)((BYTE *)node + memory_reservation_next_offset); }
-static void reservation_set_owner(script_reservation_t *node, uc_engine *owner)
-{ *(uint32_t *)((BYTE *)node + memory_reservation_owner_offset) = (uint32_t)(uintptr_t)owner; }
-static memory_mapping_t *mapping_next(const memory_mapping_t *node)
-{ return (memory_mapping_t *)(uintptr_t)*(const uint32_t *)((const BYTE *)node + memory_mapping_next_offset); }
-static void mapping_set_next(memory_mapping_t *node, memory_mapping_t *next)
-{ *(uint32_t *)((BYTE *)node + memory_mapping_next_offset) = (uint32_t)(uintptr_t)next; }
+static SRWLOCK reservation_lock = SRWLOCK_INIT;
+static script_reservation_t * reservations = NULL;
+
+void memory_query_information(gaddr_t address, MEMORY_BASIC_INFORMATION64 * result)
+{
+#if !defined(_WIN64)
+    if (address > UINTPTR_MAX) {
+        NTSTATUS status = wow64_query_memory(address, result);
+        if (status < 0)
+            common_failure_fatal("runtime_failure operation=NtQueryVirtualMemory status=0x%08x", (unsigned)status);
+        return;
+    }
 #endif
-static script_reservation_t *reservation_load(const reservation_link_t *slot)
-{ return (script_reservation_t *)(uintptr_t)*slot; }
-static void reservation_store(reservation_link_t *slot, script_reservation_t *node)
-{ *slot = (reservation_link_t)(uintptr_t)node; }
-static script_reservation_t *reservation_next(script_reservation_t *node)
-{ return reservation_load(reservation_next_slot(node)); }
+    MEMORY_BASIC_INFORMATION info = {0};
+    if (!VirtualQuery((const void *)(uintptr_t)address, &info, sizeof(info)))
+        common_failure_fatal("runtime_failure operation=VirtualQuery(memory) error=%u", (unsigned)GetLastError());
+    *result = (MEMORY_BASIC_INFORMATION64){
+        .BaseAddress = (uintptr_t)info.BaseAddress, .AllocationBase = (uintptr_t)info.AllocationBase,
+        .AllocationProtect = info.AllocationProtect, .RegionSize = info.RegionSize,
+        .State = info.State, .Protect = info.Protect, .Type = info.Type,
+    };
+}
+
+bool memory_protect_range(gaddr_t address, uint64_t size, DWORD protection, DWORD * old)
+{
+#if !defined(_WIN64)
+    if (memory_uses_amd64(address, size)) {
+        NTSTATUS status = wow64_protect_memory(&address, &size, protection, old);
+        if (status < 0) SetLastError(RtlNtStatusToDosError(status));
+        return status >= 0;
+    }
+#endif
+    return VirtualProtect((void *)(uintptr_t)address, (SIZE_T)size, protection, old) != 0;
+}
+
+static gaddr_t memory_allocate_range(gaddr_t base, uint64_t size, DWORD type, DWORD protection)
+{
+#if !defined(_WIN64)
+    if (memory_uses_amd64(base, size))
+        return wow64_allocate_memory(&base, &size, type, protection) >= 0 ? base : 0;
+#endif
+    return (uintptr_t)VirtualAlloc((void *)(uintptr_t)base, (SIZE_T)size, type, protection);
+}
+
+static bool memory_free_range(gaddr_t base, uint64_t size, DWORD type)
+{
+#if !defined(_WIN64)
+    if (memory_uses_amd64(base, size)) {
+        NTSTATUS status = wow64_free_memory(&base, &size, type);
+        if (status < 0) SetLastError(RtlNtStatusToDosError(status));
+        return status >= 0;
+    }
+#endif
+    return VirtualFree((void *)(uintptr_t)base, (SIZE_T)size, type) != 0;
+}
+
+void runtime_memory_read(gaddr_t address, void * bytes, uint64_t size)
+{
+#if !defined(_WIN64)
+    if (memory_uses_amd64(address, size)) {
+        wow64_memory_read(address, bytes, size);
+        return;
+    }
+#endif
+    memcpy(bytes, (const void *)(uintptr_t)address, (size_t)size);
+}
+
+void runtime_memory_write(gaddr_t address, const void * bytes, uint64_t size)
+{
+#if !defined(_WIN64)
+    if (memory_uses_amd64(address, size)) {
+        wow64_memory_write(address, bytes, size);
+        return;
+    }
+#endif
+    memcpy((void *)(uintptr_t)address, bytes, (size_t)size);
+}
 
 DWORD memory_uc_protection(uint32_t perms)
 {
@@ -194,8 +110,7 @@ DWORD memory_uc_protection(uint32_t perms)
 static uint64_t mapped_segment(gaddr_t page, gaddr_t end, DWORD * protection)
 {
     MEMORY_BASIC_INFORMATION64 info = {0};
-    if (!memory_query_information(page, &info))
-        common_failure_fatal("runtime_failure operation=VirtualQuery(memory) error=%u", (unsigned)GetLastError());
+    memory_query_information(page, &info);
     *protection = info.State == MEM_COMMIT ? info.Protect : PAGE_NOACCESS;
     uint64_t stop = info.BaseAddress + info.RegionSize;
     return stop < end ? stop : end;
@@ -203,14 +118,11 @@ static uint64_t mapped_segment(gaddr_t page, gaddr_t end, DWORD * protection)
 
 static void script_reservation_add(uc_engine * owner, gaddr_t base, uint64_t size)
 {
-    script_reservation_t * node = common_shared_alloc(memory_reservation_size);
-    RESERVATION_BASE(node) = base;
-    RESERVATION_SIZE(node) = size;
-    reservation_set_owner(node, owner);
-    common_leaf_acquire(&reservation_lock);
-    reservation_store(reservation_next_slot(node), reservation_load(RESERVATION_ROOT));
-    reservation_store(RESERVATION_ROOT, node);
-    common_leaf_release(&reservation_lock);
+    script_reservation_t * node = common_alloc(sizeof(*node));
+    *node = (script_reservation_t){base, size, owner, NULL};
+    AcquireSRWLockExclusive(&reservation_lock);
+    node->next = reservations; reservations = node;
+    ReleaseSRWLockExclusive(&reservation_lock);
 }
 
 static bool script_reservation_segment(uc_engine * owner, gaddr_t address,
@@ -218,18 +130,18 @@ static bool script_reservation_segment(uc_engine * owner, gaddr_t address,
 {
     bool found = false;
     *next = end;
-    common_leaf_acquire(&reservation_lock);
-    for (script_reservation_t * node = reservation_load(RESERVATION_ROOT); node; node = reservation_next(node)) {
-        if (address >= RESERVATION_BASE(node) && address - RESERVATION_BASE(node) < RESERVATION_SIZE(node)) {
-            if (RESERVATION_OWNER(node) == owner) {
-                *next = RESERVATION_BASE(node) + RESERVATION_SIZE(node) < end ? RESERVATION_BASE(node) + RESERVATION_SIZE(node) : end;
+    AcquireSRWLockShared(&reservation_lock);
+    for (const script_reservation_t * node = reservations; node; node = node->next) {
+        if (address >= node->base && address - node->base < node->size) {
+            if (node->owner == owner) {
+                *next = node->base + node->size < end ? node->base + node->size : end;
                 found = true;
             }
             break;
         }
-        if (RESERVATION_BASE(node) > address && RESERVATION_BASE(node) < *next) *next = RESERVATION_BASE(node);
+        if (node->base > address && node->base < *next) *next = node->base;
     }
-    common_leaf_release(&reservation_lock);
+    ReleaseSRWLockShared(&reservation_lock);
     return found;
 }
 
@@ -240,8 +152,7 @@ bool memory_track_code(gaddr_t p, uint64_t n)
     p &= ~(uint64_t)(g_page_size - 1);
     while (p < end) {
         MEMORY_BASIC_INFORMATION64 info = {0};
-        if (!memory_query_information(p, &info))
-            common_failure_fatal("runtime_failure operation=VirtualQuery(track) error=%u", (unsigned)GetLastError());
+        memory_query_information(p, &info);
         gaddr_t stop = info.BaseAddress + info.RegionSize;
         if (stop > end) stop = end;
         while (p < stop) {
@@ -259,7 +170,7 @@ bool memory_track_code(gaddr_t p, uint64_t n)
                 if (!host_x) {
                     DWORD plain = (protection & BASE_MASK) == PAGE_EXECUTE ? PAGE_READONLY : (protection & BASE_MASK) >> 4;
                     DWORD old = 0;
-                    if (!memory_protect_address(p, gap - p,
+                    if (!memory_protect_range(p, gap - p,
                         plain | (protection & ~BASE_MASK & ~PAGE_TARGETS_NO_UPDATE), &old))
                         common_failure_fatal("runtime_failure operation=VirtualProtect(NX) error=%u", (unsigned)GetLastError());
                     removed = true;
@@ -289,7 +200,7 @@ bool memory_commit_protection(gaddr_t base, uint64_t size, DWORD protection)
                     DWORD old = 0;
                     DWORD plain = ((actual & BASE_MASK) == PAGE_EXECUTE ? PAGE_READONLY : (actual & BASE_MASK) >> 4)
                         | (actual & ~BASE_MASK & ~PAGE_TARGETS_NO_UPDATE);
-                    if (!memory_protect_address(p, stop - p, plain, &old))
+                    if (!memory_protect_range(p, stop - p, plain, &old))
                         common_failure_fatal("runtime_failure operation=VirtualProtect(NX) error=%u", (unsigned)GetLastError());
                     removed = true;
                 }
@@ -310,22 +221,18 @@ bool memory_commit_protection(gaddr_t base, uint64_t size, DWORD protection)
 memory_mapping_t * memory_mapping_prepare(gaddr_t base, uint64_t size)
 {
     memory_mapping_t * head = NULL;
-    memory_mapping_t * tail = NULL;
+    memory_mapping_t ** tail = &head;
     for (gaddr_t p = base, end = base + size; p < end;) {
         DWORD protection = 0;
         gaddr_t stop = mapped_segment(p, end, &protection);
-        memory_mapping_t * node = common_shared_alloc(memory_mapping_size);
-        MAPPING_BASE(node) = p;
-        MAPPING_SIZE(node) = stop - p;
-        MAPPING_PROTECTION(node) = protection;
-        mapping_set_next(node, NULL);
-        if (tail) mapping_set_next(tail, node); else head = node;
-        tail = node;
+        memory_mapping_t * node = common_alloc(sizeof(*node));
+        *node = (memory_mapping_t){p, stop - p, protection, NULL};
+        *tail = node; tail = &node->next;
         if (protection & 0xf0) {
             DWORD old = 0;
             DWORD plain = ((protection & BASE_MASK) == PAGE_EXECUTE ? PAGE_READONLY : (protection & BASE_MASK) >> 4)
                 | (protection & ~BASE_MASK & ~PAGE_TARGETS_NO_UPDATE);
-            if (!memory_protect_address(p, stop - p, plain, &old))
+            if (!memory_protect_range(p, stop - p, plain, &old))
                 common_failure_fatal("runtime_failure operation=VirtualProtect(mapping NX) error=%u", (unsigned)GetLastError());
         }
         p = stop;
@@ -336,24 +243,24 @@ memory_mapping_t * memory_mapping_prepare(gaddr_t base, uint64_t size)
 void memory_mapping_publish(memory_mapping_t * mapping)
 {
     while (mapping) {
-        memory_mapping_t * next = mapping_next(mapping);
-        region_add(MAPPING_BASE(mapping), MAPPING_SIZE(mapping), (MAPPING_PROTECTION(mapping) & 0xf0) != 0);
-        runtime_cache_invalidate(MAPPING_BASE(mapping), MAPPING_SIZE(mapping));
-        common_shared_free(mapping); mapping = next;
+        memory_mapping_t * next = mapping->next;
+        region_add(mapping->base, mapping->size, (mapping->protection & 0xf0) != 0);
+        runtime_cache_invalidate(mapping->base, mapping->size);
+        common_free(mapping); mapping = next;
     }
 }
 
 void memory_mapping_discard(memory_mapping_t * mapping)
 {
     while (mapping) {
-        memory_mapping_t * next = mapping_next(mapping);
-        if (MAPPING_PROTECTION(mapping) & 0xf0) {
+        memory_mapping_t * next = mapping->next;
+        if (mapping->protection & 0xf0) {
             DWORD old = 0;
-            if (!memory_protect_address(MAPPING_BASE(mapping), MAPPING_SIZE(mapping),
-                MAPPING_PROTECTION(mapping) | PAGE_TARGETS_NO_UPDATE, &old))
+        if (!memory_protect_range(mapping->base, mapping->size,
+                mapping->protection | PAGE_TARGETS_NO_UPDATE, &old))
                 common_failure_fatal("runtime_failure operation=VirtualProtect(mapping restore) error=%u", (unsigned)GetLastError());
         }
-        common_shared_free(mapping); mapping = next;
+        common_free(mapping); mapping = next;
     }
 }
 
@@ -368,13 +275,13 @@ uc_err memory_script_map(uc_engine * owner, gaddr_t address, uint64_t size, uint
         gaddr_t reserved_end = (stop + g_allocation_granularity - 1)
             & ~(uint64_t)(g_allocation_granularity - 1);
         if (!owned) {
-            gaddr_t allocation = memory_allocate_address(base, reserved_end - base, MEM_RESERVE, PAGE_NOACCESS);
+            gaddr_t allocation = memory_allocate_range(base, reserved_end - base, MEM_RESERVE, PAGE_NOACCESS);
             if (!allocation) return UC_ERR_MAP;
             base = allocation;
         }
-        gaddr_t committed = memory_allocate_address(address, stop - address, MEM_COMMIT, protection);
+        gaddr_t committed = memory_allocate_range(address, stop - address, MEM_COMMIT, protection);
         if (!committed) {
-            if (!owned && !memory_free_address(base, 0, MEM_RELEASE))
+            if (!owned && !memory_free_range(base, 0, MEM_RELEASE))
                 common_failure_fatal("runtime_failure operation=VirtualFree(map failure) error=%u", (unsigned)GetLastError());
             return UC_ERR_MAP;
         }
@@ -391,16 +298,16 @@ uc_err memory_script_allocate(uc_engine * owner, gaddr_t * base, uint64_t size, 
     DWORD protection = memory_uc_protection(perms);
     uint64_t reserved = (size + g_allocation_granularity - 1)
         & ~(uint64_t)(g_allocation_granularity - 1);
-    gaddr_t allocation = memory_allocate_address(*base, reserved, MEM_RESERVE, PAGE_NOACCESS);
+    void * allocation = VirtualAlloc((void *)(uintptr_t)*base, (SIZE_T)reserved, MEM_RESERVE, PAGE_NOACCESS);
     if (!allocation && *base)
-        allocation = memory_allocate_address(0, reserved, MEM_RESERVE, PAGE_NOACCESS);
+        allocation = VirtualAlloc(NULL, (SIZE_T)reserved, MEM_RESERVE, PAGE_NOACCESS);
     if (!allocation) return UC_ERR_MAP;
-    if (!memory_allocate_address(allocation, size, MEM_COMMIT, protection)) {
-        if (!memory_free_address(allocation, 0, MEM_RELEASE))
+    if (!VirtualAlloc(allocation, (SIZE_T)size, MEM_COMMIT, protection)) {
+        if (!VirtualFree(allocation, 0, MEM_RELEASE))
             common_failure_fatal("runtime_failure operation=VirtualFree(allocate failure) error=%u", (unsigned)GetLastError());
         return UC_ERR_MAP;
     }
-    *base = allocation;
+    *base = (uintptr_t)allocation;
     uint64_t rounded = (size + g_page_size - 1) & ~(uint64_t)(g_page_size - 1);
     script_reservation_add(owner, *base, reserved);
     region_add(*base, rounded, (perms & UC_PROT_EXEC) != 0);
@@ -413,7 +320,7 @@ uc_err memory_script_unmap(gaddr_t address, uint64_t size)
     for (gaddr_t end = address + size; address < end;) {
         DWORD protection = 0;
         gaddr_t stop = mapped_segment(address, end, &protection);
-        if (!memory_free_address(address, stop - address, MEM_DECOMMIT)) return UC_ERR_ARG;
+        if (!memory_free_range(address, stop - address, MEM_DECOMMIT)) return UC_ERR_ARG;
         region_remove(address, stop - address);
         runtime_cache_invalidate(address, stop - address);
         address = stop;
@@ -424,17 +331,16 @@ uc_err memory_script_unmap(gaddr_t address, uint64_t size)
 void memory_release(gaddr_t base, uint64_t size)
 {
     script_reservation_t * removed = NULL;
-    common_leaf_acquire(&reservation_lock);
-    reservation_link_t * link = RESERVATION_ROOT;
-    while (reservation_load(link)) {
-        script_reservation_t * node = reservation_load(link);
-        if (RESERVATION_BASE(node) >= base && RESERVATION_BASE(node) - base < size) {
-            reservation_store(link, reservation_next(node));
-            reservation_store(reservation_next_slot(node), removed); removed = node;
-        } else link = reservation_next_slot(node);
+    AcquireSRWLockExclusive(&reservation_lock);
+    script_reservation_t ** link = &reservations;
+    while (*link) {
+        script_reservation_t * node = *link;
+        if (node->base >= base && node->base - base < size) {
+            *link = node->next; node->next = removed; removed = node;
+        } else link = &node->next;
     }
-    common_leaf_release(&reservation_lock);
-    while (removed) { script_reservation_t * next = reservation_next(removed); common_shared_free(removed); removed = next; }
+    ReleaseSRWLockExclusive(&reservation_lock);
+    while (removed) { script_reservation_t * next = removed->next; common_free(removed); removed = next; }
     region_remove(base, size);
     runtime_cache_invalidate(base, size);
 }
@@ -442,23 +348,20 @@ void memory_release(gaddr_t base, uint64_t size)
 void memory_script_close(uc_engine * owner)
 {
     script_reservation_t * removed = NULL;
-    common_leaf_acquire(&reservation_lock);
-    reservation_link_t * link = RESERVATION_ROOT;
-    while (reservation_load(link)) {
-        script_reservation_t * node = reservation_load(link);
-        if (RESERVATION_OWNER(node) == owner) {
-            reservation_store(link, reservation_next(node));
-            reservation_store(reservation_next_slot(node), removed); removed = node;
-        }
-        else link = reservation_next_slot(node);
+    AcquireSRWLockExclusive(&reservation_lock);
+    script_reservation_t ** link = &reservations;
+    while (*link) {
+        script_reservation_t * node = *link;
+        if (node->owner == owner) { *link = node->next; node->next = removed; removed = node; }
+        else link = &node->next;
     }
-    common_leaf_release(&reservation_lock);
+    ReleaseSRWLockExclusive(&reservation_lock);
     while (removed) {
-        script_reservation_t * next = reservation_next(removed);
-        if (!memory_free_address(RESERVATION_BASE(removed), 0, MEM_RELEASE))
+        script_reservation_t * next = removed->next;
+        if (!memory_free_range(removed->base, 0, MEM_RELEASE))
             common_failure_fatal("runtime_failure operation=VirtualFree(close) error=%u", (unsigned)GetLastError());
-        region_remove(RESERVATION_BASE(removed), RESERVATION_SIZE(removed));
-        runtime_cache_invalidate(RESERVATION_BASE(removed), RESERVATION_SIZE(removed));
-        common_shared_free(removed); removed = next;
+        region_remove(removed->base, removed->size);
+        runtime_cache_invalidate(removed->base, removed->size);
+        common_free(removed); removed = next;
     }
 }

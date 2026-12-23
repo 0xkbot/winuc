@@ -1,8 +1,8 @@
 # API 分发：导出索引、调用记录与系统调用监控
 
-API 模块把承载 ABI 的普通函数地址、系统调用号、handler 及日志签名连接到同一调用流程：登记实际模块与目标，按地址或服务号定位，选择已有干预入口，保存原始实参，实际返回后统一打印。PE32 WoW64 保持完整 x86 监控，并按同一 Uc 当前 CS 监控原生 ntdll 的 AMD64 NT 入口；原生 x64 后端保持完整监控。两种入口复用原函数项和唯一 call 栈。真实代码地址 target/hook 使用 gaddr_t，名称、签名及所有元数据节点仍按承载 PE32 指针布局编译；AMD64 目标签名的内容宽度为 8 字节不改变图节点的承载布局。
+API 模块把承载 ABI 的普通函数地址、系统调用号、handler 及日志签名连接到同一调用流程：登记实际模块与目标，按地址或服务号定位，选择已有干预入口，保存原始实参，实际返回后统一打印。PE32 后端维护完整的 x86 监控，并在已配对线程的 AMD64 原生调用中观察当前进程原生 ntdll。PE32+ 后端维护完整的 AMD64 监控。各构建的本线程 call 独立持有调用记录。
 
-本页集中维护索引、签名、共同调用准备、handler 入口、日志及返回的完整契约。源码仍位于 `src/backend/runtime/api/`：`api.c` 负责模块与索引、装卸通知及只读签名查询，`call.c` 负责服务号解析、共同调用准备、实参观察和返回日志。执行现场安装与 HOST/GUEST 交接归 [context](context.md)，handler 的具体策略和实际 ABI 入口归各所属主题。
+本页集中维护索引、签名、共同调用准备、handler 入口、日志及返回的完整契约。`src/backend/runtime/api/api.c` 负责承载 ABI 的模块与索引、装卸通知及只读签名查询，`call.c` 负责服务号解析、共同调用准备、实参观察及返回日志。`src/backend/runtime/wow64/wow64_api.c` 在 AMD64 HOST 中登记原生 ntdll 地址、采集实参与格式化返回日志，使用 `call_format.h` 中的共同格式化规则。执行现场安装与 HOST/GUEST 交接归 [context](context.md)，handler 的具体策略和实际 ABI 入口归各所属主题。
 
 `api.h` 统一交付函数项、静态登记宏、实际系统调用指令分类、签名图、共同调用记录及协作接口。真实线程 TLS 只组合这些类型，不重复定义；Windows DLL 通知布局仅由 api.c 使用，参数观察和格式化的私有类型仅由 call.c 使用。
 
@@ -29,7 +29,7 @@ api 发布地址到导出函数项及 handler 的索引，实际执行转移由 
 ```mermaid
 flowchart TD
     INIT["HOST 初始化：api_init"] --> REGISTER["进程装载已完成<br/>LdrRegisterDllNotification"]
-    REGISTER --> INITIAL["遍历承载 ABI 的已装载模块 → module_initial<br/>WoW64 另登记已有原生 ntdll 的 NT 项"]
+    REGISTER --> INITIAL["遍历承载 ABI 的已装载模块 → module_initial"]
     INITIAL --> LOAD["api_register_module<br/>先登记 DLL 节点，再按 Windows EAT 建立导出函数项<br/>按导出函数名匹配该 DLL 静态 handler 表"]
     LOAD --> PUBLISH["索引锁内发布模块及固定导出表"]
     LOAD -->|实际 ntdll| SYSCALL["syscall_register_exports<br/>按导出名匹配 syscall 定义<br/>syscall_number 解析实际服务号，构造另一模式函数项"]
@@ -50,6 +50,9 @@ flowchart TD
     PUBLISH -.-> MATCH
     SYSPUBLISH -.-> SYSMATCH["HOST：系统调用实际入口<br/>承载 ABI：api_match_syscall(EAX)"]
     SYSMATCH --> PREP
+    INIT -->|PE32| WOW64["AMD64 HOST：登记原生 ntdll 普通地址与签名"]
+    WOW64 --> WOW64CALL["call_prepare_wow64：观察实际 AMD64 入口，追加同一 call 栈"]
+    WOW64CALL --> EXECUTE
 ```
 
 直接导出查询复用 `pe_export_lookup` 的 PE 格式规则；RVA 落在导出目录内的转发项仍保留本 DLL 的完整导出记录，但不把字符串地址当作代码入口，其原始转发字符串由该导出 RVA 表示；目标模块和目标导出已登记时，名称或序号解析到目标模块的导出函数项（target、hook、签名），真实代码只由所属模块索引。目标尚未装载或关联尚未具备时该函数项 `target` 为 0，完整导出记录仍保留；后续真实模块装载登记时按现有导出关系完成关联，不在执行调用中补登记或调用 loader。映像内容以本处原生指针和 memcpy 读取，不调用或替代 Windows loader。索引查找结束后不持锁执行 handler、Windows API 或 Unicorn。
@@ -69,28 +72,19 @@ typedef struct api_export {
     const char * name;       /* 普通项借用模块名称区，ordinal-only 为 NULL；syscall 项借用静态定义名称，NULL 表示空槽。 */
     uint32_t ordinal;                /* 普通导出序号；syscall 项置 0，不消费。 */
     uint32_t rva;                    /* 普通导出 RVA，forwarder 保留字符串 RVA；syscall 项置 0，不消费。 */
-    gaddr_t target;                  /* 本模式的键：普通项为真实地址，未解析为 0；syscall 项为实际 uint32_t 服务号扩展值，0 号有效。 */
-    gaddr_t hook;                   /* 普通项为同原型入口，syscall 项为同一 handler 的实际指令 ABI 入口；0 保留原调用。 */
+    uintptr_t target;                  /* 本模式的键：普通项为真实地址，未解析为 0；syscall 项为实际 uint32_t 服务号扩展值，0 号有效。 */
+    uintptr_t hook;                   /* 普通项为同原型入口，syscall 项为同一 handler 的实际指令 ABI 入口；0 保留原调用。 */
     const api_signature_t * signature; /* 当前 ABI 的生成签名借用；有名称而无签名时只打印名称。 */
 } api_export_t;
 /* 静态 handler 定义：按导出函数名匹配 handler 与签名，编译期由宏写入所属 DLL 的静态表；
- * 名称、signature 与 function 使用承载 ABI 的原生指针；PE32 为4字节。hook/target 为8字节代码地址数值。
+ * 名称、hook、signature 与 function 使用承载 ABI 的原生指针/地址槽；PE32 为4字节。
  * 普通与 syscall 定义分别放所属 ABI 的两类注册节；模式由登记类别确定，不增加模式字段。
  * 装载时按 DLL 名和导出名匹配，function 指向本模式的 api_export_t，实际卸载时清零。
  * 原函数调用从普通定义的 function->target 取得地址，不把 syscall 定义中的服务号当作地址。
  * 不按 ordinal 匹配；本模式 hook 非 0 或 signature 非 NULL 才有实际干预或签名消费者。 */
 typedef struct api_export_define {
     const char * name;       /* 该 DLL 的导出函数名（ASCII）。 */
-    /* PE32 DIR32 relocation initializes the same 8-byte code-address slot.
-     * Only static initialization uses hook_address; consumers use hook. */
-#if defined(_WIN64)
-    gaddr_t hook;
-#else
-    union {
-        gaddr_t hook;
-        struct { uintptr_t low; uint32_t high; } hook_address;
-    };
-#endif
+    uintptr_t hook;                   /* 本模式的既定入口：普通同原型入口或同一 handler 的实际指令 ABI 入口。 */
     const api_signature_t * signature; /* 当前 ABI 的生成签名对象；显式无签名登记为 NULL。 */
     struct api_export * function; /* 装载匹配后指向本模式函数项；卸载清零，不取得原系统映像所有权。 */
 } api_export_define_t;
@@ -115,9 +109,9 @@ typedef struct api_export_module {
 #else
 #define API_SIGNATURE(name) sigdb_x86_signature_##name
 #endif
-#define API_EXPORT(name, hook) {#name, API_HOOK_ADDRESS(_Generic((hook), __typeof__(&name): (hook), int: (hook))), &API_SIGNATURE(name), NULL}
-#define API_EXPORT_UNSIGNED(name, hook) {#name, API_HOOK_ADDRESS(hook), NULL, NULL}
-#define API_SYSCALL(name, hook) {#name, API_HOOK_ADDRESS(hook), &API_SIGNATURE(name), NULL}
+#define API_EXPORT(name, hook) {#name, (uintptr_t)_Generic((hook), __typeof__(&name): (hook), int: (hook)), &API_SIGNATURE(name), NULL}
+#define API_EXPORT_UNSIGNED(name, hook) {#name, (uintptr_t)(hook), NULL, NULL}
+#define API_SYSCALL(name, hook) {#name, (uintptr_t)(hook), &API_SIGNATURE(name), NULL}
 #define API_EXPORT_MODULE(module, table) \
     __declspec(allocate("ucapi$m")) __attribute__((used)) static const api_export_module_t * const table##_registration = \
         &(const api_export_module_t){module, table, sizeof(table) / sizeof((table)[0])}
@@ -132,18 +126,18 @@ typedef struct api_export_module {
  * 普通导出函数项借用至实际卸载；调用方负责模块使用与卸载的同步。
  * 取得共享锁可能等待写者；不分配、不执行目标、不读取映像，不返回索引容器所有权。 */
 const api_export_t * api_match(gaddr_t target);
-/* 任意线程、非 VEH、调用方无项目锁；按同一 Uc 当前模式查询对应 ABI 的服务号索引。
+/* 任意线程、非 VEH、调用方无项目锁；只查询承载 ABI 的单份服务号索引。
  * 号码不在覆盖范围或 name 为 NULL 的空槽返回 NULL；0 号有效，hook 为 0 仍可有签名日志。
  * 返回本模式函数项的借用，至所属 ntdll 实际移除前有效；调用方维持模块使用与卸载同步。
  * 可能等待索引锁；不读映像、不解析编号、不分配、不执行目标。 */
-const api_export_t * api_match_syscall(uint32_t number, bool amd64);
+const api_export_t * api_match_syscall(uint32_t number);
 /* HOST 初始化线程、guest 执行前；登记通知并遍历承载 ABI 的已有模块，之后主动获取
  * WMI / DXGI COM 方法并登记；借用系统映像。只为受监控 ntdll 建立一份服务号索引；
- * WoW64 同时登记已有 AMD64 ntdll 的 NT 项，不登记其它 AMD64 DLL。
+ * PE32 完成本位数登记后，另以 AMD64 HOST 登记原生 ntdll 的普通地址观察索引。
  * 不持项目锁进入；通知登记、COM 对象/方法获取及私有分配实际失败在已建立的故障通道记录并终止。 */
 void api_init(void);
 /* 初始化模块遍历或 Windows 装载通知调用；只登记承载 ABI 的映像，
- * WoW64 的 AMD64 映像不建立监控节点。base / size / base_name 为实际映像信息，
+ * PE32 的装载通知维护本位数节点。base / size / base_name 为实际映像信息，
  * base_name 为系统计数字符串，仅在调用内借用；内部复制为 api 持有的 NUL 结尾 UTF-16 模块名。
  * 先登记 DLL 节点（基址、大小、名称及 PE 可选头确定的 ABI），再按 Windows 导出表建立该 DLL 的
  * 导出函数项：按该 DLL 的静态 handler 表以模块名和导出函数名匹配，填写 hook、signature 与静态
@@ -200,7 +194,7 @@ static api_method_location_t * api_method_locations; /* api_init 按固定模板
 static uint64_t api_method_location_count;
 ```
 
-静态 handler 表按承载 ABI 放入注册节。api_export_t、api_export_define_t、api_signature_t 及其类型图中的对象指针使用普通 C 指针，hook/target 使用 gaddr_t 保存实际入口或服务号；PE32 中对象指针为4字节，代码地址槽为8字节，原生 x64 对象指针为8字节。名称、签名、数组和静态定义均由当前承载 ABI 的代码直接访问。Windows 通知的 UNICODE_STRING 只在实际外部边界借用，内部复制名称并沿原所有权回收。
+静态 handler 表按承载 ABI 放入注册节。api_export_t、api_export_define_t、api_signature_t 及其类型图中的对象指针使用普通 C 指针，hook/target 使用 uintptr_t 保存实际入口或服务号；PE32 中指针和入口槽为4字节，原生 x64 为8字节。名称、签名、数组和静态定义均由当前承载 ABI 的代码直接访问。Windows 通知的 UNICODE_STRING 只在实际外部边界借用，内部复制名称并沿原所有权回收。
 
 PE32 业务静态登记直接使用本映像的 x86 名称、handler、签名和表指针，沿32位链接与装载重定位保存，不再扩展到固定64位槽。原生 x64 后端使用其原生指针及完整 x64 目标地址；两种构建不共享进程内业务对象。
 
@@ -218,11 +212,11 @@ handler 共用规则见 [handler 规范](handler/handler.md#定位)，原函数�
 
 后端初始化时，进程的初始装载已经完成。`api_init` 登记 DLL 通知，再直接遍历当前 PEB.Ldr.InMemoryOrderModuleList，为已有模块建立索引；该遍历不主动取得或释放 loader lock，也不使用 Toolhelp 快照、重复登记判断或模块发布重试。初始模块登记完成后，`api_init` 主动创建真实 COM 对象取得 WMI / DXGI 方法地址并填写方法位置，临时接口在本帧释放，见下文与各专项文档。
 
-后续加载和卸载由通知回调更新承载 ABI 的同一符号索引，每次实际装载只登记一次。WoW64 只定位已装载原生 ntdll，登记其中 NT 导出、目标签名和服务号，不登记其它 AMD64 DLL 或其装卸通知。遍历已有模块和处理后续通知共用同一模块登记流程。
+后续加载和卸载由通知回调更新承载 ABI 的同一符号索引，每次实际装载登记一次。遍历已有模块和处理后续通知共用同一模块登记流程。PE32 在本位数初始化完成后，另在进程期内观察原生 ntdll 的普通 NT 导出。[PE32 的 AMD64 NT 观察](#pe32-的-amd64-nt-观察)
 
 模块链及公开字段见 [PEB_LDR_DATA / LDR_DATA_TABLE_ENTRY](https://learn.microsoft.com/en-us/windows/win32/api/winternl/ns-winternl-peb_ldr_data)。后续装卸的 Windows loader 串行化见 [DllMain 的 loader lock 说明](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain#remarks)；不增加后端装卸锁、世代或加载状态。
 
-`api_register_module` 是唯一的监控模块登记入口，只为承载 ABI 的实际映像建立 DLL 节点及完整导出表，匹配同 ABI 静态 handler 与签名，并维护同址别名、forwarder 和方法地址。WoW64 的 AMD64 映像不建立监控节点；这仅限定索引职责，不拒绝其 Windows 装载或执行。受监控导出没有 handler 时直接调用原目标，没有签名时仍记录名称；普通调用不补登记。转发关联随真实模块装卸维护，不另建等待队列或 loader 操作。
+`api_register_module` 为承载 ABI 的实际映像建立 DLL 节点及完整导出表，匹配同 ABI 静态 handler 与签名，并维护同址别名、forwarder 和方法地址。受监控导出没有 handler 时直接调用原目标，没有签名时仍记录名称。转发关联随真实模块装卸维护。
 
 导出遍历直接填写最终 `api_module_t.exports` 数组和 `names` 名称区。每个名称只复制一次，按原导出表顺序保留完整导出记录。静态定义的 `function` 直接指向匹配的导出函数项，实际 handler 按所属静态定义取得原目标，不从改写后 PC 猜测目标，不新增 thunk。
 
@@ -367,14 +361,14 @@ static void module_forwarders(void);
 各实现文件分别用 `API_EXPORT_MODULE` 和 `API_SYSCALL_MODULE` 放置普通及 syscall 监控定义，两类表都使用 `api_export_module_t` / `api_export_define_t`。`hook` 分别关联普通同原型入口或同一 handler 的实际指令 ABI 入口，公共 call 只选择已有入口和观察日志；handler 自行在自身正常 ABI 调用帧中处理参数和返回。`signature` 静态引用同 ABI 的具名日志签名。hook 为空时由 Windows 执行原系统调用；签名为空时只省略参数格式化，已绑定 handler 的模拟、重定向和结果改写照常执行。两字段均为空的定义不建立监控项；未列入 syscall 表的普通导出即使自动匹配到签名，也不因此纳入 syscall 监控。没有监控项的服务仍保留原服务号、寄存器、SP 和原参数区交 Windows 执行，不需要先找到 NT 导出函数或完整 C 原型。
 
 ```c
-/* api.c 唯一存储；按实际 ABI 分开建立索引，WoW64 为 x86 与 AMD64 NT；原生 x64 只使用 AMD64。
+/* api.c 唯一存储；只建立承载 ABI 的一份索引，WoW64 为 x86、原生 x64 为 AMD64。
  * 数组下标是解析得到的实际服务号，count 为已取得的索引范围，名称为空的元素表示空槽。
  * target 保存本项的服务号，0 号有效；ordinal/rva 置 0，不参与系统调用查询。
  * api 以 common 私有堆取得数组，实际 ntdll 登记构造后发布，移除时锁外释放。
  * name/signature 借用 syscall 静态定义，不复制普通模块名称区；Uc 关闭不释放该索引。
  * 查询持既有 api 共享叶锁，发布及移除持同一独占叶锁；锁内不读映像或分配释放。 */
-static api_export_t * syscall_exports[2];
-static uint64_t syscall_export_count[2];
+static api_export_t * syscall_exports;
+static uint64_t syscall_export_count;
 
 /* api.c 私有；实际 ntdll 的模块登记调用，HOST、非 VEH、调用时无项目锁。
  * exports/count 借用已完成的本 ABI 普通导出枚举，只在本次读取实际名称及 target。
@@ -384,12 +378,12 @@ static uint64_t syscall_export_count[2];
  * 同号别名共用项，静态定义名称作为 syscall 显示名；既有普通别名关系保留。
  * 读取、分配及编号解析在索引锁外，发布沿既有 api 索引叶锁；可等待分配或锁。
  * 实际内部失败沿 common 致命边界，不交付部分初始化。 */
-static void syscall_register_exports(const api_export_t * exports, uint64_t count, bool amd64);
+static void syscall_register_exports(const api_export_t * exports, uint64_t count);
 ```
 
-初始化时，`api_register_module` 完成承载 ABI ntdll 的普通导出枚举后，将同一枚举交给 `syscall_register_exports`。后者按 syscall 静态定义名称选择 NT 服务，由 [syscall_number](#服务号解析接口)读取本进程真实服务号。WoW64 分别解析 x86 与 AMD64 ntdll 的实际 NT 入口，原生 x64 后端解析自己的 AMD64 ntdll；索引按实际 ABI 分开。定义无对应导出时不建立项，选定入口的实际读取或解析失败沿内部失败边界。
+初始化时，`api_register_module` 完成承载 ABI ntdll 的普通导出枚举后，将同一枚举交给 `syscall_register_exports`。后者按 syscall 静态定义名称选择 NT 服务，由 [syscall_number](#服务号解析接口)读取本进程真实服务号。服务号索引使用 PE32 的 x86 ntdll 或 PE32+ 的 AMD64 ntdll。定义无对应导出时不建立项，选定入口的实际读取或解析失败沿内部失败边界。
 
-`api_init` 返回前建立所支持实际 ABI 的监控索引。入口查询只对同 ABI 调用执行 `api_match_syscall(number, amd64)`；未命中只表示无监控项，不表示服务号非法或不能执行。未覆盖服务保持原号和原参数直接交 Windows；已覆盖且 hook 为 0 的项保留日志、执行原调用，签名为空不绕过已绑定 handler。查询不读映像、不猜版本或补造服务号；实际调用和返回沿与普通 API 相同的 GUEST、Windows 和 NX 交接主线，详见 [调用与返回控制流](#调用与返回控制流)。
+`api_init` 返回前建立承载 ABI 的单份监控索引。入口查询只对同 ABI 调用执行 `api_match_syscall(number)`；未命中只表示无监控项，不表示服务号非法或不能执行。未覆盖服务保持原号和原参数直接交 Windows；已覆盖且 hook 为 0 的项保留日志、执行原调用，签名为空不绕过已绑定 handler。查询不读映像、不猜版本或补造服务号；实际调用和返回沿与普通 API 相同的 GUEST、Windows 和 NX 交接主线，详见 [调用与返回控制流](#调用与返回控制流)。
 
 实际 ntdll 移除时，沿已有模块卸载路径在同一 api 索引独占锁内撤销对应 ABI 的索引、清空 syscall 定义的 `function` 引用，锁外释放数组；普通模块项及其定义引用按原流程回收。实际重新登记使用该次加载映像重建索引，不设额外 ready、版本或重建状态。同一 call 记录拥有复制的名称及实参存储，只借用进程期签名；记录不跨调用借用模块函数项。实际执行使用与模块卸载同步继续由样本负责。
 
@@ -413,7 +407,7 @@ static void syscall_register_exports(const api_export_t * exports, uint64_t coun
  * 平台格式选择借用既有 g_platform_wine，不保存第二份平台或 Windows 版本状态。
  * 实际内部读取或已覆盖服务的格式解析失败，在发现处沿 common 致命边界处理；
  * 不以导出序号、地址排序、相邻入口或版本常量补造编号。 */
-uint32_t syscall_number(gaddr_t target, bool amd64);
+uint32_t syscall_number(gaddr_t target);
 ```
 
 ## 指令种类与原参数位置
@@ -447,11 +441,11 @@ Windows 10+ 使用实际加载的 Windows ntdll；固定 Wine 使用项目补丁
 
 `API_SYSCALL` 表达显式监控集合，`hook != 0 || signature != NULL` 表达该定义具有干预或签名日志消费者。普通导出的自动签名关联不会把所有 NT 服务纳入 syscall 监控；两字段均为空、未登记、索引空槽或其它服务号仍保持原号和原参数执行。win32u / win32k 未纳入本索引的服务同样交 Windows 处理，不增加 syscall 日志。服务号 0 有效，不能把 `target == 0` 或 `hook == 0` 当作未覆盖或不能执行。
 
-构建期只生成承载 ABI 的日志签名和静态按名引用，不生成服务号表，不接收离线 DLL 作为编号输入，不维护 Windows 版本差异表。Nt/Zw 同服务别名共用服务号项，普通导出名称及地址关系仍由 api 保留。实际模块移除沿已有卸载路径撤销监控索引和定义引用；guest 自行修改系统模块属于实际执行状态，不监视、重建或恢复其字节。
+普通产品构建只生成承载 ABI 的日志签名和静态按名引用，不生成服务号表，不接收离线 DLL 作为编号输入，不维护 Windows 版本差异表。Nt/Zw 同服务别名共用服务号项，普通导出名称及地址关系仍由 api 保留。实际模块移除沿已有卸载路径撤销监控索引和定义引用；guest 自行修改系统模块属于实际执行状态，不监视、重建或恢复其字节。
 
 ## 签名图与查询
 
-签名图与查找由 api.c 的 API 关联功能提供；类型图及 sigdb_find 查询接口归 `api.h`。Windows SDK 头文件经 Clang 生成日志类型图和 ABI 位置；每个后端只生成并编入承载 ABI 的一套表，PE32 为 x86、原生 x64 为 AMD64。具名签名由静态登记直接引用，其余受监控导出在登记时按名称查询。WoW64 不生成、查询或关联 x64 签名。CMake 调用[签名生成器](#签名生成器)，libclang 由 `UC_WIN_LIBCLANG` 指定；默认路径为 `build/llvm/bin/libclang.dll`，与 `scripts/build.ps1 -LLVMDir` 选择的编译器配套。
+签名图与查找由 api.c 的 API 关联功能提供；类型图及 sigdb_find 查询接口归 `api.h`。Windows SDK 头文件经 Clang 生成日志类型图和 ABI 位置；每个产品只编入承载 ABI 的一套全量表，PE32 为 x86、原生 x64 为 AMD64。具名签名由静态登记直接引用，其余受监控导出在登记时按名称查询。PE32 的 AMD64 NT 监控在 AMD64 HOST 中查询 [独立 AMD64 日志图](#独立-amd64-日志图)。CMake 调用[签名生成器](#签名生成器)，libclang 由 `UC_WIN_LIBCLANG` 指定；默认路径为 `build/llvm/bin/libclang.dll`，与 `scripts/build.ps1 -LLVMDir` 选择的编译器配套。
 
 生成结果不提交到源码仓库。生成器同时写出同目录的 `sigdb_exports.h`；具体 handler 在 `api.h` 后包含它，以声明本 ABI 的具名签名。具名对象使用 `sigdb_x86_signature_<标识符>` 或 `sigdb_x64_signature_<标识符>`；`API_SIGNATURE(name)` 由本构建位数直接选择符号，因此另一位数的声明不能补足当前 ABI 的登记。名称表保存指向这些只读签名的指针，别名名称仍各自保留其完整键。生成表在进程期内只读；每个参数按声明顺序指向自己的根布局节点，节点描述其内容大小、值类别和可展开内容。指针目标、结构体成员和数组元素通过节点之间的引用组成布局图；结构体成员名用于内容展示。
 
@@ -490,7 +484,7 @@ struct api_value_type {
 typedef enum api_abi_space {
     API_ABI_GPR,    // 本次已有逻辑 CPU 的整数寄存器
     API_ABI_VECTOR, // 本次已有 XMM/YMM 内容
-    API_ABI_X87,    // 本次 FXSAVE 中的逻辑 ST 寄存器
+    API_ABI_X87,    // 同一 Uc 的逻辑 ST 寄存器
     API_ABI_STACK,  // 本次原 ABI 栈参数区
 } api_abi_space_t;
 typedef struct api_abi_piece {
@@ -559,7 +553,7 @@ flowchart LR
 
 普通调用从原函数入口定位栈参数区：x86 使用入口 SP+4，x64 使用入口 SP+0x28。系统调用使用原始门参数区；AMD64 的首参从 R10 读取，对应普通函数 ABI 中的 RCX 位置。
 
-GPR（通用寄存器）按 x86 编码顺序编号：AX、CX、DX、BX、SP、BP、SI、DI、R8 至 R15，按此顺序映射同一 Uc 的实际寄存器接口；签名模块不包含执行核心或 CPU 存储头文件。VECTOR 片段的前 16 字节取自已有 XMM，后 16 字节取自已有 YMMH。X87 片段从同一 Uc 的 FP0 接口读取，并按声明的浮点宽度转换；`size` 表示转换后的字节数，不将原始 80 位内容直接解释为 float 或 double。
+GPR（通用寄存器）按 x86 编码顺序编号：AX、CX、DX、BX、SP、BP、SI、DI、R8 至 R15，由 call 映射到同一 Uc 的寄存器 ID，经 [runtime_reg_read](execute.md#unicorn-cpu-数据接口) 取值。签名模块不包含执行核心或 CPU 存储头文件。VECTOR 片段按偏移读取 YMM，低 16 字节对应 XMM。X87 片段按逻辑 ST 编号读取，并按声明的浮点宽度转换；`size` 表示转换后的字节数，不将原始 80 位内容直接解释为 float 或 double。
 
 生成器根据调用约定、聚合类型性质、同质向量聚合（HVA）及对齐要求，计算各参数和返回值的位置。运行时只消费生成的位置描述，不再保存或重新判定这些 ABI 分类。平台规则依据 [Microsoft x64 ABI](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)、[x86 参数与返回](https://learn.microsoft.com/en-us/cpp/cpp/argument-passing-and-naming-conventions)、[fastcall](https://learn.microsoft.com/en-us/cpp/cpp/fastcall)、[thiscall](https://learn.microsoft.com/en-us/cpp/cpp/thiscall) 和 [vectorcall](https://learn.microsoft.com/en-us/cpp/cpp/vectorcall)。
 
@@ -567,7 +561,7 @@ GPR（通用寄存器）按 x86 编码顺序编号：AX、CX、DX、BX、SP、BP
 
 ## 签名生成器
 
-本节定义目标生成契约。生成入口为 `scripts/gen-sigdb.ps1`，由 64 位 PowerShell 通过 Add-Type -Path 编译 `scripts/sigdb/generator.cs`，经 P/Invoke 使用构建选择的 libclang。32 位启动时经 Sysnative 重新进入 64 位 PowerShell。命令为 `-Arch x86|x64 -Libclang <dll> -Groups <目录> -Out <源文件>`。
+本节定义目标生成契约。生成入口为 `scripts/gen-sigdb.ps1`，由 64 位 PowerShell 通过 Add-Type -Path 编译 `scripts/sigdb/generator.cs`，经 P/Invoke 使用构建选择的 libclang。32 位启动时经 Sysnative 重新进入 64 位 PowerShell。普通全量生成命令为 `-Arch x86|x64 -Libclang <dll> -Groups <目录> -Out <源文件>`。
 
 基础采集组同时包含实际 handler 使用的 NT 原型补充声明和 MessageBoxTimeout 导出原型，使普通调用与系统门共享真实签名。kernelbase 的 `time` 候选在独立 `crt_exports.c` 组中使用其既定 SDK `time_t` 原型；它与 SDK 头中的内联便利函数分开采集。旧 msvcrt 的字面 `time` 则直接引用本构建真实 `_time32` / `_time64` 的签名和 handler，见[时间入口](handler/time.md#接口与调用约束)。UI 控件、时间和多媒体的公开原型仍直接来自 SDK 头。补充声明与所属 handler 的实际外部 ABI 保持一致。
 
@@ -580,8 +574,24 @@ GPR（通用寄存器）按 x86 编码顺序编号：AX、CX、DX、BX、SP、BP
 | 身份 | 类型按目标、声明身份与解析配置区分，不以结构体拼写作为唯一键。各组聚合为同一目标表；每份签名由当前声明生成，C++ 函数按实际修饰名关联，不发布跨重载或命名空间共用的裸名称。C 导出保留裸名称及对应修饰名，两者只关联同一声明生成的签名；同一导出键的重复声明收录首项。当前声明不支持解码时不登记其签名，也不借用其它同名声明；已识别名称仍在实际返回时打印。COM 接口方法继续使用接口名与方法名组成的键 |
 | COM | 使用 Vtbl 固定方法签名，This 按对象身份地址输出；WMI / DXGI 的实际方法地址由 api_init 主动获取，不由签名采集器识别 |
 | 内容类别 | 沿原 typedef 规则识别 HANDLE/HFILE、NTSTATUS/HRESULT、ANSI/UTF16、计数字符串和函数指针；void 与不完整目标只打印地址。向量内容沿数组布局，结构体、匿名成员与位域使用目标布局。联合体单独生成 API_VALUE_UNION，size 为目标 ABI 的完整对象大小，element / fields 为 NULL、count 为 0，不生成其成员内容图；无内容的零宽位域不生成日志字段；实际 ABI 位置仍按原声明降低，不因日志不展开成员改变传参或返回布局 |
-| 输出 | 所有组完成后生成 `sigdb_<arch>.c`，含类型、成员、位置、参数、具名签名对象及按名称排序的签名指针表，并输出声明这些对象的 `sigdb_exports.h`。每次只输出当前承载 ABI 的签名，生成器仍支持 x86/x64 两种独立构建；不生成 Windows / Wine 编号数组或版本差异表；两类入口引用同一 ABI 签名，不重复生成策略 |
+| 普通构建输出 | 所有组完成后生成 `sigdb_<arch>.c`，含类型、成员、位置、参数、具名签名对象及按名称排序的签名指针表，并输出声明这些对象的 `sigdb_exports.h`。每次只输出当前承载 ABI 的签名，生成器仍支持 x86/x64 两种独立构建；不生成 Windows / Wine 编号数组或版本差异表；两类入口引用同一 ABI 签名，不重复生成策略 |
 | 失败 | 任一组解析错误或脚本异常使构建非零退出，不跳组或输出部分表；实际分配和读取异常沿所属模块的既定边界处理，日志设施按可用契约使用 |
+
+### 独立 AMD64 日志图
+
+x86 构建目录中的 [`wow64_sigdb` 目标](../../guide.md#独立生成-amd64-日志图)单独调用 `scripts/gen-sigdb.ps1`，在原有 `-Libclang`、`-Groups` 和 `-Out` 参数之外使用 `-Arch x64 -Wow64NT`。全部采集组沿用普通 x64 目标的声明来源、类型布局、参数位置和返回位置。生成过程不依赖 PE32+ 后端产物。
+
+筛选单位为既有的完整日志查询键。以区分大小写的 `StringComparison.Ordinal` 匹配前缀 `Nt` 或 `Zw`，保留全部匹配签名，包括仅按名称查询的项。同一声明的各别名分别匹配，不符合前缀的键不随目标键收录。重复键仍沿用原有去重顺序，保留签名所引用的类型、字段及位置数据。
+
+生成器将 `wow64/sigdb.c` 和 `wow64/sigdb_exports.h` 写入 x86 构建目录，沿用 `sigdb_x64_` 符号前缀和按名称排序的签名指针表。PE32 将该图编译为 AMD64 原生布局，随现有 AMD64 HOST 代码嵌入同一产品。图中的内部指针使用 PE32 映像基址重定位低四字节，高四字节为零；AMD64 HOST 以原生指针读取类型、位置和签名。普通 x86、x64 的全量图、输出路径和符号保持不变。
+
+### PE32 的 AMD64 NT 观察
+
+AMD64 HOST 初始化时借用本进程已加载的原生 ntdll，登记具有实际地址的具名 `Nt*`、`Zw*` 导出。按地址归并同址项时优先保留具有签名的名称，再按名称字节序选择。已知导出可仅有名称。AMD64 观察单元在进程期持有索引，索引只读借用生成的签名。跨模式项的 handler 为空。
+
+`call_prepare_wow64` 从现有 HOST 交接取得同一 Uc 的 AMD64 CPU 现场。普通调用按真实 RSP 读取八字节返回地址。AMD64 HOST 按入口签名保存实参的逻辑字节，首参从 RCX 读取，首个栈参数从 RSP+0x28 读取。入口不为日志解引用普通指针参数。`call_prepare_wow64` 只把名称、原始实参值、签名引用及观察所需地址追加到 PE32 的同一待返回栈，执行沿原地址及实际 AMD64 调用参数。
+
+受管代码交回 HOST 后，`call_return` 使用同一待返回规则识别实际返回。AMD64 记录由 AMD64 HOST 使用原入口签名解码返回现场和已存实参并格式化，日志仍由 PE32 的统一 trace 写入。记录保存的签名归属与返回点模式无关。AMD64 HOST 经现有 PE32 分配接口取得名称、实参与行缓冲，PE32 call 消费并释放这些缓冲。
 
 ## 调用与返回控制流
 
@@ -592,7 +602,7 @@ GPR（通用寄存器）按 x86 编码顺序编号：AX、CX、DX、BX、SP、BP
 ```mermaid
 flowchart TD
     STATE["HOST：runtime_execute<br/>runtime_host_tls_t.call → call_state"] --> MATCH["实际入口定位<br/>普通函数 api_match(target)<br/>系统调用 api_match_syscall(EAX)"]
-    MATCH --> PREP["共同 call_prepare<br/>接收函数项、入口 CPU、原参数区与实际返回边界"]
+    MATCH --> PREP["共同 call_prepare<br/>接收函数项、同一 Uc、交接 PC、原参数区与实际返回边界"]
     PREP --> LOG["同一记录过程<br/>按实际 ABI 保存实参值、名称与返回地址<br/>追加同一 TLS 待返回栈；不打印、不展开指针目标"]
     LOG --> PC["有 hook 则关联既定入口<br/>否则保持原路径 GUEST 现场"]
     PC --> ENTER["context_transfer<br/>安装已准备的 GUEST 现场"]
@@ -608,12 +618,24 @@ flowchart TD
 
 ## 待返回状态与接口
 
+两种构建都由本线程的 `runtime_host_tls_t.call` 持有一条记录栈。记录自入口起持有名称副本和实参字节区，签名只读借用至记录结束。格式化器在实际返回时按入口签名解释这些字节及返回值。
+
+PE32 记录可携带 AMD64 签名引用，签名归属只选择解释入口签名的实现。AMD64 签名引用由 PE32 保存为完整地址数值并交还 AMD64 实现解释。下面的匹配、保留与释放规则适用于这两种记录。
+
 ```c
 /* 本线程 runtime_host_tls_t.call 持有；只有 HOST 的 call 路径读写，无跨线程共享。
  * 记录只观察日志，不控制调用、栈恢复或续行；生命周期见待返回记录与范围图。 */
 typedef struct call_pending {
     char * name; // 实际绑定名称的自有副本，不借用可卸载模块的名称区
+#if !defined(_WIN64)
+    bool amd64; // 入口签名归属
+    union {
+        const api_signature_t * signature;
+        gaddr_t signature64;
+    };
+#else
     const api_signature_t * signature; // 进程期生成签名的只读借用；无签名为 NULL
+#endif
     uint8_t * arguments; // 入口保存的实参值字节区；布局及所有权见下文，不保存指针目标内容
     gaddr_t return_pc;      /* 入口提供的实际返回边界：普通调用取真实帧返回地址，系统调用取原续行；只供日志 PC 匹配 */
     gaddr_t result_address; /* ret 为 INDIRECT 时的隐藏返回缓冲区地址，入口读取；无签名、void 或直接返回为 0 */
@@ -649,25 +671,46 @@ flowchart TD
     PRINT --> FREE["释放匹配记录的 name / arguments<br/>结束隐藏返回地址的借用"]
     NATIVE -->|分析停止 / 公开执行返回 / 未处理通知| STOP["同一 state 保留所有在途记录<br/>不认定原调用或 Windows 展开已经完成"]
     STOP -->|继续执行 / Windows callback| NATIVE
-    OWN -->|Uc 关闭| CLOSE["逐条释放剩余 name / arguments<br/>释放 pending 数组，清零指针、计数和容量"]
-    STOP -->|Uc 关闭| CLOSE
+    OWN -->|Uc 关闭或线程退出| CLOSE["runtime_close / runtime_thread_detach<br/>call_close 释放本线程记录栈"]
+    STOP -->|Uc 关闭或线程退出| CLOSE
+    CLOSE --> EMPTY["释放剩余 name / arguments 和 pending 数组<br/>清零指针、计数和容量，不补打印"]
     CAPTURE -->|实际存储分配失败| FAIL["发现处沿 common 致命边界处理"]
 ```
 
 普通函数的 `return_pc` 来自真实入口帧，系统调用来自实际指令的原续行；`result_address` 按签名 INDIRECT 位置取隐藏缓冲区地址。返回匹配只决定日志消费，不决定系统调用是否完成或恢复哪个栈。TLS callback 自身没有额外结果边界，其内部普通 API 使用同一规则。统一输出格式见[调用结果记录](#调用结果记录)。
 
+### 调用记录释放
+
+匹配返回时，`call_return` 只移除匹配项和其上记录。其上记录直接释放，匹配项的名称及实参存储保留至同步打印结束。较早的记录和数组容量继续由本线程使用。即使最后一条记录已经返回，数组也可能仍由本线程持有。
+
+实例关闭与线程退出时，由 `api/api.h` 声明、`api/call.c` 实现的同一接口释放整个记录栈。
+
+```c
+/* state 借用本线程 TLS 的 call 字段，调用前已结束本次 Uc 的记录读写。
+ * 非 VEH、无项目锁，按 common_free 的契约同步释放私有存储。
+ * 返回时 pending 为 NULL，pending_count 和 pending_capacity 均为 0。 */
+void call_close(call_state_t * state);
+```
+
+| 调用方 | 调用时机与后续动作 |
+|---|---|
+| [runtime_close](execute.md#实例关闭) | 撤销缓存和 Uc 登记后调用 `call_close(&tls->call)`，随后释放脚本内存和实例栈。线程记录和日志句柄继续保留。 |
+| [runtime_thread_detach](thread.md#线程登记与回收) | 已配对线程在完成所属 Uc 的收尾后调用 `call_close(&tls->call)`。先前已关闭 Uc 时该状态为空。随后释放线程自有存储、关闭日志句柄并解除配对。 |
+
+`call_close` 对每条仍由栈持有的记录释放名称副本及已分配的实参字节区，再释放数组。签名图和隐藏返回缓冲区均只结束借用。释放过程无需访问 Uc、签名内容或 GUEST 内存，也不输出调用结果。[线程日志句柄](../L1-common/trace.md#线程日志句柄声明)由 thread 管理。
+
 ## 调用准备与日志
 
 ```c
 /* api.h；本线程 HOST，Unicorn 内层退出后、非 VEH、无项目锁。
- * state/context/function 仅本次借用；function 为地址或服务号查询结果，NULL 表示无监控项。
+ * state/uc/pc/function 仅本次借用，uc 只供取值，pc 指向待安装的交接 PC。function 为地址或服务号查询结果，NULL 表示无监控项。
  * 有 hook 时选择已登记入口，无项或无 hook 保持原目标、寄存器与参数。
  * stack/syscall/return_pc 只决定日志取值及返回匹配，不驱动参数传递或自动回切。
  * 不查导出或 sigdb_find；可阻塞于私有存储取得，实际失败沿 common，内部取址错误不转为参数读取失败。 */
-void call_prepare(call_state_t * state, uc_engine * uc,
+void call_prepare(call_state_t * state, uc_engine * uc, gaddr_t * pc,
     const api_export_t * function, gaddr_t stack, bool syscall, gaddr_t return_pc);
 /* 本承载线程 HOST、非 VEH、无项目锁；state 为本线程 TLS 的 call 字段。
- * returned 仅本次只读借用，来自 runtime 已有返回 CPU；不另行采集。
+ * 实际现场已导入 uc，本次只读借用。存在待返回记录时读取 PC，匹配后按签名读取返回值。
  * 匹配与释放见待返回图；同步日志 IO 可阻塞，内部地址错误不伪装为日志结果。 */
 void call_return(call_state_t * state, uc_engine * uc);
 ```
@@ -766,13 +809,12 @@ typedef struct text {
     char * data;                 // put 取得/扩容的私有字节区；格式化读取，本次调用结束释放
     uint64_t length, capacity;    // put 维护已写长度/分配容量；本次文本构造消费
 } text_t;
-/* 只在入口采集借用本次已导出的 GUEST CPU 及原参数区；本构建位数确定寄存器宽度，生成签名给出具体调用约定、值宽度和位置。
+/* 入口和返回取值时借用同一 Uc，原参数区仅在入口使用；本构建位数确定寄存器宽度，生成签名给出具体调用约定、值宽度和位置。
  * 普通参数在替换目标前取值保存；syscall使用R10/RDX/R8/R9及原RSP+0x28，
  * x86使用EDX+8或EDX。
  * 只读已有CPU及相关内存；内存以本处原生指针memcpy，不驱动现场安装或参数传递。 */
 typedef struct abi_source {
-    uc_engine * uc;
-    bool amd64;     // runtime 已导出的入口 CPU，只借用至本次采集结束，不写入 pending
+    uc_engine * uc;                     // 只借用至本次取值结束，不写入 pending
     gaddr_t stack;                      // 本次调用入口提供的原栈参数区锚点，只供日志 value_fetch 取值
     bool syscall;                      // 调用路径写入；选择原门寄存器取值，不影响实际调用
 } abi_source_t;
@@ -797,20 +839,18 @@ typedef struct value_place {
 
 ```c
 /* call.c 私有；共同记录步骤按实际入口 ABI 采集，普通调用与 syscall 共用。
- * cpu/stack 只借用本次入口；syscall 选择原门寄存器，signature 为进程期只读借用，无签名时调用方不调用本函数。
+ * source 只借用本次入口，其中 syscall 选择原门寄存器，signature 为进程期只读借用，无签名时调用方不调用本函数。
  * 返回按声明顺序拼接的逻辑实参值；零形参返回 NULL。只保存指针数值，ABI 间接按值对象按逻辑值采集。
  * 存储由调用方待返回记录接手，匹配消费、丢弃或关闭时 common_free；实际分配失败沿 common 边界。 */
-static uint8_t * call_capture_arguments(uc_engine * uc,
-    gaddr_t stack, bool syscall, const api_signature_t * signature);
+static uint8_t * call_capture_arguments(const abi_source_t * source, const api_signature_t * signature);
 /* call.c 私有；唯一 call_return 匹配实际返回后调用，普通调用与 syscall 共用。
  * name、signature、arguments 借用至同步打印结束；无签名只打印名称，void 不读取返回值。
  * arguments 为上面入口保存的逻辑值，result_address 为适用的隐藏返回缓冲区地址；直接返回为 0。
- * 名称、参数和返回值在本函数内组成同一行；DIRECT 从 returned 取值，INDIRECT 读 result_address。
- * returned 借用已有实际返回 CPU，不恢复入口寄存器或重读旧参数栈；不取得这些对象所有权。
+ * 名称、参数和返回值在本函数内组成同一行；DIRECT 从 uc 取值，INDIRECT 读 result_address。
+ * uc 已持有实际返回现场，不恢复入口寄存器或重读旧参数栈；不取得这些对象所有权。
  * 只在匹配到实际返回时调用；本函数不弹出记录，调用方打印后释放记录的自有存储。 */
 static void call_log_complete(const char * name, const api_signature_t * signature,
-    const uint8_t * arguments, gaddr_t result_address,
-    uc_engine * returned);
+    const uint8_t * arguments, gaddr_t result_address, uc_engine * uc);
 ```
 
 ```c
@@ -835,7 +875,7 @@ static void put_text(text_t * o, gaddr_t address, uint64_t unit, uint64_t count)
 static void put_string(text_t * o, gaddr_t address, uint64_t unit, uint64_t limit);
 /* 解码借用的 x87 值为日志数值；不修改 guest 浮点现场。 */
 static double x87_to_double(const BYTE *r);
-/* 按 location 的片段把顶层值取入 frame：片段按 value_offset 填放，寄存器与向量片段取自 source->cpu，
+/* 按 location 的片段把顶层值取入 frame：片段按 value_offset 填放，寄存器与向量片段取自 source->uc，
  * 栈片段从 source->stack 锚点读取 guest 内存；size 为内容大小，INDIRECT 时为指针宽度；不修改 CPU。 */
 static void value_fetch(const abi_source_t * source, const api_abi_location_t * location,
                         uint64_t size, uint8_t * frame);
@@ -934,9 +974,9 @@ API 日志展示调用参数和返回值，参数按既定类型和格式展示�
 
 ## 真实返回现场
 
-`call_return` 在同步调用期间只读借用同一 Uc，按生成位置片段读取需要的 GPR、YMM 和 FP 寄存器。不新增返回现场采集、CPU 副本或 XSTATE 安装。返回值类型与位置见 [ABI 位置与取值](#abi-位置与取值)。
+`call_return` 在实际现场导入同一 Uc 后读取完整 PC。匹配到记录后，直接返回值按签名片段从 Uc 的 GPR、YMM 或逻辑 ST 取值。日志不再导出完整 CPU 现场。返回值类型与位置见 [ABI 位置与取值](#abi-位置与取值)。
 
-入口处在调用原目标前按签名 ret 的 INDIRECT 位置从入口现场读到隐藏返回指针，pending 保存该地址及本次实参逻辑值。返回时按该地址读取对象；不保存读取成功标记。暂停及系统未处理异常通知保留地址，匹配返回完成打印或 Uc 关闭时随记录结束借用，不保存指针目标内容快照。
+入口处在调用原目标前按签名 ret 的 INDIRECT 位置从入口现场读到隐藏返回指针，pending 保存该地址及本次实参逻辑值。实际返回时按该地址读取对象，不保存读取成功标记或指针目标内容快照。暂停及系统未处理异常通知保留地址，记录打印完成、丢弃或随[调用记录释放](#调用记录释放)回收时结束借用。
 
 日志在所属执行域内完成；待返回记录仍按[待返回记录与范围](#待返回记录与范围)匹配、弹出与失效。TLS callback 按同原型直接调用，普通返回及 Windows 展开沿系统真实帧执行，不采集日志返回寄存器或建立 callback leave/post/abandon 协议。TLS 内普通 API 到达通用日志边界时照常记录。
 
@@ -954,7 +994,7 @@ API 日志展示调用参数和返回值，参数按既定类型和格式展示�
 
 返回值从调用返回样本时的现场读取，位置由生成的 ABI 描述决定。普通调用约定下，x64 整数、指针与 STATUS 取 RAX，FLOAT 取 XMM0；x86 整数、指针与 STATUS 取 EAX，8 字节整数取 EDX:EAX，FLOAT 取 x87 ST0。x86 vectorcall 的标量浮点返回取 XMM0；向量与同质聚合按生成描述读取对应的向量寄存器或分片，不套用普通 x86 的 ST0 规则。
 
-普通 API 与系统调用的统一日志只由 `call_return` 匹配到真实返回后经 `call_log_complete` 写出；成功后不返回或尚未返回的调用不补造返回日志。待返回记录的建立、匹配、停止及未处理异常通知时的保留、Uc 关闭时的回收，由[待返回记录与范围](#待返回记录与范围)统一定义。
+普通 API 与系统调用的统一日志只由 `call_return` 匹配到真实返回后经 `call_log_complete` 写出。成功后不返回或尚未返回的调用不补造返回日志。[待返回记录与范围](#待返回记录与范围)定义记录的建立、匹配和保留，Uc 关闭或线程退出时的回收见[调用记录释放](#调用记录释放)。
 
 ## 干预行为日志的输出约定
 
@@ -979,7 +1019,7 @@ UI 自动确认的行为归 [ui](handler/ui.md#ui-自动确认)。直接确认�
 
 | 协作主题 | 本模块交付与消费 |
 |---|---|
-| [runtime 执行](execute.md)与[上下文切换](context.md) | 接收已有 GUEST CPU，按已登记项选择入口并记录日志；实际现场安装、Windows 原生继续和 NX 交回由执行主线处理 |
+| [runtime 执行](execute.md)与[上下文切换](context.md) | 借用同一 Uc 记录日志，按已登记项选择交接 PC；实际现场安装、Windows 原生继续和 NX 交回由执行主线处理 |
 | [handler](handler/handler.md) | 提供静态目标、干预入口及实际调用主体；本模块关联函数项、借用日志签名，handler 不读写待返回记录 |
 | [common / trace](../L1-common/trace.md) | 提供私有存储与同步日志；只消费最终文本，不查询 Uc、调用记录或干预策略 |
 | [loader](../L3-loader/loader.md) | 初始化时编排 API 登记，之后沿真实模块装卸维护索引，不将装载控制移入调用准备 |
@@ -1014,17 +1054,3 @@ UI 自动确认的行为归 [ui](handler/ui.md#ui-自动确认)。直接确认�
 ## 两模块对象构建
 
 `UC_WIN_API_CONTEXT_ONLY=ON` 构建 common、api、context 与本位数汇编对象。执行、线程、region 和专项 handler 保留所属模块的真实外部声明；该入口不编排这些模块、不链接完整后端，也不生成替代签名或空 handler。正常后端构建仍由 SDK 签名生成目标交付源码及声明头。COFF 静态登记项使用编译器 `used` 属性保留；动态后端链接使用 `/OPT:NOREF` 保留注册节中的定义。
-
-### WoW64 同一调用观察
-
-call_prepare/call_return 直接借用同一 Uc，按生成签名片段读取所需 GPR、向量、x87 和实际栈字节；只修改已绑定 hook 的 PC，不捕获全量 CPU，也不搬移执行参数。唯一 pending 栈同时观察 x86 与 AMD64 NT 调用，保存的签名决定结果格式，返回边界只消费日志。AMD64 NT 定义及签名图由 PE32 编译，业务 handler 由原同源 x64 主体编译；其他 AMD64 DLL 不登记，不装载 kernelbase64。
-
-PE32 的 `api_export_define_t.hook` 为匿名 union 中的 gaddr_t，初始化别名 `struct { uintptr_t low; uint32_t high; } hook_address` 与其占同一 8 字节槽。`API_HOOK_ADDRESS` 只为 PE32 DIR32 静态代码地址重定位填写低位与零高位；所有运行消费者只读 hook，不产生另一份地址状态。原生 x64 直接初始化 gaddr_t。`scripts/gen-native-api.py` 从原 handler 的 NT 登记生成 PE32 静态表，`gen-sigdb.ps1 -Arch x64 -NtOnly` 按 AMD64 SDK 生成目标内容与位置、仍由 PE32 编译图节点。
-
-### 原生 NT handler 的实际导入绑定
-
-PE32 `api_init` 登记已有 AMD64 ntdll 时，同时从本次实际 EAT 解析 NT handler、归档及其同 ABI 时间/硬件 helper 真正消费的导入。`api/native_imports.h` 列出这些具体符号，PE32 api.c 各定义一个 8 字节 `winuc_amd64___imp_*` 地址槽；AMD64 OBJ 的原生调用直接消费同一槽。实际直接调用符号由 `native_imports.S` 跳到对应槽，保持原原型、调用帧、参数和返回；这些入口只完成链接职责，不执行系统调用分派或日志返回匹配。
-
-context 在更早的原 `context_init` 取得其真正使用的导入，包括 NtClose、NtCompareObjects、Get/SetContext、VEH、展开和扩展现场函数。API 复用这些槽，不重复定义或延迟到 API 初始化才绑定。common、trace、memory 继续在各原初始化边界绑定自己的原生操作。所有消费者在原 loader 初始化完成后才允许执行，未解析到必要导出时，在实际解析处由原致命边界诊断，不另设 ready 标记或初始化总入口。
-
-两种 ABI 的监控静态表均由 PE32 编译：`api_export_t` 的名称/签名指针、`api_export_define_t` 的名称/签名/function 指针及 `api_export_module_t` 的名称/exports 指针各占 4 字节；只有实际代码地址为 8 字节。AMD64 NT 的 43 项目标签名将指针值大小描述为 8，类型图节点之间仍使用 4 字节 PE32 指针；HOST call 沿此布局读取同一张图，AMD64 业务不解释该图或静态登记节点。

@@ -38,8 +38,8 @@ uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_RUN, 7),
 
 | 实际调用 ABI | 参数与初始返回帧 |
 |---|---|
-| 当前 GUEST 为 x86 | 32 位机器字入栈 |
-| 当前 GUEST 为 AMD64 | RCX/RDX/R8/R9、64 位栈参数及 shadow space；入口 RSP 为 8 mod 16 |
+| x86（32 位构建） | 按本构建的 x86 ABI 调用；32 位机器字入栈 |
+| AMD64（64 位构建） | RCX/RDX/R8/R9、栈参数及 shadow space；入口 RSP 为 8 mod 16 |
 | 新目标调用 | 沿既定初始栈布置返回地址；暂停继续保留当前 CPU 和栈 |
 
 栈约束见 [Microsoft x64 栈使用](https://learn.microsoft.com/en-us/cpp/build/stack-usage?view=msvc-170)，默认参数与完整调用契约见 [run](../../python.md#run)。
@@ -102,39 +102,37 @@ static INIT_ONCE loader_once = INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK loader_backend_init(PINIT_ONCE once, PVOID parameter, PVOID *context);
 ```
 
-`loader_init` 的系统调用为 `InitOnceExecuteOnce(&loader_once, loader_backend_init, NULL, NULL)`；一次性初始化完成后，loader_init 调用 runtime_init(uc) 取得本实例执行资源，再按 path 调用 loader_image_init；未传 path 时只准备实例。首次真实线程 NX 由 runtime 自己建立唯一 Uc 并进入执行核心，不经过整体构造，不再次初始化 handler 或装载映像。该调用本身沿 Windows InitOnce 的同步机制完成，不增加后端锁、第二套一次性流程或执行期 Uc 发布动作。系统接口与回调原型依据 [InitOnceExecuteOnce](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-initonceexecuteonce) 和 [INIT_ONCE_FN](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nc-synchapi-pinit_once_fn)。
+`loader_init` 的系统调用为 `InitOnceExecuteOnce(&loader_once, loader_backend_init, NULL, NULL)`；一次性初始化完成后，loader_init 调用 runtime_init(uc) 取得本实例执行资源，再按 path 调用 loader_image_init；未传 path 时只准备实例。首次真实线程 NX 由 runtime 自己建立唯一 Uc 并进入执行核心，不经过整体构造，不再次初始化 handler 或装载映像。该调用本身沿 Windows InitOnce 的同步机制完成，不增加后端锁、ready 标志或执行期发布动作。系统接口与回调原型依据 [InitOnceExecuteOnce](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-initonceexecuteonce) 和 [INIT_ONCE_FN](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nc-synchapi-pinit_once_fn)。
 
 ### 初始化顺序
 
 ```mermaid
 flowchart TD
     INIT["首次 UC_CTL_WIN_INIT：InitOnceExecuteOnce"] --> BASE["common_init()<br/>trace_init → common_platform_init"]
-    BASE --> REGION["region 初表；WoW64 绑定实际 common / trace / memory 原生依赖"]
-    REGION --> STATE["context_init：原生展开、SDK 布局、环境两槽与配对，再登记两种 NX；exception 原通知"]
+    BASE --> REGION["初始化承载 ABI 的 region 表"]
+    REGION --> WOW64["PE32：绑定 AMD64 HOST 内存入口、登记展开信息、初始化高表"]
+    REGION -->|PE32+| STATE["context_init()、环境和异常交接初始化"]
+    WOW64 --> STATE
     STATE --> VIEW["system_init()、统一时间、硬件画像与策略资源"]
     VIEW --> API["api_init()：承载 ABI 的 DLL 通知、模块登记和 WMI / DXGI COM 方法主动获取"]
     API --> INSTANCE["runtime_init 取得当前实例与线程资源，再调用 loader_image_init"]
 ```
 
-common 先取得 PE32 可寻址地址上限及原日志资源。WoW64 的 common、trace、memory 固定绑定入口只解析实际使用的原生 ntdll 导出；context 随后登记同源 AMD64 代码的展开表、取得 SDK 布局并准备环境两槽，在配对完成后登记两种 ABI 的 NX 入口。exception 保留原标准未处理回调，不增加 WoW64 AMD64 未处理过滤器，不执行探测异常或临时 GUEST 切换。真实原生异常的记录及故障现场由系统异常帧交付。
-
-系统 TLS 原表由 Windows 维护，[固定样本视图](../L2-runtime/thread.md#静态-tls-寻址视图)归 thread。API 静态 handler/签名按名称登记，运行期按实际 x86/AMD64 ntdll 建立对应服务号索引；AMD64 NT 业务的实际导入依赖在原 API 初始化边界绑定。WMI/DXGI 方法沿原本位数路径主动获取；完整契约归 runtime。
-
-初始化只使用原 `loader_once`。公开构造沿原 `context_init` / `runtime_init` 在实际需要 HOST/GUEST 交接前按需取得本线程环境、两槽及 HOST 来源配对。DLL_PROCESS_ATTACH 不增加工作，DLL_THREAD_ATTACH 不准备环境，也不另设全局初始化完成标记。未接入线程首次认领我方 NX 后，在系统来源借用期内调用同一 `context_env_prepare` 并立即保存来源；身份配对、HOST 栈及唯一 Uc 建立在 VEH 外完成。未接入线程退出直接继续 Windows 通知流程，实际配对资源沿原线程回收边界释放。
+context 和异常初始化限于承载 ABI：context 建立现场布局、配对及 NX 入口，exception 登记既有标准未处理回调，不执行探测异常或临时 GUEST 切换。真实原生异常的记录及故障现场由系统异常帧交付。系统 TLS 原表由 Windows 维护，[固定样本视图](../L2-runtime/thread.md#静态-tls-寻址视图)归 thread。API 静态 handler/签名按名称登记，运行期 ntdll 登记建立服务号索引，WMI/DXGI 方法由 api 主动获取；这些机制的完整契约归 runtime。
 
 初始化依赖由上述调用顺序和系统 InitOnce 的完成边界保证。进程期资源在进程结束时由 Windows 回收；实例和线程资源仍由原取得方按各自期限释放。初始化失败沿 diagnostic 的通道可用边界处理，SetProcessDEPPolicy 的返回值继续按既定契约不作判定。
 
+PE32 在低表初始化后进入 AMD64 HOST，定位系统已装载的 x64 ntdll 并绑定内存和展开入口。注册 AMD64 展开信息后初始化高表。第一次公开内存调用和样本仿真均在 InitOnce 完成后发生，见 [AMD64 HOST 地址访问](../L2-runtime/memory/uc_memory.md#amd64-host-地址访问)。
+
 ## RUN 线性启动与 DLL CONTEXT
 
-构造阶段在 HOST 准备映像和资源；RUN 才安装样本 GUEST 现场并执行初始化及目标。RUN 根据同一 Uc 当前逻辑模式准备请求目标的实参与调用帧；目标地址保持完整 gaddr_t，不据地址推测 ABI，不自动修改 CS。PE32 的初始 TLS 与 DLL 启动 CONTEXT 按映像实际 x86 ABI，原生 PE64 按 AMD64 ABI；线程保存槽的 AMD64 格式不改变 DLL 启动参数的 SDK 格式。同一 Uc 持有样本的 GUEST 逻辑 CPU，停止与继续沿该现场和栈执行。
+构造阶段在 HOST 准备映像和资源；RUN 才安装样本 GUEST 现场并执行初始化及目标。Python、后端和样本位数一致：32 位构建使用 x86 ABI，64 位构建使用 AMD64 ABI。初始 TLS、DLL 入口、自动入口与请求目标均按本构建 ABI 准备参数和调用帧；同一 Uc 持有样本的 GUEST 逻辑 CPU，停止与继续沿该现场和栈执行。
 
 ### RUN 内部入口
 
 `loader_run` 在同一个真实 GUEST 启动帧中执行初始化及目标；参数和启动现场的跨暂停关系见[启动帧与实际调用点](#启动帧与实际调用点)。
 
-布置执行现场前，`loader_run` 通过原寄存器读取入口触发 Unicorn 的延迟 CPU 初始化，实际失败沿原 `uc_err` 返回；读取的 PC 不用于选择目标。随后查询同一 Uc 当前模式，只写本次调用所需 PC、SP 和参数寄存器，不构造 CPU 快照。WoW64 的 AMD64 请求连接同源编译的原 `loader_guest_start`，沿 AMD64 GUEST 实际调用链继续。
-
-RUN 继续使用 runtime_init 原先取得的 PE32 GUEST 栈，从 guest_stack_base 布置新的调用；此栈在 PE32 可寻址范围内。AMD64 启动函数在该同一低地址 GUEST 栈上按具体原型适配回 PE32 的 loader_image_initialize、loader_dll_start 与 uc_win_run_target，分别复用实际 PE32 映像初始化和唯一 Uc 计时器。该 ABI 调用保持 GUEST 归属，不借 HOST 栈、不安装另一线程环境；其低栈条件只属于 RUN 原调用点，不能推广到可使用高 RSP 的 AMD64 NT handler。
+布置执行现场前，`loader_run` 通过原寄存器读取入口触发 Unicorn 的延迟 CPU 初始化，实际失败沿原 `uc_err` 返回；读取的 PC 不用于选择目标。
 
 ```c
 /* 当前线程 HOST 调用，不持项目锁，不在 VEH 中；可等待 Windows 调用及 callback。
@@ -155,7 +153,7 @@ uc_err loader_run(uc_engine * uc, uint64_t entry,
 | 调用 / 数据 | 参数或处理 |
 |---|---|
 | 初始 TLS callback | `(image_base, DLL_PROCESS_ATTACH, NULL)` |
-| 自动 DLL 入口 | `(image_base, DLL_PROCESS_ATTACH, context)`；context 来自同一 Uc guest CPU；在本次 GUEST 帧按实际 DLL ABI 查询并建立 SDK 布局；x86 使用本地 x86 flags 与 InitializeContext2 的实际容量，不能借用线程 AMD64 保存槽的全局容量和格式 |
+| 自动 DLL 入口 | `(image_base, DLL_PROCESS_ATTACH, context)`；context 来自同一 Uc guest CPU；在本次 GUEST 帧按实际外部 ABI 读取 g_context_size 取得存储，直接调用 InitializeContext2 / SetXStateFeaturesMask 建立系统布局 |
 | context 默认启动入口 / 参数 | 本次 GUEST 启动调用的正常续行 / 当前 PEB；x86 写 EAX/EBX，x64 写 RCX/RDX |
 | 执行边界 | 不创建线程、不调用 RtlUserThreadStart、不安装整份 HOST CONTEXT |
 | 显式 args / 手动 emu_start | 不推断第三参数为 CONTEXT；init=True 的前置 DLL 入口仍自动准备 |
@@ -240,7 +238,7 @@ flowchart TD
     ENTER -->|外层返回或展开| ENDARGS[外层实参数组期限结束]
 ```
 
-`loader_invoke` 在当前 GUEST 栈按实际编译 ABI 调用：x86 推入机器字并兼容调用方或被调方收栈；AMD64 准备寄存器、shadow space 及栈参数，汇编帧提供 Windows 展开信息。实际栈增长由 Windows 处理。声明归 `loader.h`，实现归 `loader_x86.asm` / `loader_x64.asm`。
+`loader_invoke` 在当前 GUEST 栈按本构建 ABI 调用：x86 推入机器字并兼容调用方或被调方收栈；AMD64 准备寄存器、shadow space 及栈参数，汇编帧提供 Windows 展开信息。实际栈增长由 Windows 处理。声明归 `loader.h`，实现归 `loader_x86.asm` / `loader_x64.asm`。
 
 ```c
 /* 当前 GUEST 真实调用帧；arguments 借用 count 个本构建机器字至调用实际返回。
@@ -253,17 +251,14 @@ uintptr_t loader_invoke(uintptr_t target, const uintptr_t * arguments, size_t co
  * 新的 emu_start 按其自身参数执行，本接口不以旧 RUN 参数覆盖该次控制。
  * 不执行 Uc、不运行用户 hook；公开停止时仍由原 UC 收尾 join 该次计时线程。 */
 void uc_win_run_target(uc_engine * uc, uint64_t until, uint64_t timeout);
-/* init.c 同源实际入口；GUEST 启动帧，参数来自本次栈上的实际 ABI 参数槽。
+/* init.c 文件私有；GUEST 实际启动帧，参数均来自本次栈上的实际 ABI 参数槽。
  * 完成后设置原 UC 的 emulation_done，经当前有效 HOST 续行返回。 */
-void loader_guest_start(uc_engine * uc, gaddr_t target,
+static void loader_guest_start(uc_engine * uc, uintptr_t target,
     const uint64_t * arguments, size_t count, bool init, uint64_t until, uint64_t timeout);
-/* 原映像初始化主体，使用映像承载 ABI 的实际 GUEST 帧。
- * 每次调用依次执行当前初始 TLS 数组和 DLL 入口，返回其实际初始化结果。 */
-uc_err loader_image_initialize(uc_engine *uc);
 /* 同一 GUEST 调用帧；自动建立临时 CONTEXT，消费 BOOL 和改写后的启动入口。
  * requested 表示它是本次请求目标，其实际返回后结束 RUN 限制，再消费自动入口。
  * false 仅表示 DLL 实际返回 FALSE；系统异常及展开继续原流程。 */
-bool loader_dll_start(uc_engine * uc, gaddr_t entry, bool requested);
+static bool loader_dll_start(uc_engine * uc, uintptr_t entry, bool requested);
 ```
 
 启动完成直接设置已有 `uc_struct.emulation_done`，runtime 在同次交回 HOST 后、导入 NX 输入前退出执行循环，不将旧 NX 输入重新覆盖目标实际返回 CPU。原 UC 收尾保持计时线程 join；公开 RUN 通过实际停止请求与返回错误区分完成，不保留额外完成字段、PC 或启动阶段。`use_exits` 在本次 HOST RUN 帧保存并在返回或展开时恢复；原分析退出树不修改。目标调用前才安装 until 并启动计时线程；请求目标为自动准备参数的 DLL 入口时，在该入口实际返回后先结束限制，再消费其改写的自动入口，因而自动入口同样不受 RUN 的 until/timeout 限制。停止后新的 emu_start 使用自身控制参数，旧 GUEST 启动帧只继续实际调用，不覆盖新控制的限制。

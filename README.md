@@ -28,7 +28,7 @@
 | 寄存器与 CPU context | 读写寄存器、保存和恢复 CPU 状态，并控制同一实例的指令翻译缓存 |
 | 真实内存访问 | 分配和读写内存、修改访问权限、列出样本内存范围；样本代码与 Windows API 使用同一份数据 |
 | 用户 hooks | 沿用 Unicorn 的 hook 接口，通过 CODE/MEM hooks 观察仿真执行的指令和内存访问 |
-| 异常处理 | 按实际 SDK 现场接管受管 NX；范围内用户 hook 未处理的仿真异常交给 Windows 和样本处理器 |
+| 异常处理 | 仿真故障按 GUEST 的实际模式交 Windows 处理。PE32 已配对线程可在 AMD64 原生异常处理后经受管 NX 交回同一 Uc |
 | 内置分析策略 | 适配内存和线程控制 API，提供反调试、时间调整策略，并通过 WMI、DXGI 和传感器等接口返回相互一致的硬件信息 |
 | 运行日志 | 为每个线程记录 API 参数、返回值、样本装载，以及库对参数或行为的改写；后端自身失败时另写诊断文件 |
 
@@ -38,7 +38,7 @@ WinUc 在承载 Python 的同一进程内装载样本。样本指针就是真实
 
 **样本调用 Windows API 时**，后端从同一 Unicorn CPU 取得必要现场，经唯一线程上下文切换安装 GUEST 的实际执行模式、独立栈和线程环境，由当前真实线程按实际绑定调用系统函数。普通模块装载、对象操作、同步、调度和异常分派由 Windows/Wine 完成。内置 handler 在真实调用帧中处理反调试、时间、硬件画像等既定策略，并记录 API 参数及干预行为。
 
-**Windows 返回或回调样本时**，需要接管的样本页已被后端撤去真实执行权限，执行尝试产生 NX 异常。后端按[既定归属条件](docs/modules/L2-runtime/context.md#nx-交接)接管这类异常，将实际 CPU 现场交回同一个 Unicorn 实例执行。回调完成后继续原 Windows 调用帧，API 返回后继续样本指令。WoW64 的 x86 与 AMD64 NX 分别保存实际 SDK 来源；标准未处理通知的边界见[异常处理范围](docs/modules/L2-runtime/exception.md#异常处理范围)。
+**Windows 返回或回调样本时**，需要接管的样本页已被后端撤去真实执行权限，执行尝试产生 NX 异常。后端按[既定归属条件](docs/modules/L2-runtime/context.md#nx-交接)接管，将实际 CPU 现场交回同一个 Unicorn 实例。回调完成后继续原 Windows 调用帧，API 返回后继续样本指令。PE32 已配对线程的普通原生调用只捕获一个 HOST 续行，x86 和 AMD64 VEH 各自按故障来源采集现场并恢复该续行。完整边界见[异常处理范围](docs/modules/L2-runtime/exception.md#异常处理范围)。
 
 ```mermaid
 sequenceDiagram
@@ -65,12 +65,12 @@ sequenceDiagram
 
 ### 运行环境与安装
 
-WinUc 的后端是 Windows DLL，运行时使用与后端同位数的 **Windows Python**。在 Linux 上，通过 Wine 启动 Windows Python。支持的平台如下：
+WinUc 的后端是 Windows DLL，运行时使用与目标同位数的 **Windows Python**。在 Linux 上，通过 Wine 启动 Windows Python。支持的平台如下：
 
 | 平台 | Python 与目标 | WinUc 模式 |
 |---|---|---|
 | Windows 10、Windows 11 x64 / 固定 Wine x64 | x64 Windows Python + x64 样本 | `UC_MODE_64` |
-| Windows WoW64 / Wine 新 WoW64 | x86 Windows `python-host.exe` + PE32 样本及其混合模式执行 | `UC_MODE_32` 创建，同一 Uc 随 CS 改变逻辑模式 |
+| Windows WoW64 / Wine 新 WoW64 | x86 Windows `python-host.exe` + x86 样本 | `UC_MODE_32` |
 
 x86 样本需要在 WoW64 环境中运行，并使用仓库脚本生成的 `python-host.exe`，操作见 [x86 Python 宿主](docs/guide.md#x86-python-宿主)。Wine 使用项目固定提交构建的修补版 12.0-rc2，具体提交、补丁和部署命令见 [Wine 部署](docs/guide.md#wine-构建与运行)。
 
@@ -184,7 +184,7 @@ uc.emu_start(uc.reg_read(UC_X86_REG_RIP), until_va)
 
 ## 运行日志
 
-首次初始化时，后端在进程工作目录下建立 `trace`，每线程写入 `<pid>-<tid>.log`，后端自身失败写入 `runtime-fault.log`。受监控 API 的名称、参数、结果和干预行为日志始终开启。原有 x86 与原生 x64 监控保留；WoW64 混合模式另覆盖本进程原生 ntdll 的 NT 调用，见 [API 覆盖](docs/modules/L2-runtime/api.md)。
+首次初始化时，后端在进程工作目录下建立 `trace`，每线程写入 `<pid>-<tid>.log`，后端自身失败写入 `runtime-fault.log`。承载 ABI 的 API 调用名称、参数、结果和干预行为日志始终开启。PE32 可在同一 Uc 中[纯仿真两种位数的指令](docs/modules/L2-runtime/execute.md#同一-uc-的逻辑执行模式)。原生执行和监控仍限本构建位数。
 
 日志格式、保存方式和跨进程写入归档见 [阅读日志](docs/guide.md#日志与跨进程写入归档)。
 

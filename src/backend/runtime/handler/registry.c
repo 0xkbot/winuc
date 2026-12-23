@@ -40,7 +40,6 @@ static const hardware_registry_directory_t *registry_directory(HKEY key, const w
     common_free(path); return directory;
 }
 static const hardware_registry_directory_t *nt_directory(HANDLE key) { return registry_directory(key, NULL); }
-#if !defined(WINUC_WOW64_NATIVE)
 static const hardware_registry_directory_t *get_value_directory(HKEY key, LPCWSTR subkey, DWORD flags)
 {
     DWORD view = flags & (RRF_SUBKEY_WOW6464KEY | RRF_SUBKEY_WOW6432KEY);
@@ -53,7 +52,6 @@ static const hardware_registry_directory_t *get_value_directory(HKEY key, LPCWST
     if (closed) common_failure_fatal("RegCloseKey status=0x%lx", closed);
     return directory;
 }
-
 static LSTATUS registry_output(hardware_value_t *value, LPDWORD type, PVOID output, LPDWORD length, LSTATUS result)
 {
     DWORD capacity = length ? *length : 0;
@@ -66,13 +64,11 @@ static LSTATUS registry_output(hardware_value_t *value, LPDWORD type, PVOID outp
     trace_log("注册表画像生成：type=%lu，bytes=%lu", value->type, value->length);
     return result;
 }
-
 static bool get_value_uses_original(DWORD flags, PVOID output, LPDWORD length)
 {
     return (flags & ~(RRF_RT_ANY | RRF_NOEXPAND | RRF_ZEROONFAILURE | RRF_SUBKEY_WOW6464KEY | RRF_SUBKEY_WOW6432KEY)) ||
         ((flags & RRF_SUBKEY_WOW6464KEY) && (flags & RRF_SUBKEY_WOW6432KEY)) || (output && !length);
 }
-
 static LSTATUS get_value_type(DWORD flags, const hardware_value_t *value)
 {
     DWORD mask = flags & RRF_RT_ANY;
@@ -82,7 +78,6 @@ static LSTATUS get_value_type(DWORD flags, const hardware_value_t *value)
     DWORD bit = value->type <= REG_DWORD ? 1u << value->type : value->type == REG_MULTI_SZ ? RRF_RT_REG_MULTI_SZ : value->type == REG_QWORD ? RRF_RT_REG_QWORD : 0;
     return mask & bit ? ERROR_SUCCESS : ERROR_UNSUPPORTED_TYPE;
 }
-
 static LSTATUS get_value_output(const hardware_value_t *value, bool matched, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
 {
     DWORD capacity = length ? *length : 0;
@@ -99,11 +94,8 @@ static LSTATUS get_value_output(const hardware_value_t *value, bool matched, DWO
     if (result && output && (flags & RRF_ZEROONFAILURE)) memset(output, 0, capacity);
     return result;
 }
-
 static api_export_define_t advapi32_exports[6];
-
 static api_export_define_t kernelbase_exports[6];
-
 static api_export_define_t ntdll_exports[1];
 
 static LSTATUS WINAPI hook_advapi32_reg_query_value_ex_w(HKEY key, LPCWSTR name, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
@@ -116,7 +108,6 @@ static LSTATUS WINAPI hook_advapi32_reg_query_value_ex_w(HKEY key, LPCWSTR name,
     if (!matched) return ERROR_FILE_NOT_FOUND;
     return registry_output(&value, type, output, length, ERROR_SUCCESS);
 }
-
 static LSTATUS WINAPI hook_advapi32_reg_get_value_w(HKEY key, LPCWSTR subkey, LPCWSTR name, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
 {
     if (get_value_uses_original(flags, output, length)) return ((__typeof__(&RegGetValueW))(uintptr_t)advapi32_exports[1].function->target)(key, subkey, name, flags, type, output, length);
@@ -128,7 +119,6 @@ static LSTATUS WINAPI hook_advapi32_reg_get_value_w(HKEY key, LPCWSTR subkey, LP
     bool matched = hardware_registry_value(directory, wide_name, &value);
     return get_value_output(&value, matched, flags, type, output, length);
 }
-
 static LSTATUS WINAPI hook_advapi32_reg_enum_value_w(HKEY key, DWORD index, LPWSTR name, LPDWORD name_length, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
     const hardware_registry_directory_t *directory = registry_directory(key, NULL);
@@ -143,7 +133,6 @@ static LSTATUS WINAPI hook_advapi32_reg_enum_value_w(HKEY key, DWORD index, LPWS
     LSTATUS result = registry_output(&value, type, output, length, ERROR_SUCCESS);
     return capacity <= chars ? ERROR_MORE_DATA : result;
 }
-
 static LSTATUS WINAPI hook_advapi32_reg_query_value_ex_a(HKEY key, LPCSTR name, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
     const hardware_registry_directory_t *directory = registry_directory(key, NULL);
@@ -158,7 +147,6 @@ static LSTATUS WINAPI hook_advapi32_reg_query_value_ex_a(HKEY key, LPCSTR name, 
     hardware_value_ansi(&value);
     return registry_output(&value, type, output, length, ERROR_SUCCESS);
 }
-
 static LSTATUS WINAPI hook_advapi32_reg_get_value_a(HKEY key, LPCSTR subkey, LPCSTR name, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
 {
     if (get_value_uses_original(flags, output, length)) return ((__typeof__(&RegGetValueA))(uintptr_t)advapi32_exports[4].function->target)(key, subkey, name, flags, type, output, length);
@@ -177,7 +165,6 @@ static LSTATUS WINAPI hook_advapi32_reg_get_value_a(HKEY key, LPCSTR subkey, LPC
     if (matched) hardware_value_ansi(&value);
     return get_value_output(&value, matched, flags, type, output, length);
 }
-
 static LSTATUS WINAPI hook_advapi32_reg_enum_value_a(HKEY key, DWORD index, LPSTR name, LPDWORD name_length, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
     const hardware_registry_directory_t *directory = registry_directory(key, NULL);
@@ -194,7 +181,6 @@ static LSTATUS WINAPI hook_advapi32_reg_enum_value_a(HKEY key, DWORD index, LPST
     LSTATUS result = registry_output(&value, type, output, length, ERROR_SUCCESS);
     return capacity <= chars ? ERROR_MORE_DATA : result;
 }
-
 static LSTATUS WINAPI hook_kernelbase_reg_query_value_ex_w(HKEY key, LPCWSTR name, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
     const hardware_registry_directory_t *directory = registry_directory(key, NULL);
@@ -205,7 +191,6 @@ static LSTATUS WINAPI hook_kernelbase_reg_query_value_ex_w(HKEY key, LPCWSTR nam
     if (!matched) return ERROR_FILE_NOT_FOUND;
     return registry_output(&value, type, output, length, ERROR_SUCCESS);
 }
-
 static LSTATUS WINAPI hook_kernelbase_reg_get_value_w(HKEY key, LPCWSTR subkey, LPCWSTR name, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
 {
     if (get_value_uses_original(flags, output, length)) return ((__typeof__(&RegGetValueW))(uintptr_t)kernelbase_exports[1].function->target)(key, subkey, name, flags, type, output, length);
@@ -217,7 +202,6 @@ static LSTATUS WINAPI hook_kernelbase_reg_get_value_w(HKEY key, LPCWSTR subkey, 
     bool matched = hardware_registry_value(directory, wide_name, &value);
     return get_value_output(&value, matched, flags, type, output, length);
 }
-
 static LSTATUS WINAPI hook_kernelbase_reg_enum_value_w(HKEY key, DWORD index, LPWSTR name, LPDWORD name_length, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
     const hardware_registry_directory_t *directory = registry_directory(key, NULL);
@@ -232,7 +216,6 @@ static LSTATUS WINAPI hook_kernelbase_reg_enum_value_w(HKEY key, DWORD index, LP
     LSTATUS result = registry_output(&value, type, output, length, ERROR_SUCCESS);
     return capacity <= chars ? ERROR_MORE_DATA : result;
 }
-
 static LSTATUS WINAPI hook_kernelbase_reg_query_value_ex_a(HKEY key, LPCSTR name, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
     const hardware_registry_directory_t *directory = registry_directory(key, NULL);
@@ -247,7 +230,6 @@ static LSTATUS WINAPI hook_kernelbase_reg_query_value_ex_a(HKEY key, LPCSTR name
     hardware_value_ansi(&value);
     return registry_output(&value, type, output, length, ERROR_SUCCESS);
 }
-
 static LSTATUS WINAPI hook_kernelbase_reg_get_value_a(HKEY key, LPCSTR subkey, LPCSTR name, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
 {
     if (get_value_uses_original(flags, output, length)) return ((__typeof__(&RegGetValueA))(uintptr_t)kernelbase_exports[4].function->target)(key, subkey, name, flags, type, output, length);
@@ -266,7 +248,6 @@ static LSTATUS WINAPI hook_kernelbase_reg_get_value_a(HKEY key, LPCSTR subkey, L
     if (matched) hardware_value_ansi(&value);
     return get_value_output(&value, matched, flags, type, output, length);
 }
-
 static LSTATUS WINAPI hook_kernelbase_reg_enum_value_a(HKEY key, DWORD index, LPSTR name, LPDWORD name_length, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
     const hardware_registry_directory_t *directory = registry_directory(key, NULL);
@@ -283,12 +264,11 @@ static LSTATUS WINAPI hook_kernelbase_reg_enum_value_a(HKEY key, DWORD index, LP
     LSTATUS result = registry_output(&value, type, output, length, ERROR_SUCCESS);
     return capacity <= chars ? ERROR_MORE_DATA : result;
 }
-#endif
-HANDLER_LOCAL NTSTATUS WINAPI hook_ntdll_nt_query_value_key(HANDLE key, PUNICODE_STRING name, ULONG info_class, PVOID output, ULONG length, PULONG returned)
+static NTSTATUS WINAPI hook_ntdll_nt_query_value_key(HANDLE key, PUNICODE_STRING name, ULONG info_class, PVOID output, ULONG length, PULONG returned)
 {
-    if (info_class < 1 || info_class > 4) return ((__typeof__(&NtQueryValueKey))(uintptr_t)HANDLER_ORIGINAL(NtQueryValueKey, ntdll_exports[0]))(key, name, info_class, output, length, returned);
+    if (info_class < 1 || info_class > 4) return ((__typeof__(&NtQueryValueKey))(uintptr_t)ntdll_exports[0].function->target)(key, name, info_class, output, length, returned);
     const hardware_registry_directory_t *directory = nt_directory(key);
-    if (!directory) return ((__typeof__(&NtQueryValueKey))(uintptr_t)HANDLER_ORIGINAL(NtQueryValueKey, ntdll_exports[0]))(key, name, info_class, output, length, returned);
+    if (!directory) return ((__typeof__(&NtQueryValueKey))(uintptr_t)ntdll_exports[0].function->target)(key, name, info_class, output, length, returned);
     wchar_t *text = common_alloc((uint64_t)name->Length + sizeof(wchar_t));
     memcpy(text, name->Buffer, name->Length); text[name->Length / sizeof(wchar_t)] = 0;
     hardware_value_t value = {0}; bool matched = hardware_registry_value(directory, text, &value);
@@ -315,9 +295,7 @@ HANDLER_LOCAL NTSTATUS WINAPI hook_ntdll_nt_query_value_key(HANDLE key, PUNICODE
 HANDLER_INSTRUCTION_ENTRY(registry_nt_query_value_key_instruction,
     hook_ntdll_nt_query_value_key, (HANDLE key, PUNICODE_STRING name, ULONG info_class, PVOID output, ULONG length, PULONG returned), 6, 2)
 
-#if !defined(WINUC_WOW64_NATIVE)
 static api_export_define_t ntdll_syscalls[] = { API_SYSCALL(NtQueryValueKey, registry_nt_query_value_key_instruction) };
-
 API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);
 
 static api_export_define_t advapi32_exports[6] = {
@@ -328,7 +306,6 @@ static api_export_define_t advapi32_exports[6] = {
     API_EXPORT(RegGetValueA, hook_advapi32_reg_get_value_a),
     API_EXPORT(RegEnumValueA, hook_advapi32_reg_enum_value_a),
 };
-
 API_EXPORT_MODULE(L"advapi32.dll", advapi32_exports);
 
 static api_export_define_t kernelbase_exports[6] = {
@@ -339,12 +316,9 @@ static api_export_define_t kernelbase_exports[6] = {
     API_EXPORT(RegGetValueA, hook_kernelbase_reg_get_value_a),
     API_EXPORT(RegEnumValueA, hook_kernelbase_reg_enum_value_a),
 };
-
 API_EXPORT_MODULE(L"kernelbase.dll", kernelbase_exports);
 
 static api_export_define_t ntdll_exports[1] = {
     API_EXPORT(NtQueryValueKey, hook_ntdll_nt_query_value_key),
 };
-
 API_EXPORT_MODULE(L"ntdll.dll", ntdll_exports);
-#endif

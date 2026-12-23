@@ -1,14 +1,14 @@
 # region：受管范围与发布
 
-本页是[内存](memory.md)中 `region.c` 的完整契约。
+本页维护[内存](memory.md)的受管范围登记、表内算法和[双表元数据接口](#双表元数据接口)。
 
-region 是 runtime 内部的范围管理机制，由 `src/backend/runtime/memory/region.c` 实现，唯一持有当前根、表、读者计数、回收链与叶锁。`region_info_t` 与协作入口声明在 `memory.h`；表根、读者计数、叶锁和 `region_table_t` 等内部布局由 `region.c` 文件私有持有。HOST/GUEST 中的调用者按统一内部接口读取同一份状态；runtime 其它实现文件只消费查询或完成结果，不直接操作表根与读者计数。handler 需要的既有范围查询与完成能力通过 `memory.h` 提供。本文件只提供范围及权限完成能力，不承接 handler 的局部处理状态。
+PE32 由 `memory/region.c` 和 `wow64/wow64_region.c` 分别持有低表和高表。PE32+ 由 `memory/region.c` 持有本构建的表。`region_info_t` 与协作入口声明在 `memory.h`。HOST/GUEST 中的调用者通过这些入口查询或更新同一份登记，表根、读者计数、叶锁与回收链归表的所有者私有。handler 的局部状态归各自调用帧。完整归属见 [WoW64 分表与回收](#wow64-扩展的分表与回收)。
 
 Windows reservation 是保留的真实地址范围；region 保存 Windows 页面属性无法表达的样本执行归属和被我方 NX 隐去的执行权限。页面提交与内容仍归 Windows；实际系统 API 的同原型干预及其结果消费见 [内存 handler](../handler/memory_hook.md)，缓存失效由 [cache.c](cache.md#代码一致性)消费实际变化，UC 读写和映射入口见 [uc_memory.c](uc_memory.md#uc-内存入口与页面视图)。
 
 ## 受管范围类型
 
-`region_info_t` 由 `memory.h` 定义；`region_table_t`、根、读者计数和叶锁均由 `region.c` 文件私有定义。两者只在本文档定义一次，其余章节引用本节。
+`memory.h` 定义按值交付的 `region_info_t`。`region.c` 与 [`wow64_region.c`](#双表元数据接口) 分别定义本表私有的 `region_block_t`、`region_table_t` 和发布状态，再包含 `memory/region_table.h`。头文件中的静态操作只访问所在编译单元的表。
 
 ```c
 /* memory.h */
@@ -26,16 +26,18 @@ typedef struct region_table {
     struct region_table * retired_next;
     region_info_t blocks[]; /* 有序不可变块。 */
 } region_table_t;
-/* region.c唯一定义；顺序一致的读者登记必须先于加载根，保证仍可读old的读者先计数。
+typedef region_info_t region_block_t;
+/* region.c 私有；顺序一致的读者登记必须先于加载根，保证仍可读old的读者先计数。
  * 新根发布后，待回收表只在读者归零时释放；VEH读者不等待写者。 */
 static _Atomic(region_table_t *) region_current_table;
 static _Atomic(uint64_t) region_readers;
 
-/* 拓扑写调用直接传入实际动作 edit、范围及 x/host_x。edit 只选择同一范围算法的分支，
+/* region_table.h：拓扑写调用直接传入实际动作 edit、范围及 x/host_x。edit 只选择同一范围算法的分支，
  * x/host_x 只决定本次交集或缺口的输出，不构造额外请求对象，也不进入长期表。 */
 typedef enum region_edit {
     REGION_EDIT_ADD,        /* 将请求范围覆盖为新登记块，包括已有交集与缺口。 */
     REGION_EDIT_PROTECT,    /* 既有交集块的 current_x */
+    REGION_EDIT_COMMIT_X,   /* 仅提交且带 X，在本表同一版本中更新交集并登记缺口。 */
     REGION_EDIT_TRACK,      /* 缺口登记为带 X 块；既有交集保留原状态 */
     REGION_EDIT_REMOVE,     /* 删除交集 */
 } region_edit_t;
@@ -49,7 +51,8 @@ typedef enum region_edit {
 ```c
 /* region.c 文件私有 内部声明：拓扑写者的叶锁，只保护当前表发布与待回收链，不跨执行域切换。
  * 分配、guest 访问、系统查询及 Unicorn 操作在锁外。 */
-static common_leaf_lock_t region_lock;
+static SRWLOCK region_lock = SRWLOCK_INIT;
+static region_table_t * retired;
 ```
 
 ```mermaid
@@ -65,13 +68,13 @@ flowchart TD
     RELEASE --> FREE[释放叶锁，锁外回收]
 ```
 
-容量计算和构造消费同一张借用的 old 表：ADD / PROTECT 至多增加两个端点，REMOVE 至多一个，TRACK 至多填 N+1 个缺口。追加时仅合并相邻且 current_x、allocation_x、host_x 全相同的段，snapshot 交付同一合并结果。
+容量计算和构造使用同一借用版本。原表有 N 个块时，ADD / PROTECT 至多增加两个块，REMOVE 至多增加一个，TRACK 和 COMMIT_X 按最多 2N+1 个输出块分配。追加时仅合并本表内相邻且 current_x、allocation_x、host_x 全相同的段。[枚举快照](#读侧查询与借用接口)从合并后的块中复制可见范围。
 
 ```mermaid
 flowchart LR
     INIT["region_init<br/>VEH 登记前发布初表"] --> ROOT["region.c 唯一当前根<br/>顺序一致原子操作"]
     BORROW["region_table_borrow<br/>先加读者计数，再加载根"] --> ROOT
-    ROOT -->|借用不可变表| READ["lookup / access_segment 按值交付<br/>snapshot 锁外按同表 count 分配并复制"]
+    ROOT -->|借用不可变表| READ["lookup / access_segment 按值交付<br/>snapshot 锁外分配并复制可见范围"]
     READ --> RELEASE["region_table_release<br/>结束借用，递减计数"]
     READ -->|snapshot 数组所有权| CALLER["调用方 common_free"]
     ROOT -->|被 CAS 替换| RETIRED["region.c 待回收表链"]
@@ -94,7 +97,10 @@ VEH lookup 无锁、不等待、不分配。表借用不跨 UC 执行、guest �
  * 未登记缺口交付 managed=false、current_x=false。 */
 uint64_t region_access_segment(gaddr_t address, uint64_t size,
     bool *managed, bool *current_x);
-/* region.c 文件私有：返回首个末端大于 address 的块下标，可等于 count。 */
+/* region_table.h：在本表借用期内按上述规则取得连续长度。 */
+static uint64_t table_access_segment(gaddr_t address, uint64_t size,
+    bool * managed, bool * current_x);
+/* 返回本表首个末端大于 address 的块下标，可等于 count。 */
 static uint64_t region_lower_bound(const region_table_t *table, gaddr_t address);
 ```
 
@@ -145,20 +151,22 @@ void region_remove(gaddr_t p, uint64_t n);
 void region_track(gaddr_t p, uint64_t n, bool host_x);
 ```
 
-decommit 不改变 region 表，保留归属及当前/登记 X，也不设 region 入口；完成点按[变更失效发布](memory.md#变更失效发布)发布范围失效。
+`region_allocate` 和 [`wow64_region_allocate`](#双表元数据接口) 对实际生效范围使用相同的登记规则。含 `MEM_RESERVE` 时按新保留范围覆盖登记。仅提交（含 `MEM_COMMIT` 且不含 `MEM_RESERVE`）时，不带 X 只清除既有交集的 `current_x`。带 X 时，每张涉及的表用一次编辑同时完成两项变更，既有交集只将 `current_x` 设为 `true`，保留 `allocation_x` 和 `host_x`，缺口按 `(true, true, false)` 登记。每表只发布一次，读者不会看到仅更新交集、尚未填补缺口的中间版本。
+
+样本原生 decommit 保留归属及当前/登记 X。脚本 `mem_unmap` 则移除已完成段的登记。两者均由完成点按[变更失效发布](memory.md#变更失效发布)发布范围失效。
 
 分配、改权、释放、映射与指令缓存刷新的原参数、保护实参、去 X 与结果消费时序归 [内存 handler](../handler/memory_hook.md#内存-api-处理)：分配 HOOK 成功后调用本节的 `region_allocate`，由它按分配类型完成新增保留范围登记或仅提交路径的既有块更新与缺口登记；改权与释放分别按 `region_protect`/`memory_track_code` 与 `region_remove` 更新。region 只接收其实际结果，不查询 Windows，也不发布缓存失效；完成点按 [变更失效发布](memory.md#变更失效发布)发布实际范围失效。
 
 ## 拓扑写入与登记推进
 
-文件私有构造函数；同步与回收边界见[发布图](#region-状态与发布)。
+表内构造和发布使用[本表类型](#受管范围类型)，同步与回收边界见[发布图](#region-状态与发布)。
 
 ```c
-/* runtime/memory/region.c 的文件私有声明。 */
+/* memory/region_table.h */
 /* capacity 为块容量；分配失败沿 common。 */
 static region_table_t * table_alloc(uint64_t capacity);
 /* 仅写未发布 fresh 表，按值追加并合并相邻等价块。 */
-static void table_append(region_table_t * table, region_info_t block);
+static void table_append(region_table_t * table, region_block_t block);
 /* 写者在锁外消费借用的 old 和本次 edit/x/host_x 构造 fresh；发布成功后 old 进入回收链。 */
 static void table_apply(region_table_t * fresh, const region_table_t * old, gaddr_t p, gaddr_t end,
                         region_edit_t edit, bool x, bool host_x);
@@ -207,17 +215,20 @@ flowchart TD
 // 按值返回；先登记原子读者借用、再加载当前表，复制完结束借用；无锁、不等待、不分配，可在 VEH 调用。
 bool region_lookup(gaddr_t p, region_info_t * out);
 /* 当前线程可在 HOST 或 GUEST 中调用，但不能在 VEH 回调中调用，调用方也不持项目锁。
- * 本函数为 uc_mem_regions 复制当前全部块，将块数写入 count，返回共享VM数组。
- * 借用同一不可变表，在锁外按该表的 count 分配并复制；共享VM分配可阻塞。
+ * amd64 选择本表可见范围。按地址升序复制可见块，count 只计本次已复制的条目。
+ * tail_count 为调用方要追加的条目数。使用同一借用版本计算可见块数并复制，
+ * 在锁外按可见块数加 tail_count 一次分配私有堆数组，可阻塞。
  * 数组所有权交给调用方，由 common_free 释放；
  * 返回数组不再借用当前 region 表。 */
-region_info_t * region_snapshot(uint64_t * count);
+region_info_t * region_snapshot(bool amd64, uint64_t * count);
 ```
+
+[公开内存枚举](uc_memory.md#公开内存枚举)传入本次查询得到的模式。`region_snapshot` 只用模式选择可见范围，表内不保存模式。`amd64=false` 取各块与 `[0, 0x1_0000_0000)` 的非空交集，跨界块只缩短副本的 `size`。`amd64=true` 取全部块。两者均保留块的三个权限字段，空结果的 `count` 为 0。单表下原生 PE32+ 始终取完整表。`region_lookup`、`region_access_segment` 和写入入口按显式地址工作，不消费枚举快照。
 
 ```c
 /* 登记读者并加载当前不可变表，返回本次借用；在同一调用帧与 release 配对。
  * 不跨 UC 执行、guest 回调或 HOST/GUEST 切换；VEH 查询不分配、不等待。
- * 普通 snapshot 在持有该表借用时于锁外分配数组并 memcpy，保证容量与内容来自同一张表。 */
+ * 普通 snapshot 在持有该表借用时于锁外分配数组并按值复制可见块。 */
 static inline region_table_t * region_table_borrow(void);
 /* 结束一次借用，仅递减计数；回收由后续写者完成。 */
 static inline void region_table_release(void);
@@ -227,8 +238,71 @@ static inline void region_table_release(void);
 
 region 的内部对象按承载 ABI 使用原生布局；地址数值保留实际宽度。HOST / GUEST 读写者访问同一存储，GUEST handler 可在真实调用帧中直接发布并回收旧表，无需为数据所有权切换上下文。
 
-## 跨 ABI 的存储与所有者
+## WoW64 扩展的分表与回收
 
-跨 ABI 的 region 表及快照、缓存事件、脚本 reservation 和映像 mapping 按整类使用 `common_shared_alloc/free`；其容量、链字段和发布布局仍为 PE32 原布局。分配方式不改变本主题原取得方、持有者、读者借用和锁外回收时序。AMD64 实现沿原业务源文件编译，直接调用同 ABI 的原生 ntdll 入口；PE32 调用点的固定 ABI 适配不取得这些资源的所有权。
+独立 AMD64 目标 [`test_wow64_region`](../../../guide.md#windows-与-wine-功能回归) 同时编译 `memory/region.c` 和 `wow64/wow64_region.c`，前者持有低表，后者持有高表。两表均使用该目标链接的 `ucwin_backend` 提供的 `common_alloc` 和 `common_free`。输入的地址和长度都是数值，无需在进程中实际映射相应地址。该目标只覆盖双表元数据，不包含跨位数接入或混合执行。
 
-原生共源实现通过 PE32 编译单元发布的原私有字段地址定位根、读者计数、叶锁与 retired 链；数据仍由原编译单元持有，不建立 native 所有者。根按 4 字节顺序一致原子加载/CAS，读者计数按原 8 字节顺序一致原子增减。表容量、count/next/blocks 偏移及块步长由 PE32 `sizeof/offsetof` 交付，next 仅按 4 字节访问。区间排序、合并、发布冲突重试及原锁外回收共用同一算法。叶锁采用 [common 的固定32位叶锁](../../L1-common/core.md#跨-abi-的元数据叶锁)，不让原生系统 SRWLOCK 的8字节布局覆盖 PE32 字段。
+### 双表元数据接口
+
+PE32 产品使用 4 GiB 分表。低表由原 `region.c` 持有，高表由 AMD64 `wow64_region.c` 持有。范围操作在表边界分发，表内算法与各表的发布及回收独立。跨 ABI 传递完整地址和属性值，调用方取得枚举副本后即可结束表借用。PE32+ 使用本构建的原表。
+
+AMD64 VEH 可在当前原生 GUEST 帧借用低表。它使用低表所有者的读者计数与 32 位表根，按 `region_low_blocks_offset` 读取有序的 `region_info_t` 数值块。借用期内按值交付查询结果，随后减少原读者计数。
+
+`wow64/wow64_region.h` 声明以下普通 C 接口。调用方先用 `region_init()` 建立低表，再用 `wow64_region_init()` 单独建立高表。之后通过下列接口操作双表，写入时调用方不持有项目锁。PE32 产品通过低表所有者的固定 ABI 入口交付低地址部分。高表的 [`wow64_region_info_t` 和 `wow64_region_table_t`](../../../wow64-design.md#查询与遍历) 仅供 `wow64_region.c` 内部使用，两表不互转内部指针。
+
+```c
+void wow64_region_init(void);
+void wow64_region_add(gaddr_t p, uint64_t n, bool x);
+void wow64_region_allocate(gaddr_t p, uint64_t n, DWORD type, bool x);
+void wow64_region_protect(gaddr_t p, uint64_t n, bool x);
+void wow64_region_track(gaddr_t p, uint64_t n, bool host_x);
+void wow64_region_remove(gaddr_t p, uint64_t n);
+bool wow64_region_lookup(gaddr_t p, region_info_t * out);
+uint64_t wow64_region_access_segment(gaddr_t address, uint64_t size,
+    bool * managed, bool * current_x);
+region_info_t * wow64_region_snapshot(bool amd64, uint64_t * count);
+```
+
+```c
+/* wow64_region.c 私有 */
+typedef wow64_region_info_t region_block_t;
+typedef wow64_region_table_t region_table_t;
+/* 返回 [p, p+n) 低于 4 GiB 的字节数。 */
+static uint64_t low_size(gaddr_t p, uint64_t n);
+/* 在高表借用期内按值复制块，结果不延长借用。 */
+static region_info_t region_value(const wow64_region_info_t * block);
+```
+
+写入沿用[既有登记动作](#写参数与登记接口)，将 `[p, p+n)` 按 4 GiB 分成与各表相交的非空段，分别在表内合并。单地址查询按地址选表，命中时按值交付 `region_info_t`。`wow64_region_access_segment` 返回从起址连续、`managed/current_x` 一致且不超过 `size` 的长度。命中段和缺口都止于本表地址域上界，即使两侧属性相同也在边界断开。
+
+`wow64_region_snapshot(false, count)` 直接取得 `region_table_snapshot(false, 0, count)` 的低表快照。枚举两表时，先无锁借用高表，将该版本的块数作为 `tail_count` 传给 `region_table_snapshot(false, tail_count, count)`。低表一次分配整个数组，复制可见块并结束低表借用。随后从同一高表版本按值填入数组尾部，将高表条目计入 `*count`，归还高表借用。
+
+两表只读借用可重叠，各表独立取值，不保证跨表的同一时点视图。输出按地址升序先低后高，跨表相邻块不合并。返回的 `region_info_t` 数组独立于后续变更，由调用方用 `common_free` 释放。
+
+每张表按[发布与回收流程](#region-状态与发布)独立维护根、读者计数、写入叶锁和回收链，锁外构造、本表锁内发布和摘链、锁外释放，不嵌套持锁。
+
+### WoW64 产品的表归属
+
+PE32 产品的地址分界与公开枚举范围如下。
+
+| 受管地址 | 唯一所有者 | 公开枚举可见模式 |
+|---|---|---|
+| 低于 4 GiB，含 `0xFFFF_FFFF` | PE32 的 `memory/region.c`，沿用上文的表布局 | x86、AMD64 |
+| 自 `0x1_0000_0000` 起 | `wow64/wow64_region.c`，使用[高地址表私有布局](../../../wow64-design.md#查询与遍历) | AMD64 |
+
+产品按实际生效范围登记。涉及低表的 AMD64 HOST 操作通过固定原型在低表所有者的 x86 帧执行。分段只涉及元数据，原操作的完成量、[脚本分配归属](memory.md#脚本分配归属)与缓存失效发布点保持不变。
+
+```mermaid
+flowchart LR
+    RANGE["实际生效范围"] -->|低地址部分| LOW["PE32 表"]
+    RANGE -->|高地址部分| HIGH["AMD64 表"]
+    LOW -->|登记读者后取值| COPY["按地址顺序复制可见块"]
+    HIGH -->|仅 AMD64 枚举时取值| COPY
+    COPY --> CALLER["runtime_mem_regions 消费后 common_free"]
+    LOW -->|被替换的版本| L["低表写者在低表读者归零后回收"]
+    HIGH -->|被替换的版本| H["高表写者在高表读者归零后回收"]
+```
+
+两张表分别沿用[发布与回收流程](#region-状态与发布)。AMD64 读取低表时按 PE32 布局解释，计入低表读者。高表按值交付范围和权限，PE32 不持有高表内部指针。各表复制完即归还本表借用。模式改变时两表原地保留。
+
+低表版本按[共享存储契约](../../../wow64-design.md#55-共享存储与原生系统资源)取得和归还，所有低表写者共用 PE32 所有者的同步契约。高表版本由高表所有者独立取得和回收。

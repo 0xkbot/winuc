@@ -34,7 +34,7 @@ NTSYSAPI VOID NTAPI RtlFreeUserStack(PVOID allocation_base);
 
 ### 地址、布局与粒度声明
 
-`gaddr_t` 保留样本地址的数值宽度；普通对象和函数指针使用对象承载 ABI 的原生宽度。WoW64 的 AMD64 共源代码通过 PE32 编译单元交付的实际字段定位访问共享对象，不把 PE32 对象重解释为 AMD64 布局。`common_init` 唯一初始化页面与分配粒度。
+`gaddr_t` 保留样本地址的数值宽度；普通对象和函数指针使用承载 ABI 的原生宽度。两种位数独立构建，不建立跨位数对象视图。`common_init` 唯一初始化页面与分配粒度。
 
 ```c
 typedef uint64_t gaddr_t; /* GUEST 地址数值，不是后端对象指针。 */
@@ -76,30 +76,6 @@ void common_free(void * p);
 ```
 
 common 私有堆只承担后端自有存储，包括 thread 的固定样本寻址数组。Windows 自行分配和释放系统 TLS 表及模块块，后端不取得系统 TLS 分配器或回收责任，见 [固定样本表](../L2-runtime/thread.md#静态-tls-寻址视图)。
-
-WoW64 AMD64 的 `common_alloc/free` 只服务 registry 路径、归档缓冲及硬件格式化的本帧局部对象，使用本 ABI 的 `NtAllocateVirtualMemoryEx`（无地址要求参数）和 `NtFreeVirtualMemory`。这些对象不写入 PE32 指针字段，不跨 ABI 取得归还，可以位于高地址；PE32 原私有堆保持原取得归还链，不把该堆交给原生堆实现。这里不创建第二个堆，也不保存分配来源。归档 `finally` 会归还尚未取得的 chunk/path（NULL），`common_free(NULL)` 保留原私有堆路径的无资源语义，直接返回，不让清理改变原展开；非空对象的实际释放失败沿原生致命边界。跨 ABI 对象使用下述共享接口，两类对象不混用。
-
-### 跨 ABI 取得归还的共享存储
-
-PE32 初始化线程在 `common_init` 从本进程 `GetSystemInfo` 的 `lpMaximumApplicationAddress` 取得唯一 `common_shared_address_limit`。它是共享分配的最高结束地址，初始化后由两种 ABI 只读借用，不限制 GUEST 地址。
-
-`common_shared_alloc(uint64_t size)` 在本 ABI 用 `NtAllocateVirtualMemoryEx`、`MEM_ADDRESS_REQUIREMENTS` 和 `MEM_EXTENDED_PARAMETER` 请求 `MEM_RESERVE | MEM_COMMIT` 的零初始化存储。`common_shared_free(void *allocation)` 将原基址、零大小和 `MEM_RELEASE` 交给本 ABI 的 `NtFreeVirtualMemory`。实际系统失败在该取得或释放点记录一次并进入 common 致命边界。调用发生在当前 HOST/GUEST 帧，无项目锁，系统分配可以阻塞；对象容量按对象实际承载布局计算。共享分配不调用 Unicorn 或项目 hook，不执行 HOST/GUEST 交接。
-
-未接入的真实线程在首次我方 NX 时尚无环境存储。确认我方 NX 归属后，context 在系统 SDK 来源仍处于借用期内调用原 `context_env_prepare`，仅以本接口取得唯一环境对象和 HOST/GUEST 两个 SDK 槽，再直接保存来源；不在此建立线程身份记录或 Uc。共享资源接口因此允许这一实际 VEH 分配消费者，不将 region 表构造、写者或其他元数据分配迁入 VEH。线程环境仍由 context 在原消费者结束后的回收点以 `common_shared_free` 归还。
-
-这条首次 NX 路径开始前，PE32 `trace_init` 已预开原 `runtime-fault.log`，原生 common/trace 入口也在 `context_init` 登记 NX 处理器前绑定。原生 VM 分配实际失败在取得处调用已有 `common_failure_fatal`，由本 ABI 的栈内格式化及 `NtWriteFile` 输出原故障文件，再以 `NtTerminateProcess` 终止；该诊断不依赖尚未建立的线程日志句柄、身份记录或 Uc。分配及失败诊断均不持项目锁，不增加可用状态、备用输出或额外初始化路径。
-
-`region_snapshot` 在空表时交付 count=0，仍取得可正常归还的零容量对象；共享分配保留原私有堆的这一实际语义，size=0 时系统请求长度为1，由系统页粒度提供真实分配，调用方容量仍为0，不增加默认指针或分配来源。
-
-region 表、快照、cache 事件、脚本 reservation 和映像 mapping 的整类取得归还使用此接口，保持原所有者及原回收点。两种 ABI 消费同一 VM 分配，不混用私有堆、不记录分配来源。只有 PE32 消费的对象继续 `common_alloc/free`；AMD64 定义的线程环境及系统槽也用共享分配保持 PE32 可传递引用，其内部系统布局归 context。
-
-```mermaid
-flowchart LR
-    OWNER[原模块取得方] -->|common_shared_alloc| VM[系统按实际PE32地址上限分配]
-    NX[首次我方NX：SDK来源借用期内的原prepare] -->|仅环境及两SDK槽，无项目锁| VM
-    VM -->|原契约移交或借用| CONSUMER[原模块消费者]
-    CONSUMER -->|消费者结束后的原回收点| FREE[common_shared_free / NtFreeVirtualMemory]
-```
 
 ### TLS 定位声明
 
@@ -179,7 +155,7 @@ flowchart TD
 
 后端普通对象、指针和 SDK 借用类型使用本构建 ABI 的原生布局，32 位指针定位32位进程对象，64 位指针定位64位进程对象。gaddr_t、CPU 寄存器等数值按实际需要保留宽度，不能据此在32位后端解引用64位地址。对象读取直接使用本处实际 C 指针和 memcpy，长度、有效期和异常边界沿原调用链。
 
-HOST/GUEST 是两套独立线程上下文，访问唯一后端元数据时保持当前环境；只有两端交接才调用 context_transfer。同端 x86↔AMD64 按固定原型交付实际 ABI，不保存线程上下文。普通 x86 Windows API 沿系统 WoW64，AMD64 内存、日志与共享资源沿所属模块绑定的原生 ntdll；高地址内容由 AMD64 实际寻址，不建立通用调用包或系统代读。
+HOST/GUEST 使用同位数的两套独立上下文，访问唯一后端元数据时保持当前环境；只有执行交接才调用 context_transfer。普通 Windows API、日志和私有堆操作按本构建 ABI 调用，不建立跨位数代码、读取服务、调用包或系统代读。32 位程序的 WoW64 系统转换由 Windows/Wine 自行维护。
 
 | 共同边界 | 约束 |
 |---|---|
@@ -198,7 +174,7 @@ HOST/GUEST 是两套独立线程上下文，访问唯一后端元数据时保持
 | 脚本内存接口 | 保留完整地址数值，在实际访存代码中使用相应原生指针和 memcpy 复制，处理其既定页面权限和资源 | 保留原 UC 错误及实际完成行为，不将后端 bug 包装成样本不可访问 |
 | guest 指令访存 | 原 UC 访存语义及 GUEST 实际访问 | 实际页面权限、guard、CPU 故障与 Windows 分派归[访存契约](../L2-runtime/memory/uc_memory.md#真实地址访存模型)，不作为后端辅助读取的预检机制 |
 
-普通 HOST 高地址内容使用固定 ABI 的实际 memcpy，公开 UC 内存保留所属局部异常边界；不提供通用复制故障对象或 required-copy 致命包装，不按页面状态先证明后端读取能够成功。后端内部错误不能转换为观察失败、默认值、静默跳过、原 API 调用或成功结果；实际资源、IO 和系统调用失败继续由原接口在发现处处理。异常分派沿真实 Windows 帧执行，不增加用于吞掉内部非法读的过滤器、重投递或补救流程。脚本访问与线程 CONTEXT 的真实参数访问按所属契约处理；编译选项范围见 [编译模式与关键选项](../../guide.md#编译模式与关键选项)。
+不提供公共的 guest 观察读取、通用复制故障对象或 required-copy 致命包装，不按页面状态先证明后端读取能够成功。后端内部错误不能转换为观察失败、默认值、静默跳过、原 API 调用或成功结果；实际资源、IO 和系统调用失败继续由原接口在发现处处理。异常分派沿真实 Windows 帧执行，不增加用于吞掉内部非法读的过滤器、重投递或补救流程。脚本访问与线程 CONTEXT 的真实参数访问按所属契约处理；编译选项范围见 [编译模式与关键选项](../../guide.md#编译模式与关键选项)。
 
 ## 失败边界与错误值
 
@@ -228,7 +204,3 @@ handler 内的查询、转换、日志和资源收尾属于对应 API 的处理�
 ### 初始化失败
 
 诊断通道建立前，common 私有资源实际初始化失败直接以 STATUS_UNSUCCESSFUL（0xC0000001）终止；通道可用时的分流见 [trace 致命终止](trace.md#致命终止)。样本系统调用错误和普通读取异常沿 Windows 原流程。
-
-## 跨 ABI 的元数据叶锁
-
-实际由 PE32 与 AMD64 共同修改的 region 发布、cache 事件、reservation 链及线程身份元数据使用同一个 `common_leaf_lock_t`。其唯一字段是固定 32 位原子字，0 表示未持有，1 表示已取得；两种 ABI 对同一地址执行 32 位 CAS acquire，归还以 release 存 0。循环仅等待实际持有者，不建立等待队列、额外锁或状态。它替换原 SRWLOCK 的 ABI 依赖，保持原所有者、叶锁保护范围及样本对象同步边界。持锁不分配、不读取 guest、不运行 Unicorn、不切换上下文，不调用可回调 guest 的系统接口。

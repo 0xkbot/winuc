@@ -1,12 +1,12 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
 #include "runtime.h"
-
-#if !defined(WINUC_WOW64_NATIVE)
-static gaddr_t previous_unhandled_filter = 0;
+#if !defined(_WIN64)
+#include "wow64/wow64.h"
 #endif
 
-#if !defined(WINUC_WOW64_NATIVE)
+static gaddr_t previous_unhandled_filter = 0;
+
 static DWORD floating_code(unsigned causes, bool stack_fault)
 {
     if (stack_fault) return EXCEPTION_FLT_STACK_CHECK;
@@ -22,11 +22,11 @@ static DWORD floating_code(unsigned causes, bool stack_fault)
 bool runtime_exception_convert(uc_engine * uc, const runtime_exception_facts_t * fault,
     EXCEPTION_RECORD64 * exception)
 {
-    gaddr_t pc = fault->pc;
-    uint64_t value = 0;
     memset(exception, 0, sizeof(*exception));
     exception->ExceptionAddress = fault->pc;
-    pc = fault->pc;
+    bool amd64 = uc_win_x86_is_amd64(uc);
+    gaddr_t invalid_address = amd64 ? UINT64_MAX : UINT32_MAX;
+    gaddr_t pc = fault->pc;
     bool first = true;
     if (fault->software_interrupt) {
         pc = fault->next_pc;
@@ -36,26 +36,30 @@ bool runtime_exception_convert(uc_engine * uc, const runtime_exception_facts_t *
             exception->NumberParameters = 1;
             break;
         case 4: exception->ExceptionCode = EXCEPTION_INT_OVERFLOW; break;
-        case 0x29:
+        case 0x29: {
+            uint32_t code = 0;
+            runtime_reg_read(uc, UC_X86_REG_ECX, &code);
             exception->ExceptionCode = 0xc0000409u;
             exception->ExceptionFlags = EXCEPTION_NONCONTINUABLE;
             exception->NumberParameters = 1;
-            uc_reg_read(uc, UC_X86_REG_ECX, &value);
-            exception->ExceptionInformation[0] = (uint32_t)value;
+            exception->ExceptionInformation[0] = code;
             first = false;
             break;
+        }
         case 0x2c: exception->ExceptionCode = 0xc0000420u; break;
-        case 0x2d:
+        case 0x2d: {
+            uint64_t accumulator = 0;
+            runtime_reg_read(uc, UC_X86_REG_RAX, &accumulator);
             exception->ExceptionCode = EXCEPTION_BREAKPOINT;
             exception->NumberParameters = 1;
-            uc_reg_read(uc, UC_X86_REG_RAX, &value);
-            exception->ExceptionInformation[0] = value;
+            exception->ExceptionInformation[0] = amd64 ? accumulator : (uint32_t)accumulator;
             exception->ExceptionAddress = fault->next_pc;
             break;
+        }
         default:
             exception->ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
             exception->NumberParameters = 2;
-            exception->ExceptionInformation[1] = UINTPTR_MAX;
+            exception->ExceptionInformation[1] = invalid_address;
             pc = fault->pc;
             break;
         }
@@ -74,13 +78,13 @@ bool runtime_exception_convert(uc_engine * uc, const runtime_exception_facts_t *
         case 6: exception->ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION; break;
         case 12: exception->ExceptionCode = EXCEPTION_STACK_OVERFLOW; break;
         case 16: {
-            uint16_t control = 0, status = 0;
+            WORD control = 0, status = 0;
             uint64_t address = 0;
-            uc_reg_read(uc, UC_X86_REG_FPCW, &control);
-            uc_reg_read(uc, UC_X86_REG_FPSW, &status);
-            uc_reg_read(uc, UC_X86_REG_FIP, &address);
+            runtime_reg_read(uc, UC_X86_REG_FPCW, &control);
+            runtime_reg_read(uc, UC_X86_REG_FPSW, &status);
+            runtime_reg_read(uc, UC_X86_REG_FIP, &address);
             exception->ExceptionCode = floating_code((unsigned)(status & ~control & 0x3f), (status & 0x40) != 0);
-            exception->ExceptionAddress = address;
+            exception->ExceptionAddress = amd64 ? address : (uint32_t)address;
             break;
         }
         case 17: exception->ExceptionCode = EXCEPTION_DATATYPE_MISALIGNMENT; break;
@@ -90,17 +94,14 @@ bool runtime_exception_convert(uc_engine * uc, const runtime_exception_facts_t *
         default:
             exception->ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
             exception->NumberParameters = 2;
-            exception->ExceptionInformation[1] = UINTPTR_MAX;
+            exception->ExceptionInformation[1] = invalid_address;
             break;
         }
     }
-    uc_reg_write(uc, UC_X86_REG_RIP, &pc);
+    uc->set_pc(uc, pc);
     return first;
 }
 
-#endif
-
-#if !defined(WINUC_WOW64_NATIVE)
 static LONG WINAPI runtime_unhandled_exception(EXCEPTION_POINTERS * info)
 {
     LONG result = EXCEPTION_CONTINUE_SEARCH;
@@ -111,14 +112,12 @@ static LONG WINAPI runtime_unhandled_exception(EXCEPTION_POINTERS * info)
     }
     runtime_host_tls_t * tls = common_thread_tls();
     if (!tls) return result;
-#if defined(WINUC_WOW64)
-    uint64_t host_address = 0;
-    memcpy(&host_address, (const BYTE *)tls->context + context_host_pointer_offset, 8);
-    DWORD host_flags = 0;
-    memcpy(&host_flags, (const BYTE *)(uintptr_t)host_address + context_system_flags_offset, 4);
-    if (!host_flags) return result;
+    context_thread_env_t * env = &tls->context;
+#if !defined(_WIN64)
+    runtime_cpu_state_t * cpu = context_wow64_cpu(env);
+    if (!cpu && !env->host_context->ContextFlags) return result;
 #else
-    if (!tls->context->host_context->ContextFlags) return result;
+    if (!env->host_context->ContextFlags) return result;
 #endif
     uc_engine * uc = tls->record->runtime_thread_uc;
     if (!uc) return result;
@@ -133,16 +132,18 @@ static LONG WINAPI runtime_unhandled_exception(EXCEPTION_POINTERS * info)
         target->ExceptionInformation[i] = source->ExceptionInformation[i];
     uc->win_exit.kind = RUNTIME_EXIT_UNHANDLED;
     DWORD flags = info->ContextRecord->ContextFlags;
-    DWORD64 xstate = 0;
+    uint64_t xstate = 0;
     if ((flags & CONTEXT_XSTATE) == CONTEXT_XSTATE
         && !GetXStateFeaturesMask(info->ContextRecord, &xstate))
         common_failure_fatal("runtime_failure operation=GetXStateFeaturesMask(unhandled) error=%u", (unsigned)GetLastError());
-    context_guest_save(info->ContextRecord, flags, xstate);
-#if defined(WINUC_WOW64)
-    context_transfer(tls->record, false, (const void *)(uintptr_t)host_address);
-#else
-    context_transfer(tls->record, false, tls->context->host_context);
+#if !defined(_WIN64)
+    if (cpu) {
+        context_read_wow64_x86(cpu, info->ContextRecord, flags, xstate);
+        wow64_context_landing_x86();
+    }
 #endif
+    env->context_nx_flags = context_cpu_read(&env->context_nx_cpu, info->ContextRecord, flags, xstate);
+    context_transfer(tls->record, false, env->host_context);
     __builtin_unreachable();
 }
 
@@ -150,5 +151,3 @@ void runtime_exception_init(void)
 {
     previous_unhandled_filter = (uintptr_t)SetUnhandledExceptionFilter(runtime_unhandled_exception);
 }
-
-#endif

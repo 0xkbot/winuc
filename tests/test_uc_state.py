@@ -1,0 +1,510 @@
+"""Windows/Wine 接管实例的内存枚举、寄存器快照与仿真续行。"""
+
+import ctypes
+import pickle
+import struct
+import subprocess
+import sys
+import unittest
+from contextlib import closing
+from ctypes import wintypes
+
+from unicorn import (Uc, UcError, UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_32, UC_MODE_64,
+                     UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE, UC_QUERY_MODE)
+from unicorn import x86_const as x86
+
+
+MODE = UC_MODE_64 if struct.calcsize("P") == 8 else UC_MODE_32
+PC = x86.UC_X86_REG_RIP if MODE == UC_MODE_64 else x86.UC_X86_REG_EIP
+PAGE = 0x1000
+
+
+def install_code_segments(uc, address):
+    # 虚拟表的两个用户代码段分别设置 D 和 L。选择子仅引用这张表。
+    table = struct.pack("<3Q", 0, 0x00CFFB000000FFFF, 0x00AFFB000000FFFF)
+    uc.mem_write(address, table)
+    uc.reg_write(x86.UC_X86_REG_GDTR, (0, address, len(table) - 1, 0))
+    return (1 << 3) | 3, (2 << 3) | 3
+
+
+def amd64_high_copy_fault():
+    from unicorn.unicorn_py3.unicorn import uclib
+
+    # Let the child exit without displaying the system crash dialog.
+    ctypes.windll.kernel32.SetErrorMode(0x0002)  # SEM_NOGPFAULTERRORBOX
+    address = 0x241000000
+    with closing(Uc(UC_ARCH_X86, UC_MODE_32)) as uc:
+        uc.mem_map(address, PAGE, UC_PROT_READ)
+        # Exercise a hardware fault inside the AMD64 copy with a null output buffer.
+        uclib.uc_mem_read(uc._uch, address, None, 8)
+
+
+class TestUcState(unittest.TestCase):
+    @unittest.skipUnless(MODE == UC_MODE_64, "requires the native AMD64 backend")
+    def test_first_native_nx_preserves_amd64_entry_arguments(self):
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateThread.argtypes = (
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
+            wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+        )
+        kernel32.CreateThread.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.GetExitCodeThread.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        kernel32.GetExitCodeThread.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+
+        entry = 0x241000000
+        with closing(Uc(UC_ARCH_X86, UC_MODE_64)) as uc:
+            uc.mem_map(entry, PAGE)
+            # mov rax, rcx; shr rax, 32; ret
+            uc.mem_write(entry, bytes.fromhex("48 89 c8 48 c1 e8 20 c3"))
+            thread = kernel32.CreateThread(None, 0, entry, 0x12345678ABCDEF00, 0, None)
+            if not thread:
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                self.assertEqual(kernel32.WaitForSingleObject(thread, 0xffffffff), 0)
+                exit_code = wintypes.DWORD()
+                if not kernel32.GetExitCodeThread(thread, ctypes.byref(exit_code)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                self.assertEqual(exit_code.value, 0x12345678)
+            finally:
+                kernel32.CloseHandle(thread)
+
+    def test_run_completes_through_loader_continuation(self):
+        base = 0x30000000
+        if MODE == UC_MODE_64:
+            code = bytes.fromhex("8d 04 11 c3")  # lea eax, [rcx+rdx]; ret
+        else:
+            code = bytes.fromhex("8b 44 24 04 03 44 24 08 c3")
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.mem_map(base, PAGE)
+            uc.mem_write(base, code)
+            self.assertTrue(uc.run(entry=base, args=(7, 11), init=False))
+            self.assertEqual(uc.reg_read(x86.UC_X86_REG_EAX), 18)
+
+    def test_hook_restore_pc_and_registers(self):
+        base = 0x30000000
+        acc = x86.UC_X86_REG_EAX
+        seen = []
+
+        def restore(uc, address, size, snapshot):
+            seen.append(address)
+            if address == base:
+                uc.context_restore(snapshot)
+            elif len(seen) == 2:
+                # 只改操作数时，已译码的指令直接消费新值。
+                current = uc.context_save()
+                current.reg_write(acc, 20)
+                uc.context_restore(current)
+
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.mem_map(base, PAGE)
+            # 跳过 add eax, 1，只执行 add eax, 5。
+            uc.mem_write(base, bytes.fromhex("83 c0 01 83 c0 05 90"))
+            saved = uc.context_save()
+            saved.reg_write(PC, base + 3)
+            uc.hook_add(UC_HOOK_CODE, restore, saved)
+            uc.emu_start(base, base + 7, count=1)
+            self.assertEqual(seen, [base, base + 3])
+            self.assertEqual(uc.reg_read_batch((PC, acc)), (base + 6, 25))
+
+    @unittest.skipUnless(MODE == UC_MODE_32, "PE32 在同一 PC 改变译码模式")
+    def test_hook_change_decode_mode(self):
+        base = 0x30000000
+        cs, pc, acc = x86.UC_X86_REG_CS, x86.UC_X86_REG_RIP, x86.UC_X86_REG_RAX
+
+        def change_mode(uc, address, size, data):
+            seen, target, saved = data
+            seen.append((address, size))
+            if len(seen) == 1:
+                if saved is None:
+                    uc.reg_write(cs, target)
+                else:
+                    uc.context_restore(saved)
+
+        for use_snapshot in (False, True):
+            with self.subTest(snapshot=use_snapshot), closing(Uc(UC_ARCH_X86, MODE)) as uc:
+                uc.mem_map(base, PAGE)
+                compat, long_code = install_code_segments(uc, base + 0x100)
+                uc.mem_write(base, bytes.fromhex("48 83 c0 01 90"))
+                uc.reg_write_batch(((cs, compat), (pc, base), (acc, 0xffffffff)))
+                saved = None
+                if use_snapshot:
+                    saved = uc.context_save()
+                    saved.reg_write(cs, long_code)
+                seen = []
+                uc.hook_add(UC_HOOK_CODE, change_mode, (seen, long_code, saved))
+                uc.emu_start(base, base + 5, count=1)
+                self.assertEqual(seen, [(base, 1), (base, 4)])
+                self.assertEqual(uc.reg_read_batch((cs, pc, acc)), (long_code, base + 4, 1 << 32))
+
+    def test_vector_and_x87_resume(self):
+        base = 0x30000000
+        xmm, ymm, st = x86.UC_X86_REG_XMM15, x86.UC_X86_REG_YMM15, x86.UC_X86_REG_ST0
+        upper = (1 << 255) | (7 << 128)
+        lanes = (5 << 64) | 3
+        one = (0x3fff << 64) | (1 << 63)
+        two = (0x4000 << 64) | (1 << 63)
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.mem_map(base, PAGE)
+            if MODE == UC_MODE_32:
+                compat, long_code = install_code_segments(uc, base + 0x100)
+                uc.reg_write(x86.UC_X86_REG_CS, long_code)
+            # fld1 / paddq xmm15, xmm15 / fadd st(0), st(0)
+            uc.mem_write(base, bytes.fromhex("d9 e8 66 45 0f d4 ff d8 c0 90"))
+            uc.reg_write(ymm, upper | lanes)
+            uc.emu_start(base, base + 2)
+            saved = uc.context_save()
+            self.assertEqual(saved.reg_read_batch((xmm, ymm, st)), (lanes, upper | lanes, one))
+            if MODE == UC_MODE_32:
+                uc.reg_write(x86.UC_X86_REG_CS, compat)
+            uc.reg_write(ymm, 0)
+            uc.reg_write(st, 0)
+            uc.context_restore(saved)
+            uc.emu_start(uc.reg_read(x86.UC_X86_REG_RIP), base + 9)
+            self.assertEqual(uc.reg_read_batch((xmm, ymm, st)), (2 * lanes, upper | (2 * lanes), two))
+
+    @unittest.skipUnless(MODE == UC_MODE_32, "PE32 同一 Uc 的跨模式译码")
+    def test_cs_decode_and_resume(self):
+        cs, pc, acc = x86.UC_X86_REG_CS, x86.UC_X86_REG_RIP, x86.UC_X86_REG_RAX
+        base = 0x30000000
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.mem_map(base, PAGE)
+            compat, long_code = install_code_segments(uc, base + 0x100)
+            # 同一地址的 48 在 x86 是 dec eax，在 AMD64 是 REX.W。
+            uc.mem_write(base, bytes.fromhex("48 83 c0 01 48 83 c0 01 90"))
+            uc.reg_write(cs, compat)
+            uc.reg_write(acc, 7)
+            uc.emu_start(base, base + 4)
+            self.assertEqual(uc.reg_read_batch((cs, pc, acc)), (compat, base + 4, 7))
+            x86_saved = uc.context_save()
+
+            uc.reg_write(cs, long_code)
+            uc.reg_write(acc, 0xffffffff)
+            uc.emu_start(base, base + 4)
+            self.assertEqual(uc.reg_read_batch((cs, pc, acc)), (long_code, base + 4, 1 << 32))
+            self.assertEqual(uc.query(UC_QUERY_MODE), UC_MODE_32)
+            self.assertEqual(uc.ctl_get_mode(), UC_MODE_32)
+            amd64_saved = pickle.loads(pickle.dumps(uc.context_save()))
+
+            uc.context_restore(x86_saved)
+            uc.emu_start(uc.reg_read(pc), base + 8)
+            self.assertEqual(uc.reg_read_batch((cs, acc)), (compat, 7))
+            uc.context_restore(amd64_saved)
+            uc.emu_start(uc.reg_read(pc), base + 8)
+            self.assertEqual(uc.reg_read_batch((cs, acc)), (long_code, (1 << 32) + 1))
+
+            amd64_saved.reg_write(cs, compat)
+            self.assertEqual(uc.reg_read(cs), long_code)
+            uc.context_restore(amd64_saved)
+            uc.emu_start(uc.reg_read(pc), base + 8)
+            self.assertEqual(uc.reg_read_batch((cs, x86.UC_X86_REG_EAX)), (compat, 0))
+
+    @unittest.skipUnless(MODE == UC_MODE_32, "PE32 在 AMD64 指令前停止")
+    def test_amd64_hook_stop(self):
+        base = 0x30000000
+        seen = []
+
+        def stop(uc, address, size, data):
+            seen.append((address, size))
+            uc.emu_stop()
+
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.mem_map(base, PAGE)
+            _, long_code = install_code_segments(uc, base + 0x100)
+            uc.reg_write(x86.UC_X86_REG_CS, long_code)
+            uc.reg_write(x86.UC_X86_REG_R15, 1 << 40)
+            uc.mem_write(base, bytes.fromhex("49 83 c7 01 49 83 c7 02 90"))
+            hook = uc.hook_add(UC_HOOK_CODE, stop, begin=base + 4, end=base + 4)
+            uc.emu_start(base, base + 8)
+            self.assertEqual(seen, [(base + 4, 4)])
+            regs = (x86.UC_X86_REG_RIP, x86.UC_X86_REG_R15)
+            self.assertEqual(uc.reg_read_batch(regs), (base + 4, (1 << 40) + 1))
+            uc.hook_del(hook)
+            uc.emu_start(uc.reg_read(x86.UC_X86_REG_RIP), base + 8)
+            self.assertEqual(uc.reg_read_batch(regs), (base + 8, (1 << 40) + 3))
+
+    @unittest.skipUnless(MODE == UC_MODE_32, "PE32 虚拟代码段之间的远转移")
+    def test_emulated_far_jumps(self):
+        base = 0x30000000
+        middle, last = base + 0x20, base + 0x40
+        regs = (x86.UC_X86_REG_CS, x86.UC_X86_REG_RIP, x86.UC_X86_REG_R15,
+                x86.UC_X86_REG_EAX)
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.mem_map(base, PAGE)
+            compat, long_code = install_code_segments(uc, base + 0x100)
+            # 仿真器内的三段算术。首尾各 inc eax，中间 add r15, 5。
+            uc.mem_write(base, b"\x40\xea" + struct.pack("<IH", middle, long_code))
+            uc.mem_write(middle, bytes.fromhex("49 83 c7 05 48 ff 2d 00 00 00 00")
+                         + struct.pack("<QH", last, compat))
+            uc.mem_write(last, b"\x40\x90")
+            start = 1 << 40
+            uc.reg_write_batch(tuple(zip(regs, (compat, base, start, 10))))
+            uc.emu_start(base, last + 1)
+            self.assertEqual(uc.reg_read_batch(regs), (compat, last + 1, start + 5, 12))
+
+            uc.emu_start(base, middle + 4)
+            self.assertEqual(uc.reg_read_batch(regs), (long_code, middle + 4, start + 10, 13))
+            saved = uc.context_save()
+            uc.emu_start(uc.reg_read(x86.UC_X86_REG_RIP), last + 1)
+            self.assertEqual(uc.reg_read_batch(regs), (compat, last + 1, start + 10, 14))
+            uc.context_restore(saved)
+            uc.emu_start(uc.reg_read(x86.UC_X86_REG_RIP), last + 1)
+            self.assertEqual(uc.reg_read_batch(regs), (compat, last + 1, start + 10, 14))
+
+    def test_region_snapshot(self):
+        with closing(Uc(UC_ARCH_X86, MODE, cpu=x86.UC_CPU_X86_WESTMERE)) as uc:
+            self.assertEqual(list(uc.mem_regions()), [])
+            # CPU 初始化后不能再设置型号。
+            uc.ctl_set_cpu_model(x86.UC_CPU_X86_HASWELL)
+            self.assertEqual(uc.ctl_get_cpu_model(), x86.UC_CPU_X86_HASWELL)
+
+            low = 0x31000000
+            upper = 0x241000000 if MODE == UC_MODE_64 else 0x35000000
+            rw = UC_PROT_READ | UC_PROT_WRITE
+            uc.mem_map(upper, PAGE, rw)
+            with closing(uc.mem_regions()) as regions:
+                uc.mem_map(low, PAGE, UC_PROT_READ)
+                first = (low, low + PAGE - 1, UC_PROT_READ)
+                self.assertEqual(next(regions), first)
+                uc.mem_unmap(upper, PAGE)
+                self.assertEqual(list(uc.mem_regions()), [first])
+                self.assertEqual(list(regions), [(upper, upper + PAGE - 1, rw)])
+
+    @unittest.skipUnless(MODE == UC_MODE_32, "PE32 的 AMD64 HOST 高地址访存")
+    def test_amd64_high_memory_round_trip(self):
+        low, high = 0x30000000, 0x241000000
+        data = high + PAGE
+        landing, returned = low + 0x20, low + 0x40
+        rw = UC_PROT_READ | UC_PROT_WRITE
+        rx = UC_PROT_READ | UC_PROT_EXEC
+        with closing(Uc(UC_ARCH_X86, MODE, cpu=x86.UC_CPU_X86_WESTMERE)) as uc:
+            uc.mem_map(low, PAGE)
+            uc.mem_map(high, PAGE, rw)
+            uc.mem_map(data, PAGE, rw)
+            compat, long_code = install_code_segments(uc, low + 0x100)
+            uc.mem_write(low, b"\xea" + struct.pack("<IH", landing, long_code))
+            uc.mem_write(landing, b"\x49\xbb" + struct.pack("<Q", high) + b"\x41\xff\xe3")
+            uc.mem_write(returned, b"\x90\x90")
+            # Read and update high data, then jump back to the x86 code segment.
+            body = (b"\x48\xbf" + struct.pack("<Q", data) +
+                    bytes.fromhex("b8 03 00 00 00 f0 48 0f c1 07 4c 8b 07 4c 89 47 08 48 ff 2d 00 00 00 00") +
+                    struct.pack("<QH", returned, compat))
+            uc.mem_write(high, body)
+            uc.mem_write(data, struct.pack("<Q", 10))
+            uc.mem_protect(high, PAGE, rx)
+            self.assertEqual(uc.mem_read(high, len(body)), body)
+            uc.reg_write(x86.UC_X86_REG_CS, compat)
+            self.assertFalse(any(begin >= high for begin, _, _ in uc.mem_regions()))
+
+            uc.emu_start(low, high)
+            self.assertEqual(uc.reg_read(x86.UC_X86_REG_CS), long_code)
+            self.assertIn((high, high + PAGE - 1, rx), list(uc.mem_regions()))
+            uc.emu_start(high, returned + 1)
+            self.assertEqual(uc.reg_read_batch((x86.UC_X86_REG_CS, x86.UC_X86_REG_RAX,
+                                               x86.UC_X86_REG_R8)), (compat, 10, 13))
+            self.assertEqual(uc.mem_read(data, 16), struct.pack("<QQ", 13, 13))
+
+            # Temporarily write through RX and run from the same cached address.
+            uc.mem_write(high + 11, b"\x05")
+            uc.emu_start(low, returned + 1)
+            self.assertEqual(uc.mem_read(data, 16), struct.pack("<QQ", 18, 18))
+
+            cas = high + 0x100
+            uc.mem_write(cas, bytes.fromhex("f0 48 0f c7 0f 90"))  # lock cmpxchg16b [rdi]
+            uc.reg_write_batch(((x86.UC_X86_REG_CS, long_code), (x86.UC_X86_REG_RDI, data),
+                                (x86.UC_X86_REG_RAX, 18), (x86.UC_X86_REG_RDX, 18),
+                                (x86.UC_X86_REG_RBX, 21), (x86.UC_X86_REG_RCX, 22)))
+            uc.emu_start(cas, cas + 5)
+            self.assertEqual(uc.mem_read(data, 16), struct.pack("<QQ", 21, 22))
+
+            uc.mem_unmap(data, PAGE)
+            with self.assertRaises(UcError):
+                uc.mem_read(data, 8)
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.mem_map(high, PAGE, rw)
+
+    @unittest.skipUnless(MODE == UC_MODE_32, "PE32 AMD64 HOST 复制的系统异常处理")
+    def test_amd64_high_copy_fault(self):
+        probe = ("import runpy, sys\n"
+                 f"sys.path[:] = {sys.path!r}\n"
+                 f"runpy.run_path({__file__!r})['amd64_high_copy_fault']()\n")
+        result = subprocess.run([sys.executable, "-B", "-c", probe], capture_output=True)
+        self.assertEqual(result.returncode, 0xc0000005, result.stderr.decode(errors="replace"))
+
+    @unittest.skipUnless(MODE == UC_MODE_32, "PE32 AMD64 GUEST 原生返回到受管页")
+    def test_amd64_native_call_round_trip(self):
+        kernel32 = ctypes.windll.kernel32
+        kernel32.VirtualAlloc.restype = ctypes.c_void_p
+        kernel32.VirtualAlloc.argtypes = (ctypes.c_void_p, ctypes.c_size_t,
+                                         ctypes.c_ulong, ctypes.c_ulong)
+        kernel32.VirtualFree.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong)
+        kernel32.FlushInstructionCache.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+        native = kernel32.VirtualAlloc(None, PAGE, 0x3000, 0x40)
+        self.assertTrue(native)
+        try:
+            # Read the actual return address, stack pointer and XMM15 before returning the sum.
+            routine = bytes.fromhex("4c 8b 14 24 49 89 e3 66 4d 0f 7e f9 48 8d 04 11 c3")
+            ctypes.memmove(native, routine, len(routine))
+            self.assertTrue(kernel32.FlushInstructionCache(ctypes.c_void_p(-1), native, len(routine)))
+            low = 0x30000000
+            entry64, returned, gdt = low + 0x20, low + 0x100, low + 0x200
+            compat, amd64 = 0x23, 0x33
+            for landing in (low + 0x40, 0x241000000):
+                with self.subTest(landing=landing), closing(Uc(UC_ARCH_X86, MODE)) as uc:
+                    uc.mem_map(low, PAGE)
+                    if landing > 0xffffffff:
+                        uc.mem_map(landing, PAGE)
+                    descriptors = bytearray(7 * 8)
+                    struct.pack_into("<Q", descriptors, compat & ~7, 0x00CFFB000000FFFF)
+                    struct.pack_into("<Q", descriptors, amd64 & ~7, 0x00AFFB000000FFFF)
+                    uc.mem_write(gdt, bytes(descriptors))
+                    uc.reg_write(x86.UC_X86_REG_GDTR, (0, gdt, len(descriptors) - 1, 0))
+                    uc.reg_write(x86.UC_X86_REG_CS, compat)
+                    rsp = uc.reg_read(x86.UC_X86_REG_RSP)
+                    vector = (3 << 64) | (1 << 48)
+                    uc.reg_write(x86.UC_X86_REG_XMM15, vector)
+                    uc.mem_write(low, b"\xea" + struct.pack("<IH", entry64, amd64))
+                    uc.mem_write(entry64, b"\x49\xb9" + struct.pack("<Q", landing) + b"\x41\xff\xe1")
+                    left, right = 1 << 40, 17
+                    call = (b"\x48\xb9" + struct.pack("<Q", left) +
+                            b"\x48\xba" + struct.pack("<Q", right) +
+                            b"\x48\x83\xec\x20\x48\xb8" + struct.pack("<Q", native) + b"\xff\xd0")
+                    return_pc = landing + len(call)
+                    uc.mem_write(landing, call + bytes.fromhex("48 83 c4 20 48 ff 2d 00 00 00 00") +
+                                 struct.pack("<QH", returned, compat))
+                    uc.mem_write(returned, b"\x90\x90")
+                    executed = []
+                    uc.hook_add(UC_HOOK_CODE, lambda _uc, address, _size, _data: executed.append(address))
+                    for _ in range(2):
+                        uc.emu_start(low, returned + 1)
+                        registers = (x86.UC_X86_REG_CS, x86.UC_X86_REG_RAX, x86.UC_X86_REG_RSP,
+                                     x86.UC_X86_REG_R10, x86.UC_X86_REG_R11,
+                                     x86.UC_X86_REG_R9, x86.UC_X86_REG_XMM15)
+                        self.assertEqual(uc.reg_read_batch(registers),
+                                         (compat, left + right, rsp, return_pc, rsp - 0x28, 1 << 48, vector))
+                    self.assertNotIn(native, executed)
+                    self.assertIn(return_pc, executed)
+        finally:
+            kernel32.VirtualFree(native, 0, 0x8000)
+
+    def test_register_snapshot(self):
+        regs = (x86.UC_X86_REG_RAX, x86.UC_X86_REG_R15, x86.UC_X86_REG_XMM14,
+                x86.UC_X86_REG_YMM15, x86.UC_X86_REG_ST0)
+        values = (0xFEDCBA9876543210, 0x8123456789ABCDEF, (1 << 127) | 11,
+                  (1 << 255) | 13, (0x3FFF << 64) | (1 << 63))
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.reg_write_batch(tuple(zip(regs, values)))
+            self.assertEqual(uc.reg_read_batch(regs), values)
+            saved = uc.context_save()
+            uc.reg_write_batch([(reg, 0) for reg in regs])
+            self.assertEqual(uc.reg_read_batch(regs), (0,) * len(regs))
+            self.assertEqual(saved.reg_read_batch(regs), values)
+            uc.context_restore(saved)
+            self.assertEqual(uc.reg_read_batch(regs), values)
+
+        offline = pickle.loads(pickle.dumps(saved))
+        self.assertEqual(offline.reg_read_batch(regs), values)
+
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.context_restore(saved)
+            uc.reg_write(x86.UC_X86_REG_RAX, 42)
+            uc.context_update(offline)
+            offline.reg_write_batch(((x86.UC_X86_REG_R15, 99), (x86.UC_X86_REG_XMM14, 7)))
+            uc.context_restore(offline)
+            self.assertEqual(uc.reg_read_batch(regs), (42, 99, 7, values[3], values[4]))
+            self.assertEqual(saved.reg_read_batch(regs), values)
+
+    @unittest.skipUnless(MODE == UC_MODE_32, "x86 的 EIP 和 IP 写入语义")
+    def test_x86_pc_aliases(self):
+        rip, eip, ip = x86.UC_X86_REG_RIP, x86.UC_X86_REG_EIP, x86.UC_X86_REG_IP
+        full = 0xFEDCBA9876543210
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.reg_write(rip, full)
+            self.assertEqual(uc.reg_read_batch((rip, eip, ip)), (full, 0x76543210, 0x3210))
+            saved = uc.context_save()
+            uc.reg_write(eip, 0x89ABCDEF)
+            self.assertEqual(uc.reg_read(rip), 0x89ABCDEF)
+
+        self.assertEqual(saved.reg_read(rip), full)
+        saved.reg_write(ip, 0xFEDC)
+        self.assertEqual(saved.reg_read(rip), 0xFEDC)
+
+    def test_x87_stack_top(self):
+        fp3 = (0xC000000000000000, 0x3FFF)  # 1.5
+        bits = (fp3[1] << 64) | fp3[0]
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.reg_write(x86.UC_X86_REG_FP3, fp3)
+            uc.reg_write(x86.UC_X86_REG_FPSW, 3 << 11)
+            self.assertEqual(uc.reg_read(x86.UC_X86_REG_ST0), bits)
+            saved = uc.context_save()
+
+        saved.reg_write(x86.UC_X86_REG_FPSW, 2 << 11)
+        self.assertEqual(saved.reg_read(x86.UC_X86_REG_ST1), bits)
+        self.assertEqual(saved.reg_read(x86.UC_X86_REG_FP3), fp3)
+        saved.reg_write(x86.UC_X86_REG_ST1, (0x4000 << 64) | (1 << 63))  # 2.0
+        self.assertEqual(saved.reg_read(x86.UC_X86_REG_FP3), (1 << 63, 0x4000))
+
+    def test_gdtr_snapshot_ownership(self):
+        gdtr = x86.UC_X86_REG_GDTR
+        table = ctypes.create_string_buffer(16)
+        external = (0, ctypes.addressof(table), len(table) - 1, 0)
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            saved = uc.context_save()
+            clone = pickle.loads(pickle.dumps(saved))
+            _, base, limit, _ = saved.reg_read(gdtr)
+            _, moved, moved_limit, _ = clone.reg_read(gdtr)
+            self.assertNotIn(moved, (0, base, uc.reg_read(gdtr)[1]))
+            self.assertEqual(moved_limit, limit)
+
+            clone.reg_write(gdtr, external)
+            uc.context_restore(pickle.loads(pickle.dumps(clone)))
+            self.assertEqual(uc.reg_read(gdtr), external)
+            uc.context_restore(saved)
+            _, restored, restored_limit, _ = uc.reg_read(gdtr)
+            self.assertNotIn(restored, (0, base, external[1]))
+            self.assertEqual(restored_limit, limit)
+
+    def test_resume_from_snapshot(self):
+        base = 0x30000000
+        regs = (PC, x86.UC_X86_REG_EAX)
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.mem_map(base, PAGE)
+            # nop / add eax, 5 / sub eax, 2 / nop
+            uc.mem_write(base, bytes.fromhex("90 83 C0 05 83 E8 02 90"))
+            uc.reg_write(x86.UC_X86_REG_EAX, 10)
+            uc.emu_start(base, base + 4)
+            self.assertEqual(uc.reg_read_batch(regs), (base + 4, 15))
+            saved = uc.context_save()
+
+            uc.reg_write(x86.UC_X86_REG_EAX, 50)
+            uc.emu_start(uc.reg_read(PC), base + 7)
+            self.assertEqual(uc.reg_read_batch(regs), (base + 7, 48))
+            uc.context_restore(saved)
+            uc.emu_start(uc.reg_read(PC), base + 7)
+            self.assertEqual(uc.reg_read_batch(regs), (base + 7, 13))
+
+    def test_move_exit_inside_cached_block(self):
+        base = 0x241000000 if MODE == UC_MODE_64 else 0x30000000
+        acc = x86.UC_X86_REG_EAX
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.mem_map(base, PAGE)
+            # 先连续执行四次 add eax, 1，再把出口移到已翻译的指令之间。
+            uc.mem_write(base, bytes.fromhex("83 c0 01") * 4)
+            uc.reg_write(acc, 0)
+            uc.emu_start(base, base + 12)
+            self.assertEqual(uc.reg_read_batch((PC, acc)), (base + 12, 4))
+            uc.ctl_exits_enabled(True)
+            uc.ctl_set_exits([base + 9, base + 6])
+            uc.emu_start(base, base + 3)
+            self.assertEqual(uc.reg_read_batch((PC, acc)), (base + 6, 6))
+            uc.ctl_exits_enabled(False)
+            uc.emu_start(base, base + 3)
+            self.assertEqual(uc.reg_read_batch((PC, acc)), (base + 3, 7))
+            uc.emu_start(uc.reg_read(PC), base + 12)
+            self.assertEqual(uc.reg_read_batch((PC, acc)), (base + 12, 10))
+
+
+if __name__ == "__main__":
+    unittest.main()

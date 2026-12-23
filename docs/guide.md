@@ -4,7 +4,7 @@
 
 各构建命令从仓库根目录执行，运行命令使用本页设置的部署目录。部署中的 `app/basic.py` 和 `app/dll_init.py` 分别使用 Python 文档的[停止修改示例](python.md#示例停止修改与继续)和 [DLL 初始化示例](python.md#示例tls-与-dll-初始化)。
 
-[运行环境](#运行环境) · [构建打包](#构建-dll-与-python-wheel) · [Windows 安装](#windows-安装) · [Wine](#wine-构建与运行) · [日志与归档](#日志与跨进程写入归档) · [Docker](#docker-部署约定)
+[运行环境](#运行环境) · [构建打包](#构建-dll-与-python-wheel) · [Windows 安装](#windows-安装) · [Wine](#wine-构建与运行) · [功能回归](#windows-与-wine-功能回归) · [日志与归档](#日志与跨进程写入归档) · [Docker](#docker-部署约定)
 
 ## 运行环境
 
@@ -38,11 +38,13 @@ flowchart LR
 | Git、CMake ≥3.20、Ninja、Windows PowerShell | 获取、配置与执行构建 |
 | MSVC x64/x86 工具、MASM、Windows SDK | 两种目标位数的编译、汇编与链接 |
 | 同一套 LLVM 的 `bin/clang-cl.exe` / `bin/libclang.dll` | 签名生成器由 64 位 PowerShell 加载 x64 libclang，目标位数由构建参数选择 |
-| 带 pip 的 Windows Python | 构建和安装 wheel；运行时保留完整目录，嵌入式发行按 [Windows 安装](#嵌入式-python)配置 `._pth` |
+| 带 pip 的 Windows Python | PE32 构建使用 Python 承载 AMD64 COFF 对象。Python 也用于构建和安装 wheel，运行时配置见 [Windows 安装](#嵌入式-python) |
 
 ### Windows 构建
 
 后端自有 C 源码按 GNU C11 编译，GNU 汇编片段使用 AT&T 语法。CMake 对线程 handler 另外启用 Clang 前端的异步异常语义，使外部 CONTEXT 的实际访存故障落入其局部 SEH；完整行为归 [线程异常边界](modules/L2-runtime/handler/thread.md#失败边界)。
+
+PE32 产品构建中的 `wow64_objects` 以 AMD64 ABI 编译内存、region、上下文、异常、NT 观察及对应签名图，以两种目标分别汇编固定原型的调用点。承载脚本将 AMD64 COFF 的节、符号及重定位交给 PE32 链接器。loader 初始化时注册最终映像中的 AMD64 展开表。[承载脚本](../scripts/pack-wow64-object.py) [AMD64 对象承载](wow64-design.md#42-承载重定位和展开)
 
 以下 PowerShell 命令均从仓库根目录执行。将 `LLVMDir` 和 `VCVars` 的值替换为构建机上的实际安装路径。
 
@@ -52,7 +54,7 @@ flowchart LR
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-unicorn.ps1
 ```
 
-该脚本直接克隆源码并应用补丁。已有 `src/third_party/unicorn` 时，由调用方管理源码更新，不重复执行该命令。
+该脚本克隆 Unicorn 源码后按顺序应用补丁。已有的 `src/third_party/unicorn` 由调用方管理，仓库更新的补丁不会自动应用到该目录。若要保留本地修改，可在另一份干净的项目工作目录中按上述流程获取源码，再按下文构建。
 
 分别构建两种位数：
 
@@ -72,6 +74,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 `
 build/x64/src/third_party/unicorn/unicorn.dll
 build/x86/src/third_party/unicorn/unicorn.dll
 ```
+
+#### 独立生成 AMD64 日志图
+
+完成常规 x86 构建配置后，在已载入对应 MSVC 环境的 PowerShell 中从仓库根目录运行以下命令。无需先构建 x64 产品。
+
+```powershell
+cmake --build build/x86 --target wow64_sigdb
+```
+
+该目标通过 `scripts/gen-sigdb.ps1 -Arch x64 -Wow64NT` 从全部采集组保留查询键以 `Nt` 或 `Zw` 开头的签名。输出为 `build/x86/wow64/sigdb.c` 和 `build/x86/wow64/sigdb_exports.h`。常规 PE32 构建将该签名图交给 AMD64 HOST 格式化原生 NT 普通调用日志。[静态日志类型图](modules/L2-runtime/api.md#独立-amd64-日志图)
 
 #### 构建 Python wheel
 
@@ -100,18 +112,6 @@ unicorn-2.1.4+winuc.2-py3-none-win32.whl
 分发名和导入包名均保留 `unicorn`。`2.1.4+winuc.2` 是本项目分发版本，底层 Unicorn API 版本仍为 2.1.4。wheel 包含完整 Python 绑定、对应位数的 `unicorn/lib/unicorn.dll` 以及上游许可文件；通过绑定现有的包内查找路径加载 DLL。标签采用 [wheel 平台标签](https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/)，分发版本采用[本地版本标识](https://packaging.python.org/en/latest/specifications/version-specifiers/#local-version-identifiers)，供离线安装或内部包源使用。
 
 安装 wheel 不需要 MSVC、LLVM 或源代码，也不需要设置 `PYTHONPATH`、`LIBUNICORN_PATH`。Python 接口和执行控制方式不随安装形式变化。
-
-### WoW64 AMD64 对象与固定 ABI 边界
-
-PE32 构建额外以 AMD64 目标、`WINUC_WOW64_NATIVE=1` 编译所属模块的原 C/汇编文件。原生 x64 构建继续编译同一文件；AMD64 内部调用直接连接同 ABI 实现。`build.ps1 -UnicornSourceDir <目录>`（CMake 的 `UC_WIN_UNICORN_SOURCE_DIR`）指定由本分支补丁准备的独立 Unicorn 源树，输出目录仍由本次 CMake 构建持有。
-
-`scripts/pack-native-object.py` 将实际 AMD64 COFF 对象承载到 PE32 链接：保留节、符号辅助记录、`.pdata/.xdata`、实际重定位及编译器 `INCLUDE` 符号引用，转换完整地址、RVA 和 REL32 位移。AMD64 外部符号统一连接 PE32 的 `winuc_amd64_` 名称；由原模块持有的共享字节标号通过 `--shared` 显式连接原符号。文件私有符号保留文件作用域。编译器的复制、清零、栈探测和 SEH 依赖同样连接 AMD64 实现或原生 ntdll 入口；不得连接 PE32 CRT/IAT。
-
-`runtime/wow64/abi.inc` 只提供本次真实调用帧所需的模式转移及 AMD64 调用帧宏；每个固定入口逐原型安排参数、对齐、shadow space、返回值与 x86 非易失寄存器。固定入口命名为 `wow64_<实际操作>`；对应 AMD64 实现使用原模块函数，承载符号为 `winuc_amd64_<原函数>`。入口不接受任意目标或参数包，不采集/安装线程现场，也不另配栈。context 的显式 HOST/GUEST 保存恢复保持原职责。
-
-AMD64 `.pdata` 承载为排序子节 `.w64p$M`，保留其中对代码和 `.xdata` 的 RVA 引用；`.w64p$A/$Z` 交付实际函数表起止。编译器 `@feat.00` 保留原符号和其他位；承载对象没有 x86 SEH handler，因此转换为 i386 时设置该事实对应的兼容位。这只描述本次转换的 AMD64 对象，不改写外部 SDK 库的能力元数据。
-
-原生对象展开表在代码投入使用前由原初始化流程通过原生 `RtlAddFunctionTable` 登记，基址为承载映像基址，RVA 由链接器决定。代码、`.pdata/.xdata` 和登记的使用期覆盖实际原生消费者。各模块在自身初始化取得实际原生 ntdll 依赖，不另设 `wow64_init`。
 
 ### 工具路径与脚本编码
 
@@ -147,7 +147,7 @@ C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`
 
 与外部 CONTEXT 参数实际异常有关的编译约束只作用于对应参数访问，不关闭整个后端的优化。访存结果的处理边界见 [common](modules/L1-common/core.md#访存与参数)。选项定义见 [Clang 内建函数选项](https://clang.llvm.org/docs/ClangCommandLineReference.html#cmdoption-clang-fno-builtin)与 [SafeSEH](https://learn.microsoft.com/en-us/cpp/build/reference/safeseh-image-has-safe-exception-handlers?view=msvc-170)。
 
-后端目标源码统一归 src/backend/common/、src/backend/runtime/ 与 src/backend/loader/。runtime 多文件模块的接口和内部声明放在所属目录；完整布局见[源码目录](architecture.md#源码目录)。签名生成入口 scripts/gen-sigdb.ps1 通过 Add-Type -Path 编译 scripts/sigdb/generator.cs，SDK 输入仍为同目录的 .c/.cpp；CMake 将入口、C# 源码与输入列为生成依赖。x86 与 AMD64 独立构建，分别生成本位数 handler、签名、现场及系统门汇编；每个后端仅链接自己的 ABI。PE32 不嵌入 AMD64 代码，不生成或转换另一位数 COFF 对象。
+后端目标源码统一归 src/backend/common/、src/backend/runtime/ 与 src/backend/loader/。runtime 多文件模块的接口和内部声明放在所属目录。签名生成入口 scripts/gen-sigdb.ps1 通过 Add-Type -Path 编译 scripts/sigdb/generator.cs，SDK 输入为同目录的 .c/.cpp，CMake 将三类文件列为生成依赖。x86 与 AMD64 产品分别生成本位数 handler、全量签名、现场及系统调用入口。PE32 另承载 AMD64 HOST 所需的代码和 NT 签名图。[源码目录](architecture.md#源码目录) [Windows 构建](#windows-构建)
 
 ## Windows 安装
 
@@ -253,14 +253,12 @@ bash scripts/build-wine.sh src/third_party/wine build/wine-context
 
 | 补丁 | 当前固定源码中的职责 |
 |---|---|
+| `wine-amd64-exception-flags.patch` | [AMD64 软件异常分派](modules/L2-runtime/exception.md#wine-amd64-软件异常分派)时清除分派器的 TF、DF、AC，保留故障现场 |
+| `wine-wow64-apc-continuation.patch` | 在 [WoW64 的 APC 恢复路径](windows/wow64.md#apc系统回调与嵌套执行)中按原 x86 `CONTEXT` 摘除已返回的 APC，保留其余待返回的系统现场 |
 | `wine-registry-output.patch` | [注册表失败输出](modules/L2-runtime/handler/registry.md#输出与编码) |
 | `wine-peb-affinity.patch` | [Wine 亲和性兼容](modules/L2-runtime/handler/process.md#wine-亲和性兼容) |
 
-WoW64 模式切换、系统工作栈、原生 `NtContinue`、浮点 / XSTATE 及异常桥使用该固定版本的 Wine 原生机制。
-构建不为 WinUc 增加 CS/SS 恢复、工作续行 TLS 槽或 APC/callback 回切协议；
-后端须沿真实 ABI 交付系统接口输入。当前后端统一 AMD64 CONTEXT → CS23 的交接路径仍须在后端修正，
-不能通过修改 Wine 建立新的续行路线；边界见[现场安装与异常桥](modules/L2-runtime/exception.md#wine-现场安装与异常桥)。
-注册表输出和处理器亲和性仍按上表修补，运行目录由上述构建统一取得。
+新 WoW64 使用固定 Wine 自带的系统转换、现场处理和异常桥。WinUc 的 [context](modules/L2-runtime/context.md#线程上下文切换) 负责 HOST/GUEST 交接。
 
 ### 启动 Windows Python
 
@@ -298,6 +296,43 @@ cd "$runtime_root"
 ```
 
 这会结束该 prefix 的全部进程。需要重建 Windows 环境时，在这些进程结束后删除该 prefix 目录，再运行 `wineboot -u`。
+
+## Windows 与 Wine 功能回归
+
+[tests/test_uc_state.py](../tests/test_uc_state.py) 使用 Python 标准库 `unittest`，只执行受管指令，不随 wheel 发布。两种构建分别运行，观察以下行为。
+
+- 首次内存枚举、迭代期间的范围可见性，以及缓存块内变更 `until` 和多个出口。
+- 虚拟寄存器与离线快照、自有 GDTR 的重定位、外部表地址的保留，以及 x87 栈顶 TOP 改变后 ST 与 FP 的对应关系。
+- 恢复快照后执行 XMM15 和 x87 算术，保留 YMM15 上半部。CODE hook 中恢复 PC 后只执行目标指令，单独恢复操作数时直接使用新值。
+
+PE32 还使用虚拟段表覆盖同一 Uc 的 CS 写入、仿真远转移、跨模式算术及 CODE hook 停止继续。在相同 PC 改变模式后，用 `count=1` 观察重新译码的指令长度、实际执行结果和下一条 PC。
+
+PE32 的高地址回归使用真实的 4 GiB 以上映射，覆盖显式读写和改权、按逻辑模式枚举、AMD64 受管取指和直接原子操作、在同一 Uc 中恢复 x86 指令以及解除映射与实例回收。
+
+PE32 还在独立子进程内触发 AMD64 HOST 复制的真实访问违例，观察原 PE32 HOST 栈上的未处理异常是否沿系统流程终止该进程。见 [AMD64 HOST 地址访问](modules/L2-runtime/memory/uc_memory.md#amd64-host-地址访问)。
+
+PE32 的原生往返回归从同一 Uc 调用普通 AMD64 算术例程，沿真实返回帧在受管代码页触发 NX，并读取交回时的寄存器及栈位置。见 [AMD64 原生往返](modules/L2-runtime/context.md#已配对线程的-amd64-原生往返)。
+
+从仓库根目录运行，沿用上文已安装当前项目对应位数绑定的 Windows Python。Windows 使用[部署目录](#部署文件与-windows-启动)中的两个宿主。
+
+```powershell
+& "$runtimeRoot\python-x86\python-host.exe" tests/test_uc_state.py
+& "$runtimeRoot\python-x64\python.exe" tests/test_uc_state.py
+```
+
+Wine 沿用[启动 Windows Python](#启动-windows-python)中的环境变量和专用 prefix。
+
+```sh
+"$wine_root/bin/wine" "$runtime_root/python-x86/python-host.exe" tests/test_uc_state.py
+"$wine_root/bin/wine" "$runtime_root/python-x64/python.exe" tests/test_uc_state.py
+```
+
+完成 [Windows x64 构建配置](#windows-构建)后，在已载入 x64 MSVC 环境的 PowerShell 中从仓库根目录单独运行[双表元数据测试](modules/L2-runtime/memory/region.md#双表元数据接口)。`tests/test_wow64_region.c` 用数值地址验证跨 4 GiB 的登记与分段查询、两种枚举范围以及更新后旧快照的独立性。该目标使用 `EXCLUDE_FROM_ALL`，不进入默认构建或产品。
+
+```powershell
+cmake --build build/x64 --target test_wow64_region
+.\build\x64\test_wow64_region.exe
+```
 
 ## 日志与跨进程写入归档
 
@@ -385,7 +420,7 @@ Windows 接管下，API 调用名称、参数、结果、干预行为和后端�
 
 干净 prefix 保留默认 Wine Mono 初始化，并通过真实 msiexec 静默安装两种架构的配套 Gecko MSI，使任务直接使用镜像中已安装的 HTML 引擎。安装失败使本次镜像构建失败，沿构建进程的退出状态和输出返回。
 
-Wine 编译产物按版本固定复用。后续 WinUc 更新只替换对应 wheel 和运行文件，不重复编译 Wine；Wine 本身升级时才重新构建其运行目录。宿主只保留 Wine 指南指定的正式修补运行目录；Docker 构建时将它复制到本次临时构建上下文，构建结束删除该副本，不在部署目录长期保存第二份 Wine。正式镜像从干净 prefix 构建，不继承安装第三方应用的试验前缀。
+Wine 编译产物按固定源码和项目补丁复用。仅更新 WinUc 时替换对应 wheel 和运行文件。Wine 源码或补丁变化时，按 [Wine 构建与运行](#wine-构建与运行) 重新取得源码并构建运行目录。宿主只保留 Wine 指南指定的正式修补运行目录；Docker 构建时将它复制到本次临时构建上下文，构建结束删除该副本，不在部署目录长期保存第二份 Wine。正式镜像从干净 prefix 构建，不继承安装第三方应用的试验前缀。
 
 镜像构建阶段在一次独立的 Wine Python 进程中访问配置的常见国内网站，通过真实 Winsock 解析取得当时的 IPv4 地址，保留原始 HTTP 状态和访问错误记录。构建结果将域名到地址的映射固化为最终镜像的 WINUC_DNS_CACHE 环境配置；不保存构建进程的内存，也不把访问网站后的 Wine prefix 装入正式镜像。
 

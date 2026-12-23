@@ -1,6 +1,9 @@
 #include "api.h"
 #include "../handler/wbem/wbem.h"
 #include "../handler/dxgi.h"
+#if !defined(_WIN64)
+#include "../wow64/wow64_api.h"
+#endif
 #include <psapi.h>
 #include <wchar.h>
 
@@ -35,67 +38,8 @@ __declspec(allocate("ucapi$z")) const api_export_module_t * const api_exports_en
 __declspec(allocate("ucsys$a")) const api_export_module_t * const api_syscalls_begin = NULL;
 __declspec(allocate("ucsys$z")) const api_export_module_t * const api_syscalls_end = NULL;
 
-#if !defined(_WIN64)
-void wow64_memory_read(gaddr_t address, void *bytes, uint64_t size);
-gaddr_t wow64_ntdll_base(void);
-__declspec(allocate("ucapn$a")) const api_export_module_t * const api_native_exports_begin = NULL;
-__declspec(allocate("ucapn$z")) const api_export_module_t * const api_native_exports_end = NULL;
-__declspec(allocate("ucsyn$a")) const api_export_module_t * const api_native_syscalls_begin = NULL;
-__declspec(allocate("ucsyn$z")) const api_export_module_t * const api_native_syscalls_end = NULL;
-#endif
-#if !defined(_WIN64)
-#include "native_imports.h"
-#define DEFINE_NATIVE_IMPORT(name) gaddr_t winuc_amd64___imp_##name = 0;
-API_NATIVE_IMPORTS(DEFINE_NATIVE_IMPORT)
-#undef DEFINE_NATIVE_IMPORT
-#endif
-static void api_read(gaddr_t address, void *bytes, uint64_t size)
-{
-#if defined(_WIN64)
-    memcpy(bytes, (const void *)(uintptr_t)address, (size_t)size);
-#else
-    wow64_memory_read(address, bytes, size);
-#endif
-}
-static size_t api_string_length(gaddr_t address)
-{
-    size_t size = 0;
-    char value = 0;
-    do { api_read(address + size++, &value, 1); } while (value);
-    return size;
-}
-#if !defined(_WIN64)
-static gaddr_t native_import_target(gaddr_t base, const IMAGE_EXPORT_DIRECTORY *table,
-    const DWORD *functions, const DWORD *names, const WORD *ordinals, const char *requested)
-{
-    for (DWORD i = 0; i < table->NumberOfNames; ++i) {
-        size_t at = 0;
-        for (;;) {
-            char value = 0;
-            api_read(base + names[i] + at, &value, 1);
-            if (value != requested[at]) break;
-            if (value == 0) return base + functions[ordinals[i]];
-            ++at;
-        }
-    }
-    common_failure_fatal("runtime_failure operation=api_init(native_import) export=%s", requested);
-}
-#endif
-
-static const api_export_module_t *const * registrations(bool amd64, bool syscall, bool end)
-{
-#if !defined(_WIN64)
-    if (amd64) return syscall ? (end ? &api_native_syscalls_end : &api_native_syscalls_begin)
-        : (end ? &api_native_exports_end : &api_native_exports_begin);
-#endif
-    return syscall ? (end ? &api_syscalls_end : &api_syscalls_begin)
-        : (end ? &api_exports_end : &api_exports_begin);
-}
-
 typedef struct api_module {
     gaddr_t base;
-    bool amd64;
-    IMAGE_DATA_DIRECTORY directory;
     uint64_t size;
     wchar_t * name;
     api_export_t * exports;
@@ -112,8 +56,8 @@ static api_module_t ** api_modules = NULL;
 static uint64_t api_module_count = 0, api_module_capacity = 0;
 static api_method_location_t * api_method_locations = NULL;
 static uint64_t api_method_location_count = 0;
-static api_export_t * syscall_exports[2] = {NULL, NULL};
-static uint64_t syscall_export_count[2] = {0, 0};
+static api_export_t * syscall_exports = NULL;
+static uint64_t syscall_export_count = 0;
 static SRWLOCK api_lock = SRWLOCK_INIT;
 
 static uint64_t module_position(gaddr_t base)
@@ -150,14 +94,14 @@ static api_export_t * export_find(api_module_t * module, gaddr_t target)
     return selected;
 }
 
-static const api_signature_t * sigdb_find_abi(const char * name, bool amd64)
+const api_signature_t * sigdb_find(const char * name)
 {
 #if defined(_WIN64)
     const api_signature_t * const * table = sigdb_x64_table;
     size_t count = sigdb_x64_count;
 #else
-    const api_signature_t * const * table = amd64 ? sigdb_x64_table : sigdb_x86_table;
-    size_t count = amd64 ? sigdb_x64_count : sigdb_x86_count;
+    const api_signature_t * const * table = sigdb_x86_table;
+    size_t count = sigdb_x86_count;
 #endif
     size_t first = 0, last = count;
     while (first < last) {
@@ -168,11 +112,6 @@ static const api_signature_t * sigdb_find_abi(const char * name, bool amd64)
         else return table[middle];
     }
     return NULL;
-}
-
-const api_signature_t * sigdb_find(const char *name)
-{
-    return sigdb_find_abi(name, sizeof(void *) == 8);
 }
 
 static wchar_t module_lower(wchar_t value)
@@ -220,8 +159,8 @@ static void module_aliases(api_module_t * module)
 static void module_bind(api_module_t * module)
 {
     UNICODE_STRING name = {(USHORT)(wcslen(module->name) * 2), 0, module->name};
-    for (const api_export_module_t * const * registered = registrations(module->amd64, false, false) + 1;
-         registered < registrations(module->amd64, false, true); ++registered) {
+    for (const api_export_module_t * const * registered = &api_exports_begin + 1;
+         registered < &api_exports_end; ++registered) {
         const api_export_module_t * definition = *registered;
         if (!module_name_equal(definition->name, &name)) continue;
         for (uint64_t i = 0; i < definition->count; ++i) {
@@ -294,9 +233,6 @@ static void module_forwarders(void)
     changed = false;
     for (uint64_t m = 0; m < api_module_count; ++m) {
         api_module_t * module = api_modules[m];
-#if !defined(_WIN64)
-        if (module->amd64) continue;
-#endif
         UNICODE_STRING owner_name = {(USHORT)(wcslen(module->name) * 2), 0, module->name};
         const IMAGE_NT_HEADERS * headers = module_headers(module->base);
         IMAGE_DATA_DIRECTORY directory = headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
@@ -331,7 +267,7 @@ static void module_forwarders(void)
                 }
             }
             if (actual) {
-                gaddr_t previous_target = forward->target, previous_hook = forward->hook;
+                uintptr_t previous_target = forward->target, previous_hook = forward->hook;
                 const api_signature_t * previous_signature = forward->signature;
                 forward->target = actual->target;
                 if (actual->hook) {
@@ -366,15 +302,15 @@ static void module_forwarders(void)
     } while (changed);
 }
 
-static void syscall_register_exports(const api_export_t * exports, uint64_t count, bool amd64)
+static void syscall_register_exports(const api_export_t * exports, uint64_t count)
 {
     uint64_t definitions = 0;
-    for (const api_export_module_t * const * p = registrations(amd64, true, false) + 1; p < registrations(amd64, true, true); ++p)
+    for (const api_export_module_t * const * p = &api_syscalls_begin + 1; p < &api_syscalls_end; ++p)
         definitions += (*p)->count;
     if (!definitions) return;
     api_export_t * selected = common_alloc(definitions * sizeof(*selected));
     uint64_t used = 0, range = 0;
-    for (const api_export_module_t * const * p = registrations(amd64, true, false) + 1; p < registrations(amd64, true, true); ++p) {
+    for (const api_export_module_t * const * p = &api_syscalls_begin + 1; p < &api_syscalls_end; ++p) {
         const api_export_module_t * registration = *p;
         for (uint64_t i = 0; i < registration->count; ++i) {
             api_export_define_t * definition = &registration->exports[i];
@@ -382,7 +318,7 @@ static void syscall_register_exports(const api_export_t * exports, uint64_t coun
             for (uint64_t j = 0; j < count; ++j) {
                 const api_export_t * function = &exports[j];
                 if (!function->name || strcmp(function->name, definition->name) || !function->target) continue;
-                uint32_t number = syscall_number(function->target, amd64);
+                uint32_t number = syscall_number(function->target);
                 selected[used++] = (api_export_t){definition->name, 0, 0, number, definition->hook, definition->signature};
                 if ((uint64_t)number + 1 > range) range = (uint64_t)number + 1;
                 break;
@@ -395,9 +331,9 @@ static void syscall_register_exports(const api_export_t * exports, uint64_t coun
         if (!entry->name || (!entry->hook && selected[i].hook)) *entry = selected[i];
     }
     AcquireSRWLockExclusive(&api_lock);
-    syscall_exports[amd64] = entries;
-    syscall_export_count[amd64] = range;
-    for (const api_export_module_t * const * p = registrations(amd64, true, false) + 1; p < registrations(amd64, true, true); ++p) {
+    syscall_exports = entries;
+    syscall_export_count = range;
+    for (const api_export_module_t * const * p = &api_syscalls_begin + 1; p < &api_syscalls_end; ++p) {
         for (uint64_t i = 0; i < (*p)->count; ++i) {
             api_export_define_t * definition = &(*p)->exports[i];
             for (uint64_t j = 0; j < used; ++j) {
@@ -412,79 +348,47 @@ static void syscall_register_exports(const api_export_t * exports, uint64_t coun
 
 void api_register_module(gaddr_t base, uint64_t size, const UNICODE_STRING * name)
 {
-    IMAGE_DOS_HEADER dos = {0};
-    api_read(base, &dos, sizeof(dos));
-    WORD magic = 0;
-    api_read(base + dos.e_lfanew + 24, &magic, sizeof(magic));
-    bool amd64 = magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC;
-    IMAGE_DATA_DIRECTORY directory = {0};
-    api_read(base + dos.e_lfanew + 24 + (amd64 ? 112 : 96), &directory, sizeof(directory));
+    const IMAGE_NT_HEADERS * headers = module_headers(base);
     api_module_t * module = common_alloc(sizeof(*module));
     module->base = base;
-    module->amd64 = amd64;
-    module->directory = directory;
     module->size = size;
     module->name = common_alloc((uint64_t)name->Length + 2);
     memcpy(module->name, name->Buffer, name->Length);
+    IMAGE_DATA_DIRECTORY directory = headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
     if (directory.VirtualAddress) {
-        IMAGE_EXPORT_DIRECTORY content = {0};
-        api_read(base + directory.VirtualAddress, &content, sizeof(content));
-        const IMAGE_EXPORT_DIRECTORY *table = &content;
-        DWORD *functions = common_alloc((uint64_t)table->NumberOfFunctions * 4);
-        DWORD *names = common_alloc((uint64_t)table->NumberOfNames * 4);
-        WORD *ordinals = common_alloc((uint64_t)table->NumberOfNames * 2);
-        api_read(base + table->AddressOfFunctions, functions, (uint64_t)table->NumberOfFunctions * 4);
-        api_read(base + table->AddressOfNames, names, (uint64_t)table->NumberOfNames * 4);
-        api_read(base + table->AddressOfNameOrdinals, ordinals, (uint64_t)table->NumberOfNames * 2);
-#if !defined(_WIN64)
-        if (amd64) {
-#define BIND_NATIVE_IMPORT(name) winuc_amd64___imp_##name = native_import_target(base, table, functions, names, ordinals, #name);
-            API_NATIVE_IMPORTS(BIND_NATIVE_IMPORT)
-#undef BIND_NATIVE_IMPORT
-        }
-#endif
-        bool native_only = false;
-#if !defined(_WIN64)
-        native_only = amd64;
-#endif
-        BYTE *included = common_alloc(table->NumberOfNames);
-        for (DWORD n = 0; n < table->NumberOfNames; ++n) {
-            char prefix[2] = {0};
-            api_read(base + names[n], prefix, 2);
-            included[n] = !native_only || (prefix[0] == 'N' && prefix[1] == 't');
-        }
+        const BYTE * image = (const BYTE *)(uintptr_t)base;
+        const IMAGE_EXPORT_DIRECTORY * table = (const IMAGE_EXPORT_DIRECTORY *)(image + directory.VirtualAddress);
+        const DWORD * functions = (const DWORD *)(image + table->AddressOfFunctions);
+        const DWORD * names = (const DWORD *)(image + table->AddressOfNames);
+        const WORD * ordinals = (const WORD *)(image + table->AddressOfNameOrdinals);
         uint64_t total = 0, name_bytes = 0;
         for (DWORD f = 0; f < table->NumberOfFunctions; ++f) {
             uint64_t aliases = 0;
-            for (DWORD n = 0; n < table->NumberOfNames; ++n) if (included[n] && ordinals[n] == f) ++aliases;
-            total += aliases ? aliases : !native_only;
+            for (DWORD n = 0; n < table->NumberOfNames; ++n) if (ordinals[n] == f) ++aliases;
+            total += aliases ? aliases : 1;
         }
-        for (DWORD n = 0; n < table->NumberOfNames; ++n) if (included[n]) name_bytes += api_string_length(base + names[n]);
+        for (DWORD n = 0; n < table->NumberOfNames; ++n) name_bytes += strlen((const char *)image + names[n]) + 1;
         module->export_count = total;
         module->exports = total ? common_alloc(total * sizeof(*module->exports)) : NULL;
         module->names = name_bytes ? common_alloc(name_bytes) : NULL;
         char * destination = module->names;
         uint64_t index = 0;
         for (DWORD f = 0; f < table->NumberOfFunctions; ++f) {
-            gaddr_t target = functions[f] ? base + functions[f] : 0;
+            uintptr_t target = functions[f] ? (uintptr_t)(base + functions[f]) : 0;
             if (functions[f] >= directory.VirtualAddress && functions[f] - directory.VirtualAddress < directory.Size)
                 target = 0;
             uint64_t first = index;
             for (DWORD n = 0; n < table->NumberOfNames; ++n) {
-                if (!included[n] || ordinals[n] != f) continue;
-                size_t length = api_string_length(base + names[n]);
-                api_read(base + names[n], destination, length);
-                const char *source = destination;
-                module->exports[index++] = (api_export_t){destination, table->Base + f, functions[f], target, 0, sigdb_find_abi(source, amd64)};
+                if (ordinals[n] != f) continue;
+                const char * source = (const char *)image + names[n];
+                size_t length = strlen(source) + 1;
+                memcpy(destination, source, length);
+                module->exports[index++] = (api_export_t){destination, table->Base + f, functions[f], target, 0, sigdb_find(source)};
                 destination += length;
             }
-            if (index == first && !native_only)
+            if (index == first)
                 module->exports[index++] = (api_export_t){NULL, table->Base + f, functions[f], target, 0, NULL};
         }
-        common_free(included);
-        common_free(ordinals);
-        common_free(names);
-        common_free(functions);
     }
     /* Module notifications are serialized by Windows; capacity is obtained outside the leaf lock. */
     api_module_t ** expanded = NULL;
@@ -511,7 +415,7 @@ void api_register_module(gaddr_t base, uint64_t size, const UNICODE_STRING * nam
     ReleaseSRWLockExclusive(&api_lock);
     if (old) common_free(old);
     module_forwarders();
-    if (module_name_equal(L"ntdll.dll", name)) syscall_register_exports(module->exports, module->export_count, module->amd64);
+    if (module_name_equal(L"ntdll.dll", name)) syscall_register_exports(module->exports, module->export_count);
 }
 
 static void module_unload(gaddr_t base)
@@ -525,7 +429,7 @@ static void module_unload(gaddr_t base)
     api_export_t * removed_syscalls = NULL;
     UNICODE_STRING removed_name = {(USHORT)(wcslen(module->name) * 2), 0, module->name};
     bool ntdll = module_name_equal(L"ntdll.dll", &removed_name);
-    for (const api_export_module_t * const * p = registrations(module->amd64, false, false) + 1; p < registrations(module->amd64, false, true); ++p) {
+    for (const api_export_module_t * const * p = &api_exports_begin + 1; p < &api_exports_end; ++p) {
         for (uint64_t i = 0; i < (*p)->count; ++i) {
             api_export_define_t * definition = &(*p)->exports[i];
             if (!definition->function) continue;
@@ -550,9 +454,9 @@ static void module_unload(gaddr_t base)
         if (function->target >= base && function->target - base < module->size) function->target = 0;
     }
     if (ntdll) {
-        removed_syscalls = syscall_exports[module->amd64];
-        syscall_exports[module->amd64] = NULL; syscall_export_count[module->amd64] = 0;
-        for (const api_export_module_t * const * p = registrations(module->amd64, true, false) + 1; p < registrations(module->amd64, true, true); ++p)
+        removed_syscalls = syscall_exports;
+        syscall_exports = NULL; syscall_export_count = 0;
+        for (const api_export_module_t * const * p = &api_syscalls_begin + 1; p < &api_syscalls_end; ++p)
             for (uint64_t i = 0; i < (*p)->count; ++i) (*p)->exports[i].function = NULL;
     }
     ReleaseSRWLockExclusive(&api_lock);
@@ -595,18 +499,12 @@ void api_init(void)
         }
         module_initial((uintptr_t)entry->DllBase, &name);
     }
-#if !defined(_WIN64)
-    gaddr_t native_base = wow64_ntdll_base();
-    IMAGE_DOS_HEADER native_dos = {0};
-    api_read(native_base, &native_dos, sizeof(native_dos));
-    DWORD native_size = 0;
-    api_read(native_base + native_dos.e_lfanew + 24 + 56, &native_size, sizeof(native_size));
-    UNICODE_STRING native_name = {18, 20, L"ntdll.dll"};
-    api_register_module(native_base, native_size, &native_name);
-#endif
     api_method_locations = common_alloc((WBEM_METHOD_COUNT + DXGI_METHOD_COUNT) * sizeof(*api_method_locations));
     wbem_init();
     dxgi_init();
+#if !defined(_WIN64)
+    wow64_api_initialize();
+#endif
 }
 
 const api_export_t * api_match(gaddr_t target)
@@ -625,11 +523,11 @@ const api_export_t * api_match(gaddr_t target)
     return found;
 }
 
-const api_export_t * api_match_syscall(uint32_t number, bool amd64)
+const api_export_t * api_match_syscall(uint32_t number)
 {
     AcquireSRWLockShared(&api_lock);
-    const api_export_t * found = number < syscall_export_count[amd64] && syscall_exports[amd64][number].name
-        ? &syscall_exports[amd64][number] : NULL;
+    const api_export_t * found = number < syscall_export_count && syscall_exports[number].name
+        ? &syscall_exports[number] : NULL;
     ReleaseSRWLockShared(&api_lock);
     return found;
 }

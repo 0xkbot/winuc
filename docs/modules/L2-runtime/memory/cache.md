@@ -160,6 +160,13 @@ Windows 提交、R/W、guard 与 region 逻辑 X 由 runtime_memory_query 按连
 
 接管实例的下一条指令起于另一页时结束本块；跨页的单条指令仍属本块，其两页保留实际取指语义。HOST 不为代码比较提前触碰页面，不消费 guest 的一次性 guard；guard、栈增长和不可访问故障继续走正常 GUEST 访问及 Windows 异常路径。
 
+每次进入仿真前，新的 `until` 或多出口地址可能位于上次的翻译块内部。仅检查块首会错过这个停止点。接管实例在 HOST 中复用 Unicorn 对出口前一字节的局部失效，撤销覆盖该边界的旧块和直链。重新翻译时，上一条指令结束在出口处便结束本块，下一块入口沿已有停止语义返回，不在块中嵌入本次出口的 HLT。变更只影响当前 Uc 的翻译，不发布内存写事件。普通 Unicorn 仍在执行后清除带有出口指令的块。
+
+```c
+/* qemu/softmmu/cpus.c 私有。遍历本次单一或多个出口，仅使本 Uc 的对应翻译块失效。 */
+static void invalidate_exit_blocks(uc_engine *uc);
+```
+
 | 执行位置 / 动作 | 顺序与禁止事项 |
 |---|---|
 | 下一块查找或翻译前 | 先消费 until、已用尽的 count；本块指令上限受剩余 count 限制 |
@@ -174,7 +181,7 @@ Windows 提交、R/W、guard 与 region 逻辑 X 由 runtime_memory_query 按连
 
 **当前指令退出边界**：在 callback 调用栈中，通过 UC 既有的 TB 定位信息与 `tb_flush_count` 判断当前 TB 是否仍然有效；整体 flush 后不再从已撤销的索引查询当前 TB，直接退出旧执行并重取指。内部重试不重复消耗尚未完成指令的 count，BLOCK 前尚未计数与 CODE／提交前 MEM 已计数的时点分别处理；已完成结果写回的指令和已提交的原子操作不回退。
 
-显式 PC 写入的 `skip_sync_pc_on_exit` 仅覆盖这一次退出，内部继续前结束其有效期，后续故障恢复实际现场。复用既有计数器、退出标记和 timer，不新增全局计数、控制模型或 hook 收尾协议。TB 缓冲区耗尽时仍通过原 UC 执行请求的既有退出分支返回 runtime 内部循环，再继续执行，不把它当作公开调用完成。
+指令前 hook 写入 PC、装载代码段或恢复改变取指位置与译码条件的 CPU 快照时，复用 `quit_request` 退出当前块。快照恢复依据 Unicorn 的线性 PC、CS 基址和翻译标志确定是否需要重新取指。该请求与块失效同时发生时，未执行的指令只退回一次计数。后续从已安装的 PC 和段缓存继续，`skip_sync_pc_on_exit` 仅覆盖这一次退出，内部继续前结束其有效期。复用既有计数器、退出标记和 timer，不新增全局计数、控制模型或 hook 收尾协议。TB 缓冲区耗尽时仍通过原 UC 执行请求的既有退出分支返回 runtime 内部循环，再继续执行，不把它当作公开调用完成。
 
 ```c
 /* hook 调用点读取 uc_struct.tb_flush_count，判断当前 TB 是否经过整体 flush。 */
@@ -185,9 +192,3 @@ void uc_win_hook_return(uc_engine * uc, uintptr_t jit_return,
 ```
 
 执行准备保留真实访存与停机语义：Unicorn 集成补丁保证写 hook 请求停止后不继续 store、实际访问失败立即退出；执行入口与访存使用同一份后端接口。
-
-## 跨 ABI 的存储与所有者
-
-跨 ABI 的 region 表及快照、缓存事件、脚本 reservation 和映像 mapping 按整类使用 `common_shared_alloc/free`；其容量、链字段和发布布局仍为 PE32 原布局。分配方式不改变本主题原取得方、持有者、读者借用和锁外回收时序。AMD64 实现沿原业务源文件编译，直接调用同 ABI 的原生 ntdll 入口；PE32 调用点的固定 ABI 适配不取得这些资源的所有权。
-
-原生发布者按 PE32 交付的事件容量及字段偏移访问同一 events_head/tail、登记链、节点 next/pending 和 readers；链指针固定 4 字节，计数保持原 8 字节字段。所有读写仍由原 cache 叶锁保护，叶锁使用 common 的固定32位原子算法。发布者请求已登记 Uc 退出时，根据 Unicorn 所有者发布的实际字段偏移执行原 `cpu_exit` 三处写入：exit_request、tcg_exit_req、icount_decr_ptr 的高16位；不在 AMD64 直接调用 PE32 函数指针。TB/TLB 的消费和事件引用扣减仍沿原 sync 完成点。

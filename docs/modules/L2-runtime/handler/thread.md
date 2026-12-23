@@ -205,7 +205,7 @@ sequenceDiagram
 
 以下 Get/Set 自定义任务都以原调用成功为前提。Get 在调用栈上使用临时 CONTEXT，从目标虚拟 CPU 导出 GPR、PC、EFlags、x87/SSE、AVX 和虚拟调试寄存器，再按 guest 请求的寄存器组写出。Set 从同一虚拟 CPU 取得未请求的组，把本次 guest 请求的组复制到临时 CONTEXT，并在本次 handler 返回前直接写回目标 Uc。局部寄存器组选择只用于本次复制，不存入线程或实例；后端不在后台发布现场，也不等到未来执行边界再合并。
 
-x86 的浮点权威格式为 FXSAVE：Get 的 FLOATING_POINT 请求转换为 FNSAVE，Set 仅选择 FLOATING_POINT 时将 x87 合入现有 FXSAVE，同时选择 EXTENDED_REGISTERS 时以后者为准。x64 顶层 MxCsr 随 FP 寄存器组一并处理。AVX 组件定位和复制使用系统 CONTEXT/XSTATE 布局，规则归 [context](../context.md#系统布局与复制)。Get/Set 的自定义任务读写目标 Uc 的虚拟 Dr0/1/2/3/6/7，不另做硬件安装、不触发仿真硬件断点；原 Set 的实际系统行为保留，暂停交接中的调试组保存、安装与恢复按上图执行。
+x86 Set 依照[系统现场合入规则](../context.md#现场导出导入与-host-续行捕获)更新所选通用寄存器的低 32 位，保留目标 Uc 中对应的高 32 位。x86 的浮点权威格式为 FXSAVE：Get 的 FLOATING_POINT 请求转换为 FNSAVE，Set 仅选择 FLOATING_POINT 时将 x87 合入现有 FXSAVE，同时选择 EXTENDED_REGISTERS 时以后者为准。x64 顶层 MxCsr 随 FP 寄存器组一并处理。AVX 组件定位和复制使用系统 CONTEXT/XSTATE 布局，规则归 [context](../context.md#系统布局与复制)。Get/Set 的自定义任务读写目标 Uc 的虚拟 Dr0/1/2/3/6/7，不另做硬件安装、不触发仿真硬件断点；原 Set 的实际系统行为保留，暂停交接中的调试组保存、安装与恢复按上图执行。
 
 ### 线程的原生 x64 后端入口
 
@@ -223,7 +223,7 @@ VCH 专项适配暂不纳入当前设计和审计范围，实际样本触发后�
 
 ## 状态、所有权与期限
 
-Suspend 保存的 HOST 系统现场由目标 `context_thread_env_t.host_context` 唯一持有，与普通切换共用，Resume 读取并安装，包含硬件调试组；非 CPU 环境复用目标既有 context 字段，handler 不维护挂起计数或额外阶段，见[线程职责](#线程职责)。现场内容从成功捕获到对应恢复安装期间有效，存储跨 Uc 关闭保留，解除配对释放。该槽在普通切出时保存真实 HOST 续行，在暂停后保存被中断 HOST 指令的现场；两种用途按实际恢复所需组写入，均不建立 GUEST CPU 镜像。Get/Set 直接在目标唯一 Uc 与本帧 CONTEXT 之间转换，包括虚拟调试寄存器；不建立 CPU/debug 中转包、参数包、found 输出槽或 read/write owner 入口。`runtime_thread_find` 返回目标记录的借用指针，handler 读取其中的唯一 Uc；本次消费者不经宿主宽度收窄，不重复定位同一目标。Get/Set 的临时 CONTEXT 由本次调用帧持有，不保存线程期 GUEST CPU 镜像。
+Suspend 保存的 HOST 系统现场由目标 `context_thread_env_t.host_context` 唯一持有，与普通切换共用，Resume 读取并安装，包含硬件调试组；非 CPU 环境复用目标既有 context 字段，handler 不维护挂起计数或额外阶段，见[线程职责](#线程职责)。现场内容从成功捕获到对应恢复安装期间有效，存储跨 Uc 关闭保留，解除配对释放。该槽在普通切出时保存真实 HOST 续行，在暂停后保存被中断 HOST 指令的现场；两种用途按实际恢复所需组写入，均不建立 GUEST CPU 镜像。Get/Set 的临时 CPU 值使用已有 `runtime_cpu_state_t`，虚拟调试寄存器直接在目标 Uc 与本帧 CONTEXT 之间转换；不建立 CPU/debug 中转包、参数包、found 输出槽或 read/write owner 入口。`runtime_thread_find` 返回目标记录的借用指针，handler 读取其中的唯一 Uc；本次消费者不经宿主宽度收窄，不重复定位同一目标。Get/Set 的临时 CPU 和 CONTEXT 由本次调用帧持有，不保存线程期 GUEST CPU 镜像。
 
 ### 线程接口
 

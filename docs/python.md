@@ -28,12 +28,12 @@ class Uc:
 | 参数 | 含义 |
 |---|---|
 | `arch` | Windows 接管使用 `UC_ARCH_X86`，同时覆盖 x86 和 x64 |
-| `mode` | 接管的执行位数与承载 Windows Python、后端及样本匹配：x86 用 `UC_MODE_32`，x64 用 `UC_MODE_64`；同一 Uc 保持该执行位数 |
+| `mode` | 创建模式与 Windows Python、后端及样本匹配，x86 用 `UC_MODE_32`，x64 用 `UC_MODE_64` |
 | `cpu` | 可选的 Unicorn CPU 型号；省略时使用默认型号，也可在首次 CPU 操作前用 `ctl_set_cpu_model` 设置 |
 | `path` | 字符串或 PathLike，可指向 EXE、DLL 或非 PE 原始二进制；相对路径由 Windows 按构造时的当前目录解析为完整路径，PE 的模块路径查询返回该原文件完整路径。省略时只准备实例和栈，由脚本分配并写入代码 |
 | `base` | `0` 由 Windows 选址；非零为 PE/raw 首选地址请求，实际地址读取 `uc.win_info.image_base`。PE 首选副本装载失败可按原文件装载；raw 首选地址不能取得时交 Windows 选址，实际分配失败才报错 |
 
-mode 指定创建配置：32 位 Python 和 PE32 样本从 UC_MODE_32 创建，64 位配套从 UC_MODE_64 创建。WoW64 中同一 Uc 可沿当前 CS 描述符实时进入 AMD64，再返回 x86；寄存器、context、停止及继续始终操作同一逻辑 CPU。
+PE32 的 `Uc` 从 x86 开始。默认 GDT 提供真实的 x86 和 AMD64 用户代码段，同一 Uc 可在两种模式下仿真。通过 GDTR 指定外部表时，调用方须在使用期间保留其内存。写入 CS 或仿真远转移按目标描述符改变译码，停止、继续和快照恢复均保留当前模式。AMD64 指令与数据可使用 4 GiB 以上的受管内存。已配对的 PE32 线程在普通原生调用期间可从 x86 或 AMD64 的受管 NX 交回同一 Uc，普通 AMD64 NT 调用在实际返回时写入线程日志。仿真故障按故障模式投递 Windows，PE32 的未处理通知沿 x86 回调。见[逻辑执行模式](modules/L2-runtime/execute.md#同一-uc-的逻辑执行模式)、[异常处理范围](modules/L2-runtime/exception.md#异常处理范围)和[仿真示例](../tests/test_uc_state.py)。
 
 构造只装载文件、准备环境，不调用目标映像的入口、初始 TLS callback 或 DllMain；普通依赖 DLL 的装载初始化由 Windows 处理，见[装载职责](modules/L3-loader/image.md#执行职责边界)。文件以 MZ 开头时交 PE 装载路径，其余按原始字节装载；PE 装载失败不会退回 raw。初始化输出见下节 win_info。
 
@@ -148,7 +148,8 @@ uc.emu_start(uc.reg_read(UC_X86_REG_RIP), until_va)
 | `uc.mem_write(address, data)` | 将 `bytes` 写入真实内存；已有数据缓冲区无需重复映射 |
 | `uc.mem_protect(address, size, perms=UC_PROT_ALL)` | 修改页面权限；地址和长度按页对齐，执行权限按后端样本视图处理 |
 | `uc.mem_unmap(address, size)` | 按页撤销提交；保留地址范围直到所属实例关闭，同一实例可重新提交 |
-| `uc.mem_regions()` | 返回 `(begin, end, perms)` 的迭代器，`end` 包含在范围内；只枚举后端登记的样本范围 |
+| `uc.mem_regions()` | 按地址升序迭代当前 GUEST 逻辑模式可见的已登记样本范围。每项为 `(begin, end, perms)`，含末地址 `end` |
+| `uc.query(UC_QUERY_MODE)` / `uc.ctl_get_mode()` | 当前 Windows/Wine 接管实例均返回创建时的模式整数 `UC_MODE_32` 或 `UC_MODE_64` |
 | `uc.reg_read(reg_id, aux=None)` | 返回寄存器值；通用寄存器为整数，特殊寄存器采用绑定规定的值格式 |
 | `uc.reg_write(reg_id, value)` | 写入寄存器值 |
 | `uc.reg_read_batch(reg_data)` | 批量读取，返回值元组；普通项是寄存器 ID，需要辅助参数时使用 `(reg_id, aux)` |
@@ -162,9 +163,51 @@ uc.emu_start(uc.reg_read(UC_X86_REG_RIP), until_va)
 
 这两个入口按同名 Python 方法接管，Windows 与 Wine 使用相同的 Windows 分配语义；不是修改 `uc_mem_map_ptr` / `uc_mmio_map` 的公开 C 原型。`ptr` 和 MMIO 回调及其用户数据参数保留调用形状，在该后端分配路径中不使用：不借用或复制 ptr 指向的缓冲，不建立外部缓冲别名，也不登记或调用 MMIO 回调。返回范围由本 Uc 持有，按脚本 reservation 的既有规则解除映射及关闭回收；内存访问直接作用于返回的真实 Windows 地址。
 
-脚本 `mem_read` / `mem_write` 可访问受 guest 页保护限制的内容，后端在必要时临时取得权限并归还；样本指令访问仍受实际页面保护约束。CPU context 不包含真实内存、Windows 对象或原生调用栈，不能用于回滚整个任务。内存适配细节见[接管内存接口](modules/L2-runtime/memory/uc_memory.md#接管内存接口)。
+第一次迭代 `uc.mem_regions()` 时，绑定调用 C 接口取得[本次枚举快照](modules/L2-runtime/memory/uc_memory.md#公开内存枚举)。CPU 尚未初始化时按创建模式选择范围，枚举本身不初始化 CPU。CPU 已初始化时，每个新迭代器在首次取值时按当前 GUEST 逻辑模式选择范围。
 
-Windows 接管实例的寄存器及 context 接口访问同一 CPU 的完整 16 项整数和向量寄存器，保留同名的32/16/8位别名与 batch 读写。当前 CS 描述符和架构状态决定 x86 或 AMD64 译码；ctl_get_mode 仍报告创建模式，RIP 保留完整 PC。保存的 context 包含完整 CPU、模式相关状态及自有段表副本，寿命不依赖源 Uc；样本自设 GDTR/LDT 的外部内存仍由脚本或样本持有。run 按当前逻辑模式准备参数，不按入口地址推测 ABI 或自动改变 CS。
+同一迭代器始终使用这份快照。每段含首尾地址，字节数为 `end - begin + 1`。若取出第一项后解除另一段映射，旧迭代器仍会列出快照中尚未读到的那一段。要查看最新映射和权限，请重新枚举。迭代结束或关闭时由绑定释放数组。
+
+x86 只列出低于 4 GiB 的登记，最大末地址为 `0xFFFF_FFFF`。AMD64 列出全部登记，包括从 `0x1_0000_0000` 起的范围。PE32 的同一 Uc 每次枚举按当时的逻辑模式选择范围，回到 x86 后高地址登记仍保留。显式 `mem_map`、`mem_read`、`mem_write`、`mem_protect` 和 `mem_unmap` 使用完整地址。
+
+显式传入地址的读写、改权和解除映射始终按请求地址和长度处理，枚举范围不限制这些操作，也不扩大当前构建的寻址能力。脚本 `mem_read` / `mem_write` 可访问受 guest 页保护限制的内容，后端在必要时临时取得权限并归还；样本指令访问仍受实际页面保护约束。CPU context 不包含真实内存、Windows 对象或原生调用栈，不能用于回滚整个任务。内存适配细节见[接管内存接口](modules/L2-runtime/memory/uc_memory.md#接管内存接口)。
+
+### 查询模式与离线读取寄存器
+
+Windows/Wine 接管的 x86 架构实例及其 `UcContext` 均支持 `reg_read`、`reg_write` 和对应的批量方法。即使以 `UC_MODE_32` 创建，也能检查和修改完整虚拟寄存器。寄存器宽度不改变执行位数，`query(UC_QUERY_MODE)` 和 `ctl_get_mode()` 仍返回创建模式。未接管的普通 Unicorn 保留原有行为。
+
+| 寄存器 | Python 值 |
+|---|---|
+| 64 位通用寄存器、RIP、RFLAGS 及其别名 | 整数。写入宽度取决于所选寄存器 ID |
+| XMM0–15、YMM0–15 | 分别为 128 位、256 位整数 |
+| FP0–7 | x87 物理槽的二元组 `(mantissa, exponent)`，依次为低 64 位和高 16 位 |
+| ST0–7 | 相对 x87 栈顶的寄存器，以整数低 80 位读写 |
+| FS_BASE、GS_BASE | 虚拟段基址整数。FS_BASE 随创建模式取 32 或 64 位，GS_BASE 均为 64 位 |
+
+在 `UC_MODE_32` 下写 EAX 或 EIP 会清零 RAX 或 RIP 的高 32 位，写 IP 会将 16 位值零扩展到 RIP。写 AX、AH 或 AL 只改变 RAX 中的相应位。完整宽度及别名规则见[公开虚拟寄存器与快照](modules/L2-runtime/execute.md#公开虚拟寄存器与快照)。
+
+下面按创建模式选择读取宽度。混合位数仿真中需要保留完整指针时，直接读取 RIP 和 RSP。
+
+```python
+from unicorn import UC_MODE_64, UC_QUERY_MODE
+from unicorn.x86_const import UC_X86_REG_EIP, UC_X86_REG_ESP
+from unicorn.x86_const import UC_X86_REG_RIP, UC_X86_REG_RSP
+
+mode = uc.query(UC_QUERY_MODE)
+if mode == UC_MODE_64:
+    regs = (UC_X86_REG_RIP, UC_X86_REG_RSP)
+else:
+    regs = (UC_X86_REG_EIP, UC_X86_REG_ESP)
+ctx = uc.context_save()
+pc, sp = ctx.reg_read_batch(regs)
+```
+
+`ctx.reg_read_batch(regs)` 按输入顺序返回元组。上例在 x86 下读取 32 位 EIP 和 ESP，在 AMD64 下读取 64 位 RIP 和 RSP。两种模式下都可直接用 `ctx.reg_read(UC_X86_REG_RIP)` 查看完整的 64 位虚拟寄存器。
+
+在 CODE hook 中，若恢复快照改变了 PC 或代码段的译码模式，返回后从恢复的位置重新取指。相同地址的 hook 可能再次触发，只有实际执行的指令占用 `count`。仅恢复普通寄存器时，原指令继续使用恢复后的值。
+
+实例继续执行不会更新快照。写入 `ctx` 只修改副本，`uc.context_restore(ctx)` 将快照恢复到实例，`uc.context_update(ctx)` 则用实例当前状态覆盖快照。快照包含完整虚拟寄存器与自有段表副本，源 Uc 关闭后仍可离线读写。自有 GDTR 随副本位置重定位，样本自设 GDTR/LDT 指向的外部内存仍由脚本或样本持有。
+
+`bytes(ctx)` 和 pickle 保留[快照的内部布局](modules/L2-runtime/execute.md#自有段描述符表与-context)，仅适用于项目版本、构建位数、CPU 架构和创建模式均相同的环境。旧版原始快照不保证兼容。pickle 重建的 `UcContext` 可直接离线读写，绑定负责分配、持有和释放按 16 字节对齐的存储。
 
 ## 用户 hooks
 
@@ -197,7 +240,7 @@ hook 可以读取和修改同一实例的寄存器与内存。Windows API 内实
 
 执行或内存等接口失败通常抛出 `UcError`，其 `errno` 对应 `UC_ERR_*`；Python hook 中抛出的异常会重新抛回脚本。
 
-仿真异常先按 Unicorn 的 hook 规则处理。WoW64 后端处理当前 x86/AMD64 逻辑模式的仿真故障投递及 NX，AMD64 扩展不新增未处理异常通知注册；既有 x86 与原生 x64 通知保持原范围，完整边界见[异常处理范围](modules/L2-runtime/exception.md#异常处理范围)。在该范围内，未被消费的异常交给 Windows/Wine 与样本处理器。处理成功时沿系统恢复的现场继续；到达后端登记的[系统未处理异常回调](modules/L2-runtime/exception.md#未处理异常通知)时，WinUc 经同一环境切换，以正常 `UC_ERR_EXCEPTION` 返回本线程分析调用，由原 Python 绑定抛出 `UcError`。
+仿真异常先按 Unicorn 的 hook 规则处理。WoW64 后端只处理 x86 异常，不处理跨位数异常；原生 x64 后端处理 AMD64 异常，完整边界见[异常处理范围](modules/L2-runtime/exception.md#异常处理范围)。在该范围内，未被消费的异常交给 Windows/Wine 与样本处理器。处理成功时沿系统恢复的现场继续；到达后端登记的[系统未处理异常回调](modules/L2-runtime/exception.md#未处理异常通知)时，WinUc 经同一环境切换，以正常 `UC_ERR_EXCEPTION` 返回本线程分析调用，由原 Python 绑定抛出 `UcError`。
 
 这是让脚本获知、记录或尝试介入的通知：可用原寄存器、context 和内存接口读取故障现场，系统异常码、地址与参数见[线程通知日志](modules/L2-runtime/exception.md#未处理异常通知日志)。它不表示 Windows 调用已经结束或完成展开，不自动丢弃在途日志，也不保证修改后能够可靠继续。系统未进入通知回调而实际终止时，不承诺返回脚本；其它 UC 错误和 hook 自身的 Python 异常沿原绑定处理。
 

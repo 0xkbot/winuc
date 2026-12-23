@@ -31,7 +31,11 @@ Python 使用契约归 [python.md](python.md)。普通函数与 syscall 共用 [
 
 从[架构函数总图](architecture.md#函数控制流交接图)进入各模块流程；执行边界归[唯一环境切换契约](modules/L2-runtime/execute.md#唯一环境切换契约)，线程记录、固定样本表及回收归 [thread](modules/L2-runtime/thread.md)，非 TLS 环境交接归 [context](modules/L2-runtime/context.md#配对环境建立与回收)。
 
-Python 与后端位数一致。PE32 后端保留 x86 能力，并在同一 Uc 中衔接 WoW64 的 x86/AMD64 执行；PE32+ 后端服务原生 AMD64。新增原生依赖限于 ntdll，原有两种构建的监控继续保留。整体约束见 [WoW64 设计](wow64-design.md)，实现职责见[项目平台](architecture.md#平台范围)。
+Python、后端与样本位数配套。PE32 支持[同一 Uc 的混合位数仿真](modules/L2-runtime/execute.md#同一-uc-的逻辑执行模式)。已配对线程支持[普通 AMD64 原生调用及 NX 交回](modules/L2-runtime/context.md#已配对线程的-amd64-原生往返)、[AMD64 原生故障投递](modules/L2-runtime/context.md#amd64-仿真故障的原生投递)及[普通 NT 调用日志](modules/L2-runtime/api.md)。系统调用监控见[项目平台](architecture.md#平台范围)。
+
+[WoW64 跨模式扩展设计](wow64-design.md)涵盖[原生异常与实际 ABI](wow64-design.md#22-实际函数调用边界)、[进程初始化时解析 x64 ntdll、注册异常处理器及关联签名](wow64-design.md#12-初始化与模块协作)、[首次受管 NX 接入](wow64-design.md#104-输入保存交回和结果消费)、[恢复本次实际 HOST 续行](wow64-design.md#32-分模式的-host-槽与实际续行)、[PE32 TLS 与 TEB 环境字段](wow64-design.md#33-teb-视图与环境消费)、[region 分表、枚举与回收](wow64-design.md#8-region-分表与回收)和[按目标 CS 选择 NtContinue](wow64-design.md#105-按目标-cs-选择-ntcontinue)。
+
+PE32 通过[AMD64 HOST 内存入口](modules/L2-runtime/memory/uc_memory.md#amd64-host-地址访问)访问高地址，由[双表元数据接口](modules/L2-runtime/memory/region.md#双表元数据接口)登记范围。PE32+ 使用本构建的表。
 
 ### 执行机制阅读路径
 

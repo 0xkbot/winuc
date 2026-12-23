@@ -130,7 +130,3 @@ TickCount 按宿主 `TickCountMultiplier` 编码，粒度由该乘数决定：�
 - `time_init` 读取系统基准的实际失败按 [common 失败边界](../L1-common/common.md)处理；内部非法取址沿产生链修复，不用零值或默认画像替代。
 - 时间视图计算的内部取址错误不转换为观察失败、默认时间或日志占位值。
 - Windows/CRT 时间转换及其实际失败归 [时间 handler](handler/time.md)的实际调用流程；共享页写入的 AV 由 GUEST 探测按 Windows 语义取得（见[访问违例](exception.md#访问违例)）。
-
-WoW64 的 AMD64 查询与延时 handler 同源编译，直接调用原生 NtQueryPerformanceCounter 取得真实经过时间，借用 PE32 唯一 g_time_state 的固定宽度字段及原子 offset/floor；不建立另一份时间基准或硬件画像。g_hardware_profile 仍由原 PE32 定义持有，AMD64 使用同一不可变值。
-
-共享页 time_shared_read 由 HOST 中的仿真访存消费，读取唯一时间状态并保留共享页硬件 feature 的既定画像解释。

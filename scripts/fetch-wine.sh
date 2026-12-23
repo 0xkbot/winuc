@@ -11,5 +11,7 @@ mkdir -p "$wine_source"
 aria2c -x 16 -s 16 -k 1M --file-allocation=none --dir="$download_work" --out=wine.tar.xz "$wine_url"
 tar -xJf "$download_work/wine.tar.xz" --strip-components=1 -C "$wine_source"
 curl -fL "https://github.com/wine-mirror/wine/compare/wine-12.0-rc2...$wine_ref.diff" | patch --no-backup-if-mismatch -d "$wine_source" -p1
+patch --no-backup-if-mismatch -d "$wine_source" -p1 < "$project_root/patches/wine-amd64-exception-flags.patch"
+patch --no-backup-if-mismatch -d "$wine_source" -p1 < "$project_root/patches/wine-wow64-apc-continuation.patch"
 patch --no-backup-if-mismatch -d "$wine_source" -p1 < "$project_root/patches/wine-registry-output.patch"
 patch --no-backup-if-mismatch -d "$wine_source" -p1 < "$project_root/patches/wine-peb-affinity.patch"

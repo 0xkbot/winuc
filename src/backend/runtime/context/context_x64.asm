@@ -1,11 +1,5 @@
-IFDEF WINUC_WOW64_NATIVE
-EXTERN runtime_tls_context_offset:DWORD
-EXTERN runtime_tls_record_offset:DWORD
-ELSE
-EXTERN context_env_offset:DWORD
-EXTERN context_record_offset:DWORD
-ENDIF
 EXTERN context_host_offset:DWORD
+EXTERN context_record_offset:DWORD
 EXTERN common_thread_tls:PROC
 EXTERN context_transfer:PROC
 EXTERN context_first_landing:PROC
@@ -13,19 +7,7 @@ EXTERN context_first_landing:PROC
 .code
 PUBLIC context_host_capture
 context_host_capture PROC
-IFDEF WINUC_WOW64_NATIVE
-    mov DWORD PTR [rcx+30h], 10000fh
-    mov ax, ds
-    mov [rcx+3ah], ax
-    mov ax, es
-    mov [rcx+3ch], ax
-    mov ax, fs
-    mov [rcx+3eh], ax
-    mov ax, gs
-    mov [rcx+40h], ax
-ELSE
     mov DWORD PTR [rcx+30h], 10000bh
-ENDIF
     mov [rcx+90h], rbx
     lea rax, [rsp+8]
     mov [rcx+98h], rax
@@ -59,24 +41,12 @@ context_landing PROC
     call common_thread_tls
     test rax, rax
     jz first_landing
-IFDEF WINUC_WOW64_NATIVE
-    mov r11d, [runtime_tls_context_offset]
-    mov r8d, [rax+r11]
-ELSE
-    mov r11d, [context_env_offset]
-    mov r8, [rax+r11]
-ENDIF
     mov r11d, [context_host_offset]
-    mov r8, [r8+r11]
+    mov r8, [rax+r11]
     cmp DWORD PTR [r8+30h], 0
     je first_landing
-IFDEF WINUC_WOW64_NATIVE
-    mov r11d, [runtime_tls_record_offset]
-    mov ecx, [rax+r11]
-ELSE
     mov r11d, [context_record_offset]
     mov rcx, [rax+r11]
-ENDIF
     xor edx, edx
     call context_transfer
 first_landing:
