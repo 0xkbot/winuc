@@ -2,8 +2,11 @@
 #include "uc_priv.h"
 #include "runtime.h"
 
+#if !defined(WINUC_WOW64_NATIVE)
 static gaddr_t previous_unhandled_filter = 0;
+#endif
 
+#if !defined(WINUC_WOW64_NATIVE)
 static DWORD floating_code(unsigned causes, bool stack_fault)
 {
     if (stack_fault) return EXCEPTION_FLT_STACK_CHECK;
@@ -17,15 +20,16 @@ static DWORD floating_code(unsigned causes, bool stack_fault)
 }
 
 bool runtime_exception_convert(uc_engine * uc, const runtime_exception_facts_t * fault,
-    EXCEPTION_RECORD64 * exception, runtime_cpu_state_t * cpu)
+    EXCEPTION_RECORD64 * exception)
 {
-    uc_win_x86_state_get(uc, cpu);
+    gaddr_t pc = fault->pc;
+    uint64_t value = 0;
     memset(exception, 0, sizeof(*exception));
     exception->ExceptionAddress = fault->pc;
-    cpu->pc = fault->pc;
+    pc = fault->pc;
     bool first = true;
     if (fault->software_interrupt) {
-        cpu->pc = fault->next_pc;
+        pc = fault->next_pc;
         switch (fault->vector) {
         case 3:
             exception->ExceptionCode = EXCEPTION_BREAKPOINT;
@@ -36,21 +40,23 @@ bool runtime_exception_convert(uc_engine * uc, const runtime_exception_facts_t *
             exception->ExceptionCode = 0xc0000409u;
             exception->ExceptionFlags = EXCEPTION_NONCONTINUABLE;
             exception->NumberParameters = 1;
-            exception->ExceptionInformation[0] = (uint32_t)cpu->gpr[1];
+            uc_reg_read(uc, UC_X86_REG_ECX, &value);
+            exception->ExceptionInformation[0] = (uint32_t)value;
             first = false;
             break;
         case 0x2c: exception->ExceptionCode = 0xc0000420u; break;
         case 0x2d:
             exception->ExceptionCode = EXCEPTION_BREAKPOINT;
             exception->NumberParameters = 1;
-            exception->ExceptionInformation[0] = cpu->gpr[0];
+            uc_reg_read(uc, UC_X86_REG_RAX, &value);
+            exception->ExceptionInformation[0] = value;
             exception->ExceptionAddress = fault->next_pc;
             break;
         default:
             exception->ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
             exception->NumberParameters = 2;
             exception->ExceptionInformation[1] = UINTPTR_MAX;
-            cpu->pc = fault->pc;
+            pc = fault->pc;
             break;
         }
     } else if (fault->cause == RUNTIME_EXCEPTION_PRIVILEGED) {
@@ -68,15 +74,13 @@ bool runtime_exception_convert(uc_engine * uc, const runtime_exception_facts_t *
         case 6: exception->ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION; break;
         case 12: exception->ExceptionCode = EXCEPTION_STACK_OVERFLOW; break;
         case 16: {
-            WORD control = 0, status = 0;
-            memcpy(&control, cpu->fx, 2); memcpy(&status, cpu->fx + 2, 2);
+            uint16_t control = 0, status = 0;
+            uint64_t address = 0;
+            uc_reg_read(uc, UC_X86_REG_FPCW, &control);
+            uc_reg_read(uc, UC_X86_REG_FPSW, &status);
+            uc_reg_read(uc, UC_X86_REG_FIP, &address);
             exception->ExceptionCode = floating_code((unsigned)(status & ~control & 0x3f), (status & 0x40) != 0);
-#if defined(_WIN64)
-            memcpy(&exception->ExceptionAddress, cpu->fx + 8, 8);
-#else
-            DWORD address = 0; memcpy(&address, cpu->fx + 8, 4);
             exception->ExceptionAddress = address;
-#endif
             break;
         }
         case 17: exception->ExceptionCode = EXCEPTION_DATATYPE_MISALIGNMENT; break;
@@ -90,9 +94,13 @@ bool runtime_exception_convert(uc_engine * uc, const runtime_exception_facts_t *
             break;
         }
     }
+    uc_reg_write(uc, UC_X86_REG_RIP, &pc);
     return first;
 }
 
+#endif
+
+#if !defined(WINUC_WOW64_NATIVE)
 static LONG WINAPI runtime_unhandled_exception(EXCEPTION_POINTERS * info)
 {
     LONG result = EXCEPTION_CONTINUE_SEARCH;
@@ -102,7 +110,16 @@ static LONG WINAPI runtime_unhandled_exception(EXCEPTION_POINTERS * info)
         if (result == EXCEPTION_CONTINUE_EXECUTION) return result;
     }
     runtime_host_tls_t * tls = common_thread_tls();
-    if (!tls || !tls->context.host_context->ContextFlags) return result;
+    if (!tls) return result;
+#if defined(WINUC_WOW64)
+    uint64_t host_address = 0;
+    memcpy(&host_address, (const BYTE *)tls->context + context_host_pointer_offset, 8);
+    DWORD host_flags = 0;
+    memcpy(&host_flags, (const BYTE *)(uintptr_t)host_address + context_system_flags_offset, 4);
+    if (!host_flags) return result;
+#else
+    if (!tls->context->host_context->ContextFlags) return result;
+#endif
     uc_engine * uc = tls->record->runtime_thread_uc;
     if (!uc) return result;
     const EXCEPTION_RECORD * source = info->ExceptionRecord;
@@ -115,14 +132,17 @@ static LONG WINAPI runtime_unhandled_exception(EXCEPTION_POINTERS * info)
     for (DWORD i = 0; i < source->NumberParameters; ++i)
         target->ExceptionInformation[i] = source->ExceptionInformation[i];
     uc->win_exit.kind = RUNTIME_EXIT_UNHANDLED;
-    context_thread_env_t * env = &tls->context;
-    env->context_nx_flags = info->ContextRecord->ContextFlags;
-    env->context_nx_xstate = 0;
-    if ((env->context_nx_flags & CONTEXT_XSTATE) == CONTEXT_XSTATE
-        && !GetXStateFeaturesMask(info->ContextRecord, &env->context_nx_xstate))
+    DWORD flags = info->ContextRecord->ContextFlags;
+    DWORD64 xstate = 0;
+    if ((flags & CONTEXT_XSTATE) == CONTEXT_XSTATE
+        && !GetXStateFeaturesMask(info->ContextRecord, &xstate))
         common_failure_fatal("runtime_failure operation=GetXStateFeaturesMask(unhandled) error=%u", (unsigned)GetLastError());
-    context_cpu_read(&env->context_nx_cpu, info->ContextRecord, env->context_nx_flags, env->context_nx_xstate);
-    context_transfer(tls->record, false, env->host_context);
+    context_guest_save(info->ContextRecord, flags, xstate);
+#if defined(WINUC_WOW64)
+    context_transfer(tls->record, false, (const void *)(uintptr_t)host_address);
+#else
+    context_transfer(tls->record, false, tls->context->host_context);
+#endif
     __builtin_unreachable();
 }
 
@@ -130,3 +150,5 @@ void runtime_exception_init(void)
 {
     previous_unhandled_filter = (uintptr_t)SetUnhandledExceptionFilter(runtime_unhandled_exception);
 }
+
+#endif

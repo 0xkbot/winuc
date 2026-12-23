@@ -96,3 +96,9 @@ __declspec(noreturn) void __fastcall context_access_call(
 ### UC hook 与系统记录的衔接
 
 UC 访问类别和错误分类沿用既有类型，Windows 记录使用 SDK 的完整 `EXCEPTION_RECORD64`。生成与投递仅在图示的 UC hook 未处理分支发生；hook 重试重新生成本次事实，停止不补投递。
+
+## WoW64 真实访问与 ABI
+
+HOST 准备沿同一 Uc 读取实际模式所需的 PC/SP（x86 为 EIP/ESP，AMD64 为 RIP/RSP），直接将 SDK 输入写入线程环境唯一 GUEST 槽，不再构造通用 CPU 值副本。HOST 续行仍使用同一环境 HOST 槽及唯一 `context_transfer`。按本次实际模式填写 helper 地址和参数原型，原生 helper 在实际 GUEST 环境完成访存/CAS，再沿原上下文交接恢复 HOST。AMD64 源只编译实际 GUEST helper及同 ABI 原子主体，HOST 的 Unicorn 调用准备仍留在 PE32，原生端不调用 PE32 `uc_reg_read`。
+
+PE32 HOST 的普通直接 CAS 使用具体 `wow64_atomic_cmpxchg` 边界连接原 AMD64 CAS 实现，保持完整地址、16字节操作数和 observed；该操作只承担实际 ABI 与寻址能力，不安装线程上下文。GUEST 的实际 CAS 仍通过既有 GUEST 环境及真实异常边界完成，不用 HOST 复制接口替代。

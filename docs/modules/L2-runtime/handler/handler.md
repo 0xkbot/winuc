@@ -80,3 +80,7 @@ AMD64 入口从 R10、RDX、R8、R9 及原 SP+0x28 后的实际参数区读取�
 | [display](display.md) | 显示设备枚举 |
 | [crypto](crypto.md) | 系统加密平台适配 |
 | [ui](ui.md) | UI确认、真实回调和本帧收尾 |
+
+### WoW64 原生 NT 业务
+
+PE32 WoW64 的 AMD64 监控仅覆盖已装载原生 ntdll 的 NT 项；原 NT handler 同源编译 AMD64 业务，固定系统操作连接同 ABI 原生 ntdll。登记及签名图继续由 PE32 API 所有者维护，hook/target 是 gaddr_t 数值。AMD64 读取 PE32 对象按其真实偏移和 4 字节指针字段，不扩大普通对象指针；跨 ABI 取得归还的对象沿共同低地址 VM 分配配对。原归档、硬件画像、时间视图和日志保持唯一资源及所有者。

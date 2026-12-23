@@ -88,21 +88,23 @@ flowchart LR
 |---|---|---|
 | 真实线程身份 | Windows 线程对象及后端配对记录 | 定位该线程唯一 Uc、配对环境及线程资源；HOST/GUEST 沿同一真实线程交接 |
 | HOST/GUEST 归属 | 当前续行使用哪端的现场、独立栈和线程环境 | 谁的执行正在推进、切出时保存什么以及交回谁的续行；本端普通调用保持该归属 |
-| 真实 CPU 执行模式 | 当前真实 CS 对应的处理器子模式 | 当前机器码怎样译码、实际指令如何寻址；后端只维护本构建位数的执行 |
+| 真实 CPU 执行模式 | 当前真实 CS 对应的处理器子模式 | 当前机器码怎样译码、实际指令如何寻址；本端 x86↔AMD64 按实际 ABI 交接 |
 | GUEST 逻辑 CPU 模式 | 同一 Uc 内的 CS 描述符和架构状态 | Unicorn 如何解释样本指令；仿真样本的模式变化只更新该 CPU，HOST 继续执行仿真器 |
 | 函数及系统调用 ABI | 实际目标与声明、调用点或系统门约定 | 参数、返回值、调用帧、对齐、shadow space 及外部结构布局；普通函数按地址绑定，直接系统调用按实际 ABI 和本进程模块解析出的服务号定位 |
 | 内部布局与地址表示 | 承载 ABI 的对象布局与地址实际来源 | PE32 普通指针为4字节，原生 x64 为8字节；GUEST 地址与 CPU 数值独立保留真实宽度 |
 | 对象所有权 | 真实取得、使用和回收关系 | 谁维护资源及其有效期；同一地址空间中的访问者可在当前所属端普通访问该对象 |
 
-例如，HOST 正在仿真一个 x64 GUEST 时，硬件执行的是 HOST 后端代码，样本的 x64 状态位于 Uc。只有需要原生续行并安装 GUEST 现场后，硬件才按目标 GUEST 模式继续样本调用。两端都使用本构建位数，系统调用及异常回调按该 ABI 执行。
+例如，PE32 HOST 正在仿真 AMD64 GUEST 时，硬件通常执行 x86 后端代码，样本的 AMD64 状态位于同一 Uc。只有需要原生续行并安装 GUEST 现场后，硬件才按目标 GUEST 模式继续系统调用。HOST 内部执行原生 SDK 操作仍属于 HOST，不改变 Uc 的逻辑模式。
 
-### 固定位数、调用与跨端交接
+### 执行模式、调用与跨端交接
 
-每个接管进程只执行一种位数：32 位 Python、PE32 后端与 x86 样本配套，64 位 Python、PE32+ 后端与 AMD64 样本配套。HOST/GUEST 的区别是现场、栈和环境归属；两端使用本构建的同一 ABI。项目不支持天堂之门或运行中跨位数执行，不在 PE32 中加入 AMD64 代码。Windows/Wine 为 x86 API 维护的 WoW64 系统服务转换仍由系统完成。
+PE32 后端由 32 位 Python 承载，保留原 x86 API 能力，并通过同一 Uc 的 CS 描述符及架构状态执行 WoW64 混合模式样本。PE32+ 后端继续服务原生 AMD64 样本。模式判断使用 `uc_win_x86_is_amd64`，不另存运行模式或全量 CPU 中转状态。
+
+HOST/GUEST 只区分现场、栈和环境归属。同一端内部 x86↔AMD64 通过公用 ABI 汇编和具体原型适配连接；参数、对齐、保留寄存器和返回由真实调用帧承担。系统恢复按实际接口 ABI 交付现场，复用 Wine 的原生续行、工作帧与异常桥。当前统一 AMD64 `NtContinue` 安装 CS23 的后端路径仍须修正，不能通过修改 Wine 迁就该路径。完整依据见 [WoW64 设计](wow64-design.md)。
 
 ### WoW64 样本 API 调用的实际往返
 
-下图以原 x86 HOST 调用链仿真 x86 GUEST、样本调用受监控的 x86 API 为例。各参与者是同一真实线程上的执行角色；TLS 记录和 Uc 是该线程已有的数据，不是额外线程或执行层。图中返回箭头表示真实返回分支，成功后不返回的系统服务沿其实际恢复或终止流程继续。WoW64 的 NX 接管只处理 x86 异常，图中的 callback 与返回落点均为 x86。
+下图以原 x86 HOST 调用链仿真 x86 GUEST、样本调用受监控的 x86 API 为例。各参与者是同一真实线程上的执行角色；TLS 记录和 Uc 是该线程已有的数据，不是额外线程或执行层。图中返回箭头表示真实返回分支，成功后不返回的系统服务沿其实际恢复或终止流程继续。AMD64 GUEST 沿相同 HOST/GUEST 交接，NX 来源按实际 SDK 布局保存。
 
 ```mermaid
 sequenceDiagram
@@ -133,7 +135,7 @@ sequenceDiagram
 
 Get/SetContext 对 Uc 的 CPU 任务以原 Windows 调用成功为前提。暂停目标的 HOST 现场采集和恢复覆盖硬件调试组，以被中断指令续行为准；普通 HOST 续行则按本构建 ABI 捕获。Suspend/Resume 与普通交接共用 context 唯一 HOST 槽，具体时序见[线程职责](modules/L2-runtime/handler/thread.md#线程职责)。
 
-两种构建分别按本位数的真实函数地址登记 handler 和签名，并处理自身异常。PE32 静态登记保存 x86 入口，PE32+ 保存 AMD64 入口；完整范围见[异常处理范围](modules/L2-runtime/exception.md#异常处理范围)。
+两种构建保留原有本位数监控。PE32 还按原生 ntdll 的实际地址登记 AMD64 NT handler 与签名，复用原 API 类型及待返回栈；监控元数据仍是 PE32 对象。两种 ABI 的 NX 与 SDK 转换归 context，标准未处理通知范围见[异常处理范围](modules/L2-runtime/exception.md#异常处理范围)。
 
 ## 执行边界
 
@@ -242,16 +244,18 @@ flowchart TD
 
 | 内容 | ABI 与状态规则 |
 |---|---|
-| 构建及样本 | x86 与 AMD64 独立构建，Python、后端和样本位数一致 |
-| 编译条件 | 仅用 `_WIN64` 选择本构建的系统布局与汇编；不生成另一位数对象 |
-| 业务源码 | 每模块一份，分别生成本构建的 handler、签名与系统门入口 |
-| 内部对象 | 普通 C 原生布局；同进程 HOST/GUEST 使用唯一存储和普通指针 |
+| 构建及样本 | PE32 与 PE32+ 独立构建；PE32 内嵌必要的同源 AMD64 代码，服务同一 Uc 的混合模式执行 |
+| 编译条件 | `_WIN64` 表示实际 SDK ABI；`WINUC_WOW64_NATIVE` 表示 PE32 内的 AMD64 同源单元 |
+| 业务源码 | 每模块一份；AMD64 NT 业务复用原 x64 函数体，ABI 汇编只适配具体原型 |
+| 内部对象 | PE32 Uc、线程、API 和内存元数据保持原布局；AMD64 消费者按 PE32 编译器交付的字段偏移及宽度访问唯一存储 |
 | GUEST 地址与 CPU | 数值按实际需要保存，不将数值宽度等同于 C 指针宽度 |
-| Windows 参数及现场 | CONTEXT、TEB、回调、栈与系统输出均按本构建 ABI 解释 |
-| 系统操作 | 使用本构建的普通 Windows API，x86 的系统 WoW64 转换由 Windows/Wine 完成 |
-| HOST/GUEST 切换 | context_transfer 保存来源环境并恢复同位数目标的现场和独立栈；完成后沿真实调用帧继续 |
-| 原生代码 | 随本位数后端正常编译链接，不嵌入另一位数代码或转换 COFF 容器 |
+| Windows 参数及现场 | 外部 SDK 按实际接口解释；WoW64 环境唯一 HOST/GUEST 两槽均使用 AMD64 SDK 布局，直接与同一 Uc 转换 |
+| 系统操作 | x86 保留普通 Windows API；AMD64 内部依赖闭合到本进程原生 ntdll，不另装 kernelbase64 |
+| HOST/GUEST 切换 | context_transfer 保存来源环境并恢复目标模式、现场和独立栈；到达目标续行即完成 |
+| 原生代码 | 同源 AMD64 COFF 合并为 PE32 可链接容器，保留重定位及展开信息；context 按原初始化边界登记展开表 |
 | handler 链接 | 使用普通内部函数符号，实际参数遵循准确函数原型 |
+
+两种 ABI 都会取得或释放的对象类别完整迁到 `common_shared_alloc/free`，通过系统地址约束取得 PE32 可寻址的低地址 VM；只在 PE32 使用的对象保留原堆。原生局部临时对象使用原生 VM，资源不增加来源标签。共享元数据保持原唯一所有者和叶锁，不能持锁执行 Unicorn、切换或访问 guest 内容。
 
 ## 状态与所有权
 
@@ -261,7 +265,9 @@ flowchart TD
     GUEST["GUEST"] -.->|common_thread_tls 借用定位| TLS
     TLS -->|record 定位| RECORD["全局线程记录<br/>身份句柄、唯一 Uc 槽、缓存登记节点"]
     RECORD -.->|存活期间借用| UC["Uc<br/>GUEST 逻辑 CPU、hooks、翻译缓存、自有栈"]
-    TLS --> ENV["context 配对环境<br/>两端环境、唯一 host_context 存储"]
+    PUBLIC["公开构造：context_init / runtime_init 按交接需要 prepare"] -->|取得存储；不捕获CPU、不建Uc| ENV["唯一 context 环境<br/>两端 TEB32/TEB64 值<br/>HOST/GUEST 两个 AMD64 SDK 槽"]
+    FIRST["未接入线程首次认领NX"] -->|系统来源借用期内 prepare 后立即保存| ENV
+    TLS -->|PE32不透明指针| ENV
     TLS --> VIEW["固定样本 TLS 寻址数组"]
     TLS --> LOG["call_state_t / pending、线程日志句柄"]
     TRACE["common trace"] -.->|借用句柄写文本| LOG
@@ -273,7 +279,8 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    PAIR["建立线程配对"] --> LIVE["发布记录、建立环境<br/>必要时取得自有 HOST 栈"]
+    PREPARE["公开构造按需准备环境与两槽<br/>或首次认领 NX 在来源借用期内 prepare 并保存"] --> PAIR["建立线程配对"]
+    PAIR --> LIVE["发布唯一记录<br/>必要时取得自有 HOST 栈"]
     LIVE --> OPEN["建立唯一 Uc<br/>登记缓存；持有实例资源"]
     OPEN --> STOP["执行 / 停止 / 返回 / 继续<br/>保留同一 Uc、配对与未返回 pending"]
     STOP --> CLOSE["Uc 关闭<br/>先撤销缓存登记、清 Uc 槽<br/>再释放 CPU、实例栈、pending 和脚本内存"]
@@ -282,7 +289,7 @@ flowchart LR
     STOP --> DETACH["DLL_THREAD_DETACH<br/>清 Uc 槽及缓存登记<br/>仅关闭线程创建且无公开调用方的 Uc"]
     KEEP --> DETACH
     DETACH --> FREE["结束线程资源消费者<br/>释放自有 HOST 栈、样本数组，关闭日志"]
-    FREE --> UNPAIR["context_env_close<br/>摘链后释放 HOST 现场存储与记录<br/>关闭身份句柄"]
+    FREE --> UNPAIR["context_env_close<br/>摘链后释放环境、两SDK槽与记录<br/>关闭身份句柄"]
 ```
 
 固定样本表每线程建立一次，只供仿真 TEB 寻址，不安装进真实 TEB，后续系统 TLS 扩容不重建该表。系统模块块按模块索引区分，其他 DLL 共用实际系统 TLS 环境；动态 TLS / FLS 继续沿系统存储、回调和生命周期。线程布局、配对及回收见 [thread](modules/L2-runtime/thread.md#后端线程-tls-统一布局) 与 [context](modules/L2-runtime/context.md#配对环境建立与回收)。
@@ -320,7 +327,7 @@ flowchart LR
 
 平台范围为 Windows 10、Windows 11 的 x64 与 WoW64 x86，以及固定 Wine 12.0-rc2 的 x64 与新 WoW64 x86；Wine 固定源码及部署方式见[运行指南](guide.md#wine-构建与运行)。不扩展系统版本兼容范围或维护额外的版本探测与兼容分支。后端与承载进程的 PE 位数相同；在 Wine 中也使用同位数的 Windows Python。分析 x86 EXE/DLL 样本时，使用 PE32 格式的后端 DLL、32 位 Windows Python 和 `UC_MODE_32`。Wine 是一等平台，四种平台分别评价；x86 接管只面向 WoW64。
 
-平台分别支持独立的 x86 与 AMD64 执行，不支持天堂之门、混合位数 CPU 或跨位数原生续行。`UC_MODE_32` 与32位后端配套，`UC_MODE_64` 与64位后端配套；寄存器、context、停止及继续均使用同一个本位数 Uc。API、系统调用、NX 与异常处理在各自构建内完整保留，见 [API](modules/L2-runtime/api.md#注册与填表)、[context](modules/L2-runtime/context.md#线程上下文切换) 与 [调用与 syscall ABI](modules/L2-runtime/api.md#系统调用门与服务号索引)。
+PE32 后端以 `UC_MODE_32` 创建同一逻辑 CPU，运行模式随实际 CS 描述符及架构状态变化，公开寄存器/context、停止及继续均操作同一 Uc。PE32+ 后端以 `UC_MODE_64` 服务原生 AMD64 样本。PE32 混合模式的原生依赖限定为 ntdll；原 x86 和独立 x64 监控完整保留，新增 AMD64 NT 覆盖不扩展为全部 Win64 DLL 的监控。见 [API](modules/L2-runtime/api.md#注册与填表)、[context](modules/L2-runtime/context.md#线程上下文切换) 及 [WoW64 设计](wow64-design.md)。
 
 宿主执行策略和系统现场要求见 [exception 平台约束](modules/L2-runtime/exception.md#平台约束)。后端不提供跨运行恢复。Unicorn 保存的 context 也不是 Windows 栈、对象或进程状态的快照。内核驱动和 guest fiber 不在当前后端范围内。
 
@@ -336,6 +343,8 @@ src/backend/
 ├── runtime/
 │   ├── runtime.h
 │   ├── execute.c                  原UC执行、退出和停止继续
+│   ├── uc_context.c / uc_context.h 同一Uc与实际SDK现场直接转换
+│   ├── wow64/                     公用ABI汇编及具体原型适配
 │   ├── thread.c                   唯一Uc、独立栈、TLS环境及线程身份
 │   ├── time.c                     时间基准、共享页及仿真TSC
 │   ├── exception.c                UC故障转换、系统投递和未处理通知

@@ -431,3 +431,5 @@ enum { NAME_BYTES = 0x10000, WRITE_CHUNK = 0x10000 };
 | 内部查询或读取失败（包括 release/解除映射前、零长度 decommit 成功后的分配范围查询及页状态查询） | 后端缺陷，沿来源修复；不转换为“范围为空”、默认值或不缓存结论（真实的 `MEM_FREE` 页面语义仍按 Windows 结果处理） |
 | 原调用抛出异常而未正常返回 | 沿 Windows 原帧分派与展开；不归档该次调用，不提交元数据 |
 | 归档以外的普通跨进程请求 | 只执行原 Windows 调用，不提交 region、不打印干预行 |
+
+WoW64 AMD64 NT handler 使用同源业务体，实际归档在 AMD64 帧连接原生 NtCreateFile/NtWriteFile/NtClose；DOS 路径由同 ABI RtlDosPathNameToNtPathName_U_WithStatus 转换，并归还其字符串。源数据保留完整地址，日志直接由本 ABI trace 格式化 UTF-16，输出和自有资源收尾沿原归档完成点。

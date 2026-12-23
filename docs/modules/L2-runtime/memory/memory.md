@@ -96,11 +96,13 @@ struct memory_mapping {
 
 reservation_lock 只保护归属元数据；Windows 调用、堆分配释放及 region 更新均在锁外执行。
 
+WoW64 的 reservation 根和锁仍由 PE32 memory 唯一持有。PE32 编译单元交付原根及锁的地址、节点容量与字段偏移；AMD64 对同一根及 owner/next 字段执行四字节访问，base/size 保持八字节数值。mapping 同样按 PE32 编译器给出的容量及偏移建立和消费，构造帧仅借用整链。两种 ABI 的节点均由 `common_shared_alloc/free` 取得归还，不重新声明跨位数字段视图，不建立 native 根或第二套归属状态。身份比较仍消费原 Uc 地址，不运行或复制 Uc。锁内摘链、锁外释放及 region/cache 完成顺序保持原流程。 系统查询使用完整 `MEMORY_BASIC_INFORMATION64` 数值结果；map、allocate、protect、unmap 及 close 向 VM 入口传递完整地址与范围，PE32 经既定固定 ABI 入口，AMD64 直接进入原生 ntdll。真实失败保留原 UC 返回与诊断边界。
+
 ```c
 /* runtime/memory/memory.c 的文件私有声明。 */
 /* 文件私有叶锁：保护脚本 reservation 链的查询、发布与移除。
  * 只保护元数据，系统调用、私有堆分配释放及 region 更新均在锁外；不嵌套其它项目锁。 */
-static SRWLOCK reservation_lock;
+static common_leaf_lock_t reservation_lock;
 /* base/size 为实际分配结果，owner 为归属键。 */
 static void script_reservation_add(uc_engine * owner, gaddr_t base, uint64_t size);
 /* HOST/GUEST 归属查询；address/end 为本次范围，命中时 next 给出本 owner 已保留段的推进边界，输出不延长记录寿命。 */
@@ -196,3 +198,7 @@ Windows 分配通过 `memory_script_*` 与真实 Windows 请求交互；handler 
 | UC 内存接口的访问、映射、改权失败 | 按原型返回对应 `UC_ERR_*`（如 `UC_ERR_MAP`、`UC_ERR_ARG`、`UC_ERR_*_PROT`）；已完成段或已复制前缀保留，不回滚 |
 | 写入后原生指令缓存刷新失败 | `runtime_mem_access` 返回 `UC_ERR_WRITE_UNMAPPED`，不回滚已写字节或已发生的 TB 失效 |
 | 翻译缓存（TB/TLB）操作 | 沿 Unicorn 原有缓存流程；不读取代码字节作一致性比对，普通 API 返回不触发全量核对 |
+
+## 跨 ABI 的存储与所有者
+
+跨 ABI 的 region 表及快照、缓存事件、脚本 reservation 和映像 mapping 按整类使用 `common_shared_alloc/free`；其容量、链字段和发布布局仍为 PE32 原布局。分配方式不改变本主题原取得方、持有者、读者借用和锁外回收时序。AMD64 实现沿原业务源文件编译，直接调用同 ABI 的原生 ntdll 入口；PE32 调用点的固定 ABI 适配不取得这些资源的所有权。

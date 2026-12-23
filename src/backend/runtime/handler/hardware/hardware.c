@@ -1,5 +1,8 @@
 #include "hardware.h"
 #include "../../runtime.h"
+#if !defined(_WIN64)
+#include "../../wow64/wow64.h"
+#endif
 #include <string.h>
 #include <wchar.h>
 #include <stdio.h>
@@ -8,6 +11,7 @@
 NTSYSAPI NTSTATUS NTAPI RtlUnicodeToMultiByteN(PCHAR output, ULONG capacity,
     PULONG written, PCWCH input, ULONG input_bytes);
 
+#if !defined(WINUC_WOW64_NATIVE)
 const hardware_profile_t g_hardware_profile = {
     .memory_bytes = 32ULL * 1024 * 1024 * 1024,
     .available_memory_bytes = 24ULL * 1024 * 1024 * 1024,
@@ -48,11 +52,14 @@ static unsigned id_bits(unsigned count)
     while ((1u << bits) < count) ++bits;
     return bits;
 }
+
 static unsigned smt_bits(void) { return id_bits(g_hardware_profile.performance_threads); }
+
 static unsigned core_bits(void)
 {
     return id_bits(g_hardware_profile.performance_cores + g_hardware_profile.efficiency_cores);
 }
+#endif
 const hardware_cache_profile_t *hardware_scope_l2(hardware_cache_scope_t scope)
 {
     for (unsigned i = 0; i < 7; ++i)
@@ -60,6 +67,7 @@ const hardware_cache_profile_t *hardware_scope_l2(hardware_cache_scope_t scope)
             return &g_hardware_profile.caches[i];
     __builtin_unreachable();
 }
+#if !defined(WINUC_WOW64_NATIVE)
 static void cpuid_cache(unsigned sub, unsigned out[4])
 {
     if (sub >= 4) return;
@@ -72,6 +80,7 @@ static void cpuid_cache(unsigned sub, unsigned out[4])
     out[2] = c->bytes / (c->ways * g_hardware_profile.cache_line_bytes) - 1;
     out[3] = sub == 3 ? 4 : 0;
 }
+
 static void cpuid_topology(unsigned sub, unsigned out[4])
 {
     out[2] = sub;
@@ -81,6 +90,7 @@ static void cpuid_topology(unsigned sub, unsigned out[4])
         out[0] = smt_bits() + core_bits(); out[1] = hardware_logical_processors(); out[2] |= 0x200;
     }
 }
+
 void hardware_cpuid(unsigned leaf, unsigned sub, unsigned *regs)
 {
     if ((leaf > g_hardware_profile.cpuid_max_basic && leaf < 0x80000000u)
@@ -141,12 +151,14 @@ void hardware_cpuid(unsigned leaf, unsigned sub, unsigned *regs)
         regs[0] = model[0]; regs[1] = model[1] & host[1]; regs[3] = model[3] & host[3]; break;
     }
 }
+
 void hardware_query_cpuid(unsigned leaf, unsigned sub, unsigned *regs)
 {
     runtime_host_tls_t *tls = common_thread_tls();
     uc_win_x86_cpuid(tls->record->runtime_thread_uc, leaf, sub, regs);
     hardware_cpuid(leaf, sub, regs);
 }
+
 static const struct { DWORD feature; unsigned leaf, reg, bit; } instructions[] = {
     {PF_COMPARE_EXCHANGE_DOUBLE, 1, 3, 8}, {PF_MMX_INSTRUCTIONS_AVAILABLE, 1, 3, 23},
     {PF_XMMI_INSTRUCTIONS_AVAILABLE, 1, 3, 25}, {PF_XMMI64_INSTRUCTIONS_AVAILABLE, 1, 3, 26},
@@ -161,6 +173,7 @@ static const struct { DWORD feature; unsigned leaf, reg, bit; } instructions[] =
     {PF_SSE4_2_INSTRUCTIONS_AVAILABLE, 1, 2, 20}, {PF_AVX_INSTRUCTIONS_AVAILABLE, 1, 2, 28},
     {PF_AVX2_INSTRUCTIONS_AVAILABLE, 7, 1, 5}, {PF_AVX512F_INSTRUCTIONS_AVAILABLE, 7, 1, 16},
 };
+
 BOOL hardware_processor_feature(DWORD feature)
 {
     if (!IsProcessorFeaturePresent(feature)) return FALSE;
@@ -173,6 +186,7 @@ BOOL hardware_processor_feature(DWORD feature)
     }
     return IsProcessorFeaturePresent(feature);
 }
+
 void hardware_init(void)
 {
     BYTE *teb = (BYTE *)NtCurrentTeb();
@@ -184,9 +198,11 @@ void hardware_init(void)
     *(ULONG *)(peb + 0x64) = hardware_logical_processors();
     LONG offset = 0; memcpy(&offset, teb + 0xfdc, sizeof(offset));
     uint64_t native_peb = 0; memcpy(&native_peb, teb + offset + 0x60, sizeof(native_peb));
-    *(ULONG *)((BYTE *)(uintptr_t)native_peb + 0xb8) = hardware_logical_processors();
+    ULONG processors = hardware_logical_processors();
+    wow64_memory_write(native_peb + 0xb8, &processors, sizeof(processors));
 #endif
 }
+#endif
 char *hardware_utf8(const wchar_t *text)
 {
     uint64_t count = wcslen(text), at = 0;
@@ -228,17 +244,17 @@ void hardware_value_ansi(hardware_value_t *value)
 }
 void hardware_gpu_id(wchar_t id[128])
 {
-    swprintf(id, 128, L"PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X", g_hardware_profile.gpu_vendor_id,
+    _snwprintf(id, 128, L"PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X", g_hardware_profile.gpu_vendor_id,
         g_hardware_profile.gpu_device_id, g_hardware_profile.gpu_subsystem_id, g_hardware_profile.gpu_revision);
 }
-void hardware_disk_id(wchar_t id[128]) { swprintf(id, 128, L"SCSI\\Disk%ls", g_hardware_profile.disk_model); }
+void hardware_disk_id(wchar_t id[128]) { _snwprintf(id, 128, L"SCSI\\Disk%ls", g_hardware_profile.disk_model); }
 void hardware_disk_instance_id(wchar_t id[128])
 {
-    swprintf(id, 128, L"SCSI\\Disk%ls\\%ls", g_hardware_profile.disk_model, g_hardware_profile.disk_serial);
+    _snwprintf(id, 128, L"SCSI\\Disk%ls\\%ls", g_hardware_profile.disk_model, g_hardware_profile.disk_serial);
 }
 void hardware_cpu_id(wchar_t id[256])
 {
-    swprintf(id, 256, L"Intel64 Family %u Model %u Stepping %u", hardware_signature_family(), hardware_signature_model(),
+    _snwprintf(id, 256, L"Intel64 Family %u Model %u Stepping %u", hardware_signature_family(), hardware_signature_model(),
         g_hardware_profile.cpu_signature & 15);
 }
 static void geometry(DISK_GEOMETRY *output)

@@ -1,4 +1,7 @@
 #include "api.h"
+#include <unicorn/x86.h>
+#include "../uc_context.h"
+bool uc_win_x86_is_amd64(uc_engine *uc);
 #include <math.h>
 #include <stdio.h>
 
@@ -9,7 +12,8 @@ typedef struct text {
     uint64_t length, capacity;
 } text_t;
 typedef struct abi_source {
-    const runtime_cpu_state_t * cpu;
+    uc_engine * uc;
+    bool amd64;
     gaddr_t stack;
     bool syscall;
 } abi_source_t;
@@ -20,24 +24,40 @@ typedef struct value_place {
     gaddr_t address;
 } value_place_t;
 
-uint32_t syscall_number(gaddr_t target)
+#if !defined(_WIN64)
+void wow64_memory_read(gaddr_t address, void *bytes, uint64_t size);
+#endif
+static void call_read(gaddr_t address, void *bytes, uint64_t size)
 {
-    const BYTE * entry = (const BYTE *)(uintptr_t)target;
-    uint32_t number = 0;
 #if defined(_WIN64)
-    /* Both the Windows stub and this project's Wine PE stub load EAX here. */
-    if (entry[0] != 0x4c || entry[1] != 0x8b || entry[2] != 0xd1 || entry[3] != 0xb8)
-        common_failure_fatal("runtime_failure operation=syscall_number target=0x%llx", (unsigned long long)target);
-    memcpy(&number, entry + 4, 4);
+    memcpy(bytes, (const void *)(uintptr_t)address, (size_t)size);
 #else
-    /* PE x86 uses MOV EAX, imm32. Wine's PIC template obtains the dispatcher
-     * with CALL/POP before the same MOV; its bytes come from wine/asm.h. */
-    if (entry[0] == 0xb8) memcpy(&number, entry + 1, 4);
+    wow64_memory_read(address, bytes, size);
+#endif
+}
+static bool call_amd64(uc_engine *uc)
+{
+    return uc_win_x86_is_amd64(uc);
+}
+static int call_pc_register(uc_engine *uc)
+{
+    return call_amd64(uc) ? UC_X86_REG_RIP : UC_X86_REG_EIP;
+}
+
+uint32_t syscall_number(gaddr_t target, bool amd64)
+{
+    BYTE entry[17] = {0};
+    call_read(target, entry, sizeof(entry));
+    uint32_t number = 0;
+    if (amd64) {
+        if (entry[0] != 0x4c || entry[1] != 0x8b || entry[2] != 0xd1 || entry[3] != 0xb8)
+            common_failure_fatal("runtime_failure operation=syscall_number target=0x%llx", (unsigned long long)target);
+        memcpy(&number, entry + 4, 4);
+    } else if (entry[0] == 0xb8) memcpy(&number, entry + 1, 4);
     else if (g_platform_wine && entry[0] == 0xe8 && entry[5] == 0x58
         && entry[6] == 0x8b && entry[7] == 0x90 && entry[12] == 0xb8)
         memcpy(&number, entry + 13, 4);
     else common_failure_fatal("runtime_failure operation=syscall_number target=0x%llx", (unsigned long long)target);
-#endif
     return number;
 }
 
@@ -143,18 +163,24 @@ static void put_text(text_t * o, gaddr_t address, uint64_t unit, uint64_t count)
 {
     if (unit == 2) {
         put(o, "L\"", 2);
-        put_wide(o, (const wchar_t *)(uintptr_t)address, count);
+        wchar_t *wide = common_alloc(count * 2);
+        call_read(address, wide, count * 2);
+        put_wide(o, wide, count);
+        common_free(wide);
     } else {
         put(o, "\"", 1);
         if (count) {
+            char *bytes = common_alloc(count);
+            call_read(address, bytes, count);
             /* ACP conversion is local to this formatting call; no entry snapshot is retained. */
-            int length = MultiByteToWideChar(CP_ACP, 0, (const char *)(uintptr_t)address,
+            int length = MultiByteToWideChar(CP_ACP, 0, bytes,
                 (int)count, NULL, 0);
             wchar_t * wide = common_alloc((uint64_t)length * sizeof(wchar_t));
-            MultiByteToWideChar(CP_ACP, 0, (const char *)(uintptr_t)address,
+            MultiByteToWideChar(CP_ACP, 0, bytes,
                 (int)count, wide, length);
             put_wide(o, wide, (uint64_t)length);
             common_free(wide);
+            common_free(bytes);
         }
     }
     put(o, "\"", 1);
@@ -165,7 +191,7 @@ static void put_string(text_t * o, gaddr_t address, uint64_t unit, uint64_t limi
     uint64_t count = 0;
     while (count < limit) {
         uint16_t value = 0;
-        memcpy(&value, (const void *)(uintptr_t)(address + count * unit), (size_t)unit);
+        call_read(address + count * unit, &value, unit);
         if (value == 0) break;
         ++count;
     }
@@ -204,24 +230,29 @@ static void value_fetch(const abi_source_t * source, const api_abi_location_t * 
         uint8_t * output = frame + piece->value_offset;
         switch (piece->space) {
         case API_ABI_GPR: {
+            static const int ids64[] = {UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX,
+                UC_X86_REG_RBX, UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+                UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
+                UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15};
+            static const int ids32[] = {UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX,
+                UC_X86_REG_EBX, UC_X86_REG_ESP, UC_X86_REG_EBP, UC_X86_REG_ESI, UC_X86_REG_EDI};
             unsigned index = piece->index;
-#if defined(_WIN64)
-            if (source->syscall && index == 1) index = 10;
-#endif
-            memcpy(output, (const uint8_t *)&source->cpu->gpr[index] + piece->source_offset,
-                (size_t)piece->size);
+            if (source->amd64 && source->syscall && index == 1) index = 10;
+            uint64_t value = 0;
+            uc_reg_read(source->uc, source->amd64 ? ids64[index] : ids32[index], &value);
+            memcpy(output, (const uint8_t *)&value + piece->source_offset, (size_t)piece->size);
             break;
         }
-        case API_ABI_VECTOR:
-            for (uint64_t j = 0; j < piece->size; ++j) {
-                uint64_t offset = piece->source_offset + j;
-                output[j] = offset < 16
-                    ? source->cpu->fx[160 + piece->index * 16 + offset]
-                    : source->cpu->ymmh[piece->index * 16 + offset - 16];
-            }
+        case API_ABI_VECTOR: {
+            uint8_t vector[32] = {0};
+            uc_reg_read(source->uc, UC_X86_REG_YMM0 + piece->index, vector);
+            memcpy(output, vector + piece->source_offset, (size_t)piece->size);
             break;
+        }
         case API_ABI_X87: {
-            double value = x87_to_double(source->cpu->fx + 32 + piece->index * 16);
+            uint8_t fp[16] = {0};
+            uc_reg_read(source->uc, UC_X86_REG_FP0 + piece->index, fp);
+            double value = x87_to_double(fp);
             if (piece->size == 4) {
                 float narrow = (float)value;
                 memcpy(output, &narrow, 4);
@@ -229,8 +260,7 @@ static void value_fetch(const abi_source_t * source, const api_abi_location_t * 
             break;
         }
         case API_ABI_STACK:
-            memcpy(output, (const void *)(uintptr_t)(source->stack + piece->source_offset),
-                (size_t)piece->size);
+            call_read(source->stack + piece->source_offset, output, piece->size);
             break;
         }
     }
@@ -241,7 +271,7 @@ static void place_read(value_place_t place, uint64_t offset, void * out, uint64_
     switch (place.kind) {
     case VALUE_PLACE_FRAME: memcpy(out, place.bytes + offset, (size_t)size); break;
     case VALUE_PLACE_GUEST:
-        memcpy(out, (const void *)(uintptr_t)(place.address + offset), (size_t)size); break;
+        call_read(place.address + offset, out, size); break;
     }
 }
 
@@ -307,8 +337,8 @@ static void format_record(text_t * text, value_place_t place,
         }
         if ((type->kind == API_VALUE_ANSI_STRING || type->kind == API_VALUE_UNICODE_STRING)
             && field->name && strcmp(field->name, "Buffer") == 0) {
-            uintptr_t pointer = 0;
-            place_read(member, 0, &pointer, sizeof(pointer));
+            gaddr_t pointer = 0;
+            place_read(member, 0, &pointer, field->type->size);
             if (pointer == 0) put(text, "NULL", 4);
             else {
                 uint64_t unit = type->kind == API_VALUE_UNICODE_STRING ? 2 : 1;
@@ -406,21 +436,21 @@ static void format_value(text_t * text, value_place_t place,
     }
 }
 
-static uint8_t * call_capture_arguments(const runtime_cpu_state_t * cpu, gaddr_t stack,
+static uint8_t * call_capture_arguments(uc_engine * uc, gaddr_t stack,
     bool syscall, const api_signature_t * signature)
 {
     uint64_t size = 0;
     for (unsigned i = 0; i < signature->count; ++i) size += signature->args[i].value.type->size;
     if (!size) return NULL;
     uint8_t * arguments = common_alloc(size);
-    abi_source_t source = {cpu, stack, syscall};
+    abi_source_t source = {uc, call_amd64(uc), stack, syscall};
     uint64_t offset = 0;
     for (unsigned i = 0; i < signature->count; ++i) {
         const api_value_spec_t * value = &signature->args[i].value;
         if (value->location->mode == API_ABI_INDIRECT) {
-            uintptr_t address = 0;
-            value_fetch(&source, value->location, sizeof(address), (uint8_t *)&address);
-            memcpy(arguments + offset, (const void *)address, (size_t)value->type->size);
+            gaddr_t address = 0;
+            value_fetch(&source, value->location, source.amd64 ? 8 : 4, (uint8_t *)&address);
+            call_read(address, arguments + offset, value->type->size);
         } else value_fetch(&source, value->location, value->type->size, arguments + offset);
         offset += value->type->size;
     }
@@ -449,7 +479,7 @@ static void format_argument(text_t * line, const uint8_t * arguments,
 }
 
 static void call_log_complete(const char * name, const api_signature_t * signature,
-    const uint8_t * arguments, gaddr_t result_address, const runtime_cpu_state_t * returned)
+    const uint8_t * arguments, gaddr_t result_address, uc_engine * returned)
 {
     if (!signature) { trace_log("%s", name); return; }
     text_t line = {0};
@@ -467,7 +497,7 @@ static void call_log_complete(const char * name, const api_signature_t * signatu
             format_value(&line, (value_place_t){VALUE_PLACE_GUEST, NULL, result_address}, result->type, 0);
         } else {
             uint8_t * bytes = common_alloc(result->type->size);
-            abi_source_t source = {returned, 0, false};
+            abi_source_t source = {returned, call_amd64(returned), 0, false};
             value_fetch(&source, result->location, result->type->size, bytes);
             format_value(&line, (value_place_t){VALUE_PLACE_FRAME, bytes, 0}, result->type, 0);
             common_free(bytes);
@@ -501,29 +531,31 @@ static void record_call(call_state_t * state, const api_export_t * function,
     const api_signature_t * signature = function->signature;
     gaddr_t result_address = 0;
     if (signature && signature->ret.type && signature->ret.location->mode == API_ABI_INDIRECT) {
-        uintptr_t pointer = 0;
-        value_fetch(source, signature->ret.location, sizeof(pointer), (uint8_t *)&pointer);
+        gaddr_t pointer = 0;
+        value_fetch(source, signature->ret.location, source->amd64 ? 8 : 4, (uint8_t *)&pointer);
         result_address = pointer;
     }
     state->pending[state->pending_count++] = (call_pending_t){copy, signature,
-        signature ? call_capture_arguments(source->cpu, source->stack, source->syscall, signature) : NULL,
+        signature ? call_capture_arguments(source->uc, source->stack, source->syscall, signature) : NULL,
         return_pc, result_address};
 }
 
-void call_prepare(call_state_t * state, runtime_cpu_state_t * context,
+void call_prepare(call_state_t * state, uc_engine * uc,
     const api_export_t * function, gaddr_t stack, bool syscall, gaddr_t return_pc)
 {
     if (!function) return;
-    abi_source_t source = {context, stack, syscall};
+    abi_source_t source = {uc, call_amd64(uc), stack, syscall};
     record_call(state, function, &source, return_pc);
-    if (function->hook) context->pc = function->hook;
+    if (function->hook) uc_reg_write(uc, call_pc_register(uc), &function->hook);
 }
 
-void call_return(call_state_t * state, const runtime_cpu_state_t * returned)
+void call_return(call_state_t * state, uc_engine * returned)
 {
+    gaddr_t pc = 0;
+    uc_reg_read(returned, call_pc_register(returned), &pc);
     for (uint64_t i = state->pending_count; i != 0; --i) {
         call_pending_t * record = &state->pending[i - 1];
-        if (record->return_pc != returned->pc) continue;
+        if (record->return_pc != pc) continue;
         for (uint64_t j = state->pending_count; j > i; --j) {
             common_free(state->pending[j - 1].name);
             if (state->pending[j - 1].arguments) common_free(state->pending[j - 1].arguments);

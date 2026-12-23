@@ -135,7 +135,7 @@ typedef struct runtime_host_tls {
     runtime_thread_record_t * record;        /* 借用本线程全局记录。 */
     runtime_tls_view_t runtime_tls_view;             /* thread：静态 TLS 寻址视图 */
     gaddr_t runtime_thread_host_stack_allocation;    /* thread：线程自有 HOST 栈分配基址 */
-    context_thread_env_t context;                    /* context：两端线程环境保存值、续行槽与 NX 输入，类型见 context 的线程环境保存值声明 */
+    context_thread_env_t *context;                    /* context：唯一环境对象的低地址引用；完整 AMD64 SDK 布局归 context */
     call_state_t call;                               /* call：普通调用与 syscall 共用，仅 HOST 读写 */
 } runtime_host_tls_t;
 
@@ -145,16 +145,27 @@ extern __declspec(thread) runtime_host_tls_t runtime_host_tls_block;
 
 ## 执行流程
 
+### 进程初始化与线程存储
+
+进程级资源沿 loader 原 `InitOnce` 初始化。首次公开 Uc 构造的 `context_init`，以及后续公开构造的 `runtime_init`，在实际需要 HOST/GUEST 交接前按需取得本线程环境及 HOST/GUEST 两个 SDK 槽。DLL_PROCESS_ATTACH 不增加工作，DLL_THREAD_ATTACH 不准备线程环境。
+
+未接入线程首次触发我方受管 NX 时，先完成 NX 归属认领，再在原 SDK 来源的借用期内调用 `context_env_prepare`，取得环境和两槽并立即保存实际来源有效组。prepare 以 TLS 中实际环境引用复用已有存储；不增加全局初始化标记或线程 ready 状态。VEH 仅取得这份环境和系统存储，失败沿 context 原取得方致命边界处理；线程身份配对、自有 HOST 栈、日志及 Uc 建立继续在原 VEH 外流程进行。
+
+线程退出只清理实际配对的本线程资源。未接入线程直接返回 Windows 通知流程；已配对线程先结束消费者，再沿原 detach 释放其拥有资源。
+
 ### 首次线程接入与资源回收
+
+公开构造在实际交接前按需准备环境及 HOST/GUEST 系统槽。未接入线程首次 NX 完成归属认领后，在原 SDK 来源的借用期内调用同一 prepare 取得环境及两槽，将系统来源有效组保存到 GUEST 槽；VEH 外才配对、取得原有 HOST 栈和建立唯一 Uc。HOST 入口直接导入该槽，不构造 CPU 中转副本。
 
 首次接入发生在本真实线程尚无 Uc 时的受管 NX。后端模块已由 Windows 装载，当前 TEB 的系统 TLS 原表和模块索引可以定位模块块；`common_host_tls_slot == 0` 仅表示尚未配对。依据见 [PE TLS](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-section)。
 
 ```mermaid
 flowchart TD
-    NX["GUEST：真实线程进入受管地址"] --> VEH["VEH：原地保存必要 CPU 值、有效组与 XSTATE 范围<br/>随后改写系统恢复落点"]
+    NX["GUEST：首次 NX 已完成我方归属认领"] --> STORAGE["VEH 来源借用期：本线程缺少环境时调用同一 prepare<br/>取得唯一环境及 HOST/GUEST 两槽"]
+    STORAGE --> VEH["VEH：保存 SDK 来源至 GUEST 系统槽、记录有效组与 XSTATE 范围<br/>随后改写系统恢复落点"]
     VEH --> LAND["VEH 外 landing"]
     LAND --> HAS{"记录中已有 Uc？"}
-    HAS -->|无| OPEN["runtime_thread_open<br/>尚无配对时先建立 GUEST 来源配对<br/>再取得所需 HOST 栈及日志"]
+    HAS -->|无| OPEN["runtime_thread_open<br/>尚无配对时先建立 GUEST 来源配对<br/>再取得所需 HOST 栈；日志在 HOST 入口取得"]
     OPEN --> SWITCH["context_transfer 安装独立 HOST 栈及环境"]
     SWITCH --> NEW["HOST runtime_thread_entry<br/>建立唯一 Uc，按来源有效组合入 NX 输入"]
     NEW --> REG["runtime_thread_register：关联到已有记录"]
@@ -167,7 +178,7 @@ flowchart TD
     CORE -->|无公开调用方且执行意外返回| FATAL["runtime-fault.log 记录实际 uc_err 与原因，终止"]
 ```
 
-NX 输入仅含 Windows 来源有效组，缺席组按 [CONTEXT 转换规则](context.md#系统布局与复制)处理。系统异常指针的借用止于 VEH 返回，landing 消费保存值；VEH 中不取得资源、持锁或运行 Uc，约束见 [VEH](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nc-winnt-pvectored_exception_handler)。
+NX 输入仅含 Windows 来源有效组，缺席组按 [CONTEXT 转换规则](context.md#系统布局与复制)处理。系统异常指针的借用止于 VEH 返回，landing 消费保存值；VEH 仅在本线程实际缺槽时执行同一 prepare；不建立身份记录、持锁或运行 Uc，约束见 [VEH](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nc-winnt-pvectored_exception_handler)。
 
 ### 线程资源取得接口
 
@@ -175,7 +186,7 @@ NX 输入仅含 Windows 来源有效组，缺席组按 [CONTEXT 转换规则](co
 
 ### 线程自有 HOST 栈
 
-`RtlCreateUserStack` 返回的 StackBase、StackLimit、StackAllocationBase 用于形成 HOST 初始环境，最后一项对应 DeallocationStack。后续栈增长及即时 StackLimit 交 Windows；资源释放使用实际 allocation base，环境保存值按 [context](context.md#线程环境字段)维护。
+`RtlCreateUserStack` 返回的 StackBase、StackLimit、StackAllocationBase 用于形成 HOST 初始环境，最后一项对应 DeallocationStack。WoW64 首次 AMD64 NX 的 landing 直接运行本文件的 AMD64 `runtime_thread_open`，在原 GUEST 栈调用原生 `RtlCreateUserStack`，`ZeroBits=1` 将取得的真实 HOST 栈限定在低 31 位；commit/reserve 按原 x86 默认来源从 TEB32 的 PEB32 主映像 PE32 头读取后传入，避免原生入口用 AMD64 可选头解释 PE32 字段。reserve、commit、guard 和释放继续由原系统入口维护，不借用系统转换工作栈。取得后将同一 allocation 写入 PE32 TLS。当前代码仍把该低栈界限同时交付 HOST TEB32/TEB64，并通过统一 AMD64 现场恢复 x86 入口；这部分须按 [context 的原生接口边界](context.md#现场安装与续行原语)修正，不要求 Wine 为它改变系统工作帧。原 `context_env_open` 使用共享分配建立唯一 PE32 record，发布后由 context 建立原 `runtime_thread_entry` 的 HOST 执行环境。C32 日志工作在 HOST 入口补齐，不在高 GUEST 栈进行反向 ABI 调用。后续栈增长及即时 StackLimit 交 Windows；资源释放使用实际 allocation base，环境保存值按 [context](context.md#线程环境字段)维护。
 
 目标 TEB 安装到系统完成 CPU/SP 安装之间，只执行现场恢复必需的 ABI 指令及系统 stub。安装实际返回时恢复来源环境，在发现处按 [common 致命终止](../L1-common/trace.md#致命终止)记录后端诊断并终止。
 
@@ -183,13 +194,13 @@ NX 输入仅含 Windows 来源有效组，缺席组按 [CONTEXT 转换规则](co
 
 ```mermaid
 flowchart TD
-    PUBLIC["HOST：初始化 / 公开构造"] --> PAIRED{"common 定位槽已建立？"}
+    PUBLIC["HOST：公开构造<br/>context_init / runtime_init 按交接需要 prepare"] --> PAIRED{"common 定位槽已建立？"}
     PAIRED -->|否| HOSTPAIR["context_env_open(ORIGIN_HOST)"]
     PAIRED -->|是| PUBLICUC["runtime_init：建立公开 Uc"]
     HOSTPAIR --> PUBLICUC
-    NATIVE["GUEST：首次 NX 的 VEH 外 landing"] --> OPEN["runtime_thread_open<br/>context_env_open(ORIGIN_GUEST)<br/>RtlCreateUserStack 取得自有 HOST 栈"]
+    NATIVE["GUEST：首次认领 NX 在 SDK 借用期内 prepare 并保存<br/>随后进入 VEH 外 landing"] --> OPEN["runtime_thread_open<br/>context_env_open(ORIGIN_GUEST)<br/>RtlCreateUserStack 取得自有 HOST 栈"]
     OPEN --> FIRST["切入 HOST → runtime_thread_entry 建立线程 Uc"]
-    HOSTPAIR --> PAIR["context 持有：身份句柄、线程记录、唯一 HOST 现场存储<br/>TLS 借用记录指针；系统 TLS 根及模块块归 Windows"]
+    HOSTPAIR --> PAIR["context 配对持有：身份句柄、线程记录<br/>TLS 借用记录指针；系统 TLS 根及模块块归 Windows"]
     OPEN --> PAIR
     PUBLICUC --> REGISTER["runtime_thread_register<br/>身份叶锁内写记录的唯一 Uc 槽"]
     FIRST --> REGISTER
@@ -199,7 +210,9 @@ flowchart TD
     REOPEN --> REGISTER
     OPEN --> THREAD["thread 的 TLS 持有 HOST 栈分配基址和日志句柄<br/>固定样本表按需建立；trace 只借用日志句柄"]
     PUBLIC --> THREAD
-    DETACH["本线程 DLL_THREAD_DETACH → runtime_thread_detach"] --> HASUC{"记录的 Uc 槽非空？"}
+    DETACH["本线程 DLL_THREAD_DETACH → runtime_thread_detach"] --> PAIRED_EXIT{"本线程已配对？"}
+    PAIRED_EXIT -->|否| SYSTEM
+    PAIRED_EXIT -->|是| HASUC{"记录的 Uc 槽非空？"}
     HASUC -->|是| UNREG["先摘缓存登记，再清 Uc 槽，结束自有消费者"]
     HASUC -->|否| FREETHREAD
     UNREG --> WHICH{"Uc 由首次线程接入建立？"}
@@ -207,13 +220,15 @@ flowchart TD
     WHICH -->|否| OWNER["公开 Uc 仍归其调用方关闭"]
     FREEUC --> FREETHREAD["释放 pending 的自有存储与数组<br/>样本通知结束后仅释放样本表 allocation<br/>释放自有 HOST 栈、关闭日志"]
     OWNER --> FREETHREAD
-    FREETHREAD --> UNPAIR["context_env_close：身份叶锁内摘记录<br/>锁外释放 HOST 存储、关闭身份句柄、释放记录<br/>最后清 common 定位槽"]
+    FREETHREAD --> UNPAIR["context_env_close：身份叶锁内摘记录<br/>锁外释放 HOST/GUEST 系统存储及环境对象、关闭身份句柄、释放记录<br/>最后清 common 定位槽"]
     UNPAIR --> SYSTEM["Windows 继续通知及系统 TLS / 原 GUEST 栈回收"]
     PAIR -.持有至解除配对.-> UNPAIR
     THREAD -.持有至线程退出.-> FREETHREAD
 ```
 
-身份叶锁只保护记录链、身份字段和 Uc 槽；缓存字段使用 cache 叶锁。锁内不运行 Uc、不切域、不访问 guest 或调用分配 API，各类资源操作在锁外完成。跨线程查询仅借用记录，不延长目标寿命；样本负责 Get/Set、Suspend/Resume 及目标生命周期同步，具体时序见[线程控制](handler/thread.md#线程控制)。
+线程记录整类通过 `common_shared_alloc/free` 取得归还，PE32 编译器交付唯一记录容量；native 首次配对在原 `context_env_open` 内调用原生 `NtDuplicateObject`，按四字节字段发布同一记录、链根及 TLS 引用，解除配对沿原关闭及释放边界处理。
+
+身份叶锁为 `common_leaf_lock_t` 的单个四字节原子值；PE32 与 AMD64 对同一对象执行同宽 CAS acquire 与 release 存储，不将 PE32 SRWLOCK 交给 AMD64 系统锁接口。身份叶锁只保护记录链、身份字段和 Uc 槽；缓存字段使用 cache 叶锁。锁内不运行 Uc、不切域、不访问 guest 或调用分配 API，各类资源操作在锁外完成。跨线程查询仅借用记录，不延长目标寿命；样本负责 Get/Set、Suspend/Resume 及目标生命周期同步，具体时序见[线程控制](handler/thread.md#线程控制)。
 
 配对、HOST 存储及线程资源取得的实际失败沿[失败边界](#失败边界)处理；样本句柄请求错误仍由原 Windows API 返回。系统终止和通知范围见 [DllMain](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain)。
 
@@ -273,6 +288,9 @@ flowchart TD
 ## 状态、所有权与期限
 
 ### 后端 TLS 定位
+
+WoW64 AMD64 按实际 TEB64 的 WowTebOffset 找到 TEB32，读取 TEB32 的四字节 TLS 根、四字节模块表项以及 PE32 字段。TLS、record、call 和 Uc 仍保持 PE32 原布局与原所有者；所需字段位置由 PE32 编译器生成 `offsetof` 常量。TLS.context 唯一引用按 AMD64 编译器定义的环境，不能将其外层 TLS 或 record 强转为 AMD64 同名结构。静态样本表仍为四字节表项，仅供 TEB32 仿真寻址。
+
 
 用途是让 HOST/GUEST 的执行、handler 和日志访问同一份后端线程元数据。这里的 HOST 指后端模块及权威存储归属：当前执行在 GUEST 或已进入 x64 时，仍借用同一个模块块。TEB32/TEB64 则是系统架构视图，不能分别命名为 HOST TEB 与 GUEST TEB。Windows 系统表中的后端模块块只有一份，`common_host_tls_slot` 保存其内部 `runtime_host_tls_block` 的完整地址；它与样本模块块使用不同系统索引，不为两端分别建立模板块。样本寻址数组归[静态 TLS 寻址视图](#静态-tls-寻址视图)。
 

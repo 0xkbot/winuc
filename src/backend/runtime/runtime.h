@@ -41,12 +41,25 @@ typedef struct runtime_host_tls {
     runtime_thread_record_t * record;        /* 本线程全局线程记录指针；配对建立时写 */
     runtime_tls_view_t runtime_tls_view;             /* thread：静态 TLS 寻址视图 */
     gaddr_t runtime_thread_host_stack_allocation;    /* thread：线程自有 HOST 栈分配基址 */
-    context_thread_env_t context;                    /* context：两端线程环境保存值、续行槽与 NX 输入，类型见 context 的线程环境保存值声明 */
+    context_thread_env_t * context;                    /* context：两端线程环境保存值、续行槽与 NX 输入，类型见 context 的线程环境保存值声明 */
     call_state_t call;                               /* call：普通调用与 syscall 共用，仅 HOST 读写 */
 } runtime_host_tls_t;
 
 /* runtime/thread.c 的 HOST 承载版本唯一定义；与上述完整布局使用同源头。 */
 extern __declspec(thread) runtime_host_tls_t runtime_host_tls_block;
+/* PE32 owner layout facts; native readers consume pointer fields as four bytes. */
+extern uint32_t runtime_tls_block_offset;
+extern const uint32_t runtime_tls_record_offset, runtime_tls_context_offset;
+extern const uint32_t runtime_tls_view_offset, runtime_tls_view_allocation_offset;
+extern const uint32_t runtime_tls_view_root_offset, runtime_tls_view_root_written_offset;
+extern const uint32_t runtime_record_cache_offset;
+extern const uint32_t runtime_record_size, runtime_tls_host_stack_allocation_offset;
+#if defined(WINUC_WOW64_NATIVE)
+extern const uint32_t runtime_thread_entry_address;
+#else
+extern void (*const runtime_thread_entry_address)(void);
+#endif
+extern const uint32_t runtime_record_uc_offset, runtime_record_next_offset, runtime_record_identity_offset;
 
 typedef enum runtime_exception_cause {
     RUNTIME_EXCEPTION_ARCHITECTURAL, /* 普通架构事件；转换结合 vector 与实际 CPU 解释。 */
@@ -150,14 +163,14 @@ void runtime_tls_prepare(void);
 void runtime_thread_detach(void);
 /* thread.c 唯一持有；context 配对发布/摘除与 thread 查询/关联使用同一身份叶锁。 */
 extern runtime_thread_record_t * thread_record_head;
-extern SRWLOCK thread_index_lock;
+extern common_leaf_lock_t thread_index_lock;
 void runtime_thread_entry(void);
 void runtime_thread_register(uc_engine * uc);
 void runtime_thread_unregister(void);
 runtime_thread_record_t * runtime_thread_find(uint64_t handle);
 void runtime_exception_init(void);
 bool runtime_exception_convert(uc_engine * uc, const runtime_exception_facts_t * fault,
-    EXCEPTION_RECORD64 * exception, runtime_cpu_state_t * cpu);
+    EXCEPTION_RECORD64 * exception);
 __declspec(noreturn) void runtime_exception_raise(EXCEPTION_RECORD * record, CONTEXT * fault, BOOLEAN first);
 void uc_win_x86_cpuid(uc_engine * uc, unsigned leaf, unsigned sub, unsigned * regs);
 

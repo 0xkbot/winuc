@@ -12,19 +12,29 @@ typedef struct api_export {
     const char * name;       /* 普通项借用模块名称区，ordinal-only 为 NULL；syscall 项借用静态定义名称，NULL 表示空槽。 */
     uint32_t ordinal;                /* 普通导出序号；syscall 项置 0，不消费。 */
     uint32_t rva;                    /* 普通导出 RVA，forwarder 保留字符串 RVA；syscall 项置 0，不消费。 */
-    uintptr_t target;                  /* 本模式的键：普通项为真实地址，未解析为 0；syscall 项为实际 uint32_t 服务号扩展值，0 号有效。 */
-    uintptr_t hook;                   /* 同一 API handler 的实际 ABI 入口；0 沿本模式原目标执行。 */
+    gaddr_t target;                  /* 本模式的键：普通项为真实地址，未解析为 0；syscall 项为实际 uint32_t 服务号扩展值，0 号有效。 */
+    gaddr_t hook;                   /* 同一 API handler 的实际 ABI 入口；0 沿本模式原目标执行。 */
     const api_signature_t * signature; /* 当前 ABI 的生成签名借用；有名称而无签名时只打印名称。 */
 } api_export_t;
 /* 静态 handler 定义：按导出函数名匹配 handler 与签名，编译期由宏写入所属 DLL 的静态表；
- * 名称、hook、signature 与 function 使用承载 ABI 的原生指针/地址槽；PE32 为4字节。
+ * 名称、signature 与 function 使用承载 ABI 的原生指针；PE32 为4字节。
+ * hook/target 为 gaddr_t 的真实代码地址数值。
  * 普通与 syscall 定义分别放所属 ABI 的两类注册节；模式由登记类别确定，不增加模式字段。
  * 装载时按 DLL 名和导出名匹配，function 指向本模式的 api_export_t，实际卸载时清零。
  * 原函数调用从普通定义的 function->target 取得地址，不把 syscall 定义中的服务号当作地址。
  * 不按 ordinal 匹配；本模式 hook 非 0 或 signature 非 NULL 才有实际干预或签名消费者。 */
 typedef struct api_export_define {
     const char * name;       /* 该 DLL 的导出函数名（ASCII）。 */
-    uintptr_t hook;                   /* 同一 API handler 的实际 ABI 入口地址。 */
+    /* PE32 DIR32 relocation initializes the same 8-byte code-address slot.
+     * Only static initialization uses hook_address; consumers use hook. */
+#if defined(_WIN64)
+    gaddr_t hook;
+#else
+    union {
+        gaddr_t hook;
+        struct { uintptr_t low; uint32_t high; } hook_address;
+    };
+#endif
     const api_signature_t * signature; /* 当前 ABI 的生成签名对象；显式无签名登记为 NULL。 */
     struct api_export * function; /* 装载匹配后指向本模式函数项；卸载清零，不取得原系统映像所有权。 */
 } api_export_define_t;
@@ -123,27 +133,26 @@ struct call_state {
  * 初值为零；停止、执行返回、未处理异常通知不清除；Uc 关闭逐条释放 name/arguments，再释放 pending 并清零三个字段。
  * 每个存活Uc使用本线程唯一state；不因停止、执行返回或未处理异常通知回收pending。 */
 /* 本线程 HOST、非 VEH、无项目锁；function 是实际地址或服务号查询的借用结果。
- * context 已持原路径 GUEST 现场；NULL 或无 hook 时保留原执行目标与寄存器。
+ * uc 持有原路径 GUEST 逻辑 CPU；NULL 或无 hook 时保留原执行目标与寄存器。
  * 有 hook 时只选择既定入口；handler 原型与实际调用函数一致，自行处理自身真实 ABI 参数。
  * 公共 call 不组织或转换执行参数，不增加 ABI 包或通用调用层；signature 不控制执行。
  * stack/syscall/return_pc 只供入口日志取值与真实返回观察，不构造执行参数或返回协议。
- * state/context/function 借用至返回，私有分配可阻塞；不保存完整 CPU 或持久调用模式。 */
-void call_prepare(call_state_t * state, runtime_cpu_state_t * context,
+ * state/uc/function 借用至返回，私有分配可阻塞；不保存完整 CPU 或持久调用模式。 */
+void call_prepare(call_state_t * state, uc_engine * uc,
     const api_export_t * function, gaddr_t stack, bool syscall, gaddr_t return_pc);
 /* 相同调用约束；真实返回 PC 匹配才打印并释放记录；未匹配保留全部记录。
- * returned 借用已有 CPU，日志同步 IO 可阻塞，不另采寄存器。 */
-void call_return(call_state_t * state, const runtime_cpu_state_t * returned);
+ * uc 借用同一逻辑 CPU；按签名片段读所需寄存器，日志同步 IO 可阻塞。 */
+void call_return(call_state_t * state, uc_engine * uc);
 /* call.c 实现；实际 ntdll 登记帧，HOST、非 VEH、无项目锁；读取真实入口，不执行或改写映像。
  * 已选服务的实际解析失败沿 common 终止，不以硬编码、排序或相邻入口推算编号。 */
-uint32_t syscall_number(gaddr_t target);
+uint32_t syscall_number(gaddr_t target, bool amd64);
 extern const api_export_module_t * const api_exports_begin;
 extern const api_export_module_t * const api_exports_end;
 extern const api_export_module_t * const api_syscalls_begin;
 extern const api_export_module_t * const api_syscalls_end;
-#if defined(_WIN64)
 extern const api_signature_t * const sigdb_x64_table[];
 extern const size_t sigdb_x64_count;
-#else
+#if !defined(_WIN64)
 extern const api_signature_t * const sigdb_x86_table[];
 extern const size_t sigdb_x86_count;
 #endif
@@ -152,7 +161,7 @@ extern const size_t sigdb_x86_count;
  * 调用方维持模块使用与卸载同步；不执行目标、不读取映像。 */
 const api_export_t * api_match(gaddr_t target);
 /* 同一借用约束；号码为完整 EAX，0 号有效，未覆盖返回 NULL；非 VEH。 */
-const api_export_t * api_match_syscall(uint32_t number);
+const api_export_t * api_match_syscall(uint32_t number, bool amd64);
 /* HOST 初始化、guest 执行前、无项目锁、非 VEH。实际系统或资源失败沿 common。 */
 void api_init(void);
 /* 初始化遍历或系统同步装载通知；只在调用内借用系统映像信息。
@@ -175,6 +184,12 @@ const api_signature_t * sigdb_find(const char * name);
 void api_methods_record(api_export_t * methods, uint64_t count);
 char * call_format_wide(const wchar_t * text, uint64_t count);
 
+#pragma section("ucapn$a", read)
+#pragma section("ucapn$m", read)
+#pragma section("ucapn$z", read)
+#pragma section("ucsyn$a", read)
+#pragma section("ucsyn$m", read)
+#pragma section("ucsyn$z", read)
 #pragma section("ucapi$a", read)
 #pragma section("ucapi$m", read)
 #pragma section("ucapi$z", read)
@@ -188,15 +203,28 @@ char * call_format_wide(const wchar_t * text, uint64_t count);
 #else
 #define API_SIGNATURE(name) sigdb_x86_signature_##name
 #endif
-#define API_EXPORT(name, hook) {#name, (uintptr_t)_Generic((hook), __typeof__(&name): (hook), int: (hook)), &API_SIGNATURE(name), NULL}
-#define API_EXPORT_UNSIGNED(name, hook) {#name, (uintptr_t)(hook), NULL, NULL}
-#define API_SYSCALL(name, hook) {#name, (uintptr_t)(hook), &API_SIGNATURE(name), NULL}
+#if defined(_WIN64)
+#define API_HOOK_ADDRESS(value) .hook = (gaddr_t)(uintptr_t)(value)
+#else
+#define API_HOOK_ADDRESS(value) .hook_address = {(uintptr_t)(value), 0}
+#endif
+#define API_EXPORT(name, hook) {#name, API_HOOK_ADDRESS(_Generic((hook), __typeof__(&name): (hook), int: (hook))), &API_SIGNATURE(name), NULL}
+#define API_EXPORT_UNSIGNED(name, hook) {#name, API_HOOK_ADDRESS(hook), NULL, NULL}
+#define API_SYSCALL(name, hook) {#name, API_HOOK_ADDRESS(hook), &API_SIGNATURE(name), NULL}
 #define API_EXPORT_MODULE(module, table) \
     __declspec(allocate("ucapi$m")) __attribute__((used)) static const api_export_module_t * const table##_registration = \
         &(const api_export_module_t){module, table, sizeof(table) / sizeof((table)[0])}
 #define API_SYSCALL_MODULE(module, table) \
     __declspec(allocate("ucsys$m")) __attribute__((used)) static const api_export_module_t * const table##_registration = \
         &(const api_export_module_t){module, table, sizeof(table) / sizeof((table)[0])}
+/* The existing NT body binds the original entry in its actual calling ABI. */
+#if defined(WINUC_WOW64_NATIVE)
+#define HANDLER_LOCAL
+#define HANDLER_ORIGINAL(name, binding) ((gaddr_t)(uintptr_t)&name)
+#else
+#define HANDLER_LOCAL static
+#define HANDLER_ORIGINAL(name, binding) ((binding).function->target)
+#endif
 /* A concrete NT instruction entry, expanded at compile time in its handler TU.
  * parameters is the exact business prototype; x86_slots counts machine words,
  * and x64_stack_slots counts the fixed stack arguments after R10/RDX/R8/R9.
@@ -205,9 +233,18 @@ char * call_format_wide(const wchar_t * text, uint64_t count);
  * The expansion requires the actual runtime/uc layouts visible at its use. */
 #define HANDLER_ASM_STRING_INNER(value) #value
 #define HANDLER_ASM_STRING(value) HANDLER_ASM_STRING_INNER(value)
+#if defined(WINUC_WOW64_NATIVE)
+#define HANDLER_NEXT_PC_ASM \
+    "movl runtime_tls_record_offset(%%rip), %%ecx\nmovl (%%rax,%%rcx), %%eax\n" \
+    "movl runtime_record_uc_offset(%%rip), %%ecx\nmovl (%%rax,%%rcx), %%eax\n" \
+    "movl runtime_uc_syscall_next_offset(%%rip), %%ecx\nmovq (%%rax,%%rcx), %%rax\n"
+#else
+#define HANDLER_NEXT_PC_ASM \
+    "movq %c[record](%%rax), %%rax\nmovq %c[uc](%%rax), %%rax\nmovq %c[next](%%rax), %%rax\n"
+#endif
 #if defined(_WIN64)
 #define HANDLER_INSTRUCTION_ENTRY(name, body, parameters, x86_slots, x64_stack_slots) \
-    static __attribute__((used, naked)) NTSTATUS NTAPI name parameters \
+    HANDLER_LOCAL __attribute__((used, naked)) NTSTATUS NTAPI name parameters \
     { \
         __asm__ volatile( \
             "pushfq\n" \
@@ -220,9 +257,8 @@ char * call_format_wide(const wchar_t * text, uint64_t count);
             "movq %%r8, -32(%%rbp)\nmovq %%r9, -40(%%rbp)\n" \
             "movq 8(%%rbp), %%rax\nmovq %%rax, -48(%%rbp)\ncld\n" \
             "call %c[tls]\n" \
-            "movq %c[record](%%rax), %%rax\n" \
-            "movq %c[uc](%%rax), %%rax\n" \
-            "movq %c[next](%%rax), %%rax\nmovq %%rax, 8(%%rbp)\n" \
+            HANDLER_NEXT_PC_ASM \
+            "movq %%rax, 8(%%rbp)\n" \
             ".set .Lhandler_arg%=, 0\n" \
             ".rept " HANDLER_ASM_STRING(x64_stack_slots) "\n" \
             "movq (56 + 8 * .Lhandler_arg%=)(%%rbp), %%rax\n" \
@@ -242,7 +278,7 @@ char * call_format_wide(const wchar_t * text, uint64_t count);
     }
 #else
 #define HANDLER_INSTRUCTION_ENTRY(name, body, parameters, x86_slots, x64_stack_slots) \
-    static __attribute__((used, naked)) NTSTATUS NTAPI name parameters \
+    HANDLER_LOCAL __attribute__((used, naked)) NTSTATUS NTAPI name parameters \
     { \
         __asm__ volatile( \
             "pushfl\npushl %%ebp\nmovl %%esp, %%ebp\n" \

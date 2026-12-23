@@ -15,54 +15,31 @@ typedef struct runtime_cpu_segment {
     uint32_t limit, flags;  /* 实际段描述符的界限与属性；转换和译码消费。 */
     uint16_t selector;      /* 当前 CPU / CONTEXT 的选择子；安装时消费。 */
 } runtime_cpu_segment_t;
-/* Uc 导出或 Windows 现场转换填写，接收端导入/安装消费。
- * Windows 输入只读取实际有效组，原系统指针不跨 landing 保存；实际交接结果必须先于 helper 覆盖取得。
- * 原硬件 FP 输入为 FXSAVE[0,512)、XSAVE header[512,576)、AVX 上半部[576,832)；
- * 直接合入 fx/ymmh，不先创建扩展 CONTEXT 副本。AVX 以系统启用及原header的有效mask为准。
- * x86 输入提供本构建的8个整数/向量寄存器，AMD64 提供16个；只合入实际有效组。
- * 未处理异常通知使用系统给出的故障 CONTEXT，不采落点现场，不宣称已展开或已完成调用。
- * CPU导出写本次安装CONTEXT，XSTATE由系统定位；线程Set按请求组保留其余现有值。
- * Windows CopyContext/RtlCopyContext负责系统组复制；CPU的x87 tag及FNSAVE/FXSAVE由下方语义算法转换。
- * x86仅Set浮点组保留SSE/AVX；x64 FLOATING_POINT包含MXCSR，不扩展为全量保存义务。
- * 存储由实际调用帧或环境模块的 context_nx_cpu 单次输入槽持有，
- * 不取得 CPU 或系统栈所有权；NX 槽还必须按原 flags/XSTATE 有效组消费。 */
-typedef struct runtime_cpu_state {
-#if defined(_WIN64)
-    uint64_t gpr[16];
-#else
-    uint64_t gpr[8];
-#endif
-    uint64_t pc;                      /* 实际续行或故障 PC，不截断高位。 */
-    uint32_t eflags;                  /* 保留样本原 TF；NX 先采集此值，再清改写安装记录的 TF。
-                                      * 回 GUEST 时合入已接受的现场修改并经 NtContinue 安装；HOST 不使用单步。 */
-    uint8_t fx[512];                  /* 本次 x87/SSE 的 FXSAVE 表示。 */
-#if defined(_WIN64)
-    uint8_t ymmh[256];
-#else
-    uint8_t ymmh[128];
-#endif
-    runtime_cpu_segment_t segment[6]; /* ES/CS/SS/DS/FS/GS 的本次描述符缓存。 */
-} runtime_cpu_state_t;
-
 /* 实际Windows线程初态，用于CPU attach；不作为长期执行现场。 */
 typedef struct runtime_x86_platform {
     gaddr_t teb;            /* 当前实际线程TEB地址，CPU初态与线程环境安装消费。 */
     runtime_cpu_segment_t segment[6]; /* 本次读取的实际段初态，CPU attach 消费。 */
+    runtime_cpu_segment_t amd64_cs_segment; /* 实际AMD64平台代码段，非另一份CPU初态。 */
+    gaddr_t teb64;
 } runtime_x86_platform_t;
 
-/* 当前 HOST/GUEST 普通帧的数据访问；不运行 Uc、不调用 hook、不切换上下文。
- * 跨线程时由样本维持目标 CPU 同步与寿命，state 仅本次借用。 */
-void uc_win_x86_state_get(uc_engine * uc, runtime_cpu_state_t * state);
-void uc_win_x86_state_set(uc_engine * uc, const runtime_cpu_state_t * state);
+/* 本编译 ABI 的 SDK 现场直接转换同一 Uc；仅更新 flags/xstate 表示的组。 */
+void uc_win_x86_context_get(uc_engine *uc, CONTEXT *out);
+void uc_win_x86_context_set(uc_engine *uc, const CONTEXT *source, DWORD flags, uint64_t xstate);
 
 /* 当前实际线程，借用 out 至返回；无分配或项目锁，不运行 Uc。 */
 void runtime_x86_platform(runtime_x86_platform_t * out);
 /* 真实 RtlAddVectoredExceptionHandler 成功且 First 非零后调用；非 VEH、无调用方锁。
  * 只维护本 ABI 的后端链首；Add/Remove 失败在释放叶锁后沿 common 终止。 */
 void runtime_veh_rehead(void);
-#if !defined(_WIN64)
-void context_fx_to_fnsave(const uint8_t * fx, FLOATING_SAVE_AREA * floating);
-void context_fnsave_to_fx(uint8_t * fx, const FLOATING_SAVE_AREA * floating);
+#if !defined(_WIN64) || defined(WINUC_WOW64_NATIVE)
+#if defined(WINUC_WOW64_NATIVE)
+typedef WOW64_FLOATING_SAVE_AREA context_floating_save_t;
+#else
+typedef FLOATING_SAVE_AREA context_floating_save_t;
+#endif
+void context_fx_to_fnsave(const uint8_t * fx, context_floating_save_t * floating);
+void context_fnsave_to_fx(uint8_t * fx, const context_floating_save_t * floating);
 #endif
 
 /* context.c 中 runtime_host_tls_t.context 字段的类型（runtime.h 引用，runtime_host_tls_t 定义见 [thread 的后端线程 TLS 统一布局](../thread.md#后端线程-tls-统一布局)）；HOST 承载版本随唯一块定义。
@@ -71,6 +48,28 @@ void context_fnsave_to_fx(uint8_t * fx, const FLOATING_SAVE_AREA * floating);
  * 数据跨公开停止及 Uc 关闭保留，随本线程环境回收。
  * 不保存系统静态 TLS 根；系统表及模块块沿 Windows 原流程，样本表归 thread。
  * 栈地址仅借用；采集与安装不持项目叶锁、不分配，不增加空值兜底或可读性预检。 */
+#if defined(WINUC_WOW64)
+typedef struct context_thread_env context_thread_env_t;
+#elif defined(WINUC_WOW64_NATIVE)
+typedef struct context_teb32_values {
+    uint32_t stack_base, stack_limit, deallocation_stack;
+    uint32_t guaranteed_stack, last_error, last_status, exception_list;
+} context_teb32_values_t;
+typedef struct context_teb64_values {
+    gaddr_t stack_base, stack_limit, deallocation_stack;
+    uint32_t guaranteed_stack, last_error, last_status;
+} context_teb64_values_t;
+typedef struct context_thread_env {
+    context_teb32_values_t host_teb32, guest_teb32;
+    context_teb64_values_t host_teb64, guest_teb64;
+    void *host_allocation;
+    CONTEXT *host_context;
+    void *guest_allocation;
+    CONTEXT *guest_context;
+    DWORD guest_source_flags;
+    uint64_t guest_source_xstate;
+} context_thread_env_t;
+#else
 typedef struct context_thread_env {
     /* StackBase/Limit 为系统当前边界，DeallocationStack 仅用于该端环境安装，
      * 自有 reservation 的释放地址仍由实际取得方唯一持有。 */
@@ -90,18 +89,22 @@ typedef struct context_thread_env {
      * 普通切出和已暂停目标的采集均写此槽；恢复消费后 ContextFlags 清零。 */
     void * host_allocation;
     CONTEXT * host_context;
-    /* 单次 NX 输入槽；WoW64 只保存 x86 异常现场，原生 x64 后端保存 AMD64 异常现场。
-     * VEH 按来源有效组填值，HOST 导入同一 Uc 时消费，导入后结束。 */
-    runtime_cpu_state_t context_nx_cpu;
-    DWORD context_nx_flags;
-    uint64_t context_nx_xstate;
+    void * guest_allocation;
+    CONTEXT * guest_context;
+    DWORD guest_source_flags;
+    uint64_t guest_source_xstate;
 } context_thread_env_t;
+#endif
 /* context_env_open 的本次输入，不在配对状态中保存。 */
 typedef enum context_env_origin {
     CONTEXT_ENV_ORIGIN_HOST,   /* 初始化线程与公开构造线程，当前实际环境属 HOST。 */
     CONTEXT_ENV_ORIGIN_GUEST,  /* 首个受管 NX，当前实际环境属 GUEST。 */
 } context_env_origin_t;
 
+/* context.c；公开构造的 context_init/runtime_init，或首次我方 NX 的系统来源借用期。
+ * 已有环境直接复用；缺少时取得唯一环境及两 SDK 槽，不建立 record/Uc。
+ * DLL_THREAD_ATTACH 不取得这些资源，不保留系统输入指针。 */
+void context_env_prepare(void);
 /* context.c；当前真实线程、VEH 外、无项目锁；仅在 common_host_tls_slot 为 0 时调用。
  * 保存来源端非 TLS 环境，建立另一端实际需要的栈边界、错误值和异常环境初值。
  * 在 Windows 已创建的唯一后端模块块中取得 runtime_host_tls_block，
@@ -109,9 +112,9 @@ typedef enum context_env_origin {
  * 首次 NX 输入仍位于同一模块块，不搬移、不复制整个 TLS 块，不取得另一份 Uc。
  * 记录及身份句柄实际取得失败沿 common 致命边界，不交付不完整配对。 */
 void context_env_open(context_env_origin_t origin);
-/* context.c；runtime_thread_detach 在自有资源消费者结束后调用，VEH 外、无项目锁。
- * 身份叶锁内摘除线程记录；锁外释放配对环境的唯一 HOST 存储、关闭身份句柄
- * 并释放记录，最后清除 common 定位槽。
+/* context.c；runtime_thread_detach 在已配对线程的自有资源消费者结束后调用，VEH 外、无项目锁。
+ * 身份叶锁内摘除线程记录；锁外关闭身份句柄、释放记录并清除本线程记录引用与 common 定位槽，
+ * 再释放 HOST/GUEST 两 SDK allocation 与环境对象，清除本线程环境引用。
  * 不释放系统 TLS 表、模块数据块或 guest 自有指针，不恢复 origin。
  * Windows 继续原通知和系统 TLS 最终回收；实际自有资源失败沿 common 致命边界。 */
 void context_env_close(void);
@@ -122,24 +125,38 @@ typedef struct runtime_thread_record runtime_thread_record_t;
 void context_thread_suspend(runtime_thread_record_t * record);
 void context_thread_resume(runtime_thread_record_t * record);
 WINBASEAPI BOOL WINAPI InitializeContext2(PVOID buffer, DWORD flags, PCONTEXT * context, PDWORD length, ULONG64 compaction_mask);
+extern uint16_t context_host_cs, context_host_ss;
 extern uint64_t g_context_size;
 extern DWORD g_context_flags;
 extern uint64_t g_context_xstate;
 /* HOST 初始化、guest 执行前；无项目锁、非 VEH。建立系统布局、配对与本 ABI VEH。 */
+#if defined(WINUC_WOW64_NATIVE)
+void context_init(gaddr_t ntdll);
+#else
 void context_init(void);
-void context_host_capture(CONTEXT * out) __attribute__((returns_twice));
-void context_guest_export(uc_engine * uc, CONTEXT * out);
-void context_guest_import(uc_engine * uc, const CONTEXT * source, DWORD flags, uint64_t xstate);
-/* System/CPU conversion, shared by ordinary transfer and the VEH input producer.
- * No Uc access, allocation or locks; only groups present in flags/xstate are read or written. */
-void context_cpu_read(runtime_cpu_state_t * cpu, const CONTEXT * source, DWORD flags, uint64_t xstate);
-void context_cpu_write(const runtime_cpu_state_t * cpu, CONTEXT * target);
+#endif
+void context_host_capture(void * out) __attribute__((returns_twice));
+void context_guest_export(uc_engine * uc, void * out);
+void context_guest_save(const void *source, DWORD flags, uint64_t xstate);
+void context_guest_import(uc_engine *uc);
+extern const uint32_t context_system_flags_offset, context_system_eflags_offset;
+extern const uint32_t context_system_pc_offset, context_system_sp_offset;
+extern const uint32_t context_system_cx_offset, context_system_dx_offset;
+extern const uint32_t context_host_pointer_offset, context_guest_pointer_offset;
+extern const uint32_t context_host_stack_base_offset, context_host_stack_limit_offset;
+extern const uint32_t context_host_stack_allocation_offset;
+extern const uint32_t context_guest_stack_base_offset, context_guest_stack_limit_offset;
+extern const uint32_t context_guest_stack_allocation_offset;
+extern const uint32_t context_guest_teb32_fields[7], context_guest_teb64_fields[6];
+extern const uint32_t context_guest_teb64_stack_base_offset;
+extern const uint32_t context_guest_teb64_stack_limit_offset;
+extern const uint32_t context_guest_teb64_stack_allocation_offset;
 /* 无项目锁、非 VEH；thread/next 只借用本次，来源 CPU 已由实际生产者保存。
  * 保存来源 TEB 字段并安装目标环境与 CPU；不改系统 TLS 根。
  * 当前线程使用 NtContinue，成功到目标续行、不沿本次调用返回；实际返回则恢复来源环境并终止。
  * 已暂停目标使用 SetThreadContext，成功返回且保持系统挂起；恢复 HOST 后清零其已消费的 ContextFlags。
  * 目标同步与生命周期归调用方；系统采集和安装实际失败在发现处沿 common。 */
-void context_transfer(runtime_thread_record_t * thread, bool to_guest, const CONTEXT * next);
+void context_transfer(runtime_thread_record_t * thread, bool to_guest, const void * next);
 void context_landing(void);
 __declspec(noreturn) void context_first_landing(void);
 bool context_veh_register(void);

@@ -2,9 +2,29 @@
 #define WINUC_MEMORY_H
 #include "backend/common/common.h"
 #include <unicorn/unicorn.h>
+#if defined(WINUC_WOW64_NATIVE)
+/* 当前真实AMD64帧，非VEH、无锁；系统SDK输出仅借用本次调用。 */
+NTSTATUS memory_bind_ntdll(gaddr_t ntdll);
+NTSTATUS memory_query_system(gaddr_t address, MEMORY_BASIC_INFORMATION64 *information);
+NTSTATUS memory_allocate_system(gaddr_t *base, uint64_t *size, DWORD type, DWORD protection);
+NTSTATUS memory_protect_system(gaddr_t *base, uint64_t *size, DWORD protection, DWORD *old);
+NTSTATUS memory_free_system(gaddr_t *base, uint64_t *size, DWORD type);
+NTSTATUS memory_flush_system(gaddr_t base, uint64_t size);
+void memory_read_system(gaddr_t address, void *bytes, uint64_t size);
+void memory_write_system(gaddr_t address, const void *bytes, uint64_t size);
+#endif
 typedef struct runtime_atomic_value {
     uint64_t lo, hi; /* CAS的compare/new输入或observed输出；16字节用lo/hi，小宽度只用lo。 */
 } runtime_atomic_value_t;
+#if !defined(_WIN64)
+/* PE32 HOST调用的具体ABI边界；完整访问结果及消费者期限同原入口。 */
+uc_err wow64_mem_access(uc_engine *uc, uint64_t address, uint32_t prot,
+    void *bytes, uint64_t size, bool write);
+void wow64_atomic_cmpxchg(gaddr_t address, unsigned size,
+    const runtime_atomic_value_t *compare, const runtime_atomic_value_t *value,
+    runtime_atomic_value_t *observed);
+#endif
+
 /* memory.h，调用方cputlb；本承载线程、无项目锁、非VEH。直接路径的R/W与对齐由实际TLB语义满足，宽度由当前HOST可执行的原子指令承担；其余使用既有GUEST实际CAS。 */
 /* compare/value 由调用方持有，observed 在正常返回写入真实旧值；不分配或等待。 */
 void runtime_atomic_cmpxchg_direct(uint64_t address, unsigned size,

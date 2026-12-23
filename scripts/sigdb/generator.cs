@@ -89,6 +89,7 @@ public static class SigdbGenerator
     static Dictionary<string, Signature> signatures = new Dictionary<string, Signature>();
     static Dictionary<IntPtr, string> sources = new Dictionary<IntPtr, string>();
     static long pointerSize;
+    static bool ntOnlyGeneration;
     static string resourceDir, parseKey;
 
     static string Str(CXString s)
@@ -333,6 +334,7 @@ public static class SigdbGenerator
         if (path.StartsWith(resourceDir, StringComparison.OrdinalIgnoreCase))
             return; // clang 自带头文件（intrinsic 等）
         string name = Str(clang_getCursorSpelling(cursor));
+        if (ntOnlyGeneration && !name.StartsWith("Nt", StringComparison.Ordinal)) return;
         string mangled = Str(clang_Cursor_getMangling(cursor));
         // Both fixed targets use MSVC linkage: C++ identities start with '?'.
         // Bare C export names remain available alongside their own decoration.
@@ -377,6 +379,7 @@ public static class SigdbGenerator
 
     static void Interface(CXCursor cursor)
     {
+        if (ntOnlyGeneration) return;
         string record = Str(clang_getCursorSpelling(cursor));
         if (!record.EndsWith("Vtbl", StringComparison.Ordinal))
             return;
@@ -593,11 +596,12 @@ public static class SigdbGenerator
         return true;
     }
 
-    public static int Run(string libclang, string groups, string output, string target, long pointer, string[] includes)
+    public static int Run(string libclang, string groups, string output, string target, long pointer, string[] includes, bool ntOnly)
     {
         if (LoadLibraryW(libclang) == IntPtr.Zero)
             throw new Exception("LoadLibraryW " + libclang + " failed: " + Marshal.GetLastWin32Error());
         pointerSize = pointer;
+        ntOnlyGeneration = ntOnly;
         resourceDir = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(libclang), "..", "lib", "clang")) + "\\";
         string[] resources = Directory.GetDirectories(resourceDir);
         Array.Sort(resources, StringComparer.Ordinal);
@@ -606,6 +610,7 @@ public static class SigdbGenerator
         Array.Sort(headers, StringComparer.Ordinal);
         IntPtr index = clang_createIndex(0, 0);
         foreach (string header in headers) {
+            if (ntOnly && Path.GetFileName(header) != "00-foundation.c") continue;
             string extension = Path.GetExtension(header);
             if (extension != ".c" && extension != ".cpp") continue;
             bool cpp = extension == ".cpp";
@@ -641,17 +646,19 @@ public static class SigdbGenerator
             clang_disposeTranslationUnit(tu);
         }
         clang_disposeIndex(index);
-        Emit(output, target);
+        Emit(output, target, ntOnly);
         Console.WriteLine("sigdb " + target + ": " + signatures.Count + " names, " + nodes.Count + " types, " + locations.Count + " locations");
         return 0;
     }
 
     static string Type(int id) { return "&sigdb_types[" + id + "]"; }
 
-    static void Emit(string output, string target)
+    static void Emit(string output, string target, bool ntOnly)
     {
         string prefix = pointerSize == 8 ? "sigdb_x64" : "sigdb_x86";
-        List<string> names = new List<string>(signatures.Keys);
+        List<string> names = new List<string>();
+        foreach (string name in signatures.Keys)
+            if (!ntOnly || name.StartsWith("Nt", StringComparison.Ordinal)) names.Add(name);
         names.Sort(string.CompareOrdinal);
         StringBuilder b = new StringBuilder();
         b.Append("/* 生成文件：scripts/gen-sigdb.ps1（" + target + "），仅供承载 ABI，不入库。契约见 docs/modules/L2-runtime/api.md#签名生成器。 */\n");

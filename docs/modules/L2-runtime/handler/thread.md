@@ -223,7 +223,7 @@ VCH 专项适配暂不纳入当前设计和审计范围，实际样本触发后�
 
 ## 状态、所有权与期限
 
-Suspend 保存的 HOST 系统现场由目标 `context_thread_env_t.host_context` 唯一持有，与普通切换共用，Resume 读取并安装，包含硬件调试组；非 CPU 环境复用目标既有 context 字段，handler 不维护挂起计数或额外阶段，见[线程职责](#线程职责)。现场内容从成功捕获到对应恢复安装期间有效，存储跨 Uc 关闭保留，解除配对释放。该槽在普通切出时保存真实 HOST 续行，在暂停后保存被中断 HOST 指令的现场；两种用途按实际恢复所需组写入，均不建立 GUEST CPU 镜像。Get/Set 的临时 CPU 值使用已有 `runtime_cpu_state_t`，虚拟调试寄存器直接在目标 Uc 与本帧 CONTEXT 之间转换；不建立 CPU/debug 中转包、参数包、found 输出槽或 read/write owner 入口。`runtime_thread_find` 返回目标记录的借用指针，handler 读取其中的唯一 Uc；本次消费者不经宿主宽度收窄，不重复定位同一目标。Get/Set 的临时 CPU 和 CONTEXT 由本次调用帧持有，不保存线程期 GUEST CPU 镜像。
+Suspend 保存的 HOST 系统现场由目标 `context_thread_env_t.host_context` 唯一持有，与普通切换共用，Resume 读取并安装，包含硬件调试组；非 CPU 环境复用目标既有 context 字段，handler 不维护挂起计数或额外阶段，见[线程职责](#线程职责)。现场内容从成功捕获到对应恢复安装期间有效，存储跨 Uc 关闭保留，解除配对释放。该槽在普通切出时保存真实 HOST 续行，在暂停后保存被中断 HOST 指令的现场；两种用途按实际恢复所需组写入，均不建立 GUEST CPU 镜像。Get/Set 直接在目标唯一 Uc 与本帧 CONTEXT 之间转换，包括虚拟调试寄存器；不建立 CPU/debug 中转包、参数包、found 输出槽或 read/write owner 入口。`runtime_thread_find` 返回目标记录的借用指针，handler 读取其中的唯一 Uc；本次消费者不经宿主宽度收窄，不重复定位同一目标。Get/Set 的临时 CONTEXT 由本次调用帧持有，不保存线程期 GUEST CPU 镜像。
 
 ### 线程接口
 

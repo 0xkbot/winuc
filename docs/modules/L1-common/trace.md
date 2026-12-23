@@ -103,7 +103,7 @@ flowchart TD
 
 ```c
 /* trace.c 文件私有；调用外部 API 时按 HANDLE 原型取回。 */
-static uint64_t trace_fault_file;
+uint64_t trace_fault_file; /* PE32所有者定义，native只读借用原句柄。 */
 ```
 
 ## 失败边界
@@ -131,3 +131,9 @@ common_failure_record("runtime_failure operation=RtlCreateUserStack status=0x%01
 ```
 
 自有现场安装或正式故障投递的 NtContinue / NtRaiseException 实际返回、无法完成既定 NX 交接，均沿不可返回分支；断点初始化测量仍由 exception 消费真实返回。UC_CTL_WIN_INIT 创建 guest 栈失败记录 RtlCreateUserStack 原状态后返回 UC_ERR_NOMEM。其余后端资源和系统调用失败的分支由所属接口决定，日志不承担分类或恢复。诊断建立前的边界见 [core 初始化失败](core.md#初始化失败)。
+
+## WoW64 原生输出与同源格式化
+
+WoW64 的 AMD64 `trace.c` 沿原函数编译，完整复用格式化及 UTF-16 输出转换；`va_list` 只由本 ABI 的真实调用帧消费。线程日志句柄仍借用 PE32 TLS 首字段，`trace_fault_file` 仍由 PE32 `trace_init` 唯一定义并持有，原生端只读同一 64 位句柄值。原生帧用自身 `IO_STATUS_BLOCK` 调用已有 ntdll 的 `NtWriteFile`，QPC 用 `NtQueryPerformanceCounter`，tid 读实际 TEB64，致命终止用 `NtTerminateProcess`。不加载 kernelbase64，不复制格式化算法，不增加输出失败分支或备用输出。
+
+`trace_bind_ntdll` 在进程初始化、原生消费者进入前绑定本模块的三个实际入口。导出定位实际失败返回 `STATUS_ENTRYPOINT_NOT_FOUND`，由已有 PE32 初始化帧诊断；绑定成功后沿原时序直接使用，不添加 ready 状态。原生输出对象只在当前调用帧借用，系统指针不缩为 PE32 指针。

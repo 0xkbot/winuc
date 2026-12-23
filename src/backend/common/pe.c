@@ -26,7 +26,12 @@ bool pe_export_lookup(gaddr_t base, const char * name, gaddr_t * out)
         DWORD name_rva = 0;
         memcpy(&name_rva, image + exports.AddressOfNames + i * sizeof(DWORD),
             sizeof(name_rva));
-        if (strcmp((const char *)image + name_rva, name) != 0) {
+        const char *export_name = (const char *)image + name_rva;
+        const char *requested = name;
+        while (*export_name && *export_name == *requested) {
+            ++export_name; ++requested;
+        }
+        if (*export_name != *requested) {
             continue;
         }
         WORD ordinal = 0;

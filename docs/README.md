@@ -31,7 +31,7 @@ Python 使用契约归 [python.md](python.md)。普通函数与 syscall 共用 [
 
 从[架构函数总图](architecture.md#函数控制流交接图)进入各模块流程；执行边界归[唯一环境切换契约](modules/L2-runtime/execute.md#唯一环境切换契约)，线程记录、固定样本表及回收归 [thread](modules/L2-runtime/thread.md)，非 TLS 环境交接归 [context](modules/L2-runtime/context.md#配对环境建立与回收)。
 
-32 位后端只执行 x86 样本，64 位后端只执行 AMD64 样本，Python 与后端位数一致。各自完整监控本位数 API、系统调用与异常，不支持天堂之门或跨位数执行，见[项目平台](architecture.md#平台范围)。
+Python 与后端位数一致。PE32 后端保留 x86 能力，并在同一 Uc 中衔接 WoW64 的 x86/AMD64 执行；PE32+ 后端服务原生 AMD64。新增原生依赖限于 ntdll，原有两种构建的监控继续保留。整体约束见 [WoW64 设计](wow64-design.md)，实现职责见[项目平台](architecture.md#平台范围)。
 
 ### 执行机制阅读路径
 

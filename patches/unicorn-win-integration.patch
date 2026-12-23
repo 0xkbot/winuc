@@ -161,6 +161,7 @@ index 6f50eab..207b53b 100644
  
          Raises:
 diff --git a/include/uc_priv.h b/include/uc_priv.h
+index c3132dc..96b4c21 100644
 --- a/include/uc_priv.h
 +++ b/include/uc_priv.h
 @@ -11,6 +11,8 @@
@@ -172,7 +173,7 @@ diff --git a/include/uc_priv.h b/include/uc_priv.h
  #include "list.h"
  
  // The max recursive nested uc_emu_start levels
-@@ -147,7 +149,7 @@
+@@ -147,7 +149,7 @@ typedef void (*uc_tcg_flush_tlb)(struct uc_struct *uc);
  
  // Invalidate the TB at given address
  typedef void (*uc_invalidate_tb_t)(struct uc_struct *uc, uint64_t start,
@@ -181,7 +182,7 @@ diff --git a/include/uc_priv.h b/include/uc_priv.h
  
  // Request generating TB at given address
  typedef uc_err (*uc_gen_tb_t)(struct uc_struct *uc, uint64_t pc, uc_tb *out_tb);
-@@ -269,8 +271,34 @@
+@@ -269,8 +271,32 @@ static inline bool _hook_exists_bounded(struct list_item *cur, uint64_t addr)
  typedef struct TargetPageBits TargetPageBits;
  typedef struct TCGContext TCGContext;
  
@@ -193,12 +194,10 @@ diff --git a/include/uc_priv.h b/include/uc_priv.h
 +/* 集成补丁：后端（src/backend）直接使用的 Unicorn 内部函数。 */
 +uc_err uc_win_x86_context_restore(struct uc_struct *uc, uc_context *context);
 +uc_err uc_destroy(struct uc_struct *uc); /* Internal resource-only destruction. */
-+void uc_win_x86_attach(struct uc_struct *uc); /* runtime平台初态、段与CPL3 */
-+struct runtime_cpu_state;
++void uc_win_x86_attach(struct uc_struct *uc, gaddr_t initial_sp); /* CPU reset 后直接安装平台初态及 GUEST SP。 */
 +/* 接管实例 CPU 状态整体读写：通用寄存器、PC、EFLAGS、x87/SSE（FXSAVE 映像）与 YMM 上半部（env 的 CONTEXT 导出/导入） */
 +void uc_win_x86_cpuid(struct uc_struct *uc, unsigned leaf, unsigned sub, unsigned regs[4]);
-+void uc_win_x86_state_get(struct uc_struct *uc, struct runtime_cpu_state *state);
-+void uc_win_x86_state_set(struct uc_struct *uc, const struct runtime_cpu_state *state);
++bool uc_win_x86_is_amd64(struct uc_struct *uc);
 +
  struct uc_struct {
      uc_arch arch;
@@ -216,7 +215,7 @@ diff --git a/include/uc_priv.h b/include/uc_priv.h
      uc_mode mode;
      uc_err errnum; // qemu/cpu-exec.c
      AddressSpace address_space_memory;
-@@ -417,15 +445,12 @@
+@@ -417,15 +443,12 @@ struct uc_struct {
      sigjmp_buf jmp_bufs[UC_MAX_NESTED_LEVEL]; // To support nested uc_emu_start
      int nested_level;                         // Current nested_level
  
@@ -233,20 +232,20 @@ diff --git a/include/uc_priv.h b/include/uc_priv.h
      GArray *unmapped_regions;
      int32_t snapshot_level;
      uint64_t nested; // the nested level of all exposed API
-@@ -433,6 +458,12 @@
-     bool current_executable;
+@@ -434,6 +457,12 @@ struct uc_struct {
      bool skip_sync_pc_on_exit;
  };
-+
+ 
 +/* 接管实例按本位数寄存器集合访问；附加位只选择段访问路径。 */
 +static inline int uc_reg_mode(const uc_engine *uc)
 +{
-+    return uc->win ? (int)(uc->mode | UC_MODE_WIN_X86) : (int)uc->mode;
++    return uc->win ? (int)(UC_MODE_64 | UC_MODE_WIN_X86) : (int)uc->mode;
 +}
- 
++
  // Metadata stub for the variable-size cpu context used with uc_context_*()
  struct uc_context {
-@@ -577,5 +608,9 @@
+     size_t context_size;  // size of the real internal context structure
+@@ -577,5 +606,9 @@ void trace_end(uc_tracer *tracer, trace_loc loc, const char *fmt, ...);
  #define UC_TRACE_END(loc, fmt, ...)
  #endif
  
@@ -290,19 +289,23 @@ index b4ffc6b..60f01de 100644
  }
  #endif
 diff --git a/msvc/unicorn/dllmain.cpp b/msvc/unicorn/dllmain.cpp
-index 3d0eb14..602552e 100644
+index 3d0eb14..1b8bbeb 100644
 --- a/msvc/unicorn/dllmain.cpp
 +++ b/msvc/unicorn/dllmain.cpp
-@@ -1,4 +1,8 @@
+@@ -1,4 +1,11 @@
  #include <windows.h>
 +#ifdef __cplusplus
-+extern "C"
++extern "C" {
 +#endif
 +void runtime_thread_detach(void);
++#ifdef __cplusplus
++}
++#endif
  
  BOOL APIENTRY DllMain( HMODULE hModule,
                         DWORD  ul_reason_for_call,
-@@ -9,7 +13,10 @@ BOOL APIENTRY DllMain( HMODULE hModule,
+@@ -8,8 +15,11 @@ BOOL APIENTRY DllMain( HMODULE hModule,
+ 	switch (ul_reason_for_call)
  	{
  	case DLL_PROCESS_ATTACH:
  	case DLL_THREAD_ATTACH:
@@ -583,7 +586,7 @@ index 1b70aa4..0981c14 100644
  #undef ABI_TYPE
  #undef DATA_TYPE
 diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
-index 77168f3..6e88374 100644
+index 77168f3..f557681 100644
 --- a/qemu/accel/tcg/cpu-exec.c
 +++ b/qemu/accel/tcg/cpu-exec.c
 @@ -27,7 +27,49 @@
@@ -707,7 +710,7 @@ index 77168f3..6e88374 100644
          // Unicorn: If un-catched interrupt, stop executions.
          if (!catched) {
              // printf("AAAAAAAAAAAA\n"); qq
-@@ -605,11 +682,32 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
+@@ -605,11 +684,32 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
                 have CF_INVALID set, -1 is a convenient invalid value that
                 does not require tcg headers for cpu_common_reset.  */
              if (cflags == -1) {
@@ -742,18 +745,21 @@ index 77168f3..6e88374 100644
              if (unlikely(cpu->exit_request)) {
                  continue;
 diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
-index 3d0bebd..f3a85b5 100644
+index 3d0bebd..821b69e 100644
 --- a/qemu/accel/tcg/cputlb.c
 +++ b/qemu/accel/tcg/cputlb.c
-@@ -36,6 +36,7 @@
+@@ -36,6 +36,10 @@
  #include <uc_priv.h>
  
  #include <glib_compat.h>
 +#include "backend/runtime/runtime.h"
++#if defined(WINUC_WOW64)
++#include "backend/runtime/wow64/wow64.h"
++#endif
  
  /* DEBUG defines, enable DEBUG_TLB_LOG to log to the CPU_LOG_MMU target */
  /* #define DEBUG_TLB */
-@@ -614,6 +615,10 @@ void tlb_flush_page_all_cpus_synced(CPUState *src, target_ulong addr)
+@@ -614,6 +618,10 @@ void tlb_flush_page_all_cpus_synced(CPUState *src, target_ulong addr)
     can be detected */
  void tlb_protect_code(struct uc_struct *uc, ram_addr_t ram_addr)
  {
@@ -764,7 +770,7 @@ index 3d0bebd..f3a85b5 100644
      cpu_physical_memory_test_and_clear_dirty(ram_addr, TARGET_PAGE_SIZE,
                                               DIRTY_MEMORY_CODE);
  }
-@@ -622,6 +627,9 @@ void tlb_protect_code(struct uc_struct *uc, ram_addr_t ram_addr)
+@@ -622,6 +630,9 @@ void tlb_protect_code(struct uc_struct *uc, ram_addr_t ram_addr)
     tested for self modifying code */
  void tlb_unprotect_code(struct uc_struct *uc, ram_addr_t ram_addr)
  {
@@ -774,7 +780,7 @@ index 3d0bebd..f3a85b5 100644
      cpu_physical_memory_set_dirty_flag(ram_addr, DIRTY_MEMORY_CODE);
  }
  
-@@ -811,9 +819,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+@@ -811,9 +822,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
                               hwaddr paddr, MemTxAttrs attrs, int prot,
                               int mmu_idx, target_ulong size)
  {
@@ -784,7 +790,7 @@ index 3d0bebd..f3a85b5 100644
      CPUArchState *env = cpu->env_ptr;
      CPUTLB *tlb = env_tlb(env);
      CPUTLBDesc *desc = &tlb->d[mmu_idx];
-@@ -828,6 +834,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+@@ -828,6 +837,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
      int asidx = cpu_asidx_from_attrs(cpu, attrs);
      int wp_flags;
      bool is_ram;
@@ -792,7 +798,7 @@ index 3d0bebd..f3a85b5 100644
  
      // assert_cpu_is_self(cpu);
  
-@@ -840,6 +847,24 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+@@ -840,6 +850,30 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
      vaddr_page = vaddr & TARGET_PAGE_MASK;
      paddr_page = paddr & TARGET_PAGE_MASK;
  
@@ -802,8 +808,14 @@ index 3d0bebd..f3a85b5 100644
 +        prot = win_view.rw | (win_view.fetch == RUNTIME_FETCH_EMULATE ? PAGE_EXEC : 0);
 +        bool code_page = uc_win_page_has_code(uc, vaddr_page);
 +        address = vaddr_page;
-+        if (win_view.redirect) {
-+            address |= TLB_MMIO; /* 改道项：KUSER_SHARED_DATA 或本线程 TEB 环境字段页 */
++        if (win_view.redirect
++#if defined(WINUC_WOW64)
++            || vaddr_page > UINTPTR_MAX
++#endif
++        ) {
++            /* Redirected fields and addresses beyond HOST pointer width are
++             * consumed by the existing load/store helpers, never a HOST pointer. */
++            address |= TLB_MMIO;
 +        }
 +        write_address = address;
 +        if (code_page) {
@@ -817,7 +829,7 @@ index 3d0bebd..f3a85b5 100644
      section = address_space_translate_for_iotlb(cpu, asidx, paddr_page,
                                                  &xlat, &sz, attrs, &prot);
      assert(sz >= TARGET_PAGE_SIZE);
-@@ -892,6 +917,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+@@ -892,6 +926,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
          //}
      }
  
@@ -825,7 +837,7 @@ index 3d0bebd..f3a85b5 100644
      wp_flags = cpu_watchpoint_address_matches(cpu, vaddr_page,
                                                TARGET_PAGE_SIZE);
  
-@@ -933,6 +959,10 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+@@ -933,6 +968,10 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
       */
      desc->iotlb[index].addr = iotlb - vaddr_page;
      desc->iotlb[index].attrs = attrs;
@@ -836,7 +848,7 @@ index 3d0bebd..f3a85b5 100644
  
      /* Now calculate the new entry */
      tn.addend = addend - vaddr_page;
-@@ -1163,6 +1193,13 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
+@@ -1163,6 +1202,13 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
                  return -1;
              }
          }
@@ -850,7 +862,7 @@ index 3d0bebd..f3a85b5 100644
          assert(tlb_hit(uc, entry->addr_code, addr));
      }
  
-@@ -1171,6 +1208,12 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
+@@ -1171,6 +1217,12 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
          if (hostp) {
              *hostp = NULL;
          }
@@ -863,7 +875,7 @@ index 3d0bebd..f3a85b5 100644
          return -1;
      }
  
-@@ -1178,6 +1221,9 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
+@@ -1178,6 +1230,9 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
      if (hostp) {
          *hostp = p;
      }
@@ -873,7 +885,7 @@ index 3d0bebd..f3a85b5 100644
      return qemu_ram_addr_from_host_nofail(env->uc, p);
  }
  
-@@ -1194,7 +1240,20 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+@@ -1194,7 +1249,20 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
      struct uc_struct *uc = cpu->uc;
  #endif
      ram_addr_t ram_addr = mem_vaddr + iotlbentry->addr;
@@ -895,7 +907,7 @@ index 3d0bebd..f3a85b5 100644
  
      if (mr && (mr->perms & UC_PROT_EXEC) != 0) {
          struct page_collection *pages
-@@ -1507,6 +1566,161 @@ load_memop(const void *haddr, MemOp op)
+@@ -1507,6 +1575,161 @@ load_memop(const void *haddr, MemOp op)
      }
  }
  
@@ -1057,7 +1069,7 @@ index 3d0bebd..f3a85b5 100644
  static inline uint64_t
  load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
              uintptr_t retaddr, MemOp op, bool code_read,
-@@ -1539,6 +1753,66 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+@@ -1539,6 +1762,73 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
                               mmu_idx, retaddr);
      }
  
@@ -1116,6 +1128,13 @@ index 3d0bebd..f3a85b5 100644
 +            uint64_t loaded = runtime_redirect_read(addr, size);
 +            res = load_memop(&loaded, op);
 +        } else {
++#if defined(WINUC_WOW64)
++            if (addr > UINTPTR_MAX - (size - 1)) {
++                uint64_t loaded = 0;
++                wow64_memory_read(addr, &loaded, size);
++                res = load_memop(&loaded, op);
++            } else
++#endif
 +            res = load_memop((const void *)(uintptr_t)addr, op);
 +        }
 +        goto _out;
@@ -1124,7 +1143,7 @@ index 3d0bebd..f3a85b5 100644
      /* If the TLB entry is for a different page, reload and try again.  */
      if (!tlb_hit(env->uc, tlb_addr, addr)) {
          if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
-@@ -1792,6 +2066,10 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+@@ -1792,6 +2082,10 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
  
          /* Handle I/O access.  */
          if (likely(tlb_addr & TLB_MMIO)) {
@@ -1135,7 +1154,7 @@ index 3d0bebd..f3a85b5 100644
              res = io_readx(env, iotlbentry, mmu_idx, addr, retaddr,
                              access_type, op ^ (need_swap * MO_BSWAP));
              goto _out;
-@@ -2178,6 +2456,57 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+@@ -2178,6 +2472,64 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
                               mmu_idx, retaddr);
      }
  
@@ -1185,6 +1204,13 @@ index 3d0bebd..f3a85b5 100644
 +            store_memop(&stored, val, op);
 +            runtime_redirect_write(addr, size, stored);
 +        } else {
++#if defined(WINUC_WOW64)
++            if (addr > UINTPTR_MAX - (size - 1)) {
++                uint64_t stored = 0;
++                store_memop(&stored, val, op);
++                wow64_memory_write(addr, &stored, size);
++            } else
++#endif
 +            store_memop((void *)(uintptr_t)addr, val, op);
 +        }
 +        return;
@@ -1193,7 +1219,7 @@ index 3d0bebd..f3a85b5 100644
      /* If the TLB entry is for a different page, reload and try again.  */
      if (!tlb_hit(env->uc, tlb_addr, addr)) {
          if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
-@@ -2348,6 +2677,10 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+@@ -2348,6 +2700,10 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
  
          /* Handle I/O access.  */
          if (tlb_addr & TLB_MMIO) {
@@ -1204,7 +1230,7 @@ index 3d0bebd..f3a85b5 100644
              io_writex(env, iotlbentry, mmu_idx, val, addr, retaddr,
                        op ^ (need_swap * MO_BSWAP));
              return;
-@@ -2575,6 +2908,180 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2575,6 +2931,180 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
      cpu_stq_data_ra(env, ptr, val, 0);
  }
  
@@ -1385,7 +1411,7 @@ index 3d0bebd..f3a85b5 100644
  /* First set of helpers allows passing in of OI and RETADDR.  This makes
     them callable from other helpers.  */
  
-@@ -2585,6 +3092,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2585,6 +3115,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define ATOMIC_MMU_LOOKUP atomic_mmu_lookup(env, addr, oi, retaddr)
  #define ATOMIC_MMU_CLEANUP
  #define ATOMIC_MMU_IDX   get_mmuidx(oi)
@@ -1393,7 +1419,7 @@ index 3d0bebd..f3a85b5 100644
  
  #define DATA_SIZE 1
  #include "atomic_template.h"
-@@ -2595,7 +3103,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2595,7 +3126,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define DATA_SIZE 4
  #include "atomic_template.h"
  
@@ -1402,7 +1428,7 @@ index 3d0bebd..f3a85b5 100644
  #define DATA_SIZE 8
  #include "atomic_template.h"
  #endif
-@@ -2610,6 +3118,8 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2610,6 +3141,8 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #undef EXTRA_ARGS
  #undef ATOMIC_NAME
  #undef ATOMIC_MMU_LOOKUP
@@ -1411,7 +1437,7 @@ index 3d0bebd..f3a85b5 100644
  #define EXTRA_ARGS         , TCGMemOpIdx oi
  #define ATOMIC_NAME(X)     HELPER(glue(glue(atomic_ ## X, SUFFIX), END))
  #define ATOMIC_MMU_LOOKUP  atomic_mmu_lookup(env, addr, oi, GETPC())
-@@ -2623,7 +3133,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2623,7 +3156,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define DATA_SIZE 4
  #include "atomic_template.h"
  
@@ -1554,7 +1580,7 @@ index 8ba10e1..4f57966 100644
 +DEF_HELPER_2(check_exit_request, void, ptr, i32)
 +DEF_HELPER_2(win_tb_entry, void, ptr, ptr)
 diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
-index 0214d6b..26da1f4 100644
+index 0214d6b..b78527c 100644
 --- a/qemu/accel/tcg/translate-all.c
 +++ b/qemu/accel/tcg/translate-all.c
 @@ -29,12 +29,14 @@
@@ -2066,6 +2092,215 @@ index afb8bbe..5e875cc 100644
      cpu->exception_index = -1;
      cpu_resume(cpu);
      /* static void qemu_tcg_cpu_loop(struct uc_struct *uc) */
+diff --git a/qemu/target/i386/cc_helper.c b/qemu/target/i386/cc_helper.c
+index 159dda4..a1756c1 100644
+--- a/qemu/target/i386/cc_helper.c
++++ b/qemu/target/i386/cc_helper.c
+@@ -21,202 +21,12 @@
+ #include "cpu.h"
+ #include "exec/helper-proto.h"
+ 
+-const uint8_t parity_table[256] = {
+-    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
+-    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
+-    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
+-    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
+-    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
+-    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
+-    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
+-    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
+-    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
+-    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
+-    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
+-    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
+-    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
+-    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
+-    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
+-    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
+-    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
+-    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
+-    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
+-    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
+-    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
+-    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
+-    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
+-    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
+-    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
+-    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
+-    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
+-    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
+-    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
+-    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
+-    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
+-    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
+-};
+-
+-#define SHIFT 0
+-#include "cc_helper_template.h"
+-#undef SHIFT
+-
+-#define SHIFT 1
+-#include "cc_helper_template.h"
+-#undef SHIFT
+-
+-#define SHIFT 2
+-#include "cc_helper_template.h"
+-#undef SHIFT
+-
+-#ifdef TARGET_X86_64
+-
+-#define SHIFT 3
+-#include "cc_helper_template.h"
+-#undef SHIFT
+-
+-#endif
+-
+-static target_ulong compute_all_adcx(target_ulong dst, target_ulong src1,
+-                                     target_ulong src2)
+-{
+-    return (src1 & ~CC_C) | (dst * CC_C);
+-}
+-
+-static target_ulong compute_all_adox(target_ulong dst, target_ulong src1,
+-                                     target_ulong src2)
+-{
+-    return (src1 & ~CC_O) | (src2 * CC_O);
+-}
+-
+-static target_ulong compute_all_adcox(target_ulong dst, target_ulong src1,
+-                                      target_ulong src2)
+-{
+-    return (src1 & ~(CC_C | CC_O)) | (dst * CC_C) | (src2 * CC_O);
+-}
++#include "win_cc.h"
+ 
+ target_ulong helper_cc_compute_all(target_ulong dst, target_ulong src1,
+                                    target_ulong src2, int op)
+ {
+-    switch (op) {
+-    default: /* should never happen */
+-        return 0;
+-
+-    case CC_OP_EFLAGS:
+-        return src1;
+-    case CC_OP_CLR:
+-        return CC_Z | CC_P;
+-    case CC_OP_POPCNT:
+-        return src1 ? 0 : CC_Z;
+-
+-    case CC_OP_MULB:
+-        return compute_all_mulb(dst, src1);
+-    case CC_OP_MULW:
+-        return compute_all_mulw(dst, src1);
+-    case CC_OP_MULL:
+-        return compute_all_mull(dst, src1);
+-
+-    case CC_OP_ADDB:
+-        return compute_all_addb(dst, src1);
+-    case CC_OP_ADDW:
+-        return compute_all_addw(dst, src1);
+-    case CC_OP_ADDL:
+-        return compute_all_addl(dst, src1);
+-
+-    case CC_OP_ADCB:
+-        return compute_all_adcb(dst, src1, src2);
+-    case CC_OP_ADCW:
+-        return compute_all_adcw(dst, src1, src2);
+-    case CC_OP_ADCL:
+-        return compute_all_adcl(dst, src1, src2);
+-
+-    case CC_OP_SUBB:
+-        return compute_all_subb(dst, src1);
+-    case CC_OP_SUBW:
+-        return compute_all_subw(dst, src1);
+-    case CC_OP_SUBL:
+-        return compute_all_subl(dst, src1);
+-
+-    case CC_OP_SBBB:
+-        return compute_all_sbbb(dst, src1, src2);
+-    case CC_OP_SBBW:
+-        return compute_all_sbbw(dst, src1, src2);
+-    case CC_OP_SBBL:
+-        return compute_all_sbbl(dst, src1, src2);
+-
+-    case CC_OP_LOGICB:
+-        return compute_all_logicb(dst, src1);
+-    case CC_OP_LOGICW:
+-        return compute_all_logicw(dst, src1);
+-    case CC_OP_LOGICL:
+-        return compute_all_logicl(dst, src1);
+-
+-    case CC_OP_INCB:
+-        return compute_all_incb(dst, src1);
+-    case CC_OP_INCW:
+-        return compute_all_incw(dst, src1);
+-    case CC_OP_INCL:
+-        return compute_all_incl(dst, src1);
+-
+-    case CC_OP_DECB:
+-        return compute_all_decb(dst, src1);
+-    case CC_OP_DECW:
+-        return compute_all_decw(dst, src1);
+-    case CC_OP_DECL:
+-        return compute_all_decl(dst, src1);
+-
+-    case CC_OP_SHLB:
+-        return compute_all_shlb(dst, src1);
+-    case CC_OP_SHLW:
+-        return compute_all_shlw(dst, src1);
+-    case CC_OP_SHLL:
+-        return compute_all_shll(dst, src1);
+-
+-    case CC_OP_SARB:
+-        return compute_all_sarb(dst, src1);
+-    case CC_OP_SARW:
+-        return compute_all_sarw(dst, src1);
+-    case CC_OP_SARL:
+-        return compute_all_sarl(dst, src1);
+-
+-    case CC_OP_BMILGB:
+-        return compute_all_bmilgb(dst, src1);
+-    case CC_OP_BMILGW:
+-        return compute_all_bmilgw(dst, src1);
+-    case CC_OP_BMILGL:
+-        return compute_all_bmilgl(dst, src1);
+-
+-    case CC_OP_ADCX:
+-        return compute_all_adcx(dst, src1, src2);
+-    case CC_OP_ADOX:
+-        return compute_all_adox(dst, src1, src2);
+-    case CC_OP_ADCOX:
+-        return compute_all_adcox(dst, src1, src2);
+-
+-#ifdef TARGET_X86_64
+-    case CC_OP_MULQ:
+-        return compute_all_mulq(dst, src1);
+-    case CC_OP_ADDQ:
+-        return compute_all_addq(dst, src1);
+-    case CC_OP_ADCQ:
+-        return compute_all_adcq(dst, src1, src2);
+-    case CC_OP_SUBQ:
+-        return compute_all_subq(dst, src1);
+-    case CC_OP_SBBQ:
+-        return compute_all_sbbq(dst, src1, src2);
+-    case CC_OP_LOGICQ:
+-        return compute_all_logicq(dst, src1);
+-    case CC_OP_INCQ:
+-        return compute_all_incq(dst, src1);
+-    case CC_OP_DECQ:
+-        return compute_all_decq(dst, src1);
+-    case CC_OP_SHLQ:
+-        return compute_all_shlq(dst, src1);
+-    case CC_OP_SARQ:
+-        return compute_all_sarq(dst, src1);
+-    case CC_OP_BMILGQ:
+-        return compute_all_bmilgq(dst, src1);
+-#endif
+-    }
++    return win_cc_compute_all(dst, src1, src2, op);
+ }
+ 
+ uint32_t cpu_cc_compute_all(CPUX86State *env, int op)
 diff --git a/qemu/target/i386/cpu.h b/qemu/target/i386/cpu.h
 index 10d93b8..25d46fb 100644
 --- a/qemu/target/i386/cpu.h
@@ -2192,18 +2427,30 @@ index d820b18..59670be 100644
              }
  
 diff --git a/qemu/target/i386/fpu_helper.c b/qemu/target/i386/fpu_helper.c
-index b3f5370..c61f02a 100644
+index b3f5370..7d76951 100644
 --- a/qemu/target/i386/fpu_helper.c
 +++ b/qemu/target/i386/fpu_helper.c
-@@ -20,6 +20,7 @@
+@@ -20,17 +20,14 @@
  #include "qemu/osdep.h"
  #include <math.h>
  #include "cpu.h"
++#include "win_fp.h"
 +#include "backend/runtime/runtime.h"
  #include "exec/helper-proto.h"
  #include "qemu/host-utils.h"
  #include "exec/exec-all.h"
-@@ -133,6 +134,19 @@ static inline floatx80 double_to_floatx80(CPUX86State *env, double a)
+ #include "exec/cpu_ldst.h"
+ #include "fpu/softfloat.h"
+ 
+-#define FPU_RC_MASK         0xc00
+-#define FPU_RC_NEAR         0x000
+-#define FPU_RC_DOWN         0x400
+-#define FPU_RC_UP           0x800
+-#define FPU_RC_CHOP         0xc00
+ 
+ #define MAXTAN 9223372036854775808.0
+ 
+@@ -133,6 +130,19 @@ static inline floatx80 double_to_floatx80(CPUX86State *env, double a)
      return float64_to_floatx80(u.f64, &env->fp_status);
  }
  
@@ -2223,7 +2470,7 @@ index b3f5370..c61f02a 100644
  static void fpu_set_exception(CPUX86State *env, int mask)
  {
      env->fpus |= mask;
-@@ -141,8 +155,30 @@ static void fpu_set_exception(CPUX86State *env, int mask)
+@@ -141,8 +151,30 @@ static void fpu_set_exception(CPUX86State *env, int mask)
      }
  }
  
@@ -2254,7 +2501,7 @@ index b3f5370..c61f02a 100644
      if (floatx80_is_zero(b)) {
          fpu_set_exception(env, FPUS_ZE);
      }
-@@ -343,7 +379,9 @@ void helper_fpush(CPUX86State *env)
+@@ -343,7 +375,9 @@ void helper_fpush(CPUX86State *env)
  
  void helper_fpop(CPUX86State *env)
  {
@@ -2265,7 +2512,7 @@ index b3f5370..c61f02a 100644
  }
  
  void helper_fdecstp(CPUX86State *env)
-@@ -402,7 +440,11 @@ void helper_fcom_ST0_FT0(CPUX86State *env)
+@@ -402,7 +436,11 @@ void helper_fcom_ST0_FT0(CPUX86State *env)
  {
      int ret;
  
@@ -2277,7 +2524,7 @@ index b3f5370..c61f02a 100644
      env->fpus = (env->fpus & ~0x4500) | fcom_ccval[ret + 1];
  }
  
-@@ -410,7 +452,11 @@ void helper_fucom_ST0_FT0(CPUX86State *env)
+@@ -410,7 +448,11 @@ void helper_fucom_ST0_FT0(CPUX86State *env)
  {
      int ret;
  
@@ -2289,7 +2536,7 @@ index b3f5370..c61f02a 100644
      env->fpus = (env->fpus & ~0x4500) | fcom_ccval[ret + 1];
  }
  
-@@ -421,7 +467,11 @@ void helper_fcomi_ST0_FT0(CPUX86State *env)
+@@ -421,7 +463,11 @@ void helper_fcomi_ST0_FT0(CPUX86State *env)
      int eflags;
      int ret;
  
@@ -2301,7 +2548,7 @@ index b3f5370..c61f02a 100644
      eflags = cpu_cc_compute_all(env, CC_OP);
      eflags = (eflags & ~(CC_Z | CC_P | CC_C)) | fcomi_ccval[ret + 1];
      CC_SRC = eflags;
-@@ -432,7 +482,11 @@ void helper_fucomi_ST0_FT0(CPUX86State *env)
+@@ -432,7 +478,11 @@ void helper_fucomi_ST0_FT0(CPUX86State *env)
      int eflags;
      int ret;
  
@@ -2313,7 +2560,7 @@ index b3f5370..c61f02a 100644
      eflags = cpu_cc_compute_all(env, CC_OP);
      eflags = (eflags & ~(CC_Z | CC_P | CC_C)) | fcomi_ccval[ret + 1];
      CC_SRC = eflags;
-@@ -440,54 +494,94 @@ void helper_fucomi_ST0_FT0(CPUX86State *env)
+@@ -440,54 +490,94 @@ void helper_fucomi_ST0_FT0(CPUX86State *env)
  
  void helper_fadd_ST0_FT0(CPUX86State *env)
  {
@@ -2416,7 +2663,7 @@ index b3f5370..c61f02a 100644
  }
  
  void helper_fdiv_STN_ST0(CPUX86State *env, int st_index)
-@@ -495,7 +589,11 @@ void helper_fdiv_STN_ST0(CPUX86State *env, int st_index)
+@@ -495,7 +585,11 @@ void helper_fdiv_STN_ST0(CPUX86State *env, int st_index)
      floatx80 *p;
  
      p = &ST(st_index);
@@ -2428,7 +2675,7 @@ index b3f5370..c61f02a 100644
  }
  
  void helper_fdivr_STN_ST0(CPUX86State *env, int st_index)
-@@ -503,7 +601,11 @@ void helper_fdivr_STN_ST0(CPUX86State *env, int st_index)
+@@ -503,7 +597,11 @@ void helper_fdivr_STN_ST0(CPUX86State *env, int st_index)
      floatx80 *p;
  
      p = &ST(st_index);
@@ -2440,7 +2687,47 @@ index b3f5370..c61f02a 100644
  }
  
  /* misc FPU operations */
-@@ -631,7 +733,12 @@ void helper_fclex(CPUX86State *env)
+@@ -585,38 +683,7 @@ uint32_t helper_fnstcw(CPUX86State *env)
+ 
+ void update_fp_status(CPUX86State *env)
+ {
+-    int rnd_type;
+-
+-    /* set rounding mode */
+-    switch (env->fpuc & FPU_RC_MASK) {
+-    default:
+-    case FPU_RC_NEAR:
+-        rnd_type = float_round_nearest_even;
+-        break;
+-    case FPU_RC_DOWN:
+-        rnd_type = float_round_down;
+-        break;
+-    case FPU_RC_UP:
+-        rnd_type = float_round_up;
+-        break;
+-    case FPU_RC_CHOP:
+-        rnd_type = float_round_to_zero;
+-        break;
+-    }
+-    set_float_rounding_mode(rnd_type, &env->fp_status);
+-    switch ((env->fpuc >> 8) & 3) {
+-    case 0:
+-        rnd_type = 32;
+-        break;
+-    case 2:
+-        rnd_type = 64;
+-        break;
+-    case 3:
+-    default:
+-        rnd_type = 80;
+-        break;
+-    }
+-    set_floatx80_rounding_precision(rnd_type, &env->fp_status);
++    win_update_fp_status(env->fpuc, &env->fp_status);
+ }
+ 
+ void helper_fldcw(CPUX86State *env, uint32_t val)
+@@ -631,7 +698,12 @@ void helper_fclex(CPUX86State *env)
  
  void helper_fwait(CPUX86State *env)
  {
@@ -2454,7 +2741,7 @@ index b3f5370..c61f02a 100644
          fpu_raise_exception(env, GETPC());
      }
  }
-@@ -926,11 +1033,15 @@ void helper_fyl2xp1(CPUX86State *env)
+@@ -926,11 +998,15 @@ void helper_fyl2xp1(CPUX86State *env)
  
  void helper_fsqrt(CPUX86State *env)
  {
@@ -2472,7 +2759,7 @@ index b3f5370..c61f02a 100644
  }
  
  void helper_fsincos(CPUX86State *env)
-@@ -950,7 +1061,11 @@ void helper_fsincos(CPUX86State *env)
+@@ -950,7 +1026,11 @@ void helper_fsincos(CPUX86State *env)
  
  void helper_frndint(CPUX86State *env)
  {
@@ -2485,16 +2772,47 @@ index b3f5370..c61f02a 100644
  }
  
  void helper_fscale(CPUX86State *env)
-@@ -1604,11 +1719,18 @@ void update_mxcsr_status(CPUX86State *env)
-     set_flush_inputs_to_zero((mxcsr & SSE_DAZ) ? 1 : 0, &env->sse_status);
+@@ -1569,46 +1649,17 @@ void helper_xsetbv(CPUX86State *env, uint32_t ecx, uint64_t mask)
+ /* MMX/SSE */
+ /* XXX: optimize by storing fptt and fptags in the static cpu state */
  
-     /* set flush to zero */
+-#define SSE_DAZ             0x0040
+-#define SSE_RC_MASK         0x6000
+-#define SSE_RC_NEAR         0x0000
+-#define SSE_RC_DOWN         0x2000
+-#define SSE_RC_UP           0x4000
+-#define SSE_RC_CHOP         0x6000
+-#define SSE_FZ              0x8000
+ 
+ void update_mxcsr_status(CPUX86State *env)
+ {
+-    uint32_t mxcsr = env->mxcsr;
+-    int rnd_type;
+-
+-    /* set rounding mode */
+-    switch (mxcsr & SSE_RC_MASK) {
+-    default:
+-    case SSE_RC_NEAR:
+-        rnd_type = float_round_nearest_even;
+-        break;
+-    case SSE_RC_DOWN:
+-        rnd_type = float_round_down;
+-        break;
+-    case SSE_RC_UP:
+-        rnd_type = float_round_up;
+-        break;
+-    case SSE_RC_CHOP:
+-        rnd_type = float_round_to_zero;
+-        break;
+-    }
+-    set_float_rounding_mode(rnd_type, &env->sse_status);
+-
+-    /* set denormals are zero */
+-    set_flush_inputs_to_zero((mxcsr & SSE_DAZ) ? 1 : 0, &env->sse_status);
+-
+-    /* set flush to zero */
 -    set_flush_to_zero((mxcsr & SSE_FZ) ? 1 : 0, &env->fp_status);
-+    if (env->uc->win) {
-+        set_flush_to_zero((mxcsr & SSE_FZ) && (mxcsr & (1u << 11)), &env->sse_status);
-+    } else {
-+        set_flush_to_zero((mxcsr & SSE_FZ) != 0, &env->fp_status);
-+    }
++    win_update_mxcsr_status(env->mxcsr, &env->fp_status, &env->sse_status, env->uc->win);
  }
  
  void helper_ldmxcsr(CPUX86State *env, uint32_t val)
@@ -2505,7 +2823,7 @@ index b3f5370..c61f02a 100644
      cpu_set_mxcsr(env, val);
  }
  
-@@ -1632,6 +1754,57 @@ void helper_movq(CPUX86State *env, void *d, void *s)
+@@ -1632,6 +1683,57 @@ void helper_movq(CPUX86State *env, void *d, void *s)
      *(uint64_t *)d = *(uint64_t *)s;
  }
  
@@ -2777,7 +3095,7 @@ index 3917ee1..f11f9f4 100644
          if (int128_eq(oldv, cmpv)) {
              eflags |= CC_Z;
 diff --git a/qemu/target/i386/misc_helper.c b/qemu/target/i386/misc_helper.c
-index ccc12c8..9b28f07 100644
+index ccc12c8..b5b1cf1 100644
 --- a/qemu/target/i386/misc_helper.c
 +++ b/qemu/target/i386/misc_helper.c
 @@ -25,8 +25,18 @@
@@ -2815,7 +3133,7 @@ index ccc12c8..9b28f07 100644
          env->regs[R_EAX] = eax;
          env->regs[R_EBX] = ebx;
          env->regs[R_ECX] = ecx;
-@@ -220,7 +238,8 @@ void helper_rdtsc(CPUX86State *env)
+@@ -220,7 +239,8 @@ void helper_rdtsc(CPUX86State *env)
      bool synced = false;
  
      if ((env->cr[4] & CR4_TSD_MASK) && ((env->hflags & HF_CPL_MASK) != 0)) {
@@ -2825,7 +3143,7 @@ index ccc12c8..9b28f07 100644
      }
      cpu_svm_check_intercept_param(env, SVM_EXIT_RDTSC, 0, GETPC());
  
-@@ -249,7 +268,7 @@ void helper_rdtsc(CPUX86State *env)
+@@ -249,7 +269,7 @@ void helper_rdtsc(CPUX86State *env)
      }
  
      if (!skip_rdtsc) {
@@ -2834,7 +3152,7 @@ index ccc12c8..9b28f07 100644
          env->regs[R_EAX] = (uint32_t)(val);
          env->regs[R_EDX] = (uint32_t)(val >> 32);
      }
-@@ -264,7 +283,8 @@ void helper_rdtscp(CPUX86State *env)
+@@ -264,7 +284,8 @@ void helper_rdtscp(CPUX86State *env)
      bool synced = false;
  
      if ((env->cr[4] & CR4_TSD_MASK) && ((env->hflags & HF_CPL_MASK) != 0)) {
@@ -2844,7 +3162,7 @@ index ccc12c8..9b28f07 100644
      }
      cpu_svm_check_intercept_param(env, SVM_EXIT_RDTSC, 0, GETPC());
  
-@@ -293,7 +313,7 @@ void helper_rdtscp(CPUX86State *env)
+@@ -293,7 +314,7 @@ void helper_rdtscp(CPUX86State *env)
      }
  
      if (!skip_rdtscp) {
@@ -2853,7 +3171,7 @@ index ccc12c8..9b28f07 100644
          env->regs[R_EAX] = (uint32_t)(val);
          env->regs[R_EDX] = (uint32_t)(val >> 32);
  
-@@ -304,7 +324,8 @@ void helper_rdtscp(CPUX86State *env)
+@@ -304,7 +325,8 @@ void helper_rdtscp(CPUX86State *env)
  void helper_rdpmc(CPUX86State *env)
  {
      if ((env->cr[4] & CR4_PCE_MASK) && ((env->hflags & HF_CPL_MASK) != 0)) {
@@ -3506,7 +3824,7 @@ index ec1ec74..974a923 100644
  
  void glue(helper_mpsadbw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
 diff --git a/qemu/target/i386/seg_helper.c b/qemu/target/i386/seg_helper.c
-index 97447fe..6566a19 100644
+index 97447fe..da06ff2 100644
 --- a/qemu/target/i386/seg_helper.c
 +++ b/qemu/target/i386/seg_helper.c
 @@ -26,6 +26,7 @@
@@ -3596,7 +3914,7 @@ index 97447fe..6566a19 100644
  }
  
 diff --git a/qemu/target/i386/translate.c b/qemu/target/i386/translate.c
-index 4608201..94ac289 100644
+index 4608201..999d627 100644
 --- a/qemu/target/i386/translate.c
 +++ b/qemu/target/i386/translate.c
 @@ -28,6 +28,7 @@
@@ -3622,7 +3940,7 @@ index 4608201..94ac289 100644
 -    return;
 +    /* 集成补丁：接管实例按 Windows 用户态恢复 I/O 权限检查（docs/exception.md#非访存故障）。CPL 3 且 IOPL 不足时
 +     * helper_check_io 因 TR 非可用 32 位 TSS 按 GETPC 抛带权限原因的 #GP；检查先于 IN/OUT hook。 */
-+    if (s->uc->win == NULL) {
++    if (!s->uc->win) {
 +        return;
 +    }
  
@@ -4274,7 +4592,7 @@ index 4608201..94ac289 100644
  
      dc->base.pc_next = pc_next;
 diff --git a/qemu/target/i386/unicorn.c b/qemu/target/i386/unicorn.c
-index 1e79b94..bca4fce 100644
+index 1e79b94..636db14 100644
 --- a/qemu/target/i386/unicorn.c
 +++ b/qemu/target/i386/unicorn.c
 @@ -8,6 +8,7 @@
@@ -4330,7 +4648,7 @@ index 1e79b94..bca4fce 100644
              break;
          case UC_X86_REG_LDTR:
              CHECK_REG_TYPE(uc_x86_mmr);
-@@ -1101,12 +1118,89 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
+@@ -1101,12 +1118,51 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
      return ret;
  }
  
@@ -4338,55 +4656,17 @@ index 1e79b94..bca4fce 100644
 + * bytes at the actual native address within this public register error boundary. */
 +static uc_err win_segment_write(CPUX86State *env, int index, uint16_t selector, uc_context *context)
 +{
-+    uint32_t cpl = env->hflags & HF_CPL_MASK;
-+    if ((selector & 0xfffc) == 0) {
-+        if (index == R_CS || index == R_SS) {
-+            return UC_ERR_EXCEPTION;
-+        }
-+        cpu_x86_load_seg_cache(env, index, selector, 0, 0, 0);
-+        return UC_ERR_OK;
-+    }
 +    const SegmentCache *table = (selector & 4) ? &env->ldt : &env->gdt;
-+    uint32_t offset = selector & ~7u;
-+    if (offset + 7 > table->limit) {
-+        return UC_ERR_EXCEPTION;
-+    }
-+    uint64_t table_base = table->base;
-+    if ((selector & 4) == 0 && context != NULL && (context->mode & UC_MODE_WIN_PRIVATE_GDT)) {
-+        table_base = win_context_gdt_base(context);
-+    }
-+    uint32_t descriptor[2] = {0};
-+    __try {
-+        memcpy(descriptor, (const void *)(uintptr_t)(table_base + offset), sizeof(descriptor));
-+    } __except(EXCEPTION_EXECUTE_HANDLER) {
-+        return UC_ERR_EXCEPTION;
-+    }
-+    uint32_t high = descriptor[1];
-+    uint32_t rpl = selector & 3, dpl = (high >> DESC_DPL_SHIFT) & 3;
-+    if (!(high & DESC_S_MASK) || !(high & DESC_P_MASK)) {
-+        return UC_ERR_EXCEPTION;
-+    }
-+    if (index == R_CS) {
-+        if (!(high & DESC_CS_MASK) || rpl != cpl ||
-+            ((high & DESC_C_MASK) ? dpl > cpl : dpl != cpl) ||
-+            ((high & (DESC_L_MASK | DESC_B_MASK)) == (DESC_L_MASK | DESC_B_MASK))) {
-+            return UC_ERR_EXCEPTION;
-+        }
-+    } else if (index == R_SS) {
-+        if ((high & DESC_CS_MASK) || !(high & DESC_W_MASK) || rpl != cpl || dpl != cpl) {
-+            return UC_ERR_EXCEPTION;
-+        }
-+    } else if (((high & (DESC_CS_MASK | DESC_R_MASK)) == DESC_CS_MASK) ||
-+               ((!(high & DESC_CS_MASK) || !(high & DESC_C_MASK)) && (dpl < cpl || dpl < rpl))) {
-+        return UC_ERR_EXCEPTION;
-+    }
-+    uint32_t limit = (descriptor[0] & 0xffffu) | (high & 0x000f0000u);
-+    if (high & DESC_G_MASK) {
-+        limit = (limit << 12) | 0xfffu;
-+    }
-+    uint64_t base = (descriptor[0] >> 16) | ((high & 0xffu) << 16) | (high & 0xff000000u);
-+    cpu_x86_load_seg_cache(env, index, selector, base, limit, high);
-+    return UC_ERR_OK;
++    uint64_t base = table->base;
++    if ((selector & 4) == 0 && context != NULL && (context->mode & UC_MODE_WIN_PRIVATE_GDT))
++        base = win_context_gdt_base(context);
++#if defined(WINUC_WOW64)
++    extern uc_err wow64_segment_write(void *, unsigned, unsigned, uint64_t, uint32_t);
++    return wow64_segment_write(env, index, selector, base, table->limit);
++#else
++    extern uc_err uc_win_x86_segment_write(void *, unsigned, unsigned, uint64_t, uint32_t);
++    return uc_win_x86_segment_write(env, index, selector, base, table->limit);
++#endif
 +}
 +
  DEFAULT_VISIBILITY
@@ -4420,7 +4700,7 @@ index 1e79b94..bca4fce 100644
  
      switch (regid) {
      default:
-@@ -1862,6 +1956,13 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
+@@ -1862,6 +1918,13 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
              CHECK_REG_TYPE(uc_x86_mmr);
              env->gdt.limit = (uint16_t)((uc_x86_mmr *)value)->limit;
              env->gdt.base = ((uc_x86_mmr *)value)->base;
@@ -4434,7 +4714,7 @@ index 1e79b94..bca4fce 100644
              break;
          case UC_X86_REG_LDTR:
              CHECK_REG_TYPE(uc_x86_mmr);
-@@ -2087,3 +2188,219 @@ void uc_init(struct uc_struct *uc)
+@@ -2087,3 +2150,188 @@ void uc_init(struct uc_struct *uc)
  }
  
  /* vim: set ts=4 sts=4 sw=4 et:  */
@@ -4501,7 +4781,7 @@ index 1e79b94..bca4fce 100644
 +    return UC_ERR_OK;
 +}
 +
-+void uc_win_x86_attach(struct uc_struct *uc)
++void uc_win_x86_attach(struct uc_struct *uc, gaddr_t initial_sp)
 +{
 +    CPUX86State *env = &((X86CPU *)uc->cpu)->env;
 +    runtime_x86_platform_t platform = {0};
@@ -4514,6 +4794,8 @@ index 1e79b94..bca4fce 100644
 +            count = end;
 +        }
 +    }
++    unsigned amd64_end = (platform.amd64_cs_segment.selector >> 3) + 1;
++    if (amd64_end > count) count = amd64_end;
 +    uint64_t *descriptors = g_malloc0(count * sizeof(*descriptors));
 +    uc->win_gdt = descriptors;
 +    uc->win_gdt_size = count * sizeof(*descriptors);
@@ -4526,9 +4808,10 @@ index 1e79b94..bca4fce 100644
 +            descriptors[segment->selector >> 3] = win_descriptor(segment);
 +        }
 +    }
++    descriptors[platform.amd64_cs_segment.selector >> 3] = win_descriptor(&platform.amd64_cs_segment);
 +    env->gdt.base = (uintptr_t)descriptors;
 +    env->gdt.limit = count * sizeof(*descriptors) - 1;
-+    if (uc->mode == UC_MODE_64) {
++    if (uc->win) {
 +        env->efer |= MSR_EFER_LME | MSR_EFER_LMA;
 +        env->hflags |= HF_LMA_MASK;
 +    }
@@ -4541,117 +4824,412 @@ index 1e79b94..bca4fce 100644
 +        env->segs[R_GS].base = platform.teb;
 +    } else {
 +        env->segs[R_FS].base = platform.teb;
++        env->segs[R_GS].base = platform.teb64;
 +    }
 +    env->hflags = (env->hflags & ~HF_CPL_MASK) | 3;
 +    env->cr[0] |= CR0_NE_MASK;
 +    env->cr[4] |= CR4_OSXMMEXCPT_MASK | CR4_PAE_MASK;
 +    env->sse_status.x86_denormal_operand = true;
++    env->regs[R_ESP] = initial_sp;
 +}
 +
-+/* FXSAVE 映像与 env 的互转，布局同 do_fxsave / do_fxrstor（fpu_helper.c）；包括 FIP/FDP/FOP 与 x86 选择子。 */
-+void uc_win_x86_state_get(struct uc_struct *uc, runtime_cpu_state_t *s)
++bool uc_win_x86_is_amd64(struct uc_struct *uc)
 +{
-+    CPUX86State *env = &((X86CPU *)uc->cpu)->env;
-+    const int nregs = sizeof(s->gpr) / sizeof(s->gpr[0]);
-+    int i;
-+    memset(s, 0, sizeof(*s));
-+    for (i = 0; i < nregs; i++) {
-+        s->gpr[i] = env->regs[i];
-+    }
-+    for (i = 0; i < 6; i++) {
-+        const SegmentCache *segment = &env->segs[i];
-+        s->segment[i] = (runtime_cpu_segment_t){.base = segment->base,
-+            .limit = segment->limit, .flags = segment->flags,
-+            .selector = segment->selector};
-+    }
-+    s->pc = env->eip;
-+    s->eflags = (uint32_t)cpu_compute_eflags(env);
-+    uint16_t fsw = (env->fpus & ~0x3800) | (env->fpstt & 0x7) << 11;
-+    uint8_t ftw = 0;
-+    for (i = 0; i < 8; i++) {
-+        ftw |= (uint8_t)((env->fptags[i] ^ 1) << i);
-+    }
-+    memcpy(s->fx + 0, &env->fpuc, 2);
-+    memcpy(s->fx + 2, &fsw, 2);
-+    s->fx[4] = ftw;
-+    memcpy(s->fx + 6, &env->fpop, 2);
-+    if (uc->mode == UC_MODE_64) {
-+        memcpy(s->fx + 8, &env->fpip, 8);
-+        memcpy(s->fx + 16, &env->fpdp, 8);
-+    } else {
-+        uint32_t ip = env->fpip, dp = env->fpdp;
-+        memcpy(s->fx + 8, &ip, 4);
-+        memcpy(s->fx + 12, &env->fpcs, 2);
-+        memcpy(s->fx + 16, &dp, 4);
-+        memcpy(s->fx + 20, &env->fpds, 2);
-+    }
-+    memcpy(s->fx + 24, &env->mxcsr, 4);
-+    uint32_t mask = 0xffff;
-+    memcpy(s->fx + 28, &mask, 4);
-+    for (i = 0; i < 8; i++) {
-+        floatx80 st = env->fpregs[(env->fpstt + i) & 7].d;
-+        memcpy(s->fx + 32 + 16 * i, &st.low, 8);
-+        memcpy(s->fx + 32 + 16 * i + 8, &st.high, 2);
-+    }
-+    for (i = 0; i < nregs; i++) {
-+        memcpy(s->fx + 160 + 16 * i, &env->xmm_regs[i].ZMM_Q(0), 8);
-+        memcpy(s->fx + 160 + 16 * i + 8, &env->xmm_regs[i].ZMM_Q(1), 8);
-+        memcpy(s->ymmh + 16 * i, &env->xmm_regs[i].ZMM_Q(2), 8);
-+        memcpy(s->ymmh + 16 * i + 8, &env->xmm_regs[i].ZMM_Q(3), 8);
++    const CPUX86State *env = uc->cpu->env_ptr;
++    return (env->hflags & HF_CS64_MASK) != 0;
++}
++
++#include "backend/runtime/uc_context.h"
++const uint32_t runtime_uc_syscall_next_offset = offsetof(struct uc_struct, win_exit.syscall.next_pc);
++const uc_win_cpu_layout_t uc_win_cpu_layout = {
++    .emulation_done = offsetof(struct uc_struct, emulation_done),
++    .win_image_kind = offsetof(struct uc_struct, win_image_kind), .win_image_base = offsetof(struct uc_struct, win_image_base),
++    .win_entry = offsetof(struct uc_struct, win_entry), .invalid_error = offsetof(struct uc_struct, invalid_error),
++    .exit_request = offsetof(CPUState, exit_request), .tcg_exit_req = offsetof(CPUState, tcg_exit_req),
++    .icount_decr_ptr = offsetof(CPUState, icount_decr_ptr), .icount_high = offsetof(IcountDecr, u16.high),
++    .cpu = offsetof(struct uc_struct, cpu), .env = offsetof(CPUState, env_ptr),
++    .pointer_size = sizeof(void *),
++    .eip = offsetof(CPUX86State, eip),
++    .eflags = offsetof(CPUX86State, eflags),
++    .cc_dst = offsetof(CPUX86State, cc_dst),
++    .cc_src = offsetof(CPUX86State, cc_src),
++    .cc_src2 = offsetof(CPUX86State, cc_src2),
++    .cc_op = offsetof(CPUX86State, cc_op),
++    .df = offsetof(CPUX86State, df),
++    .hflags = offsetof(CPUX86State, hflags),
++    .cr0 = offsetof(CPUX86State, cr[0]),
++    .fpuc = offsetof(CPUX86State, fpuc),
++    .fpus = offsetof(CPUX86State, fpus),
++    .fpstt = offsetof(CPUX86State, fpstt),
++    .fpop = offsetof(CPUX86State, fpop),
++    .fpip = offsetof(CPUX86State, fpip),
++    .fpdp = offsetof(CPUX86State, fpdp),
++    .fpcs = offsetof(CPUX86State, fpcs),
++    .fpds = offsetof(CPUX86State, fpds),
++    .mxcsr = offsetof(CPUX86State, mxcsr),
++    .fp_status = offsetof(CPUX86State, fp_status),
++    .sse_status = offsetof(CPUX86State, sse_status),
++    .regs = {offsetof(CPUX86State, regs[0]), offsetof(CPUX86State, regs[1]), offsetof(CPUX86State, regs[2]), offsetof(CPUX86State, regs[3]), offsetof(CPUX86State, regs[4]), offsetof(CPUX86State, regs[5]), offsetof(CPUX86State, regs[6]), offsetof(CPUX86State, regs[7]), offsetof(CPUX86State, regs[8]), offsetof(CPUX86State, regs[9]), offsetof(CPUX86State, regs[10]), offsetof(CPUX86State, regs[11]), offsetof(CPUX86State, regs[12]), offsetof(CPUX86State, regs[13]), offsetof(CPUX86State, regs[14]), offsetof(CPUX86State, regs[15])},
++    .debug = {offsetof(CPUX86State, dr[0]), offsetof(CPUX86State, dr[1]), offsetof(CPUX86State, dr[2]), offsetof(CPUX86State, dr[3]), offsetof(CPUX86State, dr[4]), offsetof(CPUX86State, dr[5]), offsetof(CPUX86State, dr[6]), offsetof(CPUX86State, dr[7])},
++    .st_low = {offsetof(CPUX86State, fpregs[0].d.low), offsetof(CPUX86State, fpregs[1].d.low), offsetof(CPUX86State, fpregs[2].d.low), offsetof(CPUX86State, fpregs[3].d.low), offsetof(CPUX86State, fpregs[4].d.low), offsetof(CPUX86State, fpregs[5].d.low), offsetof(CPUX86State, fpregs[6].d.low), offsetof(CPUX86State, fpregs[7].d.low)},
++    .st_high = {offsetof(CPUX86State, fpregs[0].d.high), offsetof(CPUX86State, fpregs[1].d.high), offsetof(CPUX86State, fpregs[2].d.high), offsetof(CPUX86State, fpregs[3].d.high), offsetof(CPUX86State, fpregs[4].d.high), offsetof(CPUX86State, fpregs[5].d.high), offsetof(CPUX86State, fpregs[6].d.high), offsetof(CPUX86State, fpregs[7].d.high)},
++    .tags = {offsetof(CPUX86State, fptags[0]), offsetof(CPUX86State, fptags[1]), offsetof(CPUX86State, fptags[2]), offsetof(CPUX86State, fptags[3]), offsetof(CPUX86State, fptags[4]), offsetof(CPUX86State, fptags[5]), offsetof(CPUX86State, fptags[6]), offsetof(CPUX86State, fptags[7])},
++    .xmm = {
++        {offsetof(CPUX86State, xmm_regs[0].ZMM_Q(0)), offsetof(CPUX86State, xmm_regs[0].ZMM_Q(1)), offsetof(CPUX86State, xmm_regs[0].ZMM_Q(2)), offsetof(CPUX86State, xmm_regs[0].ZMM_Q(3))},
++        {offsetof(CPUX86State, xmm_regs[1].ZMM_Q(0)), offsetof(CPUX86State, xmm_regs[1].ZMM_Q(1)), offsetof(CPUX86State, xmm_regs[1].ZMM_Q(2)), offsetof(CPUX86State, xmm_regs[1].ZMM_Q(3))},
++        {offsetof(CPUX86State, xmm_regs[2].ZMM_Q(0)), offsetof(CPUX86State, xmm_regs[2].ZMM_Q(1)), offsetof(CPUX86State, xmm_regs[2].ZMM_Q(2)), offsetof(CPUX86State, xmm_regs[2].ZMM_Q(3))},
++        {offsetof(CPUX86State, xmm_regs[3].ZMM_Q(0)), offsetof(CPUX86State, xmm_regs[3].ZMM_Q(1)), offsetof(CPUX86State, xmm_regs[3].ZMM_Q(2)), offsetof(CPUX86State, xmm_regs[3].ZMM_Q(3))},
++        {offsetof(CPUX86State, xmm_regs[4].ZMM_Q(0)), offsetof(CPUX86State, xmm_regs[4].ZMM_Q(1)), offsetof(CPUX86State, xmm_regs[4].ZMM_Q(2)), offsetof(CPUX86State, xmm_regs[4].ZMM_Q(3))},
++        {offsetof(CPUX86State, xmm_regs[5].ZMM_Q(0)), offsetof(CPUX86State, xmm_regs[5].ZMM_Q(1)), offsetof(CPUX86State, xmm_regs[5].ZMM_Q(2)), offsetof(CPUX86State, xmm_regs[5].ZMM_Q(3))},
++        {offsetof(CPUX86State, xmm_regs[6].ZMM_Q(0)), offsetof(CPUX86State, xmm_regs[6].ZMM_Q(1)), offsetof(CPUX86State, xmm_regs[6].ZMM_Q(2)), offsetof(CPUX86State, xmm_regs[6].ZMM_Q(3))},
++        {offsetof(CPUX86State, xmm_regs[7].ZMM_Q(0)), offsetof(CPUX86State, xmm_regs[7].ZMM_Q(1)), offsetof(CPUX86State, xmm_regs[7].ZMM_Q(2)), offsetof(CPUX86State, xmm_regs[7].ZMM_Q(3))},
++        {offsetof(CPUX86State, xmm_regs[8].ZMM_Q(0)), offsetof(CPUX86State, xmm_regs[8].ZMM_Q(1)), offsetof(CPUX86State, xmm_regs[8].ZMM_Q(2)), offsetof(CPUX86State, xmm_regs[8].ZMM_Q(3))},
++        {offsetof(CPUX86State, xmm_regs[9].ZMM_Q(0)), offsetof(CPUX86State, xmm_regs[9].ZMM_Q(1)), offsetof(CPUX86State, xmm_regs[9].ZMM_Q(2)), offsetof(CPUX86State, xmm_regs[9].ZMM_Q(3))},
++        {offsetof(CPUX86State, xmm_regs[10].ZMM_Q(0)), offsetof(CPUX86State, xmm_regs[10].ZMM_Q(1)), offsetof(CPUX86State, xmm_regs[10].ZMM_Q(2)), offsetof(CPUX86State, xmm_regs[10].ZMM_Q(3))},
++        {offsetof(CPUX86State, xmm_regs[11].ZMM_Q(0)), offsetof(CPUX86State, xmm_regs[11].ZMM_Q(1)), offsetof(CPUX86State, xmm_regs[11].ZMM_Q(2)), offsetof(CPUX86State, xmm_regs[11].ZMM_Q(3))},
++        {offsetof(CPUX86State, xmm_regs[12].ZMM_Q(0)), offsetof(CPUX86State, xmm_regs[12].ZMM_Q(1)), offsetof(CPUX86State, xmm_regs[12].ZMM_Q(2)), offsetof(CPUX86State, xmm_regs[12].ZMM_Q(3))},
++        {offsetof(CPUX86State, xmm_regs[13].ZMM_Q(0)), offsetof(CPUX86State, xmm_regs[13].ZMM_Q(1)), offsetof(CPUX86State, xmm_regs[13].ZMM_Q(2)), offsetof(CPUX86State, xmm_regs[13].ZMM_Q(3))},
++        {offsetof(CPUX86State, xmm_regs[14].ZMM_Q(0)), offsetof(CPUX86State, xmm_regs[14].ZMM_Q(1)), offsetof(CPUX86State, xmm_regs[14].ZMM_Q(2)), offsetof(CPUX86State, xmm_regs[14].ZMM_Q(3))},
++        {offsetof(CPUX86State, xmm_regs[15].ZMM_Q(0)), offsetof(CPUX86State, xmm_regs[15].ZMM_Q(1)), offsetof(CPUX86State, xmm_regs[15].ZMM_Q(2)), offsetof(CPUX86State, xmm_regs[15].ZMM_Q(3))},
++    },
++    .segment = {
++        {offsetof(CPUX86State, segs[0].selector), offsetof(CPUX86State, segs[0].base), offsetof(CPUX86State, segs[0].limit), offsetof(CPUX86State, segs[0].flags)},
++        {offsetof(CPUX86State, segs[1].selector), offsetof(CPUX86State, segs[1].base), offsetof(CPUX86State, segs[1].limit), offsetof(CPUX86State, segs[1].flags)},
++        {offsetof(CPUX86State, segs[2].selector), offsetof(CPUX86State, segs[2].base), offsetof(CPUX86State, segs[2].limit), offsetof(CPUX86State, segs[2].flags)},
++        {offsetof(CPUX86State, segs[3].selector), offsetof(CPUX86State, segs[3].base), offsetof(CPUX86State, segs[3].limit), offsetof(CPUX86State, segs[3].flags)},
++        {offsetof(CPUX86State, segs[4].selector), offsetof(CPUX86State, segs[4].base), offsetof(CPUX86State, segs[4].limit), offsetof(CPUX86State, segs[4].flags)},
++        {offsetof(CPUX86State, segs[5].selector), offsetof(CPUX86State, segs[5].base), offsetof(CPUX86State, segs[5].limit), offsetof(CPUX86State, segs[5].flags)},
++    },
++};
++#define WINUC_UC_CONTEXT_EMBEDDED
++#include "backend/runtime/uc_context.c"
+diff --git a/qemu/target/i386/win_cc.h b/qemu/target/i386/win_cc.h
+new file mode 100644
+index 0000000..216036d
+--- /dev/null
++++ b/qemu/target/i386/win_cc.h
+@@ -0,0 +1,217 @@
++/*
++ *  x86 condition code helpers
++ *
++ *  Copyright (c) 2003 Fabrice Bellard
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, see <http://www.gnu.org/licenses/>.
++ */
++
++const uint8_t parity_table[256] = {
++    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
++    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
++    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
++    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
++    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
++    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
++    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
++    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
++    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
++    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
++    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
++    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
++    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
++    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
++    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
++    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
++    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
++    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
++    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
++    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
++    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
++    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
++    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
++    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
++    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
++    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
++    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
++    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
++    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
++    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
++    CC_P, 0, 0, CC_P, 0, CC_P, CC_P, 0,
++    0, CC_P, CC_P, 0, CC_P, 0, 0, CC_P,
++};
++
++#define SHIFT 0
++#include "cc_helper_template.h"
++#undef SHIFT
++
++#define SHIFT 1
++#include "cc_helper_template.h"
++#undef SHIFT
++
++#define SHIFT 2
++#include "cc_helper_template.h"
++#undef SHIFT
++
++#ifdef TARGET_X86_64
++
++#define SHIFT 3
++#include "cc_helper_template.h"
++#undef SHIFT
++
++#endif
++
++static target_ulong compute_all_adcx(target_ulong dst, target_ulong src1,
++                                     target_ulong src2)
++{
++    return (src1 & ~CC_C) | (dst * CC_C);
++}
++
++static target_ulong compute_all_adox(target_ulong dst, target_ulong src1,
++                                     target_ulong src2)
++{
++    return (src1 & ~CC_O) | (src2 * CC_O);
++}
++
++static target_ulong compute_all_adcox(target_ulong dst, target_ulong src1,
++                                      target_ulong src2)
++{
++    return (src1 & ~(CC_C | CC_O)) | (dst * CC_C) | (src2 * CC_O);
++}
++
++static target_ulong win_cc_compute_all(target_ulong dst, target_ulong src1,
++                                   target_ulong src2, int op)
++{
++    switch (op) {
++    default: /* should never happen */
++        return 0;
++
++    case CC_OP_EFLAGS:
++        return src1;
++    case CC_OP_CLR:
++        return CC_Z | CC_P;
++    case CC_OP_POPCNT:
++        return src1 ? 0 : CC_Z;
++
++    case CC_OP_MULB:
++        return compute_all_mulb(dst, src1);
++    case CC_OP_MULW:
++        return compute_all_mulw(dst, src1);
++    case CC_OP_MULL:
++        return compute_all_mull(dst, src1);
++
++    case CC_OP_ADDB:
++        return compute_all_addb(dst, src1);
++    case CC_OP_ADDW:
++        return compute_all_addw(dst, src1);
++    case CC_OP_ADDL:
++        return compute_all_addl(dst, src1);
++
++    case CC_OP_ADCB:
++        return compute_all_adcb(dst, src1, src2);
++    case CC_OP_ADCW:
++        return compute_all_adcw(dst, src1, src2);
++    case CC_OP_ADCL:
++        return compute_all_adcl(dst, src1, src2);
++
++    case CC_OP_SUBB:
++        return compute_all_subb(dst, src1);
++    case CC_OP_SUBW:
++        return compute_all_subw(dst, src1);
++    case CC_OP_SUBL:
++        return compute_all_subl(dst, src1);
++
++    case CC_OP_SBBB:
++        return compute_all_sbbb(dst, src1, src2);
++    case CC_OP_SBBW:
++        return compute_all_sbbw(dst, src1, src2);
++    case CC_OP_SBBL:
++        return compute_all_sbbl(dst, src1, src2);
++
++    case CC_OP_LOGICB:
++        return compute_all_logicb(dst, src1);
++    case CC_OP_LOGICW:
++        return compute_all_logicw(dst, src1);
++    case CC_OP_LOGICL:
++        return compute_all_logicl(dst, src1);
++
++    case CC_OP_INCB:
++        return compute_all_incb(dst, src1);
++    case CC_OP_INCW:
++        return compute_all_incw(dst, src1);
++    case CC_OP_INCL:
++        return compute_all_incl(dst, src1);
++
++    case CC_OP_DECB:
++        return compute_all_decb(dst, src1);
++    case CC_OP_DECW:
++        return compute_all_decw(dst, src1);
++    case CC_OP_DECL:
++        return compute_all_decl(dst, src1);
++
++    case CC_OP_SHLB:
++        return compute_all_shlb(dst, src1);
++    case CC_OP_SHLW:
++        return compute_all_shlw(dst, src1);
++    case CC_OP_SHLL:
++        return compute_all_shll(dst, src1);
++
++    case CC_OP_SARB:
++        return compute_all_sarb(dst, src1);
++    case CC_OP_SARW:
++        return compute_all_sarw(dst, src1);
++    case CC_OP_SARL:
++        return compute_all_sarl(dst, src1);
++
++    case CC_OP_BMILGB:
++        return compute_all_bmilgb(dst, src1);
++    case CC_OP_BMILGW:
++        return compute_all_bmilgw(dst, src1);
++    case CC_OP_BMILGL:
++        return compute_all_bmilgl(dst, src1);
++
++    case CC_OP_ADCX:
++        return compute_all_adcx(dst, src1, src2);
++    case CC_OP_ADOX:
++        return compute_all_adox(dst, src1, src2);
++    case CC_OP_ADCOX:
++        return compute_all_adcox(dst, src1, src2);
++
++#ifdef TARGET_X86_64
++    case CC_OP_MULQ:
++        return compute_all_mulq(dst, src1);
++    case CC_OP_ADDQ:
++        return compute_all_addq(dst, src1);
++    case CC_OP_ADCQ:
++        return compute_all_adcq(dst, src1, src2);
++    case CC_OP_SUBQ:
++        return compute_all_subq(dst, src1);
++    case CC_OP_SBBQ:
++        return compute_all_sbbq(dst, src1, src2);
++    case CC_OP_LOGICQ:
++        return compute_all_logicq(dst, src1);
++    case CC_OP_INCQ:
++        return compute_all_incq(dst, src1);
++    case CC_OP_DECQ:
++        return compute_all_decq(dst, src1);
++    case CC_OP_SHLQ:
++        return compute_all_shlq(dst, src1);
++    case CC_OP_SARQ:
++        return compute_all_sarq(dst, src1);
++    case CC_OP_BMILGQ:
++        return compute_all_bmilgq(dst, src1);
++#endif
 +    }
 +}
 +
-+void uc_win_x86_state_set(struct uc_struct *uc, const runtime_cpu_state_t *s)
+diff --git a/qemu/target/i386/win_fp.h b/qemu/target/i386/win_fp.h
+new file mode 100644
+index 0000000..9a49402
+--- /dev/null
++++ b/qemu/target/i386/win_fp.h
+@@ -0,0 +1,100 @@
++/*
++ *  x86 FPU, MMX/3DNow!/SSE/SSE2/SSE3/SSSE3/SSE4/PNI helpers
++ *
++ *  Copyright (c) 2003 Fabrice Bellard
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "fpu/softfloat.h"
++#define FPU_RC_MASK         0xc00
++#define FPU_RC_NEAR         0x000
++#define FPU_RC_DOWN         0x400
++#define FPU_RC_UP           0x800
++#define FPU_RC_CHOP         0xc00
++#define SSE_DAZ             0x0040
++#define SSE_RC_MASK         0x6000
++#define SSE_RC_NEAR         0x0000
++#define SSE_RC_DOWN         0x2000
++#define SSE_RC_UP           0x4000
++#define SSE_RC_CHOP         0x6000
++#define SSE_FZ              0x8000
++static inline void win_update_fp_status(uint16_t fpuc, float_status *fp_status)
 +{
-+    CPUX86State *env = &((X86CPU *)uc->cpu)->env;
-+    const int nregs = sizeof(s->gpr) / sizeof(s->gpr[0]);
-+    int i;
-+    for (i = 0; i < nregs; i++) {
-+        env->regs[i] = s->gpr[i];
++    int rnd_type;
++
++    /* set rounding mode */
++    switch (fpuc & FPU_RC_MASK) {
++    default:
++    case FPU_RC_NEAR:
++        rnd_type = float_round_nearest_even;
++        break;
++    case FPU_RC_DOWN:
++        rnd_type = float_round_down;
++        break;
++    case FPU_RC_UP:
++        rnd_type = float_round_up;
++        break;
++    case FPU_RC_CHOP:
++        rnd_type = float_round_to_zero;
++        break;
 +    }
-+    for (i = 0; i < 6; i++) {
-+        const runtime_cpu_segment_t *segment = &s->segment[i];
-+        cpu_x86_load_seg_cache(env, i, segment->selector, segment->base,
-+                              segment->limit, segment->flags);
++    set_float_rounding_mode(rnd_type, fp_status);
++    switch ((fpuc >> 8) & 3) {
++    case 0:
++        rnd_type = 32;
++        break;
++    case 2:
++        rnd_type = 64;
++        break;
++    case 3:
++    default:
++        rnd_type = 80;
++        break;
 +    }
-+    env->eip = s->pc;
-+    cpu_load_eflags(env, s->eflags, -1);
-+    uint16_t fcw, fsw;
-+    uint32_t mxcsr;
-+    memcpy(&fcw, s->fx + 0, 2);
-+    memcpy(&fsw, s->fx + 2, 2);
-+    memcpy(&mxcsr, s->fx + 24, 4);
-+    env->fpstt = (fsw >> 11) & 7;
-+    env->fpus = fsw & ~0x3800;
-+    memcpy(&env->fpop, s->fx + 6, 2);
-+    if (uc->mode == UC_MODE_64) {
-+        memcpy(&env->fpip, s->fx + 8, 8);
-+        memcpy(&env->fpdp, s->fx + 16, 8);
++    set_floatx80_rounding_precision(rnd_type, fp_status);
++}
++static inline void win_update_mxcsr_status(uint32_t value, float_status *fp_status, float_status *sse_status, bool win)
++{
++    uint32_t mxcsr = value;
++    int rnd_type;
++
++    /* set rounding mode */
++    switch (mxcsr & SSE_RC_MASK) {
++    default:
++    case SSE_RC_NEAR:
++        rnd_type = float_round_nearest_even;
++        break;
++    case SSE_RC_DOWN:
++        rnd_type = float_round_down;
++        break;
++    case SSE_RC_UP:
++        rnd_type = float_round_up;
++        break;
++    case SSE_RC_CHOP:
++        rnd_type = float_round_to_zero;
++        break;
++    }
++    set_float_rounding_mode(rnd_type, sse_status);
++
++    /* set denormals are zero */
++    set_flush_inputs_to_zero((mxcsr & SSE_DAZ) ? 1 : 0, sse_status);
++
++    /* set flush to zero */
++    if (win) {
++        set_flush_to_zero((mxcsr & SSE_FZ) && (mxcsr & (1u << 11)), sse_status);
 +    } else {
-+        uint32_t ip = 0, dp = 0;
-+        memcpy(&ip, s->fx + 8, 4);
-+        memcpy(&env->fpcs, s->fx + 12, 2);
-+        memcpy(&dp, s->fx + 16, 4);
-+        memcpy(&env->fpds, s->fx + 20, 2);
-+        env->fpip = ip;
-+        env->fpdp = dp;
-+    }
-+    for (i = 0; i < 8; i++) {
-+        env->fptags[i] = ((s->fx[4] >> i) & 1) ^ 1;
-+    }
-+    for (i = 0; i < 8; i++) {
-+        floatx80 st;
-+        memcpy(&st.low, s->fx + 32 + 16 * i, 8);
-+        memcpy(&st.high, s->fx + 32 + 16 * i + 8, 2);
-+        env->fpregs[(env->fpstt + i) & 7].d = st;
-+    }
-+    cpu_set_fpuc(env, fcw);
-+    cpu_set_mxcsr(env, mxcsr);
-+    for (i = 0; i < nregs; i++) {
-+        memcpy(&env->xmm_regs[i].ZMM_Q(0), s->fx + 160 + 16 * i, 8);
-+        memcpy(&env->xmm_regs[i].ZMM_Q(1), s->fx + 160 + 16 * i + 8, 8);
-+        memcpy(&env->xmm_regs[i].ZMM_Q(2), s->ymmh + 16 * i, 8);
-+        memcpy(&env->xmm_regs[i].ZMM_Q(3), s->ymmh + 16 * i + 8, 8);
++        set_flush_to_zero((mxcsr & SSE_FZ) != 0, fp_status);
 +    }
 +}
 diff --git a/qemu/tcg/tcg-op.c b/qemu/tcg/tcg-op.c
@@ -4832,6 +5410,7 @@ index 6e6b6ab..68ff651 100644
 \ No newline at end of file
 +END
 diff --git a/uc.c b/uc.c
+index 75b89a0..077e13e 100644
 --- a/uc.c
 +++ b/uc.c
 @@ -13,8 +13,13 @@
@@ -4848,7 +5427,7 @@ diff --git a/uc.c b/uc.c
  
  // target specific headers
  #include "qemu/target/m68k/unicorn.h"
-@@ -297,6 +302,10 @@
+@@ -297,6 +302,10 @@ static uc_err uc_init_engine(uc_engine *uc)
          uc->reg_reset(uc);
      }
  
@@ -4859,7 +5438,7 @@ diff --git a/uc.c b/uc.c
      uc->context_content = UC_CTL_CONTEXT_CPU;
  
      uc->unmapped_regions = g_array_new(false, false, sizeof(MemoryRegion *));
-@@ -495,6 +504,17 @@
+@@ -495,6 +504,17 @@ uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
  
  UNICORN_EXPORT
  uc_err uc_close(uc_engine *uc)
@@ -4877,7 +5456,7 @@ diff --git a/uc.c b/uc.c
  {
      int i;
      MemoryRegion *mr;
-@@ -580,7 +600,7 @@
+@@ -580,7 +600,7 @@ uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
      UC_INIT(uc);
      reg_read_t reg_read = uc->reg_read;
      void *env = uc->cpu->env_ptr;
@@ -4886,7 +5465,7 @@ diff --git a/uc.c b/uc.c
      int i;
  
      for (i = 0; i < count; i++) {
-@@ -605,7 +625,7 @@
+@@ -605,7 +625,7 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
      UC_INIT(uc);
      reg_write_t reg_write = uc->reg_write;
      void *env = uc->cpu->env_ptr;
@@ -4895,7 +5474,7 @@ diff --git a/uc.c b/uc.c
      int setpc = 0;
      int i;
  
-@@ -622,6 +642,9 @@
+@@ -622,6 +642,9 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
      if (setpc) {
          // force to quit execution and flush TB
          uc->quit_request = true;
@@ -4905,7 +5484,7 @@ diff --git a/uc.c b/uc.c
          break_translation_loop(uc);
      }
  
-@@ -636,7 +659,7 @@
+@@ -636,7 +659,7 @@ uc_err uc_reg_read_batch2(uc_engine *uc, int const *regs, void *const *vals,
      UC_INIT(uc);
      reg_read_t reg_read = uc->reg_read;
      void *env = uc->cpu->env_ptr;
@@ -4914,7 +5493,7 @@ diff --git a/uc.c b/uc.c
      int i;
  
      for (i = 0; i < count; i++) {
-@@ -660,7 +683,7 @@
+@@ -660,7 +683,7 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
      UC_INIT(uc);
      reg_write_t reg_write = uc->reg_write;
      void *env = uc->cpu->env_ptr;
@@ -4923,7 +5502,7 @@ diff --git a/uc.c b/uc.c
      int setpc = 0;
      int i;
  
-@@ -676,6 +699,9 @@
+@@ -676,6 +699,9 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
      if (setpc) {
          // force to quit execution and flush TB
          uc->quit_request = true;
@@ -4933,7 +5512,7 @@ diff --git a/uc.c b/uc.c
          break_translation_loop(uc);
      }
  
-@@ -688,7 +714,7 @@
+@@ -688,7 +714,7 @@ uc_err uc_reg_read(uc_engine *uc, int regid, void *value)
  {
      UC_INIT(uc);
      size_t size = (size_t)-1;
@@ -4942,7 +5521,7 @@ diff --git a/uc.c b/uc.c
      restore_jit_state(uc);
      return err;
  }
-@@ -700,7 +726,7 @@
+@@ -700,7 +726,7 @@ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
      int setpc = 0;
      size_t size = (size_t)-1;
      uc_err err =
@@ -4951,7 +5530,7 @@ diff --git a/uc.c b/uc.c
      if (err) {
          restore_jit_state(uc);
          return err;
-@@ -720,7 +746,7 @@
+@@ -720,7 +746,7 @@ UNICORN_EXPORT
  uc_err uc_reg_read2(uc_engine *uc, int regid, void *value, size_t *size)
  {
      UC_INIT(uc);
@@ -4960,7 +5539,7 @@ diff --git a/uc.c b/uc.c
      restore_jit_state(uc);
      return err;
  }
-@@ -731,7 +757,7 @@
+@@ -731,7 +757,7 @@ uc_err uc_reg_write2(uc_engine *uc, int regid, const void *value, size_t *size)
      UC_INIT(uc);
      int setpc = 0;
      uc_err err =
@@ -4969,7 +5548,7 @@ diff --git a/uc.c b/uc.c
      if (err) {
          restore_jit_state(uc);
          return err;
-@@ -739,6 +765,9 @@
+@@ -739,6 +765,9 @@ uc_err uc_reg_write2(uc_engine *uc, int regid, const void *value, size_t *size)
      if (setpc) {
          // force to quit execution and flush TB
          uc->quit_request = true;
@@ -4979,7 +5558,7 @@ diff --git a/uc.c b/uc.c
          break_translation_loop(uc);
      }
  
-@@ -780,6 +809,11 @@
+@@ -780,6 +809,11 @@ static bool check_mem_area(uc_engine *uc, uint64_t address, size_t size)
  uc_err uc_vmem_translate(uc_engine *uc, uint64_t address, uc_prot prot,
                                uint64_t *paddress)
  {
@@ -4991,7 +5570,7 @@ diff --git a/uc.c b/uc.c
      UC_INIT(uc);
  
      if (!(UC_PROT_READ == prot || UC_PROT_WRITE == prot ||
-@@ -816,6 +850,9 @@
+@@ -816,6 +850,9 @@ UNICORN_EXPORT
  uc_err uc_vmem_read(uc_engine *uc, uint64_t address, uc_prot prot,
                             void *_bytes, size_t size)
  {
@@ -5001,7 +5580,7 @@ diff --git a/uc.c b/uc.c
      size_t count = 0, len;
      uint8_t *bytes = _bytes;
      uint64_t align;
-@@ -862,6 +899,9 @@
+@@ -862,6 +899,9 @@ UNICORN_EXPORT
  uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
                             void *_bytes, size_t size)
  {
@@ -5011,7 +5590,7 @@ diff --git a/uc.c b/uc.c
      size_t count = 0, len;
      uint8_t *bytes = _bytes;
      uint64_t align;
-@@ -912,6 +952,9 @@
+@@ -912,6 +952,9 @@ uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
  UNICORN_EXPORT
  uc_err uc_mem_read(uc_engine *uc, uint64_t address, void *_bytes, uint64_t size)
  {
@@ -5021,7 +5600,7 @@ diff --git a/uc.c b/uc.c
      uint64_t count = 0, len;
      uint8_t *bytes = _bytes;
  
-@@ -952,6 +995,9 @@
+@@ -952,6 +995,9 @@ UNICORN_EXPORT
  uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
                      uint64_t size)
  {
@@ -5031,7 +5610,7 @@ diff --git a/uc.c b/uc.c
      uint64_t count = 0, len;
      const uint8_t *bytes = _bytes;
  
-@@ -1040,6 +1086,23 @@
+@@ -1040,6 +1086,23 @@ static void enable_emu_timer(uc_engine *uc, uint64_t timeout)
                         QEMU_THREAD_JOINABLE);
  }
  
@@ -5055,7 +5634,7 @@ diff --git a/uc.c b/uc.c
  static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
                            void *user_data)
  {
-@@ -1075,6 +1138,12 @@
+@@ -1075,6 +1138,12 @@ static void clear_deleted_hooks(uc_engine *uc)
  UNICORN_EXPORT
  uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
                      uint64_t timeout, size_t count)
@@ -5068,7 +5647,7 @@ diff --git a/uc.c b/uc.c
  {
      uc_err err;
  
-@@ -1110,6 +1179,10 @@
+@@ -1110,6 +1179,10 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
  #endif
  #ifdef UNICORN_HAS_X86
      case UC_ARCH_X86:
@@ -5079,7 +5658,7 @@ diff --git a/uc.c b/uc.c
          switch (uc->mode) {
          default:
              break;
-@@ -1225,7 +1298,11 @@
+@@ -1225,7 +1298,11 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
          enable_emu_timer(uc, timeout * 1000); // microseconds -> nanoseconds
      }
  
@@ -5092,7 +5671,7 @@ diff --git a/uc.c b/uc.c
  
      uc->nested_level--;
  
-@@ -1241,8 +1318,8 @@
+@@ -1241,8 +1318,8 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
          restore_jit_state(uc);
      }
  
@@ -5103,7 +5682,7 @@ diff --git a/uc.c b/uc.c
          qemu_thread_join(&uc->timer);
      }
  
-@@ -1351,7 +1428,7 @@
+@@ -1351,7 +1428,7 @@ static uc_err mem_map(uc_engine *uc, MemoryRegion *block)
  }
  
  static uc_err mem_map_check(uc_engine *uc, uint64_t address, uint64_t size,
@@ -5112,7 +5691,7 @@ diff --git a/uc.c b/uc.c
  {
      if (size == 0) {
          // invalid memory mapping
-@@ -1390,6 +1467,9 @@
+@@ -1390,6 +1467,9 @@ UNICORN_EXPORT
  uc_err uc_mem_map(uc_engine *uc, uint64_t address, uint64_t size,
                    uint32_t perms)
  {
@@ -5122,7 +5701,7 @@ diff --git a/uc.c b/uc.c
      uc_err res;
  
      UC_INIT(uc);
-@@ -1409,6 +1489,9 @@
+@@ -1409,6 +1489,9 @@ UNICORN_EXPORT
  uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
                        uint32_t perms, void *ptr)
  {
@@ -5132,7 +5711,7 @@ diff --git a/uc.c b/uc.c
      uc_err res;
  
      UC_INIT(uc);
-@@ -1434,6 +1517,9 @@
+@@ -1434,6 +1517,9 @@ uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
                     uc_cb_mmio_read_t read_cb, void *user_data_read,
                     uc_cb_mmio_write_t write_cb, void *user_data_write)
  {
@@ -5142,7 +5721,7 @@ diff --git a/uc.c b/uc.c
      uc_err res;
  
      UC_INIT(uc);
-@@ -1713,6 +1799,9 @@
+@@ -1713,6 +1799,9 @@ UNICORN_EXPORT
  uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
                        uint32_t perms)
  {
@@ -5152,7 +5731,7 @@ diff --git a/uc.c b/uc.c
      MemoryRegion *mr;
      uint64_t addr = address;
      uint64_t pc;
-@@ -1835,6 +1924,9 @@
+@@ -1835,6 +1924,9 @@ static uc_err uc_mem_unmap_snapshot(struct uc_struct *uc, uint64_t address,
  UNICORN_EXPORT
  uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
  {
@@ -5162,7 +5741,7 @@ diff --git a/uc.c b/uc.c
      MemoryRegion *mr;
      uint64_t addr;
      uint64_t count, len;
-@@ -2100,6 +2192,17 @@
+@@ -2100,6 +2192,17 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
                           int64_t address)
  {
      struct uc_struct *uc = handle;
@@ -5180,7 +5759,7 @@ diff --git a/uc.c b/uc.c
      struct list_item *cur;
      struct hook *hook;
      int hook_flags =
-@@ -2146,8 +2249,19 @@
+@@ -2146,8 +2249,19 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
          }
  
          if (HOOK_BOUND_CHECK(hook, (uint64_t)address)) {
@@ -5200,7 +5779,7 @@ diff --git a/uc.c b/uc.c
          }
  
          // the last callback may already asked to stop emulation
-@@ -2167,6 +2281,9 @@
+@@ -2167,6 +2281,9 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
  UNICORN_EXPORT
  uc_err uc_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count)
  {
@@ -5210,7 +5789,7 @@ diff --git a/uc.c b/uc.c
      uint32_t i;
      uc_mem_region *r = NULL;
  
-@@ -2242,7 +2359,7 @@
+@@ -2242,7 +2359,7 @@ uc_err uc_context_alloc(uc_engine *uc, uc_context **context)
      if (*_context) {
          (*_context)->context_size = size - sizeof(uc_context);
          (*_context)->arch = uc->arch;
@@ -5219,7 +5798,7 @@ diff --git a/uc.c b/uc.c
          (*_context)->fv = NULL;
          restore_jit_state(uc);
          return UC_ERR_OK;
-@@ -2581,6 +2698,13 @@
+@@ -2581,6 +2698,13 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
      }
  
      if (uc->context_content & UC_CTL_CONTEXT_CPU) {
@@ -5233,7 +5812,7 @@ diff --git a/uc.c b/uc.c
          if (!uc->context_restore) {
              memcpy(uc->cpu->env_ptr, context->data, context->context_size);
              restore_jit_state(uc);
-@@ -2632,6 +2756,24 @@
+@@ -2632,6 +2756,24 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
      va_start(args, control);
  
      switch (type) {
@@ -5258,7 +5837,7 @@ diff --git a/uc.c b/uc.c
      case UC_CTL_UC_MODE: {
          if (rw == UC_CTL_IO_READ) {
              int *pmode = va_arg(args, int *);
-@@ -2911,6 +3053,11 @@
+@@ -2911,6 +3053,11 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
  
          if (rw == UC_CTL_IO_WRITE) {
              uc->tb_flush(uc);

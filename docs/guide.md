@@ -101,6 +101,18 @@ unicorn-2.1.4+winuc.2-py3-none-win32.whl
 
 安装 wheel 不需要 MSVC、LLVM 或源代码，也不需要设置 `PYTHONPATH`、`LIBUNICORN_PATH`。Python 接口和执行控制方式不随安装形式变化。
 
+### WoW64 AMD64 对象与固定 ABI 边界
+
+PE32 构建额外以 AMD64 目标、`WINUC_WOW64_NATIVE=1` 编译所属模块的原 C/汇编文件。原生 x64 构建继续编译同一文件；AMD64 内部调用直接连接同 ABI 实现。`build.ps1 -UnicornSourceDir <目录>`（CMake 的 `UC_WIN_UNICORN_SOURCE_DIR`）指定由本分支补丁准备的独立 Unicorn 源树，输出目录仍由本次 CMake 构建持有。
+
+`scripts/pack-native-object.py` 将实际 AMD64 COFF 对象承载到 PE32 链接：保留节、符号辅助记录、`.pdata/.xdata`、实际重定位及编译器 `INCLUDE` 符号引用，转换完整地址、RVA 和 REL32 位移。AMD64 外部符号统一连接 PE32 的 `winuc_amd64_` 名称；由原模块持有的共享字节标号通过 `--shared` 显式连接原符号。文件私有符号保留文件作用域。编译器的复制、清零、栈探测和 SEH 依赖同样连接 AMD64 实现或原生 ntdll 入口；不得连接 PE32 CRT/IAT。
+
+`runtime/wow64/abi.inc` 只提供本次真实调用帧所需的模式转移及 AMD64 调用帧宏；每个固定入口逐原型安排参数、对齐、shadow space、返回值与 x86 非易失寄存器。固定入口命名为 `wow64_<实际操作>`；对应 AMD64 实现使用原模块函数，承载符号为 `winuc_amd64_<原函数>`。入口不接受任意目标或参数包，不采集/安装线程现场，也不另配栈。context 的显式 HOST/GUEST 保存恢复保持原职责。
+
+AMD64 `.pdata` 承载为排序子节 `.w64p$M`，保留其中对代码和 `.xdata` 的 RVA 引用；`.w64p$A/$Z` 交付实际函数表起止。编译器 `@feat.00` 保留原符号和其他位；承载对象没有 x86 SEH handler，因此转换为 i386 时设置该事实对应的兼容位。这只描述本次转换的 AMD64 对象，不改写外部 SDK 库的能力元数据。
+
+原生对象展开表在代码投入使用前由原初始化流程通过原生 `RtlAddFunctionTable` 登记，基址为承载映像基址，RVA 由链接器决定。代码、`.pdata/.xdata` 和登记的使用期覆盖实际原生消费者。各模块在自身初始化取得实际原生 ntdll 依赖，不另设 `wow64_init`。
+
 ### 工具路径与脚本编码
 
 构建脚本通过 `-LLVMDir` 指定 LLVM 安装目录，默认使用 `build\llvm`；通过 `-VCVars` 指定 MSVC 环境脚本，默认使用 `C:\BuildTools\VC\Auxiliary\Build\vcvarsall.bat`。这两个参数应按构建机的实际路径设置。编译选项见[编译模式与关键选项](#编译模式与关键选项)。
@@ -241,11 +253,14 @@ bash scripts/build-wine.sh src/third_party/wine build/wine-context
 
 | 补丁 | 当前固定源码中的职责 |
 |---|---|
-| `wine-wow64-context.patch` | [现场安装与异常桥](modules/L2-runtime/exception.md#wine-现场安装与异常桥)中的 FP/XSTATE 和异常交接 |
 | `wine-registry-output.patch` | [注册表失败输出](modules/L2-runtime/handler/registry.md#输出与编码) |
 | `wine-peb-affinity.patch` | [Wine 亲和性兼容](modules/L2-runtime/handler/process.md#wine-亲和性兼容) |
 
-后端使用相同的系统现场、异常、注册表与亲和性接口，修补运行目录由上述构建统一取得。
+WoW64 模式切换、系统工作栈、原生 `NtContinue`、浮点 / XSTATE 及异常桥使用该固定版本的 Wine 原生机制。
+构建不为 WinUc 增加 CS/SS 恢复、工作续行 TLS 槽或 APC/callback 回切协议；
+后端须沿真实 ABI 交付系统接口输入。当前后端统一 AMD64 CONTEXT → CS23 的交接路径仍须在后端修正，
+不能通过修改 Wine 建立新的续行路线；边界见[现场安装与异常桥](modules/L2-runtime/exception.md#wine-现场安装与异常桥)。
+注册表输出和处理器亲和性仍按上表修补，运行目录由上述构建统一取得。
 
 ### 启动 Windows Python
 

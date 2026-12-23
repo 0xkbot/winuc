@@ -49,7 +49,7 @@ typedef enum region_edit {
 ```c
 /* region.c 文件私有 内部声明：拓扑写者的叶锁，只保护当前表发布与待回收链，不跨执行域切换。
  * 分配、guest 访问、系统查询及 Unicorn 操作在锁外。 */
-static SRWLOCK region_lock;
+static common_leaf_lock_t region_lock;
 ```
 
 ```mermaid
@@ -207,8 +207,8 @@ flowchart TD
 // 按值返回；先登记原子读者借用、再加载当前表，复制完结束借用；无锁、不等待、不分配，可在 VEH 调用。
 bool region_lookup(gaddr_t p, region_info_t * out);
 /* 当前线程可在 HOST 或 GUEST 中调用，但不能在 VEH 回调中调用，调用方也不持项目锁。
- * 本函数为 uc_mem_regions 复制当前全部块，将块数写入 count，返回私有堆数组。
- * 借用同一不可变表，在锁外按该表的 count 分配并复制；私有堆分配可阻塞。
+ * 本函数为 uc_mem_regions 复制当前全部块，将块数写入 count，返回共享VM数组。
+ * 借用同一不可变表，在锁外按该表的 count 分配并复制；共享VM分配可阻塞。
  * 数组所有权交给调用方，由 common_free 释放；
  * 返回数组不再借用当前 region 表。 */
 region_info_t * region_snapshot(uint64_t * count);
@@ -226,3 +226,9 @@ static inline void region_table_release(void);
 ## 本构建的表访问
 
 region 的内部对象按承载 ABI 使用原生布局；地址数值保留实际宽度。HOST / GUEST 读写者访问同一存储，GUEST handler 可在真实调用帧中直接发布并回收旧表，无需为数据所有权切换上下文。
+
+## 跨 ABI 的存储与所有者
+
+跨 ABI 的 region 表及快照、缓存事件、脚本 reservation 和映像 mapping 按整类使用 `common_shared_alloc/free`；其容量、链字段和发布布局仍为 PE32 原布局。分配方式不改变本主题原取得方、持有者、读者借用和锁外回收时序。AMD64 实现沿原业务源文件编译，直接调用同 ABI 的原生 ntdll 入口；PE32 调用点的固定 ABI 适配不取得这些资源的所有权。
+
+原生共源实现通过 PE32 编译单元发布的原私有字段地址定位根、读者计数、叶锁与 retired 链；数据仍由原编译单元持有，不建立 native 所有者。根按 4 字节顺序一致原子加载/CAS，读者计数按原 8 字节顺序一致原子增减。表容量、count/next/blocks 偏移及块步长由 PE32 `sizeof/offsetof` 交付，next 仅按 4 字节访问。区间排序、合并、发布冲突重试及原锁外回收共用同一算法。叶锁采用 [common 的固定32位叶锁](../../L1-common/core.md#跨-abi-的元数据叶锁)，不让原生系统 SRWLOCK 的8字节布局覆盖 PE32 字段。

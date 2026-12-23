@@ -5,14 +5,15 @@ param(
     [Parameter(Mandatory = $true)][string]$Arch,
     [Parameter(Mandatory = $true)][string]$Libclang,
     [Parameter(Mandatory = $true)][string]$Groups,
-    [Parameter(Mandatory = $true)][string]$Out
+    [Parameter(Mandatory = $true)][string]$Out,
+    [switch]$NtOnly
 )
 $ErrorActionPreference = 'Stop'
 # x64 libclang 只能由 64 位进程加载；构建工具（VS BuildTools 的 32 位 cmake / ninja）拉起的是 SysWOW64 的
 # 32 位 PowerShell，此时经 Sysnative 改由 64 位 PowerShell 重新执行本脚本。
 if (-not [Environment]::Is64BitProcess) {
     & "$env:SystemRoot\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath `
-        -Arch $Arch -Libclang $Libclang -Groups $Groups -Out $Out
+        -Arch $Arch -Libclang $Libclang -Groups $Groups -Out $Out -NtOnly:$NtOnly
     exit $LASTEXITCODE
 }
 
@@ -21,4 +22,4 @@ Add-Type -Path (Join-Path $PSScriptRoot "sigdb\generator.cs")
 $target = @{ x64 = 'x86_64-pc-windows-msvc'; x86 = 'i686-pc-windows-msvc' }[$Arch]
 $pointer = @{ x64 = 8; x86 = 4 }[$Arch]
 $includes = @($env:INCLUDE -split ';' | Where-Object { $_ -ne '' })
-exit [SigdbGenerator]::Run((Resolve-Path $Libclang).Path, (Resolve-Path $Groups).Path, $Out, $target, $pointer, $includes)
+exit [SigdbGenerator]::Run((Resolve-Path $Libclang).Path, (Resolve-Path $Groups).Path, $Out, $target, $pointer, $includes, [bool]$NtOnly)

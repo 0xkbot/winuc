@@ -185,3 +185,9 @@ void uc_win_hook_return(uc_engine * uc, uintptr_t jit_return,
 ```
 
 执行准备保留真实访存与停机语义：Unicorn 集成补丁保证写 hook 请求停止后不继续 store、实际访问失败立即退出；执行入口与访存使用同一份后端接口。
+
+## 跨 ABI 的存储与所有者
+
+跨 ABI 的 region 表及快照、缓存事件、脚本 reservation 和映像 mapping 按整类使用 `common_shared_alloc/free`；其容量、链字段和发布布局仍为 PE32 原布局。分配方式不改变本主题原取得方、持有者、读者借用和锁外回收时序。AMD64 实现沿原业务源文件编译，直接调用同 ABI 的原生 ntdll 入口；PE32 调用点的固定 ABI 适配不取得这些资源的所有权。
+
+原生发布者按 PE32 交付的事件容量及字段偏移访问同一 events_head/tail、登记链、节点 next/pending 和 readers；链指针固定 4 字节，计数保持原 8 字节字段。所有读写仍由原 cache 叶锁保护，叶锁使用 common 的固定32位原子算法。发布者请求已登记 Uc 退出时，根据 Unicorn 所有者发布的实际字段偏移执行原 `cpu_exit` 三处写入：exit_request、tcg_exit_req、icount_decr_ptr 的高16位；不在 AMD64 直接调用 PE32 函数指针。TB/TLB 的消费和事件引用扣减仍沿原 sync 完成点。

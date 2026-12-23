@@ -1,5 +1,13 @@
 #include "../runtime.h"
 #include <stdlib.h>
+#include "platform.h"
+#if !defined(_WIN64)
+#include "../wow64/wow64.h"
+#endif
+#if defined(WINUC_WOW64_NATIVE)
+/* 只在公开内存HOST低栈帧使用；GUEST元数据发布调用原native函数。 */
+void runtime_cache_invalidate_host(uint64_t address, uint64_t size);
+#endif
 
 static uint32_t view_perms(DWORD state, DWORD protection, bool executable)
 {
@@ -11,26 +19,41 @@ static uint32_t view_perms(DWORD state, DWORD protection, bool executable)
     return perms;
 }
 
+static void teb_addresses(gaddr_t *teb32, gaddr_t *teb64)
+{
+#if defined(WINUC_WOW64_NATIVE)
+    *teb64 = (uintptr_t)NtCurrentTeb();
+    int32_t displacement = 0;
+    memcpy(&displacement, (const BYTE *)(uintptr_t)*teb64 + 0x180c, 4);
+    *teb32 = *teb64 + displacement;
+#elif defined(WINUC_WOW64)
+    *teb32 = (uintptr_t)NtCurrentTeb();
+    int32_t displacement = 0;
+    memcpy(&displacement, (const BYTE *)(uintptr_t)*teb32 + 0xfdc, 4);
+    *teb64 = *teb32 + displacement;
+#elif defined(_WIN64)
+    *teb32 = 0; *teb64 = (uintptr_t)NtCurrentTeb();
+#else
+    *teb32 = (uintptr_t)NtCurrentTeb(); *teb64 = 0;
+#endif
+}
+
 bool runtime_teb_page(gaddr_t page)
 {
-    gaddr_t teb = (uintptr_t)NtCurrentTeb();
+    gaddr_t teb32 = 0, teb64 = 0;
+    teb_addresses(&teb32, &teb64);
     gaddr_t mask = ~(uint64_t)(g_page_size - 1);
-#if defined(_WIN64)
-    return page == (teb & mask) || page == ((teb + 0x1748) & mask);
-#else
-    return page == (teb & mask);
-#endif
+    return (teb32 && page == (teb32 & mask))
+        || (teb64 && (page == (teb64 & mask) || page == ((teb64 + 0x1748) & mask)));
 }
 
 static uint64_t redirect_segment(gaddr_t address, uint64_t size, bool * redirect)
 {
     gaddr_t mask = ~(uint64_t)(g_page_size - 1);
-    gaddr_t teb = (uintptr_t)NtCurrentTeb();
-    const gaddr_t pages[] = {TIME_SHARED_PAGE, teb & mask,
-#if defined(_WIN64)
-        (teb + 0x1748) & mask,
-#endif
-    };
+    gaddr_t teb32 = 0, teb64 = 0;
+    teb_addresses(&teb32, &teb64);
+    const gaddr_t pages[] = {TIME_SHARED_PAGE, teb32 & mask, teb64 & mask,
+        teb64 ? (teb64 + 0x1748) & mask : 0};
     gaddr_t page = address & mask;
     *redirect = page == TIME_SHARED_PAGE || runtime_teb_page(page);
     uint64_t length = size;
@@ -47,10 +70,10 @@ static uint64_t redirect_segment(gaddr_t address, uint64_t size, bool * redirect
 }
 
 static runtime_memory_view_t memory_view(gaddr_t address,
-    const MEMORY_BASIC_INFORMATION * info)
+    const MEMORY_BASIC_INFORMATION64 * info)
 {
     bool managed = false, current_x = false;
-    uint64_t length = info->RegionSize - (address - (uintptr_t)info->BaseAddress);
+    uint64_t length = info->RegionSize - (address - (gaddr_t)info->BaseAddress);
     length = region_access_segment(address, length, &managed, &current_x);
     runtime_memory_view_t view = {.base = address,
         .rw = view_perms(info->State, info->Protect, false)};
@@ -64,10 +87,33 @@ static runtime_memory_view_t memory_view(gaddr_t address,
 
 runtime_memory_view_t runtime_memory_query(gaddr_t address)
 {
-    MEMORY_BASIC_INFORMATION info = {0};
-    if (!VirtualQuery((const void *)(uintptr_t)address, &info, sizeof(info)))
+    MEMORY_BASIC_INFORMATION64 info = {0};
+    if (!memory_query_information(address, &info))
         common_failure_fatal("runtime_failure operation=VirtualQuery(memory view) error=%u", (unsigned)GetLastError());
     return memory_view(address, &info);
+}
+
+#if !defined(WINUC_WOW64_NATIVE)
+/* The address selects the actual TEB view; CS does not select a whole environment. */
+static BYTE *redirect_field(runtime_host_tls_t *tls, gaddr_t address)
+{
+    context_thread_env_t *env = tls->context;
+    gaddr_t teb32 = 0, teb64 = 0;
+    teb_addresses(&teb32, &teb64);
+#if !defined(_WIN64)
+    const unsigned offsets32[] = {0x4, 0x8, 0x34, 0xbf4, 0xe0c, 0xf78, 0};
+    for (unsigned i = 0; i < 7; ++i)
+        if (address >= teb32 + offsets32[i] && address - teb32 - offsets32[i] < 4)
+            return (BYTE *)env + context_guest_teb32_fields[i] + (address - teb32 - offsets32[i]);
+#endif
+#if defined(_WIN64) || defined(WINUC_WOW64)
+    const unsigned offsets64[] = {0x8, 0x10, 0x68, 0x1250, 0x1478, 0x1748};
+    const unsigned widths64[] = {8, 8, 4, 4, 8, 4};
+    for (unsigned i = 0; i < 6; ++i)
+        if (address >= teb64 + offsets64[i] && address - teb64 - offsets64[i] < widths64[i])
+            return (BYTE *)env + context_guest_teb64_fields[i] + (address - teb64 - offsets64[i]);
+#endif
+    return NULL;
 }
 
 uint64_t runtime_redirect_read(uint64_t address, unsigned size)
@@ -79,32 +125,28 @@ uint64_t runtime_redirect_read(uint64_t address, unsigned size)
         for (unsigned i = 0; i < size; ++i) value |= runtime_redirect_read(address + i, 1) << (i * 8);
         return value;
     }
-    runtime_host_tls_t * tls = common_thread_tls();
-    context_thread_env_t * env = &tls->context;
+    runtime_host_tls_t *tls = common_thread_tls();
+    BYTE *field = redirect_field(tls, address);
+    if (field) {
+        memcpy(&value, field, 1);
+        return value;
+    }
     gaddr_t offset = address - (uintptr_t)NtCurrentTeb();
 #if defined(_WIN64)
-    const unsigned offsets[] = {0x8, 0x10, 0x68, 0x1250, 0x1478, 0x1748};
-    const unsigned widths[] = {8, 8, 4, 4, 8, 4};
-    const void * fields[] = {&env->guest_stack_base, &env->guest_stack_limit,
-        &env->guest_last_error, &env->guest_last_status, &env->guest_deallocation_stack, &env->guest_guaranteed_stack};
     unsigned root_offset = 0x58;
 #else
-    const unsigned offsets[] = {0x4, 0x8, 0x34, 0xbf4, 0xe0c, 0xf78, 0};
-    const unsigned widths[] = {4, 4, 4, 4, 4, 4, 4};
-    const void * fields[] = {&env->guest_stack_base, &env->guest_stack_limit,
-        &env->guest_last_error, &env->guest_last_status, &env->guest_deallocation_stack,
-        &env->guest_guaranteed_stack, &env->guest_exception_list};
     unsigned root_offset = 0x2c;
 #endif
-    for (unsigned i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i)
-        if (offset >= offsets[i] && offset - offsets[i] < widths[i]) {
-            memcpy(&value, (const BYTE *)fields[i] + (size_t)(offset - offsets[i]), 1);
-            return value;
-        }
     if (offset >= root_offset && offset - root_offset < sizeof(void *)
         && (tls->runtime_tls_view.allocation || tls->runtime_tls_view.root_written))
         memcpy(&value, (const BYTE *)&tls->runtime_tls_view.root + (size_t)(offset - root_offset), 1);
-    else memcpy(&value, (const void *)(uintptr_t)address, 1);
+    else {
+#if defined(WINUC_WOW64)
+        wow64_memory_read(address, &value, 1);
+#else
+        memcpy(&value, (const void *)(uintptr_t)address, 1);
+#endif
+    }
     return value;
 }
 
@@ -114,28 +156,18 @@ void runtime_redirect_write(uint64_t address, unsigned size, uint64_t value)
         for (unsigned i = 0; i < size; ++i) runtime_redirect_write(address + i, 1, value >> (i * 8));
         return;
     }
-    runtime_host_tls_t * tls = common_thread_tls();
-    context_thread_env_t * env = &tls->context;
+    runtime_host_tls_t *tls = common_thread_tls();
+    BYTE *field = redirect_field(tls, address);
+    if (field) {
+        memcpy(field, &value, 1);
+        return;
+    }
     gaddr_t offset = address - (uintptr_t)NtCurrentTeb();
 #if defined(_WIN64)
-    const unsigned offsets[] = {0x8, 0x10, 0x68, 0x1250, 0x1478, 0x1748};
-    const unsigned widths[] = {8, 8, 4, 4, 8, 4};
-    void * fields[] = {&env->guest_stack_base, &env->guest_stack_limit,
-        &env->guest_last_error, &env->guest_last_status, &env->guest_deallocation_stack, &env->guest_guaranteed_stack};
     unsigned root_offset = 0x58;
 #else
-    const unsigned offsets[] = {0x4, 0x8, 0x34, 0xbf4, 0xe0c, 0xf78, 0};
-    const unsigned widths[] = {4, 4, 4, 4, 4, 4, 4};
-    void * fields[] = {&env->guest_stack_base, &env->guest_stack_limit,
-        &env->guest_last_error, &env->guest_last_status, &env->guest_deallocation_stack,
-        &env->guest_guaranteed_stack, &env->guest_exception_list};
     unsigned root_offset = 0x2c;
 #endif
-    for (unsigned i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i)
-        if (offset >= offsets[i] && offset - offsets[i] < widths[i]) {
-            memcpy((BYTE *)fields[i] + (size_t)(offset - offsets[i]), &value, 1);
-            return;
-        }
     if (offset >= root_offset && offset - root_offset < sizeof(void *)) {
         if (!tls->runtime_tls_view.allocation && !tls->runtime_tls_view.root_written) {
             uintptr_t root = 0;
@@ -144,16 +176,26 @@ void runtime_redirect_write(uint64_t address, unsigned size, uint64_t value)
         }
         memcpy((BYTE *)&tls->runtime_tls_view.root + (size_t)(offset - root_offset), &value, 1);
         tls->runtime_tls_view.root_written = true;
-    } else memcpy((void *)(uintptr_t)address, &value, 1);
+    } else {
+#if defined(WINUC_WOW64)
+        wow64_memory_write(address, &value, 1);
+#else
+        memcpy((void *)(uintptr_t)address, &value, 1);
+#endif
+    }
 }
+#endif
 
 uc_err runtime_mem_access(uc_engine * uc, uint64_t address, uint32_t prot,
     void * bytes, uint64_t size, bool write)
 {
+#if !defined(_WIN64) && !defined(WINUC_WOW64_NATIVE)
+    return wow64_mem_access(uc, address, prot, bytes, size, write);
+#else
     BYTE * buffer = bytes;
     for (uint64_t end = address + size; address < end;) {
-        MEMORY_BASIC_INFORMATION info = {0};
-        if (!VirtualQuery((const void *)(uintptr_t)address, &info, sizeof(info)))
+        MEMORY_BASIC_INFORMATION64 info = {0};
+        if (!memory_query_information(address, &info))
             common_failure_fatal("runtime_failure operation=VirtualQuery(mem access) error=%u", (unsigned)GetLastError());
         runtime_memory_view_t view = memory_view(address, &info);
         uint64_t length = view.size < end - address ? view.size : end - address;
@@ -187,7 +229,11 @@ uc_err runtime_mem_access(uc_engine * uc, uint64_t address, uint32_t prot,
             }
         }
         if (write) {
+#if defined(WINUC_WOW64_NATIVE)
+            runtime_cache_invalidate_host(address, length);
+#else
             runtime_cache_invalidate(address, length);
+#endif
             runtime_cache_sync(uc);
             if (!FlushInstructionCache(GetCurrentProcess(), (const void *)(uintptr_t)address, (SIZE_T)length)) return UC_ERR_WRITE_UNMAPPED;
         }
@@ -195,15 +241,23 @@ uc_err runtime_mem_access(uc_engine * uc, uint64_t address, uint32_t prot,
         address += length; buffer += (size_t)length;
     }
     return UC_ERR_OK;
+#endif
 }
 
+#if !defined(WINUC_WOW64_NATIVE)
 uc_err runtime_mem_map(uc_engine * uc, uint64_t address, uint64_t size, uint32_t perms)
 { return memory_script_map(uc, address, size, perms); }
 uc_err runtime_mem_protect(uc_engine * uc, uint64_t address, uint64_t size, uint32_t perms)
 {
     (void)uc;
     DWORD old = 0, protection = memory_uc_protection(perms);
+#if !defined(_WIN64)
+    gaddr_t system_base = address;
+    uint64_t system_size = size;
+    if (wow64_protect_memory(&system_base, &system_size, protection, &old) < 0) return UC_ERR_ARG;
+#else
     if (!VirtualProtect((void *)(uintptr_t)address, (SIZE_T)size, protection, &old)) return UC_ERR_ARG;
+#endif
     uint64_t begin = address & ~(uint64_t)(g_page_size - 1);
     uint64_t end = (address + size + g_page_size - 1) & ~(uint64_t)(g_page_size - 1);
     memory_commit_protection(begin, end - begin, protection);
@@ -219,26 +273,28 @@ uc_err runtime_mem_regions(uc_engine * uc, uc_mem_region ** regions, uint32_t * 
     region_info_t * snapshot = region_snapshot(&blocks);
     uint32_t used = 0, capacity = 16;
     uc_mem_region * result = malloc(capacity * sizeof(*result));
-    if (!result) { common_free(snapshot); return UC_ERR_NOMEM; }
+    if (!result) { common_shared_free(snapshot); return UC_ERR_NOMEM; }
     for (uint64_t i = 0; i < blocks; ++i) {
         const region_info_t * block = &snapshot[i];
         for (gaddr_t p = block->base, end = p + block->size; p < end;) {
-            MEMORY_BASIC_INFORMATION info = {0};
-            if (!VirtualQuery((const void *)(uintptr_t)p, &info, sizeof(info)))
+            MEMORY_BASIC_INFORMATION64 info = {0};
+            if (!memory_query_information(p, &info))
                 common_failure_fatal("runtime_failure operation=VirtualQuery(regions) error=%u", (unsigned)GetLastError());
-            gaddr_t stop = (uintptr_t)info.BaseAddress + info.RegionSize;
+            gaddr_t stop = (gaddr_t)info.BaseAddress + info.RegionSize;
             if (stop > end) stop = end;
             if (used == capacity) {
                 capacity *= 2;
                 uc_mem_region * grown = realloc(result, capacity * sizeof(*result));
-                if (!grown) { free(result); common_free(snapshot); return UC_ERR_NOMEM; }
+                if (!grown) { free(result); common_shared_free(snapshot); return UC_ERR_NOMEM; }
                 result = grown;
             }
             result[used++] = (uc_mem_region){p, stop - 1, view_perms(info.State, info.Protect, block->current_x)};
             p = stop;
         }
     }
-    common_free(snapshot);
+    common_shared_free(snapshot);
     *regions = result; *count = used;
     return UC_ERR_OK;
 }
+
+#endif

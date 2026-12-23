@@ -32,7 +32,7 @@ WoW64 只查询实际 x86 模块，原生 x64 后端查询 AMD64 模块。Window
 
 | 源文件 | 文档 | 在链路中的作用 |
 |---|---|---|
-| core.c | [core](core.md) | 系统补充声明、地址与布局声明、系统粒度、初始化与平台事实、私有堆及 TLS 基础定位 |
+| core.c | [core](core.md) | 系统补充声明、地址与布局声明、系统粒度、初始化与平台事实、私有堆、跨 ABI 共享 VM、固定32位元数据叶锁及 TLS 基础定位 |
 | pe.c | [pe](pe.md) | 已映射 PE 的导出解析与承载 ABI 的原生指针读取 |
 | trace.c | [trace](trace.md) | 日志目录、线程日志文件、共源格式化与同步输出、后端诊断记录及致命终止 |
 
@@ -43,4 +43,5 @@ WoW64 只查询实际 x86 模块，原生 x64 后端查询 AMD64 模块。Window
 - 平台事实：`g_platform_wine` 由 `common_platform_init` 唯一写入，之后进程期只读，exception、syscall、thread 与 crypto 只读借用，见 [core 平台事实声明](core.md#平台事实声明)。
 - 日志资源和输出时序见 [trace](trace.md#函数控制流交接图)，后端诊断可用边界见[致命终止](trace.md#致命终止)。
 - PE：读取接口与失败结果见 [pe 导出解析](pe.md#导出解析)，平台识别与 API 索引只消费查询结果，不在别处另写读取实现；WoW64 的查询范围为实际 x86 映像，原生 x64 后端使用其实际 AMD64 映像。
+- 共享资源：跨 ABI 取得归还的对象整类使用 `common_shared_alloc/free`，原模块继续负责所有权与回收；首次我方 NX 的原环境 prepare 可在 SDK 来源借用期内取得环境及两槽，保持无项目锁及原回收责任；具体地址范围、零容量对象及系统失败见 [core](core.md#跨-abi-取得归还的共享存储)。
 - 私有资源：`common_alloc` 取得的存储归调用方并以 `common_free` 释放，私有堆由 Windows 在进程结束时回收，见 [core 私有资源接口](core.md#私有资源接口)与[资源与错误值](core.md#资源与错误值)。

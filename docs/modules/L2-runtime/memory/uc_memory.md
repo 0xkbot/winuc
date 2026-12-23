@@ -189,7 +189,7 @@ hook 明确要求继续时，重新读取可能被其修改的 CPU、地址和 T
 ```c
 /* Windows 查询结果为本帧借用；组合 region 与改道区间，不再次查询系统。 */
 static runtime_memory_view_t memory_view(gaddr_t address,
-    const MEMORY_BASIC_INFORMATION *info);
+    const MEMORY_BASIC_INFORMATION64 *info);
 /* size 为区间上限；按当前线程已知 TEB/KUSER 边界交付 redirect 及连续长度。 */
 static uint64_t redirect_segment(gaddr_t address, uint64_t size, bool *redirect);
 /* state/protection 为系统查询结果，executable 来自 region；返回 UC 权限位。 */
@@ -204,3 +204,13 @@ static uint32_t view_perms(DWORD state, DWORD protection, bool executable);
 uint64_t win_size; /* 从本 TLB 页首开始的连续同语义长度。 */
 uint8_t win_fetch; /* runtime_fetch_t。 */
 ```
+
+## WoW64 高地址公开访问
+
+PE32 `runtime_mem_access` 使用固定 `wow64_mem_access` ABI 边界进入同源 AMD64 完整处理体；prot、写入方向、完整地址及长度、Uc 和缓冲借用保持原原型。系统区间查询输出 `MEMORY_BASIC_INFORMATION64`，按完整数值消费 BaseAddress，PE32 不以自身指针宽度解释高地址。
+
+实际复制、局部 `__except`、保护恢复 `__finally`、写入尝试区段失效和原生指令缓存刷新均留在原 AMD64 处理体。HOST 公开访问使用已有低地址 HOST 栈，失效与 sync 的固定普通 ABI 边界立即调用原 PE32 缓存消费，不推迟每段完成点，也不在原生端重编 PE32 Uc 函数指针。GUEST64 NT handler 的元数据发布仍调用共源 native cache 发布者，高地址 GUEST 栈不进入上述 HOST 固定调用。异常沿实际 SEH 帧返回既定 UC 结果，不用 void 复制入口替代。
+
+PE32 HOST 在仿真 AMD64 的 TEB64 改道页时，隔离字段仍定位同一低地址线程环境；其余真实字节（包括 PEB64 指针、系统 TLS 根等）使用已有固定 `wow64_memory_read/write` 执行实际 AMD64 memcpy，不在 PE32 将线性地址缩为普通指针。字段归属及异常传播保持原契约，不扩大隔离范围。
+
+字段改道 `redirect_field/runtime_redirect_read/write` 由 HOST 内 Unicorn 的 cputlb 调用，只按 HOST 构建编译。WoW64 的 AMD64 公开访问处理体继续共源使用 `memory_view/redirect_segment` 分段及真实 memcpy、局部 SEH，不调用字段改道；因此不为该处理体另编时间共享页改道或 CPUID 观察链。

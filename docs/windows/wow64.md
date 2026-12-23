@@ -4,7 +4,33 @@
 
 模块标识、平台与版本边界见[Windows 机制总览](../windows.md#平台与版本依据)。本页保留对应系统模块观察和公开接口依据。
 
-本文是 Windows/Wine 系统机制参考。WinUc 只支持独立的32位或64位执行，不支持样本的天堂之门；下述系统能力不构成后端支持承诺。
+本文是 Windows/Wine 系统机制参考。WinUc 的跨模式执行范围、ABI 边界及 HOST/GUEST 交接由[设计文档](../wow64-design.md)和所属模块契约定义；下述系统能力不单独构成后端支持承诺。
+
+### 固定 Wine 的原生机制复用
+
+项目由 `scripts/fetch-wine.sh` 获取 Wine 12.0-rc2，再应用至固定提交
+`ebef8a7e271b403529f7f757c1e3e9e699165ff9` 的上游增量。WoW64 的模式转换、
+系统工作栈、CPU 保存区、普通调用、原生 `NtContinue` 与异常桥复用该版本的原生机制；
+项目保留的注册表输出与处理器亲和性修补见[构建指南](../guide.md#wine-构建与运行)。
+
+原生天堂之门沿真实远控制转移进入 AMD64，再按实际函数原型调用和返回。
+Wine 的 `BTCpuSimulate`、`syscall_32to64`、`unix_call_32to64` 及异常入口共同维护
+系统自己的工作现场与调用帧。后端交接须保留这些实际调用关系与 ABI 所需的现场，
+不能以统一 AMD64 SDK 恢复覆盖 x86 续行仍在使用的系统寄存器、工作帧或栈环境，
+也不能要求 Wine 为该覆盖另建 TLS 工作续行槽、APC/callback 回切协议或恢复路线。
+原生 `NtContinue` 的调用 ABI、SDK 布局与目标执行模式分别沿真实接口处理，
+不由项目补丁改写系统返回帧的 CS/SS 来建立后端专用续行。
+
+异常记录、有效 CPU 组、浮点与 XSTATE 沿所属架构的原生接口交付。
+WoW64 的异常准备、处理器搜索、恢复及展开由 Wine 的原调用帧承担；
+后端负责正确生产其接口输入，不为后端转换或交接错误修改 Wine 的消费优先级、
+分派 flags 或来源转换。系统工作栈的定位及生命周期继续由系统管理。
+
+共享低地址存储使用 `NtAllocateVirtualMemoryEx` 的
+`MemExtendedParameterAddressRequirements` 参数。固定 Wine 的原生
+`dlls/ntdll/unix/virtual.c` 将 `MEM_ADDRESS_REQUIREMENTS` 交给分配器，
+WoW64 服务入口转换调用方的参数布局；不借用 `ZeroBits` 解释差异。
+原生 NT 入口及系统转换所需字段由 Wine 原线程初始化交付，后端不能为其填入默认值。
 
 ## 跨模式执行与 WoW64
 
