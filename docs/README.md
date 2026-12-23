@@ -33,7 +33,7 @@ Python 使用契约归 [python.md](python.md)。普通函数与 syscall 共用 [
 
 32 位后端只执行 x86 样本，64 位后端只执行 AMD64 样本，Python 与后端位数一致。各自完整监控本位数 API、系统调用与异常，不支持天堂之门或跨位数执行，见[项目平台](architecture.md#平台范围)。
 
-[WoW64 跨模式扩展设计草案](wow64-design.md)单独说明 PE32 后端拟增加的能力，包括[初始化时解析 x64 ntdll、注册异常处理器及关联签名](wow64-design.md#12-初始化与模块协作)、[后端 TLS 的 WoW64 专属字段](wow64-design.md#33-teb-视图与环境消费)和[按目标 CS 选择 NtContinue](wow64-design.md#105-按目标-cs-选择-ntcontinue)。拟新增的 `src/backend/runtime/wow64/` 目录及文件分工见[源码与头文件](wow64-design.md#111-源码与头文件)。草案尚未实施。
+[WoW64 跨模式扩展设计草案](wow64-design.md)单独说明 PE32 后端拟增加的能力，包括[原生异常和 handler 取参与跨位数函数调用](wow64-design.md#22-实际函数调用边界)、[进程初始化时解析 x64 ntdll、注册异常处理器及关联签名](wow64-design.md#12-初始化与模块协作)、[首次受管 NX 时为未初始化的线程建立环境](wow64-design.md#104-输入保存交回和结果消费)、[x86 与 AMD64 独立的 HOST 槽](wow64-design.md#32-分模式的-host-槽与实际续行)、[PE32 TLS 与独立的 AMD64 现场结构](wow64-design.md#33-teb-视图与环境消费)、[region 分表、枚举与回收](wow64-design.md#8-region-分表与回收)和[按目标 CS 选择 NtContinue](wow64-design.md#105-按目标-cs-选择-ntcontinue)。拟新增的 `src/backend/runtime/wow64/` 目录及文件分工见[源码与头文件](wow64-design.md#111-源码与头文件)。草案尚未实施。
 
 ### 执行机制阅读路径
 
