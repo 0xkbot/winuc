@@ -58,12 +58,44 @@ void runtime_memory_write(gaddr_t address, const void * bytes, uint64_t size);
  * 普通仿真 AV 使用首次机会投递；不为记录分配额外对象，不捕获 GUEST 原生异常。 */
 void runtime_memory_fault(uc_engine * uc, const EXCEPTION_RECORD64 * record);
 
+typedef enum region_execute {
+    REGION_EXECUTE_NONE,
+    REGION_EXECUTE_READABLE,
+    REGION_EXECUTE_ONLY,
+} region_execute_t;
+
 typedef struct region_info {
     gaddr_t base; /* region 写者发布的块首地址；查找/快照按值复制，副本不延长原表借用。 */
     uint64_t size;                 // region 发布的当前块范围，不随 HOST 指针宽度收窄
-    bool current_x, allocation_x;   // region 发布当前/登记 X；供取指和查询视图读取
+    region_execute_t current_x, allocation_x; /* 当前与登记时的执行分类。 */
     bool host_x;                    // 样本改过的普通模块映像页：改权完成时登记，后续改权保留宿主 X。
 } region_info_t;
+
+static inline region_execute_t memory_region_execute(DWORD protection)
+{
+    DWORD base = protection & 0xffu;
+    if (base == PAGE_EXECUTE) return REGION_EXECUTE_ONLY;
+    return base & 0xf0u ? REGION_EXECUTE_READABLE : REGION_EXECUTE_NONE;
+}
+
+/* PAGE_EXECUTE needs real read permission for HOST instruction fetch. */
+static inline DWORD memory_nx_protection(DWORD protection)
+{
+    DWORD base = protection & 0xffu;
+    if (base == PAGE_EXECUTE) base = PAGE_READONLY;
+    else if (base & 0xf0u) base >>= 4;
+    return base | (protection & ~0xffu & ~PAGE_TARGETS_NO_UPDATE);
+}
+
+static inline DWORD memory_guest_protection(DWORD protection, region_execute_t executable)
+{
+    DWORD base = protection & 0xffu;
+    if (executable == REGION_EXECUTE_ONLY && (base == PAGE_READONLY || base == PAGE_EXECUTE))
+        return PAGE_EXECUTE | (protection & ~0xffu);
+    if (base & 0xf0u) base >>= 4;
+    if (executable != REGION_EXECUTE_NONE) base <<= 4;
+    return base | (protection & ~0xffu);
+}
 
 typedef struct memory_mapping memory_mapping_t;
 /* 本线程、无项目锁、非 VEH；系统查询/撤 X 实际失败沿 common 致命边界。 */
@@ -72,6 +104,11 @@ memory_mapping_t * memory_mapping_prepare(gaddr_t base, uint64_t size);
 void memory_mapping_publish(memory_mapping_t * mapping); /* 消费所有权 */
 /* 本次构造线程 HOST、无项目锁/非 VEH；恢复本次原保护并消费整链，实际恢复失败沿 common，不恢复内容字节。 */
 void memory_mapping_discard(memory_mapping_t * mapping); /* 消费所有权 */
+
+/* Windows 已成功建立本进程视图。完成 NX、region 及缓存发布。 */
+void memory_commit_mapping(gaddr_t base, uint64_t size);
+/* Windows 已成功保留或提交系统实际范围。完成 NX、region 及缓存发布，返回是否撤 X。 */
+bool memory_commit_allocation(gaddr_t base, uint64_t size, DWORD type, DWORD protection);
 
 /* 本线程、非 VEH、无后端锁。每段完成后更新 region。 */
 /* owner 仅作归属身份，地址/大小/权限按值输入；实际 Windows 分配失败返回 UC_ERR_MAP，成功范围由 owner 关闭时释放。 */
@@ -96,6 +133,9 @@ void memory_release(gaddr_t base, uint64_t size);
 /* Windows 改权成功后共用：按完整范围提交 NX／region，并在实际范围发布缓存失效；返回是否撤 X。 */
 /* HOST/GUEST 无项目锁、非 VEH；范围/保护按值输入，不取得 Windows 对象；内部 NX 实际失败沿 common，成功发布失效并返回是否撤 X。 */
 bool memory_commit_protection(gaddr_t base, uint64_t size, DWORD protection);
+/* 原系统改权已成功；回复旧保护的样本可见值并打印实际干预。 */
+void memory_commit_protection_result(const char * name, gaddr_t base, uint64_t size,
+    DWORD protection, DWORD * previous);
 
 /* 按值映射 UC 权限为 Windows 保护；无锁、分配、阻塞或所有权转移。 */
 DWORD memory_uc_protection(uint32_t perms);
@@ -145,19 +185,19 @@ uc_err runtime_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *cou
 void runtime_cache_invalidate(uint64_t address, uint64_t size);
 void runtime_cache_flush(void);
 void region_init(void);
-void region_protect(gaddr_t p, uint64_t n, bool x);
-void region_add(gaddr_t p, uint64_t n, bool x);
-void region_allocate(gaddr_t p, uint64_t n, DWORD type, bool x);
+void region_protect(gaddr_t p, uint64_t n, region_execute_t x);
+void region_add(gaddr_t p, uint64_t n, region_execute_t x);
+void region_allocate(gaddr_t p, uint64_t n, DWORD type, region_execute_t x);
 void region_remove(gaddr_t p, uint64_t n);
-void region_track(gaddr_t p, uint64_t n, bool host_x);
+void region_track(gaddr_t p, uint64_t n, region_execute_t x, bool host_x);
 bool region_lookup(gaddr_t p, region_info_t * out);
 /* address < limit. Return the block or gap's exclusive end, cut at limit and
  * the table boundary. Copy out only on a hit. No table borrow survives return. */
 bool region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop);
 /* 当前线程 HOST、无项目锁、非 VEH；size 为输入上限。
- * 返回 managed/current_x 一致的连续长度；缺口输出 false/false，不取得资源。 */
+ * 返回 managed/current_x 一致的连续长度；缺口输出 false/NONE，不取得资源。 */
 uint64_t region_access_segment(gaddr_t address, uint64_t size,
-    bool * managed, bool * current_x);
+    bool * managed, region_execute_t * current_x);
 /* HOST 或 GUEST 普通帧，无项目锁、非 VEH。按地址升序复制本次枚举的可见范围。
  * include_high 决定是否包含 4 GiB 以上的部分。count 是已复制块数。
  * 返回前结束表借用，调用方用 common_free 释放数组。 */
@@ -187,7 +227,7 @@ typedef struct runtime_cache_registration {
 
 /* Only the owning HOST touches TB/TLB; metadata is shared under leaf locks. */
 void runtime_cache_sync(uc_engine * uc);
-void runtime_cache_attach(uc_engine * uc);
+void runtime_cache_attach(void);
 void runtime_cache_detach(void);
 __declspec(noreturn) void runtime_access_guest(uintptr_t actual, unsigned size, bool write,
     uint64_t value, uint64_t * result);

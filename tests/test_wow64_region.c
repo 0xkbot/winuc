@@ -31,9 +31,10 @@ static void expect_snapshot(bool include_high, const region_info_t * expected, u
     common_free(snapshot);
 }
 
-static void expect_segment(gaddr_t start, uint64_t size, uint64_t length, bool managed, bool x)
+static void expect_segment(gaddr_t start, uint64_t size, uint64_t length, bool managed, region_execute_t x)
 {
-    bool found = false, current_x = false;
+    bool found = false;
+    region_execute_t current_x = REGION_EXECUTE_NONE;
     EXPECT(wow64_region_access_segment(start, size, &found, &current_x) == length);
     EXPECT(found == managed);
     EXPECT(current_x == x);
@@ -106,7 +107,7 @@ int main(void)
     expect_segment(boundary, 2 * page, page, false, false);
 
     /* TRACK 只填缺口。host_x 不同的相邻块仍可连续查询相同的 current_x。 */
-    wow64_region_track(base, 4 * page, true);
+    wow64_region_track(base, 4 * page, REGION_EXECUTE_READABLE, true);
     split[1] = (region_info_t){boundary - page, page, true, true, true};
     split[2] = (region_info_t){boundary, page, true, true, true};
     expect_snapshot(false, split, 2);
@@ -118,8 +119,8 @@ int main(void)
     const gaddr_t start = boundary - 5 * page;
     wow64_region_allocate(base, 4 * page, MEM_RESERVE, false);
     wow64_region_remove(boundary - page, 2 * page);
-    wow64_region_track(boundary - 4 * page, page, true);
-    wow64_region_track(boundary + 3 * page, page, true);
+    wow64_region_track(boundary - 4 * page, page, REGION_EXECUTE_READABLE, true);
+    wow64_region_track(boundary + 3 * page, page, REGION_EXECUTE_READABLE, true);
     wow64_region_allocate(start, 10 * page, MEM_COMMIT, false);
     const region_info_t existing[] = {
         {boundary - 4 * page, page, false, true, true},
@@ -153,6 +154,12 @@ int main(void)
         {boundary, 5 * page, true, true, false},
     };
     expect_snapshot(true, merged, 2);
+    wow64_region_protect(boundary + page, page, REGION_EXECUTE_ONLY);
+    expect_segment(boundary, 3 * page, page, true, REGION_EXECUTE_READABLE);
+    expect_segment(boundary + page, 2 * page, page, true, REGION_EXECUTE_ONLY);
+    EXPECT(wow64_region_lookup(boundary + page, &block));
+    EXPECT(block.current_x == REGION_EXECUTE_ONLY);
+    EXPECT(block.allocation_x == REGION_EXECUTE_READABLE);
     wow64_region_remove(boundary, 5 * page);
     expect_snapshot(true, merged, 1);
     wow64_region_remove(start, 5 * page);

@@ -1,4 +1,5 @@
 #include "native.h"
+#include "backend/common/pe_exports.h"
 #include "backend/runtime/wow64/api/api.h"
 #include "exception.h"
 #include <stddef.h>
@@ -52,21 +53,8 @@ static const BYTE * ntdll_base(void)
 
 static void * ntdll_find_export(const char *name)
 {
-    const BYTE * base = native_ntdll;
-    const IMAGE_DOS_HEADER * dos = (const void *)base;
-    const IMAGE_NT_HEADERS64 * nt = (const void *)(base + dos->e_lfanew);
-    const IMAGE_EXPORT_DIRECTORY * export = (const void *)(base +
-        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);
-    const DWORD * names = (const void *)(base + export->AddressOfNames);
-    const DWORD * functions = (const void *)(base + export->AddressOfFunctions);
-    const WORD * ordinals = (const void *)(base + export->AddressOfNameOrdinals);
-    for (DWORD i = 0; i < export->NumberOfNames; ++i) {
-        const char * candidate = (const char *)(base + names[i]);
-        size_t j = 0;
-        while (candidate[j] && candidate[j] == name[j]) ++j;
-        if (candidate[j] == name[j]) return (void *)(base + functions[ordinals[i]]);
-    }
-    return NULL;
+    pe_exports_t exports = pe_exports_open(native_ntdll);
+    return (void *)pe_export_find_direct(&exports, name);
 }
 
 void * wow64_ntdll_export(const char * name)

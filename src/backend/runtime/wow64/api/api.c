@@ -1,5 +1,6 @@
 #include "backend/runtime/wow64/native.h"
 #include "api.h"
+#include "backend/common/pe_exports.h"
 #include "backend/runtime/api/api.h"
 #include "backend/runtime/api/syscall_entry.h"
 
@@ -89,7 +90,7 @@ static void register_index(wow64_api_index_t *index, const api_export_module_t *
     size_t count = 0;
     for (const api_export_module_t *const *module = first; module < end; ++module)
         count += (*module)->count;
-    wow64_api_binding_t *bindings = count ? wow64_native_alloc(count * sizeof(*bindings)) : NULL;
+    wow64_api_binding_t *bindings = !syscall && count ? wow64_native_alloc(count * sizeof(*bindings)) : NULL;
     size_t bound = 0;
     if (syscall && count) index->items = wow64_native_alloc(count * sizeof(*index->items));
     for (const api_export_module_t *const *module = first; module < end; ++module) {
@@ -106,7 +107,7 @@ static void register_index(wow64_api_index_t *index, const api_export_module_t *
             }
             entry->hook = definition->hook;
             entry->signature = definition->signature;
-            bindings[bound++] = (wow64_api_binding_t){definition, entry->target};
+            if (!syscall) bindings[bound++] = (wow64_api_binding_t){definition, entry->target};
         }
     }
     if (index->count) sort(index->items, index->count, sizeof(*index->items), export_order);
@@ -132,25 +133,19 @@ void wow64_native_api_initialize(void)
     void (*sort)(void *, size_t, size_t, int (*)(const void *, const void *)) =
         wow64_ntdll_export("qsort");
 
-    const BYTE * base = wow64_ntdll_image();
-    const IMAGE_DOS_HEADER * dos = (const void *)base;
-    const IMAGE_NT_HEADERS64 * nt = (const void *)(base + dos->e_lfanew);
-    IMAGE_DATA_DIRECTORY directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    const IMAGE_EXPORT_DIRECTORY * exports = (const void *)(base + directory.VirtualAddress);
-    const DWORD * names = (const void *)(base + exports->AddressOfNames);
-    const DWORD * functions = (const void *)(base + exports->AddressOfFunctions);
-    const WORD * ordinals = (const void *)(base + exports->AddressOfNameOrdinals);
-    ordinary.items = wow64_native_alloc((uint64_t)exports->NumberOfNames * sizeof(*ordinary.items));
-    for (DWORD i = 0; i < exports->NumberOfNames; ++i) {
-        const char * name = (const char *)(base + names[i]);
+    pe_exports_t exports = pe_exports_open(wow64_ntdll_image());
+    ordinary.items = wow64_native_alloc((uint64_t)exports.table->NumberOfNames * sizeof(*ordinary.items));
+    for (DWORD i = 0; i < exports.table->NumberOfNames; ++i) {
+        const char *name = pe_export_name(&exports, i);
         if (!((name[0] == 'N' && name[1] == 't') || (name[0] == 'Z' && name[1] == 'w'))) continue;
-        DWORD rva = functions[ordinals[i]];
-        if (!rva || rva - directory.VirtualAddress < directory.Size) continue;
+        DWORD rva = exports.functions[exports.ordinals[i]];
+        const BYTE *target = pe_export_direct(&exports, rva);
+        if (!target) continue;
         ordinary.items[ordinary.count++] = (api_export_t){
             .name = name,
-            .ordinal = exports->Base + ordinals[i],
+            .ordinal = exports.table->Base + exports.ordinals[i],
             .rva = rva,
-            .target = (uintptr_t)(base + rva),
+            .target = (uintptr_t)target,
             .signature = signature_find(name),
         };
     }

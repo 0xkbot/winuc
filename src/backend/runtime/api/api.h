@@ -19,14 +19,14 @@ typedef struct api_export {
 /* 静态 handler 定义：按导出函数名匹配 handler 与签名，编译期由宏写入所属 DLL 的静态表；
  * 名称、hook、signature 与 function 使用承载 ABI 的原生指针/地址槽；PE32 为4字节。
  * 普通与 syscall 定义分别放所属 ABI 的两类注册节；模式由登记类别确定，不增加模式字段。
- * 装载时按 DLL 名和导出名匹配，function 指向本模式的 api_export_t，实际卸载时清零。
+ * 普通定义装载时匹配实际目标，function 随来源及目标的装卸更新；syscall 定义不回填。
  * 原函数调用从普通定义的 function->target 取得地址，不把 syscall 定义中的服务号当作地址。
  * 不按 ordinal 匹配；本模式 hook 非 0 或 signature 非 NULL 才有实际干预或签名消费者。 */
 typedef struct api_export_define {
     const char * name;       /* 该 DLL 的导出函数名（ASCII）。 */
     uintptr_t hook;                   /* 同一 API handler 的实际 ABI 入口地址。 */
     const api_signature_t * signature; /* 当前 ABI 的生成签名对象；显式无签名登记为 NULL。 */
-    struct api_export * function; /* 装载匹配后指向本模式函数项；卸载清零，不取得原系统映像所有权。 */
+    struct api_export * function; /* 普通定义借用实际函数项；syscall 定义保持 NULL。 */
 } api_export_define_t;
 /* 两类登记均使用本布局；API_EXPORT_MODULE / API_SYSCALL_MODULE 选择所属 ABI 的注册节。 */
 typedef struct api_export_module {
@@ -126,22 +126,12 @@ struct call_state {
     call_pending_t * pending; // call 拥有的私有数组，扩容时转移记录，call_close 释放
     uint64_t pending_count, pending_capacity; // 入口追加/返回消费维护有效数；扩容维护容量，无跨线程共享
 };
-/* 本线程 HOST、非 VEH、无项目锁；function 是实际地址或服务号查询的借用结果。
- * uc 只供日志取值，pc 指向待安装的交接 PC。function 为 NULL 或无 hook 时保留原执行目标与寄存器。
- * 有 hook 时只选择既定入口；handler 原型与实际调用函数一致，自行处理自身真实 ABI 参数。
- * 公共 call 不组织或转换执行参数，不增加 ABI 包或通用调用层；signature 不控制执行。
- * stack/syscall/return_pc 只供入口日志取值与真实返回观察，不构造执行参数或返回协议。
- * state/uc/pc/function 借用至返回，私有分配可阻塞；不保存完整 CPU 或持久调用模式。 */
-void call_prepare(call_state_t * state, uc_engine * uc, gaddr_t * pc,
-    const api_export_t * function, gaddr_t stack, bool syscall, gaddr_t return_pc);
+/* 本线程 HOST、非 VEH、无项目锁。按实际 ABI 及目标地址准备本次普通调用，
+ * 可记录入口实参，选择已有 hook。state、uc 和本次 cpu 借用至返回。 */
+void call_prepare_native(call_state_t *state, uc_engine *uc, runtime_cpu_state_t *cpu);
 /* HOST after the Uc exits on an instruction. Chooses the native entry PC.
  * An AMD64 handler receives the original SYSCALL continuation in RCX. */
 void call_prepare_syscall(call_state_t *state, uc_engine *uc, runtime_cpu_state_t *cpu);
-#if !defined(_WIN64)
-/* PE32 HOST receives the AMD64 hook address and owns any captured log values. */
-gaddr_t call_prepare_wow64(call_state_t *state, const runtime_cpu_state_t *cpu,
-    gaddr_t target, bool syscall, gaddr_t return_pc);
-#endif
 /* 相同调用约束；真实返回 PC 匹配才打印并释放记录；未匹配保留全部记录。
  * 实际返回现场已导入 uc，仅本次只读借用，日志同步 IO 可阻塞。 */
 void call_return(call_state_t * state, uc_engine * uc);
@@ -169,10 +159,6 @@ static inline bool syscall_number(gaddr_t target, uint32_t *number)
     memcpy(number, entry + offset, sizeof(*number));
     return true;
 }
-extern const api_export_module_t * const api_exports_begin;
-extern const api_export_module_t * const api_exports_end;
-extern const api_export_module_t * const api_syscalls_begin;
-extern const api_export_module_t * const api_syscalls_end;
 #if defined(_WIN64)
 extern const api_signature_t * const sigdb_x64_table[];
 extern const size_t sigdb_x64_count;
@@ -181,16 +167,13 @@ extern const api_signature_t * const sigdb_x86_table[];
 extern const size_t sigdb_x86_count;
 #endif
 
-/* 任意线程，内部共享叶锁；结果只借用至所属模块实际卸载。
+/* 内部共享叶锁；命中时返回本次函数项值，普通名称借用至所属模块实际卸载。
  * 调用方维持模块使用与卸载同步；不执行目标、不读取映像。 */
-const api_export_t * api_match(gaddr_t target);
+bool api_match(gaddr_t target, api_export_t *result);
 /* 同一借用约束；号码为完整 EAX，0 号有效，未覆盖返回 NULL；非 VEH。 */
-const api_export_t * api_match_syscall(uint32_t number);
+bool api_match_syscall(uint32_t number, api_export_t *result);
 /* HOST 初始化、guest 执行前、无项目锁、非 VEH。实际系统或资源失败沿 common。 */
 void api_init(void);
-/* 初始化遍历或系统同步装载通知；只在调用内借用系统映像信息。
- * 锁外构造、叶锁内发布；不取得模块引用，实际资源失败沿 common。 */
-void api_register_module(gaddr_t base, uint64_t size, const UNICODE_STRING * name);
 typedef enum runtime_syscall_gate {
     RUNTIME_GATE_SYSCALL, /* AMD64 SYSCALL 指令退出。 */
     RUNTIME_GATE_SYSENTER, /* x86 SYSENTER 指令退出，原参数区按 EDX 解释。 */

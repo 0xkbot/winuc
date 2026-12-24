@@ -41,6 +41,14 @@ static void put_hex(text_t * o, uint64_t value, unsigned digits)
     put(o, text, 2 + length);
 }
 
+static bool put_pointer_sentinel(text_t * o, gaddr_t address)
+{
+    if (address == 0) put(o, "NULL", 4);
+    else if (address == UINTPTR_MAX) put_hex(o, address, 0);
+    else return false;
+    return true;
+}
+
 static void put_signed(text_t * o, int64_t value)
 {
     char text[20];
@@ -143,7 +151,7 @@ static int64_t sign_extend(uint64_t value, uint64_t bits)
 
 static void put_function(text_t * text, gaddr_t address)
 {
-    if (address == 0) { put(text, "NULL", 4); return; }
+    if (put_pointer_sentinel(text, address)) return;
     put_hex(text, address, 0);
     const char * name = function_name(address);
     if (name) {
@@ -189,8 +197,7 @@ static void format_record(text_t * text, value_place_t place,
             && field->name && strcmp(field->name, "Buffer") == 0) {
             uintptr_t pointer = 0;
             place_read(member, 0, &pointer, sizeof(pointer));
-            if (pointer == 0) put(text, "NULL", 4);
-            else {
+            if (!put_pointer_sentinel(text, pointer)) {
                 uint64_t unit = type->kind == API_VALUE_UNICODE_STRING ? 2 : 1;
                 put_text(text, pointer, unit, text_length / unit);
             }
@@ -235,8 +242,8 @@ static void format_value(text_t * text, value_place_t place,
     }
     case API_VALUE_POINTER:
         place_read(place, 0, &value, type->size);
-        if (!value) put(text, "NULL", 4);
-        else if (depth >= CALL_FORMAT_POINTER_DEPTH || !type->element || !type->element->size)
+        if (put_pointer_sentinel(text, value)) break;
+        if (depth >= CALL_FORMAT_POINTER_DEPTH || !type->element || !type->element->size)
             put_hex(text, value, 0);
         else format_value(text, (value_place_t){VALUE_PLACE_GUEST, NULL, value}, type->element, depth + 1);
         break;
@@ -245,8 +252,8 @@ static void format_value(text_t * text, value_place_t place,
     case API_VALUE_ANSI:
     case API_VALUE_UTF16:
         place_read(place, 0, &value, type->size);
-        if (!value) put(text, "NULL", 4);
-        else if (value < 0x10000) { put(text, "#", 1); put_signed(text, (int64_t)value); }
+        if (put_pointer_sentinel(text, value)) break;
+        if (value < 0x10000) { put(text, "#", 1); put_signed(text, (int64_t)value); }
         else put_string(text, value, type->kind == API_VALUE_UTF16 ? 2 : 1, UINT64_MAX);
         break;
     case API_VALUE_RECORD:
@@ -328,7 +335,10 @@ static void format_argument(text_t * line, const uint8_t * arguments,
         memcpy(&address, arguments + offset, (size_t)type->size);
         uint64_t unit = type->kind == API_VALUE_UTF16 ? 2 : 1;
         if (parameter->text_extent < 0) count /= unit;
-        if (address >= 0x10000) { put_text(line, address, unit, count); return; }
+        if (address >= 0x10000) {
+            if (!put_pointer_sentinel(line, address)) put_text(line, address, unit, count);
+            return;
+        }
     }
     format_value(line, (value_place_t){VALUE_PLACE_FRAME, arguments ? arguments + offset : NULL, 0}, type, 0);
 }
@@ -348,7 +358,8 @@ static text_t format_call(const api_signature_t * signature,
     if (result->type) {
         put(&line, " 返回=", sizeof(" 返回=") - 1);
         if (result->location->mode == API_ABI_INDIRECT) {
-            format_value(&line, (value_place_t){VALUE_PLACE_GUEST, NULL, result_address}, result->type, 0);
+            if (!put_pointer_sentinel(&line, result_address))
+                format_value(&line, (value_place_t){VALUE_PLACE_GUEST, NULL, result_address}, result->type, 0);
         } else {
             uint8_t * bytes = common_alloc(result->type->size);
             value_fetch(source, result->location, result->type->size, bytes);

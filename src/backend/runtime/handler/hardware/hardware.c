@@ -179,35 +179,6 @@ void hardware_init(void)
     *(ULONG *)((BYTE *)(uintptr_t)native_peb + 0xb8) = hardware_logical_processors();
 #endif
 }
-char *hardware_utf8(const wchar_t *text)
-{
-    uint64_t count = wcslen(text), at = 0;
-    char *out = common_alloc(count * 6 + 1);
-    for (uint64_t i = 0; i < count; ++i) {
-        unsigned code = (uint16_t)text[i];
-        if (code >= 0xd800 && code <= 0xdbff && i + 1 < count
-            && (uint16_t)text[i + 1] >= 0xdc00 && (uint16_t)text[i + 1] <= 0xdfff) {
-            code = 0x10000 + ((code - 0xd800) << 10) + ((uint16_t)text[++i] - 0xdc00);
-        } else if (code >= 0xd800 && code <= 0xdfff) {
-            static const char hex[] = "0123456789ABCDEF";
-            out[at++] = '\\'; out[at++] = 'u';
-            for (int shift = 12; shift >= 0; shift -= 4) out[at++] = hex[(code >> shift) & 15];
-            continue;
-        }
-        if (code < 0x80) out[at++] = (char)code;
-        else if (code < 0x800) {
-            out[at++] = (char)(0xc0 | (code >> 6)); out[at++] = (char)(0x80 | (code & 63));
-        } else if (code < 0x10000) {
-            out[at++] = (char)(0xe0 | (code >> 12)); out[at++] = (char)(0x80 | ((code >> 6) & 63));
-            out[at++] = (char)(0x80 | (code & 63));
-        } else {
-            out[at++] = (char)(0xf0 | (code >> 18)); out[at++] = (char)(0x80 | ((code >> 12) & 63));
-            out[at++] = (char)(0x80 | ((code >> 6) & 63)); out[at++] = (char)(0x80 | (code & 63));
-        }
-    }
-    out[at] = 0;
-    return out;
-}
 void hardware_value_ansi(hardware_value_t *value)
 {
     if (value->type != REG_SZ && value->type != REG_EXPAND_SZ && value->type != REG_MULTI_SZ) return;

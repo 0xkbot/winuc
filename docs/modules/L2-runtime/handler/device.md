@@ -94,6 +94,8 @@ flowchart TD
 
 PE32 的 AMD64 NT 入口和独立 PE32+ 后端均在原 AMD64 帧执行 `NtDeviceIoControlFile` 干预，消费硬件生成器的结果，按原生 ABI 写实际输出和 `IO_STATUS_BLOCK`，并在同一帧完成干预日志。表外请求以准确原型和原参数调用实际 x64 ntdll 入口。
 
+承载入口和 PE32 AMD64 入口由 `device_policy.h` 共用 NT 的生成、原调用和 IOSB 交付实现。Win32 两个 DLL 的入口保留实际原目标，共用句柄参数转交、`OVERLAPPED` 与 `LastError` 输出处理。
+
 硬件生成器的原型、输入输出借用期和部分交付规则统一见[设备 IO 单次分派](hardware/hardware.md#设备-io-单次分派)。
 
 生成器在 `hardware_device.c` 中按实际 ABI 编译，读取同一进程期只读画像。该入口保留生成器的输入先消费和同址输入输出语义。原生路径的编码只消费固定画像，使用系统 RTL 的显式长度 ACP 转换，普通 A/W 接口继续使用所属 Win32 转换，不把原生画像转换作为一般编码接口。

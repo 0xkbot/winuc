@@ -43,12 +43,23 @@ void runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
     runtime_host_tls_t * tls = common_thread_tls();
     runtime_cpu_state_t cpu = {0};
     uc_win_cpu_state_get(tls->record.runtime_thread_uc, &cpu);
+    cpu.eflags &= ~(0x100u | 0x400u);
 #if !defined(_WIN64)
-    context_guest_use_host_code(&cpu);
+    if (cpu.segment[1].flags & CONTEXT_LONG_CODE) {
+        cpu.gpr[4] -= sizeof(uint64_t);
+        cpu.gpr[1] = address;
+        cpu.gpr[2] = size;
+        cpu.gpr[8] = (uintptr_t)compare;
+        cpu.gpr[9] = (uintptr_t)value;
+        cpu.gpr[10] = (uintptr_t)observed;
+        cpu.gpr[11] = cpu.pc;
+        cpu.pc = (uintptr_t)wow64_guest_cmpxchg;
+        context_switch(&tls->record, &cpu);
+        return;
+    }
 #endif
     uintptr_t arguments[] = {(uintptr_t)address, size, (uintptr_t)compare,
         (uintptr_t)value, (uintptr_t)observed};
-    cpu.eflags &= ~(0x100u | 0x400u);
     cpu.gpr[4] -= sizeof(uintptr_t);
     cpu.gpr[1] = (uintptr_t)arguments;
     cpu.gpr[2] = cpu.pc;

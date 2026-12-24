@@ -81,12 +81,12 @@ flowchart TD
     OH --> ENV["保存来源非 TLS 环境<br/>建立另一端必要初值；origin 仅为本次输入"]
     OG --> ENV
     ENV --> ACQUIRE["锁外取得身份句柄及 host_allocation<br/>InitializeContext2 定位 host_context，ContextFlags 清零"]
-    ACQUIRE --> LOCAL["在 TLS 内嵌记录写入身份句柄及 NtCurrentTeb 地址<br/>common_host_tls_slot 指向本线程后端静态 TLS 对象"]
-    LOCAL --> PUBLISH["身份叶锁内将记录插入全局线程链表"]
+    ACQUIRE --> LOCAL["common_host_tls_slot 指向本线程后端静态 TLS 对象"]
+    LOCAL --> PUBLISH["thread 接手身份句柄，写入记录及借用的 TEB 地址<br/>在身份叶锁内插入线程链表"]
     PUBLISH --> HOLD["配对持有至解除配对<br/>Uc 关闭保留存储及两端环境"]
     HOLD --> CLOSE["DLL_THREAD_DETACH：自有资源消费者结束<br/>runtime_thread_detach → context_env_close"]
-    CLOSE --> UNPAIR["身份叶锁内从全局线程链表摘除记录"]
-    UNPAIR --> RELEASE["释放锁后回收 host_allocation 并清空现场指针<br/>关闭身份句柄"]
+    CLOSE --> UNPAIR["thread 在身份叶锁内摘除记录<br/>释放锁后关闭身份句柄"]
+    UNPAIR --> RELEASE["context 回收 HOST 现场存储并清空现场指针"]
     RELEASE --> CLEAR["清空 common_host_tls_slot"]
     CLEAR --> SYSTEM["Windows 继续原通知并回收静态 TLS 及其内嵌记录"]
 ```
@@ -118,8 +118,6 @@ typedef struct context_teb_views {
 #if !defined(_WIN64) || defined(WINUC_WOW64_NATIVE)
     gaddr_t host_exception_list, guest_exception_list;
     context_teb_values_t host_teb64, guest_teb64;
-    gaddr_t host_cpu64;
-    bool guest_teb64_stack_installed;
 #endif
 } context_teb_views_t;
 
@@ -140,15 +138,17 @@ context_switch 在来源端环境仍安装时采集实际需要的非 TLS 字段
 
 每真实线程的 HOST 和 GUEST 各有一份权威上下文。HOST 记录把有效的 PC、SP、其他 CPU 组和属于该端的 TEB 环境交给同一次恢复。SDK 现场按实际模式保存，每次只恢复实际捕获的续行。GUEST 的逻辑 CPU 归唯一 Uc，配对内的 GUEST TEB 保存值和 `guest_tls` 与该 CPU 一起服务样本续行。普通交接、Suspend/Resume 执行同一上下文切换的保存与安装职责，实际操作分别面向当前线程和系统已暂停的目标线程。完整原调用时序见[线程职责](handler/thread.md#线程职责)。
 
-`context_thread_env_t` 是每线程交接状态的唯一权威记录。PE32 的 `views` 同时持有两端的 TEB32 和 TEB64 保存值、本次实际安装的 TEB64 栈字段范围及 AMD64 HOST SDK 槽的完整地址 `host_cpu64`。AMD64 单元借用固定宽度字段，以本机 SDK 布局访问 HOST 槽。`context.wow64` 交付 AMD64 原分配基址，解除配对时按该基址释放。GUEST 的系统安装现场由本次实际调用帧持有。
+`context_thread_env_t` 是每线程交接状态的唯一权威记录。PE32 的 `views` 持有两端的 TEB32 和 TEB64 保存值。`context.wow64` 指向 AMD64 自有环境。该环境持有本机 SDK 现场指针和本次暂停实际使用的 TEB64 栈字段范围，解除配对时释放。GUEST 的系统安装现场由本次实际调用帧持有。
 
 ```c
-/* wow64/context/context.c，AMD64。分配尾部提供 views->host_cpu64 的 SDK 空间。 */
+/* wow64/context/context.c，AMD64。分配尾部提供 host_context 的 SDK 空间。 */
 typedef struct wow64_thread_context {
     const WOW64_CONTEXT *x86_host; /* x86 切出时借用原 HOST 续行。 */
     const uint64_t *work;          /* 借用固定 ABI 帧中的 WoW64 工作寄存器。 */
     context_teb_views_t *views;    /* 配对期借用唯一的环境记录。 */
     runtime_cpu_state_t *cpu;      /* 普通往返期间借用原 HOST 帧。 */
+    CONTEXT *host_context;          /* 借用本对象尾部的 SDK 存储，随本对象回收。 */
+    bool guest_teb64_stack_installed; /* 同次 Suspend 实际安装的 TEB64 栈字段范围。 */
 } wow64_thread_context_t;
 ```
 
@@ -168,6 +168,20 @@ HOST、GUEST 原生 API、loader 和异常分派使用真实系统 TLS 表；样
  * guest 选择本次正在保存/安装的字段组，不作为长期状态保存。 */
 static inline __attribute__((always_inline)) void environment_save(context_thread_env_t * env, bool guest, const BYTE * teb);
 static inline __attribute__((always_inline)) void environment_install(const context_thread_env_t * env, bool guest, BYTE * teb);
+/* context_teb.h。两个 ABI 的字段偏移、宽度和保存位置来自同一套定义。 */
+typedef struct context_teb_field {
+    unsigned offset[2];
+    unsigned width[2];
+    unsigned saved;
+} context_teb_field_t;
+enum { CONTEXT_TEB64_LAST_FIELD = 0x1748 };
+/* x86 的系统工作栈边界继续由系统维护，本次只交换 TEB64 错误值。 */
+static inline __attribute__((always_inline)) void context_teb_save_errors64(
+    context_teb_values_t *values, const BYTE *teb);
+static inline __attribute__((always_inline)) void context_teb_install_errors64(
+    const context_teb_values_t *values, BYTE *teb);
+/* PE32 的 AMD64 辅助访存或原子操作完成后，在原 GUEST 帧恢复本次 AMD64 HOST 续行。 */
+__declspec(noreturn) void wow64_context_return_host(void);
 /* context.c 唯一定义，本位数汇编读取；直接来自同一 C 布局，没有另一份偏移表或布局验证。 */
 const uint32_t context_host_offset = offsetof(runtime_host_tls_t, context.host_context);
 const uint32_t context_record_offset = offsetof(runtime_host_tls_t, record);
@@ -187,7 +201,7 @@ bool wow64_context_suspend(HANDLE thread, context_teb_views_t *views,
 bool wow64_context_resume(HANDLE thread, gaddr_t environment, BYTE *teb);
 ```
 
-`wow64_context_suspend` 为 AMD64 SDK 路径在同一次调用保存 HOST 并安装 GUEST，返回是否已完成该路径。x86 GUEST 使用兼容 CS 和 x86 宽度的寄存器，AMD64 GUEST 使用完整宽度的虚拟调试组。承载 ABI 路径由同一个 `context_switch` 完成。`wow64_context_resume` 返回是否已通过 AMD64 SDK 安装 HOST。目标配对的 `views.guest_teb64_stack_installed` 记录 Suspend 实际安装的栈字段范围。Resume 据此保存来源环境与恢复目标现场，并消费该次记录。GUEST CPU 输入随安装调用结束，期间 Get/Set 成功提交的变化仍由 Uc 持有。
+`wow64_context_suspend` 为 AMD64 SDK 路径在同一次调用保存 HOST 并安装 GUEST，返回是否已完成该路径。x86 GUEST 使用兼容 CS 和 x86 宽度的寄存器，AMD64 GUEST 使用完整宽度的虚拟调试组。承载 ABI 路径由同一个 `context_switch` 完成。`wow64_context_resume` 返回是否已通过 AMD64 SDK 安装 HOST。AMD64 环境的 `guest_teb64_stack_installed` 记录 Suspend 实际安装的栈字段范围。Resume 据此保存来源环境与恢复目标现场，并消费该次记录。GUEST CPU 输入随安装调用结束，期间 Get/Set 成功提交的变化仍由 Uc 持有。
 
 ## 线程上下文切换
 
@@ -278,7 +292,7 @@ GUEST 安装和异常现场只选择各自实际需要的支持组；普通 cont
 
 ### HOST 现场的唯一存储
 
-每次交接只恢复本线程的一条真实 HOST 调用链。PE32 的 x86 捕获使用 `runtime_host_tls_t.context.host_context`，AMD64 捕获使用同一 `context_thread_env_t.views.host_cpu64` 指向的本机槽，TEB64 保存值在同一 `views` 内。需要用 AMD64 SDK 撤销安装现场的暂停也使用该槽，保留被暂停 HOST 的实际 CS。PE32+ 的 `host_context` 使用本机 AMD64 格式。实际采集的槽在本次交接内有效，消费后清除其 ContextFlags。跨位数交回的等效现场是本次交接帧中的临时安装输入。GUEST 逻辑 CPU 归唯一 Uc，续行有效期受实际帧约束。
+每次交接只恢复本线程的一条真实 HOST 调用链。PE32 的 x86 捕获使用 `runtime_host_tls_t.context.host_context`，AMD64 捕获使用 `context.wow64` 所拥有的本机槽，TEB64 保存值在同一 `views` 内。需要用 AMD64 SDK 撤销安装现场的暂停也使用该槽，保留被暂停 HOST 的实际 CS。PE32+ 的 `host_context` 使用本机 AMD64 格式。实际采集的槽在本次交接内有效，消费后清除其 ContextFlags。跨位数交回的等效现场是本次交接帧中的临时安装输入。GUEST 逻辑 CPU 归唯一 Uc，续行有效期受实际帧约束。
 
 ```mermaid
 flowchart TD
@@ -553,6 +567,8 @@ WINBASEAPI BOOL WINAPI InitializeContext2(PVOID buffer, DWORD flags, PCONTEXT *c
  * x86 先采集 EFLAGS，再将段选择子零扩展到 32 位字段。AMD64 直接写入 16 位 CS 和 SS 字段。
  * 调用方持有 CONTEXT 和本次真实帧；按 returns_twice 规则保留续行所需局部值。 */
 void context_host_capture(CONTEXT * out) __attribute__((returns_twice));
+/* PE32 的 AMD64 入口，与 PE32+ 从相同汇编模板产生。 */
+void wow64_context_capture(CONTEXT *context) __attribute__((returns_twice));
 /* context_state.c；当前调用帧 HOST/GUEST，无项目锁、非 VEH。
  * 从唯一 Uc 导出本构建 ABI 的安装 CONTEXT，按实际需要的有效组填写。
  * Suspend handler 跨线程导出时，目标已由 Windows 暂停；只读取逻辑 CPU，不运行目标。
@@ -577,6 +593,17 @@ DWORD context_cpu_read(runtime_cpu_state_t * cpu, const CONTEXT * source,
 void context_cpu_write(const runtime_cpu_state_t * cpu, CONTEXT * target);
 /* context_state.c 私有；取得实际段属性与本位数 TEB 基址，无自有资源。 */
 static void segment_read(runtime_cpu_segment_t * segment, WORD selector, unsigned index);
+```
+
+两条 AMD64 执行路径共用 SDK 基础组的读写，调用方提供该线程的 FS 和 GS 基址。XSTATE 仍按实际系统入口定位和选择有效组。
+
+```c
+/* context_amd64.h，AMD64 原型。只读写控制、整数、段和浮点请求组。 */
+static inline void context_amd64_segment_read(runtime_cpu_segment_t *segment, WORD selector,
+    gaddr_t base);
+static inline void context_amd64_read(runtime_cpu_state_t *cpu, const CONTEXT *source,
+    DWORD flags, gaddr_t fs_base, gaddr_t gs_base);
+static inline void context_amd64_write(const runtime_cpu_state_t *cpu, CONTEXT *target);
 ```
 
 PE32 的 `CONTEXT_INTEGER` 只提供 EAX、ECX、EDX、EBX、ESI 和 EDI，`CONTEXT_CONTROL` 提供 ESP 和 EBP。合入同一 Uc 时，每项只写对应通用寄存器的低 32 位，高 32 位由该 Uc 保留。单次 NX 输入槽只交付这些低位，不为高位提供数据。EIP 表示完整的 x86 续行地址，零扩展为 PC。公开寄存器写入仍按[寄存器别名规则](execute.md#公开虚拟寄存器与快照)处理。

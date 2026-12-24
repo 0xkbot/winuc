@@ -18,14 +18,13 @@
 
 ```c
 /* system.c 文件私有入口。 */
-static VOID WINAPI hook_kernel32_get_system_info(LPSYSTEM_INFO info);
-static VOID WINAPI hook_kernel32_get_native_system_info(LPSYSTEM_INFO info);
+/* 两个 DLL 的固定 SYSTEM_INFO 输出分别登记这两个入口。 */
+static VOID WINAPI system_get_info(LPSYSTEM_INFO info);
+static VOID WINAPI system_get_native_info(LPSYSTEM_INFO info);
 static BOOL WINAPI hook_kernel32_global_memory_status_ex(LPMEMORYSTATUSEX status);
 static BOOL WINAPI hook_kernel32_get_physically_installed_system_memory(PULONGLONG kilobytes);
 static BOOL WINAPI hook_kernel32_get_logical_processor_information(PSYSTEM_LOGICAL_PROCESSOR_INFORMATION buffer, PDWORD length);
 static BOOL WINAPI hook_kernel32_is_processor_feature_present(DWORD feature);
-static VOID WINAPI hook_kernelbase_get_system_info(LPSYSTEM_INFO info);
-static VOID WINAPI hook_kernelbase_get_native_system_info(LPSYSTEM_INFO info);
 static BOOL WINAPI hook_kernelbase_global_memory_status_ex(LPMEMORYSTATUSEX status);
 static BOOL WINAPI hook_kernelbase_get_physically_installed_system_memory(PULONGLONG kilobytes);
 static BOOL WINAPI hook_kernelbase_get_logical_processor_information(PSYSTEM_LOGICAL_PROCESSOR_INFORMATION buffer, PDWORD length);
@@ -42,10 +41,8 @@ static WORD WINAPI hook_kernel32_get_active_processor_group_count(void);
 static WORD WINAPI hook_kernelbase_get_active_processor_group_count(void);
 static WORD WINAPI hook_kernel32_get_maximum_processor_group_count(void);
 static WORD WINAPI hook_kernelbase_get_maximum_processor_group_count(void);
-static BOOL WINAPI hook_kernel32_get_system_cpu_set_information(PSYSTEM_CPU_SET_INFORMATION information,
-                                            ULONG length, PULONG returned, HANDLE process, ULONG flags);
-static BOOL WINAPI hook_kernelbase_get_system_cpu_set_information(PSYSTEM_CPU_SET_INFORMATION information,
-                                            ULONG length, PULONG returned, HANDLE process, ULONG flags);
+static BOOL WINAPI system_cpu_set_information(SYSTEM_CPU_SET_INFORMATION *information,
+    ULONG length, PULONG returned, HANDLE process, ULONG flags);
 static VOID WINAPI hook_kernel32_global_memory_status(LPMEMORYSTATUS status);
 static VOID WINAPI hook_kernelbase_global_memory_status(LPMEMORYSTATUS status);
 ```
@@ -97,7 +94,7 @@ static system_platform_t system_platform;
 
 以下是项目为目标 Windows/Wine Native 查询补充的外部 ABI 声明，供 SystemBasicInformation（0）和 SystemKernelDebuggerInformation（0x23）输出使用。公开 SDK 的 SYSTEM_BASIC_INFORMATION 只暴露保留字段和处理器数量，不能据此读取或写入这里需要的地址边界、页数及粒度；本项目没有引入 WDK 依赖。信息类入口依据 [NtQuerySystemInformation](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation)，适用平台限于[项目平台范围](../../../architecture.md#平台范围)，不声明为跨版本稳定的公开 SDK 类型。
 
-这些记录使用实际 NT 调用 ABI 的 `ULONG_PTR`、`KAFFINITY` 与对齐。承载 ABI 的 `system_platform` 保存 `GetSystemInfo` 取得的真实地址边界。PE32 的 AMD64 `SystemBasicInformation` 使用 x64 ntdll 交付的地址边界，并按同一硬件画像填充容量和处理器字段。
+这些记录由 `system_policy.h` 定义，使用实际 NT 调用 ABI 的 `ULONG_PTR`、`KAFFINITY` 与对齐。承载 ABI 的 `system_platform` 保存 `GetSystemInfo` 取得的真实地址边界。PE32 的 AMD64 `SystemBasicInformation` 每次调用本进程的 x64 ntdll，用本帧的 AMD64 临时输出取得地址边界。该调用失败时返回原状态，成功后以这两个边界进入与承载 ABI 同源的输出实现。
 
 ```c
 /* Windows Native外部ABI；信息类0。不是内部元数据。 */
@@ -115,24 +112,20 @@ typedef struct system_basic_information {
 typedef struct system_kernel_debugger_information {
     BOOLEAN enabled, not_present; /* 既定反调试策略的两个外部BOOLEAN字段。 */
 } system_kernel_debugger_information_t;
-/* 按信息类写对应的外部输出布局。 */
-union {
-    system_basic_information_t basic;
-    system_kernel_debugger_information_t debugger;
-} local;
 ```
 
 ### 系统输出的内部声明
 
 ```c
 /* runtime/handler/system.c 的文件私有声明。 */
-/* topo_win32 更新调用方的 in/out length，topo_nt 填写 NT returned。
+/* topo_win32 更新调用方的 in/out length。
  * memory_load 根据 total/available 计算百分比，不读取宿主内存状态。 */
 static BOOL topo_win32(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, void *buffer,
                        PDWORD length);
-static NTSTATUS topo_nt(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, PVOID info,
-                        ULONG length, PULONG returned);
 static DWORD memory_load(uint64_t total, uint64_t available);
+/* system_policy.h：NT 拓扑填写 returned，随后按当前 ABI 输出。 */
+static NTSTATUS system_nt_topology(bool extended, LOGICAL_PROCESSOR_RELATIONSHIP relation,
+    PVOID info, ULONG length, PULONG returned);
 ```
 
 ### 局部常量的匿名枚举
@@ -156,8 +149,8 @@ flowchart TD
     NT["GUEST：hook_ntdll_nt_query_system_information<br/>hook_ntdll_nt_query_system_information_ex"] --> CLASS{"本模块覆盖的信息类？"}
     CLASS -->|否| ORIGINAL["原 Windows 查询 → 返回真实结果"]
     CLASS -->|基本信息 / 调试信息| LOCAL["读取 platform 与 g_hardware_profile<br/>构造本 ABI 局部输出"]
-    CLASS -->|处理器拓扑| TOPO["topo_nt / topo_win32 → hardware_topology_write"]
-    WIN32["hook_kernel32_get_system_info / hook_kernel32_global_memory_status_ex<br/>hook_kernelbase_get_logical_processor_information_ex<br/>及同族入口"] --> LOCAL
+    CLASS -->|处理器拓扑| TOPO["system_nt_topology / topo_win32 → hardware_topology_write"]
+    WIN32["system_get_info / hook_kernel32_global_memory_status_ex<br/>hook_kernelbase_get_logical_processor_information_ex<br/>及同族入口"] --> LOCAL
     WIN32 --> TOPO
     PLATFORM -.-> LOCAL
     LOCAL --> OUTPUT["按本接口缓冲、长度与错误约定输出<br/>返回原调用方"]
@@ -172,10 +165,10 @@ flowchart TD
 
 系统查询在实际调用 ABI 中生成画像输出。PE32 的 AMD64 NT 入口和独立 PE32+ 后端使用 AMD64 SDK 拓扑布局，PE32 的 x86 入口使用 x86 布局。两者消费同一进程期只读画像和拓扑算法。PE32 构建将 `hardware_topology.c` 同时按 x86 和 AMD64 ABI 编译，每份生成器只写自己的 SDK 输出。
 
+`system.h` 由实际入口与签名生成共同使用，提供补充的系统原型。`system_policy.h` 维护两个 ABI 的基本信息、内核调试信息、NT 拓扑输出及状态。各 ABI 的实际入口取得各自的地址边界与原目标。CPU Set 使用硬件拓扑同一套核心和逻辑处理器编号，由 SDK 的 `SYSTEM_CPU_SET_INFORMATION` 交付，每个 DLL 入口共用该输出。
+
 ```c
 /* wow64/handler/system.c，输出使用本次实际的 AMD64 SDK 布局。 */
-static NTSTATUS policy_topology(bool extended, LOGICAL_PROCESSOR_RELATIONSHIP relation,
-    PVOID info, ULONG length, PULONG returned);
 static NTSTATUS NTAPI policy_query_system(SYSTEM_INFORMATION_CLASS info_class, PVOID info,
     ULONG length, PULONG returned);
 static NTSTATUS NTAPI policy_query_system_ex(SYSTEM_INFORMATION_CLASS info_class, PVOID input,
@@ -195,4 +188,4 @@ uint64_t wow64_native_processor_mask(void);
 
 ## 5 失败边界
 
-表外信息类与表外查询按原参数调用 Windows 原目标，返回真实结果；实际系统查询失败沿 common。容量不足、返回长度和实际输出异常沿本模块输出契约处理，真实长度、状态和固定覆盖范围由本次生成结果决定。调试器固定事实的外部输出布局与 NT 返回码由本模块处理。
+表外信息类与表外查询按原参数调用 Windows 原目标，返回真实结果。PE32 AMD64 的地址边界查询失败时返回 x64 ntdll 状态。容量不足、返回长度和实际输出异常沿本模块输出契约处理，真实长度、状态和固定覆盖范围由本次生成结果决定。调试器固定事实的外部输出布局与 NT 返回码由本模块处理。

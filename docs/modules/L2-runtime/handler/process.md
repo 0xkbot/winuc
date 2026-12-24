@@ -93,7 +93,7 @@ static DWORD put_name_w(LPWSTR name, DWORD size, bool ex); /* 借用runtime_imag
 static DWORD put_name_a(LPSTR name, DWORD size, bool ex); /* 本帧ACP转换，临时文本本帧释放。 */
 ```
 
-### 局部常量的匿名枚举
+### NT 查询覆盖的信息类
 
 ```c
 enum { PROCESS_INFO_DEBUG_PORT = 7, PROCESS_INFO_DEBUG_OBJECT_HANDLE = 0x1E, PROCESS_INFO_DEBUG_FLAGS = 0x1F };
@@ -180,7 +180,9 @@ SetProcessDEPPolicy、SetProcessMitigationPolicy 和 NtSetInformationProcess 的
 
 ### 进程的原生 x64 后端入口
 
-PE32 的 AMD64 NT 入口和独立 PE32+ 后端均以真实 AMD64 原型处理 `NtQueryInformationProcess`，按本机输出槽实施本页既定反调试改写。普通入口与指令入口共用同一 handler 主体，指令参数适配归实际 ABI 调用点。`process_init` 访问 PEB32 / PEB64 时按实际外部结构布局读取或写入。
+PE32 的 AMD64 NT 入口和独立 PE32+ 后端均以真实 AMD64 原型处理 `NtQueryInformationProcess`，按本机输出槽实施本页既定反调试改写。普通入口与指令入口共用同一 handler 主体，指令参数适配归实际 ABI 调用点。`process_init` 按构建承载 ABI 修改该 ABI 的 PEB 调试初态。
+
+承载入口和 PE32 AMD64 入口使用 `process_policy.h` 的 `process_query_information`。原函数先消费实际参数；失败直接返回原结果，调试对象的既定 `STATUS_PORT_NOT_SET` 结果仍进入本进程身份匹配。身份查询使用本 ABI 的 `NtCompareObjects` 与本进程伪句柄，三个信息类的输出、返回状态和日志由同一实现处理。
 
 ```c
 /* wow64/handler/process.c，PE32 的 AMD64 GUEST 普通及指令入口共用。 */

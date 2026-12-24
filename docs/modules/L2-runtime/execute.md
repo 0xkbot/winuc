@@ -38,11 +38,11 @@ void runtime_cpu_init(uc_engine * uc);
 void runtime_exit_request(uc_engine * uc);
 /* 所属线程 HOST；调用方已保证 Windows/其它线程不再使用该实例资源。
  * 同步释放本实例拥有的资源，不执行 guest 或取消 Windows 调用；具体关闭顺序见实例关闭。
- * 返回实际uc_err，非OK保留实例；成功后原UC销毁调用方结束uc的生命周期。
+ * 返回时本实例的后端资源已释放，调用方随后进入原 UC 销毁。
  * 依次撤销已有缓存登记、清空 Uc 槽、调用 call_close、释放脚本 reservation 和本实例取得的样本栈。
  * 首次 NX 的 HOST 栈归 thread TLS，不并入 Uc 栈所有权。
  * 线程日志、配对环境和静态TLS视图继续按线程期限存活；进程期映像事实不随Uc关闭清除。 */
-uc_err runtime_close(uc_engine * uc);
+void runtime_close(uc_engine * uc);
 ```
 
 ### GUEST 故障投递薄入口
@@ -58,7 +58,7 @@ uc_err runtime_close(uc_engine * uc);
 架构集成通过本段接口读写同一 Uc 的 CPU 数据，具体实现由 Unicorn 集成补丁（`patches/unicorn-win-integration.patch`）承载。
 
 ```c
-/* Uc 的 CPU 初始化阶段建立虚拟段缓存与自有 GDT。 */
+/* Uc 的 CPU 初始化阶段建立虚拟段缓存、自有 GDT 和 Windows 浮点初态。 */
 void uc_win_cpu_attach(uc_engine *uc);
 ```
 
@@ -136,6 +136,8 @@ CPU 传输类型 `runtime_cpu_segment_t`、`runtime_cpu_state_t` 归 `context.h`
 
 完整平台初态及其段描述符用于后端平台初始化和 CPU attach。PE32 进程初始化的 AMD64 阶段取得实际 CS 选择子、属性和界限，随后由每个 Uc 的 CPU attach 将其登记在本实例自有 GDT。六个活动段缓存来自本线程实际初态，附加的 AMD64 描述符供后续装载 CS 使用。后续现场捕获按本次 Windows CONTEXT 的有效组读取选择子和描述符。Unicorn 持有本实例段表至 CPU 释放，真实 Windows GDT 与 TEB 由系统持有。公开段寄存器写入按当前 GDTR/LDT 的实际描述符更新段缓存，失效的描述符、权限或实际读取失败沿 UC 寄存器接口返回。
 
+Windows/Wine 接管实例在 CPU attach 时一次性设置浮点初态。x87 的 `FCW` 为 `0x027f`，`FSW` 和 `TOP` 为零，八个栈槽都为空。SSE 的 `MXCSR` 为 `0x1f80`。两者屏蔽浮点异常并舍入到最近，x87 使用双精度。公开寄存器写入、快照恢复和后续原生交接沿用该 Uc 的实际浮点状态。Windows 线程首次从受管 NX 接入时，系统交付的有效现场组覆盖对应初值。控制位的系统依据见 [Windows x64 ABI](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention#fpcsr)。
+
 `emu_start(begin, ...)` 写入本次起点，保持当前 CS。恢复快照后以保存的 PC 继续时，译码沿用快照中的模式。新的停止地址按[翻译块边界](memory/cache.md#代码一致性)生效，快照不保存本次执行限制。
 
 ### 创建配置与当前模式
@@ -211,7 +213,7 @@ C 调用方用 `uc_context_alloc` 取得的快照由 `uc_context_free` 释放。
 
 HOST/GUEST 各自使用独立的栈和环境。跨端交接的来源点与目标点使用同一实际模式的现场和系统恢复入口。context_switch 安装目标现场及环境，到达真实续行即完成切换，其后的函数调用和返回沿该端真实调用帧执行。syscall 是实际 ABI 不同的特殊函数调用，与普通 API 共用 call 的调用准备、handler、日志记录及 `call_return`。地址或服务号查询只确定监控和干预，不决定执行许可。已绑定的 handler 继续完成既定干预，签名为空只影响观察格式化；无 handler 或监控索引未命中时，以原地址或原服务号、原寄存器与 SP 及原参数区交 Windows 执行，不要求未覆盖服务具备 C 原型。PE32 的 x86 和 AMD64 调用由同一执行循环交付，PE32+ 使用本机构建的 AMD64 路径。
 
-普通函数按目标实际地址和 ABI 准备。承载 ABI 查找 `api_match(cpu.pc)`，已识别项从原 SP 获得本机字宽的真实返回地址，由 `call_prepare` 消费原实参。PE32 的 AMD64 普通入口由 `call_prepare_wow64` 经固定原型读取实际 AMD64 原帧，并交付实际 hook 地址。已绑定的 handler 只改变待安装的 PC，原栈与参数区继续由实际 ABI 消费。恢复 HOST 并导入实际现场后调用 `call_return(&tls->call, uc)`，实例关闭和线程退出使用同一记录栈。
+普通函数分支把同一 Uc 和本次 GUEST 数值现场交给 `call_prepare_native`。call 按实际 ABI 和 PC 查询索引，从原调用帧读取返回地址和日志实参，并为已绑定的 handler 更新待安装的 PC。原栈与参数区由实际调用点消费。恢复 HOST 并导入实际现场后调用 `call_return(&tls->call, uc)`，实例关闭和线程退出使用同一记录栈。
 
 系统调用分支把同一 Uc、本次导出的 GUEST CPU 和指令退出事件交给 `call_prepare_syscall`。call 依据实际指令和 GUEST 模式选择监控项、handler 或本次原生入口，使用原参数并按需要更新待安装 PC。原地址许可及撤 X 页上原生执行的续行契约见[指令种类与原参数位置](api.md#指令种类与原参数位置)及[直接系统调用设计](../../wow64-design.md#6-syscall-的识别干预与实际执行)。execute 随后沿同一上下文交接安装 GUEST 现场，系统实际返回后在 GUEST 沿原控制流继续。
 
@@ -279,11 +281,13 @@ flowchart TD
 
 ### Unicorn 集成补丁
 
-对应目标实现：`patches/unicorn-win-integration.patch`。本页对应同一集成补丁，不增加实现源文件；执行准备保留真实访存与停机语义，补丁保证写 hook 请求停止后不继续 store、实际访问失败立即退出，执行入口与访存使用同一份后端接口。
+`unicorn-win-integration.patch` 将执行入口和访存接入后端。普通写 hook 请求停止时在写入前退出，实际访问失败时立即退出。
+
+`unicorn-code-hook-size.patch` 在生成 CODE 回调时取得长度参数对应的 TCG 操作，由译码出口直接回填。接管实例在非法或未知编码处报告已消费的字节数。译码因指令超过 15 字节而结束时，长度为 `0`。
 
 ### 指令能力
 
-接管实例上 `RDTSC` / `RDTSCP` 的计数取 [time_tsc](time.md#时间视图公共声明)（`RDTSCP` 的 ECX 沿 Unicorn 原值）。仿真执行不支持 AVX / AVX2 / FMA / F16C 等 VEX 编码指令（BMI1 / BMI2 除外），hook 未处理且属于本后端异常处理范围时，按[事件处理](#事件处理)投递 `STATUS_ILLEGAL_INSTRUCTION`；CPUID 特性交集见 [hardware 的处理器能力](handler/hardware/hardware.md#处理器能力与-cpuid)，原生 API 内部的 AVX 由真实 CPU 执行。
+接管实例上 `RDTSC` / `RDTSCP` 的计数取 [time_tsc](time.md#时间视图公共声明)（`RDTSCP` 的 ECX 沿 Unicorn 原值）。`unicorn-win-vex.patch` 在接管实例的 VEX 译码入口保留 BMI1 / BMI2 编码，其余 VEX 编码走非法指令路径。hook 未处理且属于本后端异常处理范围时，按[事件处理](#事件处理)投递 `STATUS_ILLEGAL_INSTRUCTION`；CPUID 特性交集见 [hardware 的处理器能力](handler/hardware/hardware.md#处理器能力与-cpuid)，原生 API 内部的 AVX 由真实 CPU 执行。
 
 ### x64 跳转缓冲区
 
@@ -423,9 +427,8 @@ flowchart TD
 
 | 条件 | 处理与边界 |
 |---|---|
-| `runtime_init` 自有栈分配失败 | 返回 `UC_ERR_NOMEM` |
+| `runtime_init` 自有栈分配失败 | 记录 `RtlCreateUserStack` 的实际状态，返回 `UC_ERR_NOMEM` |
 | 其它不可继续的内部资源失败 | 沿 [common 致命终止](../L1-common/trace.md#致命终止)处理，不包装为样本非法或成功 |
-| `runtime_close` 实际失败 | 返回实际 `uc_err`，非 OK 保留实例；不报告关闭成功 |
 | Python `close` 成功 | 返回 `None`，对象随后不可执行；不运行 finally、不修复样本、不回滚对象或真实内存 |
 | 现场安装后未到达目标续行 | 恢复来源环境，在发现处写后端诊断日志并终止，见 [context 转移入口](context.md#转移入口声明) |
 | 系统未处理异常回调 | 同一环境切换后经原 UC 错误通道返回 `UC_ERR_EXCEPTION`；不表示展开或调用已完成，pending 保留（[真实调用返回与异常](#真实调用返回与异常)） |

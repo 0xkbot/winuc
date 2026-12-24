@@ -10,14 +10,19 @@ typedef struct context_teb_field {
     unsigned saved;
 } context_teb_field_t;
 
+enum { CONTEXT_TEB64_LAST_FIELD = 0x1748 };
+
+#define CONTEXT_TEB_ERROR_FIELDS(FIELD) \
+    FIELD(last_error,         0x034, 4, 0x068, 4) \
+    FIELD(last_status,        0xBF4, 4, 0x1250, 4)
+
 /* The constant fields also define the fixed-width transfers at a switch. */
 #define CONTEXT_TEB_FIELDS(FIELD) \
     FIELD(stack_base,         0x004, 4, 0x008, 8) \
     FIELD(stack_limit,        0x008, 4, 0x010, 8) \
     FIELD(deallocation_stack, 0xE0C, 4, 0x1478, 8) \
-    FIELD(guaranteed_stack,   0xF78, 4, 0x1748, 4) \
-    FIELD(last_error,         0x034, 4, 0x068, 4) \
-    FIELD(last_status,        0xBF4, 4, 0x1250, 4)
+    FIELD(guaranteed_stack,   0xF78, 4, CONTEXT_TEB64_LAST_FIELD, 4) \
+    CONTEXT_TEB_ERROR_FIELDS(FIELD)
 
 #define CONTEXT_TEB_ENTRY(field, offset32, width32, offset64, width64) \
     {{offset32, offset64}, {width32, width64}, offsetof(context_teb_values_t, field)},
@@ -54,7 +59,6 @@ static inline __attribute__((always_inline)) void context_teb_save(
         values->deallocation_stack = 0;
         CONTEXT_TEB_FIELDS(CONTEXT_TEB_SAVE_32)
     }
-#undef CONTEXT_TEB_SAVE_64
 #undef CONTEXT_TEB_SAVE_32
 }
 
@@ -70,10 +74,25 @@ static inline __attribute__((always_inline)) void context_teb_install(
     } else {
         CONTEXT_TEB_FIELDS(CONTEXT_TEB_INSTALL_32)
     }
-#undef CONTEXT_TEB_INSTALL_64
 #undef CONTEXT_TEB_INSTALL_32
 }
+
+/* The x86 system transition keeps the TEB64 stack fields installed. */
+static inline __attribute__((always_inline)) void context_teb_save_errors64(
+    context_teb_values_t *values, const BYTE *teb)
+{
+    CONTEXT_TEB_ERROR_FIELDS(CONTEXT_TEB_SAVE_64)
+}
+
+static inline __attribute__((always_inline)) void context_teb_install_errors64(
+    const context_teb_values_t *values, BYTE *teb)
+{
+    CONTEXT_TEB_ERROR_FIELDS(CONTEXT_TEB_INSTALL_64)
+}
+#undef CONTEXT_TEB_SAVE_64
+#undef CONTEXT_TEB_INSTALL_64
 #undef CONTEXT_TEB_FIELDS
+#undef CONTEXT_TEB_ERROR_FIELDS
 
 static inline __attribute__((always_inline)) void context_teb_view_save(
     context_teb_views_t *views, bool guest, const BYTE *teb, bool amd64)

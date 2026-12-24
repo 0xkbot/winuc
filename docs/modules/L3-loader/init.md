@@ -34,6 +34,9 @@ uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_INIT, 3), path, base, &info);
  * uint64_t、uint64_t、int *；args 借用 count 个 uint64_t 参数槽。 */
 uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_RUN, 7),
        entry, args, count, init, until, timeout, &completed);
+/* 接管实例的脚本分配，参数依次为 uint64_t *、uint64_t、uint32_t。
+ * base 传入首选 VA，成功时写回实际 VA。该入口由 runtime memory 执行。 */
+uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_ALLOC, 3), &base, size, perms);
 ```
 
 | 实际调用 ABI | 参数与初始返回帧 |
@@ -127,7 +130,7 @@ PE32 的 x86 阶段完成后，context 从本线程 TEB32 的系统 TLS 原表�
 
 ## RUN 线性启动与 DLL CONTEXT
 
-构造阶段在 HOST 准备映像和资源；RUN 才安装样本 GUEST 现场并执行初始化及目标。Python、后端和样本位数一致：32 位构建使用 x86 ABI，64 位构建使用 AMD64 ABI。初始 TLS、DLL 入口、自动入口与请求目标均按本构建 ABI 准备参数和调用帧；同一 Uc 持有样本的 GUEST 逻辑 CPU，停止与继续沿该现场和栈执行。
+构造阶段在 HOST 准备映像和资源。RUN 按本构建选择启动代码段和实际调用帧，32 位构建使用 x86 ABI，64 位构建使用 AMD64 ABI。初始 TLS、DLL 入口、自动入口与请求目标均按本构建 ABI 准备参数。停止保留 GUEST 逻辑 CPU 和栈，随后 `emu_start` 保留其当前代码段。
 
 ### RUN 内部入口
 
@@ -145,7 +148,7 @@ PE32 的 x86 阶段完成后，context 从本线程 TEB32 的系统 TLS 原表�
  * RUN 期间停用原分析 exits，公开返回后恢复；completed 只表示正常完成，不是函数返回值。
  * 停止、异常和 Python hook 异常按 C 控制接口的结果处理。 */
 uc_err loader_run(uc_engine * uc, uint64_t entry,
-    const uint64_t * arguments, uint64_t count, bool init,
+    const uint64_t * arguments, size_t count, bool init,
     uint64_t until, uint64_t timeout, int * completed);
 ```
 
@@ -205,18 +208,15 @@ loader 在 RUN 自动准备 CONTEXT 的 DLL 入口成功返回、消费真实 BO
 
 ```c
 /* 本线程在 HOST 中调用，调用时不持项目锁，也不在 VEH 中。
- * 不释放进程期样本、依赖、TLS 载体或路径，不执行样本，也不等待其它线程退出。
- * 已完成的身份恢复和自有资源释放不回滚，不能将失败解释为关闭前快照。 */
-uc_err loader_close(uc_engine * uc);
+ * 恢复本次 PEB 身份并释放本 Uc 资源，进程期装载资源继续存活。 */
+void loader_close(uc_engine * uc);
 ```
 
 ```mermaid
 flowchart TD
     CLOSE["原 uc_close → loader_close"] --> ID["loader_image_detach(uc)<br/>恢复本 Uc 实际改写的 PEB 身份，结束恢复责任"]
     ID --> OWN["runtime_close(uc)<br/>按所属资源顺序释放自身取得的资源"]
-    OWN --> RESULT{"实际 uc_err"}
-    RESULT -->|OK| FREE["原 UC 销毁 Uc；Python close 返回 None"]
-    RESULT -->|非 OK| ERROR["保留 Uc，原公开接口报告关闭失败<br/>不回滚已完成的身份恢复或资源释放"]
+    OWN --> FREE["原 UC 销毁 Uc；Python close 返回 None"]
 ```
 
 RUN 的错误不隐式关闭实例；停止与未处理异常通知后的继续关系见[启动帧与实际调用点](#启动帧与实际调用点)。
@@ -246,7 +246,7 @@ flowchart TD
  * 可执行样本及 Windows callback；异常与展开沿 Windows 原调用帧。
  * 返回本构建整数返回槽；完整样本返回现场已由同一 Uc 在原生续行前取得。 */
 uintptr_t loader_invoke(uintptr_t target, const uintptr_t * arguments, size_t count);
-/* uc.c 实现、loader.h 声明；在请求目标调用前、实际返回后于 GUEST 普通帧调用。
+/* Unicorn 私有集成接口；在请求目标调用前、实际返回后于 GUEST 普通帧调用。
  * 本次公开控制为 RUN 时，调用前以 until VA / timeout 微秒安装目标限制，
  * 实际返回以 0/0 结束限制，包括停止并 join 已启动的原计时线程。
  * 新的 emu_start 按其自身参数执行，本接口不以旧 RUN 参数覆盖该次控制。
@@ -275,7 +275,7 @@ extern gaddr_t runtime_image_module;
 extern const wchar_t * runtime_image_path;
 ```
 
-以下字段是既有 Unicorn `uc_struct` 的后端扩展直接成员，由 Unicorn 集成补丁加入原 `uc_struct`，不在 `loader.h` 中另定义结构体。映像判别枚举在 `loader.h` 定义，供集成处声明该直接成员。映像字段由 `loader_init` 在本线程 HOST 写出，`loader_run` / `loader_close` 同步消费；loader 建立并消费映像启动及恢复责任，不另建映像状态对象。`win_run` 由 `loader_run` 按当前公开 RUN 调用维护。
+以下字段由 Unicorn 集成补丁直接加入 `uc_struct`，映像判别枚举与该结构一同声明。映像字段由 `loader_init` 在本线程 HOST 写出，`loader_run` 和 `loader_close` 消费。`win_run` 由 `loader_run` 按当前公开 RUN 调用维护。
 
 ```c
 /* uc_struct 的 Windows 后端直接成员；loader_init 在本线程 HOST 建立，
@@ -294,8 +294,8 @@ uc_win_image_kind_t win_image_kind;
  * slot 为实际系统字段地址，original 为改写前值；不保存第二份 owner 或当前 PEB 镜像。
  * loader_image_detach(uc) 按承载 ABI 的系统槽宽度恢复，随后将 slot 置 0 结束责任。
  * DLL、raw 及未改写身份的内部 Uc 的 slot 为 0，无恢复动作。 */
-gaddr_t win_image_identity_slot;
-gaddr_t win_image_identity_original;
+uintptr_t * win_image_identity_slot;
+uintptr_t win_image_identity_original;
 /* loader_run 写入，uc_win_run_target 同线程读取；
  * 只在本次公开 RUN 调用期间为 true，返回或展开时清除，不随 GUEST 帧跨暂停保留。 */
 bool win_run;

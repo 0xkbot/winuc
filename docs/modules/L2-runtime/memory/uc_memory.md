@@ -34,7 +34,7 @@ flowchart LR
 
 runtime_memory_query 一次 VirtualQuery 取得连续同属性系统区间，再与 region 的连续 managed/current_x 范围及 TEB/KUSER 改道边界取交集。base 等于请求地址，size 是从该地址起可统一消费的长度；页只是属性变化和 TLB 安装的最小单位。region 的 allocation_x/host_x 仍服务各自原消费者，不阻止本次相同执行语义的连续消费。
 
-取指未登记范围交原生执行；受管但未提交、guard、NOACCESS 的范围交 GUEST 实际访问；其余受管范围按 current_x 选择仿真或原 UC 取指权限 hook。rw 只记录真实页面允许的读写。查询不探测实际内容、不消费 guard、不修改保护。
+取指未登记范围交原生执行；受管但未提交、guard、NOACCESS 的范围交 GUEST 实际访问；其余受管范围按 current_x 的执行分类选择仿真或原 UC 取指权限 hook。`PAGE_EXECUTE` 撤 X 后的真实 `PAGE_READONLY` 供 HOST 取字节，原执行分类用于样本查询。rw 记录真实页面允许的读写。查询不探测实际内容、不消费 guard、不修改保护。
 
 ```mermaid
 flowchart TD
@@ -124,7 +124,7 @@ Python mem_map_ptr 使用请求perms，mmio_map 使用默认 UC_PROT_ALL。两�
 在 [WoW64 扩展设计](region.md#wow64-扩展的分表与回收)中，同一 Uc 的逻辑模式可能变化，枚举必须以当前 GUEST 状态为准。x86 只列出低表，AMD64 按地址顺序先列出低表再列出高表。Python 位数和 Uc 创建配置均不足以区分这两种结果。
 
 1. 按地址顺序取得范围值副本，结束表借用后再查询 Windows。枚举不改动登记、页面状态或权限。
-2. 将每个块与 Windows 同属性区段取交集。先将区段基址提升到 `gaddr_t` 再加区段长度，保证 PE32 的排他上界可达 `0x1_0000_0000`。每段 `[begin, stop)` 输出为 `(begin, stop - 1, perms)`。R/W 取本段实际可访问性，X 取可访问性与 `current_x` 的交集，guard 和 NOACCESS 与 `uc_vmem_*` 一致。
+2. 将每个块与 Windows 同属性区段取交集。先将区段基址提升到 `gaddr_t` 再加区段长度，保证 PE32 的排他上界可达 `0x1_0000_0000`。每段 `[begin, stop)` 输出为 `(begin, stop - 1, perms)`。权限感知的 `uc_vmem_*` 和枚举使用同一视图。guard、NOACCESS 和未提交段无权限。仅执行段只交付 `UC_PROT_EXEC`，其余段的 R/W 来自实际可访问性，X 取可访问性与 `current_x` 的交集。
 3. `runtime_mem_regions` 用 `common_free` 释放内部快照。成功时把结果数组交给 UC 调用方，`count` 只计输出区段，无可见段时为 0。结果数组分配或扩容失败时释放已取得的数组及快照，返回 `UC_ERR_NOMEM`。系统区段查询实际失败沿[致命终止](../../L1-common/trace.md#致命终止)处理。
 
 以纯范围数据为例，起址 `0xFFFF_F000`、长度 `0x2000` 的登记，x86 快照只保留前 `0x1000` 字节，末地址为 `0xFFFF_FFFF`。AMD64 快照覆盖到 `0x1_0000_0FFF`。若只有高地址登记，x86 枚举为空，AMD64 仍能列出该登记。区段中的权限变化会继续细分结果。
@@ -218,11 +218,11 @@ hook 明确要求继续时，重新读取可能被其修改的 CPU、地址和 T
 ```c
 /* Windows 查询结果为本帧借用；组合 region 与改道区间，不再次查询系统。 */
 static runtime_memory_view_t memory_view(gaddr_t address,
-    const MEMORY_BASIC_INFORMATION *info);
+    const MEMORY_BASIC_INFORMATION64 *info, region_execute_t *current_x);
 /* size 为区间上限；按当前线程已知 TEB/KUSER 边界交付 redirect 及连续长度。 */
 static uint64_t redirect_segment(gaddr_t address, uint64_t size, bool *redirect);
 /* state/protection 为系统查询结果，executable 来自 region；返回 UC 权限位。 */
-static uint32_t view_perms(DWORD state, DWORD protection, bool executable);
+static uint32_t view_perms(DWORD state, DWORD protection, region_execute_t executable);
 ```
 
 ### Unicorn 区间交付字段

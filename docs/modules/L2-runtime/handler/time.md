@@ -88,25 +88,13 @@ HANDLER_INSTRUCTION_ENTRY(time_nt_query_performance_counter_instruction,
 
 时间 API handler 只消费 [runtime 时间视图公共声明](../time.md#时间视图公共声明)的查询、推进及 clock 补差接口，不直接访问共享时间状态：`runtime_time_elapsed()` 返回 100ns 经过时间，纯延时以它加原请求时长形成目标；只有原调用正常完成才调用 `runtime_time_advance(target)` 补足目标；查询分别消费 `runtime_time_wall()` 的 FILETIME、`runtime_time_qpc()` 的 QPC 计数和 `runtime_time_uptime()` 的 100ns uptime，再按真实 API 的单位、宽度和输出布局写入本次结果。基准、offset/floor 和补时算法完整归 [runtime 时间基准与单调视图](../time.md#时间基准与单调视图)；handler 不暴露私有基准，也不修改基准。QueryPerformanceFrequency 不登记改写，NtQueryPerformanceCounter 的频率保持原系统输出，runtime 的 QPC 视图按该真实频率换算。
 
-### 函数指针 typedef（time.c）
-
-```c
-typedef NTSTATUS(NTAPI *nt_delay_t)(BOOLEAN, PLARGE_INTEGER);
-typedef VOID(WINAPI *sleep_t)(DWORD);
-typedef DWORD(WINAPI *sleep_ex_t)(DWORD, BOOL);
-typedef BOOL(WINAPI *query_performance_counter_t)(LARGE_INTEGER *);
-typedef NTSTATUS(NTAPI *nt_query_system_time_t)(PLARGE_INTEGER);
-typedef NTSTATUS(NTAPI *nt_query_performance_counter_t)(PLARGE_INTEGER, PLARGE_INTEGER);
-typedef __time32_t(__cdecl *crt_time32_t)(__time32_t *);
-typedef __time64_t(__cdecl *crt_time64_t)(__time64_t *);
-typedef clock_t(__cdecl *crt_clock_t)(void);
-```
+承载入口、PE32 AMD64 入口及签名生成通过 `time.h` 使用同一组补充系统原型。调用原系统入口时由实际声明确定函数指针类型。
 
 ### 时间换算与查询的内部声明
 
 时间值由 runtime 共享视图提供，handler 消费下列缩短门槛。
 
-### 局部常量的匿名枚举
+### 缩短延时的公共门槛
 
 ```c
 enum {
@@ -114,7 +102,9 @@ enum {
 };
 ```
 
-`TIME_UNITS_PER_SECOND` 与 `TIME_UNITS_PER_MS` 在 `runtime.h` 唯一定义，完整声明见 [runtime 单位常量](../time.md#局部常量与私有声明)；两份 time.c 共用这些常量换算。
+`TIME_DELAY_MS` 由 `time_policy.h` 定义，Win32 延时入口与各 ABI 的 NT 延时使用同一门槛。`TIME_UNITS_PER_SECOND` 与 `TIME_UNITS_PER_MS` 在 `runtime.h` 唯一定义，完整声明见 [runtime 单位常量](../time.md#局部常量与私有声明)。
+
+Kernel32 与 KernelBase 的延时入口共用缩短及补时动作，各自传入已登记的原目标。各 CRT 入口共用 FILETIME 到 Unix 秒的换算，调用、成功条件与结果宽度由实际原型处理。
 
 ## 执行流程
 
@@ -228,6 +218,8 @@ clock 时间改写
 ### 时间的原生 x64 后端入口
 
 PE32 的 AMD64 NT 入口和独立 PE32+ 后端均在真实 AMD64 帧处理 `NtDelayExecution`、`NtQuerySystemTime` 和 `NtQueryPerformanceCounter`。普通入口与指令入口共用其所属 NT handler，指令参数适配归实际 ABI 调用点。PE32+ 的 `RtlQueryPerformanceCounter` 沿承载 ABI 普通登记。每个进程使用 runtime 的唯一时间基准和状态。PE32 的 AMD64 handler 调用同源编译的 AMD64 查询和推进函数，采样使用 x64 ntdll 的实际 QPC 入口。正常缩短延时完成后推进时间视图，查询写完实际输出后记录改写动作。API 返回值由统一返回日志记录。真实计数器的取得见 [common](../../L1-common/core.md#真实计数器读取)。
+
+承载 NT 入口和 PE32 AMD64 NT 入口使用 `time_policy.h` 中的相同实现，按实际 ABI 借用从各自登记取得的原目标和实参。原调用结果、缩短后推进条件、时间覆盖与干预日志由该实现处理，延时替代值仅在本次调用中存活。
 
 ```c
 /* wow64/handler/time.c，PE32 的 AMD64 普通与指令入口共用。 */

@@ -46,17 +46,17 @@ int WINAPI MessageBoxTimeoutW(HWND owner, LPCWSTR text, LPCWSTR caption,
 ### UI 调用帧布局
 
 ```c
-/* 帧按承载 ABI 布局；gaddr_t 和 uint64_t 为原回调地址与窗口句柄数值。 */
+/* 局部帧使用承载 ABI 的原生回调、窗口与回调数据类型。 */
 typedef struct ui_dialog_frame {
     struct ui_dialog_frame * previous;
     const api_export_t * function; /* 确认日志的导出函数项。 */
-    gaddr_t original_proc;
-    uint64_t window; /* Windows 回调提供，用于定位嵌套帧。 */
+    DLGPROC original_proc;
+    HWND window; /* Windows 回调提供，用于定位嵌套帧。 */
 } ui_dialog_frame_t;
 typedef struct ui_task_frame {
     const api_export_t * function;
-    gaddr_t original_proc;
-    int64_t original_data; /* 原 lpCallbackData，转交原回调，后端不解释。 */
+    PFTASKDIALOGCALLBACK original_proc;
+    LONG_PTR original_data; /* 原 lpCallbackData，转交原回调，后端不解释。 */
     const TASKDIALOGCONFIG * config; /* 按钮选择读取原配置。 */
 } ui_task_frame_t;
 static __declspec(thread) ui_dialog_frame_t * dialog_current;
@@ -72,6 +72,7 @@ static bool message_button(UINT type, int *button);
 static bool dialog_button(HWND window, int *button, HWND *control);
 static int task_common_button(UINT buttons);
 static int task_config_button(const TASKDIALOGCONFIG *config);
+/* 两个 TaskDialog 入口共用公共按钮顺序，间接入口在 CLOSE 与 CANCEL 之间处理自定义按钮。 */
 static void post_confirmation(const api_export_t *function, HWND window, UINT message,
                                WPARAM command, LPARAM control, int button);
 static INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM command, LPARAM parameter);

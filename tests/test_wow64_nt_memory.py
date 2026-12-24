@@ -7,6 +7,7 @@ import unittest
 from contextlib import closing
 
 from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_PROT_ALL, UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE
+from unicorn import UC_ERR_OK, UC_ERR_READ_PROT
 from unicorn import x86_const as x86
 
 from test_wow64_nt_observation import native_ntdll_address
@@ -92,6 +93,10 @@ class TestWow64NTMemory(unittest.TestCase):
 
     def test_native_syscall_registers_high_allocation(self):
         self.exercise_allocation(0x243000000, direct=True)
+
+    def test_execute_only_allocation_remains_executable(self):
+        self.exercise_allocation(0x34000000, direct=False, protection=0x10)
+        self.exercise_allocation(0x244000000, direct=True, protection=0x10)
 
     def test_amd64_protect_and_query_walk_region_boundaries(self):
         for direct in (False, True):
@@ -255,7 +260,7 @@ class TestWow64NTMemory(unittest.TestCase):
                 self.assertEqual(guest_protect(base, 2 * page, read_write), execute_read_write)
                 self.assertEqual(guest_query(base + page), (page, read_write, 0x10))
 
-    def exercise_allocation(self, requested, direct):
+    def exercise_allocation(self, requested, direct, protection=0x40):
         data = 0x30000800
         address, size, information = data, data + 8, data + 0x10
         allocate = native_ntdll_address("NtAllocateVirtualMemory")
@@ -266,13 +271,13 @@ class TestWow64NTMemory(unittest.TestCase):
             call = self.native_caller(uc, direct)
             uc.mem_write(data, struct.pack("<QQ", requested, 0x1000))
 
-            # MEM_RESERVE | MEM_COMMIT with PAGE_EXECUTE_READWRITE.
             current = 0xffffffffffffffff
-            call(allocate, (current, address, 0, size, 0x3000, 0x40))
+            call(allocate, (current, address, 0, size, 0x3000, protection))
             actual, span = struct.unpack("<QQ", uc.mem_read(data, 16))
             self.assertEqual((actual, span), (requested, 0x1000))
             try:
-                registered = (actual, actual + span - 1, UC_PROT_ALL)
+                permissions = UC_PROT_EXEC if protection == 0x10 else UC_PROT_ALL
+                registered = (actual, actual + span - 1, permissions)
                 self.assertIn(registered, list(uc.mem_regions()))
                 uc.reg_write(x86.UC_X86_REG_CS, 0x23)
                 visible_in_x86 = registered in list(uc.mem_regions())
@@ -283,7 +288,7 @@ class TestWow64NTMemory(unittest.TestCase):
                 _, alloc, initial_protect, length, state, protect, _ = struct.unpack(
                     "<QQI4xQIII4x", uc.mem_read(information, 48))
                 self.assertEqual((alloc, initial_protect, length, state, protect),
-                                 (actual, 0x40, span, 0x1000, 0x40))
+                                 (actual, protection, span, 0x1000, protection))
                 if actual < 0x100000000:
                     native_info = (ctypes.c_uint32 * 7)()
                     native_query = ctypes.windll.kernel32.VirtualQuery
@@ -291,7 +296,25 @@ class TestWow64NTMemory(unittest.TestCase):
                     native_query.restype = ctypes.c_size_t
                     queried = native_query(actual, native_info, ctypes.sizeof(native_info))
                     self.assertEqual(queried, ctypes.sizeof(native_info))
-                    self.assertEqual(native_info[5], 0x04)  # Actual PAGE_READWRITE.
+                    self.assertEqual(native_info[5], 0x02 if protection == 0x10 else 0x04)
+                if protection == 0x10:
+                    from unicorn.unicorn_py3.unicorn import uclib
+
+                    read = uclib.uc_vmem_read
+                    read.argtypes = (ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t)
+                    read.restype = ctypes.c_int
+                    code = b"\xb8\x2a\x00\x00\x00\x90"  # MOV EAX, 42; NOP
+                    uc.mem_write(actual, code)
+                    output = ctypes.create_string_buffer(len(code))
+                    self.assertEqual(read(uc._uch, actual, UC_PROT_READ, output, len(code)), UC_ERR_READ_PROT)
+                    self.assertEqual(read(uc._uch, actual, UC_PROT_EXEC, output, len(code)), UC_ERR_OK)
+                    self.assertEqual(output.raw, code)
+                    uc.emu_start(actual, actual + len(code))
+                    self.assertEqual(uc.reg_read(x86.UC_X86_REG_EAX), 42)
+
+                    replace = native_ntdll_address("NtProtectVirtualMemory")
+                    call(replace, (current, address, size, 0x04, information))
+                    self.assertEqual(struct.unpack("<I", uc.mem_read(information, 4))[0], protection)
             finally:
                 uc.mem_write(size, struct.pack("<Q", 0))
                 call(release, (current, address, size, 0x8000))

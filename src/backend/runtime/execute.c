@@ -7,7 +7,10 @@ uc_err runtime_init(uc_engine * uc)
     if (!common_host_tls_slot) context_env_open(CONTEXT_ENV_ORIGIN_HOST);
     INITIAL_TEB stack = {0};
     NTSTATUS status = RtlCreateUserStack(0, 0, 0, g_page_size, g_allocation_granularity, &stack);
-    if (status < 0) return UC_ERR_NOMEM;
+    if (status < 0) {
+        common_failure_record("runtime_failure operation=RtlCreateUserStack status=0x%08x", (unsigned)status);
+        return UC_ERR_NOMEM;
+    }
     runtime_host_tls_t * tls = common_thread_tls();
     uc->win_stack_allocation_base = (uintptr_t)stack.StackAllocationBase;
     tls->context.views.guest.stack_base = (uintptr_t)stack.StackBase;
@@ -27,7 +30,7 @@ void runtime_cpu_init(uc_engine * uc)
     uc_win_cpu_state_get(uc, &cpu);
     cpu.gpr[4] = tls->context.views.guest.stack_base - 0x100;
     uc_win_cpu_state_set(uc, &cpu);
-    runtime_cache_attach(uc);
+    runtime_cache_attach();
 }
 
 void runtime_reg_read(uc_engine * uc, int id, void * out)
@@ -55,26 +58,6 @@ void runtime_memory_fault(uc_engine * uc, const EXCEPTION_RECORD64 * record)
     runtime_exit_request(uc);
 }
 
-static void prepare_native_call(call_state_t * state, uc_engine * uc, runtime_cpu_state_t * cpu)
-{
-#if !defined(_WIN64)
-    if (uc_win_guest_is_amd64(uc)) {
-        gaddr_t hook = call_prepare_wow64(state, cpu, cpu->pc, false, 0);
-        if (hook) cpu->pc = hook;
-        return;
-    }
-#endif
-    const api_export_t * function = api_match(cpu->pc);
-    uintptr_t return_pc = 0;
-    if (function) memcpy(&return_pc, (const void *)(uintptr_t)cpu->gpr[4], sizeof(return_pc));
-#if defined(_WIN64)
-    gaddr_t stack = cpu->gpr[4] + 0x28;
-#else
-    gaddr_t stack = cpu->gpr[4] + 4;
-#endif
-    call_prepare(state, uc, &cpu->pc, function, stack, false, return_pc);
-}
-
 void runtime_execute(uc_engine * uc)
 {
     runtime_host_tls_t * tls = common_thread_tls();
@@ -95,7 +78,7 @@ void runtime_execute(uc_engine * uc)
             region_info_t region = {0};
             if (region_lookup(uc->get_pc(uc), &region)) continue;
             uc_win_cpu_state_get(uc, &cpu);
-            prepare_native_call(&tls->call, uc, &cpu);
+            call_prepare_native(&tls->call, uc, &cpu);
             break;
         }
         case RUNTIME_EXIT_SYSCALL:
@@ -138,7 +121,7 @@ void runtime_execute(uc_engine * uc)
     }
 }
 
-uc_err runtime_close(uc_engine * uc)
+void runtime_close(uc_engine * uc)
 {
     runtime_host_tls_t * tls = common_thread_tls();
     if (uc->init_done) runtime_cache_detach();
@@ -150,5 +133,4 @@ uc_err runtime_close(uc_engine * uc)
         uc->win_stack_allocation_base = 0;
     }
     uc->win = false;
-    return UC_ERR_OK;
 }

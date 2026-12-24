@@ -64,6 +64,7 @@ class TestWow64ThreadControl(unittest.TestCase):
         shared = base + 0x800
         old_r12, new_r12 = 0x1122334455667788, 0x7766554433221100
         new_dr0 = context + 0x14
+        old_mxcsr, new_mxcsr = 0x1f80, 0x3f80
 
         with closing(Uc(UC_ARCH_X86, UC_MODE_32)) as uc:
             def run_calls(pc, handle, calls):
@@ -93,11 +94,14 @@ class TestWow64ThreadControl(unittest.TestCase):
 
             uc.mem_map(base, 0x1000)
             uc.mem_map(context, 0x1000)
+            uc.mem_write(shared + 36, struct.pack("<I", old_mxcsr))
             uc.mem_write(base, enter_amd64(worker64))
             uc.mem_write(worker64, movabs("49 bc", old_r12) + movabs("48 bb", shared)
+                         + bytes.fromhex("0f ae 53 24")  # LDMXCSR [RBX + 36].
                          + bytes.fromhex("c7 03 01 00 00 00")  # Announce the worker's logical state.
                          + bytes.fromhex("83 7b 04 00 74 fa")  # Wait for the controller in Unicorn.
                          + bytes.fromhex("4c 89 63 08 31 c0")  # Store R12 after restoration.
+                         + bytes.fromhex("0f ae 5b 20")  # STMXCSR [RBX + 32].
                          + return_to_x86(worker_return))
             uc.mem_write(worker_return, bytes.fromhex("c2 04 00"))
             thread = kernel32.CreateThread(None, 0, base, None, 0, None)
@@ -108,24 +112,30 @@ class TestWow64ThreadControl(unittest.TestCase):
                 while not read_word(shared) and time.monotonic() < deadline:
                     time.sleep(0.001)
                 self.assertEqual(read_word(shared), 1)
-                # AMD64 CONTEXT_INTEGER | CONTEXT_DEBUG_REGISTERS.
-                uc.mem_write(context + 0x30, struct.pack("<I", 0x100012))
+                # AMD64 CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | CONTEXT_DEBUG_REGISTERS.
+                uc.mem_write(context + 0x30, struct.pack("<I", 0x10001a))
                 run_calls(base + 0x100, thread,
                           (("NtSuspendThread", shared + 24, shared + 16),
                            ("NtGetContextThread", context, shared + 20)))
                 self.assertEqual(read_word(context + 0xd8), old_r12)
                 self.assertEqual(read_word(context + 0x48), 0)
+                self.assertEqual(uc.mem_read(context + 0x34, 4), struct.pack("<I", old_mxcsr))
                 uc.mem_write(context + 0xd8, struct.pack("<Q", new_r12))
                 uc.mem_write(context + 0x48, struct.pack("<Q", new_dr0))
+                uc.mem_write(context + 0x34, struct.pack("<I", new_mxcsr))
+                uc.mem_write(context + 0x118, struct.pack("<I", new_mxcsr))
                 run_calls(base + 0x300, thread,
                           (("NtSetContextThread", context, shared + 16),
                            ("NtGetContextThread", context, shared + 20),
                            ("NtResumeThread", shared + 24, shared + 28)))
                 self.assertEqual(read_word(context + 0xd8), new_r12)
                 self.assertEqual(read_word(context + 0x48), new_dr0)
+                self.assertEqual(uc.mem_read(context + 0x34, 4), struct.pack("<I", new_mxcsr))
+                self.assertEqual(uc.mem_read(context + 0x118, 4), struct.pack("<I", new_mxcsr))
                 uc.mem_write(shared + 4, struct.pack("<I", 1))
                 self.assertEqual(kernel32.WaitForSingleObject(thread, 5000), 0)
                 self.assertEqual(read_word(shared + 8), new_r12)
+                self.assertEqual(uc.mem_read(shared + 32, 4), struct.pack("<I", new_mxcsr))
             finally:
                 kernel32.CloseHandle(thread)
 

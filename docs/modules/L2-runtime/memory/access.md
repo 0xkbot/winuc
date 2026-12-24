@@ -27,7 +27,7 @@ flowchart TD
     HOOK -->|处理并要求重试| RETRY["重新读取 CPU、地址与页面视图"]
     HOOK -->|请求停止| STOP["原 UC 停止，不投递"]
     HOOK -->|未处理| UCFAULT["runtime_memory_fault<br/>样本 PC + 实际故障片段地址<br/>退出内层并投递 Windows"]
-    SOURCE -->|保护不允许 / NOACCESS / 未提交 / 保留 / guard| ACTUAL["唯一 context_switch 安装 GUEST<br/>完成本次真实访问"]
+    SOURCE -->|保护不允许 / NOACCESS / 未提交 / 保留 / guard| ACTUAL["按 GUEST CS 选择实际访存入口<br/>唯一 context_switch 安装 GUEST"]
     ACTUAL -->|正常完成| RESULT["交付实际读值或已完成写入<br/>不再次访问、不进入 invalid-memory hook"]
     ACTUAL -->|异常| WINDOWS["Windows 原分派<br/>消费一次性 guard、增长栈、搜索与展开"]
     UCFAULT --> WINDOWS
@@ -64,11 +64,11 @@ void runtime_memory_fault(uc_engine * uc, const EXCEPTION_RECORD64 * record);
 uint64_t runtime_access_read(uc_engine * uc, uint64_t address, unsigned size);
 void runtime_access_write(uc_engine * uc, uint64_t address, unsigned size, uint64_t value);
 /* memory.h 声明，access.c 实现，仅固定汇编调用点使用。actual 为当前真实地址；result 由仍存活的本次 HOST 帧持有；HOST 现场直接定位配对环境的唯一槽。
- * GUEST 按本构建 ABI 做一次 memcpy，系统成功后沿同一切换交回；不捕获、修补或重投递原生异常。 */
+ * 本构建 ABI 的 GUEST 做一次 memcpy，系统成功后沿同一切换交回。 */
 __declspec(noreturn) void runtime_access_guest(uintptr_t actual, unsigned size, bool write, uint64_t value,
     uint64_t * result);
-/* HOST 保存续行及实际 ABI 参数；固定 GUEST 调用点在环境安装后建立真实调用帧。
- * 源 CPU 仍归同一 Uc，内部访问为实际 ABI 清除安装现场的 TF 和 DF，不修改 Uc 的原标志。 */
+/* HOST 读取 Uc 的 GUEST CS，把真实调用所需参数交给该模式的固定入口。
+ * 清除安装现场的 TF 和 DF，Uc 继续持有原指令的标志。 */
 static uint64_t access_guest_call(uc_engine * uc, uint64_t address, unsigned size,
     bool write, uint64_t value);
 ```
@@ -76,11 +76,13 @@ static uint64_t access_guest_call(uc_engine * uc, uint64_t address, unsigned siz
 
 ### 同属性跨页访问
 
-访存先消费本次 TLB 填充取得的连续区间；同一次访问跨页但处理语义一致时保留原地址和宽度。覆盖多个系统区间时，只有 rw、fetch、redirect 相同才继续合并本次范围；遇到不同语义才分段，分段不扩大实际触碰范围。MEM/READ_AFTER hook 保留原访问范围，内部片段沿 size_recur_mem 避免重复通知。代码成员和 watchpoint 仍按实际覆盖的页处理。
+访存先消费本次 TLB 填充取得的连续区间；同一次访问跨页但处理语义一致时保留原地址和宽度。覆盖多个系统区间时，只有 rw、fetch、redirect 相同才继续合并本次范围；遇到不同语义才分段，分段不扩大实际触碰范围。外层访问按原地址和宽度发出 MEM/READ_AFTER 通知，内部调用用本次调用的参数标记片段。片段触发故障或翻译块失效而退出时，该参数随调用结束，重新执行的指令按一次新访问通知。代码成员和 watchpoint 仍按实际覆盖的页处理。
 
 GUEST 实际访问正常完成后直接交付读写结果；后续访问及 hook 重试时重新取得当前区间，不复用跨回调的旧视图。取指完成实际读之后仍按当前 region 消费影子 X，必要时交原 UC hook；Windows 异常不转换为 UC 仿真故障。原子操作保持完整 CAS，不能拆成普通访存片段。
 
 ### GUEST 实际 ABI 调用点
+
+PE32 内的 AMD64 GUEST 使用原 AMD64 CS 和 GUEST 栈，经 `context_switch` 进入 `wow64/context/context_x64.asm` 中的读或写入口。完整 VA、HOST 帧持有的标量地址和本次字节数从 RCX、RDX、R8 进入实际 AMD64 调用，R11 给出展开所需的原指令位置。入口建立带 unwind 信息的帧，直接调用已有的 AMD64 内存读写实现。复制实际完成后，`wow64_context_return_host` 从原配对环境恢复本次保存的 AMD64 HOST 续行，随后回到原来的 PE32 HOST 调用帧。Windows 负责访问异常、handler 调用和展开。 [AMD64 原生往返](../context.md#已配对线程的-amd64-原生往返)
 
 ```c
 /* context.h 的内部汇编入口，context_x86/x64.asm 实现。仅 access_guest_call 安装后到达。
@@ -91,6 +93,9 @@ GUEST 实际访问正常完成后直接交付读写结果；后续访问及 hook
  * 此入口不切换环境、不选择目标，不建立通用调用包、队列或异常重投递协议。 */
 __declspec(noreturn) void __fastcall context_access_call(
     const uintptr_t * arguments, uintptr_t origin_pc);
+
+/* wow64/runtime.h：PE32 HOST 只取两处 AMD64 固定入口的映像地址。 */
+extern const uint8_t wow64_guest_read[], wow64_guest_write[];
 ```
 
 ### UC hook 与系统记录的衔接

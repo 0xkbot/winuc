@@ -32,7 +32,7 @@ handler 在 api 分发后的 GUEST 真实调用帧中执行，按[共同功能�
 
 Resume handler 以空 CPU 参数调用 `context_switch`，从同一槽恢复暂停前的 HOST CONTEXT（包括硬件调试寄存器）和 HOST 环境，再调用原 Resume。GUEST 的系统安装输入由 Suspend 调用帧持有，Resume 按此次实际安装的 TEB64 字段处理环境并消费原 HOST 槽。Windows 实际恢复线程后，目标继续 HOST 中的后端和 Unicorn 执行，由同一 Uc 推进 GUEST。Get/Set 对 Uc 的修改留在逻辑 CPU 中，由后续样本执行消费；Resume 不将暂停时安装的 GUEST 现场反向导入 Uc，也不把样本 PC 当作 HOST 的恢复 PC。
 
-Suspend/Resume 与普通 HOST/GUEST 交接共用同一[上下文切换](../context.md#线程上下文切换)。普通 HOST 切出按实际 ABI 保存，Suspend 后为恢复被中断指令保存易失寄存器、浮点、XSTATE 及调试组。PE32 目标的 HOST 和待安装的 GUEST 都为 x86 时，使用 PE32 的 `host_context`。任一端采用 AMD64 SDK 安装时，原真实现场保存在同一配对的 `views.host_cpu64` 指向的本机槽。原 HOST 以兼容 CS 执行时，Resume 使用原生 SDK 安装实际采集的兼容 CS 现场，恢复被 AMD64 GUEST 替换的真实控制流。同一次暂停与 Resume 消费同一份 HOST 现场。目标的同步、调用顺序及在途原生调用中的使用属于样本。尚无 Uc 的线程沿原 Windows Suspend/Resume 执行。
+Suspend/Resume 与普通 HOST/GUEST 交接共用同一[上下文切换](../context.md#线程上下文切换)。普通 HOST 切出按实际 ABI 保存，Suspend 后为恢复被中断指令保存易失寄存器、浮点、XSTATE 及调试组。PE32 目标的 HOST 和待安装的 GUEST 都为 x86 时，使用 PE32 的 `host_context`。任一端采用 AMD64 SDK 安装时，原真实现场保存在同一配对的 AMD64 环境所持的本机槽。原 HOST 以兼容 CS 执行时，Resume 使用原生 SDK 安装实际采集的兼容 CS 现场，恢复被 AMD64 GUEST 替换的真实控制流。同一次暂停与 Resume 消费同一份 HOST 现场。目标的同步、调用顺序及在途原生调用中的使用属于样本。尚无 Uc 的线程沿原 Windows Suspend/Resume 执行。
 
 handler 经 `runtime_thread_find` 借用目标 TLS 内嵌记录。context 由记录地址定位目标配对环境，并使用配对时保存的 TEB 地址和自有身份句柄完成实际 ABI 的现场交接。现场存储由目标 context 按实际 SDK 布局取得，由配对生命周期持有。身份锁保护身份链查询，现场采集、目标环境访问及系统安装均在锁外。见 [暂停目标的现场交接接口](../context.md#暂停目标的现场交接接口)。
 
@@ -114,7 +114,7 @@ Get/Set handler 先执行本次绑定的原 Windows 目标；原调用失败时�
 FXSAVE 与 x86 FLOATING_SAVE_AREA 的实际语义转换统一归 [context](../context.md#x87-系统格式转换接口) 的 context_fx_to_fnsave / context_fnsave_to_fx，handler 不复制同一算法。这些私有函数只供本次真实 Get/Set handler 调用；请求组选择、NTSTATUS 返回及 Win32 错误转换均遵守本页定义。
 
 ```c
-/* 仅样本外部CONTEXT载荷的实际访问位于局部SEH内，实际AV/分页失败转为NTSTATUS。
+/* x86 CONTEXT 的实际访问位于局部 SEH 内，实际 AV/分页失败转为 NTSTATUS。
  * ContextFlags以volatile读取一次，保留该字段访问的异步故障边界；其余请求组由RtlCopyContext复制。
  * 内部Uc访问和系统调用均在外；不要求memcpy独立被调帧或禁止内建展开。 */
 static NTSTATUS guest_context_flags(const CONTEXT * context, DWORD * flags);
@@ -122,10 +122,32 @@ static NTSTATUS guest_context_copy(CONTEXT * guest, CONTEXT * local,
     DWORD flags, bool output);
 ```
 
+两条 AMD64 路径使用 `handler/thread_context_amd64.h` 处理样本 CONTEXT 的请求组。浮点组复制成功后显式搬运顶层 `MxCsr`，让导出和合入使用同一实际值。Get 只用 Uc 覆盖六项虚拟调试寄存器，保留原调用交付的分支记录等系统字段。Set 保留目标 Uc 的 FS 和 GS 基址。自定义操作成功时交付原调用结果。外部 CONTEXT 的读取和写入仍在本次 handler 的 SEH 边界内。
+
+```c
+typedef NTSTATUS (NTAPI *thread_copy_context_t)(PCONTEXT, ULONG, PCONTEXT);
+static inline NTSTATUS thread_context_flags_amd64(
+    const CONTEXT *context, DWORD *flags);
+/* debug 仅在 Get 请求调试组时指向六个寄存器，否则传 NULL。 */
+static inline NTSTATUS thread_context_copy_amd64(
+    thread_copy_context_t copy_context, CONTEXT *destination, CONTEXT *source,
+    DWORD flags, const uint64_t *debug);
+```
+
 ### 函数指针声明（thread.c）
 
 ```c
 typedef NTSTATUS(NTAPI *nt_context_t)(HANDLE, CONTEXT *);
+```
+
+```c
+/* thread_api.h，线程 handler 与签名生成器共同使用的真实系统原型。 */
+NTSYSAPI NTSTATUS NTAPI NtSuspendThread(HANDLE thread, PULONG previous_count);
+NTSYSAPI NTSTATUS NTAPI NtResumeThread(HANDLE thread, PULONG previous_count);
+NTSYSAPI NTSTATUS NTAPI NtGetContextThread(HANDLE thread, PCONTEXT context);
+NTSYSAPI NTSTATUS NTAPI NtSetContextThread(HANDLE thread, PCONTEXT context);
+NTSYSAPI PVOID NTAPI RtlAddVectoredExceptionHandler(ULONG first,
+    PVECTORED_EXCEPTION_HANDLER handler);
 ```
 
 ### PE32 的 AMD64 NT 入口
@@ -143,9 +165,6 @@ static NTSTATUS NTAPI hook_ntdll_nt_suspend_thread(HANDLE thread, PULONG previou
 static NTSTATUS NTAPI hook_ntdll_nt_resume_thread(HANDLE thread, PULONG previous_count);
 static NTSTATUS NTAPI hook_ntdll_nt_get_context_thread(HANDLE thread, PCONTEXT context);
 static NTSTATUS NTAPI hook_ntdll_nt_set_context_thread(HANDLE thread, PCONTEXT context);
-static NTSTATUS guest_context_flags(const CONTEXT *guest, DWORD *flags);
-static NTSTATUS guest_context_copy(CONTEXT *destination, CONTEXT *source, DWORD flags,
-    const uint64_t *debug);
 static NTSTATUS thread_context(void *uc, CONTEXT *guest, bool output);
 
 HANDLER_INSTRUCTION_ENTRY(wow64_nt_suspend_thread_instruction,

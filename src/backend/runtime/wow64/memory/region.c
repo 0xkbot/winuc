@@ -2,10 +2,10 @@
 
 #if defined(WINUC_WOW64_NATIVE)
 #include "backend/runtime/wow64/native.h"
-void wow64_x86_low_add(gaddr_t, uint64_t, bool);
-void wow64_x86_low_allocate(gaddr_t, uint64_t, DWORD, bool);
-void wow64_x86_low_protect(gaddr_t, uint64_t, bool);
-void wow64_x86_low_track(gaddr_t, uint64_t, bool);
+void wow64_x86_low_add(gaddr_t, uint64_t, region_execute_t);
+void wow64_x86_low_allocate(gaddr_t, uint64_t, DWORD, region_execute_t);
+void wow64_x86_low_protect(gaddr_t, uint64_t, region_execute_t);
+void wow64_x86_low_track(gaddr_t, uint64_t, region_execute_t, bool);
 void wow64_x86_low_remove(gaddr_t, uint64_t);
 region_info_t * wow64_x86_low_snapshot(bool, uint64_t, uint64_t *);
 
@@ -33,83 +33,54 @@ region_info_t * wow64_x86_low_snapshot(bool, uint64_t, uint64_t *);
 #endif
 #include "region.h"
 
-typedef struct high_region_table {
-    uint64_t count;
-    struct high_region_table * retired_next;
-    region_info_t blocks[];
-} high_region_table_t;
-
-/* 仅高地址表的发布状态。低表由 region.c 持有和回收。 */
-static _Atomic(high_region_table_t *) region_current_table = NULL;
-static _Atomic(uint64_t) region_readers = 0;
-static SRWLOCK region_lock = SRWLOCK_INIT;
-static high_region_table_t * retired = NULL;
-
-typedef region_info_t region_block_t;
-typedef high_region_table_t region_table_t;
 #include "backend/runtime/memory/region_table.h"
 
 void wow64_region_init(void)
 {
-    atomic_store(&region_current_table, table_alloc(0));
+    table_initial_publish(table_alloc(0));
 }
 
-void wow64_region_add(gaddr_t p, uint64_t n, bool x)
+void wow64_region_add(gaddr_t p, uint64_t n, region_execute_t x)
 {
     uint64_t low = region_low_size(p, n);
     if (low) region_add(p, low, x);
     if (low < n) region_update(p + low, n - low, REGION_EDIT_ADD, x, false);
 }
 
-void wow64_region_allocate(gaddr_t p, uint64_t n, DWORD type, bool x)
+void wow64_region_allocate(gaddr_t p, uint64_t n, DWORD type, region_execute_t x)
 {
-    if (type & MEM_RESERVE) {
-        wow64_region_add(p, n, x);
-    } else if (x) {
-        uint64_t low = region_low_size(p, n);
-        if (low) region_allocate(p, low, type, true);
-        if (low < n) region_update(p + low, n - low, REGION_EDIT_COMMIT_X, true, false);
-    } else {
-        wow64_region_protect(p, n, false);
-    }
+    uint64_t low = region_low_size(p, n);
+    if (low) region_allocate(p, low, type, x);
+    if (low < n) table_allocate_range(p + low, n - low, type, x);
 }
 
-void wow64_region_protect(gaddr_t p, uint64_t n, bool x)
+void wow64_region_protect(gaddr_t p, uint64_t n, region_execute_t x)
 {
     uint64_t low = region_low_size(p, n);
     if (low) region_protect(p, low, x);
     if (low < n) region_update(p + low, n - low, REGION_EDIT_PROTECT, x, false);
 }
 
-void wow64_region_track(gaddr_t p, uint64_t n, bool host_x)
+void wow64_region_track(gaddr_t p, uint64_t n, region_execute_t x, bool host_x)
 {
     uint64_t low = region_low_size(p, n);
-    if (low) region_track(p, low, host_x);
-    if (low < n) region_update(p + low, n - low, REGION_EDIT_TRACK, true, host_x);
+    if (low) region_track(p, low, x, host_x);
+    if (low < n) region_update(p + low, n - low, REGION_EDIT_TRACK, x, host_x);
 }
 
 void wow64_region_remove(gaddr_t p, uint64_t n)
 {
     uint64_t low = region_low_size(p, n);
     if (low) region_remove(p, low);
-    if (low < n) region_update(p + low, n - low, REGION_EDIT_REMOVE, false, false);
+    if (low < n) region_update(p + low, n - low, REGION_EDIT_REMOVE, REGION_EXECUTE_NONE, false);
 }
 
 #if defined(WINUC_WOW64_NATIVE)
-/* AMD64 VEH and handlers borrow the PE32 owner's published table with
- * the owner's reader count and 32-bit root. */
-extern _Atomic(uint32_t) region_low_current_table;
-extern _Atomic(uint64_t) region_low_readers;
-extern const uint32_t region_low_blocks_offset;
-
 static bool wow64_low_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop)
 {
-    atomic_fetch_add(&region_low_readers, 1);
-    const BYTE * table = (const void *)(uintptr_t)atomic_load(&region_low_current_table);
-    const region_info_t * blocks = (const void *)(table + region_low_blocks_offset);
-    uint64_t count = *(const uint64_t *)table;
-    bool found = region_blocks_lookup_span(blocks, count, address, limit, out, stop);
-    atomic_fetch_sub(&region_low_readers, 1);
+    const region_index_t * index = region_low_borrow();
+    bool found = region_index_lookup_span(index, address, limit, out, stop);
+    region_low_release();
     return found;
 }
 #else
@@ -118,16 +89,8 @@ static bool wow64_low_lookup_span(gaddr_t address, gaddr_t limit, region_info_t 
 
 bool wow64_region_lookup(gaddr_t p, region_info_t * out)
 {
-    if (p < REGION_LOW_LIMIT) {
-        gaddr_t stop = 0;
-        return wow64_low_lookup_span(p, REGION_LOW_LIMIT, out, &stop);
-    }
-    const high_region_table_t * table = region_table_borrow();
-    uint64_t index = region_lower_bound(table, p);
-    bool found = index < table->count && p >= table->blocks[index].base;
-    if (found) *out = table->blocks[index];
-    region_table_release();
-    return found;
+    gaddr_t stop = 0;
+    return wow64_region_lookup_span(p, p + 1, out, &stop);
 }
 
 bool wow64_region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop)
@@ -138,7 +101,7 @@ bool wow64_region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * ou
 }
 
 uint64_t wow64_region_access_segment(gaddr_t address, uint64_t size,
-    bool * managed, bool * current_x)
+    bool * managed, region_execute_t * current_x)
 {
 #if !defined(WINUC_WOW64_NATIVE)
     if (address < REGION_LOW_LIMIT)
@@ -151,7 +114,7 @@ region_info_t * wow64_region_snapshot(bool include_high, uint64_t * count)
 {
     if (!include_high) return region_table_snapshot(false, 0, count);
 
-    const high_region_table_t * high = region_table_borrow();
+    const region_index_t * high = region_table_borrow();
     region_info_t * copy = region_table_snapshot(false, high->count, count);
     for (uint64_t i = 0; i < high->count; ++i)
         copy[*count + i] = high->blocks[i];

@@ -8,7 +8,7 @@
 
 普通函数的 handler 与签名由各实现文件按 DLL 模块以 `API_EXPORT_MODULE` / `API_EXPORT` 宏静态登记；直接系统调用以 `API_SYSCALL_MODULE` / `API_SYSCALL` 放入另一类注册节，复用同一结构布局及同 ABI 的生成签名。WMI / DXGI 的 COM 方法仍在 `api_init` 中主动取得。实际 ntdll 登记时，api 复用导出枚举按函数名匹配 syscall 定义，从真实入口解析编号并建立服务号索引，见[系统调用索引与登记](../api.md#系统调用索引与登记)。
 
-两类静态表的 name/hook/signature 及顺序在构建期固定，DLL 登记和移除只回填或清除本模式的 `function` 引用。普通项的 `target` 为真实地址，syscall 项的 `target` 为服务号；两类登记表达所属入口的监控与干预关联，syscall 登记绑定 handler 自身的实际指令 ABI 入口，在该入口的标准 GUEST 帧中调用同一同原型主体。原函数调用继续从普通静态定义的 `function->target` 取得真实地址。执行时普通调用按地址匹配，直接门指令按实际 ABI 和完整服务号查询。
+两类静态表的 name/hook/signature 及顺序在构建期固定。DLL 装卸更新普通定义的 `function`，原函数调用从这里取得实际地址。syscall 登记以服务号关联 handler 的实际指令 ABI 入口及签名，`function` 保持初始 NULL。指令入口在实际 GUEST 帧中调用同一 handler 主体。执行时普通调用按地址匹配，直接门指令按实际 ABI 和完整服务号查询。
 
 ## 内置登记
 
@@ -81,7 +81,7 @@ UI 与 crypto 行按实际装载模块导出登记；Timeout 原型与行为边�
 
 PE32 的 AMD64 NT 干预使用上表已登记的 `Nt*` handler 清单与本进程 x64 ntdll 实际导出的交集。内存、线程、进程、系统信息、注册表、时间、设备和卷的原函数均按 AMD64 SDK 原型调用，沿用各主题的策略和成功消费边界。其它具名 `Nt*`、`Zw*` 导出继续进入普通地址观察。AMD64 `SYSCALL` 使用同一 ABI 的显式服务号登记，普通导出的自动签名关联只用于地址观察。
 
-AMD64 处理单元使用相同的登记宏，以 AMD64 布局生成 `api_export_module_t` 和 `api_export_define_t`。普通和 syscall 注册区各自独立，由 `wow64_native_api_initialize` 匹配实际 x64 ntdll 导出，建立两份索引并回填各自的 `function`。同一个 NT 的普通入口与指令入口进入同一 AMD64 handler 主体，原地址从普通定义取得。PE32 所有者访问和调用准备分别见 [handler 主线角色](handler.md#主线角色)和[调用准备](../api.md#调用准备与日志)。
+AMD64 处理单元使用相同的登记宏，以 AMD64 布局生成 `api_export_module_t` 和 `api_export_define_t`。`wow64_native_api_initialize` 从实际 x64 ntdll 导出建立普通和 syscall 索引，并回填普通定义的 `function`。同一个 NT 的普通入口与指令入口进入同一 AMD64 handler 主体，原地址从普通定义取得。PE32 所有者访问和调用准备分别见 [handler 主线角色](handler.md#主线角色)和[调用准备](../api.md#调用准备与日志)。
 
 ## 静态登记宏
 

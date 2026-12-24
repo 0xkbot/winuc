@@ -31,11 +31,13 @@ class Uc:
 | `mode` | 创建模式与 Windows Python、后端及样本匹配，x86 用 `UC_MODE_32`，x64 用 `UC_MODE_64` |
 | `cpu` | 可选的 Unicorn CPU 型号；省略时使用默认型号，也可在首次 CPU 操作前用 `ctl_set_cpu_model` 设置 |
 | `path` | 字符串或 PathLike，可指向 EXE、DLL 或非 PE 原始二进制；相对路径由 Windows 按构造时的当前目录解析为完整路径，PE 的模块路径查询返回该原文件完整路径。省略时只准备实例和栈，由脚本分配并写入代码 |
-| `base` | `0` 由 Windows 选址；非零为 PE/raw 首选地址请求，实际地址读取 `uc.win_info.image_base`。PE 首选副本装载失败可按原文件装载；raw 首选地址不能取得时交 Windows 选址，实际分配失败才报错 |
+| `base` | `0` 由 Windows 选址，非零为 PE/raw 首选地址请求。实际地址读取 `uc.win_info.image_base`。PE 首选副本装载失败可按原文件装载。raw 首选地址不能取得时交 Windows 选址，PE32 raw 使用本构建可执行的低地址范围 |
 
 PE32 的 `Uc` 从 x86 开始。默认 GDT 提供真实的 x86 和 AMD64 用户代码段，同一 Uc 可在两种模式下仿真。通过 GDTR 指定外部表时，调用方须在使用期间保留其内存。写入 CS 或仿真远转移按目标描述符改变译码，停止、继续和快照恢复均保留当前模式。AMD64 指令与数据可使用 4 GiB 以上的受管内存。已配对的 PE32 线程在普通原生调用期间可从 x86 或 AMD64 的受管 NX 交回同一 Uc，普通 AMD64 NT 调用在实际返回时写入线程日志。仿真故障按故障模式投递 Windows，PE32 的未处理通知沿 x86 回调。见[逻辑执行模式](modules/L2-runtime/execute.md#同一-uc-的逻辑执行模式)、[异常处理范围](modules/L2-runtime/exception.md#异常处理范围)和[仿真示例](../tests/test_uc_state.py)。
 
 构造只装载文件、准备环境，不调用目标映像的入口、初始 TLS callback 或 DllMain；普通依赖 DLL 的装载初始化由 Windows 处理，见[装载职责](modules/L3-loader/image.md#执行职责边界)。文件以 MZ 开头时交 PE 装载路径，其余按原始字节装载；PE 装载失败不会退回 raw。初始化输出见下节 win_info。
+
+在同一进程关闭 Uc 后重新构造同一 PE，复用已装载的映像、实际基址和现行页面权限。新 Uc 取得自己的启动栈及本次 EXE 主模块身份恢复责任。
 
 ## win_info
 
@@ -73,7 +75,7 @@ def run(self, entry=None, args=None, *, init=True, until=None, timeout=None) -> 
 | `until` | 目标执行到该 VA、尚未执行该位置指令时停止；`None` 或 `0` 不限地址 |
 | `timeout` | 目标执行的真实时间上限，单位为微秒；`None` 或 `0` 不限时。前置初始化及 DLL 启动入口改写后的自动续行不受这份地址、时间限制 |
 
-`args` 按当前 GUEST 逻辑模式所对应的本接口调用布局，以机器字传值：x86 采用 cdecl/stdcall 栈布局，64 位按值整数须拆为两个栈字；x64 使用 Windows x64 的参数寄存器和栈布局。字符串、缓冲区和结构体由脚本持有并传地址，直到本次目标调用结束。浮点、向量或特殊调用约定用 `emu_start` 手动准备寄存器及栈。
+每次 `run` 按后端构建的 ABI 建立新启动调用，并为该启动调用选择本构建的代码段。PE32 使用 x86 cdecl/stdcall 栈布局，64 位按值整数须拆为两个栈字，目标地址须能由 x86 调用寻址。PE32+ 使用 Windows x64 的参数寄存器和栈布局。字符串、缓冲区和结构体由脚本持有并传地址，直到目标调用结束。当前逻辑模式下的继续执行、浮点、向量或特殊调用约定用 `emu_start` 操作当前现场。
 
 没有默认入口且未指定非零 `entry` 时，`run` 只执行所请求的前置初始化；没有前置动作时直接完成。
 
@@ -161,7 +163,7 @@ uc.emu_start(uc.reg_read(UC_X86_REG_RIP), until_va)
 
 上表中未列返回值的修改操作成功时返回 `None`。Windows 接管下，`mem_map_ptr` 与 `mmio_map` 的 address=0 表示直接由 Windows 选址；非零只请求首选地址，不能取得该首选范围时改由 Windows 选址，不因地址不同而报错。两者成功返回实际 VA，分配实际失败抛出 `UcError(UC_ERR_MAP)`；调用方以返回值进行后续访问、登记和 `mem_unmap`。该调整不改变 `mem_map` 的指定地址契约，非 Windows 的原始 Uc 继续使用原 Unicorn 行为。
 
-这两个入口按同名 Python 方法接管，Windows 与 Wine 使用相同的 Windows 分配语义；不是修改 `uc_mem_map_ptr` / `uc_mmio_map` 的公开 C 原型。`ptr` 和 MMIO 回调及其用户数据参数保留调用形状，在该后端分配路径中不使用：不借用或复制 ptr 指向的缓冲，不建立外部缓冲别名，也不登记或调用 MMIO 回调。返回范围由本 Uc 持有，按脚本 reservation 的既有规则解除映射及关闭回收；内存访问直接作用于返回的真实 Windows 地址。
+这两个同名 Python 方法共用 `UC_CTL_WIN_ALLOC`，Windows 与 Wine 使用相同的 Windows 分配语义。`mem_map_ptr` 沿用 `perms`，`mmio_map` 分配读写内存。`ptr`、MMIO 回调和用户数据仅保留方法调用形状。返回范围由本 Uc 持有，按脚本 reservation 的既有规则解除映射及关闭回收。公开 C 映射入口保留原有签名。
 
 第一次迭代 `uc.mem_regions()` 时，绑定调用 C 接口取得[本次枚举快照](modules/L2-runtime/memory/uc_memory.md#公开内存枚举)。CPU 尚未初始化时按创建模式选择范围，枚举本身不初始化 CPU。CPU 已初始化时，每个新迭代器在首次取值时按当前 GUEST 逻辑模式选择范围。
 
@@ -217,7 +219,7 @@ Windows 接管实例不支持在 Unicorn 用户 hook 回调中直接或间接再
 
 `uc.hook_add(htype, callback, user_data=None, begin=1, end=0, aux1=0, aux2=0)` 返回 hook 句柄，使用 `uc.hook_del(handle)` 删除。`htype` 使用 `UC_HOOK_*` 常量；默认范围覆盖全部地址，指定范围时包含 `begin` 和 `end`。`aux1` / `aux2` 用于特定 hook 类型的附加选择，例如指令标识。
 
-CODE 回调在指令执行前接收 `(uc, address, size, user_data)`；普通 MEM 回调接收 `(uc, access, address, size, value, user_data)`，无效内存及指令类 hook 的返回语义遵循原 Unicorn 接口。下面以 x64 为例，约定脚本已准备调用现场，`begin_va` 为执行起点，`stop_va` 为途中暂停位置，`until_va` 为最终停止 VA：
+CODE 回调在指令执行前接收 `(uc, address, size, user_data)`。接管实例遇到非法或未知编码时，`size` 是译码已消费的字节数。译码因指令超长而结束时，`size` 为 `0`。普通 MEM 回调接收 `(uc, access, address, size, value, user_data)`，无效内存及指令类 hook 的返回语义遵循原 Unicorn 接口。下面以 x64 为例，约定脚本已准备调用现场，`begin_va` 为执行起点，`stop_va` 为途中暂停位置，`until_va` 为最终停止 VA。
 
 ```python
 from unicorn import UC_HOOK_CODE

@@ -436,4 +436,31 @@ static uint64_t trace_format_prefix(char * bytes, uint32_t tid, uint64_t counter
     return size + 2;
 }
 
+typedef bool (*trace_write_chunk_t)(HANDLE file, const char *bytes, DWORD size, DWORD *written);
+
+static void trace_write_line(HANDLE file, bool with_prefix, uint32_t tid, uint64_t counter,
+    const char *format, va_list args, trace_write_chunk_t write_chunk)
+{
+    uint64_t prefix_size = with_prefix ? trace_format_prefix(NULL, tid, counter) : 0;
+    va_list copy;
+    va_copy(copy, args);
+    uint64_t body_size = trace_format_body(NULL, format, copy);
+    va_end(copy);
+
+    char *text = (char *)_alloca((size_t)(prefix_size + body_size + 1));
+    if (with_prefix) trace_format_prefix(text, tid, counter);
+    va_copy(copy, args);
+    trace_format_body(text + prefix_size, format, copy);
+    va_end(copy);
+    uint64_t size = prefix_size + body_size;
+    text[size++] = '\n';
+
+    for (uint64_t offset = 0; offset < size;) {
+        DWORD requested = size - offset > MAXDWORD ? MAXDWORD : (DWORD)(size - offset);
+        DWORD written = 0;
+        if (!write_chunk(file, text + offset, requested, &written) || written == 0) break;
+        offset += written;
+    }
+}
+
 #endif

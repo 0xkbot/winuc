@@ -9,7 +9,7 @@ flowchart TD
     PY[Python 原 Uc 构造] --> INIT["init：UC_CTL_WIN_INIT → loader_init"]
     INIT --> ONCE[唯一 InitOnce：common → runtime 基础（region、context、exception、时间、画像）→ api 索引与 COM 方法]
     ONCE --> RESOURCE[runtime_init：取得当前实例和线程资源]
-    RESOURCE --> IMAGE[image：路径解析与 MZ 分流、PE / raw 装载、重定位、导入、TLS 载体与主模块身份]
+    RESOURCE --> IMAGE[image：路径解析、复用已装载 PE 或按 MZ 分流装载、主模块身份]
     IMAGE --> INFO[成功交付实际基址、入口和初始 TLS 信息<br/>发布 runtime_image_module / runtime_image_path<br/>EXE 改写 PEB 身份并登记恢复；主 EXE 发布 TLS 寻址]
     INFO --> RUN["init：loader_run / UC_CTL_WIN_RUN"]
     RUN --> FRAME[同一个真实 GUEST 启动帧：初始 TLS → DllMain → 改写后的自动入口 → 请求目标]

@@ -3,11 +3,12 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $dir = Join-Path $root 'src\third_party\unicorn'
 $tag = '2.1.4'
-# 应用顺序：win-integration 包含执行与真实访存协作，依赖前两份补丁的内部改动。
+# 先应用 Windows 集成，再独立应用 CODE hook 长度和 VEX 策略。
 $patches = @(
     'unicorn-eager-jit.patch',
+    'unicorn-win-integration.patch',
     'unicorn-code-hook-size.patch',
-    'unicorn-win-integration.patch'
+    'unicorn-win-vex.patch'
 )
 git clone --quiet --depth 1 --branch $tag https://github.com/unicorn-engine/unicorn.git $dir
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1,6 +1,6 @@
 # WMI 查询与对象
 
-本页定义 `src/backend/runtime/handler/wbem/` 内的 WMI 服务、查询计划、枚举、结果对象与 MOF 文本；它们属于 runtime 内的 WMI handler 模块，按完整主题集中维护。方法登记入口和槽数量归 `wbem.h`，模块内部类型及协作接口归 `wbem_int.h`，文件私有声明归各自 `.c`。
+本页定义 `src/backend/runtime/handler/wbem/` 内的 WMI 服务、查询计划、枚举、结果对象与 MOF 文本；它们属于 runtime 内的 WMI handler 模块，按完整主题集中维护。方法登记入口归 `wbem.h`，方法槽和总数归 `wbem.c`，模块内部类型及协作接口归 `wbem_int.h`，文件私有声明归各自 `.c`。
 
 > 所属：[handler 共同边界](../handler.md)。
 
@@ -42,7 +42,7 @@ static bool wql_language(BSTR language);
 
 ### WMI 方法索引与绑定
 
-以下 wbem.h 枚举索引绑定槽和真实 vtable 成员；target 的发布与清除由 api 管理。三个本地 COM 接口的枚举顺序与服务方法相同，均按 SDK vtable 成员顺序排列。
+wbem.c 的枚举索引绑定槽和真实 vtable 成员。三个本地 COM 接口的登记索引按 SDK vtable 成员顺序排列。target 的发布与清除由 api 管理。
 
 ```c
 enum {
@@ -241,7 +241,7 @@ GetCallStatus 自身返回 WBEM_S_NO_ERROR，并将最终 HRESULT 写到状态�
 
 API 的输出接口依据 [GetObject](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemservices-getobject) 与 [IWbemCallResult](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nn-wbemcli-iwbemcallresult)；本地结果始终完成是本项目的固定画像契约。
 
-GetObjectAsync 直接回调 sink。成功时先调用一次 Indicate，再调用 SetStatus；表内实例缺失或路径非法时，不调用 Indicate，而是直接以 NOT_FOUND 或 INVALID_OBJECT_PATH 报告终态。SetStatus 成功时发起方法返回 WBEM_S_NO_ERROR；回调自身失败沿既有直接回调规则处理。接口定义见 [GetObjectAsync](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemservices-getobjectasync)，具体当前调用内完成的时序归本模块。
+GetObjectAsync 与枚举和查询共用 WMI 的 sink 交付及引用归还。成功时先调用一次 Indicate，再以 WBEM_S_NO_ERROR 调用 SetStatus；表内实例缺失或路径非法时，不调用 Indicate，而是直接以 NOT_FOUND 或 INVALID_OBJECT_PATH 报告终态。SetStatus 成功时发起方法返回 WBEM_S_NO_ERROR；回调自身失败沿既有直接回调规则处理。接口定义见 [GetObjectAsync](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemservices-getobjectasync)，具体当前调用内完成的时序归本模块。
 
 ## 状态、所有权与期限
 

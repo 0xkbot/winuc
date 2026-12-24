@@ -10,10 +10,6 @@
 
 typedef uint64_t gaddr_t;
 
-typedef enum _MEMORY_INFORMATION_CLASS {
-    MemoryBasicInformation = 0,
-} MEMORY_INFORMATION_CLASS;
-
 typedef struct _INITIAL_TEB {
     struct {
         PVOID OldStackBase;
@@ -54,11 +50,6 @@ extern __declspec(thread) void * common_host_tls_slot;
  * 块首为 uint64_t 线程日志句柄，trace 按该类型读取；完整布局归 runtime。
  * 无锁、不分配、不阻塞、不切换上下文；借用到配对环境回收。 */
 void * common_thread_tls(void);
-
-/* 启动或模块登记帧，无项目锁、非 VEH；base/name/out 仅借用本次调用。
- * true 才写直接导出地址；未找到、零 RVA、forwarder 返回 false，不消费 out。
- * 不分配、不调用 loader；普通读取异常沿 Windows 原调用帧。 */
-bool pe_export_lookup(gaddr_t base, const char * name, gaddr_t * out);
 
 /* trace_init 保存初始化 cwd 下 trace 目录的绝对路径，进程期持有。
  * runtime 的线程登记帧借用目录建立 <pid>-<tid>.log。 */

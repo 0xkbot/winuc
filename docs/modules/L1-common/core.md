@@ -12,12 +12,9 @@ core 是 L1 common 的系统底座，向 loader 与 runtime 提供后端私有�
 
 ### 系统补充声明
 
-这些是当前支持平台实际使用的系统 ABI 补充声明。用户态 Windows SDK 未提供完整声明的入口和类型由 `common.h` 补齐；SDK 已提供的类型直接复用，不把必要系统布局另建为后端状态协议。`MemoryBasicInformation` 是样本 Nt 页查询的实际信息类，普通后端页查询直接使用 VirtualQuery；`INITIAL_TEB` 与 `RtlCreateUserStack` / `RtlFreeUserStack` 由 runtime 的栈取得与释放帧使用，CONTEXT 布局与栈资源的使用约束分别见 [context](../L2-runtime/context.md#系统布局与复制) 和 [执行栈](../L2-runtime/thread.md#线程自有-host-栈)。补充声明按实际外部 ABI 编译，不引入 WDK 依赖。
+`INITIAL_TEB` 与 `RtlCreateUserStack` / `RtlFreeUserStack` 是用户态 Windows SDK 的补充声明，供 runtime 的栈取得与释放帧按实际外部 ABI 使用。系统现场和栈资源约束分别见 [context](../L2-runtime/context.md#系统布局与复制) 和 [执行栈](../L2-runtime/thread.md#线程自有-host-栈)。
 
 ```c
-typedef enum _MEMORY_INFORMATION_CLASS {
-    MemoryBasicInformation = 0,
-} MEMORY_INFORMATION_CLASS;
 typedef struct _INITIAL_TEB {
     struct {
         PVOID OldStackBase;
@@ -59,7 +56,7 @@ void common_platform_init(void);
 
 ```c
 /* common_platform_init 唯一写入；guest 执行前发布，进程期只读。
- * exception/syscall/thread/crypto 借用，不重复探测或保存第二份平台状态。 */
+ * x86 syscall 入口解析与系统加密平台适配只读借用。 */
 extern bool g_platform_wine;
 ```
 
@@ -112,7 +109,7 @@ CONTEXT 布局状态、初始化与存储接口由 context 唯一持有，common
 
 ### Windows/Wine 平台事实
 
-core.c 唯一持有 bool g_platform_wine。loader 的唯一 InitOnce 回调在 common_platform_init 中，以承载 ABI 的 ntdll 是否导出 wine_get_version 取得平台事实；WoW64 只使用 x86 ntdll。此后直到进程退出只读，exception、syscall 和 thread 消费它选择既定平台路径，crypto 消费它选择原 033 或真实 032；各消费者不保存副本，不重复探测，不增加初始化步骤。common.h 公开只读借用约束，Windows 在进程结束时回收全局存储。
+`core.c` 唯一持有 `g_platform_wine`。loader 的 `InitOnce` 回调在 `common_platform_init` 中查询承载 ABI 的 ntdll 是否导出 `wine_get_version`，WoW64 使用 x86 ntdll。此后 x86 syscall 入口解析借用该值选择编号解析路径，系统加密平台适配借用该值选择真实入口。该状态有效至进程结束。
 
 普通接口、对象指针和 Windows 参数均使用本构建 ABI，32 位与64位后端分别访问自身进程的对象。
 
@@ -127,8 +124,8 @@ HOST/GUEST 的 VirtualQuery / VirtualProtect 直接作用于本进程，不取�
 ## 实现状态
 
 ```c
-/* core.c 私有堆句柄；调用外部 API 时按 HANDLE 原型解释。 */
-static uint64_t g_private_heap;
+/* core.c 持有的承载 ABI 私有堆句柄。 */
+static HANDLE g_private_heap;
 ```
 
 ## 函数控制流交接图
@@ -203,4 +200,4 @@ handler 内的查询、转换、日志和资源收尾属于对应 API 的处理�
 
 ### 初始化失败
 
-诊断通道建立前，common 私有资源实际初始化失败直接以 STATUS_UNSUCCESSFUL（0xC0000001）终止；通道可用时的分流见 [trace 致命终止](trace.md#致命终止)。样本系统调用错误和普通读取异常沿 Windows 原流程。
+私有堆创建或诊断文件打开所需的初始化操作实际失败时，诊断通道尚未建立，当前 HOST 帧直接以 `STATUS_UNSUCCESSFUL`（0xC0000001）终止。诊断文件打开后才从私有堆分配持久目录。通道可用后的行为见 [trace 致命终止](trace.md#致命终止)。样本系统调用错误和普通读取异常沿 Windows 原流程。

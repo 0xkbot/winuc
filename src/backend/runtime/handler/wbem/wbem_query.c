@@ -424,7 +424,7 @@ static const wbem_class_t *parse_head(const wchar_t *text, const wchar_t **after
 }
 
 /* 发布前完整解析查询投影及 WHERE；完成后的条件树和投影只读共享。 */
-static bool parse(wbem_query_t *q, const wchar_t *text, uint64_t length, const wchar_t *after_class)
+static void parse(wbem_query_t *q, const wchar_t *text, uint64_t length, const wchar_t *after_class)
 {
     query_parser_t p = {.cursor = text, .query = q};
     next(&p);
@@ -458,7 +458,6 @@ static bool parse(wbem_query_t *q, const wchar_t *text, uint64_t length, const w
     }
     if (p.failed || p.token != TOKEN_END || p.cursor != text + length)
         common_failure_fatal("operation=WQL parse offset=%llu token=%u", (unsigned long long)(p.begin - text), (unsigned)p.token);
-    return true;
 }
 /* 创建引用归 caller；类定义静态借用，构建期文本不进入计划。 */
 static wbem_query_t *query_create(const wbem_class_t *klass)
@@ -487,8 +486,7 @@ wbem_query_t *wbem_query_create_wql(BSTR text)
     wbem_query_t *q = NULL;
     if (klass != NULL) {
         q = query_create(klass);
-        if (!parse(q, source, length, after_class))
-            common_failure_fatal("operation=WQL image SELECT status=0x%08x", (unsigned)WBEM_E_NOT_SUPPORTED);
+        parse(q, source, length, after_class);
         capture_processor_id(q);
     }
 

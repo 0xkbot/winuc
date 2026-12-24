@@ -2,21 +2,10 @@
 #include "backend/runtime/api/api.h"
 #include "backend/runtime/wow64/api/api.h"
 #include "backend/runtime/wow64/memory/region.h"
+#include "backend/runtime/handler/memory_api.h"
 #include "backend/runtime/handler/memory_query_view.h"
 #include "sigdb_exports.h"
 #include <string.h>
-
-NTSYSAPI NTSTATUS NTAPI NtAllocateVirtualMemory(HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect);
-NTSYSAPI NTSTATUS NTAPI NtAllocateVirtualMemoryEx(HANDLE process, PVOID *address, PSIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
-NTSYSAPI NTSTATUS NTAPI NtProtectVirtualMemory(HANDLE process, PVOID *address, PSIZE_T size, ULONG protect, PULONG previous);
-NTSYSAPI NTSTATUS NTAPI NtFreeVirtualMemory(HANDLE process, PVOID *address, PSIZE_T size, ULONG type);
-NTSYSAPI NTSTATUS NTAPI NtFlushInstructionCache(HANDLE process, PVOID address, SIZE_T size);
-NTSYSAPI NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length, PSIZE_T returned);
-NTSYSAPI NTSTATUS NTAPI NtMapViewOfSection(HANDLE section, HANDLE process, PVOID *address, ULONG_PTR zero_bits, SIZE_T commit_size, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG inherit, ULONG type, ULONG protect);
-NTSYSAPI NTSTATUS NTAPI NtMapViewOfSectionEx(HANDLE section, HANDLE process, PVOID *address, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
-NTSYSAPI NTSTATUS NTAPI NtUnmapViewOfSection(HANDLE process, PVOID address);
-NTSYSAPI NTSTATUS NTAPI NtUnmapViewOfSectionEx(HANDLE process, PVOID address, ULONG flags);
-NTSYSAPI NTSTATUS NTAPI NtWriteVirtualMemory(HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written);
 
 static api_export_define_t memory_exports[11];
 
@@ -65,6 +54,15 @@ static void memory_remove_x(gaddr_t address, uint64_t size, DWORD protection)
             (unsigned)status, (unsigned long long)address, (unsigned long long)size);
 }
 
+typedef MEMORY_BASIC_INFORMATION memory_commit_info_t;
+#define MEMORY_COMMIT_LINKAGE static
+#define MEMORY_COMMIT_FN(name) memory_commit_native_##name
+#define MEMORY_COMMIT_REGION(name) wow64_native_region_##name
+#define MEMORY_COMMIT_QUERY memory_query
+#define MEMORY_COMMIT_INVALIDATE wow64_x86_cache_invalidate
+#define MEMORY_COMMIT_TRACE wow64_native_trace
+#include "backend/runtime/memory/memory_commit.h"
+
 static NTSTATUS memory_allocation_range(gaddr_t address, gaddr_t *base, uint64_t *size)
 {
     MEMORY_BASIC_INFORMATION info = {0};
@@ -91,44 +89,9 @@ static void memory_unmap_commit(gaddr_t base, uint64_t size, NTSTATUS range_stat
 
 static void memory_allocation_commit(gaddr_t base, uint64_t size, DWORD type, DWORD protection)
 {
-    if (!(type & (MEM_COMMIT | MEM_RESERVE))) return;
-    bool executable = (protection & 0xf0) != 0;
-    if ((type & MEM_COMMIT) && executable) {
-        DWORD actual = memory_host_protection(protection);
-        memory_remove_x(base, size, actual);
-        wow64_native_trace("VirtualAlloc 保护改写：请求=0x%x，实际=0x%x", (unsigned)protection, (unsigned)actual);
-    }
-    wow64_native_region_allocate(base, size, type, executable);
-    wow64_x86_cache_invalidate(base, size);
-}
-
-static bool memory_protection_commit(gaddr_t base, uint64_t size, DWORD protection)
-{
-    bool executable = (protection & 0xf0) != 0;
-    bool removed = false;
-    wow64_native_region_protect(base, size, executable);
-    for (gaddr_t cursor = base, end = base + size; executable && cursor < end;) {
-        MEMORY_BASIC_INFORMATION info = {0};
-        memory_query(cursor, &info);
-        gaddr_t limit = (uintptr_t)info.BaseAddress + info.RegionSize;
-        if (limit > end) limit = end;
-        DWORD actual = info.State == MEM_COMMIT ? info.Protect : PAGE_NOACCESS;
-        bool actual_x = (actual & 0xf0) != 0;
-        region_info_t region = {0};
-        gaddr_t stop = 0;
-        bool managed = wow64_native_region_lookup_span(cursor, limit, &region, &stop);
-        bool host_x = managed ? region.host_x : info.Type == MEM_IMAGE;
-        if (actual_x && !host_x) {
-            DWORD plain = memory_host_protection(actual);
-            if ((actual & 0xff) == PAGE_EXECUTE) plain = (plain & ~0xffu) | PAGE_READONLY;
-            memory_remove_x(cursor, stop - cursor, plain);
-            removed = true;
-        }
-        if (actual_x && !managed) wow64_native_region_track(cursor, stop - cursor, host_x);
-        cursor = stop;
-    }
-    wow64_x86_cache_invalidate(base, size);
-    return removed;
+    if (memory_commit_native_allocation(base, size, type, protection))
+        wow64_native_trace("VirtualAlloc 保护改写：请求=0x%x，实际=0x%x", (unsigned)protection,
+            (unsigned)memory_nx_protection(protection));
 }
 
 static void memory_flush_request(gaddr_t address, uint64_t size)
@@ -147,32 +110,6 @@ static void memory_flush_request(gaddr_t address, uint64_t size)
         page = (uintptr_t)info.BaseAddress + info.RegionSize;
     }
     wow64_x86_cache_invalidate(address, size);
-}
-
-static void memory_mapping_commit(gaddr_t base, uint64_t size)
-{
-    MEMORY_BASIC_INFORMATION info = {0};
-    memory_query(base, &info);
-    if (info.Type == MEM_IMAGE) {
-        const IMAGE_DOS_HEADER *dos = (void *)base;
-        const IMAGE_NT_HEADERS64 *headers = (void *)(base + dos->e_lfanew);
-        size = headers->OptionalHeader.SizeOfImage;
-    }
-    for (gaddr_t page = base, end = base + size; page < end;) {
-        memory_query(page, &info);
-        gaddr_t limit = (uintptr_t)info.BaseAddress + info.RegionSize;
-        if (limit > end) limit = end;
-        DWORD protection = info.State == MEM_COMMIT ? info.Protect : PAGE_NOACCESS;
-        bool executable = (protection & 0xf0) != 0;
-        if (executable) {
-            DWORD plain = memory_host_protection(protection);
-            if ((protection & 0xff) == PAGE_EXECUTE) plain = (plain & ~0xffu) | PAGE_READONLY;
-            memory_remove_x(page, limit - page, plain);
-        }
-        wow64_native_region_add(page, limit - page, executable);
-        wow64_x86_cache_invalidate(page, limit - page);
-        page = limit;
-    }
 }
 
 enum { ARCHIVE_NAME_BYTES = 0x10000, ARCHIVE_WRITE_CHUNK = 0x10000 };
@@ -285,20 +222,9 @@ static NTSTATUS NTAPI hook_ntdll_nt_protect_virtual_memory(HANDLE process, PVOID
 {
     __typeof__(&NtProtectVirtualMemory) original = (void *)memory_exports[2].function->target;
     NTSTATUS result = original(process, address, size, protect, previous);
-    if (NT_SUCCESS(result) && memory_is_current_process(process)) {
-        gaddr_t base = (uintptr_t)*address;
-        region_info_t before = {0};
-        bool fix = wow64_native_region_lookup(base, &before) && !before.host_x;
-        bool removed = memory_protection_commit(base, *size, protect);
-        DWORD original_previous = *previous;
-        DWORD visible_previous = fix ? memory_guest_protection(original_previous, before.current_x) : original_previous;
-        if (fix) *previous = visible_previous;
-        if (removed || visible_previous != original_previous) {
-            DWORD actual = removed ? memory_host_protection(protect) : protect;
-            wow64_native_trace("NtProtectVirtualMemory 保护改写：请求=0x%x，实际=0x%x，可见旧保护=0x%x",
-                (unsigned)protect, (unsigned)actual, (unsigned)visible_previous);
-        }
-    }
+    if (NT_SUCCESS(result) && memory_is_current_process(process))
+        memory_commit_native_protection_result("NtProtectVirtualMemory", (uintptr_t)*address, *size,
+            protect, previous);
     return result;
 }
 
@@ -342,7 +268,7 @@ static NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section(HANDLE section, HANDLE p
     NTSTATUS result = original(section, process, address, zero_bits, commit_size, offset,
         view_size, inherit, type, protect);
     if (NT_SUCCESS(result) && memory_is_current_process(process))
-        memory_mapping_commit((uintptr_t)*address, *view_size);
+        memory_commit_native_mapping((uintptr_t)*address, *view_size);
     return result;
 }
 
@@ -354,7 +280,7 @@ static NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section_ex(HANDLE section, HANDL
     NTSTATUS result = original(section, process, address, offset, view_size, type, protect,
         parameters, count);
     if (NT_SUCCESS(result) && memory_is_current_process(process))
-        memory_mapping_commit((uintptr_t)*address, *view_size);
+        memory_commit_native_mapping((uintptr_t)*address, *view_size);
     return result;
 }
 

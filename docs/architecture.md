@@ -333,8 +333,8 @@ PE32 支持同一逻辑 CPU 的 x86 与 AMD64 仿真，以及[高地址受管内
 ```text
 src/backend/
 ├── common/                       系统资源、PE读取与日志
-│   ├── common.h
-│   └── core.c / pe.c / trace.c
+│   ├── common.h / pe_exports.h
+│   └── core.c / trace.c
 ├── runtime/
 │   ├── runtime.h
 │   ├── execute.c                  原UC执行、退出和停止继续

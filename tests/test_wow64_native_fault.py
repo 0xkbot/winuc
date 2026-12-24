@@ -65,6 +65,14 @@ def divide_fault_handler(output):
             + handle + bytes.fromhex("31 c0 c3"))
 
 
+def guard_fault_handler(output):
+    # Observe the actual guard address, then let Windows resume the access.
+    handle = (bytes.fromhex("48 8b 42 28 49 b8") + struct.pack("<Q", output)
+              + bytes.fromhex("49 89 00 49 ff 40 08 b8 ff ff ff ff c3"))
+    return (bytes.fromhex("48 8b 11 81 3a 01 00 00 80 75") + bytes([len(handle)])
+            + handle + bytes.fromhex("31 c0 c3"))
+
+
 def divide_fault_handler_x86(output):
     # Copy ExceptionRecord->ExceptionAddress and ContextRecord->Eip into output.
     handle = (bytes.fromhex("8b 40 04 8b 51 0c 89 15") + struct.pack("<I", output)
@@ -146,6 +154,79 @@ class TestWow64NativeFault(unittest.TestCase):
 
     def test_native_handler_observes_full_fault_and_uc_resumes(self):
         self.assert_probe_status("probes['TestWow64NativeFault']().exercise_native_handler()", 0)
+
+    def test_guarded_amd64_load_store_and_cas_keep_full_addresses(self):
+        self.assert_probe_status("probes['TestWow64NativeFault']().exercise_guarded_accesses()", 0)
+
+    def exercise_guarded_accesses(self):
+        helpers = runpy.run_path(str(Path(__file__).with_name("test_wow64_nt_observation.py")))
+        native_ntdll_address = helpers["native_ntdll_address"]
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.SetErrorMode(0x0002)  # SEM_NOGPFAULTERRORBOX
+        kernel32.VirtualAlloc.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong)
+        kernel32.VirtualAlloc.restype = ctypes.c_void_p
+        kernel32.VirtualProtect.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_void_p)
+        kernel32.VirtualFree.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong)
+        kernel32.FlushInstructionCache.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+        output = (ctypes.c_uint64 * 2)()
+        native = kernel32.VirtualAlloc(None, PAGE, 0x3000, 0x04)
+        self.assertTrue(native)
+        try:
+            handler = guard_fault_handler(ctypes.addressof(output))
+            ctypes.memmove(native, handler, len(handler))
+            old_protection = ctypes.c_ulong()
+            self.assertTrue(kernel32.VirtualProtect(native, PAGE, 0x20, ctypes.byref(old_protection)))
+            self.assertTrue(kernel32.FlushInstructionCache(ctypes.c_void_p(-1), native, len(handler)))
+
+            with closing(Uc(UC_ARCH_X86, UC_MODE_32)) as uc:
+                entry64 = install_sample_entry(uc)
+                uc.mem_map(HIGH, 3 * PAGE, UC_PROT_READ | UC_PROT_WRITE)
+                old, new = 0x1234567801020304, 0xfedcba9876543210
+                uc.mem_write(HIGH, struct.pack("<Q", old))
+                uc.mem_write(HIGH + 2 * PAGE, struct.pack("<Q", old))
+
+                def execute(code, start=entry64):
+                    uc.mem_write(entry64, code)
+                    uc.emu_start(start, entry64 + len(code))
+                    return uc.reg_read(x86.UC_X86_REG_RAX)
+
+                def call(name, arguments, start=entry64):
+                    registers = (b"\x48\xb9", b"\x48\xba", b"\x49\xb8", b"\x49\xb9")
+                    code = b"\x48\x83\xec\x30"  # AMD64 shadow space plus a fifth argument.
+                    for opcode, value in zip(registers, arguments):
+                        code += opcode + struct.pack("<Q", value)
+                    if len(arguments) == 5:
+                        code += b"\x48\xb8" + struct.pack("<Q", arguments[4])
+                        code += b"\x48\x89\x44\x24\x20"
+                    code += b"\x48\xb8" + struct.pack("<Q", native_ntdll_address(name))
+                    return execute(code + bytes.fromhex("ff d0 48 83 c4 30"), start)
+
+                cookie = call("RtlAddVectoredExceptionHandler", (0, native), BASE)
+                self.assertTrue(cookie)
+                try:
+                    parameters = BASE + 0x200
+                    uc.mem_write(parameters, struct.pack("<QQ", HIGH, 3 * PAGE))
+                    self.assertEqual(call("NtProtectVirtualMemory",
+                                          (0xffffffffffffffff, parameters, parameters + 8, 0x104,
+                                           parameters + 16)), 0)
+                    stack = uc.reg_read(x86.UC_X86_REG_RSP)
+                    operations = (
+                        (HIGH, bytes.fromhex("48 8b 02"), old),    # mov rax, [rdx]
+                        (HIGH + PAGE, b"\x48\xb8" + struct.pack("<Q", new) + bytes.fromhex("48 89 02"), new),
+                        (HIGH + 2 * PAGE, b"\x48\xb8" + struct.pack("<Q", old)
+                         + b"\x48\xb9" + struct.pack("<Q", new) + bytes.fromhex("f0 48 0f b1 0a"), old),
+                    )
+                    for count, (address, operation, expected) in enumerate(operations, 1):
+                        self.assertEqual(execute(b"\x48\xba" + struct.pack("<Q", address) + operation), expected)
+                        self.assertEqual(tuple(output), (address, count))
+                        self.assertEqual(uc.reg_read(x86.UC_X86_REG_RSP), stack)
+                    self.assertEqual(uc.mem_read(HIGH + PAGE, 8), struct.pack("<Q", new))
+                    self.assertEqual(uc.mem_read(HIGH + 2 * PAGE, 8), struct.pack("<Q", new))
+                finally:
+                    self.assertEqual(call("RtlRemoveVectoredExceptionHandler", (cookie,)), 1)
+        finally:
+            kernel32.VirtualFree(native, 0, 0x8000)
 
     def exercise_native_handler(self):
         helpers = runpy.run_path(str(Path(__file__).with_name("test_wow64_nt_observation.py")))

@@ -80,8 +80,8 @@ static void value_fetch(const abi_source_t * source, const api_abi_location_t * 
 
 static const char * function_name(gaddr_t address)
 {
-    const api_export_t * function = api_match(address);
-    return function ? function->name : NULL;
+    api_export_t function = {0};
+    return api_match(address, &function) ? function.name : NULL;
 }
 
 static wchar_t * ansi_to_wide(const char * text, uint64_t count, uint64_t * length)
@@ -143,17 +143,16 @@ static void record_call(call_state_t * state, const api_export_t * function,
     });
 }
 
-void call_prepare(call_state_t * state, uc_engine * uc, gaddr_t * pc,
+static void call_prepare(call_state_t * state, uc_engine * uc, gaddr_t * pc,
     const api_export_t * function, gaddr_t stack, bool syscall, gaddr_t return_pc)
 {
-    if (!function) return;
     abi_source_t source = {uc, stack, syscall};
     record_call(state, function, &source, return_pc);
     if (function->hook) *pc = function->hook;
 }
 
 #if !defined(_WIN64)
-gaddr_t call_prepare_wow64(call_state_t *state, const runtime_cpu_state_t *cpu,
+static void call_prepare_wow64(call_state_t *state, runtime_cpu_state_t *cpu,
     gaddr_t target, bool syscall, gaddr_t return_pc)
 {
     wow64_call_observation_t observation = {0};
@@ -168,10 +167,30 @@ gaddr_t call_prepare_wow64(call_state_t *state, const runtime_cpu_state_t *cpu,
             .result_address = observation.result_address,
         });
     }
-    return hook;
+    if (hook) cpu->pc = hook;
 }
 
 #endif
+
+void call_prepare_native(call_state_t *state, uc_engine *uc, runtime_cpu_state_t *cpu)
+{
+#if !defined(_WIN64)
+    if (uc_win_guest_is_amd64(uc)) {
+        call_prepare_wow64(state, cpu, cpu->pc, false, 0);
+        return;
+    }
+#endif
+    api_export_t function = {0};
+    if (!api_match(cpu->pc, &function)) return;
+    uintptr_t return_pc = 0;
+    memcpy(&return_pc, (const void *)(uintptr_t)cpu->gpr[4], sizeof(return_pc));
+#if defined(_WIN64)
+    gaddr_t stack = cpu->gpr[4] + 0x28;
+#else
+    gaddr_t stack = cpu->gpr[4] + 4;
+#endif
+    call_prepare(state, uc, &cpu->pc, &function, stack, false, return_pc);
+}
 
 void call_prepare_syscall(call_state_t *state, uc_engine *uc, runtime_cpu_state_t *cpu)
 {
@@ -180,16 +199,19 @@ void call_prepare_syscall(call_state_t *state, uc_engine *uc, runtime_cpu_state_
     uint32_t number = (uint32_t)cpu->gpr[0];
 #if defined(_WIN64)
     bool amd64 = true;
-    call_prepare(state, uc, &cpu->pc, api_match_syscall(number), cpu->gpr[4] + 0x28, true, next_pc);
+    api_export_t function = {0};
+    if (api_match_syscall(number, &function))
+        call_prepare(state, uc, &cpu->pc, &function, cpu->gpr[4] + 0x28, true, next_pc);
 #else
     runtime_syscall_gate_t gate = uc->win_exit.syscall.gate;
     bool amd64 = gate == RUNTIME_GATE_SYSCALL;
     if (amd64) {
-        gaddr_t hook = call_prepare_wow64(state, cpu, number, true, next_pc);
-        if (hook) cpu->pc = hook;
+        call_prepare_wow64(state, cpu, number, true, next_pc);
     } else {
         gaddr_t stack = (uint32_t)(cpu->gpr[2] + (gate == RUNTIME_GATE_SYSENTER ? 8 : 0));
-        call_prepare(state, uc, &cpu->pc, api_match_syscall(number), stack, true, next_pc);
+        api_export_t function = {0};
+        if (api_match_syscall(number, &function))
+            call_prepare(state, uc, &cpu->pc, &function, stack, true, next_pc);
     }
 #endif
     if (cpu->pc != pc) {

@@ -49,7 +49,7 @@ HANDLER_INSTRUCTION_ENTRY(volume_nt_query_volume_information_file_instruction,
 这些调用栈布局对应 Native 卷查询的信息类 3、7 和 11，是对当前 SDK 未提供的外部结构的补充声明，不引入 WDK 依赖，也不作为内部卷对象。字段布局依据 [FILE_FS_SIZE_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_fs_size_information)、[FILE_FS_FULL_SIZE_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_fs_full_size_information)及[FILE_FS_SECTOR_SIZE_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_fs_sector_size_information) 的 Windows 外部定义；适用范围见[项目平台](../../../architecture.md#平台范围)。这里只引用系统布局依据，不将驱动头加入后端。
 
 ```c
-/* volume.c：本次handler帧按固定磁盘画像填写并复制到外部输出。
+/* volume_policy.h：本次handler帧按固定磁盘画像填写并复制到外部输出。
  * total/available/caller_available为分配单元数，sectors/bytes为单元几何。 */
 typedef struct volume_size {
     LARGE_INTEGER total, available;
@@ -103,6 +103,8 @@ flowchart TD
 ### 卷的原生 x64 后端入口
 
 PE32 的 AMD64 NT 入口和独立 PE32+ 后端均在原 AMD64 帧为 `NtQueryVolumeInformationFile` 生成同一只读画像，并写 AMD64 的 `IO_STATUS_BLOCK`。真实 GUEST 帧借用实际 ABI 的句柄及输出。普通入口和指令入口使用同一策略，表外类按准确原型调用实际 x64 ntdll 入口。
+
+承载 ABI 与 PE32 的 AMD64 入口将各自绑定的原目标交给 `volume_policy.h` 中的 `volume_query`。该实现按本次 ABI 编译并集中维护信息类选择、输出布局、容量、IOSB 与干预日志；表外请求在本次真实调用帧按原参数调用所交目标，局部结果随本帧结束。
 
 `volume.h` 为缺少卷查询声明的用户态 SDK 提供 `FS_INFORMATION_CLASS` 与 `NtQueryVolumeInformationFile`。两种 handler 和签名生成器共用该声明。 [Microsoft NT 卷查询](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryvolumeinformationfile) [卷信息类](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ne-wdm-_fsinfoclass)
 

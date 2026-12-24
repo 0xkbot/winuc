@@ -2,7 +2,7 @@
 
 > 所属：[handler 共同边界](handler.md)。
 
-本页定义 `src/backend/runtime/handler/dxgi.c` 的方法处理流程和完整声明。接口、初始化入口和方法索引归 `dxgi.h`，静态模板及字段生成留在 `dxgi.c`。
+本页定义 `src/backend/runtime/handler/dxgi.c` 的方法处理流程和完整声明。初始化入口归 `dxgi.h`。实际方法入口、方法下标、静态模板及字段生成归 `dxgi.c`。
 
 ## 1 用途
 
@@ -12,17 +12,17 @@
 
 ### DXGI 描述
 
-以下同原型方法声明在 dxgi.h。它们直接填写完整描述并返回 S_OK，不调用原 GetDesc 方法：
+以下同原型方法只由 dxgi.c 的静态方法表消费。它们直接填写完整描述并返回 S_OK，不调用原 GetDesc 方法：
 
 ```c
 /* 这些方法在原线程的 GUEST 调用帧中按实际 COM ABI 执行。
  * 调用时不持有项目锁，也不在 VEH 中执行；self 仅标识原调用对象，不 AddRef/Release。
  * output 为调用方提供的对应 DESC 布局，本次写完；不保留输出或取得 Adapter 所有权。
  * 固定描述生成不等待真实设备查询；输出访问异常交 Windows，日志设施按既定可用契约使用。 */
-HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc(IDXGIAdapter *self, DXGI_ADAPTER_DESC *output);
-HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc1(IDXGIAdapter1 *self, DXGI_ADAPTER_DESC1 *output);
-HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc2(IDXGIAdapter2 *self, DXGI_ADAPTER_DESC2 *output);
-HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc3(IDXGIAdapter4 *self, DXGI_ADAPTER_DESC3 *output);
+static HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc(IDXGIAdapter *self, DXGI_ADAPTER_DESC *output);
+static HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc1(IDXGIAdapter1 *self, DXGI_ADAPTER_DESC1 *output);
+static HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc2(IDXGIAdapter2 *self, DXGI_ADAPTER_DESC2 *output);
+static HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc3(IDXGIAdapter4 *self, DXGI_ADAPTER_DESC3 *output);
 ```
 
 DXGI 的专用显存、专用系统内存和共享系统内存分别为 gpu_memory_bytes、0 和 memory_bytes÷2；x86 的 SIZE_T 字段超过可表示范围时饱和为 SIZE_MAX。Flags 为 0，图形与计算抢占粒度为 DMA buffer boundary。字段类型依据 [DXGI_ADAPTER_DESC2](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/ns-dxgi1_2-dxgi_adapter_desc2)，固定 LUID 见[数据来源](hardware/hardware.md#应答入口与数据来源)。
@@ -69,7 +69,7 @@ flowchart TD
 初始化在 guest 执行前、无项目锁且非 VEH 的真实调用帧中由 `api_init` 调用执行，主动创建真实 COM 对象取得接口和方法地址，释放临时接口前由 `api_init` 记录方法的模块名与 RVA，把实际地址写入方法函数项 target 并填入方法位置记录；不建立独立绑定单元或新的注册框架。
 
 ```c
-/* dxgi.h：静态方法函数项数组的闭集索引；不增加运行期状态。 */
+/* dxgi.c：静态方法函数项数组的闭集索引。 */
 enum { DXGI_GET_DESC, DXGI_GET_DESC1, DXGI_GET_DESC2, DXGI_GET_DESC3, DXGI_METHOD_COUNT };
 /* dxgi.c 的静态方法函数项模板；每项给出方法名、handler 与生成签名；
  * dxgi_init 在 api_init 调用下填入真实 target，api_init 记录模块名与 RVA 并令方法位置记录的 function 指向本项。

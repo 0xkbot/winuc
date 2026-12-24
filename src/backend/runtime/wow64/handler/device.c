@@ -1,6 +1,6 @@
 #include "backend/runtime/wow64/native.h"
 #include "backend/runtime/api/api.h"
-#include "backend/runtime/wow64/handler/policy.h"
+#include "backend/runtime/handler/device_policy.h"
 #include "sigdb_exports.h"
 
 enum policy_export {
@@ -15,15 +15,8 @@ static NTSTATUS NTAPI policy_device_control(HANDLE file, HANDLE event, PIO_APC_R
     PVOID context, PIO_STATUS_BLOCK status, ULONG control, PVOID input, ULONG input_length,
     PVOID output, ULONG output_length)
 {
-    NTSTATUS result = 0;
-    uint64_t bytes = 0;
-    if (!wow64_native_hardware_device_output(control, input, output, output_length, &result, &bytes))
-        return POLICY_ORIGINAL(POLICY_DEVICE_CONTROL, NtDeviceIoControlFile)(
-            file, event, apc, context, status, control, input, input_length, output, output_length);
-    status->Status = result;
-    status->Information = (ULONG_PTR)bytes;
-    wow64_native_trace("NtDeviceIoControlFile 画像IO：control=0x%lx，bytes=%llu", control, (unsigned long long)bytes);
-    return result;
+    return device_nt_control(POLICY_ORIGINAL(POLICY_DEVICE_CONTROL, NtDeviceIoControlFile),
+        file, event, apc, context, status, control, input, input_length, output, output_length);
 }
 
 HANDLER_INSTRUCTION_ENTRY(policy_device_control_instruction, policy_device_control,

@@ -4,9 +4,30 @@
 #include <wchar.h>
 
 __declspec(thread) runtime_host_tls_t runtime_host_tls_block;
-runtime_thread_record_t * thread_record_head = NULL;
-SRWLOCK thread_index_lock = SRWLOCK_INIT;
+static runtime_thread_record_t * thread_record_head = NULL;
+static SRWLOCK thread_index_lock = SRWLOCK_INIT;
 gaddr_t runtime_main_tls_index_address = 0;
+
+void runtime_thread_identity_open(runtime_thread_record_t *record, HANDLE identity, BYTE *teb)
+{
+    record->identity_handle = identity;
+    record->teb = teb;
+    AcquireSRWLockExclusive(&thread_index_lock);
+    record->next = thread_record_head;
+    thread_record_head = record;
+    ReleaseSRWLockExclusive(&thread_index_lock);
+}
+
+void runtime_thread_identity_close(runtime_thread_record_t *record)
+{
+    AcquireSRWLockExclusive(&thread_index_lock);
+    runtime_thread_record_t **link = &thread_record_head;
+    while (*link != record) link = &(*link)->next;
+    *link = record->next;
+    ReleaseSRWLockExclusive(&thread_index_lock);
+    if (!CloseHandle(record->identity_handle))
+        common_failure_fatal("runtime_failure operation=CloseHandle(thread) error=%u", (unsigned)GetLastError());
+}
 
 void runtime_thread_register(uc_engine * uc)
 {
@@ -22,12 +43,12 @@ void runtime_thread_unregister(void)
     tls->record.runtime_thread_uc = NULL;
     ReleaseSRWLockExclusive(&thread_index_lock);
 }
-runtime_thread_record_t * runtime_thread_find(uint64_t handle)
+runtime_thread_record_t * runtime_thread_find(HANDLE handle)
 {
     runtime_thread_record_t * found = NULL;
     AcquireSRWLockShared(&thread_index_lock);
     for (runtime_thread_record_t * record = thread_record_head; record; record = record->next)
-        if (CompareObjectHandles((HANDLE)(uintptr_t)handle, (HANDLE)(uintptr_t)record->identity_handle)) {
+        if (CompareObjectHandles(handle, record->identity_handle)) {
             found = record; break;
         }
     ReleaseSRWLockShared(&thread_index_lock);

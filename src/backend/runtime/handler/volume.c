@@ -2,13 +2,11 @@
 #include "uc_priv.h"
 #include "../runtime.h"
 #include "backend/runtime/handler/hardware/hardware.h"
-#include "volume.h"
+#include "volume_policy.h"
 #include "sigdb_exports.h"
 #include <wchar.h>
 #include <limits.h>
 
-typedef struct volume_size { LARGE_INTEGER total, available; ULONG sectors, bytes; } volume_size_t;
-typedef struct volume_full_size { LARGE_INTEGER total, caller_available, available; ULONG sectors, bytes; } volume_full_size_t;
 static void disk_ex(PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free)
 {
     if (available) available->QuadPart = g_hardware_profile.free_disk_bytes;
@@ -72,33 +70,8 @@ static BOOL WINAPI hook_kernelbase_get_disk_free_space_a(LPCSTR root, LPDWORD se
 }
 static NTSTATUS WINAPI hook_ntdll_nt_query_volume_information_file(HANDLE file, PIO_STATUS_BLOCK status, PVOID output, ULONG length, FS_INFORMATION_CLASS info_class)
 {
-    union { volume_size_t size; volume_full_size_t full; ULONG sector[7]; } local = {0};
-    ULONG required = 0;
-    uint64_t unit = (uint64_t)g_hardware_profile.disk_bytes_per_sector * g_hardware_profile.disk_sectors_per_cluster;
-    if (info_class == 3) {
-        local.size.total.QuadPart = g_hardware_profile.disk_bytes / unit;
-        local.size.available.QuadPart = g_hardware_profile.free_disk_bytes / unit;
-        local.size.sectors = g_hardware_profile.disk_sectors_per_cluster;
-        local.size.bytes = g_hardware_profile.disk_bytes_per_sector;
-        required = sizeof(local.size);
-    } else if (info_class == 7) {
-        local.full.total.QuadPart = g_hardware_profile.disk_bytes / unit;
-        local.full.available.QuadPart = local.full.caller_available.QuadPart = g_hardware_profile.free_disk_bytes / unit;
-        local.full.sectors = g_hardware_profile.disk_sectors_per_cluster;
-        local.full.bytes = g_hardware_profile.disk_bytes_per_sector;
-        required = sizeof(local.full);
-    } else if (info_class == 11) {
-        local.sector[0] = g_hardware_profile.disk_bytes_per_sector;
-        local.sector[1] = local.sector[2] = local.sector[3] = g_hardware_profile.disk_bytes_per_sector;
-        local.sector[4] = 3;
-        required = sizeof(local.sector);
-    } else return ((__typeof__(&NtQueryVolumeInformationFile))(uintptr_t)ntdll_exports[0].function->target)(file, status, output, length, info_class);
-    NTSTATUS result = length < required ? (NTSTATUS)0xc0000023 : 0;
-    status->Status = result;
-    status->Information = result ? 0 : required;
-    if (!result) memcpy(output, &local, required);
-    trace_log("NtQueryVolumeInformationFile 画像生成：class=%lu，bytes=%llu", info_class, (uint64_t)status->Information);
-    return result;
+    return volume_query((__typeof__(&NtQueryVolumeInformationFile))ntdll_exports[0].function->target,
+        file, status, output, length, info_class);
 }
 
 HANDLER_INSTRUCTION_ENTRY(volume_nt_query_volume_information_file_instruction,

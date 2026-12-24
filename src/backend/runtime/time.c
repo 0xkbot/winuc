@@ -134,8 +134,7 @@ uint64_t time_shared_read(uint64_t offset, unsigned size)
         KUSER_PHYSICAL_PAGES, KUSER_ACTIVE_PROCESSORS};
     const unsigned widths[] = {KSYSTEM_TIME_SIZE, KSYSTEM_TIME_SIZE, KSYSTEM_TIME_SIZE, 4, 4};
     const uint64_t values[] = {uptime, wall, tick, g_hardware_profile.memory_bytes / 4096,
-        g_hardware_profile.performance_cores * g_hardware_profile.performance_threads
-            + g_hardware_profile.efficiency_cores * g_hardware_profile.efficiency_threads};
+        hardware_logical_processors()};
     for (unsigned i = 0; i < size; ++i) {
         uint64_t at = offset + i;
         BYTE value = ((BYTE *)&result)[i];

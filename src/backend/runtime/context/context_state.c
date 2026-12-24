@@ -1,7 +1,9 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
 #include "../runtime.h"
-#if !defined(_WIN64)
+#if defined(_WIN64)
+#include "context_amd64.h"
+#else
 #include "backend/runtime/wow64/runtime.h"
 extern unsigned long _tls_index;
 static runtime_cpu_segment_t amd64_code;
@@ -15,26 +17,24 @@ uint64_t g_context_xstate = 0;
 
 static void segment_read(runtime_cpu_segment_t * segment, WORD selector, unsigned index)
 {
+#if defined(_WIN64)
+    context_amd64_segment_read(segment, selector, index == 5 ? (uintptr_t)NtCurrentTeb() : 0);
+#else
     segment->selector = selector;
     segment->base = 0;
     segment->limit = 0;
     segment->flags = 0;
     if (selector) {
         unsigned attributes = 0, limit = 0;
-        __asm__ volatile("lar %2, %0\n\tlsl %2, %1" : "=r"(attributes), "=r"(limit) : "r"((unsigned)selector) : "cc");
+        __asm__ volatile("lar %2, %0\n\tlsl %2, %1" : "=&r"(attributes), "=r"(limit) : "r"((unsigned)selector) : "cc");
         segment->limit = limit;
         segment->flags = attributes;
-#if !defined(_WIN64)
         LDT_ENTRY entry = {0};
         if (!GetThreadSelectorEntry(GetCurrentThread(), selector, &entry))
             common_failure_fatal("runtime_failure operation=GetThreadSelectorEntry error=%u", (unsigned)GetLastError());
         segment->base = entry.BaseLow | ((uint32_t)entry.HighWord.Bytes.BaseMid << 16)
             | ((uint32_t)entry.HighWord.Bytes.BaseHi << 24);
-#endif
     }
-#if defined(_WIN64)
-    if (index == 5) segment->base = (uintptr_t)NtCurrentTeb();
-#else
     if (index == 4) segment->base = (uintptr_t)NtCurrentTeb();
 #endif
 }
@@ -111,28 +111,21 @@ void context_fnsave_to_fx(uint8_t * fx, const FLOATING_SAVE_AREA * floating)
 
 DWORD context_cpu_read(runtime_cpu_state_t * cpu, const CONTEXT * source, DWORD flags, uint64_t xstate)
 {
-    if ((flags & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
 #if defined(_WIN64)
-        /* RSP belongs to CONTROL, even though it sits amongst the integer fields. */
-        memcpy(cpu->gpr, &source->Rax, 4 * sizeof(uint64_t));
-        memcpy(cpu->gpr + 5, &source->Rbp, 11 * sizeof(uint64_t));
+    context_amd64_read(cpu, source, flags, 0, (uintptr_t)NtCurrentTeb());
 #else
+    if ((flags & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
         memcpy(&cpu->gpr[0], &source->Eax, sizeof(source->Eax));
         memcpy(&cpu->gpr[1], &source->Ecx, sizeof(source->Ecx));
         memcpy(&cpu->gpr[2], &source->Edx, sizeof(source->Edx));
         memcpy(&cpu->gpr[3], &source->Ebx, sizeof(source->Ebx));
         memcpy(&cpu->gpr[6], &source->Esi, sizeof(source->Esi));
         memcpy(&cpu->gpr[7], &source->Edi, sizeof(source->Edi));
-#endif
     }
     if ((flags & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
-#if defined(_WIN64)
-        cpu->pc = source->Rip; cpu->gpr[4] = source->Rsp;
-#else
         cpu->pc = source->Eip;
         memcpy(&cpu->gpr[4], &source->Esp, sizeof(source->Esp));
         memcpy(&cpu->gpr[5], &source->Ebp, sizeof(source->Ebp));
-#endif
         cpu->eflags = source->EFlags;
         segment_read(&cpu->segment[1], (WORD)source->SegCs, 1);
         segment_read(&cpu->segment[2], (WORD)source->SegSs, 2);
@@ -143,12 +136,6 @@ DWORD context_cpu_read(runtime_cpu_state_t * cpu, const CONTEXT * source, DWORD 
         segment_read(&cpu->segment[4], (WORD)source->SegFs, 4);
         segment_read(&cpu->segment[5], (WORD)source->SegGs, 5);
     }
-#if defined(_WIN64)
-    if ((flags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) {
-        memcpy(cpu->fx, &source->FltSave, sizeof(cpu->fx));
-        memcpy(cpu->fx + 24, &source->MxCsr, 4);
-    }
-#else
     if ((flags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS)
         memcpy(cpu->fx, source->ExtendedRegisters, X86_FXSAVE_BYTES);
     else if ((flags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT)
@@ -175,22 +162,16 @@ DWORD context_cpu_read(runtime_cpu_state_t * cpu, const CONTEXT * source, DWORD 
 void context_cpu_write(const runtime_cpu_state_t * cpu, CONTEXT * target)
 {
     DWORD flags = target->ContextFlags;
-    if ((flags & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
 #if defined(_WIN64)
-        memcpy(&target->Rax, cpu->gpr, 4 * sizeof(uint64_t));
-        memcpy(&target->Rbp, cpu->gpr + 5, 11 * sizeof(uint64_t));
+    context_amd64_write(cpu, target);
 #else
+    if ((flags & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
         target->Eax = (DWORD)cpu->gpr[0]; target->Ecx = (DWORD)cpu->gpr[1];
         target->Edx = (DWORD)cpu->gpr[2]; target->Ebx = (DWORD)cpu->gpr[3];
         target->Edi = (DWORD)cpu->gpr[7]; target->Esi = (DWORD)cpu->gpr[6];
-#endif
     }
     if ((flags & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
-#if defined(_WIN64)
-        target->Rip = cpu->pc; target->Rsp = cpu->gpr[4];
-#else
         target->Eip = (DWORD)cpu->pc; target->Esp = (DWORD)cpu->gpr[4]; target->Ebp = (DWORD)cpu->gpr[5];
-#endif
         target->EFlags = cpu->eflags;
         target->SegCs = cpu->segment[1].selector; target->SegSs = cpu->segment[2].selector;
     }
@@ -198,12 +179,6 @@ void context_cpu_write(const runtime_cpu_state_t * cpu, CONTEXT * target)
         target->SegEs = cpu->segment[0].selector; target->SegDs = cpu->segment[3].selector;
         target->SegFs = cpu->segment[4].selector; target->SegGs = cpu->segment[5].selector;
     }
-#if defined(_WIN64)
-    if ((flags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) {
-        memcpy(&target->FltSave, cpu->fx, sizeof(cpu->fx));
-        memcpy(&target->MxCsr, cpu->fx + 24, 4);
-    }
-#else
     if ((flags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS) {
         memcpy(target->ExtendedRegisters, cpu->fx, X86_FXSAVE_BYTES);
         memset(target->ExtendedRegisters + X86_FXSAVE_BYTES, 0,

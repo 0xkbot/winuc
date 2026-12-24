@@ -45,6 +45,8 @@ void wow64_context_cpu_read(runtime_cpu_state_t *cpu, const CONTEXT *source);
  * from the active WoW64 ABI frame until HOST resumes. */
 void wow64_context_run_guest(runtime_cpu_state_t *cpu, context_teb_views_t *views,
     gaddr_t *environment, const uint64_t *work, CONTEXT *target);
+/* AMD64 GUEST operation completed normally. Return to its saved AMD64 HOST continuation. */
+__declspec(noreturn) void wow64_context_return_host(void);
 extern NTSTATUS (NTAPI *wow64_rtl_copy_context)(PCONTEXT, ULONG, PCONTEXT);
 
 /* Fixed calls to PE32 HOST owners, on the original PE32-addressable stack. */

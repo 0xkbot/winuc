@@ -29,8 +29,8 @@ sequenceDiagram
     participant C as context 配对环境
     participant G as GUEST 实际 CAS
     H->>C: 捕获续行到唯一 HOST 槽
-    H->>C: context_switch 安装 GUEST 环境和实际 ABI 现场
-    C->>G: context_atomic_call 建立真实调用帧
+    H->>C: 按 GUEST CS 选择入口，由 context_switch 安装实际现场及环境
+    C->>G: 对应入口建立真实 CAS 调用帧
     G->>G: 原地址执行一次实际 CAS
     alt 正常完成（含比较不匹配）
         G->>C: observed；同一 context_switch 恢复 HOST
@@ -54,7 +54,12 @@ __declspec(noreturn) void runtime_atomic_guest(uintptr_t address, unsigned size,
  * x64 使用 RBP 锚定动态对齐帧并提供 unwind 信息；不切换环境或选择其它调用目标。 */
 __declspec(noreturn) void __fastcall context_atomic_call(
     const uintptr_t * arguments, uintptr_t origin_pc);
+
+/* wow64/runtime.h：PE32 HOST 只取 AMD64 CAS 固定入口的映像地址。 */
+extern const uint8_t wow64_guest_cmpxchg[];
 ```
+
+PE32 内的 AMD64 GUEST 由 `wow64_guest_cmpxchg` 在原 GUEST 栈建立可展开的 AMD64 帧。RCX、RDX、R8、R9 交付完整目标 VA、字节数、compare 和 new，R10 携带 observed 指针，由入口写入 AMD64 第五参数位置。R11 交付原指令位置，供展开读取。入口调用已有的 `wow64_native_atomic_cmpxchg` 执行一次实际 CAS。正常完成后经 `wow64_context_return_host` 恢复本次 AMD64 HOST 续行，最后由原 PE32 HOST 调用帧消费 observed。三个操作数对象由本次 HOST 帧持有，实际 CAS 只在往返期间借用。 [AMD64 访存帧](access.md#guest-实际-abi-调用点)
 
 ## 原子 RMW
 
@@ -99,7 +104,7 @@ flowchart LR
 | CAS 路径 | 正常结果与异常边界 |
 |---|---|
 | HOST 直接 CAS | 本次实际调用提供 observed；在寄存器被辅助函数覆盖前取得真实 CAS 结果 |
-| 本构建 GUEST 实际 CAS | 按本构建 ABI 传 compare/new 与结果地址；恢复 HOST 后消费 observed，不建立原生辅助调用包装对象 |
+| GUEST 实际 CAS | 按当前 GUEST 模式的 ABI 传 compare/new 与结果地址，恢复 HOST 后消费 observed |
 | 比较不匹配 | 本条 CAS 正常完成，仍返回真实 observed，不按访问失败重试 |
 | 原生 #GP、guard、AV、SO | Windows/Wine 原分派，不捕获后改码、改 PC 或另行重投递 |
 | 原 UC 判定的仿真访存故障 | 先交 Python invalid-memory hook；未消费时只作必要 Windows 投递，到达标准未处理入口后切回 HOST 通知 Python |

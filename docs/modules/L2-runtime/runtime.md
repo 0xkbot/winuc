@@ -36,9 +36,9 @@ flowchart TD
     MEMORY --> REGION["region：发布实际范围变化"]
     MEMORY --> CACHE["完成点：runtime_cache_invalidate / runtime_cache_flush<br/>→ 所属 HOST runtime_cache_sync"]
     CACHE --> CPU
-    CPU -->|进入原生目标| ADDRESS["api_match：按真实地址定位函数项"]
-    CPU -->|系统调用指令| SERVICE["api_match_syscall：按实际 ABI 和服务号定位函数项"]
-    ADDRESS --> CALL["call_prepare：统一调用准备<br/>同一 handler、call_state_t / call_pending_t 日志记录"]
+    CPU -->|进入原生目标| ADDRESS["call_prepare_native：按实际 ABI 和真实地址定位函数项"]
+    CPU -->|系统调用指令| SERVICE["call_prepare_syscall：按实际 ABI 和服务号定位函数项"]
+    ADDRESS --> CALL["同一调用准备与 handler<br/>共用 call_state_t / call_pending_t 日志记录"]
     SERVICE --> CALL
     CALL --> CONTEXT["context_switch：唯一线程上下文切换<br/>安装目标模式及独立环境"]
 
@@ -53,7 +53,7 @@ flowchart TD
     BACK --> ERROR["原 UC 执行结果：UC_ERR_EXCEPTION<br/>通知 Python，保留 pending 与在途 GUEST 帧"]
     EXEC -->|本次执行停止或完成| STOP["保留 TLS Uc、当前 CPU 与在途 GUEST 帧"]
     STOP -->|继续：emu_start| EXEC
-    STOP -->|关闭：runtime_close| CLOSE["runtime_close：释放实例自有资源<br/>→ loader 整体关闭（init.md#整体关闭）"]
+    STOP -->|公开关闭| CLOSE["loader_close：恢复本实例主模块身份<br/>runtime_close 释放实例资源后由原 UC 销毁"]
     ERROR --> STOP
     WINDOWS["Windows 新线程首次受管 NX"] --> ROOT["context_first_landing：VEH 外 runtime_thread_open<br/>取得唯一 Uc 并 runtime_thread_register"]
     ROOT --> EXEC

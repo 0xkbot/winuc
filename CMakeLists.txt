@@ -23,7 +23,6 @@ set(UC_WIN_C_FLAGS
 
 set(UC_WIN_BACKEND_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/core.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/pe.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/trace.c)
 
 add_library(ucwin_backend OBJECT ${UC_WIN_BACKEND_SOURCES})
@@ -60,9 +59,14 @@ set(UC_WIN_API_CONTEXT_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_state.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_veh.c)
-set(UC_WIN_CONTEXT_ASM ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_${UC_WIN_ARCH}.asm)
+set(UC_WIN_CONTEXT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context)
+set(UC_WIN_CONTEXT_ASM ${UC_WIN_CONTEXT_DIR}/context_${UC_WIN_ARCH}.asm)
+set(UC_WIN_CONTEXT_CAPTURE ${UC_WIN_CONTEXT_DIR}/context_capture_x64.inc)
 if(UC_WIN_ARCH STREQUAL "x86")
   set_source_files_properties(${UC_WIN_CONTEXT_ASM} PROPERTIES COMPILE_OPTIONS "/safeseh")
+else()
+  set_source_files_properties(${UC_WIN_CONTEXT_ASM} PROPERTIES
+    COMPILE_OPTIONS "/I${UC_WIN_CONTEXT_DIR}" OBJECT_DEPENDS "${UC_WIN_CONTEXT_CAPTURE}")
 endif()
 # LLVM's MASM frontend spells the same COFF SECREL relocation differently.
 if(CMAKE_ASM_MASM_COMPILER MATCHES "llvm-ml")
@@ -148,6 +152,12 @@ function(uc_win_add_sigdb target arch output)
             -Groups ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb -Out "${output}"
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen-sigdb.ps1
             ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb/generator.cs
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/memory_api.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/thread_api.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/registry.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/system.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/time.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/ui_api.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/volume.h
             ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb ${UC_WIN_SIGDB_GROUPS}
     VERBATIM)
@@ -182,6 +192,10 @@ list(APPEND UC_WIN_RUNTIME_SOURCES ${UC_WIN_CONTEXT_ASM} ${UC_WIN_LOADER_ASM})
 if(UC_WIN_ARCH STREQUAL "x86")
   set_source_files_properties(${UC_WIN_CONTEXT_ASM} ${UC_WIN_LOADER_ASM}
     DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn PROPERTIES COMPILE_OPTIONS "/safeseh")
+else()
+  set_source_files_properties(${UC_WIN_CONTEXT_ASM}
+    DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn PROPERTIES
+    COMPILE_OPTIONS "/I${UC_WIN_CONTEXT_DIR}" OBJECT_DEPENDS "${UC_WIN_CONTEXT_CAPTURE}")
 endif()
 if(CMAKE_ASM_MASM_COMPILER MATCHES "llvm-ml")
   set_source_files_properties(${UC_WIN_CONTEXT_ASM}
@@ -195,11 +209,20 @@ if(UC_WIN_ARCH STREQUAL "x86")
     ${UC_WIN_WOW64_DIR}/handler/policy.h
     ${UC_WIN_WOW64_DIR}/../runtime.h
     ${UC_WIN_WOW64_DIR}/../memory/memory.h ${UC_WIN_WOW64_DIR}/../memory/region_table.h
+    ${UC_WIN_WOW64_DIR}/../memory/memory_commit.h
     ${UC_WIN_WOW64_DIR}/../context/context.h ${UC_WIN_WOW64_DIR}/../context/context_teb.h
+    ${UC_WIN_WOW64_DIR}/../context/context_amd64.h
     ${UC_WIN_WOW64_DIR}/../api/api.h ${UC_WIN_WOW64_DIR}/../api/call_format.h
     ${UC_WIN_WOW64_DIR}/../api/syscall_entry.h ${UC_WIN_WOW64_DIR}/../handler/hardware/hardware.h
-    ${UC_WIN_WOW64_DIR}/../handler/volume.h ${UC_WIN_WOW64_DIR}/../handler/memory_query_view.h
+    ${UC_WIN_WOW64_DIR}/../handler/memory_api.h ${UC_WIN_WOW64_DIR}/../handler/memory_query_view.h
+    ${UC_WIN_WOW64_DIR}/../handler/thread_api.h ${UC_WIN_WOW64_DIR}/../handler/thread_context_amd64.h
+    ${UC_WIN_WOW64_DIR}/../handler/registry.h ${UC_WIN_WOW64_DIR}/../handler/registry_policy.h
+    ${UC_WIN_WOW64_DIR}/../handler/system.h ${UC_WIN_WOW64_DIR}/../handler/system_policy.h
+    ${UC_WIN_WOW64_DIR}/../handler/time.h ${UC_WIN_WOW64_DIR}/../handler/time_policy.h
+    ${UC_WIN_WOW64_DIR}/../handler/volume.h ${UC_WIN_WOW64_DIR}/../handler/volume_policy.h
+    ${UC_WIN_WOW64_DIR}/../handler/process_policy.h ${UC_WIN_WOW64_DIR}/../handler/device_policy.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/common.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/pe_exports.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/trace_format.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/text_format.h)
   foreach(source ntdll.c common.c memory/memory.c memory/region.c context/context.c context/context_veh.c
@@ -241,9 +264,9 @@ if(UC_WIN_ARCH STREQUAL "x86")
   add_custom_command(OUTPUT ${x64_abi_object}
     BYPRODUCTS ${x64_native_object}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${UC_WIN_WOW64_OUT}/context
-    COMMAND ${wow64_masm64} ${wow64_masm_definitions} /nologo /Fo${x64_native_object} /c ${x64_abi_source}
+    COMMAND ${wow64_masm64} ${wow64_masm_definitions} /nologo /I${UC_WIN_CONTEXT_DIR} /Fo${x64_native_object} /c ${x64_abi_source}
     COMMAND ${Python3_EXECUTABLE} ${UC_WIN_WOW64_PACK} ${x64_native_object} ${x64_abi_object}
-    DEPENDS ${x64_abi_source} ${UC_WIN_WOW64_PACK} VERBATIM)
+    DEPENDS ${x64_abi_source} ${UC_WIN_CONTEXT_CAPTURE} ${UC_WIN_WOW64_PACK} VERBATIM)
 
   set(x86_abi_source ${UC_WIN_WOW64_DIR}/context/context_x86.asm)
   set(x86_abi_object ${UC_WIN_WOW64_OUT}/context/context_x86.asm.obj)

@@ -129,7 +129,7 @@ static query_node_t * predicate(query_parser_t * p);
 static query_node_t * conjunction(query_parser_t * p);
 static query_node_t * disjunction(query_parser_t * p);
 static const wbem_class_t * parse_head(const wchar_t * text, const wchar_t * * after_class);
-static bool parse(wbem_query_t * q, const wchar_t * text, uint64_t length, const wchar_t * after_class);
+static void parse(wbem_query_t * q, const wchar_t * text, uint64_t length, const wchar_t * after_class);
 /* 创建引用为 1；静态 klass 只借用。capture_processor_id 仅在发布前原 caller 线程取值，
  * 将实际 VARIANT 交计划持有，最后 query_release 清理。 */
 static wbem_query_t * query_create(const wbem_class_t * klass);

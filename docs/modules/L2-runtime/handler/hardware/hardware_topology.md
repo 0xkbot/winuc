@@ -65,6 +65,10 @@ static void legacy_record(const topo_record_t * r, SYSTEM_LOGICAL_PROCESSOR_INFO
 
 ## 拓扑记录
 
+处理器核心记录和 CPU Set 共享每个核心的逻辑处理器起始编号及线程数。CPU Set 由该编号生成逻辑处理器索引、核心索引和效率类别，再写入本次 SDK 输出结构；记录属于本次调用。
+
+`hardware_cpu_set_write(SYSTEM_CPU_SET_INFORMATION *information)` 写出按逻辑处理器编号排列的 `hardware_logical_processors()` 项。系统查询入口完成本次长度协商后传入调用方输出，生成器仅在此调用中借用该数组。
+
 缓存归属的 L2 定位由 handler 的 hardware_scope_l2 唯一实现，CPUID 与本节拓扑输出共用该只读结果；完整声明见 [画像类型与处理器接口](hardware.md#画像类型与处理器接口声明)。
 
 拓扑入口共用一套由画像生成的记录。逻辑处理器按以下规则编号：P 核 i（0–7）的两个线程为 2i、2i+1，E 核 j（0–7）为 16+j。所有逻辑处理器均位于处理器组 0，活动掩码为 0xFFFFFF。共享关系由 `caches` 的归属与 `sharing_cores` 决定：P 核缓存各核独占，E 核 L2 每 4 个 E 核共享一份，L3 由全部 16 核共享。模块（`RelationProcessorModule`）按共享 L2 的核心划分：每个 P 核一个模块，每 4 个 E 核一个模块。

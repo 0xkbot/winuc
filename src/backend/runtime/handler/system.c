@@ -1,25 +1,12 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
 #include "../runtime.h"
-#include "backend/runtime/handler/hardware/hardware.h"
+#include "system_policy.h"
 #include "sigdb_exports.h"
 #include <wchar.h>
 #include <limits.h>
-#if defined(_INC__MINGW_H)
-WINBASEAPI BOOL WINAPI GetSystemCpuSetInformation(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
-#endif
-NTSYSAPI NTSTATUS NTAPI NtQuerySystemInformationEx(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PVOID, ULONG, PULONG);
-
 typedef struct system_platform { gaddr_t minimum_address, maximum_address; WORD architecture, native_architecture; } system_platform_t;
 static system_platform_t system_platform;
-enum { SYSTEM_CLASS_BASIC_INFORMATION = 0x00, SYSTEM_CLASS_KERNEL_DEBUGGER_INFORMATION = 0x23, SYSTEM_CLASS_LOGICAL_PROCESSOR_INFORMATION = 0x49, SYSTEM_CLASS_LOGICAL_PROCESSOR_AND_GROUP_INFORMATION = 0x6B };
-typedef struct system_basic_information {
-    ULONG reserved, timer_resolution, page_size, physical_pages, lowest_page, highest_page, allocation_granularity;
-    ULONG_PTR minimum_address, maximum_address;
-    KAFFINITY active_mask;
-    CCHAR processors;
-} system_basic_information_t;
-typedef struct system_kernel_debugger_information { BOOLEAN enabled, not_present; } system_kernel_debugger_information_t;
 void system_init(void)
 {
     SYSTEM_INFO info = {0}, native = {0};
@@ -39,51 +26,38 @@ static BOOL topo_win32(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, void *b
     trace_log("处理器拓扑画像生成：bytes=%lu", required);
     return TRUE;
 }
-static NTSTATUS topo_nt(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, PVOID info, ULONG length, PULONG returned)
-{
-    ULONG required = (ULONG)hardware_topology_write(ex, relation, NULL);
-    if (returned) *returned = required;
-    if (length < required) return (NTSTATUS)0xc0000004;
-    hardware_topology_write(ex, relation, info);
-    trace_log("处理器拓扑画像生成：bytes=%lu", required);
-    return 0;
-}
 static api_export_define_t kernel32_exports[12];
 static api_export_define_t kernelbase_exports[13];
 static api_export_define_t ntdll_exports[2];
 
-static VOID WINAPI hook_kernel32_get_system_info(LPSYSTEM_INFO info)
+static void system_win32_info(LPSYSTEM_INFO info, WORD architecture, const char *name)
 {
     SYSTEM_INFO local = {0};
-    local.wProcessorArchitecture = system_platform.architecture;
+    local.wProcessorArchitecture = architecture;
     local.dwPageSize = g_page_size;
     local.lpMinimumApplicationAddress = (PVOID)(uintptr_t)system_platform.minimum_address;
     local.lpMaximumApplicationAddress = (PVOID)(uintptr_t)system_platform.maximum_address;
     local.dwActiveProcessorMask = (DWORD_PTR)hardware_processor_mask();
     local.dwNumberOfProcessors = hardware_logical_processors();
-    local.dwProcessorType = local.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 ? PROCESSOR_AMD_X8664 : PROCESSOR_INTEL_PENTIUM;
+    local.dwProcessorType = architecture == PROCESSOR_ARCHITECTURE_AMD64
+        ? PROCESSOR_AMD_X8664 : PROCESSOR_INTEL_PENTIUM;
     local.dwAllocationGranularity = g_allocation_granularity;
     local.wProcessorLevel = (WORD)hardware_signature_family();
     local.wProcessorRevision = (WORD)((hardware_signature_model() << 8) | (g_hardware_profile.cpu_signature & 15));
     *info = local;
-    trace_log("GetSystemInfo 画像生成：processors=%lu", local.dwNumberOfProcessors);
+    trace_log("%s 画像生成：processors=%lu", name, local.dwNumberOfProcessors);
 }
-static VOID WINAPI hook_kernel32_get_native_system_info(LPSYSTEM_INFO info)
+
+static VOID WINAPI system_get_info(LPSYSTEM_INFO info)
 {
-    SYSTEM_INFO local = {0};
-    local.wProcessorArchitecture = system_platform.native_architecture;
-    local.dwPageSize = g_page_size;
-    local.lpMinimumApplicationAddress = (PVOID)(uintptr_t)system_platform.minimum_address;
-    local.lpMaximumApplicationAddress = (PVOID)(uintptr_t)system_platform.maximum_address;
-    local.dwActiveProcessorMask = (DWORD_PTR)hardware_processor_mask();
-    local.dwNumberOfProcessors = hardware_logical_processors();
-    local.dwProcessorType = local.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 ? PROCESSOR_AMD_X8664 : PROCESSOR_INTEL_PENTIUM;
-    local.dwAllocationGranularity = g_allocation_granularity;
-    local.wProcessorLevel = (WORD)hardware_signature_family();
-    local.wProcessorRevision = (WORD)((hardware_signature_model() << 8) | (g_hardware_profile.cpu_signature & 15));
-    *info = local;
-    trace_log("GetNativeSystemInfo 画像生成：processors=%lu", local.dwNumberOfProcessors);
+    system_win32_info(info, system_platform.architecture, "GetSystemInfo");
 }
+
+static VOID WINAPI system_get_native_info(LPSYSTEM_INFO info)
+{
+    system_win32_info(info, system_platform.native_architecture, "GetNativeSystemInfo");
+}
+
 static BOOL WINAPI hook_kernel32_global_memory_status_ex(LPMEMORYSTATUSEX status)
 {
     BOOL result = ((__typeof__(&GlobalMemoryStatusEx))(uintptr_t)kernel32_exports[2].function->target)(status);
@@ -138,56 +112,20 @@ static WORD WINAPI hook_kernel32_get_maximum_processor_group_count(void)
     trace_log("处理器组画像生成：count=1");
     return 1;
 }
-static BOOL WINAPI hook_kernel32_get_system_cpu_set_information(PSYSTEM_CPU_SET_INFORMATION information, ULONG length, PULONG returned, HANDLE process, ULONG flags)
+static BOOL WINAPI system_cpu_set_information(SYSTEM_CPU_SET_INFORMATION *information,
+    ULONG length, PULONG returned, HANDLE process, ULONG flags)
 {
-    ULONG required = hardware_logical_processors() * sizeof(SYSTEM_CPU_SET_INFORMATION);
+    ULONG required = hardware_logical_processors() * sizeof(*information);
     *returned = required;
-    if (length < required) { SetLastError(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    for (unsigned i = 0; i < hardware_logical_processors(); ++i) {
-        SYSTEM_CPU_SET_INFORMATION local = {0};
-        local.Size = sizeof(local); local.Type = CpuSetInformation;
-        local.CpuSet.Id = 0x100 + i; local.CpuSet.Group = 0;
-        local.CpuSet.LogicalProcessorIndex = (BYTE)i;
-        local.CpuSet.CoreIndex = (BYTE)(i < 16 ? i / 2 : i - 8);
-        local.CpuSet.LastLevelCacheIndex = 0; local.CpuSet.NumaNodeIndex = 0;
-        local.CpuSet.EfficiencyClass = i < 16 ? 1 : 0;
-        information[i] = local;
+    if (length < required) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
     }
+    hardware_cpu_set_write(information);
     trace_log("GetSystemCpuSetInformation 画像生成：bytes=%lu", required);
     return TRUE;
 }
-static VOID WINAPI hook_kernelbase_get_system_info(LPSYSTEM_INFO info)
-{
-    SYSTEM_INFO local = {0};
-    local.wProcessorArchitecture = system_platform.architecture;
-    local.dwPageSize = g_page_size;
-    local.lpMinimumApplicationAddress = (PVOID)(uintptr_t)system_platform.minimum_address;
-    local.lpMaximumApplicationAddress = (PVOID)(uintptr_t)system_platform.maximum_address;
-    local.dwActiveProcessorMask = (DWORD_PTR)hardware_processor_mask();
-    local.dwNumberOfProcessors = hardware_logical_processors();
-    local.dwProcessorType = local.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 ? PROCESSOR_AMD_X8664 : PROCESSOR_INTEL_PENTIUM;
-    local.dwAllocationGranularity = g_allocation_granularity;
-    local.wProcessorLevel = (WORD)hardware_signature_family();
-    local.wProcessorRevision = (WORD)((hardware_signature_model() << 8) | (g_hardware_profile.cpu_signature & 15));
-    *info = local;
-    trace_log("GetSystemInfo 画像生成：processors=%lu", local.dwNumberOfProcessors);
-}
-static VOID WINAPI hook_kernelbase_get_native_system_info(LPSYSTEM_INFO info)
-{
-    SYSTEM_INFO local = {0};
-    local.wProcessorArchitecture = system_platform.native_architecture;
-    local.dwPageSize = g_page_size;
-    local.lpMinimumApplicationAddress = (PVOID)(uintptr_t)system_platform.minimum_address;
-    local.lpMaximumApplicationAddress = (PVOID)(uintptr_t)system_platform.maximum_address;
-    local.dwActiveProcessorMask = (DWORD_PTR)hardware_processor_mask();
-    local.dwNumberOfProcessors = hardware_logical_processors();
-    local.dwProcessorType = local.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 ? PROCESSOR_AMD_X8664 : PROCESSOR_INTEL_PENTIUM;
-    local.dwAllocationGranularity = g_allocation_granularity;
-    local.wProcessorLevel = (WORD)hardware_signature_family();
-    local.wProcessorRevision = (WORD)((hardware_signature_model() << 8) | (g_hardware_profile.cpu_signature & 15));
-    *info = local;
-    trace_log("GetNativeSystemInfo 画像生成：processors=%lu", local.dwNumberOfProcessors);
-}
+
 static BOOL WINAPI hook_kernelbase_global_memory_status_ex(LPMEMORYSTATUSEX status)
 {
     BOOL result = ((__typeof__(&GlobalMemoryStatusEx))(uintptr_t)kernelbase_exports[2].function->target)(status);
@@ -247,52 +185,28 @@ static WORD WINAPI hook_kernelbase_get_maximum_processor_group_count(void)
     trace_log("处理器组画像生成：count=1");
     return 1;
 }
-static BOOL WINAPI hook_kernelbase_get_system_cpu_set_information(PSYSTEM_CPU_SET_INFORMATION information, ULONG length, PULONG returned, HANDLE process, ULONG flags)
-{
-    ULONG required = hardware_logical_processors() * sizeof(SYSTEM_CPU_SET_INFORMATION);
-    *returned = required;
-    if (length < required) { SetLastError(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    for (unsigned i = 0; i < hardware_logical_processors(); ++i) {
-        SYSTEM_CPU_SET_INFORMATION local = {0};
-        local.Size = sizeof(local); local.Type = CpuSetInformation;
-        local.CpuSet.Id = 0x100 + i; local.CpuSet.Group = 0;
-        local.CpuSet.LogicalProcessorIndex = (BYTE)i;
-        local.CpuSet.CoreIndex = (BYTE)(i < 16 ? i / 2 : i - 8);
-        local.CpuSet.LastLevelCacheIndex = 0; local.CpuSet.NumaNodeIndex = 0;
-        local.CpuSet.EfficiencyClass = i < 16 ? 1 : 0;
-        information[i] = local;
-    }
-    trace_log("GetSystemCpuSetInformation 画像生成：bytes=%lu", required);
-    return TRUE;
-}
+
 static NTSTATUS WINAPI hook_ntdll_nt_query_system_information(SYSTEM_INFORMATION_CLASS info_class, PVOID info, ULONG length, PULONG returned)
 {
-    if ((ULONG)info_class == SYSTEM_CLASS_LOGICAL_PROCESSOR_INFORMATION) return topo_nt(false, RelationAll, info, length, returned);
-    union { system_basic_information_t basic; system_kernel_debugger_information_t debugger; } local = {0};
-    ULONG required = 0;
-    if ((ULONG)info_class == SYSTEM_CLASS_BASIC_INFORMATION) {
-        local.basic.timer_resolution = 156250; local.basic.page_size = g_page_size;
-        local.basic.physical_pages = (ULONG)(g_hardware_profile.memory_bytes / g_page_size);
-        local.basic.highest_page = local.basic.physical_pages - 1;
-        local.basic.allocation_granularity = g_allocation_granularity;
-        local.basic.minimum_address = (ULONG_PTR)system_platform.minimum_address;
-        local.basic.maximum_address = (ULONG_PTR)system_platform.maximum_address;
-        local.basic.active_mask = (KAFFINITY)hardware_processor_mask(); local.basic.processors = (CCHAR)hardware_logical_processors();
-        required = sizeof(local.basic);
-    } else if ((ULONG)info_class == SYSTEM_CLASS_KERNEL_DEBUGGER_INFORMATION) { local.debugger.not_present = TRUE; required = sizeof(local.debugger); }
-    else return ((__typeof__(&NtQuerySystemInformation))(uintptr_t)ntdll_exports[0].function->target)(info_class, info, length, returned);
-    if (returned) *returned = required;
-    if (length < required) return (NTSTATUS)0xc0000004;
-    memcpy(info, &local, required);
-    trace_log("NtQuerySystemInformation 画像生成：class=%lu，bytes=%lu", (ULONG)info_class, required);
-    return 0;
+    switch ((ULONG)info_class) {
+    case SYSTEM_CLASS_BASIC_INFORMATION:
+        return system_write_basic((ULONG_PTR)system_platform.minimum_address,
+            (ULONG_PTR)system_platform.maximum_address, info, length, returned);
+    case SYSTEM_CLASS_KERNEL_DEBUGGER_INFORMATION:
+        return system_write_debugger(info, length, returned);
+    case SYSTEM_CLASS_LOGICAL_PROCESSOR_INFORMATION:
+        return system_nt_topology(false, RelationAll, info, length, returned);
+    default:
+        return ((__typeof__(&NtQuerySystemInformation))ntdll_exports[0].function->target)(
+            info_class, info, length, returned);
+    }
 }
-static NTSTATUS WINAPI hook_ntdll_nt_query_system_information_ex(SYSTEM_INFORMATION_CLASS info_class, PVOID input, ULONG input_length, PVOID info, ULONG length, PULONG returned)
+
+static NTSTATUS WINAPI hook_ntdll_nt_query_system_information_ex(SYSTEM_INFORMATION_CLASS info_class,
+    PVOID input, ULONG input_length, PVOID info, ULONG length, PULONG returned)
 {
-    if ((ULONG)info_class != SYSTEM_CLASS_LOGICAL_PROCESSOR_AND_GROUP_INFORMATION) return ((__typeof__(&NtQuerySystemInformationEx))(uintptr_t)ntdll_exports[1].function->target)(info_class, input, input_length, info, length, returned);
-    LOGICAL_PROCESSOR_RELATIONSHIP relation = *(LOGICAL_PROCESSOR_RELATIONSHIP *)input;
-    if (!hardware_relation_known(relation)) return ((__typeof__(&NtQuerySystemInformationEx))(uintptr_t)ntdll_exports[1].function->target)(info_class, input, input_length, info, length, returned);
-    return topo_nt(true, relation, info, length, returned);
+    return system_nt_query_information_ex((__typeof__(&NtQuerySystemInformationEx))ntdll_exports[1].function->target,
+        info_class, input, input_length, info, length, returned);
 }
 
 HANDLER_INSTRUCTION_ENTRY(system_nt_query_system_information_instruction,
@@ -306,8 +220,8 @@ API_SYSCALL(NtQuerySystemInformationEx, system_nt_query_system_information_ex_in
 API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);
 
 static api_export_define_t kernel32_exports[12] = {
-    API_EXPORT(GetSystemInfo, hook_kernel32_get_system_info),
-    API_EXPORT(GetNativeSystemInfo, hook_kernel32_get_native_system_info),
+    API_EXPORT(GetSystemInfo, system_get_info),
+    API_EXPORT(GetNativeSystemInfo, system_get_native_info),
     API_EXPORT(GlobalMemoryStatusEx, hook_kernel32_global_memory_status_ex),
     API_EXPORT(GlobalMemoryStatus, hook_kernel32_global_memory_status),
     API_EXPORT(GetPhysicallyInstalledSystemMemory, hook_kernel32_get_physically_installed_system_memory),
@@ -317,13 +231,13 @@ static api_export_define_t kernel32_exports[12] = {
     API_EXPORT(GetActiveProcessorGroupCount, hook_kernel32_get_active_processor_group_count),
     API_EXPORT(GetMaximumProcessorCount, hook_kernel32_get_maximum_processor_count),
     API_EXPORT(GetMaximumProcessorGroupCount, hook_kernel32_get_maximum_processor_group_count),
-    API_EXPORT(GetSystemCpuSetInformation, hook_kernel32_get_system_cpu_set_information),
+    API_EXPORT(GetSystemCpuSetInformation, system_cpu_set_information),
 };
 API_EXPORT_MODULE(L"kernel32.dll", kernel32_exports);
 
 static api_export_define_t kernelbase_exports[13] = {
-    API_EXPORT(GetSystemInfo, hook_kernelbase_get_system_info),
-    API_EXPORT(GetNativeSystemInfo, hook_kernelbase_get_native_system_info),
+    API_EXPORT(GetSystemInfo, system_get_info),
+    API_EXPORT(GetNativeSystemInfo, system_get_native_info),
     API_EXPORT(GlobalMemoryStatusEx, hook_kernelbase_global_memory_status_ex),
     API_EXPORT(GlobalMemoryStatus, hook_kernelbase_global_memory_status),
     API_EXPORT(GetPhysicallyInstalledSystemMemory, hook_kernelbase_get_physically_installed_system_memory),
@@ -334,7 +248,7 @@ static api_export_define_t kernelbase_exports[13] = {
     API_EXPORT(GetActiveProcessorGroupCount, hook_kernelbase_get_active_processor_group_count),
     API_EXPORT(GetMaximumProcessorCount, hook_kernelbase_get_maximum_processor_count),
     API_EXPORT(GetMaximumProcessorGroupCount, hook_kernelbase_get_maximum_processor_group_count),
-    API_EXPORT(GetSystemCpuSetInformation, hook_kernelbase_get_system_cpu_set_information),
+    API_EXPORT(GetSystemCpuSetInformation, system_cpu_set_information),
 };
 API_EXPORT_MODULE(L"kernelbase.dll", kernelbase_exports);
 

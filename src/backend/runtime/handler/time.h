@@ -1,0 +1,7 @@
+#pragma once
+
+#include <winternl.h>
+
+NTSYSAPI NTSTATUS NTAPI NtDelayExecution(BOOLEAN, PLARGE_INTEGER);
+NTSYSAPI NTSTATUS NTAPI NtQueryPerformanceCounter(PLARGE_INTEGER, PLARGE_INTEGER);
+NTSYSAPI BOOL NTAPI RtlQueryPerformanceCounter(PLARGE_INTEGER);

@@ -184,13 +184,6 @@ static const struct {
 
 ### 输出接口
 
-```c
-/* hardware.h：无项目锁、非VEH；返回私有堆UTF-8字符串，由调用方common_free。
- * UTF-16 代理对编码为对应码点，孤立代理项以 \uXXXX 保留；分配失败沿 common。 */
-char * hardware_utf8(const wchar_t * text);
-
-```
-
 共享画像输出类型及转换接口声明在 hardware.h：
 
 **类型定义位置：** `src/backend/runtime/handler/hardware/hardware.h`（`struct hardware_value`）。
@@ -422,7 +415,6 @@ GUEST API、WMI 与 HOST 的共享页格式化都直接调用 `hardware_query_cp
 | `g_hardware_profile` | `hardware.c` 持有的唯一进程期只读画像，guest 执行前建立；API、COM、指令、WMI、DXGI 与共享页只读借用，不复制或另存第二份 |
 | 承载 `PEB.NumberOfProcessors` | `hardware_init` 在 guest 执行前写入；后续查询不修改 |
 | 地址空间元数据 | 由 [system 的 `system_platform_t`](../system.md#系统信息与处理器查询) 持有，`system_init` 写入后只读；hardware 只提供固定画像及专项生成 |
-| `hardware_utf8` 返回值 | 私有堆 UTF-8 字符串，由调用方 `common_free` |
 | `hardware_value_t` 与注册表目录 | `value` 存储与生成内容归调用方；目录由 `hardware_registry_find` 返回静态借用，调用方不释放目录或枚举名称，`name` 只在调用中借用 |
 
 硬件生成器交付数据、状态和长度，device handler 写入本次结果并同步返回（范围见[直接完成与输出](#直接完成与输出)）；文件对象及输出内存归调用方。注册表子键的真实句柄、打开与关闭沿 Windows，不维护键句柄寿命状态。

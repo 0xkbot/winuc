@@ -93,16 +93,7 @@ static void loader_guest_start(uc_engine * uc, uintptr_t target,
     bool dll = uc->win_image_kind == UC_WIN_IMAGE_PE_DLL;
     uc_err error = UC_ERR_OK;
     if (pe && init) {
-        BYTE * image = (BYTE *)(uintptr_t)uc->win_image_base;
-        IMAGE_NT_HEADERS * nt = (IMAGE_NT_HEADERS *)(image + ((IMAGE_DOS_HEADER *)image)->e_lfanew);
-        DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
-        if (rva) {
-            IMAGE_TLS_DIRECTORY * tls = (IMAGE_TLS_DIRECTORY *)(image + rva);
-            PIMAGE_TLS_CALLBACK * callbacks = (PIMAGE_TLS_CALLBACK *)(uintptr_t)tls->AddressOfCallBacks;
-            if (callbacks)
-                for (size_t i = 0; callbacks[i]; ++i)
-                    callbacks[i]((PVOID)image, DLL_PROCESS_ATTACH, NULL);
-        }
+        loader_image_tls_notify((uintptr_t)uc->win_image_base, DLL_PROCESS_ATTACH, NULL);
         if (dll && uc->win_entry && !loader_dll_start(uc, (uintptr_t)uc->win_entry, false))
             error = UC_ERR_MAP;
     }
@@ -111,7 +102,7 @@ static void loader_guest_start(uc_engine * uc, uintptr_t target,
         if (dll && target == (uintptr_t)uc->win_entry && !copied) {
             if (!loader_dll_start(uc, target, true)) error = UC_ERR_MAP;
         } else {
-            if (!copied && uc->win_image_kind == UC_WIN_IMAGE_PE_EXE) {
+            if (!copied && uc->win_image_kind == UC_WIN_IMAGE_PE_EXE && target == uc->win_entry) {
                 uintptr_t peb = (uintptr_t)NtCurrentTeb()->ProcessEnvironmentBlock;
                 loader_invoke(target, &peb, 1);
             } else {
@@ -130,7 +121,7 @@ static void loader_guest_start(uc_engine * uc, uintptr_t target,
 }
 
 uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
-    uint64_t count, bool init, uint64_t until, uint64_t timeout, int * completed)
+    size_t count, bool init, uint64_t until, uint64_t timeout, int * completed)
 {
     *completed = 0;
     uintptr_t target = (uintptr_t)(entry ? uc->win_image_base + entry : uc->win_entry);
@@ -148,6 +139,7 @@ uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
     if (error != UC_ERR_OK) return error;
     runtime_host_tls_t * tls = common_thread_tls();
     uintptr_t sp = (uintptr_t)tls->context.views.guest.stack_base - 0x100;
+    uc_win_run_code_segment(uc);
     runtime_cpu_state_t cpu = {0};
     uc_win_cpu_state_get(uc, &cpu);
     cpu.pc = (uintptr_t)loader_guest_start;
@@ -191,8 +183,8 @@ uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
     return error;
 }
 
-uc_err loader_close(uc_engine * uc)
+void loader_close(uc_engine * uc)
 {
     loader_image_detach(uc);
-    return runtime_close(uc);
+    runtime_close(uc);
 }

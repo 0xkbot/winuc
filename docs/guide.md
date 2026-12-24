@@ -121,7 +121,7 @@ PowerShell 脚本保存为带 BOM 的 UTF-8，使 Windows PowerShell 5.1 按 UTF
 
 ### 编译模式与关键选项
 
-仅构建 L1 common 时，在同一 clang-cl / MSVC 环境中使用 `cmake -S . -B build/common-x64 -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=RelWithDebInfo -DUC_WIN_COMMON_ONLY=ON`，然后执行 `cmake --build build/common-x64`。x86 使用对应 MSVC 环境并追加 `-DCMAKE_C_FLAGS=-m32`。此入口生成 `ucwin_backend` 的 core、pe、trace 对象，不编排 Unicorn、runtime、loader、签名或汇编；完整后端仍使用下述构建入口。
+仅构建 L1 common 时，在同一 clang-cl / MSVC 环境中使用 `cmake -S . -B build/common-x64 -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=RelWithDebInfo -DUC_WIN_COMMON_ONLY=ON`，然后执行 `cmake --build build/common-x64`。x86 使用对应 MSVC 环境并追加 `-DCMAKE_C_FLAGS=-m32`。此入口生成 `ucwin_backend` 的 core 和 trace 对象，core 直接编入共用的 PE 导出读取。完整后端使用常规构建入口。
 
 独立构建 runtime 对象时，可在相同工具链配置中设置 `-DUC_WIN_RUNTIME_ONLY=ON`；该入口编译 common、api/context 及 execute、thread、exception、time、memory，产物为对象文件。完整 DLL 由 `scripts/build.ps1` 构建，并链接线程身份比较所需的 `kernelbase`（[CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles)）。
 

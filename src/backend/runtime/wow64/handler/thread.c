@@ -1,11 +1,8 @@
 #include "backend/runtime/wow64/native.h"
 #include "backend/runtime/api/api.h"
+#include "backend/runtime/handler/thread_api.h"
+#include "backend/runtime/handler/thread_context_amd64.h"
 #include "sigdb_exports.h"
-
-NTSYSAPI NTSTATUS NTAPI NtSuspendThread(HANDLE thread, PULONG previous_count);
-NTSYSAPI NTSTATUS NTAPI NtResumeThread(HANDLE thread, PULONG previous_count);
-NTSYSAPI NTSTATUS NTAPI NtGetContextThread(HANDLE thread, PCONTEXT context);
-NTSYSAPI NTSTATUS NTAPI NtSetContextThread(HANDLE thread, PCONTEXT context);
 
 typedef NTSTATUS (NTAPI *nt_suspend_resume_t)(HANDLE, PULONG);
 typedef NTSTATUS (NTAPI *nt_context_t)(HANDLE, PCONTEXT);
@@ -13,45 +10,10 @@ typedef NTSTATUS (NTAPI *nt_context_t)(HANDLE, PCONTEXT);
 enum { THREAD_NT_SUSPEND, THREAD_NT_RESUME, THREAD_NT_GET, THREAD_NT_SET };
 static api_export_define_t ntdll_exports[4];
 
-static NTSTATUS guest_context_flags(const CONTEXT *guest, DWORD *flags)
-{
-    __try {
-        *flags = *(const volatile DWORD *)&guest->ContextFlags;
-    } __except (GetExceptionCode() == (DWORD)0xc0000005u
-        || GetExceptionCode() == (DWORD)0xc0000006u
-        ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        return (NTSTATUS)0xc0000005u;
-    }
-    return 0;
-}
-
-static NTSTATUS guest_context_copy(CONTEXT *destination, CONTEXT *source, DWORD flags,
-    const uint64_t *debug)
-{
-    __try {
-        if (debug) flags &= ~(CONTEXT_DEBUG_REGISTERS & ~CONTEXT_AMD64);
-        NTSTATUS status = wow64_rtl_copy_context(destination, flags, source);
-        if (status >= 0 && debug) {
-            /* Preserve the branch trace fields returned by the original NT call. */
-            destination->Dr0 = debug[0];
-            destination->Dr1 = debug[1];
-            destination->Dr2 = debug[2];
-            destination->Dr3 = debug[3];
-            destination->Dr6 = debug[4];
-            destination->Dr7 = debug[5];
-        }
-        return status;
-    } __except (GetExceptionCode() == (DWORD)0xc0000005u
-        || GetExceptionCode() == (DWORD)0xc0000006u
-        ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        return (NTSTATUS)0xc0000005u;
-    }
-}
-
 static NTSTATUS thread_context(void *uc, CONTEXT *guest, bool output)
 {
     DWORD flags = 0;
-    NTSTATUS status = guest_context_flags(guest, &flags);
+    NTSTATUS status = thread_context_flags_amd64(guest, &flags);
     if (status < 0) return status;
 
     runtime_cpu_state_t cpu = {0};
@@ -64,10 +26,10 @@ static NTSTATUS thread_context(void *uc, CONTEXT *guest, bool output)
         wow64_context_flags() | CONTEXT_DEBUG_REGISTERS);
     if (output) {
         wow64_context_guest_export(&cpu, local);
-        return guest_context_copy(guest, local, flags, include_debug ? debug : NULL);
+        return thread_context_copy_amd64(wow64_rtl_copy_context, guest, local, flags, include_debug ? debug : NULL);
     }
 
-    status = guest_context_copy(local, guest, flags, NULL);
+    status = thread_context_copy_amd64(wow64_rtl_copy_context, local, guest, flags, NULL);
     if (status < 0) return status;
     local->ContextFlags &= flags;
     gaddr_t fs_base = cpu.segment[4].base;

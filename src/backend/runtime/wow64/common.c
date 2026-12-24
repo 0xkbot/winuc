@@ -3,20 +3,12 @@
 
 extern const uint32_t wow64_tls_block_offset;
 
-static void write_line(HANDLE file, const char * prefix, uint64_t prefix_size,
-    const char * format, va_list args)
+static bool trace_write_chunk(HANDLE file, const char *bytes, DWORD size, DWORD *written)
 {
-    va_list copy;
-    va_copy(copy, args);
-    uint64_t body_size = trace_format_body(NULL, format, copy);
-    va_end(copy);
-    char * text = __builtin_alloca(prefix_size + body_size + 1);
-    if (prefix_size) __builtin_memcpy(text, prefix, prefix_size);
-    trace_format_body(text + prefix_size, format, args);
-    uint64_t size = prefix_size + body_size;
-    text[size++] = '\n';
     IO_STATUS_BLOCK io = {0};
-    wow64_nt_write_file(file, NULL, NULL, NULL, &io, text, (ULONG)size, NULL, NULL);
+    NTSTATUS status = wow64_nt_write_file(file, NULL, NULL, NULL, &io, (void *)bytes, size, NULL, NULL);
+    *written = (DWORD)io.Information;
+    return NT_SUCCESS(status);
 }
 
 void wow64_native_trace(const char * format, ...)
@@ -24,13 +16,12 @@ void wow64_native_trace(const char * format, ...)
     DWORD tid = (DWORD)__readgsqword(0x48); /* TEB64.ClientId.UniqueThread */
     LARGE_INTEGER counter = {0};
     wow64_rtl_query_performance_counter(&counter);
-    char prefix[sizeof("[tid=4294967295 t=18446744073709551615] ")] = {0};
-    uint64_t prefix_size = trace_format_prefix(prefix, tid, (uint64_t)counter.QuadPart);
     uint64_t file = 0;
     __builtin_memcpy(&file, wow64_native_tls_module() + wow64_tls_block_offset, sizeof(file));
     va_list args;
     va_start(args, format);
-    write_line((HANDLE)(uintptr_t)file, prefix, prefix_size, format, args);
+    trace_write_line((HANDLE)(uintptr_t)file, true, tid, (uint64_t)counter.QuadPart,
+        format, args, trace_write_chunk);
     va_end(args);
 }
 
@@ -38,7 +29,8 @@ __declspec(noreturn) void wow64_native_failure(const char * format, ...)
 {
     va_list args;
     va_start(args, format);
-    write_line((HANDLE)(uintptr_t)trace_fault_file, NULL, 0, format, args);
+    trace_write_line((HANDLE)(uintptr_t)trace_fault_file, false, 0, 0,
+        format, args, trace_write_chunk);
     va_end(args);
     wow64_nt_terminate_process(WOW64_CURRENT_PROCESS, (NTSTATUS)0xc0000001u);
     __builtin_unreachable();

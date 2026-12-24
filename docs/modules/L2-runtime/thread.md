@@ -49,7 +49,7 @@ void runtime_tls_prepare(void);
  * Suspend/Resume 在身份锁外读写暂停现场；样本负责这些调用及目标生命周期的同步，
  * 身份锁不保护样本操作顺序，不跨原 Windows 调用或现场安装持有。 */
 typedef struct runtime_thread_record {
-    uint64_t identity_handle;    /* 自有真实当前线程句柄，独立于样本句柄。 */
+    HANDLE identity_handle;      /* 自有真实当前线程句柄，独立于样本句柄。 */
     BYTE * teb;                   /* 目标线程承载 ABI 的真实 TEB，配对期间借用。 */
     uc_engine * runtime_thread_uc;   /* 本真实线程唯一 Uc 的权威槽。 */
     struct runtime_thread_record * next; /* 身份叶锁保护，仅借用各线程记录。 */
@@ -62,7 +62,7 @@ typedef struct runtime_thread_record {
  * 按线程对象身份查全局身份链，返回内嵌记录的借用指针；未配对返回 NULL，已配对的 Uc 槽可为空。
  * 可能等待身份叶锁，不等待目标线程完成执行；只定位，不读写目标 CPU；调用方可在本次上下文中按目标数据布局普通读写，不执行目标 Uc。
  * 身份叶锁只保护定位，返回后由样本维持同步及生命周期，不延长对象寿命。 */
-runtime_thread_record_t * runtime_thread_find(uint64_t handle);
+runtime_thread_record_t * runtime_thread_find(HANDLE handle);
 ```
 
 ### TLS 视图与注销内部声明
@@ -102,11 +102,15 @@ void runtime_thread_unregister(void);
 GetThreadContext 需要 THREAD_GET_CONTEXT，SetThreadContext 需要 THREAD_SET_CONTEXT，而 GetThreadId 需要 THREAD_QUERY_INFORMATION 或 THREAD_QUERY_LIMITED_INFORMATION；因此前两者的合法输入不保证满足线程 ID 查询条件。本次绑定的原 Get/Set 先消费请求，权限或参数失败直接返回原错误；成功后 handler 才通过身份匹配定位 Uc，执行自定义 CPU 任务。身份匹配只用于关联，不取代原调用，也不增加权限预查。依据：[GetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadcontext)、[SetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadcontext)、[GetThreadId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadid)。对象身份按 [CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles) 的 BOOL 结果消费。
 
 ```c
-/* 全局线程记录的唯一身份链与叶锁，归 runtime/thread.c；runtime.h 声明 extern，
- * context_env_open/close 在同一叶锁内发布/摘除配对记录，thread 的关联与查询使用同一存储。
+/* 全局线程记录的唯一身份链与叶锁，归 runtime/thread.c。
  * 身份叶锁内只定位/维护记录及 Uc 槽，不访问 guest 内容或分配释放资源。 */
-runtime_thread_record_t * thread_record_head;
-SRWLOCK thread_index_lock = SRWLOCK_INIT;
+static runtime_thread_record_t * thread_record_head;
+static SRWLOCK thread_index_lock = SRWLOCK_INIT;
+
+/* 本线程的配对建立帧交付真实身份句柄的所有权及借用的 TEB 地址，身份叶锁内发布记录。 */
+void runtime_thread_identity_open(runtime_thread_record_t *record, HANDLE identity, BYTE *teb);
+/* 本线程配对结束时先摘链，再在锁外关闭自有句柄，实际关闭失败沿 common。 */
+void runtime_thread_identity_close(runtime_thread_record_t *record);
 
 /* 本线程 HOST、VEH 外、无项目锁；配对记录已发布，uc 借用至 unregister。
  * 可等待身份叶锁。 */
@@ -118,7 +122,7 @@ void runtime_thread_register(uc_engine * uc);
 void runtime_thread_detach(void);
 ```
 
-配对建立时使用 [DuplicateHandle](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-duplicatehandle) 将当前线程伪句柄转为自有真实句柄：源、目标均为本进程，不继承，使用 DUPLICATE_SAME_ACCESS。该句柄独立于样本句柄。Uc 注销时保留句柄，解除配对时由 context 在记录摘链、释放身份叶锁后关闭。
+配对建立时使用 [DuplicateHandle](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-duplicatehandle) 将当前线程伪句柄转为自有真实句柄：源、目标均为本进程，不继承，使用 DUPLICATE_SAME_ACCESS。context 将其交付 thread。Uc 注销时保留句柄，解除配对时由 thread 摘链并在释放身份叶锁后关闭。
 
 ### 后端线程 TLS 统一布局
 
@@ -223,7 +227,7 @@ flowchart TD
     WHICH -->|否| OWNER["公开 Uc 未按约定关闭<br/>detach 不代为销毁或移交实例"]
     FREEUC --> FREETHREAD["call_close 释放待返回记录<br/>样本通知结束后仅释放样本表 allocation<br/>释放自有 HOST 栈、关闭日志"]
     OWNER --> FREETHREAD
-    FREETHREAD --> UNPAIR["context_env_close：身份叶锁内摘链<br/>锁外释放 HOST 存储、关闭身份句柄<br/>最后清空 common_host_tls_slot"]
+    FREETHREAD --> UNPAIR["context_env_close：thread 摘链并在锁外关闭身份句柄<br/>context 释放 HOST 存储后清空 common_host_tls_slot"]
     UNPAIR --> SYSTEM["Windows 继续通知及系统 TLS / 原 GUEST 栈回收"]
     PAIR -.持有至解除配对.-> UNPAIR
     THREAD -.持有至线程退出.-> FREETHREAD

@@ -1,4 +1,5 @@
 #include "api.h"
+#include "backend/common/pe_exports.h"
 #include "../handler/wbem/wbem.h"
 #include "../handler/dxgi.h"
 #include <psapi.h>
@@ -28,19 +29,31 @@ typedef VOID (CALLBACK * PLDR_DLL_NOTIFICATION_FUNCTION)(ULONG,
 #define LDR_DLL_NOTIFICATION_REASON_UNLOADED 2
 NTSYSAPI NTSTATUS NTAPI LdrRegisterDllNotification(ULONG flags,
     PLDR_DLL_NOTIFICATION_FUNCTION callback, PVOID context, PVOID * cookie);
+NTSYSAPI NTSTATUS NTAPI LdrLockLoaderLock(ULONG flags, ULONG *disposition, ULONG_PTR *cookie);
+NTSYSAPI NTSTATUS NTAPI LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie);
 
 
-__declspec(allocate("ucapi$a")) const api_export_module_t * const api_exports_begin = NULL;
-__declspec(allocate("ucapi$z")) const api_export_module_t * const api_exports_end = NULL;
-__declspec(allocate("ucsys$a")) const api_export_module_t * const api_syscalls_begin = NULL;
-__declspec(allocate("ucsys$z")) const api_export_module_t * const api_syscalls_end = NULL;
+__declspec(allocate("ucapi$a")) __attribute__((used))
+static const api_export_module_t * const api_exports_begin = NULL;
+__declspec(allocate("ucapi$z")) __attribute__((used))
+static const api_export_module_t * const api_exports_end = NULL;
+__declspec(allocate("ucsys$a")) __attribute__((used))
+static const api_export_module_t * const api_syscalls_begin = NULL;
+__declspec(allocate("ucsys$z")) __attribute__((used))
+static const api_export_module_t * const api_syscalls_end = NULL;
 
+typedef struct api_forwarder {
+    api_export_t *source;
+    const char *module, *symbol;
+} api_forwarder_t;
 typedef struct api_module {
     gaddr_t base;
     uint64_t size;
     wchar_t * name;
     api_export_t * exports;
     uint64_t export_count;
+    api_forwarder_t *forwarders;
+    uint64_t forwarder_count;
     char * names;
 } api_module_t;
 typedef struct api_method_location {
@@ -83,7 +96,7 @@ static api_export_t * export_find(api_module_t * module, gaddr_t target)
     for (uint64_t i = 0; i < module->export_count; ++i) {
         api_export_t * function = &module->exports[i];
         /* Forwarders name another module's code; only its actual owner matches it. */
-        if (!function->target || function->target != target) continue;
+        if (function->target != target || function->target != module->base + function->rva) continue;
         unsigned weight = (function->hook ? 4u : 0u) + (function->signature ? 2u : 0u) + (function->name ? 1u : 0u);
         unsigned selected_weight = selected ? (selected->hook ? 4u : 0u) + (selected->signature ? 2u : 0u) + (selected->name ? 1u : 0u) : 0;
         if (!selected || weight > selected_weight) selected = function;
@@ -146,29 +159,42 @@ static void module_aliases(api_module_t * module)
 {
     for (uint64_t i = 0; i < module->export_count; ++i) {
         api_export_t * function = &module->exports[i];
-        if (!function->target) continue;
+        if (!function->target || function->target != module->base + function->rva) continue;
         api_export_t * actual = export_find(module, function->target);
         function->hook = actual->hook;
         function->signature = actual->signature;
     }
 }
 
+static api_export_t *export_named(const api_module_t *module, const char *name)
+{
+    for (uint64_t i = 0; i < module->export_count; ++i) {
+        api_export_t *function = &module->exports[i];
+        if (function->name && !strcmp(function->name, name)) return function;
+    }
+    return NULL;
+}
+
 static void module_bind(api_module_t * module)
 {
     UNICODE_STRING name = {(USHORT)(wcslen(module->name) * 2), 0, module->name};
+    for (uint64_t i = 0; i < module->export_count; ++i) {
+        api_export_t *function = &module->exports[i];
+        function->hook = 0;
+        function->signature = function->name ? sigdb_find(function->name) : NULL;
+    }
+    for (uint64_t i = 0; i < module->forwarder_count; ++i)
+        module->forwarders[i].source->target = 0;
     for (const api_export_module_t * const * registered = &api_exports_begin + 1;
          registered < &api_exports_end; ++registered) {
         const api_export_module_t * definition = *registered;
         if (!module_name_equal(definition->name, &name)) continue;
         for (uint64_t i = 0; i < definition->count; ++i) {
-            api_export_define_t * binding = &definition->exports[i];
-            for (uint64_t j = 0; j < module->export_count; ++j) {
-                api_export_t * function = &module->exports[j];
-                if (!function->name || strcmp(function->name, binding->name)) continue;
-                function->hook = binding->hook;
-                function->signature = binding->signature;
-                if (function->target) binding->function = function;
-            }
+            const api_export_define_t *binding = &definition->exports[i];
+            api_export_t *function = export_named(module, binding->name);
+            if (!function) continue;
+            function->hook = binding->hook;
+            function->signature = binding->signature;
         }
     }
     module_aliases(module);
@@ -208,95 +234,118 @@ static void method_location(api_method_location_t * location, gaddr_t target)
     }
 }
 
-void api_methods_record(api_export_t * methods, uint64_t count)
+void api_methods_record(api_export_t *methods, uint64_t count)
 {
+    /* api_init is the sole producer of new positions. Loader notifications may
+     * update targets of published methods while the system queries below run. */
+    uint64_t old_count = api_method_location_count;
+    api_method_location_t *positions = common_alloc((old_count + count) * sizeof(*positions));
+    uint64_t published = old_count;
     for (uint64_t i = 0; i < count; ++i) {
         if (!methods[i].target) continue; /* No adapter means no DXGI method was obtained. */
-        api_method_location_t * location = &api_method_locations[api_method_location_count++];
-        location->function = &methods[i];
-        method_location(location, methods[i].target);
+        api_method_location_t *position = &positions[published++];
+        position->function = &methods[i];
+        method_location(position, methods[i].target);
     }
+
+    AcquireSRWLockExclusive(&api_lock);
+    api_method_location_t *old = api_method_locations;
+    if (old_count) memcpy(positions, old, (size_t)(old_count * sizeof(*positions)));
+    api_method_locations = positions;
+    api_method_location_count = published;
+    ReleaseSRWLockExclusive(&api_lock);
+    if (old) common_free(old);
 }
 
-static void module_forwarders(void)
+static gaddr_t forwarder_target(const api_forwarder_t *forwarder)
 {
-    /* Windows serializes real module notifications. All image reads happen before
-     * taking the index leaf lock; only copied names and final metadata are used inside. */
-    AcquireSRWLockExclusive(&api_lock);
-    for (uint64_t m = 0; m < api_module_count; ++m) module_bind(api_modules[m]);
-    ReleaseSRWLockExclusive(&api_lock);
-    bool changed = false;
-    do {
-    changed = false;
-    for (uint64_t m = 0; m < api_module_count; ++m) {
-        api_module_t * module = api_modules[m];
-        UNICODE_STRING owner_name = {(USHORT)(wcslen(module->name) * 2), 0, module->name};
-        const IMAGE_NT_HEADERS * headers = module_headers(module->base);
-        IMAGE_DATA_DIRECTORY directory = headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-        for (uint64_t i = 0; i < module->export_count; ++i) {
-            api_export_t * forward = &module->exports[i];
-            if (!forward->rva || forward->rva < directory.VirtualAddress
-                || forward->rva - directory.VirtualAddress >= directory.Size) continue;
-            const char * source = (const char *)(uintptr_t)(module->base + forward->rva);
-            size_t length = strlen(source) + 1;
-            char * name = common_alloc(length);
-            memcpy(name, source, length);
-            char * separator = strrchr(name, '.');
-            size_t module_length = (size_t)(separator - name);
-            const char * symbol = separator + 1;
-            uint32_t ordinal = 0;
-            if (*symbol == '#') {
-                for (const char * digit = symbol + 1; *digit; ++digit)
-                    ordinal = ordinal * 10 + (unsigned)(*digit - '0');
-            }
-            AcquireSRWLockExclusive(&api_lock);
-            api_export_t * actual = NULL;
-            for (uint64_t j = 0; j < api_module_count && !actual; ++j) {
-                api_module_t * owner = api_modules[j];
-                if (!module_ascii_equal(owner->name, name, module_length)) continue;
-                for (uint64_t k = 0; k < owner->export_count; ++k) {
-                    api_export_t * candidate = &owner->exports[k];
-                    if ((*symbol == '#' && candidate->ordinal == ordinal)
-                        || (*symbol != '#' && candidate->name && !strcmp(candidate->name, symbol))) {
-                        if (candidate->target) actual = candidate;
-                        break;
-                    }
-                }
-            }
-            if (actual) {
-                uintptr_t previous_target = forward->target, previous_hook = forward->hook;
-                const api_signature_t * previous_signature = forward->signature;
-                forward->target = actual->target;
-                if (actual->hook) {
-                    forward->hook = actual->hook;
-                    forward->signature = actual->signature;
-                } else if (forward->hook) {
-                    changed = true;
-                    actual->hook = forward->hook;
-                    actual->signature = forward->signature;
-                } else if (actual->signature) forward->signature = actual->signature;
-                if (previous_target != forward->target || previous_hook != forward->hook
-                    || previous_signature != forward->signature) changed = true;
-                for (const api_export_module_t * const * p = &api_exports_begin + 1; p < &api_exports_end; ++p) {
-                    const api_export_module_t * definition = *p;
-                    for (uint64_t n = 0; n < definition->count; ++n) {
-                        api_export_define_t * binding = &definition->exports[n];
-                        if (module_ascii_equal(definition->name, name, module_length)
-                            && !strcmp(binding->name, symbol)) binding->function = actual;
-                        /* Bind a forwarder's own ordinary definition as well. */
-                        if (forward->name && module_name_equal(definition->name, &owner_name)
-                            && !strcmp(binding->name, forward->name)) binding->function = actual;
-                    }
-                }
-            }
-            ReleaseSRWLockExclusive(&api_lock);
-            common_free(name);
+    const char *symbol = forwarder->symbol;
+    size_t module_length = strlen(forwarder->module);
+    uint32_t ordinal = 0;
+    if (*symbol == '#') {
+        for (const char *digit = symbol + 1; *digit; ++digit)
+            ordinal = ordinal * 10 + (unsigned)(*digit - '0');
+    }
+    for (uint64_t i = 0; i < api_module_count; ++i) {
+        api_module_t *module = api_modules[i];
+        if (!module_ascii_equal(module->name, forwarder->module, module_length)) continue;
+        for (uint64_t j = 0; j < module->export_count; ++j) {
+            const api_export_t *candidate = &module->exports[j];
+            bool match = *symbol == '#' ? candidate->ordinal == ordinal :
+                candidate->name && !strcmp(candidate->name, symbol);
+            if (match && candidate->target) return candidate->target;
         }
     }
-    AcquireSRWLockExclusive(&api_lock);
-    for (uint64_t m = 0; m < api_module_count; ++m) module_aliases(api_modules[m]);
-    ReleaseSRWLockExclusive(&api_lock);
-    } while (changed);
+    return 0;
+}
+
+/* Read only copied EAT metadata under the same leaf lock as publication.
+ * Rebuild from the attached modules so an unloaded source cannot leave its
+ * handler on a still loaded destination. */
+static void module_bindings(void)
+{
+    for (uint64_t i = 0; i < api_module_count; ++i) module_bind(api_modules[i]);
+
+    bool resolved = false;
+    do {
+        resolved = false;
+        for (uint64_t i = 0; i < api_module_count; ++i) {
+            api_module_t *module = api_modules[i];
+            for (uint64_t j = 0; j < module->forwarder_count; ++j) {
+                const api_forwarder_t *forwarder = &module->forwarders[j];
+                api_export_t *source = forwarder->source;
+                if (source->target) continue;
+                source->target = (uintptr_t)forwarder_target(forwarder);
+                if (source->target) resolved = true;
+            }
+        }
+    } while (resolved);
+
+    /* Direct hooks win. Resolved aliases share the actual target's final binding. */
+    for (uint64_t i = 0; i < api_module_count; ++i) {
+        api_module_t *module = api_modules[i];
+        for (uint64_t j = 0; j < module->forwarder_count; ++j) {
+            const api_export_t *source = module->forwarders[j].source;
+            if (!source->target) continue;
+            api_export_t *target = export_find(module_find(source->target), source->target);
+            if (target->hook) continue;
+            if (source->hook) {
+                target->hook = source->hook;
+                target->signature = source->signature;
+            } else if (!target->signature) {
+                target->signature = source->signature;
+            }
+        }
+    }
+    for (uint64_t i = 0; i < api_module_count; ++i) module_aliases(api_modules[i]);
+    for (uint64_t i = 0; i < api_module_count; ++i) {
+        api_module_t *module = api_modules[i];
+        for (uint64_t j = 0; j < module->forwarder_count; ++j) {
+            api_export_t *source = module->forwarders[j].source;
+            if (!source->target) continue;
+            const api_export_t *target = export_find(module_find(source->target), source->target);
+            source->hook = target->hook;
+            source->signature = target->signature;
+        }
+    }
+
+    for (const api_export_module_t *const *p = &api_exports_begin + 1; p < &api_exports_end; ++p) {
+        const api_export_module_t *registration = *p;
+        for (uint64_t i = 0; i < registration->count; ++i) {
+            api_export_define_t *definition = &registration->exports[i];
+            api_export_t *function = NULL;
+            for (uint64_t j = 0; j < api_module_count; ++j) {
+                api_module_t *module = api_modules[j];
+                UNICODE_STRING name = {(USHORT)(wcslen(module->name) * 2), 0, module->name};
+                if (!module_name_equal(registration->name, &name)) continue;
+                api_export_t *source = export_named(module, definition->name);
+                if (!source || !source->target) continue;
+                function = source->target == module->base + source->rva ? source :
+                    export_find(module_find(source->target), source->target);
+            }
+            if (definition->function != function) definition->function = function;
+        }
+    }
 }
 
 static void syscall_register_exports(const api_export_t * exports, uint64_t count)
@@ -331,61 +380,70 @@ static void syscall_register_exports(const api_export_t * exports, uint64_t coun
     AcquireSRWLockExclusive(&api_lock);
     syscall_exports = entries;
     syscall_export_count = range;
-    for (const api_export_module_t * const * p = &api_syscalls_begin + 1; p < &api_syscalls_end; ++p) {
-        for (uint64_t i = 0; i < (*p)->count; ++i) {
-            api_export_define_t * definition = &(*p)->exports[i];
-            for (uint64_t j = 0; j < used; ++j) {
-                if (!strcmp(definition->name, selected[j].name))
-                    definition->function = &entries[selected[j].target];
-            }
-        }
-    }
     ReleaseSRWLockExclusive(&api_lock);
     common_free(selected);
 }
 
-void api_register_module(gaddr_t base, uint64_t size, const UNICODE_STRING * name)
+static void api_register_module(gaddr_t base, uint64_t size, const UNICODE_STRING *name,
+    bool initializing)
 {
-    const IMAGE_NT_HEADERS * headers = module_headers(base);
-    api_module_t * module = common_alloc(sizeof(*module));
+    const BYTE *image = (const void *)(uintptr_t)base;
+    pe_exports_t exports = pe_exports_open(image);
+    api_module_t *module = common_alloc(sizeof(*module));
     module->base = base;
     module->size = size;
-    module->name = common_alloc((uint64_t)name->Length + 2);
+    module->name = common_alloc((uint64_t)name->Length + sizeof(wchar_t));
     memcpy(module->name, name->Buffer, name->Length);
-    IMAGE_DATA_DIRECTORY directory = headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    if (directory.VirtualAddress) {
-        const BYTE * image = (const BYTE *)(uintptr_t)base;
-        const IMAGE_EXPORT_DIRECTORY * table = (const IMAGE_EXPORT_DIRECTORY *)(image + directory.VirtualAddress);
-        const DWORD * functions = (const DWORD *)(image + table->AddressOfFunctions);
-        const DWORD * names = (const DWORD *)(image + table->AddressOfNames);
-        const WORD * ordinals = (const WORD *)(image + table->AddressOfNameOrdinals);
-        uint64_t total = 0, name_bytes = 0;
-        for (DWORD f = 0; f < table->NumberOfFunctions; ++f) {
+    if (exports.table) {
+        uint64_t name_bytes = 0, export_count = 0, forwarder_count = 0;
+        for (DWORD n = 0; n < exports.table->NumberOfNames; ++n)
+            name_bytes += strlen(pe_export_name(&exports, n)) + 1;
+        for (DWORD f = 0; f < exports.table->NumberOfFunctions; ++f) {
             uint64_t aliases = 0;
-            for (DWORD n = 0; n < table->NumberOfNames; ++n) if (ordinals[n] == f) ++aliases;
-            total += aliases ? aliases : 1;
+            for (DWORD n = 0; n < exports.table->NumberOfNames; ++n)
+                if (exports.ordinals[n] == f) ++aliases;
+            uint64_t entries = aliases ? aliases : 1;
+            export_count += entries;
+            if (pe_export_is_forwarder(&exports, exports.functions[f])) {
+                name_bytes += strlen((const char *)image + exports.functions[f]) + 1;
+                forwarder_count += entries;
+            }
         }
-        for (DWORD n = 0; n < table->NumberOfNames; ++n) name_bytes += strlen((const char *)image + names[n]) + 1;
-        module->export_count = total;
-        module->exports = total ? common_alloc(total * sizeof(*module->exports)) : NULL;
-        module->names = name_bytes ? common_alloc(name_bytes) : NULL;
-        char * destination = module->names;
-        uint64_t index = 0;
-        for (DWORD f = 0; f < table->NumberOfFunctions; ++f) {
-            uintptr_t target = functions[f] ? (uintptr_t)(base + functions[f]) : 0;
-            if (functions[f] >= directory.VirtualAddress && functions[f] - directory.VirtualAddress < directory.Size)
-                target = 0;
-            uint64_t first = index;
-            for (DWORD n = 0; n < table->NumberOfNames; ++n) {
-                if (ordinals[n] != f) continue;
-                const char * source = (const char *)image + names[n];
+        if (export_count) module->exports = common_alloc(export_count * sizeof(*module->exports));
+        if (name_bytes) module->names = common_alloc(name_bytes);
+        if (forwarder_count) module->forwarders = common_alloc(forwarder_count * sizeof(*module->forwarders));
+
+        char *destination = module->names;
+        for (DWORD f = 0; f < exports.table->NumberOfFunctions; ++f) {
+            DWORD rva = exports.functions[f];
+            uintptr_t target = (uintptr_t)pe_export_direct(&exports, rva);
+            uint64_t first = module->export_count;
+            for (DWORD n = 0; n < exports.table->NumberOfNames; ++n) {
+                if (exports.ordinals[n] != f) continue;
+                const char *source = pe_export_name(&exports, n);
                 size_t length = strlen(source) + 1;
                 memcpy(destination, source, length);
-                module->exports[index++] = (api_export_t){destination, table->Base + f, functions[f], target, 0, sigdb_find(source)};
+                module->exports[module->export_count++] = (api_export_t){
+                    destination, exports.table->Base + f, rva, target, 0, NULL
+                };
                 destination += length;
             }
-            if (index == first)
-                module->exports[index++] = (api_export_t){NULL, table->Base + f, functions[f], target, 0, NULL};
+            if (module->export_count == first)
+                module->exports[module->export_count++] = (api_export_t){
+                    NULL, exports.table->Base + f, rva, target, 0, NULL
+                };
+            if (pe_export_is_forwarder(&exports, rva)) {
+                const char *forwarder = (const char *)image + rva;
+                size_t length = strlen(forwarder) + 1;
+                memcpy(destination, forwarder, length);
+                char *symbol = strrchr(destination, '.');
+                *symbol++ = 0;
+                for (uint64_t j = first; j < module->export_count; ++j)
+                    module->forwarders[module->forwarder_count++] = (api_forwarder_t){
+                        &module->exports[j], destination, symbol
+                    };
+                destination += length;
+            }
         }
     }
     /* Module notifications are serialized by Windows; capacity is obtained outside the leaf lock. */
@@ -408,12 +466,14 @@ void api_register_module(gaddr_t base, uint64_t size, const UNICODE_STRING * nam
         (size_t)((api_module_count - position) * sizeof(*api_modules)));
     api_modules[position] = module;
     ++api_module_count;
-    module_bind(module);
-    module_methods(module, name);
+    if (!initializing) {
+        module_bindings();
+        module_methods(module, name);
+    }
     ReleaseSRWLockExclusive(&api_lock);
     if (old) common_free(old);
-    module_forwarders();
-    if (module_name_equal(L"ntdll.dll", name)) syscall_register_exports(module->exports, module->export_count);
+    if (!initializing && module_name_equal(L"ntdll.dll", name))
+        syscall_register_exports(module->exports, module->export_count);
 }
 
 static void module_unload(gaddr_t base)
@@ -427,26 +487,7 @@ static void module_unload(gaddr_t base)
     api_export_t * removed_syscalls = NULL;
     UNICODE_STRING removed_name = {(USHORT)(wcslen(module->name) * 2), 0, module->name};
     bool ntdll = module_name_equal(L"ntdll.dll", &removed_name);
-    for (const api_export_module_t * const * p = &api_exports_begin + 1; p < &api_exports_end; ++p) {
-        for (uint64_t i = 0; i < (*p)->count; ++i) {
-            api_export_define_t * definition = &(*p)->exports[i];
-            if (!definition->function) continue;
-            uintptr_t address = (uintptr_t)definition->function;
-            if ((address >= (uintptr_t)module->exports
-                && address - (uintptr_t)module->exports < module->export_count * sizeof(*module->exports))
-                || (definition->function->target >= base && definition->function->target - base < module->size))
-                definition->function = NULL;
-        }
-    }
-    for (uint64_t m = 0; m < api_module_count; ++m) {
-        api_module_t * other = api_modules[m];
-        for (uint64_t i = 0; i < other->export_count; ++i) {
-            api_export_t * function = &other->exports[i];
-            if (function->target >= base && function->target - base < module->size) {
-                function->target = 0; function->hook = 0; function->signature = NULL;
-            }
-        }
-    }
+    module_bindings();
     for (uint64_t i = 0; i < api_method_location_count; ++i) {
         api_export_t * function = api_method_locations[i].function;
         if (function->target >= base && function->target - base < module->size) function->target = 0;
@@ -454,13 +495,12 @@ static void module_unload(gaddr_t base)
     if (ntdll) {
         removed_syscalls = syscall_exports;
         syscall_exports = NULL; syscall_export_count = 0;
-        for (const api_export_module_t * const * p = &api_syscalls_begin + 1; p < &api_syscalls_end; ++p)
-            for (uint64_t i = 0; i < (*p)->count; ++i) (*p)->exports[i].function = NULL;
     }
     ReleaseSRWLockExclusive(&api_lock);
     if (removed_syscalls) common_free(removed_syscalls);
     if (module->exports) common_free(module->exports);
     if (module->names) common_free(module->names);
+    if (module->forwarders) common_free(module->forwarders);
     common_free(module->name);
     common_free(module);
 }
@@ -468,26 +508,39 @@ static void module_unload(gaddr_t base)
 static VOID CALLBACK api_dll_notification(ULONG reason, PCLDR_DLL_NOTIFICATION_DATA data, PVOID context)
 {
     if (reason == LDR_DLL_NOTIFICATION_REASON_LOADED)
-        api_register_module((uintptr_t)data->Loaded.DllBase, data->Loaded.SizeOfImage, data->Loaded.BaseDllName);
+        api_register_module((uintptr_t)data->Loaded.DllBase, data->Loaded.SizeOfImage,
+            data->Loaded.BaseDllName, false);
     else if (reason == LDR_DLL_NOTIFICATION_REASON_UNLOADED) module_unload((uintptr_t)data->Unloaded.DllBase);
 }
 
 static void module_initial(gaddr_t base, const UNICODE_STRING * name)
 {
     const IMAGE_NT_HEADERS * headers = module_headers(base);
-    api_register_module(base, headers->OptionalHeader.SizeOfImage, name);
+    api_register_module(base, headers->OptionalHeader.SizeOfImage, name, true);
 }
 
 void api_init(void)
 {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    __typeof__(&LdrLockLoaderLock) lock =
+        (__typeof__(&LdrLockLoaderLock))(uintptr_t)GetProcAddress(ntdll, "LdrLockLoaderLock");
+    if (!lock)
+        common_failure_fatal("runtime_failure operation=GetProcAddress(LdrLockLoaderLock) error=%u", (unsigned)GetLastError());
+    __typeof__(&LdrUnlockLoaderLock) unlock =
+        (__typeof__(&LdrUnlockLoaderLock))(uintptr_t)GetProcAddress(ntdll, "LdrUnlockLoaderLock");
+    if (!unlock)
+        common_failure_fatal("runtime_failure operation=GetProcAddress(LdrUnlockLoaderLock) error=%u", (unsigned)GetLastError());
     __typeof__(&LdrRegisterDllNotification) register_notification =
-        (__typeof__(&LdrRegisterDllNotification))(uintptr_t)GetProcAddress(
-            GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification");
+        (__typeof__(&LdrRegisterDllNotification))(uintptr_t)GetProcAddress(ntdll, "LdrRegisterDllNotification");
     if (!register_notification)
         common_failure_fatal("runtime_failure operation=GetProcAddress(LdrRegisterDllNotification) error=%u",
             (unsigned)GetLastError());
-    PVOID cookie = NULL;
-    NTSTATUS status = register_notification(0, api_dll_notification, NULL, &cookie);
+
+    ULONG_PTR loader_cookie = 0;
+    NTSTATUS status = lock(0, NULL, &loader_cookie);
+    if (status < 0) common_failure_fatal("runtime_failure operation=LdrLockLoaderLock status=0x%08x", (unsigned)status);
+    PVOID notification_cookie = NULL;
+    status = register_notification(0, api_dll_notification, NULL, &notification_cookie);
     if (status < 0) common_failure_fatal("runtime_failure operation=LdrRegisterDllNotification status=0x%08x", (unsigned)status);
     const PEB_LDR_DATA * loader = NtCurrentTeb()->ProcessEnvironmentBlock->Ldr;
     const LIST_ENTRY * head = &loader->InMemoryOrderModuleList;
@@ -503,12 +556,19 @@ void api_init(void)
         }
         module_initial((uintptr_t)entry->DllBase, &name);
     }
-    api_method_locations = common_alloc((WBEM_METHOD_COUNT + DXGI_METHOD_COUNT) * sizeof(*api_method_locations));
+    AcquireSRWLockExclusive(&api_lock);
+    module_bindings();
+    const api_module_t *ntdll_module = module_find((uintptr_t)ntdll);
+    ReleaseSRWLockExclusive(&api_lock);
+    syscall_register_exports(ntdll_module->exports, ntdll_module->export_count);
+
+    status = unlock(0, loader_cookie);
+    if (status < 0) common_failure_fatal("runtime_failure operation=LdrUnlockLoaderLock status=0x%08x", (unsigned)status);
     wbem_init();
     dxgi_init();
 }
 
-const api_export_t * api_match(gaddr_t target)
+bool api_match(gaddr_t target, api_export_t *result)
 {
     AcquireSRWLockShared(&api_lock);
     api_module_t * module = module_find(target);
@@ -520,15 +580,19 @@ const api_export_t * api_match(gaddr_t target)
         }
         if (!found) found = export_find(module, target);
     }
+    bool matched = found != NULL;
+    if (matched) *result = *found;
     ReleaseSRWLockShared(&api_lock);
-    return found;
+    return matched;
 }
 
-const api_export_t * api_match_syscall(uint32_t number)
+bool api_match_syscall(uint32_t number, api_export_t *result)
 {
     AcquireSRWLockShared(&api_lock);
     const api_export_t * found = number < syscall_export_count && syscall_exports[number].name
         ? &syscall_exports[number] : NULL;
+    bool matched = found != NULL;
+    if (matched) *result = *found;
     ReleaseSRWLockShared(&api_lock);
-    return found;
+    return matched;
 }

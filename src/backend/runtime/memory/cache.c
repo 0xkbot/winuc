@@ -65,9 +65,8 @@ void runtime_cache_invalidate(uint64_t address, uint64_t size)
 }
 void runtime_cache_flush(void) { cache_publish(0, 0, true); }
 
-void runtime_cache_attach(uc_engine * uc)
+void runtime_cache_attach(void)
 {
-    (void)uc;
     runtime_host_tls_t * tls = common_thread_tls();
     runtime_cache_registration_t * node = &tls->record.cache;
     AcquireSRWLockExclusive(&cache_lock);

@@ -2,16 +2,10 @@
 #include "uc_priv.h"
 #include "../runtime.h"
 #include "backend/runtime/handler/hardware/hardware.h"
+#include "process_policy.h"
 #include <wchar.h>
 #include <psapi.h>
 #include "sigdb_exports.h"
-
-NTSYSAPI NTSTATUS NTAPI NtCompareObjects(HANDLE, HANDLE);
-enum {
-    PROCESS_INFO_DEBUG_PORT = 7,
-    PROCESS_INFO_DEBUG_OBJECT_HANDLE = 0x1e,
-    PROCESS_INFO_DEBUG_FLAGS = 0x1f
-};
 
 /* Consume the current PEB identity; the loader owns its replacement and lifetime. */
 static bool sample_module(gaddr_t module)
@@ -304,33 +298,8 @@ static BOOL WINAPI hook_kernelbase_get_process_affinity_mask(HANDLE process, PDW
 static NTSTATUS NTAPI hook_ntdll_nt_query_information_process(HANDLE process, PROCESSINFOCLASS info_class,
                                                               PVOID info, ULONG length, PULONG returned)
 {
-    NTSTATUS result = ((NTSTATUS(NTAPI *)(HANDLE process, PROCESSINFOCLASS info_class, PVOID info,
-                                          ULONG length, PULONG returned))ntdll_exports[0]
-                           .function->target)(process, info_class, info, length, returned);
-    if (NtCompareObjects(process, GetCurrentProcess()) != 0)
-        return result;
-    /* PORT_NOT_SET is the normal result when no debug object exists. Other
-     * failures, including parameter and permission errors, belong to Windows. */
-    if (result < 0 && !(info_class == PROCESS_INFO_DEBUG_OBJECT_HANDLE && (ULONG)result == 0xc0000353u))
-        return result;
-    switch ((ULONG)info_class) {
-    case PROCESS_INFO_DEBUG_PORT:
-        *(ULONG_PTR *)info = 0;
-        break;
-    case PROCESS_INFO_DEBUG_FLAGS:
-        *(ULONG *)info = 1;
-        break;
-    case PROCESS_INFO_DEBUG_OBJECT_HANDLE:
-        *(HANDLE *)info = NULL;
-        if (returned)
-            *returned = sizeof(HANDLE);
-        result = (NTSTATUS)0xc0000353u;
-        break;
-    default:
-        return result;
-    }
-    trace_log("NtQueryInformationProcess 反调试改写：class=%u", (unsigned)info_class);
-    return result;
+    return process_query_information((__typeof__(&NtQueryInformationProcess))ntdll_exports[0].function->target,
+        process, info_class, info, length, returned);
 }
 
 HANDLER_INSTRUCTION_ENTRY(process_nt_query_information_process_instruction,

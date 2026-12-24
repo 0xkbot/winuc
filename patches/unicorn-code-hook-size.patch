@@ -1,76 +1,68 @@
+diff --git a/qemu/include/tcg/tcg-op.h b/qemu/include/tcg/tcg-op.h
+index 208218c..7f80cfb 100644
+--- a/qemu/include/tcg/tcg-op.h
++++ b/qemu/include/tcg/tcg-op.h
+@@ -29,9 +29,12 @@
+ #include "exec/helper-proto.h"
+ #include "exec/helper-gen.h"
+ 
+-static inline void gen_uc_tracecode(TCGContext *tcg_ctx, int32_t size, int32_t type, void *uc, uint64_t pc)
++static inline TCGOp *gen_uc_tracecode(TCGContext *tcg_ctx, int32_t size,
++                                      int32_t type, void *uc, uint64_t pc)
+ {
+     TCGv_i32 tsize = tcg_const_i32(tcg_ctx, size);
++    /* tcg_const_i32 just emitted the move that supplies the callback size. */
++    TCGOp *size_op = tcg_last_op(tcg_ctx);
+     TCGv_i32 ttype;
+     TCGv_ptr tuc = tcg_const_ptr(tcg_ctx, uc);
+     TCGv_i64 tpc = tcg_const_i64(tcg_ctx, pc);
+@@ -69,6 +72,14 @@ static inline void gen_uc_tracecode(TCGContext *tcg_ctx, int32_t size, int32_t t
+     tcg_temp_free_i64(tcg_ctx, tpc);
+     tcg_temp_free_ptr(tcg_ctx, tuc);
+     tcg_temp_free_i32(tcg_ctx, tsize);
++    return size_op;
++}
++
++static inline void gen_uc_tracecode_set_size(TCGOp *size_op, uint32_t size)
++{
++    if (size_op) {
++        size_op->args[1] = size;
++    }
+ }
+ 
+ static inline void gen_uc_traceopcode(TCGContext *tcg_ctx, void* hook, TCGv_i64 arg1, TCGv_i64 arg2, uint32_t size, void *uc, uint64_t pc)
 diff --git a/qemu/target/i386/translate.c b/qemu/target/i386/translate.c
-index 8278774..bd31140 100644
+index c01358b..d1493cc 100644
 --- a/qemu/target/i386/translate.c
 +++ b/qemu/target/i386/translate.c
-@@ -4784,6 +4784,36 @@ static void sync_eflags(DisasContext *s, TCGContext *tcg_ctx)
- 
- /* convert one instruction. s->base.is_jmp is set if the translation must
-    be stopped. Return the next pc value */
-+/* Unicorn: CODE hook 的指令长度在译码结束后回填，替换 gen_uc_tracecode 的占位 0xF1F1F1F1。
-+ * 正常返回、超长 #GP（sigsetjmp）、illegal_op 与 unknown_op 各返回路径都回填实际已译码长度。
-+ * prev_op 为 gen_uc_tracecode 之前的最后一条 op，其后一条即带长度参数的 op；为 NULL 时取队首。 */
-+static void patch_code_hook_size(DisasContext *s, TCGContext *tcg_ctx, bool insn_hook, TCGOp *prev_op,
-+                                 target_ulong pc_start)
-+{
-+    TCGOp *tcg_op;
-+
-+    if (!insn_hook) {
-+        return;
-+    }
-+    if (prev_op) {
-+        tcg_op = QTAILQ_NEXT(prev_op, link);
-+    } else {
-+        tcg_op = QTAILQ_FIRST(&tcg_ctx->ops);
-+    }
-+    tcg_op->args[1] = s->pc - pc_start;
-+}
-+
-+/* Windows 后端：VEX 编码只保留 BMI1 / BMI2 的通用寄存器指令（0F38 F2/F3/F5/F6/F7 与 0F3A F0）。
-+ * QEMU 5.0.1 的 TCG 不实现 AVX：VEX.L=0 的 SSE 编码会忽略 vvvv 而静默算错，其余编码一律按非法指令处理，
-+ * 与 AVX 未启用的处理器对 VEX 指令产生 #UD 一致（docs/design/translation.md#指令能力）。map 为解码得到的 0x1xx 前缀映射。 */
-+static bool vex_is_bmi(int map, int opcode)
-+{
-+    if (map == 0x138) {
-+        return opcode == 0xf2 || opcode == 0xf3 || opcode == 0xf5 || opcode == 0xf6 || opcode == 0xf7;
-+    }
-+    return map == 0x13a && opcode == 0xf0;
-+}
-+
- static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
- {
-     TCGContext *tcg_ctx = s->uc->tcg_ctx;
-@@ -4795,7 +4825,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -4861,8 +4861,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
      target_ulong next_eip, tval;
      int rex_w, rex_r, rex_byte, rex_index;
      target_ulong pc_start = s->base.pc_next;
 -    TCGOp *tcg_op, *prev_op = NULL;
-+    TCGOp *prev_op = NULL;
-     bool insn_hook = false;
+-    bool insn_hook = false;
++    TCGOp *code_size_op = NULL;
  
      s->pc_start = tcg_ctx->pc_start = s->pc = pc_start;
-@@ -4847,6 +4877,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
-     s->vex_v = 0;
-     if (sigsetjmp(s->jmpbuf, 0) != 0) {
-         gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
-+        patch_code_hook_size(s, tcg_ctx, insn_hook, prev_op, pc_start);
-         return s->pc;
-     }
+     s->prefix = 0;
+@@ -4890,10 +4889,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+         // Sync PC in advance
+         gen_sync_pc(tcg_ctx, pc_start - s->cs_base);
  
-@@ -4987,6 +5018,10 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
-             s->vex_v = (~vex3 >> 3) & 0xf;
-             s->vex_l = (vex3 >> 2) & 1;
-             prefixes |= pp_prefix[vex3 & 3] | PREFIX_VEX;
-+            /* 0F38 / 0F3A 映射的操作码字节尚未读取：先窥视，再由正常译码读取。 */
-+            if (!vex_is_bmi(b, (b == 0x138 || b == 0x13a) ? translator_ldub(tcg_ctx, env, s->pc) : 0)) {
-+                goto illegal_op;
-+            }
-         }
-         prefix_count++;
-         break;
-@@ -9167,30 +9202,17 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
-         goto unknown_op;
-     }
+-        // save the last operand
+-        prev_op = tcg_last_op(tcg_ctx);
+-        insn_hook = true;
+-        gen_uc_tracecode(tcg_ctx, 0xf1f1f1f1, UC_HOOK_CODE_IDX, env->uc, pc_start);
++        /* WinUc reports an unknown length if decoding stops on an overlong instruction. */
++        int32_t size = s->uc->win ? 0 : 0xf1f1f1f1;
++        code_size_op = gen_uc_tracecode(tcg_ctx, size, UC_HOOK_CODE_IDX, s->uc, pc_start);
  
+         check_exit_request(tcg_ctx);
+ 
+@@ -9288,30 +9286,21 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+         gen_helper_win_atomic_retire(tcg_ctx, tcg_ctx->cpu_env,
+             tcg_const_tl(tcg_ctx, s->pc - s->cs_base));
+     }
 -    if (insn_hook) {
 -        // Unicorn: patch the callback to have the proper instruction size.
 -        if (prev_op) {
@@ -87,17 +79,37 @@ index 8278774..bd31140 100644
 -        tcg_op->args[1] = s->pc - pc_start;
 -    }
 -
-+    patch_code_hook_size(s, tcg_ctx, insn_hook, prev_op, pc_start);
++    gen_uc_tracecode_set_size(code_size_op, s->pc - pc_start);
      return s->pc;
  
   illegal_op:
      gen_illegal_opcode(s);
-+    patch_code_hook_size(s, tcg_ctx, insn_hook, prev_op, pc_start);
++    if (s->uc->win) {
++        gen_uc_tracecode_set_size(code_size_op, s->pc - pc_start);
++    }
      return s->pc;
  
   unknown_op:
      gen_unknown_opcode(env, s);
-+    patch_code_hook_size(s, tcg_ctx, insn_hook, prev_op, pc_start);
++    if (s->uc->win) {
++        gen_uc_tracecode_set_size(code_size_op, s->pc - pc_start);
++    }
      return s->pc;
  }
  
+diff --git a/uc.c b/uc.c
+index eb74ab2..8612949 100644
+--- a/uc.c
++++ b/uc.c
+@@ -2236,9 +2236,8 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+             continue;
+         }
+ 
+-        // on invalid block/instruction, call instruction counter (if enable),
+-        // then quit
+-        if (size == 0) {
++        /* WinUc CODE hooks receive zero when the instruction length is unknown. */
++        if (size == 0 && (!uc->win || index != UC_HOOK_CODE_IDX)) {
+             if (index == UC_HOOK_CODE_IDX && uc->count_hook) {
+                 // this is the instruction counter (first hook in the list)
+                 JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(

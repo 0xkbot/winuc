@@ -6,6 +6,7 @@
 #include <dxgi1_6.h>
 #include <wchar.h>
 
+enum { DXGI_GET_DESC, DXGI_GET_DESC1, DXGI_GET_DESC2, DXGI_GET_DESC3, DXGI_METHOD_COUNT };
 static api_export_t dxgi_methods[DXGI_METHOD_COUNT];
 
 /* All slots belong to this GetDesc call; the profile remains process owned. */
@@ -30,7 +31,7 @@ static void desc_fields(const char *entry, WCHAR description[128], UINT *vendor,
         (unsigned long long)*video, (unsigned long long)*shared);
 }
 
-HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc(IDXGIAdapter *self, DXGI_ADAPTER_DESC *output)
+static HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc(IDXGIAdapter *self, DXGI_ADAPTER_DESC *output)
 {
     DXGI_ADAPTER_DESC local = {0};
     desc_fields("IDXGIAdapter::GetDesc", local.Description, &local.VendorId, &local.DeviceId,
@@ -39,7 +40,7 @@ HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc(IDXGIAdapter *self, DXGI_ADAPTER_DE
     *output = local;
     return S_OK;
 }
-HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc1(IDXGIAdapter1 *self, DXGI_ADAPTER_DESC1 *output)
+static HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc1(IDXGIAdapter1 *self, DXGI_ADAPTER_DESC1 *output)
 {
     DXGI_ADAPTER_DESC1 local = {0};
     desc_fields("IDXGIAdapter1::GetDesc1", local.Description, &local.VendorId, &local.DeviceId,
@@ -48,7 +49,7 @@ HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc1(IDXGIAdapter1 *self, DXGI_ADAPTER_
     *output = local;
     return S_OK;
 }
-HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc2(IDXGIAdapter2 *self, DXGI_ADAPTER_DESC2 *output)
+static HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc2(IDXGIAdapter2 *self, DXGI_ADAPTER_DESC2 *output)
 {
     DXGI_ADAPTER_DESC2 local = {0};
     desc_fields("IDXGIAdapter2::GetDesc2", local.Description, &local.VendorId, &local.DeviceId,
@@ -59,7 +60,7 @@ HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc2(IDXGIAdapter2 *self, DXGI_ADAPTER_
     *output = local;
     return S_OK;
 }
-HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc3(IDXGIAdapter4 *self, DXGI_ADAPTER_DESC3 *output)
+static HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc3(IDXGIAdapter4 *self, DXGI_ADAPTER_DESC3 *output)
 {
     DXGI_ADAPTER_DESC3 local = {0};
     desc_fields("IDXGIAdapter4::GetDesc3", local.Description, &local.VendorId, &local.DeviceId,

@@ -5,6 +5,9 @@ EXTERN wow64_native_bridge_registers:PROC
 EXTERN wow64_c_specific_handler:QWORD
 EXTERN wow64_chkstk:QWORD
 EXTERN wow64_exception_raise:PROC
+EXTERN wow64_context_return_host:PROC
+
+INCLUDE context_capture_x64.inc
 
 .code
 
@@ -117,7 +120,7 @@ amd64_landing api_syscall_write, 8, 8, 4
 amd64_landing region_add, 8, 8, 4
 amd64_landing region_allocate, 8, 8, 4, 4
 amd64_landing region_protect, 8, 8, 4
-amd64_landing region_track, 8, 8, 4
+amd64_landing region_track, 8, 8, 4, 4
 amd64_landing region_remove, 8, 8
 amd64_landing region_lookup, 8, 4
 amd64_landing region_lookup_span, 8, 8, 4, 4
@@ -242,7 +245,7 @@ amd64_to_x86 free, 4
 amd64_to_x86 low_add, 8, 8, 4
 amd64_to_x86 low_allocate, 8, 8, 4, 4
 amd64_to_x86 low_protect, 8, 8, 4
-amd64_to_x86 low_track, 8, 8, 4
+amd64_to_x86 low_track, 8, 8, 4, 4
 amd64_to_x86 low_remove, 8, 8
 amd64_to_x86 low_snapshot, 4, 8, 4, , 4
 amd64_to_x86 first_thread_open, 0, , , , 4, 1
@@ -269,32 +272,7 @@ __chkstk PROC
 __chkstk ENDP
 
 ; Native HOST ABI continuation in an AMD64 SDK CONTEXT.
-PUBLIC wow64_context_capture
-wow64_context_capture PROC
-    mov DWORD PTR [rcx+30h], 10000bh
-    mov [rcx+90h], rbx
-    lea rax, [rsp+8]
-    mov [rcx+98h], rax
-    mov [rcx+0a0h], rbp
-    mov [rcx+0a8h], rsi
-    mov [rcx+0b0h], rdi
-    mov [rcx+0d8h], r12
-    mov [rcx+0e0h], r13
-    mov [rcx+0e8h], r14
-    mov [rcx+0f0h], r15
-    mov rax, [rsp]
-    mov [rcx+0f8h], rax
-    mov [rcx+38h], cs
-    mov [rcx+42h], ss
-    pushfq
-    pop rax
-    and eax, 0fffffeffh
-    mov [rcx+44h], eax
-    fxsave64 [rcx+100h]
-    mov eax, [rcx+118h]
-    mov [rcx+34h], eax
-    ret
-wow64_context_capture ENDP
+CONTEXT_CAPTURE_X64 wow64_context_capture
 
 ; HOST already owns the restored environment. RDX holds the x86 continuation.
 PUBLIC wow64_host_landing_x86
@@ -317,6 +295,33 @@ wow64_exception_entry PROC FRAME
     sub rsp, 32
     call wow64_exception_raise
 wow64_exception_entry ENDP
+
+; The operation sees a normal AMD64 frame with the original instruction as its caller.
+guest_memory_call MACRO name:REQ, operation:REQ, stack_argument:=<0>
+    EXTERN operation:PROC
+    PUBLIC name
+name PROC FRAME
+    mov [rsp], r11
+    push rbp
+    .pushreg rbp
+    mov rbp, rsp
+    .setframe rbp, 0
+    .endprolog
+    and rsp, -16
+    IF stack_argument
+        sub rsp, 30h
+        mov [rsp+20h], r10
+    ELSE
+        sub rsp, 20h
+    ENDIF
+    call operation
+    call wow64_context_return_host
+name ENDP
+ENDM
+
+guest_memory_call wow64_guest_read, wow64_native_memory_read
+guest_memory_call wow64_guest_write, wow64_native_memory_write
+guest_memory_call wow64_guest_cmpxchg, wow64_native_atomic_cmpxchg, 1
 
 PUBLIC memcpy
 memcpy PROC FRAME

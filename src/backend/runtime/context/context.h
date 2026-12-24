@@ -81,8 +81,6 @@ typedef struct context_teb_views {
     gaddr_t host_exception_list, guest_exception_list;
     /* WoW64 AMD64 reads these same fixed-width fields in its native ABI. */
     context_teb_values_t host_teb64, guest_teb64;
-    gaddr_t host_cpu64;
-    bool guest_teb64_stack_installed;
 #endif
 } context_teb_views_t;
 
@@ -120,13 +118,13 @@ typedef enum context_env_origin {
 /* context.c；当前真实线程、VEH 外、无项目锁；仅在 common_host_tls_slot 为 0 时调用。
  * 保存来源端非 TLS 环境，建立另一端实际需要的栈边界、错误值和异常环境初值。
  * 在 Windows 已创建的唯一后端模块块中取得 runtime_host_tls_block，
- * 在内嵌记录写入真实 TEB 和身份句柄，将 TLS 地址写入 common_host_tls_slot 后发布记录。
+ * 将 TLS 地址写入 common_host_tls_slot 后，交 thread 持有身份句柄和 TEB 地址并发布记录。
  * 首次 NX 输入仍位于同一模块块，不搬移、不复制整个 TLS 块，不取得另一份 Uc。
  * 现场存储或身份句柄实际取得失败沿 common 致命边界。 */
 void context_env_open(context_env_origin_t origin);
 /* context.c；runtime_thread_detach 在自有资源消费者结束后调用，VEH 外、无项目锁。
- * 身份叶锁内摘除线程记录；锁外释放配对环境的唯一 HOST 存储、关闭身份句柄，
- * 最后清除 common 定位槽。内嵌记录随静态 TLS 回收。
+ * thread 摘除记录并在身份叶锁外关闭句柄；随后释放 HOST 现场存储并清除 common 定位槽。
+ * 内嵌记录随静态 TLS 回收。
  * 不释放系统 TLS 表、模块数据块或 guest 自有指针，不恢复 origin。
  * Windows 继续原通知和系统 TLS 最终回收；实际自有资源失败沿 common 致命边界。 */
 void context_env_close(void);
@@ -141,8 +139,6 @@ void context_init(void);
 void context_wow64_init(void);
 void context_wow64_debug_read(uc_engine *uc, uint64_t *debug);
 void context_wow64_debug_write(uc_engine *uc, const uint64_t *debug);
-/* Fixed PE32 auxiliary entry points execute in x86 even for an emulated AMD64 GUEST. */
-void context_guest_use_host_code(runtime_cpu_state_t *cpu);
 #endif
 void context_guest_export(uc_engine * uc, CONTEXT * out);
 void context_guest_import_nx(uc_engine * uc, const context_thread_env_t * env);

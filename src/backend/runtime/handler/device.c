@@ -1,7 +1,7 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
 #include "../runtime.h"
-#include "backend/runtime/handler/hardware/hardware.h"
+#include "device_policy.h"
 #include "sigdb_exports.h"
 #include <wchar.h>
 #include <limits.h>
@@ -84,33 +84,47 @@ static BOOL WINAPI hook_setupapi_setup_di_get_device_property_w(HDEVINFO devices
     } else if (type) *type = value.type == REG_MULTI_SZ ? DEVPROP_TYPE_STRING_LIST : DEVPROP_TYPE_STRING;
     return setup_output(&value, NULL, output, length, returned);
 }
-static BOOL WINAPI hook_kernel32_device_io_control(HANDLE file, DWORD control, LPVOID input, DWORD input_length, LPVOID output, DWORD output_length, LPDWORD returned, LPOVERLAPPED overlapped)
+static BOOL device_control(__typeof__(&DeviceIoControl) original, HANDLE file, DWORD control,
+    LPVOID input, DWORD input_length, LPVOID output, DWORD output_length, LPDWORD returned, LPOVERLAPPED overlapped)
 {
-    NTSTATUS status = 0; uint64_t bytes = 0;
-    if (!hardware_device_output(control, input, output, output_length, &status, &bytes)) return ((__typeof__(&DeviceIoControl))(uintptr_t)kernel32_exports[0].function->target)(file, control, input, input_length, output, output_length, returned, overlapped);
-    if (returned) *returned = (DWORD)bytes;
-    if (overlapped) { overlapped->Internal = (ULONG_PTR)status; overlapped->InternalHigh = (ULONG_PTR)bytes; }
+    NTSTATUS status = 0;
+    uint64_t bytes = 0;
+    if (!hardware_device_output(control, input, output, output_length, &status, &bytes))
+        return original(file, control, input, input_length, output, output_length, returned, overlapped);
+    if (returned)
+        *returned = (DWORD)bytes;
+    if (overlapped) {
+        overlapped->Internal = (ULONG_PTR)status;
+        overlapped->InternalHigh = (ULONG_PTR)bytes;
+    }
     trace_log("DeviceIoControl 画像IO：control=0x%lx，bytes=%llu", control, bytes);
-    if (status < 0) { SetLastError(status == (NTSTATUS)0x80000005 ? ERROR_MORE_DATA : ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (status < 0) {
+        SetLastError(status == (NTSTATUS)0x80000005u ? ERROR_MORE_DATA : ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
     return TRUE;
 }
-static BOOL WINAPI hook_kernelbase_device_io_control(HANDLE file, DWORD control, LPVOID input, DWORD input_length, LPVOID output, DWORD output_length, LPDWORD returned, LPOVERLAPPED overlapped)
+
+static BOOL WINAPI hook_kernel32_device_io_control(HANDLE file, DWORD control, LPVOID input,
+    DWORD input_length, LPVOID output, DWORD output_length, LPDWORD returned, LPOVERLAPPED overlapped)
 {
-    NTSTATUS status = 0; uint64_t bytes = 0;
-    if (!hardware_device_output(control, input, output, output_length, &status, &bytes)) return ((__typeof__(&DeviceIoControl))(uintptr_t)kernelbase_exports[0].function->target)(file, control, input, input_length, output, output_length, returned, overlapped);
-    if (returned) *returned = (DWORD)bytes;
-    if (overlapped) { overlapped->Internal = (ULONG_PTR)status; overlapped->InternalHigh = (ULONG_PTR)bytes; }
-    trace_log("DeviceIoControl 画像IO：control=0x%lx，bytes=%llu", control, bytes);
-    if (status < 0) { SetLastError(status == (NTSTATUS)0x80000005 ? ERROR_MORE_DATA : ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    return TRUE;
+    return device_control((__typeof__(&DeviceIoControl))kernel32_exports[0].function->target,
+        file, control, input, input_length, output, output_length, returned, overlapped);
 }
-static NTSTATUS WINAPI hook_ntdll_nt_device_io_control_file(HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, PVOID context, PIO_STATUS_BLOCK status, ULONG control, PVOID input, ULONG input_length, PVOID output, ULONG output_length)
+
+static BOOL WINAPI hook_kernelbase_device_io_control(HANDLE file, DWORD control, LPVOID input,
+    DWORD input_length, LPVOID output, DWORD output_length, LPDWORD returned, LPOVERLAPPED overlapped)
 {
-    NTSTATUS result = 0; uint64_t bytes = 0;
-    if (!hardware_device_output(control, input, output, output_length, &result, &bytes)) return ((__typeof__(&NtDeviceIoControlFile))(uintptr_t)ntdll_exports[0].function->target)(file, event, apc, context, status, control, input, input_length, output, output_length);
-    status->Status = result; status->Information = (ULONG_PTR)bytes;
-    trace_log("NtDeviceIoControlFile 画像IO：control=0x%lx，bytes=%llu", control, bytes);
-    return result;
+    return device_control((__typeof__(&DeviceIoControl))kernelbase_exports[0].function->target,
+        file, control, input, input_length, output, output_length, returned, overlapped);
+}
+
+static NTSTATUS WINAPI hook_ntdll_nt_device_io_control_file(HANDLE file, HANDLE event, PIO_APC_ROUTINE apc,
+    PVOID context, PIO_STATUS_BLOCK status, ULONG control, PVOID input, ULONG input_length, PVOID output,
+    ULONG output_length)
+{
+    return device_nt_control((__typeof__(&NtDeviceIoControlFile))ntdll_exports[0].function->target,
+        file, event, apc, context, status, control, input, input_length, output, output_length);
 }
 
 HANDLER_INSTRUCTION_ENTRY(device_nt_device_io_control_file_instruction,

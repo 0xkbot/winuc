@@ -17,7 +17,7 @@
  * Suspend/Resume 在身份锁外访问目标 context 唯一现场；样本负责调用及目标生命周期的同步，
  * 身份锁不保护样本操作顺序，不跨原 Windows 调用或现场安装持有。 */
 typedef struct runtime_thread_record {
-    uint64_t identity_handle;    /* 配对取得的真实当前线程句柄；解除配对摘链后锁外关闭。 */
+    HANDLE identity_handle;      /* 配对取得的真实当前线程句柄；解除配对摘链后锁外关闭。 */
     BYTE * teb;
     uc_engine * runtime_thread_uc;   /* 唯一 Uc 权威槽；Uc 建立写入，关闭或线程回收清除；执行开始/停止/返回不改写。 */
     struct runtime_thread_record * next; /* 身份链指针，身份叶锁内维护；仅借用各线程记录。 */
@@ -79,11 +79,11 @@ void runtime_cpu_init(uc_engine * uc);
 void runtime_exit_request(uc_engine * uc);
 /* 所属线程 HOST；调用方已保证 Windows/其它线程不再使用该实例资源。
  * 同步释放本实例拥有的资源，不执行 guest 或取消 Windows 调用；具体关闭顺序见实例关闭。
- * 返回实际uc_err，非OK保留实例；成功后原UC销毁调用方结束uc的生命周期。
+ * 返回时本实例的后端资源已释放，调用方随后进入原 UC 销毁。
  * 直接调用各资源所属实现回收：撤线程/缓存登记，逐条释放 pending 的自有名称/实参存储，再释放 pending 数组、脚本 reservation
  * 和本实例取得的样本栈。首次NX的HOST栈归thread TLS，不并入Uc栈所有权。
  * 线程日志、配对环境和静态TLS视图继续按线程期限存活；进程期映像事实不随Uc关闭清除。 */
-uc_err runtime_close(uc_engine * uc);
+void runtime_close(uc_engine * uc);
 
 /* Unicorn 私有执行核心：所属 Uc 的本线程、HOST 入场，无项目锁、非 VEH。
  * uc 仅借用；begin/until 是本次执行地址，timeout 为微秒，count 为原 UC 指令限制。
@@ -136,13 +136,13 @@ extern gaddr_t runtime_main_tls_index_address;
 void runtime_thread_open(void);
 void runtime_tls_prepare(void);
 void runtime_thread_detach(void);
-/* thread.c 唯一持有；context 配对发布/摘除与 thread 查询/关联使用同一身份叶锁。 */
-extern runtime_thread_record_t * thread_record_head;
-extern SRWLOCK thread_index_lock;
+/* 配对建立移交身份句柄；thread 发布含借用 TEB 的记录，摘链后关闭句柄。 */
+void runtime_thread_identity_open(runtime_thread_record_t *record, HANDLE identity, BYTE *teb);
+void runtime_thread_identity_close(runtime_thread_record_t *record);
 void runtime_thread_entry(void);
 void runtime_thread_register(uc_engine * uc);
 void runtime_thread_unregister(void);
-runtime_thread_record_t * runtime_thread_find(uint64_t handle);
+runtime_thread_record_t * runtime_thread_find(HANDLE handle);
 /* HOST 内层已停，非 VEH、无项目锁。out 容纳 id 指定的整个寄存器。 */
 void runtime_reg_read(uc_engine * uc, int id, void * out);
 void runtime_exception_init(void);

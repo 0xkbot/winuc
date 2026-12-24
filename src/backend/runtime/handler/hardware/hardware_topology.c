@@ -31,12 +31,18 @@ static hardware_cache_scope_t core_scope(unsigned c, unsigned *local)
     *local = c < g_hardware_profile.performance_cores ? c : c - g_hardware_profile.performance_cores;
     return c < g_hardware_profile.performance_cores ? HW_CACHE_PERFORMANCE : HW_CACHE_EFFICIENCY;
 }
-static uint64_t core_mask(unsigned c)
+static unsigned core_threads(unsigned c, unsigned *first)
 {
     unsigned local = 0; hardware_cache_scope_t scope = core_scope(c, &local);
     unsigned threads = scope == HW_CACHE_PERFORMANCE ? g_hardware_profile.performance_threads : g_hardware_profile.efficiency_threads;
-    unsigned first = scope == HW_CACHE_PERFORMANCE ? local * threads :
+    *first = scope == HW_CACHE_PERFORMANCE ? local * threads :
         g_hardware_profile.performance_cores * g_hardware_profile.performance_threads + local * threads;
+    return threads;
+}
+static uint64_t core_mask(unsigned c)
+{
+    unsigned first = 0;
+    unsigned threads = core_threads(c, &first);
     return ((1ULL << threads) - 1) << first;
 }
 static uint64_t cores_mask(unsigned c, unsigned count)
@@ -47,6 +53,25 @@ static uint64_t cores_mask(unsigned c, unsigned count)
 }
 uint64_t hardware_processor_mask(void) { return (1ULL << hardware_logical_processors()) - 1; }
 #if !defined(WINUC_WOW64_NATIVE)
+void hardware_cpu_set_write(SYSTEM_CPU_SET_INFORMATION *information)
+{
+    unsigned cores = g_hardware_profile.performance_cores + g_hardware_profile.efficiency_cores;
+    for (unsigned core = 0; core < cores; ++core) {
+        unsigned first = 0;
+        unsigned threads = core_threads(core, &first);
+        for (unsigned index = first; index < first + threads; ++index) {
+            SYSTEM_CPU_SET_INFORMATION entry = {0};
+            entry.Size = sizeof(entry);
+            entry.Type = CpuSetInformation;
+            entry.CpuSet.Id = 0x100 + index;
+            entry.CpuSet.LogicalProcessorIndex = (BYTE)index;
+            entry.CpuSet.CoreIndex = (BYTE)core;
+            entry.CpuSet.EfficiencyClass = core < g_hardware_profile.performance_cores ? 1 : 0;
+            information[index] = entry;
+        }
+    }
+}
+
 unsigned hardware_signature_family(void)
 {
     unsigned base = (g_hardware_profile.cpu_signature >> 8) & 15;

@@ -1,11 +1,8 @@
 #include "../api/api.h"
+#include "ui_api.h"
 #include <string.h>
 #include <commctrl.h>
 #include "sigdb_exports.h"
-
-/* Undocumented export, present only when resolved by the normal export index. */
-int WINAPI MessageBoxTimeoutA(HWND, LPCSTR, LPCSTR, UINT, WORD, DWORD);
-int WINAPI MessageBoxTimeoutW(HWND, LPCWSTR, LPCWSTR, UINT, WORD, DWORD);
 
 static int WINAPI hook_user32_message_box_a(HWND owner, LPCSTR text, LPCSTR caption, UINT type);
 static int WINAPI hook_user32_message_box_ex_a(HWND owner, LPCSTR text, LPCSTR caption, UINT type, WORD language);
@@ -25,13 +22,13 @@ static HRESULT WINAPI hook_comctl32_task_dialog_indirect(const TASKDIALOGCONFIG 
 typedef struct ui_dialog_frame {
     struct ui_dialog_frame *previous;
     const api_export_t *function;
-    gaddr_t original_proc;
-    uint64_t window;
+    DLGPROC original_proc;
+    HWND window;
 } ui_dialog_frame_t;
 typedef struct ui_task_frame {
     const api_export_t *function;
-    gaddr_t original_proc;
-    int64_t original_data;
+    PFTASKDIALOGCALLBACK original_proc;
+    LONG_PTR original_data;
     const TASKDIALOGCONFIG *config;
 } ui_task_frame_t;
 static __declspec(thread) ui_dialog_frame_t *dialog_current;
@@ -59,33 +56,43 @@ static bool dialog_button(HWND window, int *button, HWND *control)
     }
     return false;
 }
+enum {
+    TASK_PRIMARY_BUTTONS = TDCBF_OK_BUTTON | TDCBF_YES_BUTTON | TDCBF_RETRY_BUTTON | TDCBF_CLOSE_BUTTON,
+    TASK_SECONDARY_BUTTONS = TDCBF_CANCEL_BUTTON | TDCBF_NO_BUTTON,
+};
+
 static int task_common_button(UINT buttons)
 {
-    if (!buttons) return IDOK;
-    if (buttons & TDCBF_OK_BUTTON) return IDOK;
-    if (buttons & TDCBF_YES_BUTTON) return IDYES;
-    if (buttons & TDCBF_RETRY_BUTTON) return IDRETRY;
-    if (buttons & TDCBF_CLOSE_BUTTON) return IDCLOSE;
-    if (buttons & TDCBF_CANCEL_BUTTON) return IDCANCEL;
-    if (buttons & TDCBF_NO_BUTTON) return IDNO;
+    static const struct {
+        UINT flag;
+        int id;
+    } order[] = {
+        {TDCBF_OK_BUTTON, IDOK},
+        {TDCBF_YES_BUTTON, IDYES},
+        {TDCBF_RETRY_BUTTON, IDRETRY},
+        {TDCBF_CLOSE_BUTTON, IDCLOSE},
+        {TDCBF_CANCEL_BUTTON, IDCANCEL},
+        {TDCBF_NO_BUTTON, IDNO},
+    };
+    for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); i++)
+        if (buttons & order[i].flag)
+            return order[i].id;
     return 0;
 }
+
 static int task_config_button(const TASKDIALOGCONFIG *config)
 {
     UINT flags = config->dwCommonButtons;
-    if (flags & TDCBF_OK_BUTTON) return IDOK;
-    if (flags & TDCBF_YES_BUTTON) return IDYES;
-    if (flags & TDCBF_RETRY_BUTTON) return IDRETRY;
-    if (flags & TDCBF_CLOSE_BUTTON) return IDCLOSE;
+    int button = task_common_button(flags & TASK_PRIMARY_BUTTONS);
+    if (button)
+        return button;
     if (config->cButtons) {
         for (UINT i = 0; i < config->cButtons; ++i)
             if (config->pButtons[i].nButtonID == config->nDefaultButton)
                 return config->nDefaultButton;
         return config->pButtons[0].nButtonID;
     }
-    if (flags & TDCBF_CANCEL_BUTTON) return IDCANCEL;
-    if (flags & TDCBF_NO_BUTTON) return IDNO;
-    return flags ? 0 : IDOK;
+    return flags ? task_common_button(flags & TASK_SECONDARY_BUTTONS) : IDOK;
 }
 static void post_confirmation(const api_export_t *function, HWND window, UINT message,
     WPARAM command, LPARAM control, int button)
@@ -97,10 +104,10 @@ static void post_confirmation(const api_export_t *function, HWND window, UINT me
 static INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM command, LPARAM parameter)
 {
     ui_dialog_frame_t *frame = dialog_current;
-    if (message == WM_INITDIALOG) frame->window = (uintptr_t)window;
-    else while (frame->window != (uintptr_t)window) frame = frame->previous;
+    if (message == WM_INITDIALOG) frame->window = window;
+    else while (frame->window != window) frame = frame->previous;
     INT_PTR result = frame->original_proc ?
-        ((DLGPROC)(uintptr_t)frame->original_proc)(window, message, command, parameter) : FALSE;
+        frame->original_proc(window, message, command, parameter) : FALSE;
     if (message == WM_INITDIALOG) {
         int button = 0;
         HWND control = NULL;
@@ -116,8 +123,8 @@ static HRESULT CALLBACK task_proc(HWND window, UINT notification, WPARAM command
 {
     ui_task_frame_t *frame = (ui_task_frame_t *)data;
     HRESULT result = frame->original_proc ?
-        ((PFTASKDIALOGCALLBACK)(uintptr_t)frame->original_proc)(window, notification,
-            command, parameter, (LONG_PTR)frame->original_data) : S_OK;
+        frame->original_proc(window, notification,
+            command, parameter, frame->original_data) : S_OK;
     if (notification == TDN_CREATED) {
         int button = task_config_button(frame->config);
         if (button) post_confirmation(frame->function, window, TDM_CLICK_BUTTON, button, 0, button);
@@ -172,7 +179,7 @@ static int WINAPI hook_user32_message_box_indirect_a(const MSGBOXPARAMSA *parame
 static INT_PTR WINAPI hook_user32_dialog_box_param_a(HINSTANCE instance, LPCSTR template_name, HWND owner, DLGPROC procedure, LPARAM parameter)
 {
     const api_export_t *function = user32_exports[4].function;
-    ui_dialog_frame_t frame = {dialog_current, function, (uintptr_t)procedure, 0};
+    ui_dialog_frame_t frame = {dialog_current, function, procedure, NULL};
     dialog_current = &frame;
     INT_PTR result = 0;
     __try {
@@ -185,7 +192,7 @@ static INT_PTR WINAPI hook_user32_dialog_box_param_a(HINSTANCE instance, LPCSTR 
 static INT_PTR WINAPI hook_user32_dialog_box_indirect_param_a(HINSTANCE instance, LPCDLGTEMPLATE template_name, HWND owner, DLGPROC procedure, LPARAM parameter)
 {
     const api_export_t *function = user32_exports[5].function;
-    ui_dialog_frame_t frame = {dialog_current, function, (uintptr_t)procedure, 0};
+    ui_dialog_frame_t frame = {dialog_current, function, procedure, NULL};
     dialog_current = &frame;
     INT_PTR result = 0;
     __try {
@@ -238,7 +245,7 @@ static int WINAPI hook_user32_message_box_indirect_w(const MSGBOXPARAMSW *parame
 static INT_PTR WINAPI hook_user32_dialog_box_param_w(HINSTANCE instance, LPCWSTR template_name, HWND owner, DLGPROC procedure, LPARAM parameter)
 {
     const api_export_t *function = user32_exports[10].function;
-    ui_dialog_frame_t frame = {dialog_current, function, (uintptr_t)procedure, 0};
+    ui_dialog_frame_t frame = {dialog_current, function, procedure, NULL};
     dialog_current = &frame;
     INT_PTR result = 0;
     __try {
@@ -251,7 +258,7 @@ static INT_PTR WINAPI hook_user32_dialog_box_param_w(HINSTANCE instance, LPCWSTR
 static INT_PTR WINAPI hook_user32_dialog_box_indirect_param_w(HINSTANCE instance, LPCDLGTEMPLATE template_name, HWND owner, DLGPROC procedure, LPARAM parameter)
 {
     const api_export_t *function = user32_exports[11].function;
-    ui_dialog_frame_t frame = {dialog_current, function, (uintptr_t)procedure, 0};
+    ui_dialog_frame_t frame = {dialog_current, function, procedure, NULL};
     dialog_current = &frame;
     INT_PTR result = 0;
     __try {
@@ -264,12 +271,11 @@ static INT_PTR WINAPI hook_user32_dialog_box_indirect_param_w(HINSTANCE instance
 static HRESULT WINAPI hook_comctl32_task_dialog(HWND owner, HINSTANCE instance, PCWSTR title, PCWSTR instruction, PCWSTR content, TASKDIALOG_COMMON_BUTTON_FLAGS buttons, PCWSTR icon, int *button)
 {
     const api_export_t *function = comctl32_exports[0].function;
-    UINT known = TDCBF_OK_BUTTON | TDCBF_YES_BUTTON | TDCBF_NO_BUTTON |
-        TDCBF_CANCEL_BUTTON | TDCBF_RETRY_BUTTON | TDCBF_CLOSE_BUTTON;
+    UINT known = TASK_PRIMARY_BUTTONS | TASK_SECONDARY_BUTTONS;
     if (buttons & ~known)
         return ((__typeof__(&TaskDialog))function->target)(owner, instance, title, instruction,
             content, buttons, icon, button);
-    int chosen = task_common_button(buttons);
+    int chosen = buttons ? task_common_button(buttons) : IDOK;
     if (button) *button = chosen;
     trace_log("%s 自动确认：button=%d", function->name, chosen);
     return S_OK;
@@ -277,7 +283,7 @@ static HRESULT WINAPI hook_comctl32_task_dialog(HWND owner, HINSTANCE instance, 
 static HRESULT WINAPI hook_comctl32_task_dialog_indirect(const TASKDIALOGCONFIG *config, int *button, int *radio, BOOL *verification)
 {
     const api_export_t *function = comctl32_exports[1].function;
-    ui_task_frame_t frame = {function, (uintptr_t)config->pfCallback, config->lpCallbackData, config};
+    ui_task_frame_t frame = {function, config->pfCallback, config->lpCallbackData, config};
     TASKDIALOGCONFIG local = *config;
     local.pfCallback = task_proc;
     local.lpCallbackData = (LONG_PTR)&frame;

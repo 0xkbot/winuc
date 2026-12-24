@@ -54,17 +54,18 @@ RegGetValue 未指定子键视图时，HKLM + subkey 形式直接定位目录，
 ```c
 typedef enum hardware_value_kind {
     /* 描述 source 的编码及身份生成方式；静态目录设置，值生成器消费，无可变状态。 */
-    REGISTRY_WIDE, REGISTRY_LITERAL, REGISTRY_ANSI, REGISTRY_NUMBER,
+    REGISTRY_WIDE, REGISTRY_ANSI, REGISTRY_NUMBER32, REGISTRY_NUMBER64,
     REGISTRY_CPU_ID, REGISTRY_GPU_ID, REGISTRY_DISK_ID,
 } hardware_value_kind_t;
 typedef struct registry_field {
     const wchar_t * name; /* 命名查询和枚举共用的UTF-16值名。 */
     DWORD type; /* 输出的注册表类型，由静态字段定义提供。 */
     hardware_value_kind_t kind; /* 值生成器选择字符串、数值或身份生成算法。 */
-    const void * source; /* 借用唯一画像字段或静态文本；身份生成项由kind选择算法，不使用source。 */
+    const void * source; /* 借用唯一画像字段或静态文本；数值读取宽度由 kind 给出。身份生成项不使用 source。 */
 } registry_field_t;
 struct hardware_registry_directory {
-    uint64_t first, count; /* 静态字段数组的起点和数量，供命名查询和按 index 枚举。 */
+    const registry_field_t *fields; /* 本目录所属的静态字段数组。 */
+    uint64_t count; /* 由本目录数组的实际元素数得到。 */
 };
 typedef struct hardware_registry_directory hardware_registry_directory_t;
 ```
@@ -82,18 +83,9 @@ static bool single_component(const wchar_t * path);
 static void registry_field_value(const registry_field_t * field, hardware_value_t * value);
 ```
 
-### 注册表字段数组的目录偏移
+### 目录和字段的实际读者
 
-```c
-/* 各固定目录在hardware_registry_fields中的起始下标。 */
-enum {
-    CPU_FIRST = 0,
-    BIOS_FIRST = 4,
-    GPU_DRIVER_FIRST = 6,
-    GPU_DEVICE_FIRST = 14,
-    DISK_DEVICE_FIRST = 20,
-};
-```
+每个目录借用自己按对外枚举顺序排列的静态字段数组。显示和磁盘设备目录以同一组字段名标识各自数组中的设备字段，SetupAPI 按属性编号选取相应字段。注册表枚举仍按数组次序交付。
 
 ### 注册表画像生成接口
 

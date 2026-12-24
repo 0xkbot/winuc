@@ -57,25 +57,14 @@ void context_env_open(context_env_origin_t origin)
         common_free(env->host_allocation);
         common_failure_fatal("runtime_failure operation=DuplicateHandle(thread) error=%u", (unsigned)error);
     }
-    runtime_thread_record_t * record = &tls->record;
-    record->identity_handle = (uintptr_t)identity;
-    record->teb = teb;
     common_host_tls_slot = tls;
-    AcquireSRWLockExclusive(&thread_index_lock);
-    record->next = thread_record_head;
-    thread_record_head = record;
-    ReleaseSRWLockExclusive(&thread_index_lock);
+    runtime_thread_identity_open(&tls->record, identity, teb);
 }
 
 void context_env_close(void)
 {
     runtime_host_tls_t * tls = common_thread_tls();
-    runtime_thread_record_t * record = &tls->record;
-    AcquireSRWLockExclusive(&thread_index_lock);
-    runtime_thread_record_t ** link = &thread_record_head;
-    while (*link != record) link = &(*link)->next;
-    *link = record->next;
-    ReleaseSRWLockExclusive(&thread_index_lock);
+    runtime_thread_identity_close(&tls->record);
 #if !defined(_WIN64)
     if (tls->context.wow64) {
         wow64_context_close(tls->context.wow64);
@@ -85,25 +74,8 @@ void context_env_close(void)
     common_free(tls->context.host_allocation);
     tls->context.host_allocation = NULL;
     tls->context.host_context = NULL;
-    if (!CloseHandle((HANDLE)(uintptr_t)record->identity_handle))
-        common_failure_fatal("runtime_failure operation=CloseHandle(thread) error=%u", (unsigned)GetLastError());
     common_host_tls_slot = NULL;
 }
-
-#if !defined(_WIN64)
-void context_guest_use_host_code(runtime_cpu_state_t *cpu)
-{
-    runtime_cpu_segment_t *code = &cpu->segment[1];
-    if (code->flags & CONTEXT_LONG_CODE) {
-        WORD selector = 0;
-        unsigned flags = 0;
-        __asm__ volatile("movw %%cs, %0" : "=r"(selector));
-        __asm__ volatile("lar %1, %0" : "=r"(flags) : "r"((unsigned)selector) : "cc");
-        code->selector = selector;
-        code->flags = flags;
-    }
-}
-#endif
 
 static inline __attribute__((always_inline, noreturn)) void context_continue(
     context_thread_env_t *env, bool to_guest, BYTE *teb, CONTEXT *next)
@@ -143,7 +115,7 @@ void context_switch(runtime_thread_record_t *thread, runtime_cpu_state_t *guest_
     context_thread_env_t *env = &tls->context;
     CONTEXT *host = env->host_context;
     bool to_guest = guest_cpu != NULL;
-    HANDLE handle = (HANDLE)(uintptr_t)thread->identity_handle;
+    HANDLE handle = thread->identity_handle;
 #if !defined(_WIN64)
     bool amd64_guest = to_guest && (guest_cpu->segment[1].flags & CONTEXT_LONG_CODE);
     if (current && amd64_guest) {

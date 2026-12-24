@@ -1,33 +1,13 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
 #include "../runtime.h"
+#include "memory_api.h"
 #include "memory_query_view.h"
 #include <stdio.h>
 #include <wchar.h>
 #include "sigdb_exports.h"
 
 NTSYSAPI NTSTATUS NTAPI NtCompareObjects(HANDLE first, HANDLE second);
-WINBASEAPI PVOID WINAPI VirtualAlloc2(HANDLE process, PVOID address, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
-WINBASEAPI PVOID WINAPI VirtualAllocFromApp(PVOID address, SIZE_T size, ULONG type, ULONG protect);
-WINBASEAPI PVOID WINAPI VirtualAlloc2FromApp(HANDLE process, PVOID address, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
-WINBASEAPI BOOL WINAPI VirtualProtectFromApp(PVOID address, SIZE_T size, ULONG protect, PULONG previous);
-NTSYSAPI NTSTATUS NTAPI NtAllocateVirtualMemory(HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect);
-NTSYSAPI NTSTATUS NTAPI NtAllocateVirtualMemoryEx(HANDLE process, PVOID *address, PSIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
-NTSYSAPI NTSTATUS NTAPI NtProtectVirtualMemory(HANDLE process, PVOID *address, PSIZE_T size, ULONG protect, PULONG previous);
-NTSYSAPI NTSTATUS NTAPI NtFreeVirtualMemory(HANDLE process, PVOID *address, PSIZE_T size, ULONG type);
-NTSYSAPI NTSTATUS NTAPI NtFlushInstructionCache(HANDLE process, PVOID address, SIZE_T size);
-NTSYSAPI NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length, PSIZE_T returned);
-WINBASEAPI PVOID WINAPI MapViewOfFile3(HANDLE mapping, HANDLE process, PVOID address, ULONG64 offset, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
-WINBASEAPI PVOID WINAPI MapViewOfFile3FromApp(HANDLE mapping, HANDLE process, PVOID address, ULONG64 offset, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
-WINBASEAPI PVOID WINAPI MapViewOfFileFromApp(HANDLE mapping, ULONG access, ULONG64 offset, SIZE_T size);
-WINBASEAPI PVOID WINAPI MapViewOfFileNuma2(HANDLE mapping, HANDLE process, ULONG64 offset, PVOID address, SIZE_T size, ULONG type, ULONG protect, ULONG node);
-WINBASEAPI BOOL WINAPI UnmapViewOfFile2(HANDLE process, PVOID address, ULONG flags);
-WINBASEAPI BOOL WINAPI UnmapViewOfFileEx(PVOID address, ULONG flags);
-NTSYSAPI NTSTATUS NTAPI NtMapViewOfSection(HANDLE section, HANDLE process, PVOID *address, ULONG_PTR zero_bits, SIZE_T commit_size, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG inherit, ULONG type, ULONG protect);
-NTSYSAPI NTSTATUS NTAPI NtMapViewOfSectionEx(HANDLE section, HANDLE process, PVOID *address, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
-NTSYSAPI NTSTATUS NTAPI NtUnmapViewOfSection(HANDLE process, PVOID address);
-NTSYSAPI NTSTATUS NTAPI NtUnmapViewOfSectionEx(HANDLE process, PVOID address, ULONG flags);
-NTSYSAPI NTSTATUS NTAPI NtWriteVirtualMemory(HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written);
 
 static api_export_define_t kernel32_exports[15];
 static api_export_define_t kernelbase_exports[25];
@@ -55,22 +35,29 @@ static void allocation_range(gaddr_t address, gaddr_t *base, uint64_t *size)
     }
 }
 
-static bool alloc_commit(DWORD type, DWORD protect, gaddr_t base, uint64_t size)
+static void mapping_commit_address(gaddr_t address)
 {
-    if (!(type & (MEM_COMMIT | MEM_RESERVE))) return false;
+    gaddr_t base = 0;
+    uint64_t size = 0;
+    allocation_range(address, &base, &size);
+    memory_commit_mapping(base, size);
+}
+
+static void alloc_commit(DWORD type, DWORD protect, gaddr_t base, uint64_t size)
+{
     uint64_t span = (size + g_page_size - 1) & ~(uint64_t)(g_page_size - 1);
-    bool removed = false;
-    if ((type & MEM_COMMIT) && (protect & 0xf0)) {
-        DWORD old = 0;
-        NTSTATUS status = NtProtectVirtualMemory(GetCurrentProcess(), &(void *){(void *)(uintptr_t)base},
-            &(SIZE_T){(SIZE_T)span}, memory_host_protection(protect), &old);
-        if (!NT_SUCCESS(status)) common_failure_fatal("runtime_failure operation=NtProtectVirtualMemory status=0x%x address=0x%llx size=0x%llx", (unsigned)status, (unsigned long long)base, (unsigned long long)span);
-        removed = true;
-        trace_log("VirtualAlloc 保护改写：请求=0x%x，实际=0x%x", (unsigned)protect, (unsigned)memory_host_protection(protect));
-    }
-    region_allocate(base, span, type, (protect & 0xf0) != 0);
-    runtime_cache_invalidate(base, span);
-    return removed;
+    if (memory_commit_allocation(base, span, type, protect))
+        trace_log("VirtualAlloc 保护改写：请求=0x%x，实际=0x%x", (unsigned)protect,
+            (unsigned)memory_nx_protection(protect));
+}
+
+static void win32_protection_commit(const char * name, gaddr_t address, uint64_t size, DWORD protect,
+    DWORD * previous)
+{
+    uint64_t mask = (uint64_t)g_page_size - 1;
+    gaddr_t base = address & ~mask;
+    gaddr_t end = (address + size + mask) & ~mask;
+    memory_commit_protection_result(name, base, end - base, protect, previous);
 }
 
 static void cache_flush_request(const void *address, SIZE_T size)
@@ -153,40 +140,16 @@ static LPVOID WINAPI hook_kernel32_virtual_alloc_ex_numa(HANDLE process, LPVOID 
 
 static BOOL WINAPI hook_kernel32_virtual_protect(LPVOID address, SIZE_T size, DWORD protect, PDWORD previous)
 {
-    region_info_t before = {0};
-    bool fix = region_lookup((uintptr_t)address, &before) && !before.host_x;
     BOOL result = ((__typeof__(&VirtualProtect))(uintptr_t)kernel32_exports[3].function->target)(address, size, protect, previous);
-    if (result != 0) {
-        gaddr_t base = (uintptr_t)address & ~(uint64_t)(g_page_size - 1);
-        uint64_t span = (((uintptr_t)address + size + g_page_size - 1) & ~(uint64_t)(g_page_size - 1)) - base;
-        bool removed = memory_commit_protection(base, span, protect);
-        DWORD original_previous = *previous;
-        DWORD visible_previous = fix ? memory_guest_protection(original_previous, before.current_x) : original_previous;
-        bool corrected = visible_previous != original_previous;
-        if (fix) *previous = visible_previous;
-        DWORD host_protection = removed ? memory_host_protection(protect) : protect;
-        if (removed || corrected) trace_log("VirtualProtect 保护改写：请求=0x%x，实际=0x%x，可见旧保护=0x%x", (unsigned)protect, (unsigned)host_protection, (unsigned)visible_previous);
-    }
+    if (result != 0) win32_protection_commit("VirtualProtect", (uintptr_t)address, size, protect, previous);
     return result;
 }
 
 static BOOL WINAPI hook_kernel32_virtual_protect_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD protect, PDWORD previous)
 {
-    bool self = NtCompareObjects(process, GetCurrentProcess()) == 0;
-    region_info_t before = {0};
-    bool fix = self && region_lookup((uintptr_t)address, &before) && !before.host_x;
     BOOL result = ((__typeof__(&VirtualProtectEx))(uintptr_t)kernel32_exports[4].function->target)(process, address, size, protect, previous);
-    if (result != 0 && self) {
-        gaddr_t base = (uintptr_t)address & ~(uint64_t)(g_page_size - 1);
-        uint64_t span = (((uintptr_t)address + size + g_page_size - 1) & ~(uint64_t)(g_page_size - 1)) - base;
-        bool removed = memory_commit_protection(base, span, protect);
-        DWORD original_previous = *previous;
-        DWORD visible_previous = fix ? memory_guest_protection(original_previous, before.current_x) : original_previous;
-        bool corrected = visible_previous != original_previous;
-        if (fix) *previous = visible_previous;
-        DWORD host_protection = removed ? memory_host_protection(protect) : protect;
-        if (removed || corrected) trace_log("VirtualProtectEx 保护改写：请求=0x%x，实际=0x%x，可见旧保护=0x%x", (unsigned)protect, (unsigned)host_protection, (unsigned)visible_previous);
-    }
+    if (result != 0 && NtCompareObjects(process, GetCurrentProcess()) == 0)
+        win32_protection_commit("VirtualProtectEx", (uintptr_t)address, size, protect, previous);
     return result;
 }
 
@@ -261,20 +224,8 @@ static PVOID WINAPI hook_kernelbase_virtual_alloc2_from_app(HANDLE process, PVOI
 
 static BOOL WINAPI hook_kernelbase_virtual_protect_from_app(PVOID address, SIZE_T size, ULONG protect, PULONG previous)
 {
-    region_info_t before = {0};
-    bool fix = region_lookup((uintptr_t)address, &before) && !before.host_x;
     BOOL result = ((__typeof__(&VirtualProtectFromApp))(uintptr_t)kernelbase_exports[3].function->target)(address, size, protect, previous);
-    if (result != 0) {
-        gaddr_t base = (uintptr_t)address & ~(uint64_t)(g_page_size - 1);
-        uint64_t span = (((uintptr_t)address + size + g_page_size - 1) & ~(uint64_t)(g_page_size - 1)) - base;
-        bool removed = memory_commit_protection(base, span, protect);
-        DWORD original_previous = *previous;
-        DWORD visible_previous = fix ? memory_guest_protection(original_previous, before.current_x) : original_previous;
-        bool corrected = visible_previous != original_previous;
-        if (fix) *previous = visible_previous;
-        DWORD host_protection = removed ? memory_host_protection(protect) : protect;
-        if (removed || corrected) trace_log("VirtualProtectFromApp 保护改写：请求=0x%x，实际=0x%x，可见旧保护=0x%x", (unsigned)protect, (unsigned)host_protection, (unsigned)visible_previous);
-    }
+    if (result != 0) win32_protection_commit("VirtualProtectFromApp", (uintptr_t)address, size, protect, previous);
     return result;
 }
 
@@ -294,21 +245,9 @@ static NTSTATUS NTAPI hook_ntdll_nt_allocate_virtual_memory_ex(HANDLE process, P
 
 static NTSTATUS NTAPI hook_ntdll_nt_protect_virtual_memory(HANDLE process, PVOID *address, PSIZE_T size, ULONG protect, PULONG previous)
 {
-    bool self = NtCompareObjects(process, GetCurrentProcess()) == 0;
-    region_info_t before = {0};
-    bool fix = self && region_lookup((uintptr_t)*address, &before) && !before.host_x;
     NTSTATUS result = ((__typeof__(&NtProtectVirtualMemory))(uintptr_t)ntdll_exports[2].function->target)(process, address, size, protect, previous);
-    if (NT_SUCCESS(result) && self) {
-        gaddr_t base = (uintptr_t)*address & ~(uint64_t)(g_page_size - 1);
-        uint64_t span = (((uintptr_t)*address + *size + g_page_size - 1) & ~(uint64_t)(g_page_size - 1)) - base;
-        bool removed = memory_commit_protection(base, span, protect);
-        DWORD original_previous = *previous;
-        DWORD visible_previous = fix ? memory_guest_protection(original_previous, before.current_x) : original_previous;
-        bool corrected = visible_previous != original_previous;
-        if (fix) *previous = visible_previous;
-        DWORD host_protection = removed ? memory_host_protection(protect) : protect;
-        if (removed || corrected) trace_log("NtProtectVirtualMemory 保护改写：请求=0x%x，实际=0x%x，可见旧保护=0x%x", (unsigned)protect, (unsigned)host_protection, (unsigned)visible_previous);
-    }
+    if (NT_SUCCESS(result) && NtCompareObjects(process, GetCurrentProcess()) == 0)
+        memory_commit_protection_result("NtProtectVirtualMemory", (uintptr_t)*address, *size, protect, previous);
     return result;
 }
 
@@ -343,15 +282,7 @@ static LPVOID WINAPI hook_kernel32_map_view_of_file(HANDLE mapping, DWORD access
 {
     LPVOID result = ((__typeof__(&MapViewOfFile))(uintptr_t)kernel32_exports[10].function->target)(mapping, access, offset_high, offset_low, size);
     if (result != 0) {
-        gaddr_t base = 0; uint64_t span = 0; allocation_range((uintptr_t)result, &base, &span);
-        MEMORY_BASIC_INFORMATION info = {0};
-        if (!VirtualQuery((void *)(uintptr_t)base, &info, sizeof(info))) common_failure_fatal("runtime_failure operation=VirtualQuery(map) error=%u", (unsigned)GetLastError());
-        if (info.Type == MEM_IMAGE) {
-            const IMAGE_DOS_HEADER *dos = (void *)(uintptr_t)base;
-            const IMAGE_NT_HEADERS *headers = (void *)(uintptr_t)(base + dos->e_lfanew);
-            span = headers->OptionalHeader.SizeOfImage;
-        }
-        memory_mapping_publish(memory_mapping_prepare(base, span));
+        mapping_commit_address((uintptr_t)result);
     }
     return result;
 }
@@ -360,15 +291,7 @@ static LPVOID WINAPI hook_kernel32_map_view_of_file_ex(HANDLE mapping, DWORD acc
 {
     LPVOID result = ((__typeof__(&MapViewOfFileEx))(uintptr_t)kernel32_exports[11].function->target)(mapping, access, offset_high, offset_low, size, address);
     if (result != 0) {
-        gaddr_t base = 0; uint64_t span = 0; allocation_range((uintptr_t)result, &base, &span);
-        MEMORY_BASIC_INFORMATION info = {0};
-        if (!VirtualQuery((void *)(uintptr_t)base, &info, sizeof(info))) common_failure_fatal("runtime_failure operation=VirtualQuery(map) error=%u", (unsigned)GetLastError());
-        if (info.Type == MEM_IMAGE) {
-            const IMAGE_DOS_HEADER *dos = (void *)(uintptr_t)base;
-            const IMAGE_NT_HEADERS *headers = (void *)(uintptr_t)(base + dos->e_lfanew);
-            span = headers->OptionalHeader.SizeOfImage;
-        }
-        memory_mapping_publish(memory_mapping_prepare(base, span));
+        mapping_commit_address((uintptr_t)result);
     }
     return result;
 }
@@ -377,15 +300,7 @@ static LPVOID WINAPI hook_kernel32_map_view_of_file_ex_numa(HANDLE mapping, DWOR
 {
     LPVOID result = ((__typeof__(&MapViewOfFileExNuma))(uintptr_t)kernel32_exports[12].function->target)(mapping, access, offset_high, offset_low, size, address, node);
     if (result != 0) {
-        gaddr_t base = 0; uint64_t span = 0; allocation_range((uintptr_t)result, &base, &span);
-        MEMORY_BASIC_INFORMATION info = {0};
-        if (!VirtualQuery((void *)(uintptr_t)base, &info, sizeof(info))) common_failure_fatal("runtime_failure operation=VirtualQuery(map) error=%u", (unsigned)GetLastError());
-        if (info.Type == MEM_IMAGE) {
-            const IMAGE_DOS_HEADER *dos = (void *)(uintptr_t)base;
-            const IMAGE_NT_HEADERS *headers = (void *)(uintptr_t)(base + dos->e_lfanew);
-            span = headers->OptionalHeader.SizeOfImage;
-        }
-        memory_mapping_publish(memory_mapping_prepare(base, span));
+        mapping_commit_address((uintptr_t)result);
     }
     return result;
 }
@@ -405,15 +320,7 @@ static PVOID WINAPI hook_kernelbase_map_view_of_file3(HANDLE mapping, HANDLE pro
 {
     PVOID result = ((__typeof__(&MapViewOfFile3))(uintptr_t)kernelbase_exports[4].function->target)(mapping, process, address, offset, size, type, protect, parameters, count);
     if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) {
-        gaddr_t base = 0; uint64_t span = 0; allocation_range((uintptr_t)result, &base, &span);
-        MEMORY_BASIC_INFORMATION info = {0};
-        if (!VirtualQuery((void *)(uintptr_t)base, &info, sizeof(info))) common_failure_fatal("runtime_failure operation=VirtualQuery(map) error=%u", (unsigned)GetLastError());
-        if (info.Type == MEM_IMAGE) {
-            const IMAGE_DOS_HEADER *dos = (void *)(uintptr_t)base;
-            const IMAGE_NT_HEADERS *headers = (void *)(uintptr_t)(base + dos->e_lfanew);
-            span = headers->OptionalHeader.SizeOfImage;
-        }
-        memory_mapping_publish(memory_mapping_prepare(base, span));
+        mapping_commit_address((uintptr_t)result);
     }
     return result;
 }
@@ -422,15 +329,7 @@ static PVOID WINAPI hook_kernelbase_map_view_of_file3_from_app(HANDLE mapping, H
 {
     PVOID result = ((__typeof__(&MapViewOfFile3FromApp))(uintptr_t)kernelbase_exports[5].function->target)(mapping, process, address, offset, size, type, protect, parameters, count);
     if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) {
-        gaddr_t base = 0; uint64_t span = 0; allocation_range((uintptr_t)result, &base, &span);
-        MEMORY_BASIC_INFORMATION info = {0};
-        if (!VirtualQuery((void *)(uintptr_t)base, &info, sizeof(info))) common_failure_fatal("runtime_failure operation=VirtualQuery(map) error=%u", (unsigned)GetLastError());
-        if (info.Type == MEM_IMAGE) {
-            const IMAGE_DOS_HEADER *dos = (void *)(uintptr_t)base;
-            const IMAGE_NT_HEADERS *headers = (void *)(uintptr_t)(base + dos->e_lfanew);
-            span = headers->OptionalHeader.SizeOfImage;
-        }
-        memory_mapping_publish(memory_mapping_prepare(base, span));
+        mapping_commit_address((uintptr_t)result);
     }
     return result;
 }
@@ -439,15 +338,7 @@ static PVOID WINAPI hook_kernelbase_map_view_of_file_from_app(HANDLE mapping, UL
 {
     PVOID result = ((__typeof__(&MapViewOfFileFromApp))(uintptr_t)kernelbase_exports[6].function->target)(mapping, access, offset, size);
     if (result != 0) {
-        gaddr_t base = 0; uint64_t span = 0; allocation_range((uintptr_t)result, &base, &span);
-        MEMORY_BASIC_INFORMATION info = {0};
-        if (!VirtualQuery((void *)(uintptr_t)base, &info, sizeof(info))) common_failure_fatal("runtime_failure operation=VirtualQuery(map) error=%u", (unsigned)GetLastError());
-        if (info.Type == MEM_IMAGE) {
-            const IMAGE_DOS_HEADER *dos = (void *)(uintptr_t)base;
-            const IMAGE_NT_HEADERS *headers = (void *)(uintptr_t)(base + dos->e_lfanew);
-            span = headers->OptionalHeader.SizeOfImage;
-        }
-        memory_mapping_publish(memory_mapping_prepare(base, span));
+        mapping_commit_address((uintptr_t)result);
     }
     return result;
 }
@@ -456,15 +347,7 @@ static PVOID WINAPI hook_kernelbase_map_view_of_file_numa2(HANDLE mapping, HANDL
 {
     PVOID result = ((__typeof__(&MapViewOfFileNuma2))(uintptr_t)kernelbase_exports[7].function->target)(mapping, process, offset, address, size, type, protect, node);
     if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) {
-        gaddr_t base = 0; uint64_t span = 0; allocation_range((uintptr_t)result, &base, &span);
-        MEMORY_BASIC_INFORMATION info = {0};
-        if (!VirtualQuery((void *)(uintptr_t)base, &info, sizeof(info))) common_failure_fatal("runtime_failure operation=VirtualQuery(map) error=%u", (unsigned)GetLastError());
-        if (info.Type == MEM_IMAGE) {
-            const IMAGE_DOS_HEADER *dos = (void *)(uintptr_t)base;
-            const IMAGE_NT_HEADERS *headers = (void *)(uintptr_t)(base + dos->e_lfanew);
-            span = headers->OptionalHeader.SizeOfImage;
-        }
-        memory_mapping_publish(memory_mapping_prepare(base, span));
+        mapping_commit_address((uintptr_t)result);
     }
     return result;
 }
@@ -496,15 +379,7 @@ static NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section(HANDLE section, HANDLE p
 {
     NTSTATUS result = ((__typeof__(&NtMapViewOfSection))(uintptr_t)ntdll_exports[6].function->target)(section, process, address, zero_bits, commit_size, offset, view_size, inherit, type, protect);
     if (NT_SUCCESS(result) && (NtCompareObjects(process, GetCurrentProcess()) == 0)) {
-        gaddr_t base = (uintptr_t)*address; uint64_t span = *view_size;
-        MEMORY_BASIC_INFORMATION info = {0};
-        if (!VirtualQuery((void *)(uintptr_t)base, &info, sizeof(info))) common_failure_fatal("runtime_failure operation=VirtualQuery(map) error=%u", (unsigned)GetLastError());
-        if (info.Type == MEM_IMAGE) {
-            const IMAGE_DOS_HEADER *dos = (void *)(uintptr_t)base;
-            const IMAGE_NT_HEADERS *headers = (void *)(uintptr_t)(base + dos->e_lfanew);
-            span = headers->OptionalHeader.SizeOfImage;
-        }
-        memory_mapping_publish(memory_mapping_prepare(base, span));
+        memory_commit_mapping((uintptr_t)*address, *view_size);
     }
     return result;
 }
@@ -513,15 +388,7 @@ static NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section_ex(HANDLE section, HANDL
 {
     NTSTATUS result = ((__typeof__(&NtMapViewOfSectionEx))(uintptr_t)ntdll_exports[7].function->target)(section, process, address, offset, view_size, type, protect, parameters, count);
     if (NT_SUCCESS(result) && (NtCompareObjects(process, GetCurrentProcess()) == 0)) {
-        gaddr_t base = (uintptr_t)*address; uint64_t span = *view_size;
-        MEMORY_BASIC_INFORMATION info = {0};
-        if (!VirtualQuery((void *)(uintptr_t)base, &info, sizeof(info))) common_failure_fatal("runtime_failure operation=VirtualQuery(map) error=%u", (unsigned)GetLastError());
-        if (info.Type == MEM_IMAGE) {
-            const IMAGE_DOS_HEADER *dos = (void *)(uintptr_t)base;
-            const IMAGE_NT_HEADERS *headers = (void *)(uintptr_t)(base + dos->e_lfanew);
-            span = headers->OptionalHeader.SizeOfImage;
-        }
-        memory_mapping_publish(memory_mapping_prepare(base, span));
+        memory_commit_mapping((uintptr_t)*address, *view_size);
     }
     return result;
 }

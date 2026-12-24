@@ -5,11 +5,14 @@ import pickle
 import struct
 import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import closing
 from ctypes import wintypes
+from pathlib import Path
 
-from unicorn import (Uc, UcError, UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_32, UC_MODE_64,
+from unicorn import (Uc, UcError, UC_ARCH_X86, UC_HOOK_CODE, UC_HOOK_INSN_INVALID,
+                     UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MODE_32, UC_MODE_64,
                      UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE, UC_QUERY_MODE)
 from unicorn import x86_const as x86
 
@@ -40,6 +43,67 @@ def amd64_high_copy_fault():
 
 
 class TestUcState(unittest.TestCase):
+    def test_cross_region_store_retries_with_memory_hooks(self):
+        base = 0x25000000
+        boundary = base + PAGE
+        entry = boundary - 12
+        destination = boundary - 1
+        writes = []
+        reads = []
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.mem_map(base, PAGE)
+            uc.mem_map(boundary, PAGE, UC_PROT_READ | UC_PROT_WRITE)
+            # Write across the boundary, then write and read one byte on the second page.
+            uc.mem_write(entry, bytes.fromhex("66 89 02 88 42 08 8a 4a 08 90 90 90"))
+            uc.reg_write(x86.UC_X86_REG_EDX if MODE == UC_MODE_32 else x86.UC_X86_REG_RDX,
+                         destination)
+            uc.reg_write(x86.UC_X86_REG_AX, 0x5A90)
+            uc.hook_add(UC_HOOK_MEM_WRITE,
+                        lambda _, access, address, size, value, data: writes.append((address, size)))
+            uc.hook_add(UC_HOOK_MEM_READ,
+                        lambda _, access, address, size, value, data: reads.append((address, size)))
+            uc.emu_start(entry, boundary)
+            self.assertEqual(writes, [(destination, 2), (destination, 2), (destination + 8, 1)])
+            self.assertEqual(reads, [(destination + 8, 1)])
+            self.assertEqual(uc.reg_read(x86.UC_X86_REG_CL), 0x90)
+            self.assertEqual(uc.mem_read(destination, 2), b"\x90\x5a")
+
+    def test_code_hook_length_on_decode_exits(self):
+        base = 0x25000000
+
+        def stop_at_code(uc, address, size, lengths):
+            lengths.append(size)
+            uc.emu_stop()
+
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.mem_map(base, PAGE)
+            uc.mem_write(base, b"\xb8\x2a\x00\x00\x00" + b"\x0f\x0b" + b"\x66" * 16)
+            lengths = []
+            uc.hook_add(UC_HOOK_CODE, stop_at_code, lengths)
+            for offset in (0, 5, 7):
+                uc.emu_start(base + offset, base + PAGE)
+            self.assertEqual(lengths, [5, 2, 0])
+
+    def test_unsupported_vex_uses_invalid_instruction_hook(self):
+        base = 0x25000000
+        lengths = []
+        invalid = []
+
+        def stop_at_invalid(uc, data):
+            invalid.append(uc.reg_read(PC))
+            uc.emu_stop()
+            return True
+
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.mem_map(base, PAGE)
+            # vaddps xmm0, xmm0, xmm1
+            uc.mem_write(base, bytes.fromhex("c5 f8 58 c1"))
+            uc.hook_add(UC_HOOK_CODE, lambda _, address, size, data: lengths.append(size))
+            uc.hook_add(UC_HOOK_INSN_INVALID, stop_at_invalid)
+            uc.emu_start(base, base + 4)
+            self.assertEqual(invalid, [base])
+            self.assertEqual(lengths, [3])
+
     @unittest.skipUnless(MODE == UC_MODE_64, "requires the native AMD64 backend")
     def test_first_native_nx_preserves_amd64_entry_arguments(self):
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -82,6 +146,58 @@ class TestUcState(unittest.TestCase):
             uc.mem_write(base, code)
             self.assertTrue(uc.run(entry=base, args=(7, 11), init=False))
             self.assertEqual(uc.reg_read(x86.UC_X86_REG_EAX), 18)
+
+    def test_guest_float_state_at_startup(self):
+        base = 0x30000000
+        mxcsr = x86.UC_X86_REG_MXCSR
+        registers = (x86.UC_X86_REG_FPCW, x86.UC_X86_REG_FPSW,
+                     x86.UC_X86_REG_FPTAG, mxcsr)
+        # Load 1.0f into XMM0, divide by a zero XMM1 and return the bits in EAX.
+        code = bytes.fromhex("b8 00 00 80 3f 66 0f 6e c0 66 0f ef c9 f3 0f 5e c1 66 0f 7e c0 c3")
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            self.assertEqual(uc.reg_read_batch(registers), (0x027f, 0, 0xffff, 0x1f80))
+            uc.mem_map(base, PAGE)
+            uc.mem_write(base, code)
+            self.assertTrue(uc.run(entry=base, init=False))
+            self.assertEqual(uc.reg_read(x86.UC_X86_REG_EAX), 0x7f800000)
+            self.assertEqual(uc.reg_read(mxcsr), 0x1f84)
+
+    @unittest.skipUnless(MODE == UC_MODE_32, "PE32 新 RUN 从 AMD64 逻辑模式重新入场")
+    def test_raw_run_uses_build_abi(self):
+        code = bytes.fromhex("8b 44 24 04 03 44 24 08 c3")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sum.bin"
+            path.write_bytes(code)
+            with closing(Uc(UC_ARCH_X86, MODE, path=path, base=0x241000000)) as uc:
+                self.assertLess(uc.win_info.image_base, 1 << 32)
+                table = 0x30000000
+                uc.mem_map(table, PAGE)
+                _, amd64_cs = install_code_segments(uc, table)
+                uc.reg_write(x86.UC_X86_REG_CS, amd64_cs)
+                self.assertTrue(uc.run(args=(7, 11)))
+                self.assertEqual(uc.reg_read(x86.UC_X86_REG_EAX), 18)
+
+    def test_pointer_and_mmio_methods_allocate_real_memory(self):
+        def reject_callback(*args):
+            self.fail("Windows MMIO mapping must use the allocated bytes")
+
+        writable = UC_PROT_READ | UC_PROT_WRITE
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            first = uc.mem_map_ptr(0, PAGE, writable, 0)
+            fallback = uc.mem_map_ptr(first, PAGE, UC_PROT_READ, 0)
+            mmio = uc.mmio_map(0, PAGE)
+            mmio_with_callbacks = uc.mmio_map(0, PAGE, reject_callback, None, reject_callback, None)
+            self.assertNotEqual(first, fallback)
+            uc.mem_write(first, b"pointer")
+            uc.mem_write(mmio, b"mmio")
+            uc.mem_write(mmio_with_callbacks, b"mmio")
+            self.assertEqual(uc.mem_read(first, 7), b"pointer")
+            self.assertEqual(uc.mem_read(mmio, 4), b"mmio")
+            self.assertEqual(uc.mem_read(mmio_with_callbacks, 4), b"mmio")
+            perms = {region[0]: region[2] for region in uc.mem_regions()}
+            self.assertEqual(perms[first], writable)
+            self.assertEqual(perms[fallback], UC_PROT_READ)
+            self.assertEqual(perms[mmio], writable)
 
     def test_hook_restore_pc_and_registers(self):
         base = 0x30000000

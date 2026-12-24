@@ -43,21 +43,21 @@ IEnumWbemClassObject *wbem_enum_create(wbem_query_t *query, long flags)
     return &enumerator->iface;
 }
 /* Claim candidates under the leaf lock; filtering and COM work stay outside. */
-static bool next_index(wbem_enum_t *enumerator, ULONG *index)
+static bool next_index(wbem_query_t *query, ULONG *cursor, SRWLOCK *lock, ULONG *index)
 {
-    ULONG total = wbem_profile_instances(enumerator->query->klass);
+    ULONG total = wbem_profile_instances(query->klass);
     while (true) {
-        AcquireSRWLockExclusive(&enumerator->lock);
-        bool available = enumerator->cursor < total;
+        if (lock != NULL)
+            AcquireSRWLockExclusive(lock);
+        bool available = *cursor < total;
         if (available)
-            *index = enumerator->cursor++;
-        ReleaseSRWLockExclusive(&enumerator->lock);
-        if (!available) {
+            *index = (*cursor)++;
+        if (lock != NULL)
+            ReleaseSRWLockExclusive(lock);
+        if (!available)
             return false;
-        }
-        if (wbem_query_matches(enumerator->query, *index)) {
+        if (wbem_query_matches(query, *index))
             return true;
-        }
     }
 }
 static HRESULT STDMETHODCALLTYPE enum_reset(IEnumWbemClassObject *self)
@@ -75,15 +75,16 @@ static HRESULT STDMETHODCALLTYPE enum_next(IEnumWbemClassObject *self, long time
 {
     wbem_enum_t *enumerator = ((wbem_enum_t *)self);
     ULONG produced = 0, index = 0;
-    while (produced < count && next_index(enumerator, &index))
+    while (produced < count && next_index(enumerator->query, &enumerator->cursor, &enumerator->lock, &index))
         objects[produced++] = wbem_view_create(enumerator->query, index, WBEM_OBJECT_INSTANCE);
     *returned = produced;
     return produced == count ? WBEM_S_NO_ERROR : WBEM_S_FALSE;
 }
 static HRESULT STDMETHODCALLTYPE enum_skip(IEnumWbemClassObject *self, long timeout, ULONG count)
 {
+    wbem_enum_t *enumerator = (wbem_enum_t *)self;
     ULONG skipped = 0, index = 0;
-    while (skipped < count && next_index(((wbem_enum_t *)self), &index))
+    while (skipped < count && next_index(enumerator->query, &enumerator->cursor, &enumerator->lock, &index))
         skipped++;
     return skipped == count ? WBEM_S_NO_ERROR : WBEM_S_FALSE;
 }
@@ -99,42 +100,43 @@ static HRESULT STDMETHODCALLTYPE enum_clone(IEnumWbemClassObject *self, IEnumWbe
 
     return WBEM_S_NO_ERROR;
 }
-static bool delivery_next(wbem_query_t *query, wbem_enum_t *enumerator, ULONG *cursor, ULONG *index)
+/* Object delivery transfers one reference. Query delivery takes the next created reference. */
+static HRESULT deliver(IWbemObjectSink *sink, IWbemClassObject *object, HRESULT terminal,
+    wbem_query_t *query, wbem_enum_t *enumerator, ULONG count)
 {
-    if (enumerator != NULL)
-        return next_index(enumerator, index);
-    ULONG total = wbem_profile_instances(query->klass);
-    while (*cursor < total) {
-        *index = (*cursor)++;
-        if (wbem_query_matches(query, *index))
-            return true;
-    }
-    return false;
-}
-
-static HRESULT enum_emit(wbem_query_t *query, wbem_enum_t *enumerator, ULONG count, IWbemObjectSink *sink)
-{
-    sink->lpVtbl->AddRef(sink);
+    bool sink_owned = false;
     HRESULT result = WBEM_S_NO_ERROR;
     __try {
-        ULONG produced = 0, index = 0, cursor = 0;
-        HRESULT delivery = WBEM_S_NO_ERROR;
-        while ((enumerator == NULL || produced < count) && delivery_next(query, enumerator, &cursor, &index)) {
-            IWbemClassObject *object = wbem_view_create(query, index, WBEM_OBJECT_INSTANCE);
+        sink->lpVtbl->AddRef(sink);
+        sink_owned = true;
+        ULONG local_cursor = 0;
+        ULONG *cursor = enumerator != NULL ? &enumerator->cursor : &local_cursor;
+        SRWLOCK *lock = enumerator != NULL ? &enumerator->lock : NULL;
+        ULONG produced = 0, index = 0;
+        while (object != NULL ||
+               (query != NULL && produced < count && next_index(query, cursor, lock, &index))) {
+            IWbemClassObject *item = object != NULL ? object : wbem_view_create(query, index, WBEM_OBJECT_INSTANCE);
+            object = NULL;
+            HRESULT status = WBEM_S_NO_ERROR;
             __try {
-                delivery = sink->lpVtbl->Indicate(sink, 1, &object);
+                status = sink->lpVtbl->Indicate(sink, 1, &item);
             } __finally {
-                object->lpVtbl->Release(object);
+                item->lpVtbl->Release(item);
             }
-            if (FAILED(delivery))
+            if (FAILED(status)) {
+                terminal = status;
                 break;
+            }
             produced++;
         }
-        HRESULT terminal = FAILED(delivery) ? delivery :
-            (enumerator == NULL || produced == count ? WBEM_S_NO_ERROR : WBEM_S_FALSE);
+        if (enumerator != NULL && produced < count && SUCCEEDED(terminal))
+            terminal = WBEM_S_FALSE;
         result = sink->lpVtbl->SetStatus(sink, WBEM_STATUS_COMPLETE, terminal, NULL, NULL);
     } __finally {
-        sink->lpVtbl->Release(sink);
+        if (object != NULL)
+            object->lpVtbl->Release(object);
+        if (sink_owned)
+            sink->lpVtbl->Release(sink);
     }
     return FAILED(result) ? result : WBEM_S_NO_ERROR;
 }
@@ -145,7 +147,7 @@ static HRESULT STDMETHODCALLTYPE enum_next_async(IEnumWbemClassObject *self, ULO
     enum_add_ref(self);
     HRESULT result = WBEM_S_NO_ERROR;
     __try {
-        result = enum_emit(enumerator->query, enumerator, count, sink);
+        result = deliver(sink, NULL, WBEM_S_NO_ERROR, enumerator->query, enumerator, count);
     } __finally {
         enum_release(self);
     }
@@ -154,8 +156,13 @@ static HRESULT STDMETHODCALLTYPE enum_next_async(IEnumWbemClassObject *self, ULO
 
 HRESULT wbem_enum_deliver(wbem_query_t *query, IWbemObjectSink *sink)
 {
-    return enum_emit(query, NULL, 0, sink);
+    return deliver(sink, NULL, WBEM_S_NO_ERROR, query, NULL, wbem_profile_instances(query->klass));
 }
+HRESULT wbem_object_deliver(IWbemObjectSink *sink, IWbemClassObject *object, HRESULT terminal)
+{
+    return deliver(sink, object, terminal, NULL, NULL, 0);
+}
+
 const IEnumWbemClassObjectVtbl wbem_enum_vtbl = {
     .QueryInterface = enum_query_interface, .AddRef = enum_add_ref, .Release = enum_release,
     .Reset = enum_reset, .Next = enum_next, .NextAsync = enum_next_async, .Clone = enum_clone, .Skip = enum_skip,

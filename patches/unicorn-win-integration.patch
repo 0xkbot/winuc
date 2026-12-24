@@ -1,13 +1,14 @@
 diff --git a/bindings/python/unicorn/unicorn_const.py b/bindings/python/unicorn/unicorn_const.py
-index 82476d2..ae25f89 100644
+index 82476d2..d7e6651 100644
 --- a/bindings/python/unicorn/unicorn_const.py
 +++ b/bindings/python/unicorn/unicorn_const.py
-@@ -145,5 +145,7 @@ UC_CTL_TLB_FLUSH = 11
+@@ -145,5 +145,8 @@ UC_CTL_TLB_FLUSH = 11
  UC_CTL_TLB_TYPE = 12
  UC_CTL_TCG_BUFFER_SIZE = 13
  UC_CTL_CONTEXT_MODE = 14
 +UC_CTL_WIN_INIT = 15
 +UC_CTL_WIN_RUN = 16
++UC_CTL_WIN_ALLOC = 17
  UC_CTL_CONTEXT_CPU = 1
  UC_CTL_CONTEXT_MEMORY = 2
 diff --git a/bindings/python/unicorn/unicorn_py3/arch/intel.py b/bindings/python/unicorn/unicorn_py3/arch/intel.py
@@ -34,7 +35,7 @@ index cc0e110..44f7dc0 100644
              (UcIntel.REG_RANGE_MSR, UcRegMSR),
              (UcIntel.REG_RANGE_MMR, UcRegMMR),
 diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
-index 6f50eab..9472611 100644
+index 6f50eab..08a96f8 100644
 --- a/bindings/python/unicorn/unicorn_py3/unicorn.py
 +++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
 @@ -7,6 +7,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Generic, Iterable, Iterat
@@ -54,7 +55,7 @@ index 6f50eab..9472611 100644
  
 +class _uc_win_info(ctypes.Structure):
 +    _fields_ = tuple((name, ctypes.c_uint64) for name in
-+                    ('image_base', 'entry', 'tls_callbacks', 'sp', 'return_address'))
++                    ('image_base', 'entry', 'tls_callbacks'))
 +
 +
  class Uc(RegStateManager):
@@ -109,7 +110,7 @@ index 6f50eab..9472611 100644
          # we have to keep a reference to the callbacks so they do not get gc-ed
          # see: https://docs.python.org/3/library/ctypes.html#callback-functions
          self._callbacks: Dict[int, ctypes._FuncPointer] = {}
-@@ -714,6 +706,64 @@ class Uc(RegStateManager):
+@@ -714,6 +706,63 @@ class Uc(RegStateManager):
          # create a finalizer object that will appropriately free up resources when
          # this instance undergoes garbage collection.
          self.__finalizer = weakref.finalize(self, Uc.release_handle, self._uch)
@@ -124,8 +125,7 @@ index 6f50eab..9472611 100644
 +                    pointers = ctypes.cast(info.tls_callbacks, ctypes.POINTER(ctypes.c_void_p))
 +                    callbacks = tuple(takewhile(bool, pointers))
 +                self.win_info = SimpleNamespace(image_base=info.image_base, entry=info.entry,
-+                                               tls_callbacks=callbacks, sp=info.sp,
-+                                               return_address=info.return_address)
++                                                tls_callbacks=callbacks)
 +            if cpu is not None:
 +                self.ctl_set_cpu_model(cpu)
 +        except BaseException:
@@ -174,7 +174,7 @@ index 6f50eab..9472611 100644
  
      @staticmethod
      def release_handle(uch: uc_engine) -> None:
-@@ -751,7 +801,7 @@ class Uc(RegStateManager):
+@@ -751,7 +800,7 @@ class Uc(RegStateManager):
          Args:
              begin   : emulation starting address
              until   : emulation ending address
@@ -183,7 +183,64 @@ index 6f50eab..9472611 100644
              count   : limit emulation to a certain amount of instructions
  
          Raises:
-@@ -1493,6 +1543,13 @@ class UcContext(RegStateManager):
+@@ -833,9 +882,18 @@ class Uc(RegStateManager):
+         if status != uc.UC_ERR_OK:
+             raise UcError(status)
+ 
+-    def mem_map_ptr(self, address: int, size: int, perms: int, ptr: int) -> None:
++    def _win_allocate(self, address: int, size: int, perms: int) -> int:
++        actual = ctypes.c_uint64(address)
++        self.ctl(uc.UC_CTL_WIN_ALLOC, uc.UC_CTL_IO_READ_WRITE,
++                 ctypes.byref(actual), ctypes.c_uint64(size), ctypes.c_uint32(perms))
++        return actual.value
++
++    def mem_map_ptr(self, address: int, size: int, perms: int, ptr: int) -> Optional[int]:
+         """Map a memory range and point to existing data on host memory.
+ 
++        WinUc allocates Windows-backed memory with the requested permissions
++        and returns its address. The pointer argument is unused in that case.
++
+         Args:
+             address : range base address
+             size    : range size (in bytes)
+@@ -845,6 +903,9 @@ class Uc(RegStateManager):
+         Raises: `UcError` in case memory could not be mapped
+         """
+ 
++        if sys.platform == 'win32' and self._arch == uc.UC_ARCH_X86:
++            return self._win_allocate(address, size, perms)
++
+         assert (perms & ~uc.UC_PROT_ALL) == 0, 'unexpected perms bitmask'
+ 
+         status = uclib.uc_mem_map_ptr(self._uch, address, size, perms, ptr)
+@@ -898,11 +959,14 @@ class Uc(RegStateManager):
+             raise UcError(status)
+ 
+     def mmio_map(self, address: int, size: int,
+-            read_cb: Optional[UC_MMIO_READ_TYPE], read_ud: Any,
+-            write_cb: Optional[UC_MMIO_WRITE_TYPE], write_ud: Any) -> None:
++            read_cb: Optional[UC_MMIO_READ_TYPE] = None, read_ud: Any = None,
++            write_cb: Optional[UC_MMIO_WRITE_TYPE] = None, write_ud: Any = None) -> Optional[int]:
+         """Map an MMIO range. This method binds a memory range to read and write accessors
+         to simulate a hardware device. Unicorn does not allocate memory to back this range.
+ 
++        WinUc allocates a readable and writable Windows range and returns its
++        address. The callbacks and their user data are unused in that case.
++
+         Args:
+             address  : range base address
+             size     : range size (in bytes)
+@@ -914,6 +978,9 @@ class Uc(RegStateManager):
+             write_ud : optional context object to pass on to the write callback
+         """
+ 
++        if sys.platform == 'win32' and self._arch == uc.UC_ARCH_X86:
++            return self._win_allocate(address, size, uc.UC_PROT_READ | uc.UC_PROT_WRITE)
++
+         @uccallback(self, MMIO_READ_CFUNC)
+         def __mmio_map_read_cb(uc: Uc, offset: int, size: int, key: int) -> int:
+             assert read_cb is not None
+@@ -1493,6 +1560,13 @@ class UcContext(RegStateManager):
          self._arch = arch
          self._mode = mode
  
@@ -197,7 +254,7 @@ index 6f50eab..9472611 100644
      @property
      def context(self):
          """Underlying context data.
-@@ -1555,7 +1612,16 @@ class UcContext(RegStateManager):
+@@ -1555,7 +1629,16 @@ class UcContext(RegStateManager):
      def __setstate__(self, state: Tuple[bytes, int, int, int]) -> None:
          context, size, arch, mode = state
  
@@ -216,19 +273,18 @@ index 6f50eab..9472611 100644
          self._arch = arch
          self._mode = mode
 diff --git a/include/uc_priv.h b/include/uc_priv.h
-index 0be8bcf..cd1340c 100644
+index 0be8bcf..fc7329d 100644
 --- a/include/uc_priv.h
 +++ b/include/uc_priv.h
-@@ -11,6 +11,8 @@
+@@ -11,6 +11,7 @@
  #include "qemu.h"
  #include "qemu/xxhash.h"
  #include "unicorn/unicorn.h"
 +#include "backend/runtime/runtime.h"
-+#include "backend/loader/loader.h"
  #include "list.h"
  
  // The max recursive nested uc_emu_start levels
-@@ -147,7 +149,7 @@ typedef void (*uc_tcg_flush_tlb)(struct uc_struct *uc);
+@@ -147,7 +148,7 @@ typedef void (*uc_tcg_flush_tlb)(struct uc_struct *uc);
  
  // Invalidate the TB at given address
  typedef void (*uc_invalidate_tb_t)(struct uc_struct *uc, uint64_t start,
@@ -237,7 +293,7 @@ index 0be8bcf..cd1340c 100644
  
  // Request generating TB at given address
  typedef uc_err (*uc_gen_tb_t)(struct uc_struct *uc, uint64_t pc, uc_tb *out_tb);
-@@ -269,8 +271,34 @@ static inline bool _hook_exists_bounded(struct list_item *cur, uint64_t addr)
+@@ -269,8 +270,45 @@ static inline bool _hook_exists_bounded(struct list_item *cur, uint64_t addr)
  typedef struct TargetPageBits TargetPageBits;
  typedef struct TCGContext TCGContext;
  
@@ -249,12 +305,23 @@ index 0be8bcf..cd1340c 100644
 +/* 集成补丁：后端（src/backend）直接使用的 Unicorn 内部函数。 */
 +uc_err uc_win_context_restore(struct uc_struct *uc, uc_context *context);
 +uc_err uc_destroy(struct uc_struct *uc); /* Internal resource-only destruction. */
-+void uc_win_cpu_attach(struct uc_struct *uc); /* runtime平台初态、段与CPL3 */
++void uc_win_cpu_attach(struct uc_struct *uc); /* Windows 段、CPL3 与浮点初态 */
++/* Select the carrier ABI's code segment before building a fresh RUN frame. */
++void uc_win_run_code_segment(struct uc_struct *uc);
++/* Install or end the current RUN target's until/timeout limits. */
++void uc_win_run_target(struct uc_struct *uc, uint64_t until, uint64_t timeout);
 +struct runtime_cpu_state;
 +/* 接管实例 CPU 状态整体读写：通用寄存器、PC、EFLAGS、x87/SSE（FXSAVE 映像）与 YMM 上半部（env 的 CONTEXT 导出/导入） */
 +void uc_win_cpuid(struct uc_struct *uc, unsigned leaf, unsigned sub, unsigned regs[4]);
 +void uc_win_cpu_state_get(struct uc_struct *uc, struct runtime_cpu_state *state);
 +void uc_win_cpu_state_set(struct uc_struct *uc, const struct runtime_cpu_state *state);
++
++typedef enum uc_win_image_kind {
++    UC_WIN_IMAGE_NONE,
++    UC_WIN_IMAGE_PE_EXE,
++    UC_WIN_IMAGE_PE_DLL,
++    UC_WIN_IMAGE_RAW,
++} uc_win_image_kind_t;
 +
  struct uc_struct {
      uc_arch arch;
@@ -263,8 +330,8 @@ index 0be8bcf..cd1340c 100644
 +    gaddr_t win_image_base;
 +    gaddr_t win_entry;
 +    uc_win_image_kind_t win_image_kind;
-+    gaddr_t win_image_identity_slot;
-+    gaddr_t win_image_identity_original;
++    uintptr_t *win_image_identity_slot;
++    uintptr_t win_image_identity_original;
 +    bool win_run; /* Current public RUN control only; cleared before a later emu_start. */
 +    runtime_exit_input_t win_exit;
 +    void *win_gdt;            // x86接管CPU取得的平台段描述符存储，CPU释放时归还
@@ -272,7 +339,7 @@ index 0be8bcf..cd1340c 100644
      uc_mode mode;
      uc_err errnum; // qemu/cpu-exec.c
      AddressSpace address_space_memory;
-@@ -417,6 +445,7 @@ struct uc_struct {
+@@ -417,6 +455,7 @@ struct uc_struct {
      sigjmp_buf jmp_bufs[UC_MAX_NESTED_LEVEL]; // To support nested uc_emu_start
      int nested_level;                         // Current nested_level
  
@@ -280,7 +347,7 @@ index 0be8bcf..cd1340c 100644
      struct TranslationBlock *last_tb; // The real last tb we executed.
  
      FlatView *empty_view; // Static function variable moved from flatviews_init
-@@ -430,6 +459,12 @@ struct uc_struct {
+@@ -430,6 +469,12 @@ struct uc_struct {
      bool skip_sync_pc_on_exit;
  };
  
@@ -293,7 +360,7 @@ index 0be8bcf..cd1340c 100644
  // Metadata stub for the variable-size cpu context used with uc_context_*()
  struct uc_context {
      size_t context_size;  // size of the real internal context structure
-@@ -439,7 +474,11 @@ struct uc_context {
+@@ -439,7 +484,11 @@ struct uc_context {
      bool ramblock_freed;  // wheter there was a some ramblock freed
      RAMBlock *last_block; // The last element of the ramblock list
      FlatView *fv;         // The current flatview of the memory
@@ -305,7 +372,7 @@ index 0be8bcf..cd1340c 100644
  };
  
  // We have to support 32bit system so we can't hold uint64_t on void*
-@@ -573,5 +612,9 @@ void trace_end(uc_tracer *tracer, trace_loc loc, const char *fmt, ...);
+@@ -573,5 +622,9 @@ void trace_end(uc_tracer *tracer, trace_loc loc, const char *fmt, ...);
  #define UC_TRACE_END(loc, fmt, ...)
  #endif
  
@@ -316,10 +383,10 @@ index 0be8bcf..cd1340c 100644
  #endif
  /* vim: set ts=4 noet:  */
 diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
-index b4ffc6b..9f014c4 100644
+index b4ffc6b..3363847 100644
 --- a/include/unicorn/unicorn.h
 +++ b/include/unicorn/unicorn.h
-@@ -605,6 +605,12 @@ typedef enum uc_control_type {
+@@ -605,6 +605,15 @@ typedef enum uc_control_type {
      // controle if context_save/restore should work with snapshots
      // Write: @args = (int)
      UC_CTL_CONTEXT_MODE,
@@ -329,10 +396,13 @@ index b4ffc6b..9f014c4 100644
 +    // size_t count, int init, uint64_t until, uint64_t timeout, int *completed).
 +    // Nonzero entry_rva is relative to the loaded file base; until remains a VA.
 +    UC_CTL_WIN_RUN,
++    // Windows script allocation: read/write (uint64_t *base, uint64_t size,
++    // uint32_t perms). base carries the preferred address in and actual VA out.
++    UC_CTL_WIN_ALLOC,
  } uc_control_type;
  
  /*
-@@ -1251,7 +1257,8 @@ uc_err uc_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count);
+@@ -1251,7 +1260,8 @@ uc_err uc_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count);
   Allocate a region that can be used with uc_context_{save,restore} to perform
   quick save/rollback of the CPU context, which includes registers and some
   internal metadata. Contexts may not be shared across engine instances with
@@ -342,7 +412,7 @@ index b4ffc6b..9f014c4 100644
  
   @uc: handle returned by uc_open()
   @context: pointer to a uc_context*. This will be updated with the pointer to
-@@ -1284,7 +1291,10 @@ uc_err uc_free(void *mem);
+@@ -1284,7 +1294,10 @@ uc_err uc_free(void *mem);
   internal CPU state.
  
   @uc: handle returned by uc_open()
@@ -354,7 +424,7 @@ index b4ffc6b..9f014c4 100644
  
   @return UC_ERR_OK on success, or other value on failure (refer to uc_err enum
     for detailed error).
-@@ -1295,7 +1305,7 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context);
+@@ -1295,7 +1308,7 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context);
  /*
   Write value to a register of a context.
  
@@ -363,7 +433,7 @@ index b4ffc6b..9f014c4 100644
   @regid:  register ID that is to be modified.
   @value:  pointer to the value that will be written to register @regid
  
-@@ -1307,7 +1317,7 @@ uc_err uc_context_reg_write(uc_context *ctx, int regid, const void *value);
+@@ -1307,7 +1320,7 @@ uc_err uc_context_reg_write(uc_context *ctx, int regid, const void *value);
  /*
   Read register value from a context.
  
@@ -372,7 +442,7 @@ index b4ffc6b..9f014c4 100644
   @regid:  register ID that is to be retrieved.
   @value:  pointer to a variable storing the register value.
  
-@@ -1319,7 +1329,7 @@ uc_err uc_context_reg_read(uc_context *ctx, int regid, void *value);
+@@ -1319,7 +1332,7 @@ uc_err uc_context_reg_read(uc_context *ctx, int regid, void *value);
  /*
   Write value to a register of a context.
  
@@ -381,7 +451,7 @@ index b4ffc6b..9f014c4 100644
   @regid:  register ID that is to be modified.
   @value:  pointer to the value that will be written to register @regid
   @size:   size of value being written; on return, size of value written
-@@ -1334,7 +1344,7 @@ uc_err uc_context_reg_write2(uc_context *ctx, int regid, const void *value,
+@@ -1334,7 +1347,7 @@ uc_err uc_context_reg_write2(uc_context *ctx, int regid, const void *value,
  /*
   Read register value from a context.
  
@@ -390,7 +460,7 @@ index b4ffc6b..9f014c4 100644
   @regid:  register ID that is to be retrieved.
   @value:  pointer to a variable storing the register value.
   @size:   size of value buffer; on return, size of value read
-@@ -1349,7 +1359,7 @@ uc_err uc_context_reg_read2(uc_context *ctx, int regid, void *value,
+@@ -1349,7 +1362,7 @@ uc_err uc_context_reg_read2(uc_context *ctx, int regid, void *value,
  /*
   Write multiple register values to registers of a context.
  
@@ -399,7 +469,7 @@ index b4ffc6b..9f014c4 100644
   @regs:  array of register IDs to store
   @value: pointer to array of register values
   @count: length of both *regs and *vals
-@@ -1364,7 +1374,7 @@ uc_err uc_context_reg_write_batch(uc_context *ctx, int const *regs,
+@@ -1364,7 +1377,7 @@ uc_err uc_context_reg_write_batch(uc_context *ctx, int const *regs,
  /*
   Read multiple register values from a context.
  
@@ -408,7 +478,7 @@ index b4ffc6b..9f014c4 100644
   @regs:  array of register IDs to retrieve
   @value: pointer to array of values to hold registers
   @count: length of both *regs and *vals
-@@ -1379,7 +1389,7 @@ uc_err uc_context_reg_read_batch(uc_context *ctx, int const *regs, void **vals,
+@@ -1379,7 +1392,7 @@ uc_err uc_context_reg_read_batch(uc_context *ctx, int const *regs, void **vals,
  /*
   Write multiple register values to registers of a context.
  
@@ -417,7 +487,7 @@ index b4ffc6b..9f014c4 100644
   @regs:  array of register IDs to store
   @value: array of pointers to register values
   @sizes: array of sizes of each value; on return, sizes of each stored register
-@@ -1397,7 +1407,7 @@ uc_err uc_context_reg_write_batch2(uc_context *ctx, int const *regs,
+@@ -1397,7 +1410,7 @@ uc_err uc_context_reg_write_batch2(uc_context *ctx, int const *regs,
  /*
   Read multiple register values from a context.
  
@@ -426,7 +496,7 @@ index b4ffc6b..9f014c4 100644
   @regs:  array of register IDs to retrieve
   @value: pointer to array of values to hold registers
   @sizes: array of sizes of each value; on return, sizes of each retrieved
-@@ -1418,8 +1428,8 @@ uc_err uc_context_reg_read_batch2(uc_context *ctx, int const *regs,
+@@ -1418,8 +1431,8 @@ uc_err uc_context_reg_read_batch2(uc_context *ctx, int const *regs,
   state saved by uc_context_save().
  
   @uc: handle returned by uc_open()
@@ -437,7 +507,7 @@ index b4ffc6b..9f014c4 100644
  
   @return UC_ERR_OK on success, or other value on failure (refer to uc_err enum
     for detailed error).
-@@ -1430,6 +1440,9 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context);
+@@ -1430,6 +1443,9 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context);
  /*
    Return the size needed to store the cpu context. Can be used to allocate a
    buffer to contain the cpu context and directly call uc_context_save.
@@ -447,7 +517,7 @@ index b4ffc6b..9f014c4 100644
  
    @uc: handle returned by uc_open()
  
-@@ -1449,6 +1462,15 @@ size_t uc_context_size(uc_engine *uc);
+@@ -1449,6 +1465,14 @@ size_t uc_context_size(uc_engine *uc);
  UNICORN_EXPORT
  uc_err uc_context_free(uc_context *context);
  
@@ -457,7 +527,6 @@ index b4ffc6b..9f014c4 100644
 + * completed 区分完整结束和停止，DLL 启动入口改写由后端自动续行。 */
 +typedef struct uc_win_info {
 +    uint64_t image_base, entry, tls_callbacks;
-+    uint64_t sp, return_address;
 +} uc_win_info;
 +
  #ifdef __cplusplus
@@ -757,7 +826,7 @@ index 1b70aa4..0981c14 100644
  #undef ABI_TYPE
  #undef DATA_TYPE
 diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
-index 77168f3..b920525 100644
+index 77168f3..47841e7 100644
 --- a/qemu/accel/tcg/cpu-exec.c
 +++ b/qemu/accel/tcg/cpu-exec.c
 @@ -27,7 +27,50 @@
@@ -917,7 +986,7 @@ index 77168f3..b920525 100644
              if (unlikely(cpu->exit_request)) {
                  continue;
 diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
-index 3d0bebd..8abad49 100644
+index 3d0bebd..16699b9 100644
 --- a/qemu/accel/tcg/cputlb.c
 +++ b/qemu/accel/tcg/cputlb.c
 @@ -36,6 +36,7 @@
@@ -1070,7 +1139,7 @@ index 3d0bebd..8abad49 100644
  
      if (mr && (mr->perms & UC_PROT_EXEC) != 0) {
          struct page_collection *pages
-@@ -1507,6 +1566,161 @@ load_memop(const void *haddr, MemOp op)
+@@ -1507,10 +1566,165 @@ load_memop(const void *haddr, MemOp op)
      }
  }
  
@@ -1232,13 +1301,18 @@ index 3d0bebd..8abad49 100644
  static inline uint64_t
  load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
              uintptr_t retaddr, MemOp op, bool code_read,
-@@ -1539,6 +1753,75 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+-            FullLoadHelper *full_load)
++            FullLoadHelper *full_load, bool fragment)
+ {
+     uintptr_t mmu_idx = get_mmuidx(oi);
+     uintptr_t index = tlb_index(env, mmu_idx, addr);
+@@ -1539,6 +1753,72 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
                               mmu_idx, retaddr);
      }
  
 +    if (uc->win) {
 +        paddr = addr;
-+        if (!code_read && !uc->size_recur_mem) {
++        if (!code_read && !fragment) {
 +            unsigned flush_count = uc->tb_flush_count;
 +            bool counted = uc->count_hook != 0;
 +            bool called = win_memory_hook(env, addr, size, UC_HOOK_MEM_READ_IDX,
@@ -1253,16 +1327,13 @@ index 3d0bebd..8abad49 100644
 +        runtime_memory_view_t view = win_memory_access(env, addr, size, oi, access_type,
 +            0, retaddr, &synced);
 +        if (view.size < size) {
-+            int old_size = uc->size_recur_mem;
-+            uc->size_recur_mem = size;
 +            res = 0;
 +            for (unsigned i = 0; i < size; ++i) {
 +                uint64_t byte = load_helper(env, addr + i,
-+                    make_memop_idx(MO_UB, mmu_idx), retaddr, MO_UB, code_read, full_load);
++                    make_memop_idx(MO_UB, mmu_idx), retaddr, MO_UB, code_read, full_load, true);
 +                unsigned shift = memop_big_endian(op) ? (size - 1 - i) * 8 : i * 8;
 +                res |= byte << shift;
 +            }
-+            uc->size_recur_mem = old_size;
 +            goto _out;
 +        }
 +        int watch = code_read ? 0 : cpu_watchpoint_address_matches(env_cpu(env), addr, size);
@@ -1308,7 +1379,7 @@ index 3d0bebd..8abad49 100644
      /* If the TLB entry is for a different page, reload and try again.  */
      if (!tlb_hit(env->uc, tlb_addr, addr)) {
          if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
-@@ -1792,6 +2075,10 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+@@ -1792,6 +2072,10 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
  
          /* Handle I/O access.  */
          if (likely(tlb_addr & TLB_MMIO)) {
@@ -1319,13 +1390,92 @@ index 3d0bebd..8abad49 100644
              res = io_readx(env, iotlbentry, mmu_idx, addr, retaddr,
                              access_type, op ^ (need_swap * MO_BSWAP));
              goto _out;
-@@ -2178,6 +2465,66 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+@@ -1847,7 +2131,7 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+ _out:
+     // Unicorn: callback on successful data read
+     if (!code_read) {
+-        if (!uc->size_recur_mem) { // disabling read callback if in recursive call
++        if (uc->win ? !fragment : !uc->size_recur_mem) {
+             HOOK_FOREACH(uc, hook, UC_HOOK_MEM_READ_AFTER) {
+                 if (hook->to_delete)
+                     continue;
+@@ -1881,7 +2165,7 @@ _out:
+ static uint64_t full_ldub_mmu(CPUArchState *env, target_ulong addr,
+                               TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+-    return load_helper(env, addr, oi, retaddr, MO_UB, false, full_ldub_mmu);
++    return load_helper(env, addr, oi, retaddr, MO_UB, false, full_ldub_mmu, false);
+ }
+ 
+ tcg_target_ulong helper_ret_ldub_mmu(CPUArchState *env, target_ulong addr,
+@@ -1894,7 +2178,7 @@ static uint64_t full_le_lduw_mmu(CPUArchState *env, target_ulong addr,
+                                  TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+     return load_helper(env, addr, oi, retaddr, MO_LEUW, false,
+-                       full_le_lduw_mmu);
++                       full_le_lduw_mmu, false);
+ }
+ 
+ tcg_target_ulong helper_le_lduw_mmu(CPUArchState *env, target_ulong addr,
+@@ -1907,7 +2191,7 @@ static uint64_t full_be_lduw_mmu(CPUArchState *env, target_ulong addr,
+                                  TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+     return load_helper(env, addr, oi, retaddr, MO_BEUW, false,
+-                       full_be_lduw_mmu);
++                       full_be_lduw_mmu, false);
+ }
+ 
+ tcg_target_ulong helper_be_lduw_mmu(CPUArchState *env, target_ulong addr,
+@@ -1920,7 +2204,7 @@ static uint64_t full_le_ldul_mmu(CPUArchState *env, target_ulong addr,
+                                  TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+     return load_helper(env, addr, oi, retaddr, MO_LEUL, false,
+-                       full_le_ldul_mmu);
++                       full_le_ldul_mmu, false);
+ }
+ 
+ tcg_target_ulong helper_le_ldul_mmu(CPUArchState *env, target_ulong addr,
+@@ -1933,7 +2217,7 @@ static uint64_t full_be_ldul_mmu(CPUArchState *env, target_ulong addr,
+                                  TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+     return load_helper(env, addr, oi, retaddr, MO_BEUL, false,
+-                       full_be_ldul_mmu);
++                       full_be_ldul_mmu, false);
+ }
+ 
+ tcg_target_ulong helper_be_ldul_mmu(CPUArchState *env, target_ulong addr,
+@@ -1946,14 +2230,14 @@ uint64_t helper_le_ldq_mmu(CPUArchState *env, target_ulong addr,
+                            TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+     return load_helper(env, addr, oi, retaddr, MO_LEQ, false,
+-                       helper_le_ldq_mmu);
++                       helper_le_ldq_mmu, false);
+ }
+ 
+ uint64_t helper_be_ldq_mmu(CPUArchState *env, target_ulong addr,
+                            TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+     return load_helper(env, addr, oi, retaddr, MO_BEQ, false,
+-                       helper_be_ldq_mmu);
++                       helper_be_ldq_mmu, false);
+ }
+ 
+ /*
+@@ -2154,7 +2438,7 @@ store_memop(void *haddr, uint64_t val, MemOp op)
+ 
+ static inline void
+ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+-             TCGMemOpIdx oi, uintptr_t retaddr, MemOp op)
++             TCGMemOpIdx oi, uintptr_t retaddr, MemOp op, bool fragment)
+ {
+     struct uc_struct *uc = env->uc;
+     HOOK_FOREACH_VAR_DECLARE;
+@@ -2178,6 +2462,62 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
                               mmu_idx, retaddr);
      }
  
 +    if (uc->win) {
-+        paddr = addr;
-+        if (!uc->size_recur_mem) {
++        if (!fragment) {
 +            unsigned flush_count = uc->tb_flush_count;
 +            bool counted = uc->count_hook != 0;
 +            bool called = win_memory_hook(env, addr, size, UC_HOOK_MEM_WRITE_IDX,
@@ -1339,14 +1489,11 @@ index 3d0bebd..8abad49 100644
 +        runtime_memory_view_t view = win_memory_access(env, addr, size, oi, MMU_DATA_STORE,
 +            val, retaddr, &synced);
 +        if (view.size < size) {
-+            int old_size = uc->size_recur_mem;
-+            uc->size_recur_mem = size;
 +            for (unsigned i = 0; i < size; ++i) {
 +                unsigned shift = memop_big_endian(op) ? (size - 1 - i) * 8 : i * 8;
 +                store_helper(env, addr + i, val >> shift,
-+                    make_memop_idx(MO_UB, mmu_idx), retaddr, MO_UB);
++                    make_memop_idx(MO_UB, mmu_idx), retaddr, MO_UB, true);
 +            }
-+            uc->size_recur_mem = old_size;
 +            return;
 +        }
 +        int watch = cpu_watchpoint_address_matches(env_cpu(env), addr, size);
@@ -1386,7 +1533,7 @@ index 3d0bebd..8abad49 100644
      /* If the TLB entry is for a different page, reload and try again.  */
      if (!tlb_hit(env->uc, tlb_addr, addr)) {
          if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
-@@ -2348,6 +2695,10 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+@@ -2348,6 +2688,10 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
  
          /* Handle I/O access.  */
          if (tlb_addr & TLB_MMIO) {
@@ -1397,7 +1544,67 @@ index 3d0bebd..8abad49 100644
              io_writex(env, iotlbentry, mmu_idx, val, addr, retaddr,
                        op ^ (need_swap * MO_BSWAP));
              return;
-@@ -2575,6 +2926,177 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2454,43 +2798,43 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+ void helper_ret_stb_mmu(CPUArchState *env, target_ulong addr, uint8_t val,
+                         TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+-    store_helper(env, addr, val, oi, retaddr, MO_UB);
++    store_helper(env, addr, val, oi, retaddr, MO_UB, false);
+ }
+ 
+ void helper_le_stw_mmu(CPUArchState *env, target_ulong addr, uint16_t val,
+                        TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+-    store_helper(env, addr, val, oi, retaddr, MO_LEUW);
++    store_helper(env, addr, val, oi, retaddr, MO_LEUW, false);
+ }
+ 
+ void helper_be_stw_mmu(CPUArchState *env, target_ulong addr, uint16_t val,
+                        TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+-    store_helper(env, addr, val, oi, retaddr, MO_BEUW);
++    store_helper(env, addr, val, oi, retaddr, MO_BEUW, false);
+ }
+ 
+ void helper_le_stl_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
+                        TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+-    store_helper(env, addr, val, oi, retaddr, MO_LEUL);
++    store_helper(env, addr, val, oi, retaddr, MO_LEUL, false);
+ }
+ 
+ void helper_be_stl_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
+                        TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+-    store_helper(env, addr, val, oi, retaddr, MO_BEUL);
++    store_helper(env, addr, val, oi, retaddr, MO_BEUL, false);
+ }
+ 
+ void helper_le_stq_mmu(CPUArchState *env, target_ulong addr, uint64_t val,
+                        TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+-    store_helper(env, addr, val, oi, retaddr, MO_LEQ);
++    store_helper(env, addr, val, oi, retaddr, MO_LEQ, false);
+ }
+ 
+ void helper_be_stq_mmu(CPUArchState *env, target_ulong addr, uint64_t val,
+                        TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+-    store_helper(env, addr, val, oi, retaddr, MO_BEQ);
++    store_helper(env, addr, val, oi, retaddr, MO_BEQ, false);
+ }
+ 
+ /*
+@@ -2504,7 +2848,7 @@ cpu_store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+     TCGMemOpIdx oi;
+ 
+     oi = make_memop_idx(op, mmu_idx);
+-    store_helper(env, addr, val, oi, retaddr, op);
++    store_helper(env, addr, val, oi, retaddr, op, false);
+ }
+ 
+ void cpu_stb_mmuidx_ra(CPUArchState *env, target_ulong addr, uint32_t val,
+@@ -2575,6 +2919,177 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
      cpu_stq_data_ra(env, ptr, val, 0);
  }
  
@@ -1575,7 +1782,7 @@ index 3d0bebd..8abad49 100644
  /* First set of helpers allows passing in of OI and RETADDR.  This makes
     them callable from other helpers.  */
  
-@@ -2585,6 +3107,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2585,6 +3100,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define ATOMIC_MMU_LOOKUP atomic_mmu_lookup(env, addr, oi, retaddr)
  #define ATOMIC_MMU_CLEANUP
  #define ATOMIC_MMU_IDX   get_mmuidx(oi)
@@ -1583,7 +1790,7 @@ index 3d0bebd..8abad49 100644
  
  #define DATA_SIZE 1
  #include "atomic_template.h"
-@@ -2595,7 +3118,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2595,7 +3111,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define DATA_SIZE 4
  #include "atomic_template.h"
  
@@ -1592,7 +1799,7 @@ index 3d0bebd..8abad49 100644
  #define DATA_SIZE 8
  #include "atomic_template.h"
  #endif
-@@ -2610,6 +3133,8 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2610,6 +3126,8 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #undef EXTRA_ARGS
  #undef ATOMIC_NAME
  #undef ATOMIC_MMU_LOOKUP
@@ -1601,7 +1808,7 @@ index 3d0bebd..8abad49 100644
  #define EXTRA_ARGS         , TCGMemOpIdx oi
  #define ATOMIC_NAME(X)     HELPER(glue(glue(atomic_ ## X, SUFFIX), END))
  #define ATOMIC_MMU_LOOKUP  atomic_mmu_lookup(env, addr, oi, GETPC())
-@@ -2623,7 +3148,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2623,7 +3141,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define DATA_SIZE 4
  #include "atomic_template.h"
  
@@ -1610,6 +1817,42 @@ index 3d0bebd..8abad49 100644
  #define DATA_SIZE 8
  #include "atomic_template.h"
  #endif
+@@ -2634,7 +3152,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+ static uint64_t full_ldub_code(CPUArchState *env, target_ulong addr,
+                                TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+-    return load_helper(env, addr, oi, retaddr, MO_8, true, full_ldub_code);
++    return load_helper(env, addr, oi, retaddr, MO_8, true, full_ldub_code, false);
+ }
+ 
+ uint32_t cpu_ldub_code(CPUArchState *env, abi_ptr addr)
+@@ -2646,7 +3164,7 @@ uint32_t cpu_ldub_code(CPUArchState *env, abi_ptr addr)
+ static uint64_t full_lduw_code(CPUArchState *env, target_ulong addr,
+                                TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+-    return load_helper(env, addr, oi, retaddr, MO_TEUW, true, full_lduw_code);
++    return load_helper(env, addr, oi, retaddr, MO_TEUW, true, full_lduw_code, false);
+ }
+ 
+ uint32_t cpu_lduw_code(CPUArchState *env, abi_ptr addr)
+@@ -2658,7 +3176,7 @@ uint32_t cpu_lduw_code(CPUArchState *env, abi_ptr addr)
+ static uint64_t full_ldl_code(CPUArchState *env, target_ulong addr,
+                               TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+-    return load_helper(env, addr, oi, retaddr, MO_TEUL, true, full_ldl_code);
++    return load_helper(env, addr, oi, retaddr, MO_TEUL, true, full_ldl_code, false);
+ }
+ 
+ uint32_t cpu_ldl_code(CPUArchState *env, abi_ptr addr)
+@@ -2670,7 +3188,7 @@ uint32_t cpu_ldl_code(CPUArchState *env, abi_ptr addr)
+ static uint64_t full_ldq_code(CPUArchState *env, target_ulong addr,
+                               TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+-    return load_helper(env, addr, oi, retaddr, MO_TEQ, true, full_ldq_code);
++    return load_helper(env, addr, oi, retaddr, MO_TEQ, true, full_ldq_code, false);
+ }
+ 
+ uint64_t cpu_ldq_code(CPUArchState *env, abi_ptr addr)
 diff --git a/qemu/accel/tcg/tcg-runtime.c b/qemu/accel/tcg/tcg-runtime.c
 index 777287a..1be7f7d 100644
 --- a/qemu/accel/tcg/tcg-runtime.c
@@ -1744,7 +1987,7 @@ index 8ba10e1..4f57966 100644
 +DEF_HELPER_2(check_exit_request, void, ptr, i32)
 +DEF_HELPER_2(win_tb_entry, void, ptr, ptr)
 diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
-index 0214d6b..26da1f4 100644
+index 0214d6b..b78527c 100644
 --- a/qemu/accel/tcg/translate-all.c
 +++ b/qemu/accel/tcg/translate-all.c
 @@ -29,12 +29,14 @@
@@ -1954,7 +2197,7 @@ index 72f21c4..7f4d104 100644
      /* Unicorn: early check to see if the address of this block is
       * the "run until" address. */
 diff --git a/qemu/fpu/softfloat.c b/qemu/fpu/softfloat.c
-index 0e7938d..f7a8e6d 100644
+index 0e7938d..72dc858 100644
 --- a/qemu/fpu/softfloat.c
 +++ b/qemu/fpu/softfloat.c
 @@ -684,6 +684,9 @@ static FloatParts sf_canonicalize(FloatParts part, const FloatFmt *parm,
@@ -2081,7 +2324,7 @@ index 834747d..81d2e24 100644
  
  #endif
 diff --git a/qemu/include/fpu/softfloat-types.h b/qemu/include/fpu/softfloat-types.h
-index 565dced..851c3ea 100644
+index 565dced..d005969 100644
 --- a/qemu/include/fpu/softfloat-types.h
 +++ b/qemu/include/fpu/softfloat-types.h
 @@ -174,6 +174,8 @@ typedef struct float_status {
@@ -3000,7 +3243,7 @@ index 3917ee1..f11f9f4 100644
          if (int128_eq(oldv, cmpv)) {
              eflags |= CC_Z;
 diff --git a/qemu/target/i386/misc_helper.c b/qemu/target/i386/misc_helper.c
-index ccc12c8..9b28f07 100644
+index ccc12c8..b5b1cf1 100644
 --- a/qemu/target/i386/misc_helper.c
 +++ b/qemu/target/i386/misc_helper.c
 @@ -25,8 +25,18 @@
@@ -3038,7 +3281,7 @@ index ccc12c8..9b28f07 100644
          env->regs[R_EAX] = eax;
          env->regs[R_EBX] = ebx;
          env->regs[R_ECX] = ecx;
-@@ -220,7 +238,8 @@ void helper_rdtsc(CPUX86State *env)
+@@ -220,7 +239,8 @@ void helper_rdtsc(CPUX86State *env)
      bool synced = false;
  
      if ((env->cr[4] & CR4_TSD_MASK) && ((env->hflags & HF_CPL_MASK) != 0)) {
@@ -3048,7 +3291,7 @@ index ccc12c8..9b28f07 100644
      }
      cpu_svm_check_intercept_param(env, SVM_EXIT_RDTSC, 0, GETPC());
  
-@@ -249,7 +268,7 @@ void helper_rdtsc(CPUX86State *env)
+@@ -249,7 +269,7 @@ void helper_rdtsc(CPUX86State *env)
      }
  
      if (!skip_rdtsc) {
@@ -3057,7 +3300,7 @@ index ccc12c8..9b28f07 100644
          env->regs[R_EAX] = (uint32_t)(val);
          env->regs[R_EDX] = (uint32_t)(val >> 32);
      }
-@@ -264,7 +283,8 @@ void helper_rdtscp(CPUX86State *env)
+@@ -264,7 +284,8 @@ void helper_rdtscp(CPUX86State *env)
      bool synced = false;
  
      if ((env->cr[4] & CR4_TSD_MASK) && ((env->hflags & HF_CPL_MASK) != 0)) {
@@ -3067,7 +3310,7 @@ index ccc12c8..9b28f07 100644
      }
      cpu_svm_check_intercept_param(env, SVM_EXIT_RDTSC, 0, GETPC());
  
-@@ -293,7 +313,7 @@ void helper_rdtscp(CPUX86State *env)
+@@ -293,7 +314,7 @@ void helper_rdtscp(CPUX86State *env)
      }
  
      if (!skip_rdtscp) {
@@ -3076,7 +3319,7 @@ index ccc12c8..9b28f07 100644
          env->regs[R_EAX] = (uint32_t)(val);
          env->regs[R_EDX] = (uint32_t)(val >> 32);
  
-@@ -304,7 +324,8 @@ void helper_rdtscp(CPUX86State *env)
+@@ -304,7 +325,8 @@ void helper_rdtscp(CPUX86State *env)
  void helper_rdpmc(CPUX86State *env)
  {
      if ((env->cr[4] & CR4_PCE_MASK) && ((env->hflags & HF_CPL_MASK) != 0)) {
@@ -3729,7 +3972,7 @@ index ec1ec74..974a923 100644
  
  void glue(helper_mpsadbw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
 diff --git a/qemu/target/i386/seg_helper.c b/qemu/target/i386/seg_helper.c
-index 97447fe..6566a19 100644
+index 97447fe..281abd1 100644
 --- a/qemu/target/i386/seg_helper.c
 +++ b/qemu/target/i386/seg_helper.c
 @@ -26,6 +26,7 @@
@@ -3825,7 +4068,7 @@ index 97447fe..6566a19 100644
  }
  
 diff --git a/qemu/target/i386/translate.c b/qemu/target/i386/translate.c
-index 4608201..b15d5d1 100644
+index 8278774..c01358b 100644
 --- a/qemu/target/i386/translate.c
 +++ b/qemu/target/i386/translate.c
 @@ -28,6 +28,7 @@
@@ -4070,26 +4313,7 @@ index 4608201..b15d5d1 100644
                      gen_ldo_env_A0(s, op2_offset);
                      break;
                  }
-@@ -4785,7 +4851,8 @@ static void sync_eflags(DisasContext *s, TCGContext *tcg_ctx)
- /* convert one instruction. s->base.is_jmp is set if the translation must
-    be stopped. Return the next pc value */
- /* Unicorn: CODE hook 的指令长度在译码结束后回填，替换 gen_uc_tracecode 的占位 0xF1F1F1F1。
-- * 正常返回、超长 #GP（sigsetjmp）、illegal_op 与 unknown_op 各返回路径都回填实际已译码长度。
-+ * 正常返回路径回填（原行为）；超长 #GP（sigsetjmp）、illegal_op 与 unknown_op 路径原版不回填，
-+ * 只对接管实例（uc->win 非 NULL）回填，普通实例保持原行为（docs/runtime.md#emu）。
-  * prev_op 为 gen_uc_tracecode 之前的最后一条 op，其后一条即带长度参数的 op；为 NULL 时取队首。 */
- static void patch_code_hook_size(DisasContext *s, TCGContext *tcg_ctx, bool insn_hook, TCGOp *prev_op,
-                                  target_ulong pc_start)
-@@ -4805,7 +4872,7 @@ static void patch_code_hook_size(DisasContext *s, TCGContext *tcg_ctx, bool insn
- 
- /* Windows 后端：VEX 编码只保留 BMI1 / BMI2 的通用寄存器指令（0F38 F2/F3/F5/F6/F7 与 0F3A F0）。
-  * QEMU 5.0.1 的 TCG 不实现 AVX：VEX.L=0 的 SSE 编码会忽略 vvvv 而静默算错，其余编码一律按非法指令处理，
-- * 与 AVX 未启用的处理器对 VEX 指令产生 #UD 一致（docs/design/translation.md#指令能力）。map 为解码得到的 0x1xx 前缀映射。 */
-+ * 与 AVX 未启用的处理器对 VEX 指令产生 #UD 一致（docs/runtime.md#emu）。只对接管实例生效。map 为解码得到的 0x1xx 前缀映射。 */
- static bool vex_is_bmi(int map, int opcode)
- {
-     if (map == 0x138) {
-@@ -4834,7 +4901,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -4804,7 +4870,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
      s->uc = env->uc;
  
      // Unicorn: end address tells us to stop emulation
@@ -4098,28 +4322,7 @@ index 4608201..b15d5d1 100644
          // imitate the HLT instruction
          gen_update_cc_op(s);
          gen_sync_pc(tcg_ctx, pc_start - s->cs_base);
-@@ -4877,7 +4944,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
-     s->vex_v = 0;
-     if (sigsetjmp(s->jmpbuf, 0) != 0) {
-         gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
--        patch_code_hook_size(s, tcg_ctx, insn_hook, prev_op, pc_start);
-+        if (s->uc->win) {
-+            patch_code_hook_size(s, tcg_ctx, insn_hook, prev_op, pc_start);
-+        }
-         return s->pc;
-     }
- 
-@@ -5019,7 +5088,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
-             s->vex_l = (vex3 >> 2) & 1;
-             prefixes |= pp_prefix[vex3 & 3] | PREFIX_VEX;
-             /* 0F38 / 0F3A 映射的操作码字节尚未读取：先窥视，再由正常译码读取。 */
--            if (!vex_is_bmi(b, (b == 0x138 || b == 0x13a) ? translator_ldub(tcg_ctx, env, s->pc) : 0)) {
-+            if (s->uc->win &&
-+                !vex_is_bmi(b, (b == 0x138 || b == 0x13a) ? translator_ldub(tcg_ctx, env, s->pc) : 0)) {
-                 goto illegal_op;
-             }
-         }
-@@ -5287,6 +5357,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -5252,6 +5318,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                      goto illegal_op;
                  }
                  tcg_gen_movi_tl(tcg_ctx, s->T0, ~0);
@@ -4127,7 +4330,7 @@ index 4608201..b15d5d1 100644
                  tcg_gen_atomic_xor_fetch_tl(tcg_ctx, s->T0, s->A0, s->T0,
                                              s->mem_index, ot | MO_LE);
              } else {
-@@ -5318,6 +5389,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -5283,6 +5350,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                  t2 = tcg_temp_new(tcg_ctx);
                  tcg_gen_mov_tl(tcg_ctx, t2, t0);
                  tcg_gen_neg_tl(tcg_ctx, t1, t0);
@@ -4135,7 +4338,7 @@ index 4608201..b15d5d1 100644
                  tcg_gen_atomic_cmpxchg_tl(tcg_ctx, t0, a0, t0, t1,
                                            s->mem_index, ot | MO_LE);
                  tcg_temp_free(tcg_ctx, t1);
-@@ -5739,6 +5811,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -5704,6 +5772,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
          } else {
              gen_lea_modrm(env, s, modrm);
              if (s->prefix & PREFIX_LOCK) {
@@ -4143,7 +4346,7 @@ index 4608201..b15d5d1 100644
                  tcg_gen_atomic_fetch_add_tl(tcg_ctx, s->T1, s->A0, s->T0,
                                              s->mem_index, ot | MO_LE);
                  tcg_gen_add_tl(tcg_ctx, s->T0, s->T0, s->T1);
-@@ -5772,6 +5845,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -5737,6 +5806,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                      goto illegal_op;
                  }
                  gen_lea_modrm(env, s, modrm);
@@ -4151,7 +4354,7 @@ index 4608201..b15d5d1 100644
                  tcg_gen_atomic_cmpxchg_tl(tcg_ctx, oldv, s->A0, cmpv, newv,
                                            s->mem_index, ot | MO_LE);
                  gen_op_mov_reg_v(s, ot, R_EAX, oldv);
-@@ -5825,6 +5899,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -5790,6 +5860,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                  gen_lea_modrm(env, s, modrm);
                  if ((s->prefix & PREFIX_LOCK) &&
                      (tb_cflags(s->base.tb) & CF_PARALLEL)) {
@@ -4159,7 +4362,7 @@ index 4608201..b15d5d1 100644
                      gen_helper_cmpxchg16b(tcg_ctx, tcg_ctx->cpu_env, s->A0);
                  } else {
                      gen_helper_cmpxchg16b_unlocked(tcg_ctx, tcg_ctx->cpu_env, s->A0);
-@@ -5839,6 +5914,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -5804,6 +5875,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
              gen_lea_modrm(env, s, modrm);
              if ((s->prefix & PREFIX_LOCK) &&
                  (tb_cflags(s->base.tb) & CF_PARALLEL)) {
@@ -4167,7 +4370,7 @@ index 4608201..b15d5d1 100644
                  gen_helper_cmpxchg8b(tcg_ctx, tcg_ctx->cpu_env, s->A0);
              } else {
                  gen_helper_cmpxchg8b_unlocked(tcg_ctx, tcg_ctx->cpu_env, s->A0);
-@@ -6231,6 +6307,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -6196,6 +6268,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
              gen_lea_modrm(env, s, modrm);
              gen_op_mov_v_reg(s, ot, s->T0, reg);
              /* for xchg, lock is implicit */
@@ -4175,7 +4378,7 @@ index 4608201..b15d5d1 100644
              tcg_gen_atomic_xchg_tl(tcg_ctx, s->T1, s->A0, s->T0,
                                     s->mem_index, ot | MO_LE);
              gen_op_mov_reg_v(s, ot, reg, s->T1);
-@@ -6379,6 +6456,15 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -6344,6 +6417,15 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
              mod = (modrm >> 6) & 3;
              rm = modrm & 7;
              op = ((b & 7) << 3) | ((modrm >> 3) & 7);
@@ -4191,7 +4394,7 @@ index 4608201..b15d5d1 100644
              if (mod != 3) {
                  /* memory op */
                  AddressParts a = gen_lea_modrm_0(env, s, modrm);
-@@ -7542,16 +7628,19 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -7507,16 +7589,19 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                  gen_op_ld_v(s, ot, s->T0, s->A0);
                  break;
              case 1: /* bts */
@@ -4211,7 +4414,7 @@ index 4608201..b15d5d1 100644
                  tcg_gen_atomic_fetch_xor_tl(tcg_ctx, s->T0, s->A0, s->tmp0,
                                              s->mem_index, ot | MO_LE);
                  break;
-@@ -7798,24 +7887,32 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -7763,24 +7848,32 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
          gen_jmp_im(s, pc_start - s->cs_base);
          gen_helper_into(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, s->pc - pc_start));
          break;
@@ -4250,7 +4453,7 @@ index 4608201..b15d5d1 100644
              }
          }
          break;
-@@ -7826,7 +7923,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -7791,7 +7884,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
              gen_jmp_im(s, s->pc - s->cs_base);
              gen_eob_inhibit_irq(s, true);
          } else {
@@ -4260,7 +4463,7 @@ index 4608201..b15d5d1 100644
          }
          break;
      case 0x62: /* bound */
-@@ -7929,7 +8027,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -7894,7 +7988,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
      case 0x130: /* wrmsr */
      case 0x132: /* rdmsr */
          if (s->cpl != 0) {
@@ -4270,7 +4473,7 @@ index 4608201..b15d5d1 100644
          } else {
              gen_update_cc_op(s);
              gen_jmp_im(s, pc_start - s->cs_base);
-@@ -8015,7 +8114,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -7980,7 +8075,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
          break;
      case 0xf4: /* hlt */
          if (s->cpl != 0) {
@@ -4280,7 +4483,7 @@ index 4608201..b15d5d1 100644
          } else {
              gen_update_cc_op(s);
              gen_jmp_im(s, pc_start - s->cs_base);
-@@ -8041,7 +8141,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -8006,7 +8102,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
              if (!s->pe || s->vm86)
                  goto illegal_op;
              if (s->cpl != 0) {
@@ -4290,7 +4493,7 @@ index 4608201..b15d5d1 100644
              } else {
                  gen_svm_check_intercept(s, pc_start, SVM_EXIT_LDTR_WRITE);
                  gen_ldst_modrm(env, s, modrm, MO_16, OR_TMP0, 0);
-@@ -8062,7 +8163,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -8027,7 +8124,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
              if (!s->pe || s->vm86)
                  goto illegal_op;
              if (s->cpl != 0) {
@@ -4300,7 +4503,7 @@ index 4608201..b15d5d1 100644
              } else {
                  gen_svm_check_intercept(s, pc_start, SVM_EXIT_TR_WRITE);
                  gen_ldst_modrm(env, s, modrm, MO_16, OR_TMP0, 0);
-@@ -8178,7 +8280,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -8143,7 +8241,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                  goto illegal_op;
              }
              if (s->cpl != 0) {
@@ -4310,7 +4513,7 @@ index 4608201..b15d5d1 100644
                  break;
              }
              tcg_gen_concat_tl_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_regs[R_EAX],
-@@ -8195,7 +8298,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -8160,7 +8259,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                  goto illegal_op;
              }
              if (s->cpl != 0) {
@@ -4320,7 +4523,7 @@ index 4608201..b15d5d1 100644
                  break;
              }
              gen_update_cc_op(s);
-@@ -8220,7 +8324,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -8185,7 +8285,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                  goto illegal_op;
              }
              if (s->cpl != 0) {
@@ -4330,7 +4533,7 @@ index 4608201..b15d5d1 100644
                  break;
              }
              gen_update_cc_op(s);
-@@ -8233,7 +8338,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -8198,7 +8299,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                  goto illegal_op;
              }
              if (s->cpl != 0) {
@@ -4340,7 +4543,7 @@ index 4608201..b15d5d1 100644
                  break;
              }
              gen_update_cc_op(s);
-@@ -8248,7 +8354,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -8213,7 +8315,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                  goto illegal_op;
              }
              if (s->cpl != 0) {
@@ -4350,7 +4553,7 @@ index 4608201..b15d5d1 100644
                  break;
              }
              gen_update_cc_op(s);
-@@ -8262,7 +8369,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -8227,7 +8330,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                  goto illegal_op;
              }
              if (s->cpl != 0) {
@@ -4360,7 +4563,7 @@ index 4608201..b15d5d1 100644
                  break;
              }
              gen_update_cc_op(s);
-@@ -8286,7 +8394,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -8251,7 +8355,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
                  goto illegal_op;
              }
              if (s->cpl != 0) {
@@ -4370,7 +4573,7 @@ index 4608201..b15d5d1 100644
                  break;
              }
              gen_update_cc_op(s);
-@@ -8296,7 +8405,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -8261,7 +8366,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
  
          CASE_MODRM_MEM_OP(2): /* lgdt */
              if (s->cpl != 0) {
@@ -4380,7 +4583,7 @@ index 4608201..b15d5d1 100644
                  break;
              }
              gen_svm_check_intercept(s, pc_start, SVM_EXIT_GDTR_WRITE);
-@@ -8313,7 +8423,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -8278,7 +8384,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
  
          CASE_MODRM_MEM_OP(3): /* lidt */
              if (s->cpl != 0) {
@@ -4390,7 +4593,7 @@ index 4608201..b15d5d1 100644
                  break;
              }
              gen_svm_check_intercept(s, pc_start, SVM_EXIT_IDTR_WRITE);
-@@ -8358,7 +8469,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -8323,7 +8430,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
              break;
          CASE_MODRM_OP(6): /* lmsw */
              if (s->cpl != 0) {
@@ -4400,7 +4603,7 @@ index 4608201..b15d5d1 100644
                  break;
              }
              gen_svm_check_intercept(s, pc_start, SVM_EXIT_WRITE_CR0);
-@@ -8370,7 +8482,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -8335,7 +8443,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
  
          CASE_MODRM_MEM_OP(7): /* invlpg */
              if (s->cpl != 0) {
@@ -4410,7 +4613,7 @@ index 4608201..b15d5d1 100644
                  break;
              }
              gen_update_cc_op(s);
-@@ -8385,7 +8498,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -8350,7 +8459,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
  #ifdef TARGET_X86_64
              if (CODE64(s)) {
                  if (s->cpl != 0) {
@@ -4420,7 +4623,7 @@ index 4608201..b15d5d1 100644
                  } else {
                      tcg_gen_mov_tl(tcg_ctx, s->T0, tcg_ctx->cpu_seg_base[R_GS]);
                      tcg_gen_ld_tl(tcg_ctx, tcg_ctx->cpu_seg_base[R_GS], tcg_ctx->cpu_env,
-@@ -8421,7 +8535,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -8386,7 +8496,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
      case 0x108: /* invd */
      case 0x109: /* wbinvd */
          if (s->cpl != 0) {
@@ -4430,7 +4633,7 @@ index 4608201..b15d5d1 100644
          } else {
              gen_svm_check_intercept(s, pc_start, (b & 2) ? SVM_EXIT_INVD : SVM_EXIT_WBINVD);
              /* nothing to do */
-@@ -8749,7 +8864,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -8714,7 +8825,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
      case 0x120: /* mov reg, crN */
      case 0x122: /* mov crN, reg */
          if (s->cpl != 0) {
@@ -4440,7 +4643,7 @@ index 4608201..b15d5d1 100644
          } else {
              modrm = x86_ldub_code(env, s);
              /* Ignore the mod bits (assume (modrm&0xc0)==0xc0).
-@@ -8803,7 +8919,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -8768,7 +8880,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
      case 0x121: /* mov reg, drN */
      case 0x123: /* mov drN, reg */
          if (s->cpl != 0) {
@@ -4450,7 +4653,7 @@ index 4608201..b15d5d1 100644
          } else {
              modrm = x86_ldub_code(env, s);
              /* Ignore the mod bits (assume (modrm&0xc0)==0xc0).
-@@ -8837,7 +8954,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -8802,7 +8915,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
          break;
      case 0x106: /* clts */
          if (s->cpl != 0) {
@@ -4460,7 +4663,7 @@ index 4608201..b15d5d1 100644
          } else {
              gen_svm_check_intercept(s, pc_start, SVM_EXIT_WRITE_CR0);
              gen_helper_clts(tcg_ctx, tcg_ctx->cpu_env);
-@@ -9202,17 +9320,28 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -9167,6 +9281,13 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
          goto unknown_op;
      }
  
@@ -4471,27 +4674,10 @@ index 4608201..b15d5d1 100644
 +        gen_helper_win_atomic_retire(tcg_ctx, tcg_ctx->cpu_env,
 +            tcg_const_tl(tcg_ctx, s->pc - s->cs_base));
 +    }
-     patch_code_hook_size(s, tcg_ctx, insn_hook, prev_op, pc_start);
-     return s->pc;
- 
-  illegal_op:
-     gen_illegal_opcode(s);
--    patch_code_hook_size(s, tcg_ctx, insn_hook, prev_op, pc_start);
-+    if (s->uc->win) {
-+        patch_code_hook_size(s, tcg_ctx, insn_hook, prev_op, pc_start);
-+    }
-     return s->pc;
- 
-  unknown_op:
-     gen_unknown_opcode(env, s);
--    patch_code_hook_size(s, tcg_ctx, insn_hook, prev_op, pc_start);
-+    if (s->uc->win) {
-+        patch_code_hook_size(s, tcg_ctx, insn_hook, prev_op, pc_start);
-+    }
-     return s->pc;
- }
- 
-@@ -9379,6 +9508,7 @@ static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
+     if (insn_hook) {
+         // Unicorn: patch the callback to have the proper instruction size.
+         if (prev_op) {
+@@ -9357,6 +9478,7 @@ static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
  
      dc->prev_pc = dc->base.pc_next - dc->cs_base;
      tcg_gen_insn_start(tcg_ctx, dc->base.pc_next, dc->cc_op);
@@ -4499,7 +4685,7 @@ index 4608201..b15d5d1 100644
  }
  
  static bool i386_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cpu,
-@@ -9430,6 +9560,12 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+@@ -9408,6 +9530,12 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
          dc->base.is_jmp = DISAS_TOO_MANY;
      } else if ((pc_next - dc->base.pc_first) >= (TARGET_PAGE_SIZE - 32)) {
          dc->base.is_jmp = DISAS_TOO_MANY;
@@ -4513,7 +4699,7 @@ index 4608201..b15d5d1 100644
  
      dc->base.pc_next = pc_next;
 diff --git a/qemu/target/i386/unicorn.c b/qemu/target/i386/unicorn.c
-index 1e79b94..4e6c40d 100644
+index 1e79b94..cc1b0c2 100644
 --- a/qemu/target/i386/unicorn.c
 +++ b/qemu/target/i386/unicorn.c
 @@ -8,6 +8,7 @@
@@ -4724,7 +4910,7 @@ index 1e79b94..4e6c40d 100644
              break;
          case UC_X86_REG_LDTR:
              CHECK_REG_TYPE(uc_x86_mmr);
-@@ -2087,3 +2219,249 @@ void uc_init(struct uc_struct *uc)
+@@ -2087,3 +2219,262 @@ void uc_init(struct uc_struct *uc)
  }
  
  /* vim: set ts=4 sts=4 sw=4 et:  */
@@ -4743,6 +4929,15 @@ index 1e79b94..4e6c40d 100644
 +void uc_win_cpuid(struct uc_struct *uc, unsigned leaf, unsigned sub, unsigned regs[4])
 +{
 +    cpu_x86_cpuid(uc->cpu->env_ptr, leaf, sub, &regs[0], &regs[1], &regs[2], &regs[3]);
++}
++
++void uc_win_run_code_segment(struct uc_struct *uc)
++{
++    runtime_platform_t platform = {0};
++    runtime_platform(&platform);
++    const runtime_cpu_segment_t *code = &platform.segment[R_CS];
++    cpu_x86_load_seg_cache(uc->cpu->env_ptr, R_CS, code->selector, code->base,
++                          code->limit, code->flags);
 +}
 +
 +/* 平台描述符在CPU取得时建立；原始Windows GDT保持系统所有，UC只保存可用的用户段。 */
@@ -4865,6 +5060,10 @@ index 1e79b94..4e6c40d 100644
 +    env->hflags = (env->hflags & ~HF_CPL_MASK) | 3;
 +    env->cr[0] |= CR0_NE_MASK;
 +    env->cr[4] |= CR4_OSXMMEXCPT_MASK | CR4_PAE_MASK;
++    /* Windows starts with a masked, double-precision x87 and an empty stack. */
++    cpu_set_fpuc(env, 0x027f);
++    memset(env->fptags, 1, sizeof(env->fptags));
++    cpu_set_mxcsr(env, 0x1f80);
 +    env->sse_status.report_denormal_operand = true;
 +}
 +
@@ -5152,7 +5351,7 @@ index 6e6b6ab..68ff651 100644
 \ No newline at end of file
 +END
 diff --git a/uc.c b/uc.c
-index 75b89a0..cd95e32 100644
+index 75b89a0..eb74ab2 100644
 --- a/uc.c
 +++ b/uc.c
 @@ -13,8 +13,16 @@
@@ -5183,16 +5382,13 @@ index 75b89a0..cd95e32 100644
      uc->context_content = UC_CTL_CONTEXT_CPU;
  
      uc->unmapped_regions = g_array_new(false, false, sizeof(MemoryRegion *));
-@@ -495,6 +507,17 @@ uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
+@@ -495,6 +507,14 @@ uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
  
  UNICORN_EXPORT
  uc_err uc_close(uc_engine *uc)
 +{
-+    if (uc->win) {
-+        uc_err error = loader_close(uc);
-+        if (error != UC_ERR_OK)
-+            return error;
-+    }
++    if (uc->win)
++        loader_close(uc);
 +    return uc_destroy(uc);
 +}
 +
@@ -5201,7 +5397,7 @@ index 75b89a0..cd95e32 100644
  {
      int i;
      MemoryRegion *mr;
-@@ -580,7 +603,7 @@ uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
+@@ -580,7 +600,7 @@ uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
      UC_INIT(uc);
      reg_read_t reg_read = uc->reg_read;
      void *env = uc->cpu->env_ptr;
@@ -5210,7 +5406,7 @@ index 75b89a0..cd95e32 100644
      int i;
  
      for (i = 0; i < count; i++) {
-@@ -605,7 +628,7 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
+@@ -605,7 +625,7 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
      UC_INIT(uc);
      reg_write_t reg_write = uc->reg_write;
      void *env = uc->cpu->env_ptr;
@@ -5219,7 +5415,7 @@ index 75b89a0..cd95e32 100644
      int setpc = 0;
      int i;
  
-@@ -622,6 +645,9 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
+@@ -622,6 +642,9 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
      if (setpc) {
          // force to quit execution and flush TB
          uc->quit_request = true;
@@ -5229,7 +5425,7 @@ index 75b89a0..cd95e32 100644
          break_translation_loop(uc);
      }
  
-@@ -636,7 +662,7 @@ uc_err uc_reg_read_batch2(uc_engine *uc, int const *regs, void *const *vals,
+@@ -636,7 +659,7 @@ uc_err uc_reg_read_batch2(uc_engine *uc, int const *regs, void *const *vals,
      UC_INIT(uc);
      reg_read_t reg_read = uc->reg_read;
      void *env = uc->cpu->env_ptr;
@@ -5238,7 +5434,7 @@ index 75b89a0..cd95e32 100644
      int i;
  
      for (i = 0; i < count; i++) {
-@@ -660,7 +686,7 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
+@@ -660,7 +683,7 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
      UC_INIT(uc);
      reg_write_t reg_write = uc->reg_write;
      void *env = uc->cpu->env_ptr;
@@ -5247,7 +5443,7 @@ index 75b89a0..cd95e32 100644
      int setpc = 0;
      int i;
  
-@@ -676,6 +702,9 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
+@@ -676,6 +699,9 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
      if (setpc) {
          // force to quit execution and flush TB
          uc->quit_request = true;
@@ -5257,7 +5453,7 @@ index 75b89a0..cd95e32 100644
          break_translation_loop(uc);
      }
  
-@@ -688,7 +717,7 @@ uc_err uc_reg_read(uc_engine *uc, int regid, void *value)
+@@ -688,7 +714,7 @@ uc_err uc_reg_read(uc_engine *uc, int regid, void *value)
  {
      UC_INIT(uc);
      size_t size = (size_t)-1;
@@ -5266,7 +5462,7 @@ index 75b89a0..cd95e32 100644
      restore_jit_state(uc);
      return err;
  }
-@@ -700,7 +729,7 @@ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
+@@ -700,7 +726,7 @@ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
      int setpc = 0;
      size_t size = (size_t)-1;
      uc_err err =
@@ -5275,7 +5471,7 @@ index 75b89a0..cd95e32 100644
      if (err) {
          restore_jit_state(uc);
          return err;
-@@ -720,7 +749,7 @@ UNICORN_EXPORT
+@@ -720,7 +746,7 @@ UNICORN_EXPORT
  uc_err uc_reg_read2(uc_engine *uc, int regid, void *value, size_t *size)
  {
      UC_INIT(uc);
@@ -5284,7 +5480,7 @@ index 75b89a0..cd95e32 100644
      restore_jit_state(uc);
      return err;
  }
-@@ -731,7 +760,7 @@ uc_err uc_reg_write2(uc_engine *uc, int regid, const void *value, size_t *size)
+@@ -731,7 +757,7 @@ uc_err uc_reg_write2(uc_engine *uc, int regid, const void *value, size_t *size)
      UC_INIT(uc);
      int setpc = 0;
      uc_err err =
@@ -5293,7 +5489,7 @@ index 75b89a0..cd95e32 100644
      if (err) {
          restore_jit_state(uc);
          return err;
-@@ -739,6 +768,9 @@ uc_err uc_reg_write2(uc_engine *uc, int regid, const void *value, size_t *size)
+@@ -739,6 +765,9 @@ uc_err uc_reg_write2(uc_engine *uc, int regid, const void *value, size_t *size)
      if (setpc) {
          // force to quit execution and flush TB
          uc->quit_request = true;
@@ -5303,7 +5499,7 @@ index 75b89a0..cd95e32 100644
          break_translation_loop(uc);
      }
  
-@@ -780,6 +812,11 @@ static bool check_mem_area(uc_engine *uc, uint64_t address, size_t size)
+@@ -780,6 +809,11 @@ static bool check_mem_area(uc_engine *uc, uint64_t address, size_t size)
  uc_err uc_vmem_translate(uc_engine *uc, uint64_t address, uc_prot prot,
                                uint64_t *paddress)
  {
@@ -5315,7 +5511,7 @@ index 75b89a0..cd95e32 100644
      UC_INIT(uc);
  
      if (!(UC_PROT_READ == prot || UC_PROT_WRITE == prot ||
-@@ -816,6 +853,9 @@ UNICORN_EXPORT
+@@ -816,6 +850,9 @@ UNICORN_EXPORT
  uc_err uc_vmem_read(uc_engine *uc, uint64_t address, uc_prot prot,
                             void *_bytes, size_t size)
  {
@@ -5325,7 +5521,7 @@ index 75b89a0..cd95e32 100644
      size_t count = 0, len;
      uint8_t *bytes = _bytes;
      uint64_t align;
-@@ -862,6 +902,9 @@ UNICORN_EXPORT
+@@ -862,6 +899,9 @@ UNICORN_EXPORT
  uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
                             void *_bytes, size_t size)
  {
@@ -5335,7 +5531,7 @@ index 75b89a0..cd95e32 100644
      size_t count = 0, len;
      uint8_t *bytes = _bytes;
      uint64_t align;
-@@ -912,6 +955,9 @@ uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
+@@ -912,6 +952,9 @@ uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
  UNICORN_EXPORT
  uc_err uc_mem_read(uc_engine *uc, uint64_t address, void *_bytes, uint64_t size)
  {
@@ -5345,7 +5541,7 @@ index 75b89a0..cd95e32 100644
      uint64_t count = 0, len;
      uint8_t *bytes = _bytes;
  
-@@ -952,6 +998,9 @@ UNICORN_EXPORT
+@@ -952,6 +995,9 @@ UNICORN_EXPORT
  uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
                      uint64_t size)
  {
@@ -5355,7 +5551,7 @@ index 75b89a0..cd95e32 100644
      uint64_t count = 0, len;
      const uint8_t *bytes = _bytes;
  
-@@ -1040,6 +1089,23 @@ static void enable_emu_timer(uc_engine *uc, uint64_t timeout)
+@@ -1040,6 +1086,23 @@ static void enable_emu_timer(uc_engine *uc, uint64_t timeout)
                         QEMU_THREAD_JOINABLE);
  }
  
@@ -5379,7 +5575,7 @@ index 75b89a0..cd95e32 100644
  static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
                            void *user_data)
  {
-@@ -1075,6 +1141,12 @@ static void clear_deleted_hooks(uc_engine *uc)
+@@ -1075,6 +1138,12 @@ static void clear_deleted_hooks(uc_engine *uc)
  UNICORN_EXPORT
  uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
                      uint64_t timeout, size_t count)
@@ -5392,7 +5588,7 @@ index 75b89a0..cd95e32 100644
  {
      uc_err err;
  
-@@ -1110,6 +1182,10 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+@@ -1110,6 +1179,10 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
  #endif
  #ifdef UNICORN_HAS_X86
      case UC_ARCH_X86:
@@ -5403,7 +5599,7 @@ index 75b89a0..cd95e32 100644
          switch (uc->mode) {
          default:
              break;
-@@ -1225,7 +1301,11 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+@@ -1225,7 +1298,11 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
          enable_emu_timer(uc, timeout * 1000); // microseconds -> nanoseconds
      }
  
@@ -5416,7 +5612,7 @@ index 75b89a0..cd95e32 100644
  
      uc->nested_level--;
  
-@@ -1241,8 +1321,8 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+@@ -1241,8 +1318,8 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
          restore_jit_state(uc);
      }
  
@@ -5427,7 +5623,7 @@ index 75b89a0..cd95e32 100644
          qemu_thread_join(&uc->timer);
      }
  
-@@ -1351,7 +1431,7 @@ static uc_err mem_map(uc_engine *uc, MemoryRegion *block)
+@@ -1351,7 +1428,7 @@ static uc_err mem_map(uc_engine *uc, MemoryRegion *block)
  }
  
  static uc_err mem_map_check(uc_engine *uc, uint64_t address, uint64_t size,
@@ -5436,7 +5632,7 @@ index 75b89a0..cd95e32 100644
  {
      if (size == 0) {
          // invalid memory mapping
-@@ -1390,6 +1470,9 @@ UNICORN_EXPORT
+@@ -1390,6 +1467,9 @@ UNICORN_EXPORT
  uc_err uc_mem_map(uc_engine *uc, uint64_t address, uint64_t size,
                    uint32_t perms)
  {
@@ -5446,7 +5642,7 @@ index 75b89a0..cd95e32 100644
      uc_err res;
  
      UC_INIT(uc);
-@@ -1409,6 +1492,9 @@ UNICORN_EXPORT
+@@ -1409,6 +1489,9 @@ UNICORN_EXPORT
  uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
                        uint32_t perms, void *ptr)
  {
@@ -5456,7 +5652,7 @@ index 75b89a0..cd95e32 100644
      uc_err res;
  
      UC_INIT(uc);
-@@ -1434,6 +1520,9 @@ uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
+@@ -1434,6 +1517,9 @@ uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
                     uc_cb_mmio_read_t read_cb, void *user_data_read,
                     uc_cb_mmio_write_t write_cb, void *user_data_write)
  {
@@ -5466,7 +5662,7 @@ index 75b89a0..cd95e32 100644
      uc_err res;
  
      UC_INIT(uc);
-@@ -1713,6 +1802,9 @@ UNICORN_EXPORT
+@@ -1713,6 +1799,9 @@ UNICORN_EXPORT
  uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
                        uint32_t perms)
  {
@@ -5476,7 +5672,7 @@ index 75b89a0..cd95e32 100644
      MemoryRegion *mr;
      uint64_t addr = address;
      uint64_t pc;
-@@ -1835,6 +1927,9 @@ static uc_err uc_mem_unmap_snapshot(struct uc_struct *uc, uint64_t address,
+@@ -1835,6 +1924,9 @@ static uc_err uc_mem_unmap_snapshot(struct uc_struct *uc, uint64_t address,
  UNICORN_EXPORT
  uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
  {
@@ -5486,7 +5682,7 @@ index 75b89a0..cd95e32 100644
      MemoryRegion *mr;
      uint64_t addr;
      uint64_t count, len;
-@@ -2100,6 +2195,17 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+@@ -2100,6 +2192,17 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
                           int64_t address)
  {
      struct uc_struct *uc = handle;
@@ -5504,7 +5700,7 @@ index 75b89a0..cd95e32 100644
      struct list_item *cur;
      struct hook *hook;
      int hook_flags =
-@@ -2146,8 +2252,19 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+@@ -2146,8 +2249,19 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
          }
  
          if (HOOK_BOUND_CHECK(hook, (uint64_t)address)) {
@@ -5524,7 +5720,7 @@ index 75b89a0..cd95e32 100644
          }
  
          // the last callback may already asked to stop emulation
-@@ -2167,6 +2284,9 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+@@ -2167,6 +2281,9 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
  UNICORN_EXPORT
  uc_err uc_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count)
  {
@@ -5534,7 +5730,7 @@ index 75b89a0..cd95e32 100644
      uint32_t i;
      uc_mem_region *r = NULL;
  
-@@ -2230,20 +2350,41 @@ uc_err uc_query(uc_engine *uc, uc_query_type type, size_t *result)
+@@ -2230,20 +2347,41 @@ uc_err uc_query(uc_engine *uc, uc_query_type type, size_t *result)
      return UC_ERR_OK;
  }
  
@@ -5580,7 +5776,7 @@ index 75b89a0..cd95e32 100644
          restore_jit_state(uc);
          return UC_ERR_OK;
      } else {
-@@ -2265,12 +2406,7 @@ size_t uc_context_size(uc_engine *uc)
+@@ -2265,12 +2403,7 @@ size_t uc_context_size(uc_engine *uc)
      UC_INIT(uc);
  
      restore_jit_state(uc);
@@ -5594,7 +5790,7 @@ index 75b89a0..cd95e32 100644
  }
  
  UNICORN_EXPORT
-@@ -2304,6 +2440,10 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context)
+@@ -2304,6 +2437,10 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context)
      context->snapshot_level = uc->snapshot_level;
  
      if (uc->context_content & UC_CTL_CONTEXT_CPU) {
@@ -5605,7 +5801,7 @@ index 75b89a0..cd95e32 100644
          if (!uc->context_save) {
              memcpy(context->data, uc->cpu->env_ptr, context->context_size);
              restore_jit_state(uc);
-@@ -2581,6 +2721,13 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
+@@ -2581,6 +2718,13 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
      }
  
      if (uc->context_content & UC_CTL_CONTEXT_CPU) {
@@ -5619,7 +5815,7 @@ index 75b89a0..cd95e32 100644
          if (!uc->context_restore) {
              memcpy(uc->cpu->env_ptr, context->data, context->context_size);
              restore_jit_state(uc);
-@@ -2601,7 +2748,12 @@ uc_err uc_context_free(uc_context *context)
+@@ -2601,7 +2745,12 @@ uc_err uc_context_free(uc_context *context)
          free(context->fv->ranges);
          g_free(context->fv);
      }
@@ -5632,7 +5828,7 @@ index 75b89a0..cd95e32 100644
  }
  
  typedef struct _uc_ctl_exit_request {
-@@ -2632,6 +2784,24 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+@@ -2632,6 +2781,31 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
      va_start(args, control);
  
      switch (type) {
@@ -5654,10 +5850,17 @@ index 75b89a0..cd95e32 100644
 +        err = loader_run(uc, entry, arguments, count, init != 0, until, timeout, completed);
 +        break;
 +    }
++    case UC_CTL_WIN_ALLOC: {
++        uint64_t *base = va_arg(args, uint64_t *);
++        uint64_t size = va_arg(args, uint64_t);
++        uint32_t perms = va_arg(args, uint32_t);
++        err = memory_script_allocate(uc, base, size, perms);
++        break;
++    }
      case UC_CTL_UC_MODE: {
          if (rw == UC_CTL_IO_READ) {
              int *pmode = va_arg(args, int *);
-@@ -2911,6 +3081,11 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+@@ -2911,6 +3085,11 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
  
          if (rw == UC_CTL_IO_WRITE) {
              uc->tb_flush(uc);

@@ -3,10 +3,11 @@
 #include "backend/runtime/wow64/runtime.h"
 #include <stdlib.h>
 
-static uint32_t view_perms(DWORD state, DWORD protection, bool executable)
+static uint32_t view_perms(DWORD state, DWORD protection, region_execute_t executable)
 {
     if (state != MEM_COMMIT || (protection & (PAGE_GUARD | PAGE_NOACCESS))) return 0;
-    uint32_t perms = executable ? UC_PROT_EXEC : 0;
+    if (executable == REGION_EXECUTE_ONLY) return UC_PROT_EXEC;
+    uint32_t perms = executable == REGION_EXECUTE_READABLE ? UC_PROT_EXEC : 0;
     if (protection & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
         | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) perms |= UC_PROT_READ;
     if (protection & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) perms |= UC_PROT_WRITE;
@@ -27,11 +28,11 @@ static void teb_redirect_pages(gaddr_t * pages)
     gaddr_t mask = ~(uint64_t)(g_page_size - 1);
     pages[0] = teb & mask;
 #if defined(_WIN64)
-    pages[1] = (teb + 0x1748) & mask;
+    pages[1] = (teb + CONTEXT_TEB64_LAST_FIELD) & mask;
 #else
     gaddr_t teb64 = wow64_teb64_address(teb);
     pages[1] = teb64 & mask;
-    pages[2] = (teb64 + 0x1748) & mask;
+    pages[2] = (teb64 + CONTEXT_TEB64_LAST_FIELD) & mask;
 #endif
 }
 
@@ -70,32 +71,33 @@ static uint64_t redirect_segment(gaddr_t address, uint64_t size, bool * redirect
 }
 
 static runtime_memory_view_t memory_view(gaddr_t address,
-    const MEMORY_BASIC_INFORMATION64 * info)
+    const MEMORY_BASIC_INFORMATION64 * info, region_execute_t * current_x)
 {
-    bool managed = false, current_x = false;
+    bool managed = false;
     uint64_t length = info->RegionSize - (address - info->BaseAddress);
-    length = region_access_segment(address, length, &managed, &current_x);
+    length = region_access_segment(address, length, &managed, current_x);
     runtime_memory_view_t view = {.base = address,
-        .rw = view_perms(info->State, info->Protect, false)};
+        .rw = view_perms(info->State, info->Protect, REGION_EXECUTE_NONE)};
     view.size = redirect_segment(address, length, &view.redirect);
     if (!managed) view.fetch = RUNTIME_FETCH_NATIVE;
     else if (info->State != MEM_COMMIT || (info->Protect & (PAGE_GUARD | PAGE_NOACCESS)))
         view.fetch = RUNTIME_FETCH_WINDOWS;
-    else view.fetch = current_x ? RUNTIME_FETCH_EMULATE : RUNTIME_FETCH_FAULT;
+    else view.fetch = *current_x != REGION_EXECUTE_NONE ? RUNTIME_FETCH_EMULATE : RUNTIME_FETCH_FAULT;
     return view;
 }
 
 runtime_memory_view_t runtime_memory_query(gaddr_t address)
 {
     MEMORY_BASIC_INFORMATION64 info = {0};
+    region_execute_t current_x = REGION_EXECUTE_NONE;
     memory_query_information(address, &info);
-    return memory_view(address, &info);
+    return memory_view(address, &info, &current_x);
 }
 
 #if !defined(_WIN64)
 static bool teb64_offset(gaddr_t address, unsigned size, gaddr_t teb64, unsigned * offset)
 {
-    gaddr_t last = (teb64 + 0x1748) | (g_page_size - 1);
+    gaddr_t last = (teb64 + CONTEXT_TEB64_LAST_FIELD) | (g_page_size - 1);
     if (address < teb64 || address > last || size - 1 > last - address) return false;
     *offset = (unsigned)(address - teb64);
     return true;
@@ -226,10 +228,11 @@ uc_err runtime_mem_access(uc_engine * uc, uint64_t address, uint32_t prot,
     BYTE * buffer = bytes;
     for (uint64_t end = address + size; address < end;) {
         MEMORY_BASIC_INFORMATION64 info = {0};
+        region_execute_t current_x = REGION_EXECUTE_NONE;
         memory_query_information(address, &info);
-        runtime_memory_view_t view = memory_view(address, &info);
+        runtime_memory_view_t view = memory_view(address, &info, &current_x);
         uint64_t length = view.size < end - address ? view.size : end - address;
-        uint32_t perms = view.rw | (view.fetch == RUNTIME_FETCH_EMULATE ? UC_PROT_EXEC : 0);
+        uint32_t perms = view_perms(info.State, info.Protect, current_x);
         if (prot && (perms & prot) != prot)
             return prot == UC_PROT_WRITE ? UC_ERR_WRITE_PROT
                 : prot == UC_PROT_EXEC ? UC_ERR_FETCH_PROT : UC_ERR_READ_PROT;

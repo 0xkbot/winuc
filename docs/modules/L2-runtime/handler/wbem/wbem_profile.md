@@ -21,9 +21,9 @@ typedef enum wbem_profile_kind {
     WBEM_MEMORY_BYTES, WBEM_PACKAGES, WBEM_MEMORY_KB, WBEM_FREE_MEMORY_KB,
     WBEM_GPU_NAME, WBEM_GPU_RAM, WBEM_GPU_PNP_ID, WBEM_DISK_BYTES, WBEM_FREE_DISK_BYTES,
     WBEM_TEMPERATURE_KELVIN, WBEM_TEMPERATURE_CELSIUS, WBEM_FAN_RPM,
-    WBEM_TEXT, WBEM_TRUE,
+    WBEM_TEXT, WBEM_TRUE, WBEM_INSTANCE_KEY,
     WBEM_MEMORY_CAPACITY, WBEM_MEMORY_SPEED, WBEM_MEMORY_MANUFACTURER, WBEM_MEMORY_PART,
-    WBEM_MEMORY_SERIAL, WBEM_MEMORY_LOCATOR, WBEM_MEMORY_BANK, WBEM_MEMORY_TAG,
+    WBEM_MEMORY_SERIAL, WBEM_MEMORY_LOCATOR, WBEM_MEMORY_BANK,
     WBEM_MEMORY_FORM_FACTOR, WBEM_MEMORY_WIDTH, WBEM_MEMORY_TYPE, WBEM_MEMORY_SMBIOS_TYPE,
     WBEM_MEMORY_TYPE_DETAIL, WBEM_MEMORY_VOLTAGE, WBEM_MEMORY_RANK,
 } wbem_profile_kind_t;
@@ -37,7 +37,8 @@ typedef struct wbem_property {
 typedef struct wbem_class {
     const wchar_t * name; /* 类名匹配与 __CLASS 输出。 */
     const wchar_t * name_space;   /* 固定实例的 __NAMESPACE */
-    const wchar_t * relpath;      /* 固定实例的 __RELPATH；内存条由实例序号生成 */
+    const wchar_t * key_name;     /* 实例键；单例为空。 */
+    const wchar_t * key_value;    /* 固定键值；内存条按实例序号生成。 */
     const wbem_property_t * properties;
     uint64_t property_count; /* 属性查找与未投影的 __PROPERTY_COUNT。 */
 } wbem_class_t;
@@ -160,25 +161,41 @@ ULONG wbem_profile_instances(const wbem_class_t * klass);
  * 生成 BSTR 的实际资源失败在发现处记录并终止；无 provider 等待或样本执行。 */
 bool wbem_profile_value(const wbem_class_t * klass, ULONG instance_index,
     LPCWSTR name, VARIANT * value, CIMTYPE * type);
-/* 只格式化本次已生成值，不复制状态或执行原查询；日志按可用契约使用。 */
+/* 只格式化本次值。名称使用 trace 的 UTF-16 输出，BSTR 使用 call 的计数文本格式化。 */
 void wbem_profile_log(const char * entry, LPCWSTR klass, LPCWSTR name, const VARIANT * value);
 ```
 
 ## 文件私有声明
 
-这些函数及系统属性目录仅归 wbem_profile.c，读取同一固定 schema 和硬件画像；不持项目锁、不调用 provider。
+系统属性的闭集 ID、名称和 CIMTYPE 在 wbem_profile.c 一处定义，由查询筛选和对象视图共用。筛选以实例和完整字段数取值，视图交付时使用实际对象种类和投影字段数。下列辅助函数读取固定 schema 和硬件画像，无项目锁。
+
+以下声明在 wbem_int.h 内共享。find 命中后返回系统属性 ID，表外返回 -1。value 只在需要值时写入实际 VARIANT，类型可独立取得。
 
 ```c
-static char * variant_text(const VARIANT * v);
+typedef enum wbem_system_property {
+    WBEM_SYSTEM_CLASS, WBEM_SYSTEM_GENUS, WBEM_SYSTEM_NAMESPACE,
+    WBEM_SYSTEM_RELPATH, WBEM_SYSTEM_PROPERTY_COUNT_FIELD,
+} wbem_system_property_t;
+enum { WBEM_SYSTEM_PROPERTY_COUNT = WBEM_SYSTEM_PROPERTY_COUNT_FIELD + 1 };
+typedef struct wbem_system_field {
+    const wchar_t *name;
+    CIMTYPE type;
+} wbem_system_field_t;
+extern const wbem_system_field_t wbem_system_fields[WBEM_SYSTEM_PROPERTY_COUNT];
+int wbem_system_property_find(LPCWSTR name);
+void wbem_system_property_value(const wbem_class_t *klass, ULONG index, wbem_object_kind_t kind,
+    ULONG count, wbem_system_property_t field, VARIANT *value, CIMTYPE *type);
+```
+
+```c
 static uint64_t cache_kb(unsigned level);
-static void profile_variant(const wbem_property_t * p, ULONG instance_index, VARIANT * out);
-enum { WBEM_SYSTEM_PROPERTY_COUNT = 5 };
-static const wchar_t *const wbem_system_names[WBEM_SYSTEM_PROPERTY_COUNT];
+static const wchar_t * instance_key_value(const wbem_class_t * klass, ULONG index, wchar_t buffer[32]);
+static void profile_variant(const wbem_class_t * klass, const wbem_property_t * p, ULONG instance_index, VARIANT * out);
 ```
 
 ## 实例路径交付
 
-服务入口匹配 GetObject 路径和系统属性 __RELPATH 使用同一生成结果；不复制实例目录。
+服务入口匹配 GetObject 路径和系统属性 __RELPATH 使用同一生成结果。公开的固定键属性使用同一键值，格式化为路径时转义反斜线和双引号。内存条 Tag 随实例索引生成一次规则。
 
 ```c
 /* wbem_int.h；当前普通调用帧，无项目锁、非 VEH。

@@ -114,24 +114,35 @@ static bool image_bind(gaddr_t base, gaddr_t * deps, uint64_t * count)
     return true;
 }
 
-static void NTAPI image_tls_bridge(PVOID module, DWORD reason, PVOID reserved)
+static const IMAGE_TLS_DIRECTORY * image_tls_directory(const BYTE * image, const IMAGE_NT_HEADERS * nt)
 {
-    if (reason == DLL_PROCESS_ATTACH) return;
-    BYTE * image = (BYTE *)(uintptr_t)runtime_image_module;
-    const IMAGE_NT_HEADERS * nt = (const IMAGE_NT_HEADERS *)(image + ((IMAGE_DOS_HEADER *)image)->e_lfanew);
-    IMAGE_TLS_DIRECTORY * tls = (IMAGE_TLS_DIRECTORY *)(image
-        + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress);
-    PIMAGE_TLS_CALLBACK * callbacks = (PIMAGE_TLS_CALLBACK *)(uintptr_t)tls->AddressOfCallBacks;
-    if (callbacks)
-        for (size_t i = 0; callbacks[i]; ++i) callbacks[i]((PVOID)image, reason, reserved);
+    DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
+    return rva ? (const IMAGE_TLS_DIRECTORY *)(image + rva) : NULL;
 }
 
-static bool image_tls_register(gaddr_t base)
+static uintptr_t image_tls_callbacks(const IMAGE_TLS_DIRECTORY * tls)
 {
-    BYTE * image = (BYTE *)(uintptr_t)base;
-    const IMAGE_NT_HEADERS * sample = (const IMAGE_NT_HEADERS *)(image + ((IMAGE_DOS_HEADER *)image)->e_lfanew);
-    DWORD tls_rva = sample->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
-    if (!tls_rva) return true;
+    return tls ? (uintptr_t)tls->AddressOfCallBacks : 0;
+}
+
+void loader_image_tls_notify(uintptr_t base, DWORD reason, PVOID reserved)
+{
+    const BYTE * image = (const BYTE *)base;
+    const IMAGE_NT_HEADERS * nt = (const IMAGE_NT_HEADERS *)(image + ((const IMAGE_DOS_HEADER *)image)->e_lfanew);
+    PIMAGE_TLS_CALLBACK * callbacks = (PIMAGE_TLS_CALLBACK *)image_tls_callbacks(image_tls_directory(image, nt));
+    if (callbacks)
+        for (size_t i = 0; callbacks[i]; ++i) callbacks[i]((PVOID)base, reason, reserved);
+}
+
+static void NTAPI image_tls_bridge(PVOID module, DWORD reason, PVOID reserved)
+{
+    if (reason != DLL_PROCESS_ATTACH)
+        loader_image_tls_notify((uintptr_t)runtime_image_module, reason, reserved);
+}
+
+static bool image_tls_register(const IMAGE_NT_HEADERS * sample, const IMAGE_TLS_DIRECTORY * sample_tls)
+{
+    if (!sample_tls) return true;
     enum { FILE_SIZE = 2048, TEXT_RAW = 512, DATA_RAW = 1024, RELOC_RAW = 1536,
         TEXT_RVA = 0x1000, DATA_RVA = 0x2000, RELOC_RVA = 0x3000, CALLBACK_OFFSET = 128, IMPORT_OFFSET = 384 };
     BYTE file[FILE_SIZE] = {0};
@@ -190,7 +201,7 @@ static bool image_tls_register(gaddr_t base)
 #endif
     memcpy(file + TEXT_RAW, entry, sizeof(entry));
     IMAGE_TLS_DIRECTORY * tls = (IMAGE_TLS_DIRECTORY *)(file + DATA_RAW);
-    *tls = *(const IMAGE_TLS_DIRECTORY *)(image + tls_rva);
+    *tls = *sample_tls;
     tls->AddressOfCallBacks = nt->OptionalHeader.ImageBase + DATA_RVA + CALLBACK_OFFSET;
     uintptr_t callback = (uintptr_t)image_tls_bridge;
     memcpy(file + DATA_RAW + CALLBACK_OFFSET, &callback, sizeof(callback));
@@ -337,9 +348,11 @@ static gaddr_t load_preferred(const wchar_t * path, gaddr_t base, bool * relocat
             __leave;
         }
         result = (uintptr_t)module;
-        BYTE * image = (BYTE *)module;
-        IMAGE_NT_HEADERS * mapped = (IMAGE_NT_HEADERS *)(image + ((IMAGE_DOS_HEADER *)image)->e_lfanew);
-        image_write(&mapped->OptionalHeader.DllCharacteristics, &characteristics, sizeof(characteristics));
+        if (result != runtime_image_module) {
+            BYTE * image = (BYTE *)module;
+            IMAGE_NT_HEADERS * mapped = (IMAGE_NT_HEADERS *)(image + ((IMAGE_DOS_HEADER *)image)->e_lfanew);
+            image_write(&mapped->OptionalHeader.DllCharacteristics, &characteristics, sizeof(characteristics));
+        }
         *relocated = delta != 0;
     } __finally {
         if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
@@ -350,7 +363,7 @@ static gaddr_t load_preferred(const wchar_t * path, gaddr_t base, bool * relocat
     return result;
 }
 
-static uc_err image_pe_init(const wchar_t * path, uint64_t base, uc_win_info * info)
+static uc_err image_pe_init(const wchar_t * path, uint64_t base)
 {
     bool relocated = false, published = false;
     gaddr_t module = 0;
@@ -367,9 +380,14 @@ static uc_err image_pe_init(const wchar_t * path, uint64_t base, uc_win_info * i
                 __leave;
             }
         }
+        if (module == runtime_image_module) {
+            error = UC_ERR_OK;
+            __leave;
+        }
         relocated = image_relocate(module) || relocated;
         BYTE * image = (BYTE *)(uintptr_t)module;
         const IMAGE_NT_HEADERS * nt = (const IMAGE_NT_HEADERS *)(image + ((IMAGE_DOS_HEADER *)image)->e_lfanew);
+        const IMAGE_TLS_DIRECTORY * tls = image_tls_directory(image, nt);
         mapping = memory_mapping_prepare(module, nt->OptionalHeader.SizeOfImage);
         DWORD imports = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
         uint64_t capacity = 0;
@@ -378,21 +396,20 @@ static uc_err image_pe_init(const wchar_t * path, uint64_t base, uc_win_info * i
             while (descriptors[capacity].Name) ++capacity;
         }
         deps = common_alloc(capacity * sizeof(*deps));
-        if (!image_bind(module, deps, &count) || !image_tls_register(module)) __leave;
+        if (!image_bind(module, deps, &count) || !image_tls_register(nt, tls)) __leave;
         size_t length = wcslen(path) + 1;
         wchar_t * original = common_alloc((uint64_t)length * sizeof(wchar_t));
         memcpy(original, path, length * sizeof(wchar_t));
         memory_mapping_publish(mapping);
         mapping = NULL;
+        if (!(nt->FileHeader.Characteristics & IMAGE_FILE_DLL) && tls)
+            runtime_main_tls_index_address = tls->AddressOfIndex;
         runtime_image_module = module;
         runtime_image_path = original;
-        info->image_base = module;
-        info->entry = nt->OptionalHeader.AddressOfEntryPoint ? module + nt->OptionalHeader.AddressOfEntryPoint : 0;
-        DWORD tls_rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
-        info->tls_callbacks = tls_rva ? ((const IMAGE_TLS_DIRECTORY *)(image + tls_rva))->AddressOfCallBacks : 0;
         published = true;
+        gaddr_t entry = nt->OptionalHeader.AddressOfEntryPoint ? module + nt->OptionalHeader.AddressOfEntryPoint : 0;
         trace_log("映像装载：基址=0x%llx，入口=0x%llx，重定位=%s",
-            (unsigned long long)module, (unsigned long long)info->entry, relocated ? "是" : "否");
+            (unsigned long long)module, (unsigned long long)entry, relocated ? "是" : "否");
         error = UC_ERR_OK;
     } __finally {
         if (!published) {
@@ -403,6 +420,30 @@ static uc_err image_pe_init(const wchar_t * path, uint64_t base, uc_win_info * i
         if (deps) common_free(deps);
     }
     return error;
+}
+
+static void image_pe_attach(uc_engine * owner, uc_win_info * info)
+{
+    gaddr_t module = runtime_image_module;
+    const BYTE * image = (const BYTE *)(uintptr_t)module;
+    const IMAGE_NT_HEADERS * nt = (const IMAGE_NT_HEADERS *)(image + ((const IMAGE_DOS_HEADER *)image)->e_lfanew);
+    info->image_base = module;
+    info->entry = nt->OptionalHeader.AddressOfEntryPoint ? module + nt->OptionalHeader.AddressOfEntryPoint : 0;
+    info->tls_callbacks = image_tls_callbacks(image_tls_directory(image, nt));
+
+    bool dll = (nt->FileHeader.Characteristics & IMAGE_FILE_DLL) != 0;
+    owner->win_image_kind = dll ? UC_WIN_IMAGE_PE_DLL : UC_WIN_IMAGE_PE_EXE;
+    if (!dll) {
+        BYTE * peb = (BYTE *)NtCurrentTeb()->ProcessEnvironmentBlock;
+#if defined(_WIN64)
+        uintptr_t * slot = (uintptr_t *)(peb + 0x10);
+#else
+        uintptr_t * slot = (uintptr_t *)(peb + 0x08);
+#endif
+        owner->win_image_identity_slot = slot;
+        owner->win_image_identity_original = *slot;
+        *slot = (uintptr_t)module;
+    }
 }
 
 static uc_err image_raw_init(uc_engine * owner, HANDLE file, uint64_t base, uc_win_info * info)
@@ -416,13 +457,19 @@ static uc_err image_raw_init(uc_engine * owner, HANDLE file, uint64_t base, uc_w
         common_failure_record("runtime_failure operation=SetFilePointerEx(raw) error=%u", (unsigned)GetLastError());
         return UC_ERR_MAP;
     }
-    uc_err error = memory_script_allocate(owner, &base, (uint64_t)size.QuadPart, UC_PROT_ALL);
+    uint64_t length = (uint64_t)size.QuadPart;
+#if !defined(_WIN64)
+    uint64_t reserved = (length + g_allocation_granularity - 1)
+        & ~(uint64_t)(g_allocation_granularity - 1);
+    if (memory_range_exceeds_pe32(base, reserved)) base = 0;
+#endif
+    uc_err error = memory_script_allocate(owner, &base, length, UC_PROT_ALL);
     if (error != UC_ERR_OK) return error;
     BYTE buffer[65536] = {0};
-    for (uint64_t offset = 0; offset < (uint64_t)size.QuadPart;) {
-        DWORD length = (DWORD)(((uint64_t)size.QuadPart - offset > sizeof(buffer)) ? sizeof(buffer) : (uint64_t)size.QuadPart - offset);
+    for (uint64_t offset = 0; offset < length;) {
+        DWORD requested = (DWORD)(length - offset > sizeof(buffer) ? sizeof(buffer) : length - offset);
         DWORD read = 0;
-        if (!ReadFile(file, buffer, length, &read, NULL)) {
+        if (!ReadFile(file, buffer, requested, &read, NULL)) {
             common_failure_record("runtime_failure operation=ReadFile(raw) error=%u", (unsigned)GetLastError());
             return UC_ERR_MAP;
         }
@@ -430,7 +477,7 @@ static uc_err image_raw_init(uc_engine * owner, HANDLE file, uint64_t base, uc_w
             common_failure_record("runtime_failure operation=ReadFile(raw) error=%u", ERROR_HANDLE_EOF);
             return UC_ERR_MAP;
         }
-        memcpy((void *)(uintptr_t)(base + offset), buffer, read);
+        runtime_memory_write(base + offset, buffer, read);
         offset += read;
     }
     info->image_base = base;
@@ -462,6 +509,11 @@ uc_err loader_image_init(uc_engine * owner, const wchar_t * path, uint64_t base,
             full_path = NULL;
             capacity = length;
         }
+        if (runtime_image_path && CompareStringOrdinal(full_path, -1, runtime_image_path, -1, TRUE) == CSTR_EQUAL) {
+            image_pe_attach(owner, info);
+            error = UC_ERR_OK;
+            __leave;
+        }
         file = CreateFileW(full_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (file == INVALID_HANDLE_VALUE) {
             common_failure_record("runtime_failure operation=CreateFileW(image) error=%u", (unsigned)GetLastError());
@@ -474,25 +526,8 @@ uc_err loader_image_init(uc_engine * owner, const wchar_t * path, uint64_t base,
             __leave;
         }
         if (read == sizeof(magic) && magic == IMAGE_DOS_SIGNATURE) {
-            error = image_pe_init(full_path, base, info);
-            if (error != UC_ERR_OK) __leave;
-            BYTE * image = (BYTE *)(uintptr_t)info->image_base;
-            const IMAGE_NT_HEADERS * nt = (const IMAGE_NT_HEADERS *)(image + ((IMAGE_DOS_HEADER *)image)->e_lfanew);
-            bool dll = (nt->FileHeader.Characteristics & IMAGE_FILE_DLL) != 0;
-            owner->win_image_kind = dll ? UC_WIN_IMAGE_PE_DLL : UC_WIN_IMAGE_PE_EXE;
-            if (!dll) {
-                BYTE * peb = (BYTE *)NtCurrentTeb()->ProcessEnvironmentBlock;
-#if defined(_WIN64)
-                uintptr_t * slot = (uintptr_t *)(peb + 0x10);
-#else
-                uintptr_t * slot = (uintptr_t *)(peb + 0x08);
-#endif
-                owner->win_image_identity_slot = (uintptr_t)slot;
-                owner->win_image_identity_original = *slot;
-                *slot = (uintptr_t)info->image_base;
-                DWORD tls_rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
-                if (tls_rva) runtime_main_tls_index_address = ((const IMAGE_TLS_DIRECTORY *)(image + tls_rva))->AddressOfIndex;
-            }
+            error = image_pe_init(full_path, base);
+            if (error == UC_ERR_OK) image_pe_attach(owner, info);
         } else {
             error = image_raw_init(owner, file, base, info);
             if (error == UC_ERR_OK) owner->win_image_kind = UC_WIN_IMAGE_RAW;
@@ -507,8 +542,8 @@ uc_err loader_image_init(uc_engine * owner, const wchar_t * path, uint64_t base,
 void loader_image_detach(uc_engine * owner)
 {
     if (owner->win_image_identity_slot) {
-        *(uintptr_t *)(uintptr_t)owner->win_image_identity_slot = (uintptr_t)owner->win_image_identity_original;
-        owner->win_image_identity_slot = 0;
+        *owner->win_image_identity_slot = owner->win_image_identity_original;
+        owner->win_image_identity_slot = NULL;
         owner->win_image_identity_original = 0;
     }
 }

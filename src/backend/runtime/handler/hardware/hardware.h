@@ -48,7 +48,8 @@ static inline unsigned hardware_logical_processors(void)
 void hardware_query_cpuid(unsigned leaf, unsigned sub, unsigned *regs);
 const hardware_cache_profile_t *hardware_scope_l2(hardware_cache_scope_t scope);
 void hardware_init(void);
-char *hardware_utf8(const wchar_t *text); /* caller common_free */
+/* One call writes hardware_logical_processors() ABI-native entries. */
+void hardware_cpu_set_write(SYSTEM_CPU_SET_INFORMATION *information);
 typedef struct hardware_value {
     DWORD type, length;
     BYTE bytes[1024];

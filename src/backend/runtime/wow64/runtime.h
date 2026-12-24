@@ -45,6 +45,9 @@ NTSTATUS wow64_free_memory(gaddr_t * base, uint64_t * size, DWORD type);
 NTSTATUS wow64_flush_instruction_cache(gaddr_t address, uint64_t size);
 void wow64_memory_read(gaddr_t address, void * bytes, uint64_t size);
 void wow64_memory_write(gaddr_t address, const void * bytes, uint64_t size);
+/* Fixed AMD64 GUEST entry addresses installed by the next context_switch. */
+extern const uint8_t wow64_guest_read[], wow64_guest_write[];
+extern const uint8_t wow64_guest_cmpxchg[];
 void wow64_atomic_cmpxchg(gaddr_t address, unsigned size,
     const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value,
     runtime_atomic_value_t * observed);

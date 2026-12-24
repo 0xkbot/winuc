@@ -19,7 +19,6 @@ struct memory_mapping {
 };
 
 
-enum { BASE_MASK = 0xff };
 static SRWLOCK reservation_lock = SRWLOCK_INIT;
 static script_reservation_t * reservations = NULL;
 
@@ -145,39 +144,22 @@ static bool script_reservation_segment(uc_engine * owner, gaddr_t address,
     return found;
 }
 
-bool memory_commit_protection(gaddr_t base, uint64_t size, DWORD protection)
+static void memory_remove_x(gaddr_t base, uint64_t size, DWORD protection)
 {
-    bool x = (protection & 0xf0) != 0;
-    bool removed = false;
-    region_protect(base, size, x);
-    if (x) {
-        for (gaddr_t p = base, end = base + size; p < end;) {
-            MEMORY_BASIC_INFORMATION64 info = {0};
-            memory_query_information(p, &info);
-            gaddr_t limit = info.BaseAddress + info.RegionSize;
-            if (limit > end) limit = end;
-            region_info_t region = {0};
-            gaddr_t stop = 0;
-            bool managed = region_lookup_span(p, limit, &region, &stop);
-            DWORD actual = info.Protect;
-            if (info.State == MEM_COMMIT && (actual & 0xf0)) {
-                bool host_x = managed ? region.host_x : info.Type == MEM_IMAGE;
-                if (!host_x) {
-                    DWORD old = 0;
-                    DWORD plain = ((actual & BASE_MASK) == PAGE_EXECUTE ? PAGE_READONLY : (actual & BASE_MASK) >> 4)
-                        | (actual & ~BASE_MASK & ~PAGE_TARGETS_NO_UPDATE);
-                    if (!memory_protect_range(p, stop - p, plain, &old))
-                        common_failure_fatal("runtime_failure operation=VirtualProtect(NX) error=%u", (unsigned)GetLastError());
-                    removed = true;
-                }
-                if (!managed) region_track(p, stop - p, host_x);
-            }
-            p = stop;
-        }
-    }
-    runtime_cache_invalidate(base, size);
-    return removed;
+    DWORD old = 0;
+    if (!memory_protect_range(base, size, protection, &old))
+        common_failure_fatal("runtime_failure operation=VirtualProtect(NX) error=%u address=0x%llx size=0x%llx",
+            (unsigned)GetLastError(), (unsigned long long)base, (unsigned long long)size);
 }
+
+typedef MEMORY_BASIC_INFORMATION64 memory_commit_info_t;
+#define MEMORY_COMMIT_LINKAGE
+#define MEMORY_COMMIT_FN(name) memory_commit_##name
+#define MEMORY_COMMIT_REGION(name) region_##name
+#define MEMORY_COMMIT_QUERY memory_query_information
+#define MEMORY_COMMIT_INVALIDATE runtime_cache_invalidate
+#define MEMORY_COMMIT_TRACE trace_log
+#include "memory_commit.h"
 
 memory_mapping_t * memory_mapping_prepare(gaddr_t base, uint64_t size)
 {
@@ -189,13 +171,8 @@ memory_mapping_t * memory_mapping_prepare(gaddr_t base, uint64_t size)
         memory_mapping_t * node = common_alloc(sizeof(*node));
         *node = (memory_mapping_t){p, stop - p, protection, NULL};
         *tail = node; tail = &node->next;
-        if (protection & 0xf0) {
-            DWORD old = 0;
-            DWORD plain = ((protection & BASE_MASK) == PAGE_EXECUTE ? PAGE_READONLY : (protection & BASE_MASK) >> 4)
-                | (protection & ~BASE_MASK & ~PAGE_TARGETS_NO_UPDATE);
-            if (!memory_protect_range(p, stop - p, plain, &old))
-                common_failure_fatal("runtime_failure operation=VirtualProtect(mapping NX) error=%u", (unsigned)GetLastError());
-        }
+        if (memory_region_execute(protection) != REGION_EXECUTE_NONE)
+            memory_remove_x(p, stop - p, memory_nx_protection(protection));
         p = stop;
     }
     return head;
@@ -205,7 +182,7 @@ void memory_mapping_publish(memory_mapping_t * mapping)
 {
     while (mapping) {
         memory_mapping_t * next = mapping->next;
-        region_add(mapping->base, mapping->size, (mapping->protection & 0xf0) != 0);
+        region_add(mapping->base, mapping->size, memory_region_execute(mapping->protection));
         runtime_cache_invalidate(mapping->base, mapping->size);
         common_free(mapping); mapping = next;
     }
@@ -215,9 +192,9 @@ void memory_mapping_discard(memory_mapping_t * mapping)
 {
     while (mapping) {
         memory_mapping_t * next = mapping->next;
-        if (mapping->protection & 0xf0) {
+        if (memory_region_execute(mapping->protection) != REGION_EXECUTE_NONE) {
             DWORD old = 0;
-        if (!memory_protect_range(mapping->base, mapping->size,
+            if (!memory_protect_range(mapping->base, mapping->size,
                 mapping->protection | PAGE_TARGETS_NO_UPDATE, &old))
                 common_failure_fatal("runtime_failure operation=VirtualProtect(mapping restore) error=%u", (unsigned)GetLastError());
         }
@@ -247,8 +224,7 @@ uc_err memory_script_map(uc_engine * owner, gaddr_t address, uint64_t size, uint
             return UC_ERR_MAP;
         }
         if (!owned) script_reservation_add(owner, base, reserved_end - base);
-        region_add(address, stop - address, (perms & UC_PROT_EXEC) != 0);
-        memory_commit_protection(address, stop - address, protection);
+        memory_commit_allocation(address, stop - address, MEM_RESERVE | MEM_COMMIT, protection);
         address = stop;
     }
     return UC_ERR_OK;
@@ -259,20 +235,22 @@ uc_err memory_script_allocate(uc_engine * owner, gaddr_t * base, uint64_t size, 
     DWORD protection = memory_uc_protection(perms);
     uint64_t reserved = (size + g_allocation_granularity - 1)
         & ~(uint64_t)(g_allocation_granularity - 1);
-    void * allocation = VirtualAlloc((void *)(uintptr_t)*base, (SIZE_T)reserved, MEM_RESERVE, PAGE_NOACCESS);
-    if (!allocation && *base)
-        allocation = VirtualAlloc(NULL, (SIZE_T)reserved, MEM_RESERVE, PAGE_NOACCESS);
+    gaddr_t allocation = *base ? memory_allocate_range(*base, reserved, MEM_RESERVE, PAGE_NOACCESS) : 0;
+    if (!allocation && size <= SIZE_MAX)
+        allocation = (uintptr_t)VirtualAlloc(NULL, (SIZE_T)(reserved <= SIZE_MAX ? reserved : size),
+            MEM_RESERVE, PAGE_NOACCESS);
     if (!allocation) return UC_ERR_MAP;
-    if (!VirtualAlloc(allocation, (SIZE_T)size, MEM_COMMIT, protection)) {
-        if (!VirtualFree(allocation, 0, MEM_RELEASE))
+    MEMORY_BASIC_INFORMATION64 info = {0};
+    memory_query_information(allocation, &info);
+    if (!memory_allocate_range(allocation, size, MEM_COMMIT, protection)) {
+        if (!memory_free_range(allocation, 0, MEM_RELEASE))
             common_failure_fatal("runtime_failure operation=VirtualFree(allocate failure) error=%u", (unsigned)GetLastError());
         return UC_ERR_MAP;
     }
-    *base = (uintptr_t)allocation;
+    *base = allocation;
     uint64_t rounded = (size + g_page_size - 1) & ~(uint64_t)(g_page_size - 1);
-    script_reservation_add(owner, *base, reserved);
-    region_add(*base, rounded, (perms & UC_PROT_EXEC) != 0);
-    memory_commit_protection(*base, rounded, protection);
+    script_reservation_add(owner, allocation, info.RegionSize);
+    memory_commit_allocation(allocation, rounded, MEM_RESERVE | MEM_COMMIT, protection);
     return UC_ERR_OK;
 }
 

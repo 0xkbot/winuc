@@ -47,9 +47,8 @@ void runtime_cache_sync(uc_engine * uc);
 ```
 
 ```c
-/* memory.h 内部协作：uc 是本线程唯一 Uc。 */
-/* HOST 创建路径调用，可短暂等待 cache 叶锁。 */
-void runtime_cache_attach(uc_engine * uc);
+/* HOST 创建路径从本线程记录登记唯一 Uc，可短暂等待 cache 叶锁。 */
+void runtime_cache_attach(void);
 /* 本线程 HOST/GUEST 关闭或回收路径调用，无调用方锁、非 VEH；
  * 撤销引用后才允许释放 Uc；不操作 TB/TLB 或执行 Uc。 */
 void runtime_cache_detach(void);
@@ -130,7 +129,7 @@ static runtime_cache_registration_t * cache_registrations;
 
 ```mermaid
 flowchart LR
-    CREATE["HOST：本线程唯一 Uc 创建<br/>CPU attach 完成"] --> ATTACH["runtime_cache_attach(uc)<br/>cache 锁内登记记录 cache 字段"]
+    CREATE["HOST：本线程唯一 Uc 创建<br/>CPU attach 完成"] --> ATTACH["runtime_cache_attach()<br/>cache 锁内登记记录 cache 字段"]
     ATTACH --> LIVE["停止 / 返回保留登记及待消费状态<br/>下次 HOST 执行边界继续消费"]
     LIVE --> CLOSE["Uc 关闭 / 线程回收"]
     CLOSE --> DETACH["本线程当前 HOST/GUEST：runtime_cache_detach()<br/>锁内摘链、撤销 pending 引用并清除局部全清标记"]

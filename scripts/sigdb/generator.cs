@@ -164,8 +164,18 @@ public static class SigdbGenerator
                 return Scalar("API_VALUE_ANSI", pointerSize);
             if (Wide(pointee))
                 return Scalar("API_VALUE_UTF16", pointerSize);
-            if (pc.kind == T_RECORD && Str(clang_getTypeSpelling(pc)).EndsWith("__"))
-                return Scalar("API_VALUE_UNSIGNED", pointerSize); // DECLARE_HANDLE
+            if (pc.kind == T_RECORD) {
+                string record = Str(clang_getCursorSpelling(clang_getTypeDeclaration(pc)));
+                switch (record) {
+                case "_iobuf":
+                case "__crt_locale_pointers":
+                case "localeinfo_struct":
+                case "_Mbstatet":
+                    return OpaquePointer();
+                }
+                if (record.EndsWith("__", StringComparison.Ordinal))
+                    return Scalar("API_VALUE_UNSIGNED", pointerSize); // DECLARE_HANDLE
+            }
             int element;
             if (pc.kind == T_VOID || clang_Type_getSizeOf(pc) < 0)
                 element = Scalar("API_VALUE_UNKNOWN", 0);

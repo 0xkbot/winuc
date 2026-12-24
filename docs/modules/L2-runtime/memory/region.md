@@ -2,33 +2,38 @@
 
 本页维护[内存](memory.md)的受管范围登记、表内算法和[双表元数据接口](#双表元数据接口)。
 
-PE32 由 `memory/region.c` 和 `wow64/memory/region.c` 分别持有低表和高表。PE32+ 由 `memory/region.c` 持有本构建的表。`region_info_t` 与协作入口声明在 `memory.h`。HOST/GUEST 中的调用者通过这些入口查询或更新同一份登记，表根、读者计数、叶锁与回收链归表的所有者私有。handler 的局部状态归各自调用帧。完整归属见 [WoW64 分表与回收](#wow64-扩展的分表与回收)。
+PE32 由 `memory/region.c` 和 `wow64/memory/region.c` 分别持有低表和高表。PE32+ 由 `memory/region.c` 持有本构建的表。`region_info_t` 与协作入口声明在 `memory.h`。每张表的写者持有本表的叶锁和回收链。PE32 和 AMD64 对低表共用发布及借用接口。handler 的局部状态归各自调用帧。完整归属见 [WoW64 分表与回收](#wow64-扩展的分表与回收)。
 
 Windows reservation 是保留的真实地址范围；region 保存 Windows 页面属性无法表达的样本执行归属和被我方 NX 隐去的执行权限。页面提交与内容仍归 Windows；实际系统 API 的同原型干预及其结果消费见 [内存 handler](../handler/memory_hook.md)，缓存失效由 [cache.c](cache.md#代码一致性)消费实际变化，UC 读写和映射入口见 [uc_memory.c](uc_memory.md#uc-内存入口与页面视图)。
 
 ## 受管范围类型
 
-`memory.h` 定义按值交付的 `region_info_t`。`region.c` 与 [`wow64/memory/region.c`](#双表元数据接口) 分别定义本表私有的 `region_block_t`、`region_table_t` 和发布状态，再包含 `memory/region_table.h`。头文件中的静态操作只访问所在编译单元的表。
+`memory.h` 定义按值交付的 `region_info_t`。两个表所有者编译 `region_table.h` 的同一有序索引和表内算法，分别持有发布和回收状态。执行分类保留原 `PAGE_EXECUTE` 的语义，供查询还原。
 
 ```c
 /* memory.h */
+typedef enum region_execute {
+    REGION_EXECUTE_NONE,
+    REGION_EXECUTE_READABLE,
+    REGION_EXECUTE_ONLY,
+} region_execute_t;
 typedef struct region_info {
     gaddr_t base; /* region 写者发布的块首地址；查找/快照按值复制，副本不延长原表借用。 */
     uint64_t size;                 // region 发布的当前块范围，不随 HOST 指针宽度收窄
-    bool current_x, allocation_x;   // region 发布当前/登记 X；供取指和查询视图读取
+    region_execute_t current_x, allocation_x;
     bool host_x;                    // 样本改过的普通模块映像页：改权完成时登记，后续改权保留宿主 X。
 } region_info_t;
 
-/* region.c 文件私有：根及链指针使用本构建的原生布局；地址与计数数值按各自声明。 */
-typedef struct region_table {
+typedef struct region_index {
     uint64_t count; /* 有效块数。 */
-    struct region_table * retired_next;
     region_info_t blocks[]; /* 有序不可变块。 */
+} region_index_t;
+typedef struct region_table {
+    struct region_table * retired_next;
+    region_index_t index;
 } region_table_t;
-typedef region_info_t region_block_t;
-/* region.c 私有；顺序一致的读者登记必须先于加载根，保证仍可读old的读者先计数。
- * 新根发布后，待回收表只在读者归零时释放；VEH读者不等待写者。 */
-static _Atomic(region_table_t *) region_current_table;
+/* region_table.h：高表及 PE32+ 的所有者私有。先登记读者再加载根。 */
+static _Atomic(const region_index_t *) region_current_index;
 static _Atomic(uint64_t) region_readers;
 
 /* region_table.h：拓扑写调用直接传入实际动作 edit、范围及 x/host_x。edit 只选择同一范围算法的分支，
@@ -44,7 +49,7 @@ typedef enum region_edit {
 
 ## region 状态与发布
 
-表项存在即表示该范围属于 guest；页面是否已提交、是否可读写、是否带 guard，仍由 Windows 决定。`current_x` 表示当前 guest 执行权限，`allocation_x` 表示登记时的执行权限，两者分别用于 Protect 与 AllocationProtect 查询视图。样本的原生 decommit 保留这些归属和 X；访问时由 Windows 的实际未提交状态决定故障。release 或解除映射才移除表项；脚本 `mem_unmap` 虽用 MEM_DECOMMIT 撤销真实页面提交，仍按脚本接口契约移除目标 region，reservation 则保留到所属 Uc 关闭。实际系统状态由 memory 在锁外按本次系统 ABI 查询并作为统一页面视图消费。
+表项表示该范围属于 GUEST。页面提交、实际读写及 guard 由 Windows 决定。`current_x` 和 `allocation_x` 表示当前及登记时的执行分类，分别用于 Protect 与 AllocationProtect。`PAGE_EXECUTE` 记为 `REGION_EXECUTE_ONLY`，查询仍呈现仅执行保护，HOST 通过撤 X 后的真实 `PAGE_READONLY` 取指。原生 decommit 保留归属与执行分类，真实未提交状态决定访问结果。release 或解除映射移除表项，脚本 `mem_unmap` 对 decommit 成功的目标也移除登记，reservation 保留到所属 Uc 关闭。
 
 
 ```c
@@ -93,14 +98,14 @@ VEH lookup 无锁、不等待、不分配。表借用不跨 UC 执行、guest �
 ```c
 /* memory.h；当前线程 HOST、无项目锁、非 VEH；size 为输入上限。
  * 返回从 address 开始 managed/current_x 一致的长度，不取得资源。
- * 未登记缺口交付 managed=false、current_x=false。 */
+ * 未登记缺口交付 managed=false、current_x=REGION_EXECUTE_NONE。 */
 uint64_t region_access_segment(gaddr_t address, uint64_t size,
-    bool *managed, bool *current_x);
+    bool *managed, region_execute_t *current_x);
 /* region_table.h：在本表借用期内按上述规则取得连续长度。 */
 static uint64_t table_access_segment(gaddr_t address, uint64_t size,
-    bool * managed, bool * current_x);
+    bool * managed, region_execute_t * current_x);
 /* 返回本表首个末端大于 address 的块下标，可等于 count。 */
-static uint64_t region_lower_bound(const region_table_t *table, gaddr_t address);
+static uint64_t region_lower_bound(const region_index_t *index, gaddr_t address);
 ```
 
 ## 归属与登记
@@ -112,7 +117,7 @@ guest 指按下表装载、映射与改权明确登记的样本地址范围；�
 | 登记来源 | 时点 | 去 X |
 |---|---|---|
 | 样本映像 | [UC_CTL_WIN_INIT](../../L3-loader/image.md#装载) 在依赖前准备 NX，依赖与 TLS 登记成功后发布 region | 依赖初始化前撤 X，发布前不接管目标取指 |
-| 受监控 API 分配或映射的样本内存 | 分配 HOOK 成功后调用 [region_allocate](#写参数与登记接口)；映射 HOOK 成功后经 [memory_add_mapped](../handler/memory_hook.md#映射)（SEC_IMAGE 与普通视图） | 是，按 [CFG 有效调用目标](../handler/memory_hook.md#cfg-有效调用目标) |
+| 受监控 API 分配或映射的样本内存 | 系统成功后交 [变更完成](memory.md#变更完成的共源实现) | 是，按 [CFG 有效调用目标](../handler/memory_hook.md#cfg-有效调用目标) |
 | 不在 region 内的本进程页被样本改为带 X | Protect HOOK 原调用成功后（[改权完成处理](#拓扑写入与登记推进)） | 映像页（`MEM_IMAGE`）否，保留宿主 X；其余页是 |
 | 脚本分配的内存 | `uc_mem_map`，或 `mem_map_ptr` / `mmio_map` 鸭子方法成功后，按实际基址登记（[接管内存接口](uc_memory.md#接管内存接口)） | 是，按请求的执行权限及 [CFG 有效调用目标](../handler/memory_hook.md#cfg-有效调用目标) |
 | 不在 region 内的页被脚本经 `uc_mem_protect` 标为带 X | Protect 成功后（[改权完成处理](#拓扑写入与登记推进)） | 映像页（`MEM_IMAGE`）否，保留宿主 X；其余页是 |
@@ -131,15 +136,15 @@ guest 指按下表装载、映射与改权明确登记的样本地址范围；�
 void region_init(void);
 // 更新既有块的 current_x，保留登记 X；改权完成处理另用 region_track 登记带 X 的缺口。
 /* HOST/GUEST 当前线程、无调用方锁、非 VEH；仅消费实际成功的系统范围，内部叶锁发布，分配失败沿 common。 */
-void region_protect(gaddr_t p, uint64_t n, bool x);
+void region_protect(gaddr_t p, uint64_t n, region_execute_t x);
 // 新范围登记：[p, p+n) 成为 guest，current_x = allocation_x = x，host_x 为 false；覆盖既有交集。
 // 调用方：分配 / 映射 HOOK 成功后、uc_mem_map。
 /* 元数据分配失败沿 common。 */
-void region_add(gaddr_t p, uint64_t n, bool x);
+void region_add(gaddr_t p, uint64_t n, region_execute_t x);
 /* HOST/GUEST 本线程普通调用，无调用方项目锁、非 VEH；本次 Windows 分配已成功。
  * p/n/type/x 为真实结果与请求，按分配类型更新 X 与缺口；叶锁只保护元数据。
  * 元数据分配失败沿 common。 */
-void region_allocate(gaddr_t p, uint64_t n, DWORD type, bool x);
+void region_allocate(gaddr_t p, uint64_t n, DWORD type, region_execute_t x);
 // 真实 release/解除映射后撤销当前范围；缓存失效由完成点按变更失效发布另行发布。
 /* HOST/GUEST，无调用方锁、非VEH；Windows release/解除映射成功后撤销范围，不发布缓存失效，
  * 不再次释放Windows内存；关闭文件/section句柄本身不撤销仍存映射的region。
@@ -147,7 +152,7 @@ void region_allocate(gaddr_t p, uint64_t n, DWORD type, bool x);
 void region_remove(gaddr_t p, uint64_t n);
 /* 只登记带 X 的缺口；既有块保留。host_x 由 memory 消费 Windows 页面来源后给出。 */
 /* HOST/GUEST 无调用方锁、非 VEH；p/n/host_x 按值输入，内部叶锁发布新缺口，分配失败沿 common。 */
-void region_track(gaddr_t p, uint64_t n, bool host_x);
+void region_track(gaddr_t p, uint64_t n, region_execute_t x, bool host_x);
 ```
 
 `region_allocate` 和 [`wow64_region_allocate`](#双表元数据接口) 对实际生效范围使用相同的登记规则。含 `MEM_RESERVE` 时按新保留范围覆盖登记。仅提交（含 `MEM_COMMIT` 且不含 `MEM_RESERVE`）时，不带 X 只清除既有交集的 `current_x`。带 X 时，每张涉及的表用一次编辑同时完成两项变更，既有交集只将 `current_x` 设为 `true`，保留 `allocation_x` 和 `host_x`，缺口按 `(true, true, false)` 登记。每表只发布一次，读者不会看到仅更新交集、尚未填补缺口的中间版本。
@@ -165,19 +170,22 @@ void region_track(gaddr_t p, uint64_t n, bool host_x);
 /* capacity 为块容量；分配失败沿 common。 */
 static region_table_t * table_alloc(uint64_t capacity);
 /* 仅写未发布 fresh 表，按值追加并合并相邻等价块。 */
-static void table_append(region_table_t * table, region_block_t block);
+static void table_append(region_index_t * index, region_info_t block);
 /* 写者在锁外消费借用的 old 和本次 edit/x/host_x 构造 fresh；发布成功后 old 进入回收链。 */
-static void table_apply(region_table_t * fresh, const region_table_t * old, gaddr_t p, gaddr_t end,
-                        region_edit_t edit, bool x, bool host_x);
+static void table_apply(region_index_t * fresh, const region_index_t * old, gaddr_t p, gaddr_t end,
+                        region_edit_t edit, region_execute_t x, bool host_x);
 /* 计算指定块数和 edit 的算法容量上界。 */
 static uint64_t table_capacity(uint64_t count, region_edit_t edit);
 /* HOST/GUEST 拓扑写入口；借用 old，锁外取得存储并构造，叶锁内 CAS 发布和摘回收链。
  * 实际 CAS 冲突后结束借用、锁外释放 fresh 并重新构造，不丢失另一写者的更新。
  * 资源失败沿 common，发布或冲突后的存储回收均在锁外。 */
-static void region_update(gaddr_t p, uint64_t size, region_edit_t edit, bool x, bool host_x);
+static void region_update(gaddr_t p, uint64_t size, region_edit_t edit, region_execute_t x, bool host_x);
+static void table_allocate_range(gaddr_t p, uint64_t size, DWORD type, region_execute_t x);
+static void table_initial_publish(region_table_t *table);
+static bool table_publish(const region_index_t *old, region_table_t *fresh);
 ```
 
-公开 Uc 停止不挂起其它线程，真实线程调度和 Windows 对象同步仍由 Windows 与样本负责。映射完成的 NX 处理归 handler 的 [memory_add_mapped](../handler/memory_hook.md#映射)。
+真实线程调度与 Windows 对象同步由 Windows 和样本负责。映射完成的 NX 处理见 [内存变更完成](memory.md#变更完成的共源实现)。
 
 Protect 成功后，`memory_commit_protection` 先对实际范围调用一次 `region_protect` 更新既有块的 `current_x`，保留 `allocation_x` 和 `host_x`。请求含 X 时，从当前位置取得实际系统区段，再用 `region_lookup_span` 取得当前登记块或缺口的末端。取实际生效范围、系统区段和 region 区间的交集处理一次。返回值只表示本次是否真实撤 X，完整范围处理完后发布一次缓存失效。
 
@@ -227,7 +235,7 @@ region_info_t * region_snapshot(bool include_high, uint64_t * count);
 /* 登记读者并加载当前不可变表，返回本次借用；在同一调用帧与 release 配对。
  * 不跨 UC 执行、guest 回调或 HOST/GUEST 切换；VEH 查询不分配、不等待。
  * 普通 snapshot 在持有该表借用时于锁外分配数组并按值复制可见块。 */
-static inline region_table_t * region_table_borrow(void);
+static inline const region_index_t * region_table_borrow(void);
 /* 结束一次借用，仅递减计数；回收由后续写者完成。 */
 static inline void region_table_release(void);
 ```
@@ -244,44 +252,38 @@ region 的内部对象按承载 ABI 使用原生布局；地址数值保留实�
 
 PE32 产品使用 4 GiB 分表。低表由原 `region.c` 持有，高表由 AMD64 `wow64/memory/region.c` 持有。当前调用点在表边界分发范围，同位数的表直接调用，另一张表的非空范围经固定 ABI 交付。表内算法与各表的发布及回收独立。跨 ABI 传递完整地址和属性值，调用方取得枚举副本后即可结束表借用。PE32+ 使用本构建的原表。
 
-AMD64 的 VEH 和内存 handler 可在当前原生 GUEST 帧借用低表。读者先增加低表所有者的读者计数，再读取 32 位表根，按 `region_low_blocks_offset` 取得有序的 `region_info_t` 数值块。基本查询和改权在借用期内通过同一二分算法取得当前块或缺口的排他末端；低表的末端限制在 4 GiB。读者按值交付结果，返回前减少原读者计数。
+AMD64 的 VEH 和内存 handler 在当前原生 GUEST 帧借用低表所有者发布的同一数值索引。两种 ABI 共用 `region_low_borrow` 和 `region_low_release`，读者登记后按 32 位地址取得 `region_index_t`，以同一二分算法查询并按值交付。低表所有者保留原生退休链。低表区间的末端限制在 4 GiB。
 
 PE32 初始化先用 `region_init()` 建立低表，再在 AMD64 初始化调用内用 `wow64_native_region_init()` 建立高表。`wow64/memory/region.h` 声明实际 ABI 可用的入口，独立 AMD64 测试目标使用 `wow64_region_init()` 初始化其高表。进入写入接口时调用方不持有项目锁。高表版本由 `wow64/memory/region.c` 私有，条目使用 `region_info_t`，查询按值交付。
 
 ```c
-void wow64_region_add(gaddr_t p, uint64_t n, bool x);
-void wow64_region_allocate(gaddr_t p, uint64_t n, DWORD type, bool x);
-void wow64_region_protect(gaddr_t p, uint64_t n, bool x);
-void wow64_region_track(gaddr_t p, uint64_t n, bool host_x);
+void wow64_region_add(gaddr_t p, uint64_t n, region_execute_t x);
+void wow64_region_allocate(gaddr_t p, uint64_t n, DWORD type, region_execute_t x);
+void wow64_region_protect(gaddr_t p, uint64_t n, region_execute_t x);
+void wow64_region_track(gaddr_t p, uint64_t n, region_execute_t x, bool host_x);
 void wow64_region_remove(gaddr_t p, uint64_t n);
 bool wow64_region_lookup(gaddr_t p, region_info_t * out);
 bool wow64_region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t *out, gaddr_t *stop);
 /* AMD64 入口按起址选表；PE32 固定 ABI 调用交付高地址。 */
 bool wow64_native_region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t *out, gaddr_t *stop);
 uint64_t wow64_region_access_segment(gaddr_t address, uint64_t size,
-    bool * managed, bool * current_x);
+    bool * managed, region_execute_t * current_x);
 region_info_t * wow64_region_snapshot(bool include_high, uint64_t * count);
 ```
 
 ```c
-/* wow64/memory/region.c 私有 */
-typedef struct high_region_table {
-    uint64_t count;
-    struct high_region_table *retired_next;
-    region_info_t blocks[];
-} high_region_table_t;
-
-static _Atomic(high_region_table_t *) region_current_table = NULL;
-static _Atomic(uint64_t) region_readers = 0;
-static SRWLOCK region_lock = SRWLOCK_INIT;
-static high_region_table_t *retired = NULL;
-
-typedef region_info_t region_block_t;
-typedef high_region_table_t region_table_t;
+/* region_table.h：PE32 持有并发布，AMD64 仅在查询期借用。 */
+typedef struct region_low_publication {
+    _Atomic(uint32_t) address;
+    _Atomic(uint64_t) readers;
+} region_low_publication_t;
+extern region_low_publication_t region_low_publication;
+static inline const region_index_t *region_low_borrow(void);
+static inline void region_low_release(void);
 /* region_table.h。返回从 p 开始的 n 字节中低于 4 GiB 的长度。 */
 static inline uint64_t region_low_size(gaddr_t p, uint64_t n);
 /* 调用方在本次借用内提供块数组；命中时复制块。缺口止于下块或 limit。 */
-static bool region_blocks_lookup_span(const region_block_t *blocks, uint64_t count,
+static bool region_index_lookup_span(const region_index_t *index,
     gaddr_t address, gaddr_t limit, region_info_t *out, gaddr_t *stop);
 static bool table_lookup_span(gaddr_t address, gaddr_t limit, region_info_t *out, gaddr_t *stop);
 /* wow64/memory/region.c，AMD64。低表借用在本次调用内结束。 */

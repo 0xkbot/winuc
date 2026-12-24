@@ -5,9 +5,6 @@
 #include <wchar.h>
 #include <stdio.h>
 
-enum { WBEM_SYSTEM_PROPERTY_COUNT = 5 };
-static const wchar_t *const wbem_system_names[] = {L"__CLASS", L"__GENUS", L"__NAMESPACE", L"__RELPATH", L"__PROPERTY_COUNT"};
-typedef struct wbem_text_property { const wchar_t *name; VARIANT value; CIMTYPE type; } wbem_text_property_t;
 
 typedef struct text_buffer {
     wchar_t *data;
@@ -67,35 +64,94 @@ static void string_value(text_buffer_t *out, BSTR value)
     append(out, L"\"", wcslen(L"\""));
 }
 
-/* 按 CIMTYPE 将画像 VARIANT 序列化为 MOF 属性值，并保留约定的整数引号形态。 */
-static void property_value(text_buffer_t *out, const wbem_text_property_t *property, bool quoted_number)
+static bool decimal_uint64(BSTR text, uint64_t *number)
 {
-    wchar_t number[32];
-    switch (property->type) {
-    case CIM_STRING:
-        string_value(out, V_BSTR(&property->value));
-        return;
-    case CIM_UINT64:
-        if (quoted_number)
-            append(out, L"\"", wcslen(L"\""));
-        append(out, V_BSTR(&property->value), SysStringLen(V_BSTR(&property->value)));
-        if (quoted_number)
-            append(out, L"\"", wcslen(L"\""));
-        return;
-    case CIM_UINT32:
-    case CIM_UINT16:
-        swprintf(number, 32, L"%lu", (ULONG)V_I4(&property->value));
-        append(out, number, wcslen(number));
-        return;
-    case CIM_SINT32:
-        swprintf(number, 32, L"%ld", V_I4(&property->value));
-        append(out, number, wcslen(number));
-        return;
-    case CIM_BOOLEAN:
-        append(out, V_BOOL(&property->value) ? L"TRUE" : L"FALSE", wcslen(V_BOOL(&property->value) ? L"TRUE" : L"FALSE"));
-        return;
+    UINT length = SysStringLen(text);
+    if (length == 0)
+        return false;
+    uint64_t value = 0;
+    for (UINT i = 0; i < length; i++) {
+        if (text[i] < L'0' || text[i] > L'9')
+            return false;
+        unsigned digit = (unsigned)(text[i] - L'0');
+        if (value > (UINT64_MAX - digit) / 10)
+            return false;
+        value = value * 10 + digit;
     }
-    common_failure_fatal("operation=wbem_text_create status=0x%08x", (unsigned)WBEM_E_NOT_SUPPORTED);
+    *number = value;
+    return true;
+}
+
+/* Decode the union by its actual tag, keeping WMI's VT_I4 representation of uint32. */
+static bool integer_value(const VARIANT *value, CIMTYPE type, bool *negative, uint64_t *magnitude)
+{
+    int64_t signed_value = 0;
+    *negative = false;
+    switch (V_VT(value)) {
+    case VT_I1: signed_value = V_I1(value); break;
+    case VT_I2: signed_value = V_I2(value); break;
+    case VT_I4:
+        if (type == CIM_UINT32) {
+            *magnitude = (ULONG)V_I4(value);
+            return true;
+        }
+        signed_value = V_I4(value);
+        break;
+    case VT_I8: signed_value = V_I8(value); break;
+    case VT_INT: signed_value = V_INT(value); break;
+    case VT_UI1: *magnitude = V_UI1(value); return true;
+    case VT_UI2: *magnitude = V_UI2(value); return true;
+    case VT_UI4: *magnitude = V_UI4(value); return true;
+    case VT_UI8: *magnitude = V_UI8(value); return true;
+    case VT_UINT: *magnitude = V_UINT(value); return true;
+    case VT_BSTR: return type == CIM_UINT64 && decimal_uint64(V_BSTR(value), magnitude);
+    default: return false;
+    }
+    *negative = signed_value < 0;
+    *magnitude = *negative ? 0 - (uint64_t)signed_value : (uint64_t)signed_value;
+    return true;
+}
+
+static bool property_value(text_buffer_t *out, const VARIANT *value, CIMTYPE type)
+{
+    VARTYPE actual = V_VT(value);
+    if (actual == VT_EMPTY || actual == VT_NULL) {
+        append(out, L"NULL", 4);
+        return true;
+    }
+    if (type == CIM_STRING && actual == VT_BSTR) {
+        string_value(out, V_BSTR(value));
+        return true;
+    }
+    if (type == CIM_BOOLEAN && actual == VT_BOOL) {
+        if (V_BOOL(value) != VARIANT_FALSE)
+            append(out, L"TRUE", 4);
+        else
+            append(out, L"FALSE", 5);
+        return true;
+    }
+    if (type == CIM_STRING || type == CIM_BOOLEAN)
+        return false;
+
+    bool negative = false;
+    uint64_t number = 0;
+    if (!integer_value(value, type, &negative, &number))
+        return false;
+    if (type == CIM_SINT32) {
+        if (number > (uint64_t)INT32_MAX + negative)
+            return false;
+    } else if (negative || (type == CIM_UINT32 && number > UINT32_MAX) ||
+               (type == CIM_UINT16 && number > UINT16_MAX)) {
+        return false;
+    }
+
+    wchar_t text[32] = {0};
+    if (type == CIM_UINT64)
+        swprintf(text, 32, L"\"%llu\"", (unsigned long long)number);
+    else
+        swprintf(text, 32, negative ? L"-%llu" : L"%llu", (unsigned long long)number);
+    append(out, text, wcslen(text));
+    return true;
 }
 
 /* 类声明直接使用同一属性定义的 CIMTYPE。 */
@@ -109,36 +165,7 @@ static LPCWSTR type_name(CIMTYPE type)
     case CIM_SINT32: return L"sint32";
     case CIM_BOOLEAN: return L"boolean";
     }
-    common_failure_fatal("operation=wbem_text_create status=0x%08x", (unsigned)WBEM_E_NOT_SUPPORTED);
-}
-
-/* 同一已交付对象的选中属性直接生成 MOF，不保留宿主原文或替换扫描。 */
-static BSTR wbem_text_create(LPCWSTR klass, wbem_object_kind_t kind,
-    const wbem_text_property_t *properties, uint64_t count)
-{
-
-    text_buffer_t out = {0};
-    append(&out, kind == WBEM_OBJECT_CLASS ? L"class " : L"instance of ", wcslen(kind == WBEM_OBJECT_CLASS ? L"class " : L"instance of "));
-    append(&out, klass, wcslen(klass));
-    append(&out, L"\r\n{\r\n", wcslen(L"\r\n{\r\n"));
-    for (size_t i = 0; i < count; i++) {
-        append(&out, L"\t", wcslen(L"\t"));
-        if (kind == WBEM_OBJECT_CLASS) {
-            append(&out, type_name(properties[i].type), wcslen(type_name(properties[i].type)));
-            append(&out, L" ", wcslen(L" "));
-        }
-        append(&out, properties[i].name, wcslen(properties[i].name));
-        append(&out, L" = ", wcslen(L" = "));
-        property_value(&out, &properties[i], true);
-        append(&out, L";\r\n", wcslen(L";\r\n"));
-    }
-    append(&out, L"};\r\n", wcslen(L"};\r\n"));
-    BSTR result = SysAllocStringLen(out.data, (UINT)out.length);
-    if (!result)
-        common_failure_fatal("operation=SysAllocStringLen status=0x%08x", (unsigned)((uint32_t)E_OUTOFMEMORY));
-    common_free(out.data);
-
-    return result;
+    common_failure_fatal("operation=IWbemClassObject::GetObjectText status=0x%08x", (unsigned)WBEM_E_NOT_SUPPORTED);
 }
 
 /* Published values are immutable. Slot owners and active snapshots each hold a reference. */
@@ -270,11 +297,9 @@ IWbemClassObject *wbem_view_create(wbem_query_t *query, ULONG instance_index, wb
 static int fixed_find(wbem_view_t *view, LPCWSTR name)
 {
 
-    for (int i = 0; i < WBEM_SYSTEM_PROPERTY_COUNT; i++)
-        if (CompareStringOrdinal(wbem_system_names[i], -1, name, -1, TRUE) == CSTR_EQUAL) {
-
-            return i;
-        }
+    int system = wbem_system_property_find(name);
+    if (system >= 0)
+        return system;
     const wbem_class_t *klass = view->query->klass;
     const wbem_property_t *property = wbem_property_find(klass, name);
     int index = property == NULL ? -1 : WBEM_SYSTEM_PROPERTY_COUNT + (int)(property - klass->properties);
@@ -286,7 +311,7 @@ static int fixed_find(wbem_view_t *view, LPCWSTR name)
 static LPCWSTR fixed_name(wbem_view_t *view, int index)
 {
     return index < WBEM_SYSTEM_PROPERTY_COUNT
-               ? wbem_system_names[index]
+               ? wbem_system_fields[index].name
                : view->query->klass->properties[index - WBEM_SYSTEM_PROPERTY_COUNT].name;
 }
 
@@ -312,32 +337,18 @@ static void fixed_property(wbem_view_t *view, int index, BSTR *name, VARIANT *va
     }
     CIMTYPE field_type = 0;
     if (index < WBEM_SYSTEM_PROPERTY_COUNT) {
-        VARIANT system = {0};
-        wbem_query_value(view->query, view->instance_index, field, &system, &field_type);
-        if (view->kind == WBEM_OBJECT_CLASS && index == 1)
-            V_I4(&system) = 1;
-        if (view->kind == WBEM_OBJECT_CLASS && index == 3) {
-            SysFreeString(V_BSTR(&system));
-            V_BSTR(&system) = SysAllocString(view->query->klass->name);
-            if (V_BSTR(&system) == NULL)
-                common_failure_fatal("operation=SysAllocString status=0x%08x", (unsigned)((uint32_t)E_OUTOFMEMORY));
-        }
-        if (index == WBEM_SYSTEM_PROPERTY_COUNT - 1) {
-            const wbem_class_t *klass = view->query->klass;
-            V_I4(&system) = 0;
+        const wbem_class_t *klass = view->query->klass;
+        ULONG count = 0;
+        if (index == WBEM_SYSTEM_PROPERTY_COUNT_FIELD && value != NULL)
             for (size_t i = 0; i < klass->property_count; i++)
-                V_I4(&system) += wbem_query_selected(view->query, klass->properties[i].name);
-        }
-        if (value != NULL)
-            *value = system;
-        else
-            VariantClear(&system);
+                count += wbem_query_selected(view->query, klass->properties[i].name);
+        wbem_system_property_value(klass, view->instance_index, view->kind, count,
+            (wbem_system_property_t)index, value, &field_type);
     } else {
         field_type = view->query->klass->properties[index - WBEM_SYSTEM_PROPERTY_COUNT].type;
         if (value != NULL) {
-            VARIANT copy = {0};
-            view_value_snapshot(view, (uint64_t)(index - WBEM_SYSTEM_PROPERTY_COUNT), &copy);
-            *value = copy;
+            VariantInit(value);
+            view_value_snapshot(view, (uint64_t)(index - WBEM_SYSTEM_PROPERTY_COUNT), value);
         }
     }
     if (type != NULL)
@@ -455,28 +466,62 @@ static HRESULT STDMETHODCALLTYPE view_clone(IWbemClassObject *self, IWbemClassOb
 
     return WBEM_S_NO_ERROR;
 }
+static bool append_property(text_buffer_t *out, wbem_view_t *view, int index, LPCWSTR name)
+{
+    VARIANT value = {0};
+    CIMTYPE type = 0;
+    bool written = false;
+    __try {
+        fixed_property(view, index, NULL, &value, &type, NULL);
+        append(out, L"\t", 1);
+        if (view->kind == WBEM_OBJECT_CLASS) {
+            LPCWSTR declaration = type_name(type);
+            append(out, declaration, wcslen(declaration));
+            append(out, L" ", 1);
+        }
+        append(out, name, wcslen(name));
+        append(out, L" = ", 3);
+        written = property_value(out, &value, type);
+        if (written)
+            append(out, L";\r\n", 3);
+    } __finally {
+        VariantClear(&value);
+    }
+    return written;
+}
+
 static HRESULT STDMETHODCALLTYPE view_get_object_text(IWbemClassObject *self, long flags, BSTR *text)
 {
-    wbem_view_t *view = ((wbem_view_t *)self);
-
+    wbem_view_t *view = (wbem_view_t *)self;
     const wbem_class_t *klass = view->query->klass;
-    wbem_text_property_t *properties = common_alloc(klass->property_count * sizeof(*properties));
-    uint64_t count = 0;
-    for (size_t i = 0; i < klass->property_count; i++) {
-        LPCWSTR name = klass->properties[i].name;
-        if (!wbem_query_selected(view->query, name))
-            continue;
-        properties[count].name = name;
-        fixed_property(view, WBEM_SYSTEM_PROPERTY_COUNT + (int)i, NULL, &properties[count].value,
-                       &properties[count].type, NULL);
-        count++;
+    *text = NULL;
+    HRESULT status = WBEM_S_NO_ERROR;
+    text_buffer_t out = {0};
+    __try {
+        if (view->kind == WBEM_OBJECT_CLASS)
+            append(&out, L"class ", 6);
+        else
+            append(&out, L"instance of ", 12);
+        append(&out, klass->name, wcslen(klass->name));
+        append(&out, L"\r\n{\r\n", 5);
+        for (size_t i = 0; i < klass->property_count; i++) {
+            LPCWSTR name = klass->properties[i].name;
+            if (wbem_query_selected(view->query, name) &&
+                !append_property(&out, view, WBEM_SYSTEM_PROPERTY_COUNT + (int)i, name)) {
+                status = WBEM_E_TYPE_MISMATCH;
+                break;
+            }
+        }
+        if (SUCCEEDED(status)) {
+            append(&out, L"};\r\n", 4);
+            *text = SysAllocStringLen(out.data, (UINT)out.length);
+            if (*text == NULL)
+                common_failure_fatal("operation=SysAllocStringLen status=0x%08x", (unsigned)E_OUTOFMEMORY);
+        }
+    } __finally {
+        common_free(out.data);
     }
-    *text = wbem_text_create(klass->name, view->kind, properties, count);
-    for (size_t i = 0; i < count; i++)
-        VariantClear(&properties[i].value);
-    common_free(properties);
-
-    return WBEM_S_NO_ERROR;
+    return status;
 }
 
 static HRESULT STDMETHODCALLTYPE view_get_qualifier_set(IWbemClassObject *self, IWbemQualifierSet **set)

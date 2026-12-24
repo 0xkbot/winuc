@@ -41,12 +41,18 @@ void memory_mapping_publish(memory_mapping_t * mapping);
 /* 同 publish 调用约束；消费 mapping 整链，保护恢复失败沿 common。 */
 void memory_mapping_discard(memory_mapping_t * mapping);
 
+/* Windows 已成功建立本进程视图；按系统区段撤 X、登记并发布一次实际视图范围失效。 */
+void memory_commit_mapping(gaddr_t base, uint64_t size);
+/* Windows 已成功保留或提交给定范围；完成撤 X、region 和缓存发布，返回是否撤 X。 */
+bool memory_commit_allocation(gaddr_t base, uint64_t size, DWORD type, DWORD protection);
+
 /* 本线程、非 VEH、无后端锁；实际 Windows 分配失败返回 UC_ERR_MAP。 */
 uc_err memory_script_map(uc_engine * owner, gaddr_t address,
                          uint64_t size, uint32_t perms);
 /* 首选地址分配，供 loader 原始二进制和 Python 鸭子分配方法使用；本线程、非 VEH、无后端锁。
  * *base 为 0 时由 Windows 选址；非零先请求首选范围，不能取得时再请求 Windows 选址。
  * 成功后输出实际基址；size 为请求字节数，不枚举备用地址。
+ * PE32 的完整首选范围由当前可寻址的 HOST 入口请求；Windows 默认选址使用承载 ABI。
  * 按 perms 提交并完成 NX/region 登记。
  * 最终 Windows 分配失败返回 UC_ERR_MAP；撤 X 等内部失败沿既有致命边界。 */
 uc_err memory_script_allocate(uc_engine * owner, gaddr_t * base,
@@ -62,6 +68,9 @@ void memory_release(gaddr_t base, uint64_t size);
 /* Windows 改权成功后共用：按完整范围提交 NX／region，并在实际范围发布缓存失效；返回是否撤 X。 */
 /* HOST/GUEST 无项目锁、非 VEH；范围/保护按值输入，不取得 Windows 对象；内部 NX 实际失败沿 common，成功发布失效并返回是否撤 X。 */
 bool memory_commit_protection(gaddr_t base, uint64_t size, DWORD protection);
+/* Windows 已成功改权；在发布前取得旧分类，完成后改写样本的旧保护视图并记录实际干预。 */
+void memory_commit_protection_result(const char *name, gaddr_t base, uint64_t size,
+    DWORD protection, DWORD *previous);
 ```
 
 ```c
@@ -106,10 +115,27 @@ static bool script_reservation_segment(uc_engine * owner, gaddr_t address,
 static uint64_t mapped_segment(gaddr_t page, gaddr_t end, DWORD * protection);
 ```
 
-### 局部常量的匿名枚举
+### 变更完成的共源实现
+
+`memory_commit.h` 在 `memory.c` 和 PE32 的 AMD64 内存 handler 中按实际 ABI 编译。它消费 Windows 已成功建立的范围，按实际保护确定执行分类、完成撤 X 与 region 登记，并在完整操作完成后发布一次缓存事件。两边使用本次 ABI 的系统基本查询及改权入口，region 与缓存继续归原所有者。
+
+已成功的视图在调用帧内按实际系统区段登记，映像视图采用 `SizeOfImage`。loader 构造跨装载步骤，需要在发布前保留可恢复的保护链，因此继续使用 `memory_mapping_prepare`、`memory_mapping_publish` 和 `memory_mapping_discard`。两条路径共用撤 X 的保护转换。`PAGE_EXECUTE` 使用 `PAGE_READONLY` 供 HOST 取字节，原执行分类保存在 region，查询仍呈现 `PAGE_EXECUTE`。真实 guard、未提交和不可访问状态继续按实际页面语义处理。
 
 ```c
-enum { BASE_MASK = 0xFF };
+/* memory.h：请求保护、撤 X 和可见值转换。 */
+static inline region_execute_t memory_region_execute(DWORD protection);
+static inline DWORD memory_nx_protection(DWORD protection);
+static inline DWORD memory_guest_protection(DWORD protection, region_execute_t executable);
+
+/* memory.c 和 wow64/handler/memory_hook.c：当前 ABI 实际改权，失败经本处诊断终止。 */
+static void memory_remove_x(gaddr_t base, uint64_t size, DWORD protection);
+
+/* AMD64 原生 handler 编译同一份完成实现的文件私有入口。 */
+static bool memory_commit_native_allocation(gaddr_t base, uint64_t size, DWORD type, DWORD protection);
+static bool memory_commit_native_protection(gaddr_t base, uint64_t size, DWORD protection);
+static void memory_commit_native_protection_result(const char *name, gaddr_t base, uint64_t size,
+    DWORD protection, DWORD *previous);
+static void memory_commit_native_mapping(gaddr_t base, uint64_t size);
 ```
 
 ## 脚本分配与映像构造
@@ -156,7 +182,7 @@ flowchart LR
 | 实际变更 | 完成点 | 发布范围 |
 |---|---|---|
 | Protect / 脚本 `uc_mem_protect` | `memory_commit_protection` | 系统实际完成范围 |
-| 分配 / 提交、映射 / 脚本 map | 分配与映射 HOOK 完成点（`region_allocate`、`memory_add_mapped` 之后）与 `runtime_mem_map` | 系统实际完成范围 |
+| 分配 / 提交、映射 / 脚本 map | `memory_commit_allocation`、`memory_commit_mapping` 与 loader 发布映像的完成点 | 系统实际完成范围 |
 | release / 解除映射 / 脚本 unmap | `memory_release`、解除映射 HOOK 完成点与 `runtime_mem_unmap` | 系统实际完成范围 |
 | decommit | 释放 HOOK 完成点与 `runtime_mem_unmap` | 系统实际完成范围；Win32 零长度请求成功后查询并发布完整分配范围，见[释放范围](../handler/memory_hook.md#释放)；不改变 region 表 |
 | 显式写入与指令缓存刷新 | 写入与刷新完成点 | 写入或尝试范围，见[代码一致性](cache.md#代码一致性) |

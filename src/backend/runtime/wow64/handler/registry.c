@@ -1,11 +1,8 @@
 #include "backend/runtime/wow64/native.h"
 #include "backend/runtime/api/api.h"
-#include "backend/runtime/wow64/handler/policy.h"
+#include "backend/runtime/handler/registry_policy.h"
 #include "sigdb_exports.h"
 #include <string.h>
-
-NTSYSAPI NTSTATUS NTAPI NtQueryKey(HANDLE, ULONG, PVOID, ULONG, PULONG);
-NTSYSAPI NTSTATUS NTAPI NtQueryValueKey(HANDLE, PUNICODE_STRING, ULONG, PVOID, ULONG, PULONG);
 
 enum policy_export {
     POLICY_QUERY_VALUE,
@@ -20,7 +17,7 @@ typedef struct policy_key_name {
     wchar_t name[];
 } policy_key_name_t;
 
-static const hardware_registry_directory_t *policy_key_directory(HANDLE key)
+static const hardware_registry_directory_t *registry_nt_directory(HANDLE key)
 {
     if (key == HKEY_LOCAL_MACHINE)
         return wow64_x86_registry_find(L"\\REGISTRY\\MACHINE");
@@ -46,53 +43,8 @@ static const hardware_registry_directory_t *policy_key_directory(HANDLE key)
 static NTSTATUS NTAPI policy_query_value(HANDLE key, PUNICODE_STRING name, ULONG info_class,
     PVOID output, ULONG length, PULONG returned)
 {
-    const hardware_registry_directory_t *directory = info_class >= 1 && info_class <= 4
-        ? policy_key_directory(key) : NULL;
-    if (!directory)
-        return POLICY_ORIGINAL(POLICY_QUERY_VALUE, NtQueryValueKey)(key, name, info_class, output, length, returned);
-
-    USHORT name_bytes = name->Length;
-    wchar_t *text = wow64_x86_alloc((uint64_t)name_bytes + sizeof(wchar_t));
-    memcpy(text, name->Buffer, name_bytes);
-    text[name_bytes / sizeof(wchar_t)] = 0;
-    hardware_value_t value = {0};
-    bool matched = wow64_x86_registry_value(directory, text, &value);
-    wow64_x86_free(text);
-    if (!matched) return (NTSTATUS)0xc0000034u;
-
-    ULONG header[5] = {0};
-    ULONG base = 0, data_offset = 0;
-    bool full = info_class == 1 || info_class == 3;
-    if (full) {
-        ULONG padding = info_class == 3 ? 7 : 3;
-        base = sizeof(header);
-        data_offset = (base + name_bytes + padding) & ~padding;
-        header[1] = value.type;
-        header[2] = data_offset;
-        header[3] = value.length;
-        header[4] = name_bytes;
-    } else if (info_class == 2) {
-        base = data_offset = 12;
-        header[1] = value.type;
-        header[2] = value.length;
-    } else {
-        base = data_offset = 8;
-        header[0] = value.type;
-        header[1] = value.length;
-    }
-
-    ULONG required = data_offset + value.length;
-    if (returned) *returned = required;
-    if (length < base) return (NTSTATUS)0xc0000023u;
-    ULONG copied = length < required ? length : required;
-    memset(output, 0, copied);
-    memcpy(output, header, base);
-    if (full && copied > base)
-        memcpy((BYTE *)output + base, name->Buffer, copied - base < name_bytes ? copied - base : name_bytes);
-    if (copied > data_offset)
-        memcpy((BYTE *)output + data_offset, value.bytes, copied - data_offset);
-    wow64_native_trace("NtQueryValueKey 画像生成：class=%lu，bytes=%lu", info_class, copied);
-    return length < required ? (NTSTATUS)0x80000005u : 0;
+    return registry_nt_query_value(POLICY_ORIGINAL(POLICY_QUERY_VALUE, NtQueryValueKey),
+        key, name, info_class, output, length, returned);
 }
 
 HANDLER_INSTRUCTION_ENTRY(policy_query_value_instruction, policy_query_value,

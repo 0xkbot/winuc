@@ -4,6 +4,71 @@
 #include <wchar.h>
 #include <wctype.h>
 
+enum {
+    WBEM_OBJECT_QUERY_INTERFACE,
+    WBEM_OBJECT_ADD_REF,
+    WBEM_OBJECT_RELEASE,
+    WBEM_OBJECT_GET_QUALIFIER_SET,
+    WBEM_OBJECT_GET,
+    WBEM_OBJECT_PUT,
+    WBEM_OBJECT_DELETE,
+    WBEM_OBJECT_GET_NAMES,
+    WBEM_OBJECT_BEGIN_ENUMERATION,
+    WBEM_OBJECT_NEXT,
+    WBEM_OBJECT_END_ENUMERATION,
+    WBEM_OBJECT_GET_PROPERTY_QUALIFIER_SET,
+    WBEM_OBJECT_CLONE,
+    WBEM_OBJECT_GET_OBJECT_TEXT,
+    WBEM_OBJECT_SPAWN_DERIVED_CLASS,
+    WBEM_OBJECT_SPAWN_INSTANCE,
+    WBEM_OBJECT_COMPARE_TO,
+    WBEM_OBJECT_GET_PROPERTY_ORIGIN,
+    WBEM_OBJECT_INHERITS_FROM,
+    WBEM_OBJECT_GET_METHOD,
+    WBEM_OBJECT_PUT_METHOD,
+    WBEM_OBJECT_DELETE_METHOD,
+    WBEM_OBJECT_BEGIN_METHOD_ENUMERATION,
+    WBEM_OBJECT_NEXT_METHOD,
+    WBEM_OBJECT_END_METHOD_ENUMERATION,
+    WBEM_OBJECT_GET_METHOD_QUALIFIER_SET,
+    WBEM_OBJECT_GET_METHOD_ORIGIN,
+    WBEM_OBJECT_METHOD_COUNT,
+};
+enum {
+    WBEM_ENUM_METHOD_QUERY_INTERFACE,
+    WBEM_ENUM_METHOD_ADD_REF,
+    WBEM_ENUM_METHOD_RELEASE,
+    WBEM_ENUM_METHOD_RESET,
+    WBEM_ENUM_METHOD_NEXT,
+    WBEM_ENUM_METHOD_NEXT_ASYNC,
+    WBEM_ENUM_METHOD_CLONE,
+    WBEM_ENUM_METHOD_SKIP,
+    WBEM_ENUM_METHOD_COUNT,
+};
+enum {
+    WBEM_CALL_RESULT_METHOD_QUERY_INTERFACE,
+    WBEM_CALL_RESULT_METHOD_ADD_REF,
+    WBEM_CALL_RESULT_METHOD_RELEASE,
+    WBEM_CALL_RESULT_METHOD_GET_RESULT_OBJECT,
+    WBEM_CALL_RESULT_METHOD_GET_RESULT_STRING,
+    WBEM_CALL_RESULT_METHOD_GET_RESULT_SERVICES,
+    WBEM_CALL_RESULT_METHOD_GET_CALL_STATUS,
+    WBEM_CALL_RESULT_METHOD_COUNT,
+};
+enum {
+    WBEM_GET_OBJECT,
+    WBEM_GET_OBJECT_ASYNC,
+    WBEM_EXEC_QUERY,
+    WBEM_CREATE_INSTANCE_ENUM,
+    WBEM_EXEC_QUERY_ASYNC,
+    WBEM_CREATE_INSTANCE_ENUM_ASYNC,
+    WBEM_CANCEL_ASYNC_CALL,
+    WBEM_NATIVE_METHOD_COUNT,
+    WBEM_ENUM_METHOD_FIRST = WBEM_NATIVE_METHOD_COUNT + WBEM_OBJECT_METHOD_COUNT,
+    WBEM_CALL_RESULT_METHOD_FIRST = WBEM_ENUM_METHOD_FIRST + WBEM_ENUM_METHOD_COUNT,
+    WBEM_METHOD_COUNT = WBEM_CALL_RESULT_METHOD_FIRST + WBEM_CALL_RESULT_METHOD_COUNT,
+};
+
 /* Method locations belong to api; initialization retains no COM object. */
 static api_export_t wbem_methods[WBEM_METHOD_COUNT];
 
@@ -164,29 +229,7 @@ static HRESULT STDMETHODCALLTYPE wbem_hook_get_object_async(IWbemServices *self,
 
     if (!handled)
         return ((__typeof__(self->lpVtbl->GetObjectAsync))wbem_methods[WBEM_GET_OBJECT_ASYNC].target)(self, path, flags, context, sink);
-    bool sink_owned = false;
-    HRESULT result = WBEM_S_NO_ERROR;
-    __try {
-        sink->lpVtbl->AddRef(sink);
-        sink_owned = true;
-
-        if (object != NULL) {
-            __try {
-                terminal = sink->lpVtbl->Indicate(sink, 1, &object);
-            } __finally {
-                IWbemClassObject *released = object;
-                object = NULL;
-                released->lpVtbl->Release(released);
-            }
-        }
-        result = sink->lpVtbl->SetStatus(sink, WBEM_STATUS_COMPLETE, terminal, NULL, NULL);
-    } __finally {
-        if (object != NULL)
-            object->lpVtbl->Release(object);
-        if (sink_owned)
-            sink->lpVtbl->Release(sink);
-    }
-    return FAILED(result) ? result : WBEM_S_NO_ERROR;
+    return wbem_object_deliver(sink, object, terminal);
 }
 
 static bool wql_language(BSTR language)
