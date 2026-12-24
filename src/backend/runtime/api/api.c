@@ -1,9 +1,6 @@
 #include "api.h"
 #include "../handler/wbem/wbem.h"
 #include "../handler/dxgi.h"
-#if !defined(_WIN64)
-#include "../wow64/wow64_api.h"
-#endif
 #include <psapi.h>
 #include <wchar.h>
 
@@ -193,7 +190,7 @@ static void method_location(api_method_location_t * location, gaddr_t target)
         (const wchar_t *)(uintptr_t)target, &module))
         common_failure_fatal("runtime_failure operation=GetModuleHandleExW(method) error=%u", (unsigned)GetLastError());
     DWORD capacity = 256;
-    for (;;) {
+    while (true) {
         wchar_t * name = common_alloc((uint64_t)capacity * sizeof(wchar_t));
         DWORD length = K32GetModuleBaseNameW(GetCurrentProcess(), module, name, capacity);
         if (!length) {
@@ -318,7 +315,8 @@ static void syscall_register_exports(const api_export_t * exports, uint64_t coun
             for (uint64_t j = 0; j < count; ++j) {
                 const api_export_t * function = &exports[j];
                 if (!function->name || strcmp(function->name, definition->name) || !function->target) continue;
-                uint32_t number = syscall_number(function->target);
+                uint32_t number = 0;
+                if (!syscall_number(function->target, &number)) break;
                 selected[used++] = (api_export_t){definition->name, 0, 0, number, definition->hook, definition->signature};
                 if ((uint64_t)number + 1 > range) range = (uint64_t)number + 1;
                 break;
@@ -482,8 +480,14 @@ static void module_initial(gaddr_t base, const UNICODE_STRING * name)
 
 void api_init(void)
 {
+    __typeof__(&LdrRegisterDllNotification) register_notification =
+        (__typeof__(&LdrRegisterDllNotification))(uintptr_t)GetProcAddress(
+            GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification");
+    if (!register_notification)
+        common_failure_fatal("runtime_failure operation=GetProcAddress(LdrRegisterDllNotification) error=%u",
+            (unsigned)GetLastError());
     PVOID cookie = NULL;
-    NTSTATUS status = LdrRegisterDllNotification(0, api_dll_notification, NULL, &cookie);
+    NTSTATUS status = register_notification(0, api_dll_notification, NULL, &cookie);
     if (status < 0) common_failure_fatal("runtime_failure operation=LdrRegisterDllNotification status=0x%08x", (unsigned)status);
     const PEB_LDR_DATA * loader = NtCurrentTeb()->ProcessEnvironmentBlock->Ldr;
     const LIST_ENTRY * head = &loader->InMemoryOrderModuleList;
@@ -502,9 +506,6 @@ void api_init(void)
     api_method_locations = common_alloc((WBEM_METHOD_COUNT + DXGI_METHOD_COUNT) * sizeof(*api_method_locations));
     wbem_init();
     dxgi_init();
-#if !defined(_WIN64)
-    wow64_api_initialize();
-#endif
 }
 
 const api_export_t * api_match(gaddr_t target)

@@ -11,8 +11,21 @@ from unicorn import x86_const as x86
 
 
 def native_ntdll_address(name):
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    process = kernel32.OpenProcess(0x0410, False, kernel32.GetCurrentProcessId())
+    if not process:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return _native_ntdll_address(process, name)
+    finally:
+        kernel32.CloseHandle(process)
+
+
+def _native_ntdll_address(process, name):
     ntdll = ctypes.windll.ntdll
-    current_process = ctypes.c_void_p(-1)
     query = ntdll.NtWow64QueryInformationProcess64
     query.argtypes = (ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p)
     read = ntdll.NtWow64ReadVirtualMemory64
@@ -20,7 +33,7 @@ def native_ntdll_address(name):
 
     def read_native(address, size):
         data = ctypes.create_string_buffer(size)
-        status = read(current_process, address, data, size, None)
+        status = read(process, address, data, size, None)
         if status != 0:
             raise OSError(f"NtWow64ReadVirtualMemory64 returned {status & 0xffffffff:#x}")
         return data.raw
@@ -29,7 +42,7 @@ def native_ntdll_address(name):
         return int.from_bytes(read_native(address, size), "little")
 
     basic_info = ctypes.create_string_buffer(48)
-    status = query(current_process, 0, basic_info, len(basic_info), None)
+    status = query(process, 0, basic_info, len(basic_info), None)
     if status != 0:
         raise OSError(f"NtWow64QueryInformationProcess64 returned {status & 0xffffffff:#x}")
 
@@ -86,6 +99,12 @@ class TestWow64NTObservation(unittest.TestCase):
             self.assertEqual(int.from_bytes(uc.mem_read(returned_size, 4), "little"), 24)
 
     def test_actual_nt_return_with_high_address_arguments(self):
+        self.exercise_nt_process_call(direct=False)
+
+    def test_monitored_native_syscall_uses_instruction_abi(self):
+        self.exercise_nt_process_call(direct=True)
+
+    def exercise_nt_process_call(self, direct):
         target = native_ntdll_address("NtQueryInformationProcess")
         low, high = 0x30000000, 0x241000000
         entry64, finished, gdt = low + 0x20, low + 0x100, low + 0x200
@@ -94,6 +113,10 @@ class TestWow64NTObservation(unittest.TestCase):
         def immediate(opcode, address):
             return bytes.fromhex(opcode) + struct.pack("<Q", address)
 
+        kernel32 = ctypes.windll.kernel32
+        process_id = kernel32.GetCurrentProcessId()
+        trace = Path("trace") / f"{process_id}-{kernel32.GetCurrentThreadId()}.log"
+        start = len(trace.read_text(encoding="utf-8").splitlines()) if trace.exists() else 0
         with closing(Uc(UC_ARCH_X86, UC_MODE_32)) as uc:
             uc.mem_map(low, 0x1000)
             uc.mem_map(high, 0x1000, UC_PROT_READ | UC_PROT_WRITE)
@@ -105,14 +128,23 @@ class TestWow64NTObservation(unittest.TestCase):
             uc.reg_write(x86.UC_X86_REG_CS, compat)
             uc.mem_write(low, b"\xea" + struct.pack("<IH", entry64, amd64))
 
+            if direct:
+                stub = uc.mem_read(target, 8)
+                self.assertEqual(stub[:4], bytes.fromhex("4c 8b d1 b8"))
+                setup = bytes.fromhex("49 83 ca ff 31 c9")        # R10 = current process, RCX is unused.
+                stack_slot = bytes.fromhex("48 89 44 24 28")
+                invoke = bytes(stub[3:]) + bytes.fromhex("0f 05")
+            else:
+                setup = bytes.fromhex("48 83 c9 ff")              # RCX = current process.
+                stack_slot = bytes.fromhex("48 89 44 24 20")
+                invoke = immediate("48 b8", target) + bytes.fromhex("ff d0")
             call = (
                 bytes.fromhex("48 83 ec 30")                       # Shadow space plus two stack slots.
-                + bytes.fromhex("48 83 c9 ff 31 d2")               # Current process, ProcessBasicInformation.
+                + setup + bytes.fromhex("31 d2")                   # ProcessBasicInformation.
                 + immediate("49 b8", high)                         # R8 = 48-byte process information.
                 + bytes.fromhex("41 b9 30 00 00 00")                # R9 = output capacity.
-                + immediate("48 b8", high + 48)
-                + bytes.fromhex("48 89 44 24 20")                   # Fifth argument = return length.
-                + immediate("48 b8", target) + bytes.fromhex("ff d0")
+                + immediate("48 b8", high + 48) + stack_slot       # Fifth argument = return length.
+                + invoke
             )
             return_pc = entry64 + len(call)
             uc.mem_write(entry64, call + bytes.fromhex("48 83 c4 30 48 ff 2d 00 00 00 00")
@@ -127,16 +159,113 @@ class TestWow64NTObservation(unittest.TestCase):
             uc.hook_add(UC_HOOK_CODE, observe_return)
             uc.emu_start(low, finished + 1)
             self.assertEqual(returned, [0])
-            kernel32 = ctypes.windll.kernel32
-            process_id = kernel32.GetCurrentProcessId()
             self.assertEqual(struct.unpack("<Q", uc.mem_read(high + 32, 8))[0], process_id)
             self.assertEqual(struct.unpack("<I", uc.mem_read(high + 48, 4))[0], 48)
-            filename = f"{process_id}-{kernel32.GetCurrentThreadId()}.log"
-            lines = (Path("trace") / filename).read_text(encoding="utf-8").splitlines()
+            lines = trace.read_text(encoding="utf-8").splitlines()[start:]
             matching = [line for line in lines if "NtQueryInformationProcess(" in line]
             self.assertEqual(len(matching), 1, lines)
             self.assertIn(f"0x{high:x}", matching[0])
             self.assertTrue(matching[0].endswith(", 0x30) 返回=0x00000000"), matching[0])
+
+    def test_unmonitored_native_syscall_resumes_at_original_high_address(self):
+        # Compare the two fixed limits against the actual system API in this process.
+        ulong = ctypes.c_ulong
+        query = ctypes.windll.ntdll.NtQueryTimerResolution
+        query.argtypes = (ctypes.POINTER(ulong),) * 3
+        expected = (ulong(), ulong(), ulong())
+        self.assertEqual(query(*(ctypes.byref(value) for value in expected)), 0)
+
+        target = native_ntdll_address("NtQueryTimerResolution")
+        low, high = 0x30000000, 0x241000000
+        buffer = high + 0x200
+        amd64_entry = low + 0x20
+        with closing(Uc(UC_ARCH_X86, UC_MODE_32)) as uc:
+            uc.mem_map(low, 0x1000)
+            uc.mem_map(high, 0x1000)
+            stub = uc.mem_read(target, 8)
+            self.assertEqual(stub[:4], bytes.fromhex("4c 8b d1 b8"))
+            uc.mem_write(low, b"\xea" + struct.pack("<IH", amd64_entry, 0x33))
+            uc.mem_write(amd64_entry, b"\x48\xb8" + struct.pack("<Q", high) + b"\xff\xe0")
+            code = (b"\x49\xba" + struct.pack("<Q", buffer)
+                    + b"\x48\xba" + struct.pack("<Q", buffer + 4)
+                    + b"\x49\xb8" + struct.pack("<Q", buffer + 8)
+                    + stub[3:] + b"\x0f\x05")
+            next_pc = high + len(code)
+            uc.mem_write(high, bytes(code) + b"\x90")
+            sp = uc.reg_read(x86.UC_X86_REG_RSP)
+            uc.emu_start(low, next_pc + 1)
+
+            self.assertEqual(uc.reg_read(x86.UC_X86_REG_RIP), next_pc + 1)
+            self.assertEqual(uc.reg_read(x86.UC_X86_REG_RCX), next_pc)
+            self.assertEqual(uc.reg_read(x86.UC_X86_REG_RSP), sp)
+            self.assertEqual(uc.reg_read(x86.UC_X86_REG_EAX), 0)
+            minimum, maximum, current = struct.unpack("<3I", uc.mem_read(buffer, 12))
+            self.assertEqual((minimum, maximum), (expected[0].value, expected[1].value))
+            self.assertGreater(current, 0)
+
+    def test_native_system_query_writes_amd64_topology_records(self):
+        target = native_ntdll_address("NtQuerySystemInformation")
+        low, high = 0x30000000, 0x241000000
+        entry = low + 0x20
+        returned_length = high + 0x1000
+        with closing(Uc(UC_ARCH_X86, UC_MODE_32)) as uc:
+            uc.mem_map(low, 0x1000)
+            uc.mem_map(high, 0x2000, UC_PROT_READ | UC_PROT_WRITE)
+            uc.mem_write(low, b"\xea" + struct.pack("<IH", entry, 0x33))
+            code = (
+                bytes.fromhex("48 83 ec 20 b9 49 00 00 00")  # SystemLogicalProcessorInformation
+                + b"\x48\xba" + struct.pack("<Q", high)
+                + bytes.fromhex("41 b8 00 10 00 00")
+                + b"\x49\xb9" + struct.pack("<Q", returned_length)
+                + b"\x48\xb8" + struct.pack("<Q", target) + b"\xff\xd0"
+                + bytes.fromhex("48 83 c4 20 90")
+            )
+            uc.mem_write(entry, code)
+            uc.emu_start(low, entry + len(code))
+
+            self.assertEqual(uc.reg_read(x86.UC_X86_REG_EAX), 0)
+            length, = struct.unpack("<I", uc.mem_read(returned_length, 4))
+            # SYSTEM_LOGICAL_PROCESSOR_INFORMATION uses an eight-byte mask and a
+            # 16-byte union in the AMD64 ABI. Compare masks with the fixed 8P+8E profile.
+            records = list(struct.iter_unpack("<QI4x16x", uc.mem_read(high, length)))
+            core_masks = [mask for mask, relation in records if relation == 0]
+            self.assertEqual(core_masks, [3 << (2 * i) for i in range(8)]
+                             + [1 << (16 + i) for i in range(8)])
+
+    def test_native_nt_time_calls_share_the_virtual_clock(self):
+        query_time = native_ntdll_address("NtQuerySystemTime")
+        delay = native_ntdll_address("NtDelayExecution")
+        kernel32 = ctypes.windll.kernel32
+        trace = Path("trace") / f"{kernel32.GetCurrentProcessId()}-{kernel32.GetCurrentThreadId()}.log"
+        start = len(trace.read_text(encoding="utf-8").splitlines()) if trace.exists() else 0
+        low, high = 0x30000000, 0x241000000
+        entry = low + 0x20
+        delay_ticks = 10_000_000
+
+        def ordinary_call(target):
+            return b"\x48\xb8" + struct.pack("<Q", target) + b"\xff\xd0"
+
+        with closing(Uc(UC_ARCH_X86, UC_MODE_32)) as uc:
+            uc.mem_map(low, 0x1000)
+            uc.mem_map(high, 0x1000, UC_PROT_READ | UC_PROT_WRITE)
+            uc.mem_write(low, b"\xea" + struct.pack("<IH", entry, 0x33))
+            uc.mem_write(high + 8, struct.pack("<q", -delay_ticks))
+            code = (
+                bytes.fromhex("48 83 ec 20")
+                + b"\x48\xb9" + struct.pack("<Q", high) + ordinary_call(query_time)
+                + b"\x31\xc9\x48\xba" + struct.pack("<Q", high + 8) + ordinary_call(delay)
+                + b"\x48\xb9" + struct.pack("<Q", high + 16) + ordinary_call(query_time)
+                + bytes.fromhex("48 83 c4 20 90")
+            )
+            uc.mem_write(entry, code)
+            uc.emu_start(low, entry + len(code))
+
+            self.assertEqual(uc.reg_read(x86.UC_X86_REG_EAX), 0)
+            before, _, after = struct.unpack("<qqq", uc.mem_read(high, 24))
+            self.assertGreater(before, 0)
+            self.assertGreaterEqual(after - before, delay_ticks)
+            self.assertTrue(any("NtDelayExecution 延时改写" in line
+                                for line in trace.read_text(encoding="utf-8").splitlines()[start:]))
 
 
 if __name__ == "__main__":

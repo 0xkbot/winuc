@@ -74,4 +74,29 @@ static inline __attribute__((always_inline)) void context_teb_install(
 #undef CONTEXT_TEB_INSTALL_32
 }
 #undef CONTEXT_TEB_FIELDS
+
+static inline __attribute__((always_inline)) void context_teb_view_save(
+    context_teb_views_t *views, bool guest, const BYTE *teb, bool amd64)
+{
+    context_teb_save(guest ? &views->guest : &views->host, teb, amd64);
+#if !defined(_WIN64) || defined(WINUC_WOW64_NATIVE)
+    if (!amd64) {
+        gaddr_t *chain = guest ? &views->guest_exception_list : &views->host_exception_list;
+        *chain = 0;
+        __builtin_memcpy(chain, teb, sizeof(uint32_t));
+    }
+#endif
+}
+
+static inline __attribute__((always_inline)) void context_teb_view_install(
+    const context_teb_views_t *views, bool guest, BYTE *teb, bool amd64)
+{
+    context_teb_install(guest ? &views->guest : &views->host, teb, amd64);
+#if !defined(_WIN64) || defined(WINUC_WOW64_NATIVE)
+    if (!amd64) {
+        gaddr_t chain = guest ? views->guest_exception_list : views->host_exception_list;
+        __builtin_memcpy(teb, &chain, sizeof(uint32_t));
+    }
+#endif
+}
 #endif

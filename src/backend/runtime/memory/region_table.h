@@ -5,6 +5,13 @@
  * 此处的静态操作只借用和修改所在编译单元的表。 */
 #define REGION_LOW_LIMIT (UINT64_C(1) << 32)
 
+static inline uint64_t region_low_size(gaddr_t p, uint64_t n)
+{
+    if (p >= REGION_LOW_LIMIT) return 0;
+    uint64_t remaining = REGION_LOW_LIMIT - p;
+    return n < remaining ? n : remaining;
+}
+
 /* 拓扑写调用直接传入实际动作 edit、范围及 x/host_x。edit 只选择同一范围算法的分支，
  * x/host_x 只决定本次交集或缺口的输出，不构造额外请求对象，也不进入长期表。 */
 typedef enum region_edit {
@@ -37,6 +44,23 @@ static uint64_t region_blocks_lower_bound(const region_block_t * blocks, uint64_
 static uint64_t region_lower_bound(const region_table_t * table, gaddr_t address)
 {
     return region_blocks_lower_bound(table->blocks, table->count, address);
+}
+
+static bool table_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop)
+{
+    const region_table_t * table = region_table_borrow();
+    uint64_t index = region_lower_bound(table, address);
+    bool managed = false;
+    gaddr_t boundary = limit;
+    if (index < table->count) {
+        const region_block_t * block = &table->blocks[index];
+        managed = address >= block->base;
+        boundary = managed ? block->base + block->size : block->base;
+        if (managed) *out = *block;
+    }
+    region_table_release();
+    *stop = boundary < limit ? boundary : limit;
+    return managed;
 }
 
 static region_table_t * table_alloc(uint64_t capacity)
@@ -118,7 +142,7 @@ static void table_apply(region_table_t * fresh, const region_table_t * old,
 
 static void region_update(gaddr_t p, uint64_t size, region_edit_t edit, bool x, bool host_x)
 {
-    for (;;) {
+    while (true) {
         region_table_t * old = region_table_borrow();
         region_table_t * fresh = table_alloc(table_capacity(old->count, edit));
         table_apply(fresh, old, p, p + size, edit, x, host_x);

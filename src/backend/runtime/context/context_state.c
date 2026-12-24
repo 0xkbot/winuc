@@ -1,6 +1,8 @@
+#include "qemu/osdep.h"
+#include "uc_priv.h"
 #include "../runtime.h"
 #if !defined(_WIN64)
-#include "../wow64/wow64.h"
+#include "backend/runtime/wow64/runtime.h"
 extern unsigned long _tls_index;
 static runtime_cpu_segment_t amd64_code;
 #endif
@@ -37,7 +39,7 @@ static void segment_read(runtime_cpu_segment_t * segment, WORD selector, unsigne
 #endif
 }
 
-void runtime_x86_platform(runtime_x86_platform_t * out)
+void runtime_platform(runtime_platform_t * out)
 {
     WORD selectors[6] = {0};
     __asm__ volatile("movw %%es, %0" : "=r"(selectors[0]));
@@ -79,6 +81,7 @@ void context_fx_to_fnsave(const uint8_t * fx, FLOATING_SAVE_AREA * floating)
         }
         tags |= (uint16_t)(tag << (physical * 2));
     }
+    *floating = (FLOATING_SAVE_AREA){0};
     floating->ControlWord = control;
     floating->StatusWord = status;
     floating->TagWord = tags;
@@ -87,7 +90,6 @@ void context_fx_to_fnsave(const uint8_t * fx, FLOATING_SAVE_AREA * floating)
     floating->DataOffset = dp;
     floating->DataSelector = ds;
     for (unsigned i = 0; i < 8; ++i) memcpy(floating->RegisterArea + i * 10, fx + 32 + i * 16, 10);
-    floating->Cr0NpxState = 0;
 }
 
 void context_fnsave_to_fx(uint8_t * fx, const FLOATING_SAVE_AREA * floating)
@@ -224,7 +226,7 @@ void context_cpu_write(const runtime_cpu_state_t * cpu, CONTEXT * target)
 void context_guest_export(uc_engine * uc, CONTEXT * out)
 {
     runtime_cpu_state_t cpu = {0};
-    uc_win_x86_state_get(uc, &cpu);
+    uc_win_cpu_state_get(uc, &cpu);
     context_cpu_write(&cpu, out);
 }
 
@@ -234,7 +236,7 @@ void context_guest_import_nx(uc_engine * uc, const context_thread_env_t * env)
     DWORD flags = env->context_nx_flags;
     bool amd64 = !(flags & WOW64_CONTEXT_i386);
     runtime_cpu_state_t cpu = {0};
-    uc_win_x86_state_get(uc, &cpu);
+    uc_win_cpu_state_get(uc, &cpu);
 
     if (flags & (WOW64_CONTEXT_INTEGER & ~WOW64_CONTEXT_i386)) {
         if (amd64) {
@@ -273,7 +275,7 @@ void context_guest_import_nx(uc_engine * uc, const context_thread_env_t * env)
     if (flags & (WOW64_CONTEXT_XSTATE & ~WOW64_CONTEXT_i386))
         memcpy(cpu.ymmh, source->ymmh, amd64 ? sizeof(cpu.ymmh) : X86_YMM_HIGH_BYTES);
 
-    uc_win_x86_state_set(uc, &cpu);
+    uc_win_cpu_state_set(uc, &cpu);
 }
 
 void context_init(void)
@@ -297,10 +299,45 @@ void context_init(void)
     context_env_open(CONTEXT_ENV_ORIGIN_HOST);
     if (!context_veh_register())
         common_failure_fatal("runtime_failure operation=AddVectoredExceptionHandler error=%u", (unsigned)GetLastError());
+}
+
 #if !defined(_WIN64)
+static const int wow64_debug_ids[] = {UC_X86_REG_DR0, UC_X86_REG_DR1, UC_X86_REG_DR2,
+    UC_X86_REG_DR3, UC_X86_REG_DR6, UC_X86_REG_DR7};
+
+void context_wow64_debug_read(uc_engine *uc, uint64_t *debug)
+{
+    for (unsigned i = 0; i < ARRAYSIZE(wow64_debug_ids); ++i) {
+        size_t size = sizeof(debug[i]);
+        uc_err error = uc->reg_read(uc->cpu->env_ptr, UC_MODE_64, wow64_debug_ids[i], &debug[i], &size);
+        if (error != UC_ERR_OK)
+            common_failure_fatal("runtime_failure operation=reg_read(AMD64 debug) error=%u", (unsigned)error);
+    }
+}
+
+void context_wow64_debug_write(uc_engine *uc, const uint64_t *debug)
+{
+    for (unsigned i = 0; i < ARRAYSIZE(wow64_debug_ids); ++i) {
+        size_t size = sizeof(debug[i]);
+        int set_pc = 0;
+        uc_err error = uc->reg_write(uc->cpu->env_ptr, UC_MODE_64, wow64_debug_ids[i], &debug[i], &size, &set_pc);
+        if (error != UC_ERR_OK)
+            common_failure_fatal("runtime_failure operation=reg_write(AMD64 debug) error=%u", (unsigned)error);
+    }
+}
+
+void context_wow64_init(void)
+{
     BYTE ** root = NULL;
     memcpy(&root, (const BYTE *)NtCurrentTeb() + 0x2c, sizeof(root));
-    uint32_t slot_offset = (uint32_t)((BYTE *)&runtime_host_tls_block.context.wow64 - root[_tls_index]);
-    wow64_context_initialize(slot_offset, g_context_xstate, &amd64_code);
-#endif
+    const BYTE * block = root[_tls_index];
+    uint32_t context_offset = (uint32_t)((BYTE *)&runtime_host_tls_block.context.wow64 - block);
+    uint32_t nx_offset = (uint32_t)((BYTE *)&runtime_host_tls_block.wow64_nx - block);
+    uint64_t failed_operation = 0;
+    NTSTATUS status = wow64_init(context_offset, nx_offset, g_context_xstate, &amd64_code,
+        &failed_operation);
+    if (status < 0)
+        common_failure_fatal("runtime_failure operation=%s status=0x%08x",
+            (const char *)(uintptr_t)failed_operation, (unsigned)status);
 }
+#endif

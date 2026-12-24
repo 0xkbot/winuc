@@ -4,11 +4,11 @@
 
 ## 用途与登记接口
 
-内存 handler 消费 Windows 的实际操作结果，向 runtime 的 region、脚本 reservation 与缓存模块提交效果；调用和资源时序见[控制流图](#内存函数控制流交接图)。loader 构造和公开 UC 接口仍在各自调用方的上下文中执行。原目标与静态登记遵循[共同边界](handler.md)，由 `memory_hook.c` 的所属定义项 `function->target` 取得。
+内存 handler 消费 Windows 的实际操作结果，向 runtime 的 region、脚本 reservation 与缓存模块提交效果；调用和资源时序见[控制流图](#内存函数控制流交接图)。loader 构造和公开 UC 接口仍在各自调用方的上下文中执行。原目标与静态登记遵循[共同边界](handler.md)，由实际 ABI 所属定义项的 `function->target` 取得。
 
 具体导出与 handler 的对应关系见[导出名称记录](#导出名称记录)。导出入口为跳转桩时，仍以该入口地址绑定。Zw* 与 Nt* 为 ntdll 同址别名，经 [api_match](../api.md#注册与填表) 命中同一导出函数项；[syscall 监控](../api.md#同原型-hook-完成一次调用)按实际服务号查询，必要参数适配归实际 ABI 调用点，并进入同一 handler；不以函数地址匹配服务号。
 
-memory_hook.c 只按承载 ABI 编译业务策略：WoW64 为 x86，原生 x64 后端为 AMD64。受监控入口按实际原型解释参数、输出和 SIZE_T，内部地址与范围保持 gaddr_t / uint64_t。syscall 在实际 ABI 调用点消费原参数并进入同一 handler。同一受监控 API 的分配、NX、输出、日志及归档由一个完整 handler 完成。
+`memory_hook.c` 按产品的承载 ABI 编译。PE32 的 AMD64 原生 ntdll 在 `wow64/handler/memory_hook.c` 登记本篇的十一项 NT 入口。两处入口按实际原型解释参数、输出和 `SIZE_T`，内部地址与范围保持 `gaddr_t` 和 `uint64_t`。syscall 在实际 ABI 调用点消费原参数并进入该 ABI 的同一 handler。同一受监控 API 的分配、NX、输出、日志及归档在该 handler 的实际 GUEST 调用帧完成。
 
 ### 内存职责
 
@@ -22,6 +22,13 @@ flowchart LR
 ```
 
 登记来源与取指归属归 [region](../memory/region.md#归属与登记)，缓存发布契约归[变更失效发布](../memory/memory.md#变更失效发布)。
+
+PE32 的 AMD64 handler 用本进程原生 ntdll 的实际 NT 原型调用系统。改权与映射按本位数的系统区段处理，region 在同一次调用中按实际范围分表。低表更新交 PE32 持有者，高表更新由 AMD64 持有者完成。翻译缓存的失效和脚本 reservation 的释放经固定 ABI 交给 PE32 持有者，地址和长度保留完整宽度。系统操作及 GUEST 内容访问在项目锁外执行。
+
+```c
+/* wow64/handler/memory_hook.c。AMD64 HOST 初始化，在绑定本进程原生 ntdll 后调用。 */
+void wow64_native_memory_handler_init(void);
+```
 
 ## 实际同原型 API 入口
 
@@ -244,9 +251,9 @@ Windows 结果槽按实际外部 ABI 的宽度用本处原生指针和 memcpy �
 | API 组 | 实际效果的消费方式 |
 |---|---|
 | VirtualAlloc(Ex) / NtAllocateVirtualMemory(Ex) | 按原保护真实分配，仅原请求含 X 的提交成功后撤 X，成功后登记原 guest X；NT 使用系统回写范围，Win32 使用返回地址、请求及必要查询 |
-| VirtualProtect(Ex) / NtProtectVirtualMemory | 需要我方 NX 干预时先以原请求调用、再撤 X（见 [CFG 有效调用目标](#cfg-有效调用目标)），`host_x` 块及其余请求保留原请求；返回前收束我方旧保护差异，既有块经 region_protect 更新，不在 region 内且结果带 X 的页经 [memory_track_code](../memory/memory.md#真实内存公共声明) 登记 |
+| VirtualProtect(Ex) / NtProtectVirtualMemory | 先以原请求调用，成功后按[改权](#改权)更新既有块、撤 X 及登记结果带 X 的缺口；返回前收束我方旧保护差异 |
 | VirtualFree(Ex) / NtFreeVirtualMemory | release 成功后按实际范围撤销 region；decommit 成功后按实际范围发布缓存失效，不改变 region 表或逻辑 X |
-| 堆 API | 不注册 HOOK，不登记堆对象或堆返回范围；堆页只经上列改权（[memory_track_code](../memory/memory.md#真实内存公共声明)）登记。堆内部的 decommit 不经 HOOK，已登记页之后的取指与访问按 Windows 实际页状态处理（未提交即按[页面语义](../memory/access.md#页面语义)投递 AV） |
+| 堆 API | 堆页由[改权](#改权)完成处理登记。堆内部的 decommit 沿 Windows 流程执行，已登记页之后的取指与访问按实际页状态处理（未提交即按[页面语义](../memory/access.md#页面语义)投递 AV） |
 | MapViewOfFile* / NtMapViewOfSection(Ex) / 解除映射 | 普通映射按干预边界处理保护实参；SEC_IMAGE 只对需要我方接管的实际映像页去 X，返回前提交 region；解除映射按实际范围清理 |
 | WriteProcessMemory / NtWriteVirtualMemory | 原参数交 Windows；请求大小大于 `0x100` 且目标不是本进程时，原调用返回后按真实结果归档完整源缓冲区，见[跨进程写入归档](#跨进程写入归档) |
 | VirtualQuery(Ex) / NtQueryVirtualMemory | 只改基本信息的可见 Protect / AllocationProtect，按这两个最终值及 region 归属截断 RegionSize，见[基本查询](#基本查询) |
@@ -317,18 +324,18 @@ Win32 原调用返回非 NULL，或 Nt 原调用满足 `NT_SUCCESS`（含 `STATU
 
 | 请求 | 原调用 | 成功后 |
 |---|---|---|
-| 含 X | 原请求（第一次调用） | 完整范围的 `region_protect(范围, true)` 已更新既有块；非 `host_x` 块以 `memory_host_protection(protect)` 撤 X，`host_x` 块保留宿主 X；不在 region 内的页经 `memory_track_code`（`MEM_IMAGE` 页置 `host_x` 保留宿主 X，其余页撤 X 并登记） |
+| 含 X | 原请求（第一次调用） | 完整范围的 `region_protect(范围, true)` 更新既有块。随后按[系统区段及 region 边界](../memory/region.md#拓扑写入与登记推进)推进。实际带 X 的既有块按 `host_x` 决定是否撤 X。实际已提交且带 X 的缺口中，`MEM_IMAGE` 页置 `host_x` 并保留宿主 X，其余页撤 X 后登记 |
 | 不含 X | 原请求 | 完整范围的 `region_protect(范围, false)` 更新既有块，不登记缺口 |
 
 旧保护输出取 Windows 回报的首页旧保护。首页属于 region 内非 `host_x` 块时，HOOK 将其修正为 `memory_guest_protection(旧保护, 调用前 current_x)`；否则保持原样。第一次调用失败时，HOOK 将原返回值交给样本，不提交变更，也不修正输出。
 
 撤 X 或修正旧保护时，在本次提交后经 `trace_log`（格式见[干预行为日志的输出约定](../api.md#干预行为日志的输出约定)）打印本次请求保护、最终宿主保护与样本可见旧保护，例如 `VirtualProtect 保护改写：请求=0x40，实际=0x04，可见旧保护=0x20`；返回值由真实返回后的统一 API 日志记录。本次调用既未撤 X、也未修正旧保护输出时，不打印干预行，结果仍由统一 API 日志记录。
 
-`memory_track_code` 的 bool 结果只表示本次真实撤 X，Protect 完成处理把各段是否真实撤 X 合并为 `removed`，据此决定是否打印干预行。仅登记 `MEM_IMAGE` 并保留宿主 X 时，不按撤 X 打印保护改写；旧保护确有修正时仍沿原规则报告。
+`memory_commit_protection` 返回的 `removed` 只表示本次真实撤 X。仅登记 `MEM_IMAGE` 并保留宿主 X 时，沿原规则根据是否修正旧保护决定是否打印干预行。
 
 ### 基本查询
 
-VirtualQuery(Ex) 返回非零，或 NtQueryVirtualMemory 以 `MemoryBasicInformation` 成功后，HOOK 对 `MEM_FREE` 输出保持原样。对于其余基本查询输出，HOOK 先保留本次 Windows 返回的原始 Protect / AllocationProtect，再从 BaseAddress 开始，在该原生区段内按系统页查询 region；遇到已登记块时直接推进至块末尾。每段都使用同一对原始保护值计算最终可见值，不能用已修正的首页输出计算后续段。
+VirtualQuery(Ex) 返回非零，或 NtQueryVirtualMemory 以 `MemoryBasicInformation` 成功后，HOOK 对 `MEM_FREE` 输出保持原样。对于其余基本查询输出，HOOK 保留本次 Windows 返回的原始 Protect / AllocationProtect，以 BaseAddress 为首个采样页，在原生区段内跳到每个 region 块或缺口末端对应的下一采样页。每段都使用同一对原始保护值计算最终可见值。
 
 | 当前页归属 | 可见 Protect | 可见 AllocationProtect |
 |---|---|---|
@@ -343,7 +350,7 @@ VirtualQuery(Ex) 返回非零，或 NtQueryVirtualMemory 以 `MemoryBasicInforma
 flowchart LR
     native[Windows 成功返回基本信息] --> raw[保留原始保护对及原生区段末尾]
     raw --> first[按首页归属计算并输出可见保护对]
-    first --> sample[在原生区段内按 region 块与系统页推进]
+    first --> sample[沿 region 块或缺口的边界推进至下一采样页]
     sample --> compare{归属或最终保护对与首页不同？}
     compare -->|是| cut[截断 RegionSize 至该页起点]
     compare -->|否，仍有页| sample
@@ -374,7 +381,7 @@ handler 在 GUEST 的真实调用帧调用原目标，不改参数、返回值�
 
 ## 跨进程写入归档
 
-`WriteProcessMemory`（kernel32 / kernelbase 的导出分别按实际入口地址绑定，共用 `hook_kernel32_write_process_memory` 处理逻辑）与 `NtWriteVirtualMemory` 共用归档规则，受监控 NT 入口覆盖本承载 ABI 的 Zw 同址别名与 syscall 门。先按原参数完成真实 Windows 调用，包括原完成量指针及 NULL；随后只在请求大小严格大于 `0x100` 且进程对象不是本进程时归档。Win32 返回非零对应 `True`，NT 使用 `NT_SUCCESS(status)` 对应 `True`，其余对应 `False`；失败和部分完成的失败状态同样保存全部请求数据，不根据完成量裁剪。
+`WriteProcessMemory`（kernel32 / kernelbase 的导出分别按实际入口地址绑定，共用 `hook_kernel32_write_process_memory` 处理逻辑）与 `NtWriteVirtualMemory` 共用归档规则，受监控 NT 入口覆盖其实际 ABI 的 Zw 同址别名与 syscall 门。先按原参数完成真实 Windows 调用，包括原完成量指针及 NULL；随后只在请求大小严格大于 `0x100` 且进程对象不是本进程时归档。Win32 返回非零对应 `True`，NT 使用 `NT_SUCCESS(status)` 对应 `True`，其余对应 `False`；失败和部分完成的失败状态同样保存全部请求数据，不根据完成量裁剪。
 
 归档内容为本次源缓冲区 `[buffer, buffer + size)`，不回读目标进程，不替换、读取或补写完成量输出。调用抛出异常而未正常返回时，沿 Windows 原帧分派与展开，没有返回状态，不归档该次调用。源缓冲区和目标句柄在 handler 返回前的寿命、同步由样本维持。
 
@@ -389,7 +396,7 @@ static void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buff
     uint64_t size, bool success);
 ```
 
-目标名称使用当前查询 ABI 的系统 `UNICODE_STRING`，源读取使用本处原生指针与 memcpy。文件和缓冲资源按[归档流程图](#内存函数控制流交接图)取得与释放。
+目标名称使用当前查询 ABI 的系统 `UNICODE_STRING`，源读取使用本处原生指针与 `memcpy`。PE32 的 AMD64 handler 在本次原生帧内解析相对 DOS 路径，用 x64 ntdll 的 `NtCreateFile`、`NtWriteFile` 和 `NtClose` 完成同一归档。AMD64 handler 在同一帧分配、写入和释放路径日志的 UTF-8 缓冲。文件和缓冲资源按[归档流程图](#内存函数控制流交接图)取得与释放。
 
 进程名查询、目录/文件创建、写入及关闭发生实际系统调用失败时，在发现处向初始化已预开的 `trace/runtime-fault.log` 记录一次原始错误；写入失败还记录该块的源地址、请求大小与实际已写字节数。随后按 [common 致命终止](../../L1-common/trace.md#致命终止)结束；已经产生的部分文件保留，不静默漏档，不把归档失败伪装为原 API 的错误。普通源数据读取使用本处原生指针和 memcpy，原生访存异常交 Windows，不另设复制故障转换与终止分支。不能以未知进程名替代查询失败。Windows 完成进程终止时回收尚未释放的资源。
 
@@ -419,6 +426,30 @@ static void query_view(MEMORY_BASIC_INFORMATION64 * info); /* 统一64位内部�
 /* 局部常量的匿名枚举。 */
 enum { NAME_BYTES = 0x10000, WRITE_CHUNK = 0x10000 };
 ```
+
+```c
+/* wow64/handler/memory_hook.c 的本机 GUEST 助手。地址及长度以完整数值交付。 */
+static bool memory_is_current_process(HANDLE process);
+static DWORD memory_host_protection(DWORD protection);
+static DWORD memory_guest_protection(DWORD protection, bool executable);
+static void memory_query(gaddr_t address, MEMORY_BASIC_INFORMATION *info);
+static void memory_remove_x(gaddr_t address, uint64_t size, DWORD protection);
+static NTSTATUS memory_allocation_range(gaddr_t address, gaddr_t *base, uint64_t *size);
+static void memory_unmap_commit(gaddr_t base, uint64_t size, NTSTATUS range_status);
+static void memory_allocation_commit(gaddr_t base, uint64_t size, DWORD type, DWORD protection);
+static bool memory_protection_commit(gaddr_t base, uint64_t size, DWORD protection);
+static void memory_query_view(MEMORY_BASIC_INFORMATION *info);
+static void memory_flush_request(gaddr_t address, uint64_t size);
+static void memory_mapping_commit(gaddr_t base, uint64_t size);
+static void memory_archive_close(HANDLE file);
+static NTSTATUS memory_archive_open(const wchar_t *path, HANDLE *file, ACCESS_MASK access,
+    ULONG disposition, ULONG options);
+static void memory_archive_write(HANDLE process, gaddr_t address, const void *buffer,
+    uint64_t size, bool success);
+enum { ARCHIVE_NAME_BYTES = 0x10000, ARCHIVE_WRITE_CHUNK = 0x10000 };
+```
+
+AMD64 解除映射先取得原分配范围。原函数按原参数执行，成功后消费范围并更新 region 和缓存。失败沿原函数的返回值继续。
 
 ## 失败边界
 

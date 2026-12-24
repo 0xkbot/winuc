@@ -77,6 +77,12 @@ GetModuleHandle 系列和资源查询沿 Windows 原流程消费主模块身份�
 
 UI 与 crypto 行按实际装载模块导出登记；Timeout 原型与行为边界见 [UI](ui.md#ui-自动确认)。表内模块未装载时，由 DLL 装载通知按导出函数名匹配静态 handler 表；不存在的直接导出不建立 hook。
 
+### PE32 的 AMD64 NT 登记
+
+PE32 的 AMD64 NT 干预使用上表已登记的 `Nt*` handler 清单与本进程 x64 ntdll 实际导出的交集。内存、线程、进程、系统信息、注册表、时间、设备和卷的原函数均按 AMD64 SDK 原型调用，沿用各主题的策略和成功消费边界。其它具名 `Nt*`、`Zw*` 导出继续进入普通地址观察。AMD64 `SYSCALL` 使用同一 ABI 的显式服务号登记，普通导出的自动签名关联只用于地址观察。
+
+AMD64 处理单元使用相同的登记宏，以 AMD64 布局生成 `api_export_module_t` 和 `api_export_define_t`。普通和 syscall 注册区各自独立，由 `wow64_native_api_initialize` 匹配实际 x64 ntdll 导出，建立两份索引并回填各自的 `function`。同一个 NT 的普通入口与指令入口进入同一 AMD64 handler 主体，原地址从普通定义取得。PE32 所有者访问和调用准备分别见 [handler 主线角色](handler.md#主线角色)和[调用准备](../api.md#调用准备与日志)。
+
 ## 静态登记宏
 
 实际同原型 handler 及静态监控定义归各 API 的实现文件，完整声明分别见 [memory](memory_hook.md#实际同原型-api-入口)、[thread](thread.md#实际同原型-api-入口)、[process](process.md#实际同原型-api-入口)、[crypto](crypto.md#实际同原型-api-入口)、[ui](ui.md#实际同原型-api-入口)及各画像/时间实现文档。普通模式用 `API_EXPORT_MODULE` / `API_EXPORT`，syscall 模式用 `API_SYSCALL_MODULE` / `API_SYSCALL`；均按导出标识符形成名称并引用同 ABI 的具名签名，不设集中装配入口或全局 API 索引枚举。完整结构与宏声明见 [api](../api.md#函数项与静态登记接口)。
@@ -100,7 +106,7 @@ API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);
 
 `NtSuspendThread` 的普通入口和服务号入口均由同一个线程 handler 承担干预；系统调用的必要参数适配归[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。`NtReadFile` 示例只登记签名，原系统调用交 Windows 执行，统一 call 记录在实际返回时由 `call_return` 打印参数与结果。hook 或 signature 非空只表达本模式的监控覆盖，普通导出的自动签名关联不扩大 syscall 覆盖。无 handler 时执行原调用；签名为空只影响参数格式化，不取消已有 handler 的既定干预；索引未命中也不阻止执行。未覆盖服务保持原服务号、寄存器、SP 及参数区交 Windows，不建立监控日志，不以缺少原型或签名拒绝执行。
 
-每个构建只生成承载 ABI 的普通及 syscall 业务登记：PE32 为 x86，原生 x64 为 AMD64。每种构建只执行自己的位数，完整现场交接归 context。一个受监控 API 的全部干预仍由其唯一 handler 完成，普通调用与 syscall 共用调用准备及 `call_state_t` / `call_pending_t` 日志状态。
+每份普通与 syscall 业务登记按其实际 ABI 编译。承载 ABI 登记覆盖 PE32 的 x86 和 PE32+ 的 AMD64。PE32 另有[原生 AMD64 NT 登记](#pe32-的-amd64-nt-登记)。普通调用与 syscall 共用调用准备及 `call_state_t` / `call_pending_t` 日志状态。现场交接归 [context](../context.md)。
 
 PE32 业务静态登记按承载 ABI 使用本映像的原生指针和地址槽，名称、handler、签名及表指针均为32位，沿 PE32 链接与装载重定位保存。具体布局见[函数项与静态登记接口](../api.md#函数项与静态登记接口)。
 
@@ -114,7 +120,7 @@ PE32 业务静态登记按承载 ABI 使用本映像的原生指针和地址槽�
 
 `HANDLER_INSTRUCTION_ENTRY` 只在各具体 handler 的实现单元编译期展开；它不建立运行期公共 ABI 接口。`parameters` 是实际主体的完整形参表，`x86_slots` 是实际 x86 机器参数字数，64 位按值参数须计两个 4 字节字；`x64_stack_slots` 是前四个实际参数位置之后的固定栈槽数。每项布局由具体 API 原型明确给出，不从日志签名推导。汇编 `.rept` 在汇编期展开固定的取参与栈参数指令，不是执行期解释器。
 
-展开位置能看到 `runtime_host_tls_t`、`runtime_thread_record_t` 与 `uc_engine` 的权威布局；`offsetof` 只作为本入口内联汇编的立即数。既有 `common_thread_tls` 是唯一定位步骤，随后直接读取本次指令事实，不生成额外 C 转发函数、偏移表、调用包或持久模式字段。真实 CALL/RET、原 SP 与 flags 恢复及 Windows 展开规则见[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。完整宏定义来自 `api.h`：
+x86 展开按 `runtime_host_tls_t`、`runtime_thread_record_t` 与 `uc_engine` 的本机布局读取本次指令事件，`offsetof` 为该入口汇编的立即数。AMD64 展开直接使用 RCX 交付的原续行。真实 CALL/RET、原 SP 与 flags 恢复及 Windows 展开规则见[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。宏定义归 `api.h`。
 
 ```c
 /* A concrete NT instruction entry, expanded at compile time in its handler TU.
@@ -122,7 +128,8 @@ PE32 业务静态登记按承载 ABI 使用本映像的原生指针和地址槽�
  * and x64_stack_slots counts the fixed stack arguments after R10/RDX/R8/R9.
  * Only the current instruction fact is read.  The ordinary return slot and all
  * ABI argument storage belong to this GUEST frame, not to an execution queue.
- * The expansion requires the actual runtime/uc layouts visible at its use. */
+ * AMD64 takes the original SYSCALL continuation from RCX.
+ * x86 reads the original continuation and gate from the runtime/Uc layout. */
 #define HANDLER_ASM_STRING_INNER(value) #value
 #define HANDLER_ASM_STRING(value) HANDLER_ASM_STRING_INNER(value)
 #if defined(_WIN64)
@@ -135,30 +142,21 @@ PE32 业务静态登记按承载 ABI 使用本映像的原生指针和地址槽�
             "pushq %%rbp\n.seh_pushreg %%rbp\n" \
             "movq %%rsp, %%rbp\n.seh_setframe %%rbp, 0\n.seh_endprologue\n" \
             "andq $-16, %%rsp\n" \
-            "subq $((96 + 8 * " HANDLER_ASM_STRING(x64_stack_slots) " + 15) & -16), %%rsp\n" \
-            "movq %%r10, -16(%%rbp)\nmovq %%rdx, -24(%%rbp)\n" \
-            "movq %%r8, -32(%%rbp)\nmovq %%r9, -40(%%rbp)\n" \
-            "movq 8(%%rbp), %%rax\nmovq %%rax, -48(%%rbp)\ncld\n" \
-            "call %c[tls]\n" \
-            "movq %c[record](%%rax), %%rax\n" \
-            "movq %c[uc](%%rax), %%rax\n" \
-            "movq %c[next](%%rax), %%rax\nmovq %%rax, 8(%%rbp)\n" \
+            "subq $((40 + 8 * " HANDLER_ASM_STRING(x64_stack_slots) " + 15) & -16), %%rsp\n" \
+            "movq 8(%%rbp), %%rax\nmovq %%rax, -8(%%rbp)\n" \
+            "movq %%rcx, 8(%%rbp)\n" \
             ".set .Lhandler_arg%=, 0\n" \
             ".rept " HANDLER_ASM_STRING(x64_stack_slots) "\n" \
             "movq (56 + 8 * .Lhandler_arg%=)(%%rbp), %%rax\n" \
             "movq %%rax, (32 + 8 * .Lhandler_arg%=)(%%rsp)\n" \
             ".set .Lhandler_arg%=, .Lhandler_arg%= + 1\n.endr\n" \
-            "movq -16(%%rbp), %%rcx\nmovq -24(%%rbp), %%rdx\n" \
-            "movq -32(%%rbp), %%r8\nmovq -40(%%rbp), %%r9\n" \
+            "movq %%r10, %%rcx\ncld\n" \
             "call %c[target]\n" \
-            "movq 8(%%rbp), %%rcx\nmovq -48(%%rbp), %%r11\n" \
+            "movq 8(%%rbp), %%rcx\nmovq -8(%%rbp), %%r11\n" \
             "leaq 0(%%rbp), %%rsp\npopq %%rbp\n.seh_endproc\n" \
             ".seh_proc " #name "_flags\n" #name "_flags:\n" \
             "pushq %%r11\n.seh_stackalloc 8\n.seh_endprologue\npopfq\n.seh_endproc\nret\n" \
-            : : [tls] "i"(common_thread_tls), [target] "i"(body), \
-                [record] "i"(offsetof(runtime_host_tls_t, record)), \
-                [uc] "i"(offsetof(runtime_thread_record_t, runtime_thread_uc)), \
-                [next] "i"(offsetof(uc_engine, win_exit.syscall.next_pc))); \
+            : : [target] "i"(body)); \
     }
 #else
 #define HANDLER_INSTRUCTION_ENTRY(name, body, parameters, x86_slots, x64_stack_slots) \
@@ -169,7 +167,6 @@ PE32 业务静态登记按承载 ABI 使用本映像的原生指针和地址槽�
             "andl $-16, %%esp\n" \
             "subl $((4 * " HANDLER_ASM_STRING(x86_slots) " + 31) & -16), %%esp\n" \
             "movl %%edx, -4(%%ebp)\nmovl 4(%%ebp), %%eax\nmovl %%eax, -8(%%ebp)\ncld\ncall %c[tls]\n" \
-            "movl %c[record](%%eax), %%eax\n" \
             "movl %c[uc](%%eax), %%eax\n" \
             "movl %c[next](%%eax), %%ecx\nmovl %%ecx, 4(%%ebp)\n" \
             "cmpl $%c[sysenter], %c[gate](%%eax)\nmovl -4(%%ebp), %%eax\n" \
@@ -181,8 +178,7 @@ PE32 业务静态登记按承载 ABI 使用本映像的原生指针和地址槽�
             ".set .Lhandler_arg%=, .Lhandler_arg%= + 1\n.endr\n" \
             "call %c[target]\nmovl -8(%%ebp), %%ecx\nmovl %%ebp, %%esp\npopl %%ebp\npushl %%ecx\npopfl\nretl\n" \
             : : [tls] "i"(common_thread_tls), [target] "i"(body), \
-                [record] "i"(offsetof(runtime_host_tls_t, record)), \
-                [uc] "i"(offsetof(runtime_thread_record_t, runtime_thread_uc)), \
+                [uc] "i"(offsetof(runtime_host_tls_t, record.runtime_thread_uc)), \
                 [next] "i"(offsetof(uc_engine, win_exit.syscall.next_pc)), \
                 [gate] "i"(offsetof(uc_engine, win_exit.syscall.gate)), \
                 [sysenter] "i"(RUNTIME_GATE_SYSENTER)); \

@@ -2,6 +2,7 @@
 #include "uc_priv.h"
 #include "../runtime.h"
 #include "backend/runtime/handler/hardware/hardware.h"
+#include "volume.h"
 #include "sigdb_exports.h"
 #include <wchar.h>
 #include <limits.h>

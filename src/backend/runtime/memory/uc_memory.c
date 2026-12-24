@@ -1,6 +1,6 @@
 #include "../runtime.h"
 #include "../context/context_teb.h"
-#include "../wow64/wow64.h"
+#include "backend/runtime/wow64/runtime.h"
 #include <stdlib.h>
 
 static uint32_t view_perms(DWORD state, DWORD protection, bool executable)
@@ -133,8 +133,8 @@ uint64_t runtime_redirect_read(uint64_t address, unsigned size)
 #endif
     if (saved >= 0) return ((const BYTE *)&env->views.guest)[saved];
     if (offset >= root_offset && offset - root_offset < sizeof(void *)
-        && (tls->runtime_tls_view.allocation || tls->runtime_tls_view.root_written))
-        memcpy(&value, (const BYTE *)&tls->runtime_tls_view.root + (size_t)(offset - root_offset), 1);
+        && (env->guest_tls.allocation || env->guest_tls.root_written))
+        memcpy(&value, (const BYTE *)&env->guest_tls.root + (size_t)(offset - root_offset), 1);
     else runtime_memory_read(address, &value, 1);
     return value;
 }
@@ -174,13 +174,13 @@ void runtime_redirect_write(uint64_t address, unsigned size, uint64_t value)
         return;
     }
     if (offset >= root_offset && offset - root_offset < sizeof(void *)) {
-        if (!tls->runtime_tls_view.allocation && !tls->runtime_tls_view.root_written) {
+        if (!env->guest_tls.allocation && !env->guest_tls.root_written) {
             uintptr_t root = 0;
             memcpy(&root, (const BYTE *)NtCurrentTeb() + root_offset, sizeof(root));
-            tls->runtime_tls_view.root = root;
+            env->guest_tls.root = root;
         }
-        memcpy((BYTE *)&tls->runtime_tls_view.root + (size_t)(offset - root_offset), &value, 1);
-        tls->runtime_tls_view.root_written = true;
+        memcpy((BYTE *)&env->guest_tls.root + (size_t)(offset - root_offset), &value, 1);
+        env->guest_tls.root_written = true;
     } else runtime_memory_write(address, &value, 1);
 }
 
@@ -188,7 +188,7 @@ static memory_copy_result_t memory_copy(gaddr_t address, void * buffer, uint64_t
     bool write, DWORD temporary)
 {
 #if !defined(_WIN64)
-    if (memory_uses_amd64(address, length))
+    if (memory_range_exceeds_pe32(address, length))
         return wow64_memory_copy(address, buffer, length, write, temporary);
 #endif
     DWORD old = 0;
@@ -215,7 +215,7 @@ static memory_copy_result_t memory_copy(gaddr_t address, void * buffer, uint64_t
 static bool memory_flush_written(gaddr_t address, uint64_t size)
 {
 #if !defined(_WIN64)
-    if (memory_uses_amd64(address, size)) return wow64_flush_instruction_cache(address, size) >= 0;
+    if (memory_range_exceeds_pe32(address, size)) return wow64_flush_instruction_cache(address, size) >= 0;
 #endif
     return FlushInstructionCache(GetCurrentProcess(), (const void *)(uintptr_t)address, (SIZE_T)size) != 0;
 }
@@ -270,7 +270,7 @@ uc_err runtime_mem_unmap(uc_engine * uc, uint64_t address, uint64_t size)
 uc_err runtime_mem_regions(uc_engine * uc, uc_mem_region ** regions, uint32_t * count)
 {
     uint64_t blocks = 0;
-    region_info_t * snapshot = region_snapshot(uc_win_x86_is_amd64(uc), &blocks);
+    region_info_t * snapshot = region_snapshot(uc_win_guest_is_amd64(uc), &blocks);
     uint32_t used = 0, capacity = 16;
     uc_mem_region * result = malloc(capacity * sizeof(*result));
     if (!result) { common_free(snapshot); return UC_ERR_NOMEM; }

@@ -97,7 +97,7 @@ static system_platform_t system_platform;
 
 以下是项目为目标 Windows/Wine Native 查询补充的外部 ABI 声明，供 SystemBasicInformation（0）和 SystemKernelDebuggerInformation（0x23）输出使用。公开 SDK 的 SYSTEM_BASIC_INFORMATION 只暴露保留字段和处理器数量，不能据此读取或写入这里需要的地址边界、页数及粒度；本项目没有引入 WDK 依赖。信息类入口依据 [NtQuerySystemInformation](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation)，适用平台限于[项目平台范围](../../../architecture.md#平台范围)，不声明为跨版本稳定的公开 SDK 类型。
 
-这些记录只表达承载 ABI 的系统输出，按该 ABI 的 ULONG_PTR / KAFFINITY 和对齐解释；内部 system_platform 只保存 GetSystemInfo 取得的一组真实地址边界。原生 x64 后端自然取得其64位边界，WoW64 不再额外查询、保存供 AMD64 handler 使用的地址范围。
+这些记录使用实际 NT 调用 ABI 的 `ULONG_PTR`、`KAFFINITY` 与对齐。承载 ABI 的 `system_platform` 保存 `GetSystemInfo` 取得的真实地址边界。PE32 的 AMD64 `SystemBasicInformation` 使用 x64 ntdll 交付的地址边界，并按同一硬件画像填充容量和处理器字段。
 
 ```c
 /* Windows Native外部ABI；信息类0。不是内部元数据。 */
@@ -170,7 +170,22 @@ flowchart TD
 
 ### 查询架构范围
 
-系统查询 handler 仅按承载 ABI 生成画像输出；独立原生 x64 后端继续使用同源拓扑算法和 AMD64 系统布局。
+系统查询在实际调用 ABI 中生成画像输出。PE32 的 AMD64 NT 入口和独立 PE32+ 后端使用 AMD64 SDK 拓扑布局，PE32 的 x86 入口使用 x86 布局。两者消费同一进程期只读画像和拓扑算法。PE32 构建将 `hardware_topology.c` 同时按 x86 和 AMD64 ABI 编译，每份生成器只写自己的 SDK 输出。
+
+```c
+/* wow64/handler/system.c，输出使用本次实际的 AMD64 SDK 布局。 */
+static NTSTATUS policy_topology(bool extended, LOGICAL_PROCESSOR_RELATIONSHIP relation,
+    PVOID info, ULONG length, PULONG returned);
+static NTSTATUS NTAPI policy_query_system(SYSTEM_INFORMATION_CLASS info_class, PVOID info,
+    ULONG length, PULONG returned);
+static NTSTATUS NTAPI policy_query_system_ex(SYSTEM_INFORMATION_CLASS info_class, PVOID input,
+    ULONG input_length, PVOID info, ULONG length, PULONG returned);
+
+/* wow64/handler/policy.h，原生 AMD64 拓扑输出。 */
+uint64_t wow64_native_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, BYTE *out);
+bool wow64_native_relation_known(LOGICAL_PROCESSOR_RELATIONSHIP relation);
+uint64_t wow64_native_processor_mask(void);
+```
 
 页面大小与分配粒度借用 common 的 g_page_size 和 g_allocation_granularity，不在本模块复制。
 

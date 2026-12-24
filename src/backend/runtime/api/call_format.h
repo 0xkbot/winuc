@@ -1,6 +1,8 @@
 #ifndef WINUC_CALL_FORMAT_H
 #define WINUC_CALL_FORMAT_H
 
+#include "backend/common/text_format.h"
+
 /* Shared signature interpretation. Each call implementation supplies ABI reads and HOST allocation. */
 #define CALL_FORMAT_POINTER_DEPTH 2
 
@@ -32,18 +34,21 @@ static void put(text_t * o, const char * s, uint64_t n)
     o->data[o->length] = 0;
 }
 
-static void put_hex(text_t * o, uint64_t value)
+static void put_hex(text_t * o, uint64_t value, unsigned digits)
 {
-    char text[32] = {0};
-    int length = snprintf(text, sizeof(text), "0x%llx", (unsigned long long)value);
-    put(o, text, (uint64_t)length);
+    char text[2 + 16] = {'0', 'x'};
+    unsigned length = text_format_uint(text + 2, value, 16, digits, false);
+    put(o, text, 2 + length);
 }
 
 static void put_signed(text_t * o, int64_t value)
 {
-    char text[32] = {0};
-    int length = snprintf(text, sizeof(text), "%lld", (long long)value);
-    put(o, text, (uint64_t)length);
+    char text[20];
+    unsigned sign = value < 0;
+    if (sign) text[0] = '-';
+    uint64_t magnitude = sign ? 0 - (uint64_t)value : (uint64_t)value;
+    unsigned length = text_format_uint(text + sign, magnitude, 10, 0, false);
+    put(o, text, sign + length);
 }
 
 static void put_float(text_t * o, double value)
@@ -70,47 +75,16 @@ static void put_codepoint(text_t * o, uint32_t code)
     case '\b': put(o, "\\b", 2); return;
     case '\f': put(o, "\\f", 2); return;
     }
-    if (code < 0x20 || (code >= 0xd800 && code <= 0xdfff)) {
-        char escaped[7] = {0};
-        snprintf(escaped, sizeof(escaped), "\\u%04x", (unsigned)code);
-        put(o, escaped, 6);
-    } else {
-        char encoded[4] = {0};
-        unsigned length = 0;
-        if (code < 0x80) { encoded[0] = (char)code; length = 1; }
-        else if (code < 0x800) {
-            encoded[0] = (char)(0xc0 | (code >> 6));
-            encoded[1] = (char)(0x80 | (code & 0x3f)); length = 2;
-        } else if (code < 0x10000) {
-            encoded[0] = (char)(0xe0 | (code >> 12));
-            encoded[1] = (char)(0x80 | ((code >> 6) & 0x3f));
-            encoded[2] = (char)(0x80 | (code & 0x3f)); length = 3;
-        } else {
-            encoded[0] = (char)(0xf0 | (code >> 18));
-            encoded[1] = (char)(0x80 | ((code >> 12) & 0x3f));
-            encoded[2] = (char)(0x80 | ((code >> 6) & 0x3f));
-            encoded[3] = (char)(0x80 | (code & 0x3f)); length = 4;
-        }
-        put(o, encoded, length);
-    }
+    char encoded[6];
+    unsigned length = code < 0x20 ? text_format_unicode_escape(encoded, (uint16_t)code, false)
+        : text_format_utf8(encoded, code, false);
+    put(o, encoded, length);
 }
 
 static void put_wide(text_t * o, const wchar_t * source, uint64_t count)
 {
-    for (uint64_t i = 0; i < count; ++i) {
-        uint16_t first = 0;
-        memcpy(&first, source + i, 2);
-        uint32_t code = first;
-        if (first >= 0xd800 && first <= 0xdbff && i + 1 < count) {
-            uint16_t second = 0;
-            memcpy(&second, source + i + 1, 2);
-            if (second >= 0xdc00 && second <= 0xdfff) {
-                code = 0x10000 + (((uint32_t)first - 0xd800) << 10) + second - 0xdc00;
-                ++i;
-            }
-        }
-        put_codepoint(o, code);
-    }
+    for (uint64_t i = 0; i < count;)
+        put_codepoint(o, text_format_utf16_next(source, count, &i));
 }
 
 static void put_text(text_t * o, gaddr_t address, uint64_t unit, uint64_t count)
@@ -170,7 +144,7 @@ static int64_t sign_extend(uint64_t value, uint64_t bits)
 static void put_function(text_t * text, gaddr_t address)
 {
     if (address == 0) { put(text, "NULL", 4); return; }
-    put_hex(text, address);
+    put_hex(text, address, 0);
     const char * name = function_name(address);
     if (name) {
         put(text, "(", 1); put(text, name, strlen(name)); put(text, ")", 1);
@@ -230,7 +204,7 @@ static void format_record(text_t * text, value_place_t place,
             }
             if (field->type->kind == API_VALUE_SIGNED)
                 put_signed(text, sign_extend(value, field->bit_size));
-            else put_hex(text, value);
+            else put_hex(text, value, 0);
         } else format_value(text, member, field->type, depth);
     }
     put(text, "}", 1);
@@ -245,13 +219,11 @@ static void format_value(text_t * text, value_place_t place,
         place_read(place, 0, &value, type->size);
         put_signed(text, sign_extend(value, type->size * 8)); break;
     case API_VALUE_UNSIGNED:
-        place_read(place, 0, &value, type->size); put_hex(text, value); break;
+        place_read(place, 0, &value, type->size); put_hex(text, value, 0); break;
     case API_VALUE_STATUS: {
         uint32_t status = 0;
-        char output[11] = {0};
         place_read(place, 0, &status, 4);
-        snprintf(output, sizeof(output), "0x%08x", (unsigned)status);
-        put(text, output, 10); break;
+        put_hex(text, status, 8); break;
     }
     case API_VALUE_FLOAT: {
         double number = 0;
@@ -265,7 +237,7 @@ static void format_value(text_t * text, value_place_t place,
         place_read(place, 0, &value, type->size);
         if (!value) put(text, "NULL", 4);
         else if (depth >= CALL_FORMAT_POINTER_DEPTH || !type->element || !type->element->size)
-            put_hex(text, value);
+            put_hex(text, value, 0);
         else format_value(text, (value_place_t){VALUE_PLACE_GUEST, NULL, value}, type->element, depth + 1);
         break;
     case API_VALUE_FUNCTION_POINTER:
@@ -302,9 +274,9 @@ static void format_value(text_t * text, value_place_t place,
         put(text, "[", 1);
         for (uint64_t i = 0; i < type->size; ++i) {
             uint8_t byte = 0;
-            char encoded[3] = {0};
+            char encoded[2];
             place_read(place, i, &byte, 1);
-            snprintf(encoded, sizeof(encoded), "%02x", (unsigned)byte);
+            text_format_uint(encoded, byte, 16, 2, false);
             if (i) put(text, " ", 1);
             put(text, encoded, 2);
         }
@@ -312,12 +284,13 @@ static void format_value(text_t * text, value_place_t place,
     }
 }
 
-static uint8_t * call_capture_arguments(const abi_source_t * source, const api_signature_t * signature)
+static uint8_t * call_capture_arguments(const abi_source_t * source, const api_signature_t * signature,
+    void * (*allocate)(uint64_t))
 {
     uint64_t size = 0;
     for (unsigned i = 0; i < signature->count; ++i) size += signature->args[i].value.type->size;
     if (!size) return NULL;
-    uint8_t * arguments = common_alloc(size);
+    uint8_t * arguments = allocate(size);
     uint64_t offset = 0;
     for (unsigned i = 0; i < signature->count; ++i) {
         const api_value_spec_t * value = &signature->args[i].value;
@@ -352,7 +325,7 @@ static void format_argument(text_t * line, const uint8_t * arguments,
     format_value(line, (value_place_t){VALUE_PLACE_FRAME, arguments ? arguments + offset : NULL, 0}, type, 0);
 }
 
-static char * format_call(const api_signature_t * signature,
+static text_t format_call(const api_signature_t * signature,
     const uint8_t * arguments, gaddr_t result_address, const abi_source_t * source)
 {
     text_t line = {0};
@@ -375,7 +348,7 @@ static char * format_call(const api_signature_t * signature,
             common_free(bytes);
         }
     }
-    return line.data;
+    return line;
 }
 
 #endif

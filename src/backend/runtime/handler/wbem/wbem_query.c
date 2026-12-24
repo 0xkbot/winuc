@@ -434,7 +434,7 @@ static bool parse(wbem_query_t *q, const wchar_t *text, uint64_t length, const w
     if (p.token == TOKEN_STAR) {
         next(&p);
     } else {
-        for (;;) {
+        while (true) {
             if (p.failed || p.token != TOKEN_NAME)
                 common_failure_fatal("operation=WQL parse offset=%llu token=%u", (unsigned long long)(p.begin - text), (unsigned)p.token);
             wchar_t **names = common_alloc((q->projection_count + 1) * sizeof(*names));
@@ -561,7 +561,7 @@ static bool like(const wchar_t *value, const wchar_t *pattern)
             } while (*pattern == L'%');
             if (*pattern == 0)
                 return true;
-            for (;;) {
+            while (true) {
                 if (like(value, pattern))
                     return true;
                 if (*value == 0)

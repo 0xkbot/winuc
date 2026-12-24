@@ -11,7 +11,7 @@
 | 入口 | 登记 |
 |---|---|
 | SuspendThread、ResumeThread、GetThreadContext、SetThreadContext | kernel32、kernelbase 同原型 handler |
-| NtSuspendThread、NtResumeThread、NtGetContextThread、NtSetContextThread | ntdll 同原型 handler；API_SYSCALL 登记同名服务监控，实际 ABI 调用点进入同一 handler，编号在模块登记时解析 |
+| NtSuspendThread、NtResumeThread、NtGetContextThread、NtSetContextThread | ntdll 同原型 handler 及同名 API_SYSCALL 登记。PE32 的 AMD64 路径使用本进程原生 ntdll 的独立登记，实际函数入口和指令入口调用同一 AMD64 主体 |
 | RtlAddVectoredExceptionHandler | ntdll 原调用后的 VEH 链首维护；AddVectoredExceptionHandler 不登记，RemoveVectoredExceptionHandler 与 VCH 交 Windows |
 
 完整登记清单见 [api_exports 的内置登记](api_exports.md#内置登记)。
@@ -28,13 +28,13 @@ handler 在 api 分发后的 GUEST 真实调用帧中执行，按[共同功能�
 
 下文分开描述调用方执行环境、目标真实线程上下文与目标 Uc 逻辑 CPU。调用方的 GUEST 环境只用于正确执行这次样本 API；目标线程保留自己的配对现场、栈及线程环境。HOST/GUEST 是同一真实线程的两套执行上下文，GUEST 就是该线程 Uc 所仿真的样本线程。目标关联与权限结果的职责见[线程身份索引](../thread.md#线程身份索引)，不把调用方本线程的 TLS 借用当作目标上下文。
 
-目标正在 HOST 中执行 Unicorn 时，Suspend handler 先调用原 Suspend。失败直接返回原结果；成功后采集已暂停目标的真实 HOST CONTEXT，写入目标配对环境的唯一 `host_context`，并将即时 HOST 非 TLS 环境保存到目标既有 context 字段；随后将 Uc 表示的 GUEST 现场及所属环境安装到该真实线程。HOST 保存和 GUEST 安装均覆盖各自实际需要的寄存器组，包括硬件调试寄存器。安装上下文不解除挂起，也不启动 GUEST 原生执行；handler 完成交接后返回原结果。
+目标正在 HOST 中执行 Unicorn 时，Suspend handler 先调用原 Suspend。失败直接返回原结果；成功后从目标唯一 Uc 取得 GUEST 数值现场，交给 `context_switch`。context 将已暂停目标的真实 HOST CONTEXT 写入目标配对的唯一 HOST 槽，并把即时 HOST 非 TLS 环境保存到目标既有 context 字段，再按实际 ABI 安装 GUEST。HOST 保存和 GUEST 安装均覆盖各自实际需要的寄存器组，包括硬件调试寄存器。目标保持系统挂起，handler 完成交接后返回原结果。
 
-Resume handler 先从同一 context 槽恢复暂停前的 HOST CONTEXT（包括硬件调试寄存器），并安装目标既有 context 字段中的 HOST 环境，再调用原 Resume。该次暂停现场在安装消费后结束使用，所属存储留在配对环境中复用。Windows 实际恢复线程后，目标继续 HOST 中的后端和 Unicorn 执行，由同一 Uc 推进 GUEST。Get/Set 对 Uc 的修改留在逻辑 CPU 中，由后续样本执行消费；Resume 不将暂停时安装的 GUEST 现场反向导入 Uc，也不把样本 PC 当作 HOST 的恢复 PC。
+Resume handler 以空 CPU 参数调用 `context_switch`，从同一槽恢复暂停前的 HOST CONTEXT（包括硬件调试寄存器）和 HOST 环境，再调用原 Resume。GUEST 的系统安装输入由 Suspend 调用帧持有，Resume 按此次实际安装的 TEB64 字段处理环境并消费原 HOST 槽。Windows 实际恢复线程后，目标继续 HOST 中的后端和 Unicorn 执行，由同一 Uc 推进 GUEST。Get/Set 对 Uc 的修改留在逻辑 CPU 中，由后续样本执行消费；Resume 不将暂停时安装的 GUEST 现场反向导入 Uc，也不把样本 PC 当作 HOST 的恢复 PC。
 
-Suspend/Resume 与普通 HOST/GUEST 交接共用同一[上下文切换](../context.md#线程上下文切换)，系统格式及实际保存组在采集、安装处解释。普通 HOST 切出按实际 ABI 保存，Suspend 后为恢复被中断指令保存易失寄存器、浮点/XSTATE 及调试组；都写唯一 host_context，不保存第二份暂停现场。目标的同步、调用顺序及在途原生调用中的使用属于样本，不增加目标当前在 GUEST 的识别或保护分支。尚无 Uc 的线程沿原 Windows Suspend/Resume 执行。
+Suspend/Resume 与普通 HOST/GUEST 交接共用同一[上下文切换](../context.md#线程上下文切换)。普通 HOST 切出按实际 ABI 保存，Suspend 后为恢复被中断指令保存易失寄存器、浮点、XSTATE 及调试组。PE32 目标的 HOST 和待安装的 GUEST 都为 x86 时，使用 PE32 的 `host_context`。任一端采用 AMD64 SDK 安装时，原真实现场保存在同一配对的 `views.host_cpu64` 指向的本机槽。原 HOST 以兼容 CS 执行时，Resume 使用原生 SDK 安装实际采集的兼容 CS 现场，恢复被 AMD64 GUEST 替换的真实控制流。同一次暂停与 Resume 消费同一份 HOST 现场。目标的同步、调用顺序及在途原生调用中的使用属于样本。尚无 Uc 的线程沿原 Windows Suspend/Resume 执行。
 
-handler 经 `runtime_thread_find` 借用同一目标记录；适配入口按系统查询定位目标配对环境，系统现场采集和安装使用配对记录的自有身份句柄，不经样本 Get/Set 的 Uc 干预。唯一 HOST 存储在配对建立时取得、布局由 InitializeContext2 建立，解除配对时释放，不再在 Suspend 首次调用时取得独立存储。身份锁只用于定位，现场采集、目标环境访问及系统安装均在锁外。
+handler 经 `runtime_thread_find` 借用目标 TLS 内嵌记录。context 由记录地址定位目标配对环境，并使用配对时保存的 TEB 地址和自有身份句柄完成实际 ABI 的现场交接。现场存储由目标 context 按实际 SDK 布局取得，由配对生命周期持有。身份锁保护身份链查询，现场采集、目标环境访问及系统安装均在锁外。见 [暂停目标的现场交接接口](../context.md#暂停目标的现场交接接口)。
 
 挂起计数、调度和实际暂停/恢复结果归 [SuspendThread](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-suspendthread) 与 [ResumeThread](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-resumethread)。handler 沿原接口交付结果，不根据次数维护另一套暂停、重装或回收流程。
 
@@ -62,7 +62,7 @@ RaiseException、NtRaiseException、NtContinue、RtlRestoreContext、RtlUnwind[E
  * 样本维持线程同步和生命周期；不预检挂起状态、不建协作挂起计数或待应用请求。
  * Get/Set 的自定义任务读写 Uc 虚拟 Dr0–Dr7，不额外安装硬件，不在仿真中触发硬件断点；
  * 原 Set 保留其系统行为；Resume 恢复已保存 HOST 调试现场，不让这次 GUEST 写入遗留到 HOST。
- * 普通 context_transfer 的 GUEST 安装不含调试组，NX 导入不覆盖虚拟调试寄存器；
+ * 普通 context_switch 的 GUEST 安装不含调试组，NX 导入不覆盖虚拟调试寄存器；
  * Suspend 对已暂停目标的 GUEST 安装包含调试组，不受普通续行安装的范围限制。
  * 外部CONTEXT载荷的实际访问失败按接口返回；内部Uc错误不在该异常边界内。
  */
@@ -128,11 +128,50 @@ static NTSTATUS guest_context_copy(CONTEXT * guest, CONTEXT * local,
 typedef NTSTATUS(NTAPI *nt_context_t)(HANDLE, CONTEXT *);
 ```
 
+### PE32 的 AMD64 NT 入口
+
+`wow64/handler/thread.c` 按 AMD64 SDK 编译四个 NT 主体及同名的指令入口。Suspend 在原调用成功后将线程句柄交给 PE32 的配对所有者，Resume 在原调用前交付同一句柄。配对所有者在已有目标 Uc 时，按[暂停目标的现场交接接口](../context.md#暂停目标的现场交接接口)保存或恢复实际 HOST。
+
+Get/Set 先把原线程句柄和原 AMD64 CONTEXT 交给本进程的原生 ntdll。原调用成功后查询目标唯一 Uc，临时数值现场和最多六个虚拟调试寄存器通过固定原型读写。AMD64 handler 直接在本帧解释完整的 AMD64 CONTEXT 地址和 SDK 请求组。Get 按请求覆盖 Uc 现场和虚拟 DR0、DR1、DR2、DR3、DR6、DR7，保留原调用交付的分支记录字段。Set 合入请求组时保留目标 FS 和 GS 的基址。读取 ContextFlags、复制请求组和写入样本调试字段沿本帧的访问异常边界处理。
+
+```c
+/* wow64/handler/thread.c，AMD64 原生 ntdll 调用均从普通定义取实际地址。 */
+typedef NTSTATUS (NTAPI *nt_suspend_resume_t)(HANDLE, PULONG);
+typedef NTSTATUS (NTAPI *nt_context_t)(HANDLE, PCONTEXT);
+
+static NTSTATUS NTAPI hook_ntdll_nt_suspend_thread(HANDLE thread, PULONG previous_count);
+static NTSTATUS NTAPI hook_ntdll_nt_resume_thread(HANDLE thread, PULONG previous_count);
+static NTSTATUS NTAPI hook_ntdll_nt_get_context_thread(HANDLE thread, PCONTEXT context);
+static NTSTATUS NTAPI hook_ntdll_nt_set_context_thread(HANDLE thread, PCONTEXT context);
+static NTSTATUS guest_context_flags(const CONTEXT *guest, DWORD *flags);
+static NTSTATUS guest_context_copy(CONTEXT *destination, CONTEXT *source, DWORD flags,
+    const uint64_t *debug);
+static NTSTATUS thread_context(void *uc, CONTEXT *guest, bool output);
+
+HANDLER_INSTRUCTION_ENTRY(wow64_nt_suspend_thread_instruction,
+    hook_ntdll_nt_suspend_thread, (HANDLE thread, PULONG previous_count), 2, 0)
+HANDLER_INSTRUCTION_ENTRY(wow64_nt_resume_thread_instruction,
+    hook_ntdll_nt_resume_thread, (HANDLE thread, PULONG previous_count), 2, 0)
+HANDLER_INSTRUCTION_ENTRY(wow64_nt_get_context_thread_instruction,
+    hook_ntdll_nt_get_context_thread, (HANDLE thread, PCONTEXT context), 2, 0)
+HANDLER_INSTRUCTION_ENTRY(wow64_nt_set_context_thread_instruction,
+    hook_ntdll_nt_set_context_thread, (HANDLE thread, PCONTEXT context), 2, 0)
+
+/* wow64/native.h，固定 ABI 调用借用当前 GUEST 帧及目标 Uc。
+ * uc 是 PE32 所有者的借用指针，仅由该所有者解引用。
+ * debug 指向六项 DR0/1/2/3/6/7；空指针表示本次不消费调试组。 */
+void wow64_x86_thread_suspend(HANDLE thread);
+void wow64_x86_thread_resume(HANDLE thread);
+void *wow64_x86_thread_uc(HANDLE thread);
+void wow64_x86_thread_cpu_get(void *uc, runtime_cpu_state_t *cpu, uint64_t *debug);
+void wow64_x86_thread_cpu_set(void *uc, const runtime_cpu_state_t *cpu, const uint64_t *debug);
+```
+
 ## 执行流程
 
 ### 线程函数控制流交接图
 
-Get/Set 在本次 GUEST handler 的真实调用帧中调用原目标。原调用承担本次真实请求的系统行为；其成功返回后，handler 按线程对象身份取得目标唯一 Uc，再读取或提交逻辑寄存器，并转换本次系统 CONTEXT。自定义 CPU 任务只访问已有数据，不运行 Unicorn、用户 hook 或目标线程，因此不切回 HOST，也不为内部结构访问切换 ABI。调用方样本负责目标线程的同步及资源寿命。
+Get/Set 在本次 GUEST handler 的真实调用帧中调用原目标。原调用承担本次真实请求的系统行为。其成功返回后，handler 按线程对象身份取得目标唯一 Uc，再读取或提交逻辑寄存器，并转换本次系统 CONTEXT。自定义 CPU 任务在 GUEST 执行。PE32 的 AMD64 入口通过固定 ABI 调用 PE32 所有者访问唯一 Uc，两端的 SDK 现场分别在其实际调用点解释。调用方样本负责目标线程的同步及资源寿命。
 
 ```mermaid
 flowchart TD
@@ -215,7 +254,7 @@ x86 Set 依照[系统现场合入规则](../context.md#现场导出导入与-hos
 
 ### VEH 链首维护
 
-RtlAddVectoredExceptionHandler 在真实注册成功且 First 非零后，由本次 ABI 的真实调用帧直接调用 [runtime_veh_rehead](../context.md#veh-链维护)，将所属 Windows 链上的后端 VEH 重新置首。各后端的承载 ABI 共用 context_veh.c 的链首维护算法。WoW64 只登记和维护 x86 异常链，不登记 AMD64 VEH，不监控 AMD64 RtlAddVectoredExceptionHandler，也不在该原调用后执行链首重排。原注册失败或 First 为零时直接返回原结果。
+受监控的 RtlAddVectoredExceptionHandler 在真实注册成功且 First 非零后，由本次 ABI 的真实调用帧直接触发[所属链的链首维护](../context.md#veh-链维护)。原注册失败或 First 为零时直接返回原结果。PE32 的 x86 链由 `context_veh.c` 登记和维护，AMD64 VEH 由 AMD64 context 初始化登记。该链的调用监控范围以 [内置登记](api_exports.md#内置登记)为准。
 
 AddVectoredExceptionHandler 的真实登记和我方 NX 链首维护由 runtime 的同原型入口完成，RemoveVectoredExceptionHandler 与 VCH 交 Windows；不改变既定异常认领范围。Windows 对非零 First 及实际返回值的定义见 [AddVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-addvectoredexceptionhandler) 和 [RemoveVectoredExceptionHandler](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-removevectoredexceptionhandler)。
 
@@ -223,7 +262,7 @@ VCH 专项适配暂不纳入当前设计和审计范围，实际样本触发后�
 
 ## 状态、所有权与期限
 
-Suspend 保存的 HOST 系统现场由目标 `context_thread_env_t.host_context` 唯一持有，与普通切换共用，Resume 读取并安装，包含硬件调试组；非 CPU 环境复用目标既有 context 字段，handler 不维护挂起计数或额外阶段，见[线程职责](#线程职责)。现场内容从成功捕获到对应恢复安装期间有效，存储跨 Uc 关闭保留，解除配对释放。该槽在普通切出时保存真实 HOST 续行，在暂停后保存被中断 HOST 指令的现场；两种用途按实际恢复所需组写入，均不建立 GUEST CPU 镜像。Get/Set 的临时 CPU 值使用已有 `runtime_cpu_state_t`，虚拟调试寄存器直接在目标 Uc 与本帧 CONTEXT 之间转换；不建立 CPU/debug 中转包、参数包、found 输出槽或 read/write owner 入口。`runtime_thread_find` 返回目标记录的借用指针，handler 读取其中的唯一 Uc；本次消费者不经宿主宽度收窄，不重复定位同一目标。Get/Set 的临时 CPU 和 CONTEXT 由本次调用帧持有，不保存线程期 GUEST CPU 镜像。
+Suspend 保存的系统现场由目标 context 按实际位数持有，与该位数的普通 HOST 续行共用同一槽。现场从成功捕获到 Resume 安装期间有效，所属存储跨 Uc 关闭保留，解除配对释放。非 CPU 环境使用同一目标的 context 字段，挂起计数归 Windows。Get/Set 的临时 `runtime_cpu_state_t` 和 CONTEXT 由本次调用帧持有，虚拟调试寄存器直接在目标 Uc 与本帧 CONTEXT 之间转换。`runtime_thread_find` 返回目标记录的借用指针，供 handler 消费其中的唯一 Uc。见 [HOST 现场的唯一存储](../context.md#host-现场的唯一存储)。
 
 ### 线程接口
 

@@ -1,6 +1,6 @@
 # 硬件画像与处理器
 
-目标实现：`src/backend/runtime/handler/hardware/`，含 `hardware.c`、`hardware_topology.c` 和 `hardware_query.c`。公共声明归 `hardware.h`，目录字段、目录布局与分类枚举由 `hardware_query.c` 文件私有持有，文件私有声明归各自 `.c`。本页对应 `hardware.c`，维护唯一画像、处理器能力与 CPUID 合成、设备身份与设备 IO 输出接口及初始化；其余源文件的内容分别在 [hardware_topology](hardware_topology.md) 和 [hardware_query](hardware_query.md) 中维护。
+目标实现：`src/backend/runtime/handler/hardware/`，含 `hardware.c`、`hardware_device.c`、`hardware_topology.c` 和 `hardware_query.c`。公共声明归 `hardware.h`，目录字段、目录布局与分类枚举由 `hardware_query.c` 文件私有持有，文件私有声明归各自 `.c`。本页对应 `hardware.c`，维护唯一画像、处理器能力与 CPUID 合成、设备身份与设备 IO 输出接口及初始化；其余源文件的内容分别在 [hardware_topology](hardware_topology.md) 和 [hardware_query](hardware_query.md) 中维护。
 
 > 所属：[handler 共同边界](../handler.md)。
 
@@ -15,7 +15,8 @@ hardware 是 handler 内的唯一硬件画像来源：固定字段、缓存规�
 
 | 实现文件 | 职责 |
 |---|---|
-| `hardware.c` | 唯一画像、处理器能力与CPUID合成、CPU/GPU/磁盘固定身份生成、UTF-8与ACP输出、设备IO所需固定结构和同步输出 |
+| `hardware.c` | 唯一画像、处理器能力与CPUID合成、CPU/GPU/磁盘固定身份生成、UTF-8 与 ACP 输出 |
+| `hardware_device.c` | 设备 IO 所需固定结构和同步输出 |
 | `hardware_topology.c` | 固定核心、缓存及处理器组拓扑编码 |
 | `hardware_query.c` | 固定注册表目录、名称匹配和字段生成 |
 
@@ -31,7 +32,7 @@ hardware 是 handler 内的唯一硬件画像来源：固定字段、缓存规�
 
 ## 类型与接口
 
-hardware.h 声明唯一画像、处理器能力、Windows/COM 输出入口与专项数据生成接口；hardware_query.c 文件私有持有目录、字段与查询类型。`hardware_cpuid` 负责画像合成。通用 Windows API 的同原型 handler 按 registry、device、volume、system、process 和 display 文件分工，这些入口在 handler 整体内负责原调用、输出布局及日志。设备/注册表字段、目录选择、PCI/磁盘/CPU 身份、SetupAPI 属性、ANSI 值及拓扑生成算法均只编译为当前后端的承载 ABI，供所属 handler 在真实 GUEST 帧消费。原生 x64 后端继续使用同源算法和自己的实际系统布局。
+hardware.h 声明唯一画像、处理器能力、Windows/COM 输出入口与专项数据生成接口；hardware_query.c 文件私有持有目录、字段与查询类型。`hardware_cpuid` 负责画像合成。通用 Windows API 的同原型 handler 按 registry、device、volume、system、process 和 display 文件分工，这些入口在 handler 整体内负责原调用、输出布局及日志。设备与拓扑生成器按实际 SDK 布局编译，消费同一个只读画像。PCI、磁盘与 CPU 身份、SetupAPI 属性和 ANSI 值沿承载 ABI 交给对应 handler。PE32 的 AMD64 注册表 NT 入口按固定原型借用 PE32 所有者的目录和值生成器。
 
 ### 必需硬件画像
 
@@ -123,7 +124,7 @@ static inline unsigned hardware_logical_processors(void);
 /* 当前HOST/GUEST直接调用，无项目锁、非VEH，不执行Uc/guest/用户hook。
  * regs是当前Uc型号的四个CPUID输出槽，原地应用一次画像；不切ABI或上下文。 */
 void hardware_cpuid(unsigned leaf, unsigned sub, unsigned * regs);
-/* 先uc_win_x86_cpuid读取当前Uc的原始型号，再hardware_cpuid应用一次画像；不执行用户hook。 */
+/* uc_win_cpuid 读取当前 Uc 的原始型号，hardware_cpuid 应用一次画像。 */
 void hardware_query_cpuid(unsigned leaf, unsigned sub, unsigned * regs);
 /* feature 为 Windows PF 编号；读取同一 CPUID 数据及 Windows 可用性，返回 BOOL。
  * 共享页的ProcessorFeatures[0..63]与IsProcessorFeaturePresent消费同一查询结果。 */
@@ -164,7 +165,7 @@ const hardware_cache_profile_t * hardware_scope_l2(hardware_cache_scope_t scope)
 
 ### 处理器计算的私有声明
 
-以下定义归 `hardware.c`。id_bits、smt_bits、core_bits 从固定画像计算编号位宽；cpuid_cache、cpuid_topology 按 sub 填写调用方本次四个输出槽。hardware_scope_l2 按 scope 返回同一 caches 数组的规格，CPUID 与本模块拓扑共同读取，不复制缓存目录。
+以下定义归 `hardware.c`。id_bits、smt_bits、core_bits 从固定画像计算编号位宽；cpuid_cache、cpuid_topology 按 sub 填写调用方本次四个输出槽。`hardware_topology.c` 的 hardware_scope_l2 按 scope 返回同一 caches 数组的规格，CPUID 与本模块拓扑共同读取，不复制缓存目录。
 
 ```c
 static unsigned id_bits(unsigned count);
@@ -245,7 +246,7 @@ void hardware_init(void);
 一次 `hardware_device_output` 同时完成范围选择与固定输出生成；受控范围为[画像入口](#画像入口)列出的控制码、PropertyStandardQuery 与四项存储属性。
 
 ```c
-/* hardware.c 的生成器由两个设备 IO handler 在原线程的 GUEST 调用帧中调用。
+/* hardware_device.c 的生成器由两个设备 IO handler 在原线程的 GUEST 调用帧中调用。
  * 调用时不持有项目锁，也不在 VEH 中执行。
  * true：本次已生成最终 NTSTATUS 与实际交付 bytes，包括缓冲不足或部分输出；
  * false：表外请求，未写 guest 输出，调用方以原形参直接调用原 API，忽略 status / bytes。
@@ -254,9 +255,9 @@ bool hardware_device_output(ULONG control, const void * input, void * output,
     ULONG capacity, NTSTATUS * status, uint64_t * bytes);
 ```
 
-DeviceIoControl 与 NtDeviceIoControlFile 的实际 handler 调用同一 `hardware_device_output` 生成器；生成器使用承载 ABI 的普通输入指针，字节数按[数据访问与执行上下文](../../../../architecture.md#数据访问与执行上下文)保留其计数宽度，返回之后才按实际 Win32/NT 输出槽宽度写出结果。Win32 入口使用 status / bytes 填写 returned、OVERLAPPED 与 BOOL；失败时将 BUFFER_OVERFLOW 映射为 ERROR_MORE_DATA，其余缓冲不足结果映射为 ERROR_INSUFFICIENT_BUFFER，成功时不改 LastError。
+DeviceIoControl 与 NtDeviceIoControlFile 的实际 handler 调用同一设备生成器。PE32 的 AMD64 NT handler 调用同源编译的 `wow64_native_hardware_device_output`，签名与上面一致。生成器使用实际 ABI 的普通输入指针，字节数按[数据访问与执行上下文](../../../../architecture.md#数据访问与执行上下文)保留其计数宽度，返回之后才按实际 Win32/NT 输出槽宽度写出结果。Win32 入口使用 status / bytes 填写 returned、OVERLAPPED 与 BOOL；失败时将 BUFFER_OVERFLOW 映射为 ERROR_MORE_DATA，其余缓冲不足结果映射为 ERROR_INSUFFICIENT_BUFFER，成功时不改 LastError。
 
-各后端的受监控 NT 入口填写其承载 ABI 的 IO_STATUS_BLOCK（IOSB），并直接返回生成器给出的同一 NTSTATUS。Win32 的实际错误输出由入口写入。长度协议见[失败边界](#失败边界)，卷信息入口独立按信息类生成。
+各后端的受监控 NT 入口填写实际 ABI 的 IO_STATUS_BLOCK（IOSB），并直接返回生成器给出的同一 NTSTATUS。Win32 的实际错误输出由入口写入。长度协议见[失败边界](#失败边界)，卷信息入口独立按信息类生成。
 
 #### 画像的匿名局部布局
 
@@ -274,7 +275,7 @@ union {
 #### 设备 IO 的私有声明
 
 ```c
-/* runtime/handler/hardware/hardware.c 的文件私有声明。 */
+/* runtime/handler/hardware/hardware_device.c 的文件私有声明。 */
 /* geometry 填本次固定几何；descriptor_string 在 bytes+offset 写 ACP 文本，
  * 返回下一字节偏移；缓冲属于本次设备输出，编码失败沿既定边界。 */
 static void geometry(DISK_GEOMETRY * output);
@@ -290,7 +291,7 @@ static ULONG descriptor_string(BYTE * bytes, ULONG offset, const wchar_t * text)
 ```mermaid
 flowchart TD
     INIT["HOST：hardware_init"] -.-> PROFILE["唯一 g_hardware_profile<br/>及初始化后的处理器配置"]
-    CPUQ["HOST：仿真 CPUID<br/>GUEST：API / WMI / 共享页查询"] --> CPUID["hardware_query_cpuid<br/>uc_win_x86_cpuid：型号原始数据<br/>→ hardware_cpuid：应用一次画像"]
+    CPUQ["HOST：仿真 CPUID<br/>GUEST：API / WMI / 共享页查询"] --> CPUID["hardware_query_cpuid<br/>uc_win_cpuid：型号原始数据<br/>→ hardware_cpuid：应用一次画像"]
     PROFILE -.-> CPUID
     CALL["GUEST：原 API / COM 方法 → dispatch / 同原型入口 → 画像 handler"] --> HIT{"命中画像范围？"}
     HIT -->|是| GEN["读取只读画像与属性定义<br/>生成结构、所需长度、状态和格式化日志"]
@@ -408,7 +409,7 @@ CPUID 先归一化叶号。高于画像最大基本叶（cpuid_max_basic）且�
 
 CPUID 在仿真中执行，后端不追踪宿主线程实际所在的处理器，而是统一报告当前逻辑处理器为 0（P 核 0 的第一个线程，x2APIC ID 0）。画像 x2APIC 编号与[本模块拓扑记录](hardware_topology.md#拓扑记录)的逻辑处理器编号一致（SMT 位宽 1，核心位宽 4，Core 层位移 5，共 24 个逻辑处理器）。这是画像自定的一致编号，不表示 i9-12900K 实物的 APIC 编号。叶 4 的 L1 / L2 共享数与 0xB 的 SMT 位宽一致，L3 共享数与 Core 层位移一致。
 
-GUEST API、WMI 与 HOST 的共享页格式化都直接调用 `hardware_query_cpuid`：先借用本线程唯一 Uc，由 `uc_win_x86_cpuid` 取得型号原始结果，再由 `hardware_cpuid` 在同一输出中应用一次画像。原始查询接口不重复合成画像；输出槽仅本次借用，内部非法取址沿产生链修复，不转换为查询失败结果。没有 leaf/sub 中转结构、HOST 查询服务或输出复制往返，不为读取型号数据切位数或线程上下文。`hardware_processor_feature` 直接调用同一数据查询，不保存环境选择回调。
+GUEST API、WMI 与 HOST 的共享页格式化都直接调用 `hardware_query_cpuid`：先借用本线程唯一 Uc，由 `uc_win_cpuid` 取得型号原始结果，再由 `hardware_cpuid` 在同一输出中应用一次画像。原始查询接口不重复合成画像；输出槽仅本次借用，内部非法取址沿产生链修复，不转换为查询失败结果。没有 leaf/sub 中转结构、HOST 查询服务或输出复制往返，不为读取型号数据切位数或线程上下文。`hardware_processor_feature` 直接调用同一数据查询，不保存环境选择回调。
 
 实例上注册的 CPUID `UC_HOOK_INSN` 返回 1 时以 hook 写入的寄存器为准，不经本表（见 [事件处理](../../execute.md#事件处理)）。
 

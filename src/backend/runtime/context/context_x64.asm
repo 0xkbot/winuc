@@ -1,7 +1,7 @@
 EXTERN context_host_offset:DWORD
 EXTERN context_record_offset:DWORD
 EXTERN common_thread_tls:PROC
-EXTERN context_transfer:PROC
+EXTERN context_switch:PROC
 EXTERN context_first_landing:PROC
 
 .code
@@ -20,10 +20,8 @@ context_host_capture PROC
     mov [rcx+0f0h], r15
     mov rax, [rsp]
     mov [rcx+0f8h], rax
-    mov ax, cs
-    mov [rcx+38h], ax
-    mov ax, ss
-    mov [rcx+42h], ax
+    mov WORD PTR [rcx+38h], cs
+    mov WORD PTR [rcx+42h], ss
     pushfq
     pop rax
     and eax, 0fffffeffh
@@ -46,16 +44,16 @@ context_landing PROC
     cmp DWORD PTR [r8+30h], 0
     je first_landing
     mov r11d, [context_record_offset]
-    mov rcx, [rax+r11]
+    lea rcx, [rax+r11]
     xor edx, edx
-    call context_transfer
+    call context_switch
 first_landing:
     call context_first_landing
 context_landing ENDP
 
 EXTERN runtime_exception_raise:PROC
-PUBLIC context_exception_call
-context_exception_call PROC FRAME
+PUBLIC runtime_exception_entry
+runtime_exception_entry PROC FRAME
     mov [rsp], rdx
     push rbp
     .pushreg rbp
@@ -69,7 +67,7 @@ context_exception_call PROC FRAME
     mov rdx, [rax+8]
     mov r8, [rax+10h]
     call runtime_exception_raise
-context_exception_call ENDP
+runtime_exception_entry ENDP
 
 EXTERN runtime_access_guest:PROC
 EXTERN runtime_atomic_guest:PROC

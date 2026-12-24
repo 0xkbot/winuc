@@ -41,7 +41,7 @@ runtime_memory_view_t runtime_memory_query(gaddr_t address);
 void memory_query_information(gaddr_t address, MEMORY_BASIC_INFORMATION64 * info);
 bool memory_protect_range(gaddr_t address, uint64_t size, DWORD protection, DWORD * old);
 #if !defined(_WIN64)
-static inline bool memory_uses_amd64(gaddr_t address, uint64_t size)
+static inline bool memory_range_exceeds_pe32(gaddr_t address, uint64_t size)
 {
     return address > UINTPTR_MAX || size > UINTPTR_MAX || size > UINT64_C(0x100000000) - address;
 }
@@ -62,14 +62,8 @@ typedef struct region_info {
     gaddr_t base; /* region 写者发布的块首地址；查找/快照按值复制，副本不延长原表借用。 */
     uint64_t size;                 // region 发布的当前块范围，不随 HOST 指针宽度收窄
     bool current_x, allocation_x;   // region 发布当前/登记 X；供取指和查询视图读取
-    bool host_x;                    // 样本改过的普通模块映像页：保留宿主 X、不去 X；memory_track_code 写，
-                                    // Protect HOOK 读并以原请求直接调用；其余块为 false
+    bool host_x;                    // 样本改过的普通模块映像页：改权完成时登记，后续改权保留宿主 X。
 } region_info_t;
-
-
-/* memory.h；本线程、无后端锁、非 VEH。系统查询与撤 X 在锁外完成，
- * 实际失败沿原有致命边界处理；不转移资源所有权。 */
-bool memory_track_code(gaddr_t p, uint64_t n);
 
 typedef struct memory_mapping memory_mapping_t;
 /* 本线程、无项目锁、非 VEH；系统查询/撤 X 实际失败沿 common 致命边界。 */
@@ -110,7 +104,7 @@ DWORD memory_uc_protection(uint32_t perms);
 bool runtime_teb_page(gaddr_t page);
 /* 按 address/size 读取 GUEST 环境字段或实际页；不取得对象，原生异常交系统。
  * 样本 PE 对应的静态 TLS 根字段按实际重叠字节处理：
- * allocation 非空或 root_written 为 true 时返回 runtime_tls_view.root，
+ * allocation 非空或 root_written 为 true 时返回 context.guest_tls.root，
  * 否则读取真实 TEB 当前字段，不返回初始化快照。
  * 只使用该固定 PE 的字段宽度；PE32 切入 AMD64 不增加另一套样本表。 */
 uint64_t runtime_redirect_read(uint64_t address, unsigned size);
@@ -157,14 +151,17 @@ void region_allocate(gaddr_t p, uint64_t n, DWORD type, bool x);
 void region_remove(gaddr_t p, uint64_t n);
 void region_track(gaddr_t p, uint64_t n, bool host_x);
 bool region_lookup(gaddr_t p, region_info_t * out);
+/* address < limit. Return the block or gap's exclusive end, cut at limit and
+ * the table boundary. Copy out only on a hit. No table borrow survives return. */
+bool region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop);
 /* 当前线程 HOST、无项目锁、非 VEH；size 为输入上限。
  * 返回 managed/current_x 一致的连续长度；缺口输出 false/false，不取得资源。 */
 uint64_t region_access_segment(gaddr_t address, uint64_t size,
     bool * managed, bool * current_x);
 /* HOST 或 GUEST 普通帧，无项目锁、非 VEH。按地址升序复制本次枚举的可见范围。
- * x86 只取 4 GiB 以下的部分，AMD64 取全部。count 是已复制块数。
+ * include_high 决定是否包含 4 GiB 以上的部分。count 是已复制块数。
  * 返回前结束表借用，调用方用 common_free 释放数组。 */
-region_info_t * region_snapshot(bool amd64, uint64_t * count);
+region_info_t * region_snapshot(bool include_high, uint64_t * count);
 /* Current instruction's HOST frame; native page access executes once in GUEST.
  * Normal return carries the actual value/completed store; native exceptions stay with Windows. */
 uint64_t runtime_access_read(uc_engine * uc, uint64_t address, unsigned size);
@@ -180,7 +177,7 @@ typedef struct runtime_cache_event {
     uint64_t readers; /* 发布时登记的实例数；sync/detach在cache锁内递减，归零后锁外释放。后建Uc没有旧TB，不引用旧事件。 */
     bool all; /* 全清事件置 true：覆盖共享 section 的执行别名，或范围超过页数上限升级；普通范围不合并不相交修改，只失效相交 TB。 */
 } runtime_cache_event_t;
-/* 缓存登记节点，记录在全局线程记录 runtime_thread_record_t.cache 字段中；HOST/GUEST 发布者共享访问，
+/* 缓存登记节点，位于静态 TLS 内嵌的 runtime_thread_record_t.cache；HOST/GUEST 发布者共享访问，
  * 全部字段由同一 cache 叶锁保护。Uc 取自所属记录的 runtime_thread_uc（按记录布局反查），不另存副本。 */
 typedef struct runtime_cache_registration {
     struct runtime_cache_registration * next; /* attach/detach 维护进程登记链，仅借用各线程记录。 */

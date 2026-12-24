@@ -1,6 +1,24 @@
 #include "hardware.h"
 #include <string.h>
 
+#if defined(WINUC_WOW64_NATIVE)
+#include "backend/runtime/wow64/handler/policy.h"
+#define hardware_scope_l2 native_scope_l2
+#define hardware_processor_mask wow64_native_processor_mask
+#define hardware_relation_known wow64_native_relation_known
+#define hardware_topology_write wow64_native_topology_write
+#define HARDWARE_SCOPE_LINKAGE static
+#else
+#define HARDWARE_SCOPE_LINKAGE
+#endif
+
+HARDWARE_SCOPE_LINKAGE const hardware_cache_profile_t *hardware_scope_l2(hardware_cache_scope_t scope)
+{
+    for (unsigned i = 0; i < 7; ++i)
+        if (g_hardware_profile.caches[i].scope == scope && g_hardware_profile.caches[i].level == 2)
+            return &g_hardware_profile.caches[i];
+    __builtin_unreachable();
+}
 /* One call owns the records; cache references borrow the immutable profile. */
 typedef struct topo_record {
     LOGICAL_PROCESSOR_RELATIONSHIP kind;
@@ -28,6 +46,7 @@ static uint64_t cores_mask(unsigned c, unsigned count)
     return mask;
 }
 uint64_t hardware_processor_mask(void) { return (1ULL << hardware_logical_processors()) - 1; }
+#if !defined(WINUC_WOW64_NATIVE)
 unsigned hardware_signature_family(void)
 {
     unsigned base = (g_hardware_profile.cpu_signature >> 8) & 15;
@@ -39,6 +58,7 @@ unsigned hardware_signature_model(void)
     return ((g_hardware_profile.cpu_signature >> 4) & 15) |
         ((family == 6 || family == 15) ? (g_hardware_profile.cpu_signature >> 12) & 0xf0 : 0);
 }
+#endif
 bool hardware_relation_known(LOGICAL_PROCESSOR_RELATIONSHIP relation)
 {
     return relation == RelationProcessorCore || relation == RelationNumaNode || relation == RelationCache

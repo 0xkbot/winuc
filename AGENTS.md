@@ -12,17 +12,17 @@ WinUc 在同一进程中衔接 Unicorn 仿真与真实 Windows 执行。每个�
    继续执行既需要 CPU 现场，也需要所属端实际续行所需的栈、TLS、错误值和异常环境。HOST/GUEST 按各自续行需要保存、恢复现场与环境，具体状态的隔离范围见[项目边界](#项目边界)；同一真实线程、同一 Uc 或共同内部存储不合并两端执行归属。Windows CONTEXT 只是 CPU 现场的系统表示。Windows 已维护的真实调用帧、异常分派、展开和系统转换状态继续由系统管理，后端只保存交接实际需要的内容。
 
 2. **只有 HOST/GUEST 之间切换线程上下文，线程内部按实际 ABI 交接。**
-   后端唯一的上下文切换是 HOST/GUEST 交接：保存来源端必要现场与环境，安装目标端执行模式、寄存器、独立栈和线程环境，到达目标续行即完成切换。x86↔x64 属于所在端内部的 ABI 交接，不因改变执行位数产生 HOST32/HOST64、GUEST32/GUEST64 或第三套线程上下文。普通 ABI 所需的寄存器使用及保留由本次真实调用帧承担，不额外捕获或安装线程上下文；Unicorn 的指令执行和公开寄存器/context 接口继续操作同一 GUEST 逻辑 CPU。
+   后端唯一的上下文切换是 HOST/GUEST 交接：保存来源端必要现场与环境，安装目标端寄存器、独立栈和线程环境，到达目标续行即完成切换。当前线程交接的来源点与目标落点采用同一实际 CPU 模式。切出以 GUEST 目标 CS 选择模式，NX 交回以系统交付的 GUEST 来源 CS 选择模式。跨位数交回时，原 HOST 保存现场和仍存活的调用帧提供同位数的等效恢复现场。x86↔x64 属于所在端内部的 ABI 交接，不因改变执行位数产生 HOST32/HOST64、GUEST32/GUEST64 或第三套线程上下文。普通 ABI 所需的寄存器使用及保留由本次真实调用帧承担，不额外捕获或安装线程上下文；Unicorn 的指令执行和公开寄存器/context 接口继续操作同一 GUEST 逻辑 CPU。
 
    两端分别恢复各自实际现场和环境。函数参数、对齐、shadow space、调用帧和返回值由实际 ABI 调用点处理；ABI 一致直接调用，不一致仅适配该原型的实际差异，不把 ABI 交接设计成另一套线程上下文切换，也不建立通用调用包、远跳转操作数包、备用栈、通用目标栈或自动回切协议。
 
 3. **当前实现按 32 位与 64 位分别构建和执行，平台范围与上下文归属分别定义。**
-   Python、后端与样本的装载和原生入口使用配套位数。PE32 在同一 Uc 内按实际 CS 仿真 x86 和 AMD64 指令，并承载 AMD64 HOST 内存操作及高地址 region 表。PE32+ 使用本构建的 AMD64 路径。PE32 已配对线程按实际目标 ABI 交接普通 AMD64 原生调用，普通 NT 日志消费 AMD64 调用帧，仿真故障使用实际 GUEST 模式投递，未处理通知沿 x86 回调。32 位程序在 Windows/Wine 上仍使用系统 WoW64，普通 x86 API 的系统转换、工作栈及返回由系统维护。普通 HOST 续行按实际交接点的 ABI 保存，GUEST 现场由同一 Uc 持有，切换恢复目标端自己的栈、寄存器与环境。
+   Python、后端与样本的装载和原生入口使用配套位数。PE32 在同一 Uc 内按实际 CS 仿真 x86 和 AMD64 指令，并承载 AMD64 HOST 内存操作及高地址 region 表。PE32+ 使用本构建的 AMD64 路径。PE32 按实际目标 ABI 交接 AMD64 原生调用，NT 日志和干预消费 AMD64 调用帧，仿真故障使用实际 GUEST 模式投递，未处理通知沿 x86 回调。已发布 PE32 模块 TLS 的线程可从首次 AMD64 受管 NX 接入。32 位程序在 Windows/Wine 上仍使用系统 WoW64，普通 x86 API 的系统转换、工作栈及返回由系统维护。普通 HOST 续行按实际交接点的 ABI 保存，GUEST 现场由同一 Uc 持有，切换恢复目标端自己的栈、寄存器与环境。
 
-   以上描述当前实现范围，不将位数定义为线程上下文归属。WoW64 跨模式扩展按[设计草案](docs/wow64-design.md)推进；已接入的 HOST 地址路径见[内存契约](docs/modules/L2-runtime/memory/uc_memory.md#amd64-host-地址访问)，已配对的 AMD64 原生往返见 [context 契约](docs/modules/L2-runtime/context.md#已配对线程的-amd64-原生往返)。
+   以上描述当前实现范围，不将位数定义为线程上下文归属。WoW64 跨模式扩展按[已确认设计](docs/wow64-design.md)推进；已接入的 HOST 地址路径见[内存契约](docs/modules/L2-runtime/memory/uc_memory.md#amd64-host-地址访问)，已配对的 AMD64 原生往返见 [context 契约](docs/modules/L2-runtime/context.md#已配对线程的-amd64-原生往返)。
 
 4. **普通函数按真实地址连接实际 ABI 调用链。**
-   runtime 按后端承载 ABI 登记实际模块、目标地址、handler 与签名：32 位后端登记 x86，64 位后端登记 AMD64。普通调用使用当前实际 ABI 对应的系统入口。PE32 的 AMD64 单元从本进程已加载的 x64 ntdll 绑定原生入口，并按实际地址观察普通 NT 调用。函数参数、回调、调用帧和返回值遵循调用点的真实 ABI。
+   runtime 按实际调用 ABI 登记模块、目标地址、handler 与签名。PE32 的 x86 和 PE32+ 的 AMD64 路径保持本位数的完整监控。普通调用使用当前实际 ABI 对应的系统入口。PE32 的 AMD64 单元从本进程已加载的 x64 ntdll 绑定原生入口，并按实际地址观察普通 NT 调用、执行既定 NT 干预。函数参数、回调、调用帧和返回值遵循调用点的真实 ABI。
 
 5. **内部对象使用承载 ABI 的原生布局。**
    普通结构、对象指针、函数指针及内部接口使用承载 ABI 的原生类型：PE32 为32位指针，PE32+ 为64位指针；SDK 类型按实际接口使用。GUEST 地址数值和 CPU 寄存器保留所需宽度，uint64_t 数值字段不等于64位 C 指针。两种构建各有自身对象，不共享进程内布局，不建立跨位数字段视图或对象副本。
@@ -33,12 +33,12 @@ WinUc 在同一进程中衔接 Unicorn 仿真与真实 Windows 执行。每个�
    寻址、ABI 与对象布局分别沿实际访问链和声明分析。先确认访问所属端、实际 CPU 模式、调用目标及 ABI，再确认地址来源、数值宽度和被消费对象的承载布局。只有具体路径发生地址截断、以错误字段宽度或偏移解释对象，才报告对应问题。HOST 保留 x86 调用链、存在64位数值、对象由 HOST 建立或 SDK 随目标不同，都不能单独证明需要扩大普通指针或新增转换。最小编译实验只能说明该目标表达式的行为，不能证明项目存在该执行路径。
 
 7. **callback 与异常沿 GUEST 的真实调用环境继续。**
-   Windows 调用样本 callback 时，其调用帧、栈、TLS、错误值和异常现场都属于 GUEST。在后端异常处理范围内，受管入口触发我方 NX 后，后端保存实际 GUEST 现场，经同一上下文切换恢复 HOST，由同一 Uc 仿真 callback；需要原生续行时恢复 GUEST，沿原 Windows 调用帧继续。异常分派、处理、恢复和展开同样由所属端 Windows/Wine 原流程承担。PE32 已配对线程的 AMD64 原生往返由 AMD64 VEH 认领实际受管 NX。未被原 UC hook 消费的仿真故障按实际 GUEST 模式转换并投递 Windows。未处理通知使用构建的承载 ABI，实际进入 SetUnhandledExceptionFilter 登记的回调并满足[通知消费者条件](docs/modules/L2-runtime/exception.md#未处理异常通知)时，读取系统交付的记录和故障现场，经同一切换转换为 UC 通知。通知不代表修复、恢复或调用完成；样本专用修复策略属于仓库外代码，不建立额外异常上下文、切换或展开协议。
+   Windows 调用样本 callback 时，其调用帧、栈、TLS、错误值和异常现场都属于 GUEST。在后端异常处理范围内，受管入口触发我方 NX 后，后端保存实际 GUEST 现场，经同一上下文切换恢复 HOST，由同一 Uc 仿真 callback；需要原生续行时恢复 GUEST，沿原 Windows 调用帧继续。异常分派、处理、恢复和展开同样由所属端 Windows/Wine 原流程承担。PE32 的 AMD64 VEH 按受管范围认领 AMD64 NX，处理已配对线程的交回及 PE32 模块 TLS 已发布后的首次接入。未被原 UC hook 消费的仿真故障按实际 GUEST 模式转换并投递 Windows。未处理通知使用构建的承载 ABI，实际进入 SetUnhandledExceptionFilter 登记的回调并满足[通知消费者条件](docs/modules/L2-runtime/exception.md#未处理异常通知)时，读取系统交付的记录和故障现场，经同一切换转换为 UC 通知。通知不代表修复、恢复或调用完成；样本专用修复策略属于仓库外代码，不建立额外异常上下文、切换或展开协议。
 
 8. **系统调用是 ABI 不同的特殊函数调用，统一由 call 处理。**
-   同一个受监控 NT 函数支持普通函数指针调用与直接系统调用。普通模式以真实函数地址为键，syscall 模式以承载 ABI 的系统调用号为键；两类项复用 `api_export_t`、`api_export_define_t` 和 `api_export_module_t` 布局，由两类登记区分，不增加模式或覆盖字段。`API_EXPORT` 与 `API_SYSCALL` 登记各自实际 ABI 入口所需的 handler 和签名，必要参数差异在实际调用点处理，干预进入同一 handler 主体；原函数地址始终从普通定义取得。初始化只解析受监控 ntdll：WoW64 使用实际 x86 ntdll，原生 x64 后端使用实际 AMD64 ntdll，各建立一份监控服务号索引。Windows 10+ 与固定 Wine 均从本进程真实服务入口读取编号，不硬编码、不维护版本差异表，也不按导出序号、地址排序或相邻服务推算。执行时只对承载 ABI 的系统调用以完整 EAX 查询监控项，hook 或 signature 是否非空仅表达本模式的监控覆盖。索引及定义引用随实际模块登记和移除维护，见[系统调用索引与登记](docs/modules/L2-runtime/api.md#系统调用索引与登记)。
+   同一个受监控 NT 函数支持普通函数指针调用与直接系统调用。普通模式以真实函数地址为键，syscall 模式以实际指令 ABI 的系统调用号为键；两类项复用 `api_export_t`、`api_export_define_t` 和 `api_export_module_t` 布局，由两类登记区分，不增加模式或覆盖字段。`API_EXPORT` 与 `API_SYSCALL` 登记各自实际 ABI 入口所需的 handler 和签名，必要参数差异在实际调用点处理，干预进入同一 handler 主体；原函数地址始终从普通定义取得。初始化按实际 ABI 解析本进程受监控的 ntdll。PE32 分别使用本进程的 x86 和 AMD64 ntdll，PE32+ 使用本进程的 AMD64 ntdll，各 ABI 单独维护服务号索引。Windows 10+ 与固定 Wine 均从本进程真实服务入口读取编号，不硬编码、不维护版本差异表，也不按导出序号、地址排序或相邻服务推算。执行时按实际指令 ABI 以完整 EAX 查询监控项，hook 或 signature 是否非空仅表达本模式的监控覆盖。索引及定义引用随实际模块登记和移除维护，见[系统调用索引与登记](docs/modules/L2-runtime/api.md#系统调用索引与登记)。
 
-   地址和服务号查询只选择监控与干预，不决定能否执行。签名为空或索引未命中均不阻止执行；有 handler 时仍按所属模块执行既定模拟、重定向和结果改写等干预，无 handler 时保持原地址或原服务号及实际参数交 Windows 执行。不把签名、已知 C 原型或受监控定义作为执行前提，不据此拒绝、跳过、默认无参调用或改写结果。签名只服务观察与格式化，有名称无签名按名称日志契约处理，未覆盖 syscall 不新增日志。服务号定位、编号解析及实际 ABI 差异与统一调用准备、handler 分发、日志及返回观察共同归 [API 主题](docs/modules/L2-runtime/api.md)。两种入口共用 `call_pending_t`、`call_state_t` 日志记录栈及 `call_return`，不另设 syscall 日志队列或重复调用层。普通调用与 syscall 共用唯一 HOST/GUEST 切换和真实 GUEST 调用链，Windows 承担调用、返回、callback、异常与展开；系统调用实际返回到调用点下一条后仍在 GUEST，进入受管代码时沿既有 NX 交回同一 Uc。后端不另建固定 gate、专用返回出口或按 SP/续行地址匹配的执行队列；日志待返回记录不参与栈恢复、续行选择或调用完成判定。原寄存器、SP 和参数区按实际 ABI 消费，不为监控或返回匹配复制、搬移。覆盖与返回职责见[运行期编号来源与覆盖范围](docs/modules/L2-runtime/api.md#运行期编号来源与覆盖范围)及[统一调用与返回](docs/modules/L2-runtime/api.md#调用与返回控制流)。
+   地址和服务号查询只选择监控与干预，不决定能否执行。签名为空或索引未命中均不阻止执行；有 handler 时仍按所属模块执行既定模拟、重定向和结果改写等干预，无 handler 时保持原地址或原服务号及实际参数交 Windows 执行。不把签名、已知 C 原型或受监控定义作为执行前提，不据此拒绝、跳过、默认无参调用或改写结果。签名只服务观察与格式化，有名称无签名按名称日志契约处理，未覆盖 syscall 不新增日志。服务号定位、编号解析及实际 ABI 差异与统一调用准备、handler 分发、日志及返回观察共同归 [API 主题](docs/modules/L2-runtime/api.md)。两种入口共用 `call_pending_t`、`call_state_t` 日志记录栈及 `call_return`，不另设 syscall 日志队列或重复调用层。普通调用与 syscall 共用唯一 HOST/GUEST 切换和真实 GUEST 调用链，Windows 承担调用、返回、callback、异常与展开；系统调用实际返回到调用点下一条后仍在 GUEST，进入受管代码时沿既有 NX 交回同一 Uc。无 handler 且原指令页已撤 X 时，调用准备取得同位数可执行入口。复制的指令消费原寄存器、SP 和参数区，正常返回到生成页时沿该指令的实际语义续行到原控制流。生成入口的所有权和回收归 API。日志待返回记录只观察实际返回。原寄存器、SP 和参数区按实际 ABI 消费，不为监控或返回匹配复制、搬移。覆盖与返回职责见[运行期编号来源与覆盖范围](docs/modules/L2-runtime/api.md#运行期编号来源与覆盖范围)及[统一调用与返回](docs/modules/L2-runtime/api.md#调用与返回控制流)。
 
 混合位数仿真、已配对线程的 AMD64 往返和 HOST 高地址操作见[平台范围](docs/architecture.md#平台范围)。
 
@@ -58,7 +58,7 @@ WinUc 在同一进程中衔接 Unicorn 仿真与真实 Windows 执行。每个�
 
 样本专用分析策略由外部 Python 项目决定，后端提供执行与已确认的共同能力。内置采集限于[跨进程写入归档](docs/modules/L2-runtime/handler/memory_hook.md#跨进程写入归档)；其余脱壳、OEP、导入恢复、dump 和产物处理归仓库外代码。Python 不实现 handler，不增加 RPC 或会话。
 
-停止继续和真实 Windows callback 要延续同一逻辑 CPU，所以每个真实线程只有一个存活的 Uc，执行开始、停止和返回不发布或撤销其引用。唯一 Uc 槽在全局线程记录中，本线程经 HOST 后端 TLS 的 `record` 定位，跨线程 Get/Set 也使用同一身份记录，不另建执行期绑定或线程根 Uc。HOST/GUEST 与真实线程一一配对；Uc 关闭只清 Uc 槽及缓存登记，配对记录和身份句柄保留至解除配对。
+停止继续和真实 Windows callback 要延续同一逻辑 CPU，所以每个真实线程只有一个存活的 Uc，执行开始、停止和返回不发布或撤销其引用。唯一 Uc 槽在 HOST 后端静态 TLS 的内嵌 `record` 中；全局身份链在配对期间借用该记录，供跨线程 Get/Set 和 Suspend/Resume 定位。HOST/GUEST 与真实线程一一配对；Uc 关闭只清 Uc 槽及缓存登记，解除配对时摘链并关闭身份句柄，记录随静态 TLS 回收。
 
 两端需要访问同一份后端线程元数据，而非各存一份。该数据以 HOST 后端模块静态 TLS 为权威，GUEST 借用定位，不另用 FLS 保存；资源直接归 Uc 或所属模块 TLS，不设统一实例中转。布局、接口和期限见[后端 TLS 定位](docs/modules/L2-runtime/thread.md#后端-tls-定位)及[实例状态](docs/modules/L2-runtime/execute.md#实例状态)。
 

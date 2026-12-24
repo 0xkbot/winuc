@@ -1,36 +1,18 @@
+#include "qemu/osdep.h"
+#include "uc_priv.h"
 #include "../runtime.h"
 #if !defined(_WIN64)
-#include "../wow64/wow64_api.h"
+#include "backend/runtime/wow64/api/api.h"
 #endif
 #include <math.h>
 #include <stdio.h>
+#include "syscall_entry.h"
 
 typedef struct abi_source {
     uc_engine * uc;
     gaddr_t stack;
     bool syscall;
 } abi_source_t;
-
-uint32_t syscall_number(gaddr_t target)
-{
-    const BYTE * entry = (const BYTE *)(uintptr_t)target;
-    uint32_t number = 0;
-#if defined(_WIN64)
-    /* Both the Windows stub and this project's Wine PE stub load EAX here. */
-    if (entry[0] != 0x4c || entry[1] != 0x8b || entry[2] != 0xd1 || entry[3] != 0xb8)
-        common_failure_fatal("runtime_failure operation=syscall_number target=0x%llx", (unsigned long long)target);
-    memcpy(&number, entry + 4, 4);
-#else
-    /* PE x86 uses MOV EAX, imm32. Wine's PIC template obtains the dispatcher
-     * with CALL/POP before the same MOV; its bytes come from wine/asm.h. */
-    if (entry[0] == 0xb8) memcpy(&number, entry + 1, 4);
-    else if (g_platform_wine && entry[0] == 0xe8 && entry[5] == 0x58
-        && entry[6] == 0x8b && entry[7] == 0x90 && entry[12] == 0xb8)
-        memcpy(&number, entry + 13, 4);
-    else common_failure_fatal("runtime_failure operation=syscall_number target=0x%llx", (unsigned long long)target);
-#endif
-    return number;
-}
 
 static double x87_to_double(const BYTE * bytes)
 {
@@ -156,7 +138,7 @@ static void record_call(call_state_t * state, const api_export_t * function,
     record_append(state, (call_pending_t){
         .name = copy,
         .signature = signature,
-        .arguments = signature ? call_capture_arguments(source, signature) : NULL,
+        .arguments = signature ? call_capture_arguments(source, signature, common_alloc) : NULL,
         .return_pc = return_pc,
         .result_address = result_address,
     });
@@ -172,37 +154,71 @@ void call_prepare(call_state_t * state, uc_engine * uc, gaddr_t * pc,
 }
 
 #if !defined(_WIN64)
-void call_prepare_wow64(call_state_t * state, const runtime_cpu_state_t * cpu)
+gaddr_t call_prepare_wow64(call_state_t *state, const runtime_cpu_state_t *cpu,
+    gaddr_t target, bool syscall, gaddr_t return_pc)
 {
     wow64_call_observation_t observation = {0};
-    wow64_api_capture(cpu, &observation);
-    if (!observation.name) return;
-    record_append(state, (call_pending_t){
-        .name = (char *)(uintptr_t)observation.name,
-        .amd64 = true,
-        .signature64 = observation.signature,
-        .arguments = (uint8_t *)(uintptr_t)observation.arguments,
-        .return_pc = observation.return_pc,
-        .result_address = observation.result_address,
-    });
+    gaddr_t hook = wow64_api_capture(cpu, target, syscall, return_pc, &observation);
+    if (observation.name) {
+        record_append(state, (call_pending_t){
+            .name = (char *)(uintptr_t)observation.name,
+            .format_via_wow64 = true,
+            .wow64_signature_address = observation.signature,
+            .arguments = (uint8_t *)(uintptr_t)observation.arguments,
+            .return_pc = observation.return_pc,
+            .result_address = observation.result_address,
+        });
+    }
+    return hook;
 }
+
 #endif
+
+void call_prepare_syscall(call_state_t *state, uc_engine *uc, runtime_cpu_state_t *cpu)
+{
+    gaddr_t pc = cpu->pc;
+    gaddr_t next_pc = uc->win_exit.syscall.next_pc;
+    uint32_t number = (uint32_t)cpu->gpr[0];
+#if defined(_WIN64)
+    bool amd64 = true;
+    call_prepare(state, uc, &cpu->pc, api_match_syscall(number), cpu->gpr[4] + 0x28, true, next_pc);
+#else
+    runtime_syscall_gate_t gate = uc->win_exit.syscall.gate;
+    bool amd64 = gate == RUNTIME_GATE_SYSCALL;
+    if (amd64) {
+        gaddr_t hook = call_prepare_wow64(state, cpu, number, true, next_pc);
+        if (hook) cpu->pc = hook;
+    } else {
+        gaddr_t stack = (uint32_t)(cpu->gpr[2] + (gate == RUNTIME_GATE_SYSENTER ? 8 : 0));
+        call_prepare(state, uc, &cpu->pc, api_match_syscall(number), stack, true, next_pc);
+    }
+#endif
+    if (cpu->pc != pc) {
+        /* SYSCALL supplies its continuation in RCX, separate from the R10 argument. */
+        if (amd64) cpu->gpr[1] = next_pc;
+        return;
+    }
+    region_info_t region = {0};
+    if (!region_lookup(pc, &region) || !region.current_x || region.host_x) return;
+    cpu->pc = syscall_entry_emit(pc, next_pc, amd64);
+}
 
 static void call_log_complete(const call_pending_t * record, uc_engine * uc)
 {
     char * line = NULL;
 #if !defined(_WIN64)
-    if (record->amd64) {
-        if (record->signature64) {
+    if (record->format_via_wow64) {
+        if (record->wow64_signature_address) {
             runtime_cpu_state_t cpu = {0};
-            uc_win_x86_state_get(uc, &cpu);
-            line = wow64_api_format(&cpu, record->signature64, record->arguments, record->result_address);
+            uc_win_cpu_state_get(uc, &cpu);
+            line = wow64_api_format(&cpu, record->wow64_signature_address,
+                record->arguments, record->result_address);
         }
     } else
 #endif
     if (record->signature) {
         abi_source_t source = {uc, 0, false};
-        line = format_call(record->signature, record->arguments, record->result_address, &source);
+        line = format_call(record->signature, record->arguments, record->result_address, &source).data;
     }
     trace_log("%s", line ? line : record->name);
     if (line) common_free(line);

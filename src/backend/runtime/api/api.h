@@ -109,10 +109,10 @@ struct api_signature {
 typedef struct call_pending {
     char * name; // 入口复制实际绑定名称；返回打印，随记录消费、丢弃或关闭释放，不借用可卸载模块的名称区
 #if !defined(_WIN64)
-    bool amd64; // 入口签名归属，独立于返回点的当前模式
+    bool format_via_wow64; // 返回时选用入口对应的 WoW64 AMD64 日志路径
     union {
         const api_signature_t * signature;
-        gaddr_t signature64;
+        gaddr_t wow64_signature_address;
     };
 #else
     const api_signature_t * signature; // 进程期生成签名的只读借用；无签名为 NULL
@@ -134,9 +134,13 @@ struct call_state {
  * state/uc/pc/function 借用至返回，私有分配可阻塞；不保存完整 CPU 或持久调用模式。 */
 void call_prepare(call_state_t * state, uc_engine * uc, gaddr_t * pc,
     const api_export_t * function, gaddr_t stack, bool syscall, gaddr_t return_pc);
+/* HOST after the Uc exits on an instruction. Chooses the native entry PC.
+ * An AMD64 handler receives the original SYSCALL continuation in RCX. */
+void call_prepare_syscall(call_state_t *state, uc_engine *uc, runtime_cpu_state_t *cpu);
 #if !defined(_WIN64)
-/* Ordinary AMD64 NT observation on the existing HOST path. */
-void call_prepare_wow64(call_state_t * state, const runtime_cpu_state_t * cpu);
+/* PE32 HOST receives the AMD64 hook address and owns any captured log values. */
+gaddr_t call_prepare_wow64(call_state_t *state, const runtime_cpu_state_t *cpu,
+    gaddr_t target, bool syscall, gaddr_t return_pc);
 #endif
 /* 相同调用约束；真实返回 PC 匹配才打印并释放记录；未匹配保留全部记录。
  * 实际返回现场已导入 uc，仅本次只读借用，日志同步 IO 可阻塞。 */
@@ -144,9 +148,27 @@ void call_return(call_state_t * state, uc_engine * uc);
 /* Uc 关闭或线程退出，本线程已结束记录读写，非 VEH、无项目锁。
  * 释放 TLS 的 call 字段持有的名称、实参和数组，返回时 state 归零。 */
 void call_close(call_state_t * state);
-/* call.c 实现；实际 ntdll 登记帧，HOST、非 VEH、无项目锁；读取真实入口，不执行或改写映像。
- * 已选服务的实际解析失败沿 common 终止，不以硬编码、排序或相邻入口推算编号。 */
-uint32_t syscall_number(gaddr_t target);
+/* 实际 ntdll 登记帧，HOST、非 VEH、无项目锁。只有取得编号时才写入 number。 */
+static inline bool syscall_number(gaddr_t target, uint32_t *number)
+{
+    const BYTE *entry = (const BYTE *)(uintptr_t)target;
+#if defined(_WIN64)
+    /* Windows and the fixed Wine AMD64 stub load EAX after MOV R10, RCX. */
+    if (entry[0] != 0x4c || entry[1] != 0x8b || entry[2] != 0xd1 || entry[3] != 0xb8)
+        return false;
+    size_t offset = 4;
+#else
+    /* Wine's PIC template obtains the dispatcher with CALL/POP before MOV EAX. */
+    size_t offset = 0;
+    if (entry[0] == 0xb8) offset = 1;
+    else if (g_platform_wine && entry[0] == 0xe8 && entry[5] == 0x58
+        && entry[6] == 0x8b && entry[7] == 0x90 && entry[12] == 0xb8)
+        offset = 13;
+    else return false;
+#endif
+    memcpy(number, entry + offset, sizeof(*number));
+    return true;
+}
 extern const api_export_module_t * const api_exports_begin;
 extern const api_export_module_t * const api_exports_end;
 extern const api_export_module_t * const api_syscalls_begin;
@@ -186,12 +208,25 @@ const api_signature_t * sigdb_find(const char * name);
 void api_methods_record(api_export_t * methods, uint64_t count);
 char * call_format_wide(const wchar_t * text, uint64_t count);
 
+#if defined(WINUC_WOW64_NATIVE)
+#pragma section("w64api$a", read)
+#pragma section("w64api$m", read)
+#pragma section("w64api$z", read)
+#pragma section("w64sys$a", read)
+#pragma section("w64sys$m", read)
+#pragma section("w64sys$z", read)
+#define API_EXPORT_REGISTRATION_SECTION "w64api$m"
+#define API_SYSCALL_REGISTRATION_SECTION "w64sys$m"
+#else
 #pragma section("ucapi$a", read)
 #pragma section("ucapi$m", read)
 #pragma section("ucapi$z", read)
 #pragma section("ucsys$a", read)
 #pragma section("ucsys$m", read)
 #pragma section("ucsys$z", read)
+#define API_EXPORT_REGISTRATION_SECTION "ucapi$m"
+#define API_SYSCALL_REGISTRATION_SECTION "ucsys$m"
+#endif
 
 /* Handler translation units include generated sigdb_exports.h after api.h. */
 #if defined(_WIN64)
@@ -203,17 +238,18 @@ char * call_format_wide(const wchar_t * text, uint64_t count);
 #define API_EXPORT_UNSIGNED(name, hook) {#name, (uintptr_t)(hook), NULL, NULL}
 #define API_SYSCALL(name, hook) {#name, (uintptr_t)(hook), &API_SIGNATURE(name), NULL}
 #define API_EXPORT_MODULE(module, table) \
-    __declspec(allocate("ucapi$m")) __attribute__((used)) static const api_export_module_t * const table##_registration = \
+    __declspec(allocate(API_EXPORT_REGISTRATION_SECTION)) __attribute__((used)) static const api_export_module_t * const table##_registration = \
         &(const api_export_module_t){module, table, sizeof(table) / sizeof((table)[0])}
 #define API_SYSCALL_MODULE(module, table) \
-    __declspec(allocate("ucsys$m")) __attribute__((used)) static const api_export_module_t * const table##_registration = \
+    __declspec(allocate(API_SYSCALL_REGISTRATION_SECTION)) __attribute__((used)) static const api_export_module_t * const table##_registration = \
         &(const api_export_module_t){module, table, sizeof(table) / sizeof((table)[0])}
 /* A concrete NT instruction entry, expanded at compile time in its handler TU.
  * parameters is the exact business prototype; x86_slots counts machine words,
  * and x64_stack_slots counts the fixed stack arguments after R10/RDX/R8/R9.
  * Only the current instruction fact is read.  The ordinary return slot and all
  * ABI argument storage belong to this GUEST frame, not to an execution queue.
- * The expansion requires the actual runtime/uc layouts visible at its use. */
+ * AMD64 takes the original SYSCALL continuation from RCX.
+ * x86 reads the original continuation and gate from the runtime/Uc layout. */
 #define HANDLER_ASM_STRING_INNER(value) #value
 #define HANDLER_ASM_STRING(value) HANDLER_ASM_STRING_INNER(value)
 #if defined(_WIN64)
@@ -226,30 +262,21 @@ char * call_format_wide(const wchar_t * text, uint64_t count);
             "pushq %%rbp\n.seh_pushreg %%rbp\n" \
             "movq %%rsp, %%rbp\n.seh_setframe %%rbp, 0\n.seh_endprologue\n" \
             "andq $-16, %%rsp\n" \
-            "subq $((96 + 8 * " HANDLER_ASM_STRING(x64_stack_slots) " + 15) & -16), %%rsp\n" \
-            "movq %%r10, -16(%%rbp)\nmovq %%rdx, -24(%%rbp)\n" \
-            "movq %%r8, -32(%%rbp)\nmovq %%r9, -40(%%rbp)\n" \
-            "movq 8(%%rbp), %%rax\nmovq %%rax, -48(%%rbp)\ncld\n" \
-            "call %c[tls]\n" \
-            "movq %c[record](%%rax), %%rax\n" \
-            "movq %c[uc](%%rax), %%rax\n" \
-            "movq %c[next](%%rax), %%rax\nmovq %%rax, 8(%%rbp)\n" \
+            "subq $((40 + 8 * " HANDLER_ASM_STRING(x64_stack_slots) " + 15) & -16), %%rsp\n" \
+            "movq 8(%%rbp), %%rax\nmovq %%rax, -8(%%rbp)\n" \
+            "movq %%rcx, 8(%%rbp)\n" \
             ".set .Lhandler_arg%=, 0\n" \
             ".rept " HANDLER_ASM_STRING(x64_stack_slots) "\n" \
             "movq (56 + 8 * .Lhandler_arg%=)(%%rbp), %%rax\n" \
             "movq %%rax, (32 + 8 * .Lhandler_arg%=)(%%rsp)\n" \
             ".set .Lhandler_arg%=, .Lhandler_arg%= + 1\n.endr\n" \
-            "movq -16(%%rbp), %%rcx\nmovq -24(%%rbp), %%rdx\n" \
-            "movq -32(%%rbp), %%r8\nmovq -40(%%rbp), %%r9\n" \
+            "movq %%r10, %%rcx\ncld\n" \
             "call %c[target]\n" \
-            "movq 8(%%rbp), %%rcx\nmovq -48(%%rbp), %%r11\n" \
+            "movq 8(%%rbp), %%rcx\nmovq -8(%%rbp), %%r11\n" \
             "leaq 0(%%rbp), %%rsp\npopq %%rbp\n.seh_endproc\n" \
             ".seh_proc " #name "_flags\n" #name "_flags:\n" \
             "pushq %%r11\n.seh_stackalloc 8\n.seh_endprologue\npopfq\n.seh_endproc\nret\n" \
-            : : [tls] "i"(common_thread_tls), [target] "i"(body), \
-                [record] "i"(offsetof(runtime_host_tls_t, record)), \
-                [uc] "i"(offsetof(runtime_thread_record_t, runtime_thread_uc)), \
-                [next] "i"(offsetof(uc_engine, win_exit.syscall.next_pc))); \
+            : : [target] "i"(body)); \
     }
 #else
 #define HANDLER_INSTRUCTION_ENTRY(name, body, parameters, x86_slots, x64_stack_slots) \
@@ -260,7 +287,6 @@ char * call_format_wide(const wchar_t * text, uint64_t count);
             "andl $-16, %%esp\n" \
             "subl $((4 * " HANDLER_ASM_STRING(x86_slots) " + 31) & -16), %%esp\n" \
             "movl %%edx, -4(%%ebp)\nmovl 4(%%ebp), %%eax\nmovl %%eax, -8(%%ebp)\ncld\ncall %c[tls]\n" \
-            "movl %c[record](%%eax), %%eax\n" \
             "movl %c[uc](%%eax), %%eax\n" \
             "movl %c[next](%%eax), %%ecx\nmovl %%ecx, 4(%%ebp)\n" \
             "cmpl $%c[sysenter], %c[gate](%%eax)\nmovl -4(%%ebp), %%eax\n" \
@@ -272,8 +298,7 @@ char * call_format_wide(const wchar_t * text, uint64_t count);
             ".set .Lhandler_arg%=, .Lhandler_arg%= + 1\n.endr\n" \
             "call %c[target]\nmovl -8(%%ebp), %%ecx\nmovl %%ebp, %%esp\npopl %%ebp\npushl %%ecx\npopfl\nretl\n" \
             : : [tls] "i"(common_thread_tls), [target] "i"(body), \
-                [record] "i"(offsetof(runtime_host_tls_t, record)), \
-                [uc] "i"(offsetof(runtime_thread_record_t, runtime_thread_uc)), \
+                [uc] "i"(offsetof(runtime_host_tls_t, record.runtime_thread_uc)), \
                 [next] "i"(offsetof(uc_engine, win_exit.syscall.next_pc)), \
                 [gate] "i"(offsetof(uc_engine, win_exit.syscall.gate)), \
                 [sysenter] "i"(RUNTIME_GATE_SYSENTER)); \

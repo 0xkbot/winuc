@@ -115,9 +115,25 @@ flowchart TD
 
 ### 注册表的原生 x64 后端入口
 
-原生 x64 后端的 NtQueryValueKey 在真实 AMD64 帧读取 UNICODE_STRING，调用同源编译的目录和值生成算法，并生成原生输出及干预日志。路径定位使用完整句柄的真实 native NtQueryKey(KeyNameInformation)，只读取请求路径，不读取真实值或分类，不缓存键身份；未命中目录调用准确的原 NT 入口。
+PE32 的 AMD64 NT 入口和独立 PE32+ 后端均在真实 AMD64 帧为 `NtQueryValueKey` 读取本机 `UNICODE_STRING`，消费同一目录和键值画像，并生成原生输出及干预日志。路径定位以完整句柄调用真实 `NtQueryKey(KeyNameInformation)` 取得请求路径。未命中目录时按准确原型调用原 NT 入口。
 
-目录定位与命名值生成的完整声明集中在 [hardware 输出接口](hardware/hardware.md#输出接口)。两者使用本构建的普通内部符号；find 返回静态目录借用，未命中返回 NULL。
+```c
+/* wow64/handler/registry.c，x64 ntdll 返回的本次键名，bytes 单位为字节。 */
+typedef struct policy_key_name {
+    ULONG bytes;
+    wchar_t name[];
+} policy_key_name_t;
+static const hardware_registry_directory_t *policy_key_directory(HANDLE key);
+static NTSTATUS NTAPI policy_query_value(HANDLE key, PUNICODE_STRING name, ULONG info_class,
+    PVOID output, ULONG length, PULONG returned);
+
+/* wow64/handler/policy.h，PE32 的 AMD64 GUEST 帧。目录借用为进程期。 */
+const hardware_registry_directory_t *wow64_x86_registry_find(const wchar_t *path);
+bool wow64_x86_registry_value(const hardware_registry_directory_t *directory,
+    const wchar_t *name, hardware_value_t *value);
+```
+
+目录定位与命名值生成的完整声明集中在 [hardware 输出接口](hardware/hardware.md#输出接口)。PE32 的 AMD64 handler 直接调用 x64 ntdll 的 `NtQueryKey`，用 PE32 私有堆取得键路径暂存，按固定原型交给目录所有者。键名按实际长度复制到同一堆的另一个本次缓冲。目录定位和值生成均由 PE32 的 `hardware_query.c` 执行，其字段表内的名称和数据使用 PE32 原生指针。AMD64 handler 将目录引用交回 PE32 所有者，读取交付的数值与字节，再以原生指针写入实际输出。两处暂存用原分配接口归还。
 
 计数字符串按 UNICODE_STRING.Length 复制并补终止 NUL；syscall 参数适配在实际 ABI 调用点完成，代码地址由所属静态 handler 定义项给出。
 

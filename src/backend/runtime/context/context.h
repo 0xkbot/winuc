@@ -8,6 +8,8 @@
 #define CONTEXT_XSTATE (CONTEXT_i386 | 0x40)
 #endif
 
+enum { CONTEXT_LONG_CODE = 1u << 21 };
+
 /* context.h；段顺序为 ES、CS、SS、DS、FS、GS。
  * flags 使用 x86 描述符高 DWORD 的架构位，base 已展开为完整线性基址。 */
 typedef struct runtime_cpu_segment {
@@ -37,19 +39,19 @@ typedef struct runtime_cpu_state {
 } runtime_cpu_state_t;
 
 /* 实际Windows线程初态，用于CPU attach；不作为长期执行现场。 */
-typedef struct runtime_x86_platform {
+typedef struct runtime_platform {
     gaddr_t teb;            /* 当前实际线程TEB地址，CPU初态与线程环境安装消费。 */
     runtime_cpu_segment_t segment[6]; /* 本次读取的实际段初态，CPU attach 消费。 */
     runtime_cpu_segment_t amd64_code; /* PE32 默认 GDT 的附加代码段；PE32+ 无附加段。 */
-} runtime_x86_platform_t;
+} runtime_platform_t;
 
 /* 当前 HOST/GUEST 普通帧的数据访问；不运行 Uc、不调用 hook、不切换上下文。
  * 跨线程时由样本维持目标 CPU 同步与寿命，state 仅本次借用。 */
-void uc_win_x86_state_get(uc_engine * uc, runtime_cpu_state_t * state);
-void uc_win_x86_state_set(uc_engine * uc, const runtime_cpu_state_t * state);
+void uc_win_cpu_state_get(uc_engine * uc, runtime_cpu_state_t * state);
+void uc_win_cpu_state_set(uc_engine * uc, const runtime_cpu_state_t * state);
 
 /* 当前实际线程，借用 out 至返回；无分配或项目锁，不运行 Uc。 */
-void runtime_x86_platform(runtime_x86_platform_t * out);
+void runtime_platform(runtime_platform_t * out);
 /* 真实 RtlAddVectoredExceptionHandler 成功且 First 非零后调用；非 VEH、无调用方锁。
  * 只维护本 ABI 的后端链首；Add/Remove 失败在释放叶锁后沿 common 终止。 */
 void runtime_veh_rehead(void);
@@ -60,7 +62,7 @@ void context_fnsave_to_fx(uint8_t * fx, const FLOATING_SAVE_AREA * floating);
 
 /* context.c 中 runtime_host_tls_t.context 字段的类型（runtime.h 引用，runtime_host_tls_t 定义见 [thread 的后端线程 TLS 统一布局](../thread.md#后端线程-tls-统一布局)）；HOST 承载版本随唯一块定义。
  * 配对环境建立时取得各端初值；来源端切出时采集即时值，目标端切入时读取并安装。
- * context_transfer 消费；Suspend/Resume handler 借用同一目标模块块处理已暂停线程的环境。
+ * context_switch 消费；Suspend/Resume handler 借用同一目标模块块处理已暂停线程的环境。
  * 数据跨公开停止及 Uc 关闭保留，随本线程环境回收。
  * 不保存系统静态 TLS 根；系统表及模块块沿 Windows 原流程，样本表归 thread。
  * 栈地址仅借用；采集与安装不持项目叶锁、不分配，不增加空值兜底或可读性预检。 */
@@ -77,11 +79,24 @@ typedef struct context_teb_views {
     /* 仅真实 x86 SEH 链；不保存或改道 x64 ExceptionList。 */
 #if !defined(_WIN64) || defined(WINUC_WOW64_NATIVE)
     gaddr_t host_exception_list, guest_exception_list;
+    /* WoW64 AMD64 reads these same fixed-width fields in its native ABI. */
+    context_teb_values_t host_teb64, guest_teb64;
+    gaddr_t host_cpu64;
+    bool guest_teb64_stack_installed;
 #endif
 } context_teb_views_t;
 
+typedef struct runtime_tls_view {
+    /* Thread-owned fixed sample array. Slots 0 and the sample index borrow the same block. */
+    void *allocation;
+    /* Emulated TEB root, including an explicit zero written by GUEST. */
+    gaddr_t root;
+    bool root_written;
+} runtime_tls_view_t;
+
 typedef struct context_thread_env {
     context_teb_views_t views;
+    runtime_tls_view_t guest_tls;
 #if !defined(_WIN64)
     /* Address of the native AMD64 context owner, interpreted by WoW64 only. */
     gaddr_t wow64;
@@ -105,29 +120,30 @@ typedef enum context_env_origin {
 /* context.c；当前真实线程、VEH 外、无项目锁；仅在 common_host_tls_slot 为 0 时调用。
  * 保存来源端非 TLS 环境，建立另一端实际需要的栈边界、错误值和异常环境初值。
  * 在 Windows 已创建的唯一后端模块块中取得 runtime_host_tls_block，
- * 将其完整地址写入本线程唯一 common_host_tls_slot，建立并发布线程身份记录。
+ * 在内嵌记录写入真实 TEB 和身份句柄，将 TLS 地址写入 common_host_tls_slot 后发布记录。
  * 首次 NX 输入仍位于同一模块块，不搬移、不复制整个 TLS 块，不取得另一份 Uc。
- * 记录及身份句柄实际取得失败沿 common 致命边界，不交付不完整配对。 */
+ * 现场存储或身份句柄实际取得失败沿 common 致命边界。 */
 void context_env_open(context_env_origin_t origin);
 /* context.c；runtime_thread_detach 在自有资源消费者结束后调用，VEH 外、无项目锁。
- * 身份叶锁内摘除线程记录；锁外释放配对环境的唯一 HOST 存储、关闭身份句柄
- * 并释放记录，最后清除 common 定位槽。
+ * 身份叶锁内摘除线程记录；锁外释放配对环境的唯一 HOST 存储、关闭身份句柄，
+ * 最后清除 common 定位槽。内嵌记录随静态 TLS 回收。
  * 不释放系统 TLS 表、模块数据块或 guest 自有指针，不恢复 origin。
  * Windows 继续原通知和系统 TLS 最终回收；实际自有资源失败沿 common 致命边界。 */
 void context_env_close(void);
 typedef struct runtime_thread_record runtime_thread_record_t;
-/* 成功暂停后采集唯一 HOST 槽并准备 GUEST；原 Resume 前安装同一 HOST 槽。
- * 均进入 context_transfer；调用方维持目标暂停、同步与生命周期。
- * 无项目锁、非 VEH，实际内部失败沿 common，不识别或补救目标在 GUEST 中的使用。 */
-void context_thread_suspend(runtime_thread_record_t * record);
-void context_thread_resume(runtime_thread_record_t * record);
 WINBASEAPI BOOL WINAPI InitializeContext2(PVOID buffer, DWORD flags, PCONTEXT * context, PDWORD length, ULONG64 compaction_mask);
 extern uint64_t g_context_size;
 extern DWORD g_context_flags;
 extern uint64_t g_context_xstate;
 /* HOST 初始化、guest 执行前；无项目锁、非 VEH。建立系统布局、配对与本 ABI VEH。 */
 void context_init(void);
-void context_host_capture(CONTEXT * out) __attribute__((returns_twice));
+#if !defined(_WIN64)
+void context_wow64_init(void);
+void context_wow64_debug_read(uc_engine *uc, uint64_t *debug);
+void context_wow64_debug_write(uc_engine *uc, const uint64_t *debug);
+/* Fixed PE32 auxiliary entry points execute in x86 even for an emulated AMD64 GUEST. */
+void context_guest_use_host_code(runtime_cpu_state_t *cpu);
+#endif
 void context_guest_export(uc_engine * uc, CONTEXT * out);
 void context_guest_import_nx(uc_engine * uc, const context_thread_env_t * env);
 /* System/CPU conversion, shared by ordinary transfer and the VEH input producer.
@@ -136,24 +152,24 @@ void context_guest_import_nx(uc_engine * uc, const context_thread_env_t * env);
 /* Return the input flags with XSTATE cleared if the AVX component was absent. */
 DWORD context_cpu_read(runtime_cpu_state_t * cpu, const CONTEXT * source, DWORD flags, uint64_t xstate);
 void context_cpu_write(const runtime_cpu_state_t * cpu, CONTEXT * target);
-/* 无项目锁、非 VEH；thread/next 只借用本次，来源 CPU 已由实际生产者保存。
- * 保存来源 TEB 字段并安装目标环境与 CPU；不改系统 TLS 根。
- * 当前线程使用 NtContinue，成功到目标续行、不沿本次调用返回；实际返回则恢复来源环境并终止。
- * 已暂停目标使用 SetThreadContext，成功返回且保持系统挂起；恢复 HOST 后清零其已消费的 ContextFlags。
- * 目标同步与生命周期归调用方；系统采集和安装实际失败在发现处沿 common。 */
-void context_transfer(runtime_thread_record_t * thread, bool to_guest, const CONTEXT * next);
-/* Current GUEST explicit return, with the original HOST continuation still active. */
-__declspec(noreturn) void context_resume_current(void);
+/* guest_cpu 交付 GUEST 数值现场；NULL 恢复该线程已准备的 HOST 续行。
+ * 当前 HOST 切出从原 HOST 续行返回；当前 GUEST 交回使用 NtContinue，不沿本次调用返回。
+ * 已暂停目标使用 SetThreadContext，成功返回且保持系统挂起。调用方维持其同步和生命周期。
+ * 无项目锁、非 VEH。实际内部失败沿 common。 */
+void context_switch(runtime_thread_record_t *thread, runtime_cpu_state_t *guest_cpu);
+/* 当前 HOST 进入本 ABI 的 GUEST；target 由本次存活的 HOST 调用帧持有。
+ * PE32 将 NX 交回的寄存器合入 guest_cpu。无项目锁、非 VEH。 */
+void context_run_guest(runtime_cpu_state_t *guest_cpu, CONTEXT *target);
 #if !defined(_WIN64)
 runtime_cpu_state_t * context_wow64_cpu(const context_thread_env_t * env);
 void context_read_wow64_x86(runtime_cpu_state_t * cpu, const CONTEXT * source, DWORD flags, uint64_t xstate);
+context_teb_views_t *context_wow64_first_thread_open(const runtime_cpu_state_t *cpu, DWORD flags);
 #endif
 void context_landing(void);
 __declspec(noreturn) void context_first_landing(void);
 bool context_veh_register(void);
 /* These fixed native call sites construct their real ABI frames after GUEST
  * installation; the argument image belongs to the still-live HOST caller. */
-__declspec(noreturn) void __fastcall context_exception_call(const uintptr_t * arguments, uintptr_t origin_pc);
 __declspec(noreturn) void __fastcall context_access_call(const uintptr_t * arguments, uintptr_t origin_pc);
 __declspec(noreturn) void __fastcall context_atomic_call(const uintptr_t * arguments, uintptr_t origin_pc);
 extern const uint8_t context_atomic_cas_1[], context_atomic_cas_2[];

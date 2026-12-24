@@ -40,16 +40,16 @@ flowchart TD
     CPU -->|系统调用指令| SERVICE["api_match_syscall：按实际 ABI 和服务号定位函数项"]
     ADDRESS --> CALL["call_prepare：统一调用准备<br/>同一 handler、call_state_t / call_pending_t 日志记录"]
     SERVICE --> CALL
-    CALL --> CONTEXT["context_transfer：唯一线程上下文切换<br/>安装目标模式及独立环境"]
+    CALL --> CONTEXT["context_switch：唯一线程上下文切换<br/>安装目标模式及独立环境"]
 
     CONTEXT --> WIN["GUEST：原 API / 原系统调用 / 同一实际 handler<br/>监控查询不阻止执行；已有 handler 保留既定干预"]
-    WIN -->|Windows 实际续行进入受管代码，含返回 / callback| NX["context_veh → NX landing<br/>保存有效输入，由同一 context_transfer 恢复 HOST"]
+    WIN -->|Windows 实际续行进入受管代码，含返回 / callback| NX["context_veh → NX landing<br/>保存有效输入，由同一 context_switch 恢复 HOST"]
     NX --> RESULT["context_state：导入现场；实际返回时 call_return 消费统一调用记录"]
     RESULT --> EXEC
     CPU -->|仿真故障未被 hook 消费| EX["exception：runtime_exception_convert 转换为系统记录"]
     EX --> CONTEXT
     WIN -->|系统未处理异常通知| NOTIFY["exception：runtime_unhandled_exception<br/>使用系统给出的故障现场"]
-    NOTIFY --> BACK["context_transfer：直接恢复 HOST 续行及独立环境"]
+    NOTIFY --> BACK["context_switch：直接恢复 HOST 续行及独立环境"]
     BACK --> ERROR["原 UC 执行结果：UC_ERR_EXCEPTION<br/>通知 Python，保留 pending 与在途 GUEST 帧"]
     EXEC -->|本次执行停止或完成| STOP["保留 TLS Uc、当前 CPU 与在途 GUEST 帧"]
     STOP -->|继续：emu_start| EXEC

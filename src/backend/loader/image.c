@@ -450,7 +450,7 @@ uc_err loader_image_init(uc_engine * owner, const wchar_t * path, uint64_t base,
             common_failure_record("runtime_failure operation=GetFullPathNameW error=%u", (unsigned)GetLastError());
             __leave;
         }
-        for (;;) {
+        while (true) {
             full_path = common_alloc((uint64_t)capacity * sizeof(wchar_t));
             DWORD length = GetFullPathNameW(path, capacity, full_path, NULL);
             if (!length) {

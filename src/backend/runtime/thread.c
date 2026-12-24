@@ -12,14 +12,14 @@ void runtime_thread_register(uc_engine * uc)
 {
     runtime_host_tls_t * tls = common_thread_tls();
     AcquireSRWLockExclusive(&thread_index_lock);
-    tls->record->runtime_thread_uc = uc;
+    tls->record.runtime_thread_uc = uc;
     ReleaseSRWLockExclusive(&thread_index_lock);
 }
 void runtime_thread_unregister(void)
 {
     runtime_host_tls_t * tls = common_thread_tls();
     AcquireSRWLockExclusive(&thread_index_lock);
-    tls->record->runtime_thread_uc = NULL;
+    tls->record.runtime_thread_uc = NULL;
     ReleaseSRWLockExclusive(&thread_index_lock);
 }
 runtime_thread_record_t * runtime_thread_find(uint64_t handle)
@@ -39,7 +39,7 @@ void runtime_thread_open(void)
     bool guest = common_host_tls_slot == NULL;
     if (guest) context_env_open(CONTEXT_ENV_ORIGIN_GUEST);
     runtime_host_tls_t * tls = common_thread_tls();
-    if (guest || !tls->record->runtime_thread_uc) {
+    if (guest || !tls->record.runtime_thread_uc) {
         if (!tls->runtime_thread_host_stack_allocation) {
             INITIAL_TEB stack = {0};
             NTSTATUS status = RtlCreateUserStack(0, 0, 0, g_page_size, g_allocation_granularity, &stack);
@@ -64,7 +64,7 @@ void runtime_thread_open(void)
 void runtime_tls_prepare(void)
 {
     runtime_host_tls_t * tls = common_thread_tls();
-    runtime_tls_view_t * view = &tls->runtime_tls_view;
+    runtime_tls_view_t * view = &tls->context.guest_tls;
     if (!runtime_main_tls_index_address || view->allocation || view->root_written) return;
     DWORD index = 0;
     memcpy(&index, (const void *)(uintptr_t)runtime_main_tls_index_address, sizeof(index));
@@ -84,7 +84,7 @@ void runtime_thread_entry(void)
 {
     runtime_host_tls_t * tls = common_thread_tls();
     tls->context.host_context->ContextFlags = 0;
-    uc_engine * uc = tls->record->runtime_thread_uc;
+    uc_engine * uc = tls->record.runtime_thread_uc;
     if (!uc) {
 #if defined(_WIN64)
         uc_err error = uc_open(UC_ARCH_X86, UC_MODE_64, &uc);
@@ -100,6 +100,7 @@ void runtime_thread_entry(void)
         runtime_reg_read(uc, UC_X86_REG_RIP, &pc);
     }
     context_guest_import_nx(uc, &tls->context);
+    tls->context.context_nx_flags = 0;
     uc_err error = uc_emu_start_internal(uc, uc->get_pc(uc), 0, 0, 0);
     common_failure_fatal("runtime_failure operation=runtime_thread_entry returned error=%u", (unsigned)error);
 }
@@ -108,7 +109,7 @@ void runtime_thread_detach(void)
 {
     runtime_host_tls_t * tls = common_thread_tls();
     if (!tls) return; /* Threads which never paired have no backend-owned resources. */
-    uc_engine * uc = tls->record->runtime_thread_uc;
+    uc_engine * uc = tls->record.runtime_thread_uc;
     if (uc) {
         bool owned = uc->win_stack_allocation_base == 0;
         runtime_cache_detach();
@@ -122,7 +123,7 @@ void runtime_thread_detach(void)
         }
     }
     call_close(&tls->call);
-    if (tls->runtime_tls_view.allocation) common_free(tls->runtime_tls_view.allocation);
+    if (tls->context.guest_tls.allocation) common_free(tls->context.guest_tls.allocation);
     if (tls->runtime_thread_host_stack_allocation)
         RtlFreeUserStack((void *)(uintptr_t)tls->runtime_thread_host_stack_allocation);
     if (tls->thread_log_file) CloseHandle((HANDLE)(uintptr_t)tls->thread_log_file);

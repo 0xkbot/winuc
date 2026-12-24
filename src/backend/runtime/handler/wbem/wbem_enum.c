@@ -46,7 +46,7 @@ IEnumWbemClassObject *wbem_enum_create(wbem_query_t *query, long flags)
 static bool next_index(wbem_enum_t *enumerator, ULONG *index)
 {
     ULONG total = wbem_profile_instances(enumerator->query->klass);
-    for (;;) {
+    while (true) {
         AcquireSRWLockExclusive(&enumerator->lock);
         bool available = enumerator->cursor < total;
         if (available)

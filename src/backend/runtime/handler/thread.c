@@ -40,7 +40,7 @@ static NTSTATUS thread_context(uc_engine *uc, CONTEXT *guest, bool output)
         &local, &length, g_context_xstate))
         common_failure_fatal("runtime_failure operation=InitializeContext2(thread context) error=%u", (unsigned)GetLastError());
     runtime_cpu_state_t cpu = {0};
-    uc_win_x86_state_get(uc, &cpu);
+    uc_win_cpu_state_get(uc, &cpu);
     context_cpu_write(&cpu, local);
     const int ids[] = { UC_X86_REG_DR0, UC_X86_REG_DR1, UC_X86_REG_DR2,
         UC_X86_REG_DR3, UC_X86_REG_DR6, UC_X86_REG_DR7 };
@@ -72,7 +72,7 @@ static NTSTATUS thread_context(uc_engine *uc, CONTEXT *guest, bool output)
 #else
     cpu.segment[4].base = thread_teb;
 #endif
-    uc_win_x86_state_set(uc, &cpu);
+    uc_win_cpu_state_set(uc, &cpu);
     if ((flags & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS) {
         debug[0] = local->Dr0; debug[1] = local->Dr1; debug[2] = local->Dr2;
         debug[3] = local->Dr3; debug[4] = local->Dr6; debug[5] = local->Dr7;
@@ -83,19 +83,25 @@ static NTSTATUS thread_context(uc_engine *uc, CONTEXT *guest, bool output)
     }
     return status;
 }
+static void thread_suspend_guest(HANDLE thread)
+{
+    runtime_thread_record_t *record = runtime_thread_find((uintptr_t)thread);
+    if (record && record->runtime_thread_uc) {
+        runtime_cpu_state_t cpu = {0};
+        uc_win_cpu_state_get(record->runtime_thread_uc, &cpu);
+        context_switch(record, &cpu);
+    }
+}
 static DWORD WINAPI hook_kernel32_suspend_thread(HANDLE thread)
 {
     DWORD result = ((DWORD (WINAPI *)(HANDLE))kernel32_exports[THREAD_INDEX_SUSPEND].function->target)(thread);
-    if (result != (DWORD)-1) {
-        runtime_thread_record_t *record = runtime_thread_find((uintptr_t)thread);
-        if (record && record->runtime_thread_uc) context_thread_suspend(record);
-    }
+    if (result != (DWORD)-1) thread_suspend_guest(thread);
     return result;
 }
 static DWORD WINAPI hook_kernel32_resume_thread(HANDLE thread)
 {
     runtime_thread_record_t *record = runtime_thread_find((uintptr_t)thread);
-    if (record && record->runtime_thread_uc) context_thread_resume(record);
+    if (record && record->runtime_thread_uc) context_switch(record, NULL);
     DWORD result = ((DWORD (WINAPI *)(HANDLE))kernel32_exports[THREAD_INDEX_RESUME].function->target)(thread);
     return result;
 }
@@ -122,16 +128,13 @@ static BOOL WINAPI hook_kernel32_set_thread_context(HANDLE thread, const CONTEXT
 static DWORD WINAPI hook_kernelbase_suspend_thread(HANDLE thread)
 {
     DWORD result = ((DWORD (WINAPI *)(HANDLE))kernelbase_exports[THREAD_INDEX_SUSPEND].function->target)(thread);
-    if (result != (DWORD)-1) {
-        runtime_thread_record_t *record = runtime_thread_find((uintptr_t)thread);
-        if (record && record->runtime_thread_uc) context_thread_suspend(record);
-    }
+    if (result != (DWORD)-1) thread_suspend_guest(thread);
     return result;
 }
 static DWORD WINAPI hook_kernelbase_resume_thread(HANDLE thread)
 {
     runtime_thread_record_t *record = runtime_thread_find((uintptr_t)thread);
-    if (record && record->runtime_thread_uc) context_thread_resume(record);
+    if (record && record->runtime_thread_uc) context_switch(record, NULL);
     DWORD result = ((DWORD (WINAPI *)(HANDLE))kernelbase_exports[THREAD_INDEX_RESUME].function->target)(thread);
     return result;
 }
@@ -158,16 +161,13 @@ static BOOL WINAPI hook_kernelbase_set_thread_context(HANDLE thread, const CONTE
 static NTSTATUS NTAPI hook_ntdll_nt_suspend_thread(HANDLE thread, PULONG previous_count)
 {
     NTSTATUS result = ((NTSTATUS (NTAPI *)(HANDLE, PULONG))ntdll_exports[THREAD_NT_SUSPEND].function->target)(thread, previous_count);
-    if (result >= 0) {
-        runtime_thread_record_t *record = runtime_thread_find((uintptr_t)thread);
-        if (record && record->runtime_thread_uc) context_thread_suspend(record);
-    }
+    if (result >= 0) thread_suspend_guest(thread);
     return result;
 }
 static NTSTATUS NTAPI hook_ntdll_nt_resume_thread(HANDLE thread, PULONG previous_count)
 {
     runtime_thread_record_t *record = runtime_thread_find((uintptr_t)thread);
-    if (record && record->runtime_thread_uc) context_thread_resume(record);
+    if (record && record->runtime_thread_uc) context_switch(record, NULL);
     NTSTATUS result = ((NTSTATUS (NTAPI *)(HANDLE, PULONG))ntdll_exports[THREAD_NT_RESUME].function->target)(thread, previous_count);
     return result;
 }
@@ -231,3 +231,40 @@ static api_export_define_t ntdll_syscalls[] = {
     API_SYSCALL(NtSetContextThread, thread_nt_set_context_thread_instruction),
 };
 API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);
+
+#if !defined(_WIN64)
+void wow64_thread_suspend(HANDLE thread);
+void wow64_thread_resume(HANDLE thread);
+void *wow64_thread_uc(HANDLE thread);
+void wow64_thread_cpu_get(void *uc, runtime_cpu_state_t *cpu, uint64_t *debug);
+void wow64_thread_cpu_set(void *uc, const runtime_cpu_state_t *cpu, const uint64_t *debug);
+
+void wow64_thread_suspend(HANDLE thread)
+{
+    thread_suspend_guest(thread);
+}
+
+void wow64_thread_resume(HANDLE thread)
+{
+    runtime_thread_record_t *record = runtime_thread_find((uintptr_t)thread);
+    if (record && record->runtime_thread_uc) context_switch(record, NULL);
+}
+
+void *wow64_thread_uc(HANDLE thread)
+{
+    runtime_thread_record_t *record = runtime_thread_find((uintptr_t)thread);
+    return record ? record->runtime_thread_uc : NULL;
+}
+
+void wow64_thread_cpu_get(void *uc, runtime_cpu_state_t *cpu, uint64_t *debug)
+{
+    uc_win_cpu_state_get(uc, cpu);
+    if (debug) context_wow64_debug_read(uc, debug);
+}
+
+void wow64_thread_cpu_set(void *uc, const runtime_cpu_state_t *cpu, const uint64_t *debug)
+{
+    uc_win_cpu_state_set(uc, cpu);
+    if (debug) context_wow64_debug_write(uc, debug);
+}
+#endif

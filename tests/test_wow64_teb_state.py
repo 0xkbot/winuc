@@ -1,4 +1,4 @@
-"""The same AMD64 GUEST TEB fields are visible in emulation and native code."""
+"""AMD64 GUEST TEB fields survive native round trips independently of HOST."""
 
 import ctypes
 import struct
@@ -44,12 +44,12 @@ class TestWow64TebState(unittest.TestCase):
                 uc.mem_write(gdt, bytes(descriptors))
                 uc.reg_write(x86.UC_X86_REG_GDTR, (0, gdt, len(descriptors) - 1, 0))
                 uc.reg_write(x86.UC_X86_REG_CS, compat)
+                teb32 = uc.reg_read(x86.UC_X86_REG_FS_BASE)
                 teb64 = uc.reg_read(x86.UC_X86_REG_GS_BASE)
                 self.assertEqual(uc.mem_read(teb64 + 0x30, 8), struct.pack("<Q", teb64))
                 host_stack = int.from_bytes(uc.mem_read(teb64 + 8, 8), "little")
                 guest_rsp = uc.reg_read(x86.UC_X86_REG_RSP)
                 edited_stack = host_stack + page
-                uc.mem_write(teb64 + 0x68, struct.pack("<I", host_error))
                 # Read TEB32.StackBase through FS before entering AMD64 mode.
                 uc.mem_write(base, bytes.fromhex("64 8b 1d 04 00 00 00 ea") + struct.pack("<IH", entry, amd64))
 
@@ -76,7 +76,13 @@ class TestWow64TebState(unittest.TestCase):
                     + bytes.fromhex("65 4c 8b 14 25 08 00 00 00 48 83 c4 20")
                 )
                 uc.mem_write(entry, code)
+
+                # WoW64 can copy the HOST TEB32 error to TEB64 on a HOST syscall.
+                host_error32 = ctypes.c_uint32.from_address(teb32 + 0x34)
+                host_error64 = ctypes.c_uint32.from_address(teb64 + 0x68)
+                host_error32.value = host_error64.value = host_error
                 uc.emu_start(base, entry + len(code))
+                self.assertEqual((host_error32.value, host_error64.value), (host_error, host_error))
                 registers = (x86.UC_X86_REG_RAX, x86.UC_X86_REG_RDX, x86.UC_X86_REG_RCX)
                 from_native, after_return, status = uc.reg_read_batch(registers)
                 self.assertEqual((from_native, after_return, status), (guest_error, native_error, native_status))
@@ -89,7 +95,6 @@ class TestWow64TebState(unittest.TestCase):
                 self.assertEqual(uc.reg_read(x86.UC_X86_REG_R15), edited_stack)
                 self.assertEqual(real_during_edit, [host_stack])
                 self.assertEqual(uc.mem_read(teb64 + 8, 8), struct.pack("<Q", host_stack))
-                self.assertEqual(uc.mem_read(teb64 + 0x68, 4), struct.pack("<I", host_error))
         finally:
             kernel32.VirtualFree(native, 0, 0x8000)
 

@@ -4,6 +4,12 @@
 #include "../context/context.h"
 
 #if !defined(_WIN64)
+#include "nx_layout.h"
+
+typedef struct wow64_nx_storage {
+    _Alignas(WOW64_NX_INPUT_ALIGN) unsigned char storage[WOW64_NX_INPUT_SIZE];
+} wow64_nx_storage_t;
+
 /* TEB32.WowTebOffset is a signed displacement to this thread's TEB64. */
 static inline gaddr_t wow64_teb64_address(gaddr_t teb32)
 {
@@ -14,19 +20,25 @@ static inline gaddr_t wow64_teb64_address(gaddr_t teb32)
 
 /* PE32 HOST calls on its existing stack. The AMD64 functions borrow outputs
  * only for this call; VM operations report the actual NT status. */
-void wow64_init(void);
-/* The x86 owner provides the module-relative TLS slot and receives the real
- * AMD64 code segment for CPU attach. */
-void wow64_context_initialize(uint32_t slot_offset, uint64_t xstate, runtime_cpu_segment_t * amd64_code);
-void wow64_context_run(runtime_cpu_state_t * cpu, context_teb_views_t * views, gaddr_t * environment);
-void wow64_context_run_x86(runtime_cpu_state_t * cpu, context_teb_views_t * views,
-    gaddr_t * environment, const CONTEXT * target);
+/* A diagnostic binding failure returns the operation's static PE32 image address. */
+NTSTATUS wow64_init(uint32_t context_offset, uint32_t nx_offset, uint64_t xstate,
+    runtime_cpu_segment_t * amd64_code, uint64_t *failed_operation);
 /* Borrows the original PE32 HOST frame while the normal native continuation is active. */
 runtime_cpu_state_t * wow64_context_cpu(gaddr_t environment);
-__declspec(noreturn) void wow64_context_landing_x86(void);
-/* Borrow the fault facts and CPU from the active HOST frame for this switch. */
-void wow64_context_raise(runtime_cpu_state_t * cpu, context_teb_views_t * views,
-    gaddr_t * environment, const EXCEPTION_RECORD64 * record, bool first);
+void wow64_context_start_x86(runtime_cpu_state_t *cpu, context_teb_views_t *views,
+    gaddr_t *environment, CONTEXT *host);
+/* Exchanges TEB64 values and returns frame32 or target32 for the ensuing x86 NtContinue. */
+const CONTEXT *wow64_context_prepare_x86_resume(gaddr_t environment,
+    const CONTEXT *frame32, CONTEXT *target32);
+/* The fixed x86 entries use host32 for a compatibility-mode return. */
+void wow64_context_run_amd64(runtime_cpu_state_t *cpu, context_teb_views_t *views,
+    gaddr_t *environment, CONTEXT *host32);
+void wow64_exception_deliver_amd64(runtime_cpu_state_t *cpu, context_teb_views_t *views,
+    gaddr_t *environment, const EXCEPTION_RECORD64 *record, bool first, CONTEXT *host32);
+bool wow64_context_suspend(HANDLE thread, context_teb_views_t *views,
+    gaddr_t *environment, BYTE *teb32, bool amd64_guest,
+    const runtime_cpu_state_t *cpu, const uint64_t *debug);
+bool wow64_context_resume(HANDLE thread, gaddr_t environment, BYTE *teb);
 /* Interpret one access of up to eight bytes in the current TEB64. The first isolated-field access
  * acquires the same native environment used for subsequent GUEST execution. */
 uint64_t wow64_context_teb_read(context_teb_views_t * views, gaddr_t * environment, unsigned offset, unsigned size);

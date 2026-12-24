@@ -29,11 +29,11 @@ sequenceDiagram
     participant C as context 配对环境
     participant G as GUEST 实际 CAS
     H->>C: 捕获续行到唯一 HOST 槽
-    H->>C: context_transfer 安装 GUEST 环境和实际 ABI 现场
+    H->>C: context_switch 安装 GUEST 环境和实际 ABI 现场
     C->>G: context_atomic_call 建立真实调用帧
     G->>G: 原地址执行一次实际 CAS
     alt 正常完成（含比较不匹配）
-        G->>C: observed；同一 context_transfer 恢复 HOST
+        G->>C: observed；同一 context_switch 恢复 HOST
         C->>H: 继续原帧，消费 observed
     else 原生异常
         G->>G: Windows/Wine 原分派、恢复或展开
@@ -44,7 +44,7 @@ compare/value/observed 借用覆盖真实往返，HOST 帧须保持存活；当�
 
 ```c
 /* memory.h 声明，atomic.c 实现；固定汇编调用点借用本次实参；HOST 现场直接定位配对环境的唯一槽。
- * 正常 CAS 完成后经 context_transfer 交回该 HOST 帧，原生异常交 Windows。 */
+ * 正常 CAS 完成后经 context_switch 交回该 HOST 帧，原生异常交 Windows。 */
 __declspec(noreturn) void runtime_atomic_guest(uintptr_t address, unsigned size,
     const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value,
     runtime_atomic_value_t * observed);
@@ -90,7 +90,7 @@ flowchart LR
 
 原子指令的 hook 与退休接线见本节 [Unicorn 集成层原子类型](#unicorn-集成层原子类型)。
 
-对于普通、已提交、可读写且对齐的真实页，后端按主机实际可直接执行的宽度使用主机原子 CAS：直接与慢路径均使用完整 64 位地址，路径选择依据真实页语义、实际执行模式及指令能力，PE32 标识或地址槽宽度不能单独代替这些条件。1/2/4/8/16 字节操作按实际处理器指令能力执行；直接路径的能力以 HOST 实际访问时的模式和处理器指令为准，本端模式变化保持 HOST 归属。需要沿 GUEST 实际 CAS 执行的路径由 context_transfer 安装该样本动作的模式、现场、独立栈和环境，再由真实指令交付结果；只改变 HOST 模式不能代替安装这份样本环境。GUEST 实际访问由页面语义与真实指令需要决定，不能由内部指针宽度决定。
+对于普通、已提交、可读写且对齐的真实页，后端按主机实际可直接执行的宽度使用主机原子 CAS：直接与慢路径均使用完整 64 位地址，路径选择依据真实页语义、实际执行模式及指令能力，PE32 标识或地址槽宽度不能单独代替这些条件。1/2/4/8/16 字节操作按实际处理器指令能力执行；直接路径的能力以 HOST 实际访问时的模式和处理器指令为准，本端模式变化保持 HOST 归属。需要沿 GUEST 实际 CAS 执行的路径由 context_switch 安装该样本动作的模式、现场、独立栈和环境，再由真实指令交付结果；只改变 HOST 模式不能代替安装这份样本环境。GUEST 实际访问由页面语义与真实指令需要决定，不能由内部指针宽度决定。
 
 未对齐、跨页、TEB 环境字段改道，以及 guard、只读或未提交页的访问，由同一承载线程执行 GUEST 探测，交真实处理器和 Windows 决定访问结果与故障。
 

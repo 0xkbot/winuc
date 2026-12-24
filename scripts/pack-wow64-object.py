@@ -13,7 +13,12 @@ def pack(source, output):
     names = bytearray(data[strings + 4:strings + strings_size])
 
     struct.pack_into("<H", data, 0, 0x14C)  # IMAGE_FILE_MACHINE_I386
-    sections = {b".text": b".w64text", b".pdata": b".w64pd$M", b".xdata": b".w64xd"}
+    sections = {
+        b".text": b".w64text",
+        b".text$mn": b".w64text",  # ml64's .code section.
+        b".pdata": b".w64pd$M",
+        b".xdata": b".w64xd",
+    }
     # AMD64 static graph pointers refer to this PE32 image. The PE32 loader
     # relocates their low DWORD; the generated high DWORD stays zero.
     relocations = {0: 0, 1: 6, 2: 6, 3: 7, **dict.fromkeys(range(4, 10), 0x14)}
@@ -31,7 +36,7 @@ def pack(source, output):
                 addend, = struct.unpack_from("<I", data, raw + address)
                 struct.pack_into("<I", data, raw + address, (addend - (kind - 4)) & 0xFFFFFFFF)
 
-    private = {b"memcpy", b"memset", b"__C_specific_handler", b"_fltused"}
+    private = {b"memcpy", b"memset", b"__C_specific_handler", b"__chkstk", b"_fltused"}
     index = 0
     while index < symbol_count:
         entry = symbols + 18 * index

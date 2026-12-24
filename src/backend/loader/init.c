@@ -3,9 +3,6 @@
 #include "uc_priv.h"
 #include "loader.h"
 #include "backend/runtime/runtime.h"
-#if !defined(_WIN64)
-#include "backend/runtime/wow64/wow64.h"
-#endif
 
 static INIT_ONCE loader_once = INIT_ONCE_STATIC_INIT;
 
@@ -15,9 +12,6 @@ static BOOL CALLBACK loader_backend_init(PINIT_ONCE once, PVOID parameter, PVOID
     trace_init();
     common_platform_init();
     region_init();
-#if !defined(_WIN64)
-    wow64_init();
-#endif
     context_init();
     runtime_exception_init();
     system_init();
@@ -25,6 +19,9 @@ static BOOL CALLBACK loader_backend_init(PINIT_ONCE once, PVOID parameter, PVOID
     hardware_init();
     process_init();
     api_init();
+#if !defined(_WIN64)
+    context_wow64_init();
+#endif
     return TRUE;
 }
 
@@ -127,7 +124,9 @@ static void loader_guest_start(uc_engine * uc, uintptr_t target,
      * Completion consumes that result; it is not another NX input. */
     uc->invalid_error = error;
     uc->emulation_done = true;
-    context_resume_current();
+    runtime_host_tls_t *tls = common_thread_tls();
+    context_switch(&tls->record, NULL);
+    __builtin_unreachable();
 }
 
 uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
@@ -150,7 +149,7 @@ uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
     runtime_host_tls_t * tls = common_thread_tls();
     uintptr_t sp = (uintptr_t)tls->context.views.guest.stack_base - 0x100;
     runtime_cpu_state_t cpu = {0};
-    uc_win_x86_state_get(uc, &cpu);
+    uc_win_cpu_state_get(uc, &cpu);
     cpu.pc = (uintptr_t)loader_guest_start;
 #if defined(_WIN64)
     sp = (sp & ~(uintptr_t)15) - 0x48;
@@ -178,7 +177,7 @@ uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
     frame[9] = (uintptr_t)(timeout >> 32);
 #endif
     cpu.gpr[4] = sp;
-    uc_win_x86_state_set(uc, &cpu);
+    uc_win_cpu_state_set(uc, &cpu);
     bool use_exits = uc->use_exits;
     uc->use_exits = false;
     uc->win_run = true;

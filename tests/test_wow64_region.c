@@ -1,5 +1,5 @@
 #include "backend/runtime/memory/memory.h"
-#include "backend/runtime/wow64/wow64_region.h"
+#include "backend/runtime/wow64/memory/region.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -23,10 +23,10 @@ static void expect_blocks(const region_info_t * actual, uint64_t count,
     }
 }
 
-static void expect_snapshot(bool amd64, const region_info_t * expected, uint64_t expected_count)
+static void expect_snapshot(bool include_high, const region_info_t * expected, uint64_t expected_count)
 {
     uint64_t count = 0;
-    region_info_t * snapshot = wow64_region_snapshot(amd64, &count);
+    region_info_t * snapshot = wow64_region_snapshot(include_high, &count);
     expect_blocks(snapshot, count, expected, expected_count);
     common_free(snapshot);
 }
@@ -49,6 +49,7 @@ int main(void)
         {boundary, 2 * page, true, true, false},
     };
     region_info_t block = {0};
+    gaddr_t stop = 0;
     common_init();
     trace_init();
     region_init();
@@ -56,11 +57,21 @@ int main(void)
 
     /* 地址仅作为元数据。低表的末尾缺口和命中段均止于 4 GiB。 */
     expect_segment(boundary - 1, 2, 1, false, false);
+    EXPECT(!wow64_region_lookup_span(boundary - page, boundary + page, &block, &stop));
+    EXPECT(stop == boundary);
     wow64_region_add(boundary, 2 * page, true);
     expect_snapshot(false, NULL, 0);
     expect_snapshot(true, &halves[1], 1);
     EXPECT(!region_lookup(boundary, &block));
     wow64_region_add(base, 2 * page, true);
+    EXPECT(!wow64_region_lookup_span(base - 4 * page, boundary, &block, &stop));
+    EXPECT(stop == base);
+    EXPECT(wow64_region_lookup_span(base + 1, boundary + page, &block, &stop));
+    EXPECT(stop == boundary);
+    expect_blocks(&block, 1, &halves[0], 1);
+    EXPECT(wow64_region_lookup_span(boundary, boundary + page, &block, &stop));
+    EXPECT(stop == boundary + page);
+    expect_blocks(&block, 1, &halves[1], 1);
     EXPECT(region_lookup(boundary - 1, &block));
     expect_blocks(&block, 1, &halves[0], 1);
     EXPECT(wow64_region_lookup(boundary, &block));

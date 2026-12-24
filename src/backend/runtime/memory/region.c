@@ -1,5 +1,5 @@
 #include "memory.h"
-#include "../wow64/wow64_region.h"
+#include "backend/runtime/wow64/memory/region.h"
 #include <stdatomic.h>
 #include <string.h>
 
@@ -65,10 +65,17 @@ uint64_t REGION_LOCAL(access_segment)(gaddr_t address, uint64_t size,
     return table_access_segment(address, size, managed, current_x);
 }
 
-region_info_t * region_table_snapshot(bool amd64, uint64_t tail_count, uint64_t * count)
+#if defined(_WIN64)
+bool region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop)
+{
+    return table_lookup_span(address, limit, out, stop);
+}
+#endif
+
+region_info_t * region_table_snapshot(bool include_high, uint64_t tail_count, uint64_t * count)
 {
     const region_table_t * table = region_table_borrow();
-    uint64_t whole = amd64 ? table->count : region_lower_bound(table, REGION_LOW_LIMIT);
+    uint64_t whole = include_high ? table->count : region_lower_bound(table, REGION_LOW_LIMIT);
     bool partial = whole < table->count && table->blocks[whole].base < REGION_LOW_LIMIT;
     *count = whole + partial;
     region_info_t * copy = common_alloc((*count + tail_count) * sizeof(*copy));
@@ -79,39 +86,39 @@ region_info_t * region_table_snapshot(bool amd64, uint64_t tail_count, uint64_t 
 }
 
 #if !defined(_WIN64)
-static bool region_reaches_high(gaddr_t p, uint64_t n)
-{
-    return p >= REGION_LOW_LIMIT || n > REGION_LOW_LIMIT - p;
-}
-
 void region_add(gaddr_t p, uint64_t n, bool x)
 {
-    if (region_reaches_high(p, n)) wow64_region_add(p, n, x);
-    else region_low_add(p, n, x);
+    uint64_t low = region_low_size(p, n);
+    if (p < REGION_LOW_LIMIT) region_low_add(p, low, x);
+    if (low < n) wow64_region_add(p + low, n - low, x);
 }
 
 void region_allocate(gaddr_t p, uint64_t n, DWORD type, bool x)
 {
-    if (region_reaches_high(p, n)) wow64_region_allocate(p, n, type, x);
-    else region_low_allocate(p, n, type, x);
+    uint64_t low = region_low_size(p, n);
+    if (p < REGION_LOW_LIMIT) region_low_allocate(p, low, type, x);
+    if (low < n) wow64_region_allocate(p + low, n - low, type, x);
 }
 
 void region_protect(gaddr_t p, uint64_t n, bool x)
 {
-    if (region_reaches_high(p, n)) wow64_region_protect(p, n, x);
-    else region_low_protect(p, n, x);
+    uint64_t low = region_low_size(p, n);
+    if (p < REGION_LOW_LIMIT) region_low_protect(p, low, x);
+    if (low < n) wow64_region_protect(p + low, n - low, x);
 }
 
 void region_track(gaddr_t p, uint64_t n, bool host_x)
 {
-    if (region_reaches_high(p, n)) wow64_region_track(p, n, host_x);
-    else region_low_track(p, n, host_x);
+    uint64_t low = region_low_size(p, n);
+    if (p < REGION_LOW_LIMIT) region_low_track(p, low, host_x);
+    if (low < n) wow64_region_track(p + low, n - low, host_x);
 }
 
 void region_remove(gaddr_t p, uint64_t n)
 {
-    if (region_reaches_high(p, n)) wow64_region_remove(p, n);
-    else region_low_remove(p, n);
+    uint64_t low = region_low_size(p, n);
+    if (p < REGION_LOW_LIMIT) region_low_remove(p, low);
+    if (low < n) wow64_region_remove(p + low, n - low);
 }
 
 bool region_lookup(gaddr_t p, region_info_t * out)
@@ -119,20 +126,25 @@ bool region_lookup(gaddr_t p, region_info_t * out)
     return p >= REGION_LOW_LIMIT ? wow64_region_lookup(p, out) : region_low_lookup(p, out);
 }
 
+bool region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop)
+{
+    if (address >= REGION_LOW_LIMIT) return wow64_region_lookup_span(address, limit, out, stop);
+    return table_lookup_span(address, address + region_low_size(address, limit - address), out, stop);
+}
+
 uint64_t region_access_segment(gaddr_t address, uint64_t size, bool * managed, bool * current_x)
 {
     if (address >= REGION_LOW_LIMIT)
         return wow64_region_access_segment(address, size, managed, current_x);
-    uint64_t remaining = REGION_LOW_LIMIT - address;
-    return region_low_access_segment(address, size < remaining ? size : remaining, managed, current_x);
+    return region_low_access_segment(address, region_low_size(address, size), managed, current_x);
 }
 
 #endif
 
-region_info_t * region_snapshot(bool amd64, uint64_t * count)
+region_info_t * region_snapshot(bool include_high, uint64_t * count)
 {
 #if !defined(_WIN64)
-    if (amd64) return wow64_region_snapshot(true, count);
+    if (include_high) return wow64_region_snapshot(true, count);
 #endif
-    return region_table_snapshot(amd64, 0, count);
+    return region_table_snapshot(include_high, 0, count);
 }

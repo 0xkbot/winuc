@@ -227,7 +227,16 @@ clock 时间改写
 
 ### 时间的原生 x64 后端入口
 
-原生 x64 后端的 NtDelayExecution、NtQuerySystemTime、NtQueryPerformanceCounter 和 RtlQueryPerformanceCounter 保留真实同原型 AMD64 调用帧，按原原型进入同一个时间 API handler；syscall 的必要参数适配在实际 ABI 调用点完成，原返回及错误按本章定义。handler 在当前 ABI 调用 runtime 的共享时间接口，时间基准及状态由 runtime 持有。interval 按实际原型读取。真实计数器由本 ABI 的 QueryPerformanceCounter 取得，规则见 [common 真实计数器读取](../../L1-common/core.md#真实计数器读取)。所属 ABI 代码地址记入登记数组；调用时不持有项目锁，也不在 VEH 中执行。正常缩短延时完成后本地补时；查询在实际输出写入后经 `trace_log` 记录改写动作，返回值由真实返回后的统一 API 日志记录。
+PE32 的 AMD64 NT 入口和独立 PE32+ 后端均在真实 AMD64 帧处理 `NtDelayExecution`、`NtQuerySystemTime` 和 `NtQueryPerformanceCounter`。普通入口与指令入口共用其所属 NT handler，指令参数适配归实际 ABI 调用点。PE32+ 的 `RtlQueryPerformanceCounter` 沿承载 ABI 普通登记。每个进程使用 runtime 的唯一时间基准和状态。PE32 的 AMD64 handler 调用同源编译的 AMD64 查询和推进函数，采样使用 x64 ntdll 的实际 QPC 入口。正常缩短延时完成后推进时间视图，查询写完实际输出后记录改写动作。API 返回值由统一返回日志记录。真实计数器的取得见 [common](../../L1-common/core.md#真实计数器读取)。
+
+```c
+/* wow64/handler/time.c，PE32 的 AMD64 普通与指令入口共用。 */
+static NTSTATUS NTAPI policy_delay(BOOLEAN alertable, PLARGE_INTEGER interval);
+static NTSTATUS NTAPI policy_system_time(PLARGE_INTEGER time);
+static NTSTATUS NTAPI policy_performance_counter(PLARGE_INTEGER counter, PLARGE_INTEGER frequency);
+```
+
+AMD64 查询和推进的真实声明见[时间视图公共声明](../time.md#时间视图公共声明)。
 
 ## 状态、所有权与期限
 

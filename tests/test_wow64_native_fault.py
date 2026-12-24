@@ -1,4 +1,4 @@
-"""PE32 emulation faults delivered through the AMD64 system dispatcher."""
+"""Emulation faults delivered through the system dispatcher in the guest ABI."""
 
 import ctypes
 import runpy
@@ -9,7 +9,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
-from unicorn import Uc, UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_32, UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE
+from unicorn import Uc, UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_32, UC_MODE_64, UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE
 from unicorn import x86_const as x86
 
 
@@ -17,6 +17,15 @@ BASE = 0x30000000
 HIGH = 0x241000000
 PAGE = 0x1000
 DIVIDE_BY_ZERO = bytes.fromhex("31 c9 31 d2 b8 01 00 00 00 48 f7 f1")
+DIVIDE_BY_ZERO_X86 = bytes.fromhex("31 c9 31 d2 b8 01 00 00 00 f7 f1")
+
+
+def run_probe(expression):
+    probe = ("import runpy, sys\n"
+             f"sys.path[:] = {sys.path!r}\n"
+             f"probes = runpy.run_path({__file__!r})\n"
+             f"{expression}\n")
+    return subprocess.run([sys.executable, "-B", "-c", probe], capture_output=True)
 
 
 def install_sample_entry(uc):
@@ -56,14 +65,77 @@ def divide_fault_handler(output):
             + handle + bytes.fromhex("31 c0 c3"))
 
 
+def divide_fault_handler_x86(output):
+    # Copy ExceptionRecord->ExceptionAddress and ContextRecord->Eip into output.
+    handle = (bytes.fromhex("8b 40 04 8b 51 0c 89 15") + struct.pack("<I", output)
+              + bytes.fromhex("8b 90 b8 00 00 00 89 15") + struct.pack("<I", output + 4)
+              # Supply the divisor in ContextRecord->Ecx and retry the faulting instruction.
+              + bytes.fromhex("c7 80 ac 00 00 00 01 00 00 00 b8 ff ff ff ff c2 04 00"))
+    return (bytes.fromhex("8b 44 24 04 8b 08 81 39 94 00 00 c0 75") + bytes([len(handle)])
+            + handle + bytes.fromhex("31 c0 c2 04 00"))
+
+
+def exercise_same_abi_handler(fast_fail=False):
+    amd64 = ctypes.sizeof(ctypes.c_void_p) == 8
+    kernel32 = ctypes.windll.kernel32
+    kernel32.SetErrorMode(0x0002)  # SEM_NOGPFAULTERRORBOX
+    kernel32.VirtualAlloc.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong)
+    kernel32.VirtualAlloc.restype = ctypes.c_void_p
+    kernel32.VirtualProtect.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_void_p)
+    kernel32.FlushInstructionCache.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+    kernel32.AddVectoredExceptionHandler.argtypes = (ctypes.c_ulong, ctypes.c_void_p)
+    kernel32.AddVectoredExceptionHandler.restype = ctypes.c_void_p
+    kernel32.RemoveVectoredExceptionHandler.argtypes = (ctypes.c_void_p,)
+    output = (ctypes.c_size_t * 2)()
+    if fast_fail:
+        # A first-chance callback would tail-call ExitProcess and yield a distinct status.
+        exit_process = ctypes.cast(kernel32.ExitProcess, ctypes.c_void_p).value
+        if amd64:
+            handler = bytes.fromhex("b9 11 00 00 00 48 b8") + struct.pack("<Q", exit_process) + b"\xff\xe0"
+        else:
+            handler = bytes.fromhex("c7 44 24 04 11 00 00 00 b8") + struct.pack("<I", exit_process) + b"\xff\xe0"
+        code = bytes.fromhex("b9 07 00 00 00 cd 29")
+    else:
+        make_handler = divide_fault_handler if amd64 else divide_fault_handler_x86
+        handler = make_handler(ctypes.addressof(output))
+        code = DIVIDE_BY_ZERO if amd64 else DIVIDE_BY_ZERO_X86
+    native = kernel32.VirtualAlloc(None, PAGE, 0x3000, 0x04)
+    assert native
+    ctypes.memmove(native, handler, len(handler))
+    old_protection = ctypes.c_ulong()
+    assert kernel32.VirtualProtect(native, PAGE, 0x20, ctypes.byref(old_protection))
+    assert kernel32.FlushInstructionCache(kernel32.GetCurrentProcess(), native, len(handler))
+
+    with closing(Uc(UC_ARCH_X86, UC_MODE_64 if amd64 else UC_MODE_32)) as uc:
+        registration = kernel32.AddVectoredExceptionHandler(0, native)
+        assert registration
+        try:
+            uc.mem_map(BASE, PAGE)
+            uc.mem_write(BASE, code)
+            uc.emu_start(BASE, BASE + len(code))
+            assert not fast_fail, "fast-fail returned to the caller"
+            fault_pc = BASE + len(code) - (3 if amd64 else 2)
+            assert tuple(output) == (fault_pc, fault_pc)
+            assert uc.reg_read(x86.UC_X86_REG_RAX if amd64 else x86.UC_X86_REG_EAX) == 1
+        finally:
+            kernel32.RemoveVectoredExceptionHandler(registration)
+
+
+@unittest.skipUnless(sys.platform == "win32", "requires the Windows backend")
+class TestNativeFault(unittest.TestCase):
+    def test_same_abi_handler_observes_fault_and_resumes(self):
+        result = run_probe("probes['exercise_same_abi_handler']()")
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+
+    def test_same_abi_fast_fail_skips_first_chance_handlers(self):
+        result = run_probe("probes['exercise_same_abi_handler'](fast_fail=True)")
+        self.assertEqual(result.returncode, 0xc0000409, result.stderr.decode(errors="replace"))
+
+
 @unittest.skipUnless(struct.calcsize("P") == 4, "requires the PE32 WoW64 backend")
 class TestWow64NativeFault(unittest.TestCase):
     def assert_probe_status(self, expression, expected):
-        probe = ("import runpy, sys\n"
-                 f"sys.path[:] = {sys.path!r}\n"
-                 f"probes = runpy.run_path({__file__!r})\n"
-                 f"{expression}\n")
-        result = subprocess.run([sys.executable, "-B", "-c", probe], capture_output=True)
+        result = run_probe(expression)
         self.assertEqual(result.returncode, expected, result.stderr.decode(errors="replace"))
 
     def test_divide_by_zero(self):

@@ -4,7 +4,7 @@
 EXTERN _context_host_offset:DWORD
 EXTERN _context_record_offset:DWORD
 EXTERN _common_thread_tls:PROC
-EXTERN _context_transfer:PROC
+EXTERN _context_switch:PROC
 EXTERN _context_first_landing:PROC
 .code
 PUBLIC _context_host_capture
@@ -16,34 +16,30 @@ _context_host_capture PROC
     mov [eax+0a4h], ebx
     mov [eax+0a8h], edx
     mov [eax+0ach], ecx
+    ; The fixed WoW64 GUEST entries distinguish capture (EAX = slot) from resume (EAX = 0).
     mov DWORD PTR [eax+0b0h], 0
     mov [eax+0b4h], ebp
     mov edx, [esp]
     mov [eax+0b8h], edx
     lea edx, [esp+4]
     mov [eax+0c4h], edx
-    mov dx, cs
-    movzx edx, dx
-    mov [eax+0bch], edx
-    mov dx, ss
-    movzx edx, dx
-    mov [eax+0c8h], edx
-    mov dx, ds
-    movzx edx, dx
-    mov [eax+98h], edx
-    mov dx, es
-    movzx edx, dx
-    mov [eax+94h], edx
-    mov dx, fs
-    movzx edx, dx
-    mov [eax+90h], edx
-    mov dx, gs
-    movzx edx, dx
-    mov [eax+8ch], edx
     pushfd
     pop edx
     and edx, 0fffffeffh
     mov [eax+0c0h], edx
+    xor edx, edx
+    mov dx, cs
+    mov [eax+0bch], edx
+    mov dx, ss
+    mov [eax+0c8h], edx
+    mov dx, ds
+    mov [eax+98h], edx
+    mov dx, es
+    mov [eax+94h], edx
+    mov dx, fs
+    mov [eax+90h], edx
+    mov dx, gs
+    mov [eax+8ch], edx
     sub esp, 528
     and esp, -16
     fxsave [esp]
@@ -70,25 +66,23 @@ _context_landing PROC
     cmp DWORD PTR [edx], 0
     je first_landing
     mov ecx, [_context_record_offset]
-    mov eax, [eax+ecx]
-    sub esp, 4
-    push edx
+    lea eax, [eax+ecx]
     push 0
     push eax
-    call _context_transfer
+    call _context_switch
 first_landing:
     call _context_first_landing
 _context_landing ENDP
 
 EXTERN _runtime_exception_raise:PROC
-PUBLIC @context_exception_call@8
-@context_exception_call@8 PROC
+PUBLIC @runtime_exception_entry@8
+@runtime_exception_entry@8 PROC
     mov [esp], edx
     push DWORD PTR [ecx+8]
     push DWORD PTR [ecx+4]
     push DWORD PTR [ecx]
     call _runtime_exception_raise
-@context_exception_call@8 ENDP
+@runtime_exception_entry@8 ENDP
 
 EXTERN _runtime_access_guest:PROC
 EXTERN _runtime_atomic_guest:PROC
@@ -147,6 +141,7 @@ _context_atomic_cas_4 PROC
     mov ecx, [esp+16]
     mov ecx, [ecx]
     lock cmpxchg DWORD PTR [edx], ecx
+_context_atomic_cas_4 ENDP
 cas_observed:
     mov edi, [esp+20]
     mov [edi], eax
@@ -155,7 +150,6 @@ cas_observed:
     mov DWORD PTR [edi+12], 0
     pop edi
     ret
-_context_atomic_cas_4 ENDP
 _context_atomic_cas_8 PROC
     push ebx
     push esi

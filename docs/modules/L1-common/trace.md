@@ -1,6 +1,6 @@
 # trace：日志与后端诊断
 
-实现：`src/backend/common/trace.c`；公共声明：`src/backend/common/common.h`。
+实现：`src/backend/common/trace.c`；公共声明：`src/backend/common/common.h`。两种 ABI 使用 `src/backend/common/trace_format.h` 中相同的格式化实现。
 
 ## 职责与输出
 
@@ -19,6 +19,8 @@ trace 提供本线程普通日志的同步写入（`trace_log` / `trace_vlog`）
 void trace_log(const char * format, ...);
 /* 与 trace_log 共用调用约束。 */
 void trace_vlog(const char * format, va_list args);
+/* PE32 的 AMD64 WoW64 调用点，使用同一线程文件和相同的 UTF-8 格式。 */
+void wow64_native_trace(const char * format, ...);
 ```
 
 ### 通道与目录声明
@@ -40,15 +42,16 @@ void common_failure_record(const char * format, ...);
 /* 与 record 共用调用约束；进程退出状态固定为 STATUS_UNSUCCESSFUL（0xC0000001），
  * 被记录的原错误值只用于诊断。 */
 __declspec(noreturn) void common_failure_fatal(const char * format, ...);
+/* PE32 的 AMD64 WoW64 调用点，原生诊断入口绑定后借用已预开的诊断文件。 */
+__declspec(noreturn) void wow64_native_failure(const char * format, ...);
+__declspec(noreturn) void wow64_native_failure_status(const char * operation, NTSTATUS status);
 ```
 
 ### 共源格式化内部声明
 
 ```c
-/* trace.c 文件私有；bytes == NULL 计长，否则填写调用方提供的完整空间。
- * 返回字节数，不添加 NUL。 */
-static uint64_t trace_format_number(char * bytes, uint64_t value, unsigned base);
-/* format/args 按当前真实 ABI 的 printf 规则解释。 */
+/* trace_format.h 的编译单元私有实现。bytes == NULL 计长，否则填写调用方提供的完整空间。
+ * 返回字节数，不添加 NUL。format/args 按当前真实 ABI 的 printf 规则解释。 */
 static uint64_t trace_format_body(char * bytes,
     const char * format, va_list args);
 static uint64_t trace_format_prefix(char * bytes, uint32_t tid, uint64_t counter);
@@ -63,18 +66,23 @@ flowchart TD
     OPEN --> THREAD[runtime_thread_open：建立线程日志]
     OPEN --> DIAG[诊断通道可用：含线程日志建立前及 VEH]
     THREAD --> LOG[trace_log / trace_vlog]
+    THREAD --> AMD64[wow64_native_trace：PE32 的 AMD64 handler]
     LOG --> PREFIX[读取一次真实 tid/QPC]
+    AMD64 --> PREFIX
     PREFIX --> FORMAT[trace_format_prefix / trace_format_body<br/>va_copy 两遍计长与填写，追加换行]
     DIAG --> FAIL[common_failure_record / common_failure_fatal]
     FAIL --> BODY[trace_format_body<br/>两遍正文格式化并追加换行，无前缀]
-    FORMAT --> WRITE[当前 ABI 的 WriteFile 同步写线程文件]
-    BODY --> FAULT[当前 ABI 的 WriteFile 同步写诊断文件]
+    FORMAT --> WRITE[承载 ABI 的 WriteFile 同步写线程文件]
+    FORMAT --> WRITE64[WoW64 AMD64 handler 的 NtWriteFile 同步写同一线程文件]
+    BODY --> FAULT[WriteFile 同步写诊断文件]
+    DIAG --> FAIL64[wow64_native_failure：AMD64 诊断入口已绑定]
+    FAIL64 --> FAULT64[NtWriteFile 同步写同一诊断文件]
 ```
 
 <a id="同步写入与真实调用帧"></a>
 <a id="写入接口"></a>
 
-WriteFile 使用 `lpOverlapped=NULL`，按 DWORD 长度分段并以实际完成量推进输出，见 [WriteFile 同步语义](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile)。日志留在调用方当前 HOST/GUEST 环境；错误值只随线程上下文切换交接。
+WriteFile 使用 `lpOverlapped=NULL`，按 DWORD 长度分段并以实际完成量推进输出。PE32 的 AMD64 handler 经真实 TEB32 的系统 TLS 原表定位后端模块块，借用本线程的日志句柄，在本机调用帧通过 x64 ntdll `NtWriteFile` 同步写入。日志留在调用方当前 HOST/GUEST 环境；错误值只随线程上下文切换交接。 [WriteFile 同步语义](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile)
 
 ### 格式化与文本期限
 
@@ -83,6 +91,8 @@ API 的[调用结果行](../L2-runtime/api.md#调用结果记录)由 runtime 在
 普通日志前缀为 `[tid=<真实线程 ID，十进制> t=<真实 QPC 计数>]`。不同线程可用真实 QPC 对齐记录，不建立全局调用序列。诊断日志仅含调用方正文与换行。
 
 共源格式化算法不依赖 CRT，按本构建 Windows C ABI 解释 printf 的整数、浮点、字符、字符串、指针和 `%n`，支持标志、字段宽度、精度及长度修饰符；`%p` 使用本 ABI 固定宽度大写十六进制。窄字符串为 UTF-8；显式 `%ls` / `%lc` 在输出边界编码为 UTF-8，孤立 UTF-16 代理项保留为 `\uXXXX`。浮点十进制从 binary64 实际值生成并按最近偶数舍入，不修改浮点环境。计长遍只计算 `%n` 的输出位置，填写遍才写入目标。API 参数和 handler 的 UTF-16 文本同样在各自输出边界转换。
+
+`src/backend/common/text_format.h` 为 trace 和 API 返回格式化共用的字节生成实现。UTF-16 读取按明确的代码单元数消费，代理对合成 Unicode 码点，孤立代理项由编码函数按调用方所用的十六进制大小写写成 `\uXXXX`。整数转换按调用方提供的进制、最少位数和大小写写入本次缓冲，结果长度按字节计。trace 保持 printf 的宽度、精度和诊断用的栈存储，API 格式由 [返回时统一打印](../L2-runtime/api.md#返回时统一打印) 定义。
 
 ## 状态、所有权与期限
 
@@ -96,7 +106,7 @@ flowchart TD
     INIT --> FAULT[trace_fault_file：进程期诊断文件]
     DIR -->|借用目录| THREAD[runtime_thread_open]
     THREAD --> HANDLE[HOST 后端 TLS 块首<br/>uint64_t thread_log_file]
-    HANDLE -->|HOST/GUEST 经 common_thread_tls 借用| LOG[本线程同步写入]
+    HANDLE -->|本位数经 common_thread_tls 借用，WoW64 AMD64 经系统 TLS 原表借用| LOG[本线程同步写入]
     HANDLE -->|停止、返回、callback、Uc 关闭| KEEP[保留同一句柄]
     HANDLE -->|DLL_THREAD_DETACH| CLOSE[线程收尾时关闭句柄]
     DIR --> END[Windows 进程结束时回收]
@@ -104,8 +114,8 @@ flowchart TD
 ```
 
 ```c
-/* trace.c 文件私有；调用外部 API 时按 HANDLE 原型取回。 */
-static uint64_t trace_fault_file;
+/* trace.c 所有，WoW64 AMD64 诊断写入借用；按 HANDLE 原型消费。 */
+extern uint64_t trace_fault_file;
 ```
 
 ## 失败边界
@@ -113,6 +123,8 @@ static uint64_t trace_fault_file;
 日志设施按可用契约使用，不为其自身建立、格式化、写入或关闭失败设计错误对象、重试、备用输出或递归诊断。
 
 ### 致命终止
+
+WoW64 的 x86 和 AMD64 调用点使用当前 ABI 记录并终止。PE32 已预开 `runtime-fault.log` 后，在原 AMD64 初始化调用中定位本进程的 AMD64 ntdll，并先绑定 `__chkstk`、`NtWriteFile` 和 `NtTerminateProcess`。此时的定位或绑定失败携带原状态和操作名沿初始化调用返回，由原 x86 HOST 调用点记录并终止。入口绑定后，AMD64 致命失败通过 AMD64 `NtWriteFile` 写同一文件，通过 AMD64 `NtTerminateProcess` 以 `STATUS_UNSUCCESSFUL` 终止。
 
 ```mermaid
 flowchart TD
@@ -122,6 +134,9 @@ flowchart TD
     RECORD --> RETURN[调用方按原接口清理、返回错误]
     BOUNDARY -->|不能| FATAL[common_failure_fatal：写 runtime-fault.log]
     FATAL --> DIRECT
+    BINDFAIL64[AMD64 诊断入口绑定失败] -->|返回初始化调用方| FATAL
+    FAIL64[AMD64 诊断入口已绑定后的致命失败] --> FATAL64[wow64_native_failure：写 runtime-fault.log]
+    FATAL64 --> DIRECT64[AMD64 NtTerminateProcess<br/>STATUS_UNSUCCESSFUL]
     GUEST[guest 指令异常或普通 API 错误] --> WINDOWS[按原 Windows / UC 语义处理]
 ```
 

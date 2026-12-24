@@ -56,7 +56,7 @@ static void allocation_range(gaddr_t address, gaddr_t *base, uint64_t *size)
     *base = (uintptr_t)info.AllocationBase; *size = 0;
     if (info.State == MEM_FREE) return;
     gaddr_t cursor = *base;
-    for (;;) {
+    while (true) {
         status = NtQueryVirtualMemory(GetCurrentProcess(), (void *)(uintptr_t)cursor,
             MemoryBasicInformation, &info, sizeof(info), NULL);
         if (!NT_SUCCESS(status)) {
@@ -91,21 +91,22 @@ static void query_view(MEMORY_BASIC_INFORMATION64 *info)
     if (info->State == MEM_FREE) return;
     DWORD protect = info->Protect, allocation = info->AllocationProtect;
     gaddr_t start = info->BaseAddress, end = start + info->RegionSize;
+    uint64_t page_mask = (uint64_t)g_page_size - 1;
     region_info_t first = {0};
-    bool owned = region_lookup(start, &first);
+    gaddr_t stop = 0;
+    bool owned = region_lookup_span(start, end, &first, &stop);
     DWORD visible = owned ? memory_guest_protection(protect, first.current_x) : protect;
     DWORD allocated = owned ? memory_guest_protection(memory_host_protection(allocation), first.allocation_x) : allocation;
     info->Protect = visible; info->AllocationProtect = allocated;
-    gaddr_t cursor = start + g_page_size;
-    while (cursor < end) {
+    for (gaddr_t cursor = (stop + page_mask) & ~page_mask; cursor < end;
+        cursor = (stop + page_mask) & ~page_mask) {
         region_info_t item = {0};
-        bool managed = region_lookup(cursor, &item);
+        bool managed = region_lookup_span(cursor, end, &item, &stop);
         DWORD current = managed ? memory_guest_protection(protect, item.current_x) : protect;
         DWORD original = managed ? memory_guest_protection(memory_host_protection(allocation), item.allocation_x) : allocation;
         if (managed != owned || current != visible || original != allocated) {
             info->RegionSize = cursor - start; break;
         }
-        cursor = managed ? (item.base + item.size + g_page_size - 1) & ~(uint64_t)(g_page_size - 1) : cursor + g_page_size;
     }
 }
 

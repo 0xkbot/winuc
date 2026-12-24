@@ -34,7 +34,7 @@ typedef struct runtime_cache_event {
     uint64_t readers; /* 后建 Uc 没有旧 TB，不引用旧事件。 */
     bool all; /* 全清事件置 true：覆盖共享 section 的执行别名，或范围超过页数上限升级；普通范围不合并不相交修改，只失效相交 TB。 */
 } runtime_cache_event_t;
-/* 缓存登记节点，记录在全局线程记录 runtime_thread_record_t.cache 字段中；HOST/GUEST 发布者共享访问，
+/* 缓存登记节点，位于静态 TLS 内嵌的 runtime_thread_record_t.cache；HOST/GUEST 发布者共享访问，
  * 全部字段由同一 cache 叶锁保护。Uc 取自所属记录的 runtime_thread_uc（按记录布局反查），不另存副本。 */
 typedef struct runtime_cache_registration {
     struct runtime_cache_registration * next;
@@ -110,7 +110,7 @@ flowchart LR
 
 每个登记节点的待消费事件链以 `CACHE_PENDING_LIMIT` 个节点为限。发布使某节点未消费事件达到上限时，发布者以 `all` 事件取代本次范围事件，并在同一叶锁内把该节点的待消费起点设为该 `all` 事件、撤销该节点对先前待消费事件的引用；折叠只改变该节点自身，不改变其它节点的消费进度。消费该 `all` 事件清除全部 TB 与 TLB，覆盖被折叠的范围事件。
 
-`struct runtime_cache_event`、`struct runtime_cache_registration` 的类型定义见[缓存事件与登记内部声明](#缓存事件与登记内部声明)；唯一事件链和登记存储由 `src/backend/runtime/memory/cache.c` 持有。
+`struct runtime_cache_event`、`struct runtime_cache_registration` 的类型定义见[缓存事件与登记内部声明](#缓存事件与登记内部声明)。唯一事件链和登记节点由 `cache.c` 管理。PE32 的 AMD64 NT handler 在实际系统调用完成后，通过固定入口向 PE32 缓存所有者交付完整失效范围或全清请求。该所有者使用现有登记节点发布事件，所属 HOST 在执行边界消费。 [内存 handler](../handler/memory_hook.md#指令缓存同步)
 
 ```c
 /* cache.c 文件私有；cache 叶锁保护登记链。 */

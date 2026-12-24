@@ -102,7 +102,15 @@ flowchart TD
 
 ### 卷的原生 x64 后端入口
 
-原生 x64 后端的 NtQueryVolumeInformationFile 在原 AMD64 帧生成同一只读画像、写原生 IO_STATUS_BLOCK，表外类调用准确原型的 Windows 入口。真实 GUEST 帧借用所属 ABI 的句柄、输出与 IOSB，syscall 的必要参数适配在实际 ABI 调用点完成；结果及长度按本模块真实卷查询契约。所属 ABI 代码地址由所属静态 handler 定义项给出。
+PE32 的 AMD64 NT 入口和独立 PE32+ 后端均在原 AMD64 帧为 `NtQueryVolumeInformationFile` 生成同一只读画像，并写 AMD64 的 `IO_STATUS_BLOCK`。真实 GUEST 帧借用实际 ABI 的句柄及输出。普通入口和指令入口使用同一策略，表外类按准确原型调用实际 x64 ntdll 入口。
+
+`volume.h` 为缺少卷查询声明的用户态 SDK 提供 `FS_INFORMATION_CLASS` 与 `NtQueryVolumeInformationFile`。两种 handler 和签名生成器共用该声明。 [Microsoft NT 卷查询](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryvolumeinformationfile) [卷信息类](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ne-wdm-_fsinfoclass)
+
+```c
+/* wow64/handler/volume.c，PE32 的 AMD64 GUEST 普通及指令入口共用。 */
+static NTSTATUS NTAPI policy_query_volume(HANDLE file, PIO_STATUS_BLOCK status, PVOID output,
+    ULONG length, FS_INFORMATION_CLASS info_class);
+```
 
 ## 5 失败边界
 

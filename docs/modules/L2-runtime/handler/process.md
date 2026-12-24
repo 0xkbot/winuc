@@ -180,7 +180,13 @@ SetProcessDEPPolicy、SetProcessMitigationPolicy 和 NtSetInformationProcess 的
 
 ### 进程的原生 x64 后端入口
 
-原生 x64 后端的 NtQueryInformationProcess 使用真实 AMD64 原型和输出槽，关联该构建的 x64 handler。process_init 对 PEB32 / PEB64 的内部字段访问使用本处原生指针，并按实际外部结构布局读取或写入，不为访问 PEB64 将初始化函数包装成一次跨位数调用。查询入口与系统门入口使用本页唯一完整 hook 主体，系统调用的必要参数适配归实际 ABI 调用点。
+PE32 的 AMD64 NT 入口和独立 PE32+ 后端均以真实 AMD64 原型处理 `NtQueryInformationProcess`，按本机输出槽实施本页既定反调试改写。普通入口与指令入口共用同一 handler 主体，指令参数适配归实际 ABI 调用点。`process_init` 访问 PEB32 / PEB64 时按实际外部结构布局读取或写入。
+
+```c
+/* wow64/handler/process.c，PE32 的 AMD64 GUEST 普通及指令入口共用。 */
+static NTSTATUS NTAPI policy_query_process(HANDLE process, PROCESSINFOCLASS info_class,
+    PVOID info, ULONG length, PULONG returned);
+```
 
 ## 状态、所有权与期限
 

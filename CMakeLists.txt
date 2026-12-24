@@ -39,6 +39,35 @@ if(UC_WIN_COMMON_ONLY)
   return()
 endif()
 
+if(UC_WIN_ARCH STREQUAL "x86")
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  set(UC_WIN_WOW64_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/wow64)
+  set(UC_WIN_WOW64_OUT ${CMAKE_CURRENT_BINARY_DIR}/wow64)
+  set(UC_WIN_WOW64_C_FLAGS "" CACHE STRING "Additional AMD64 compiler flags for the WoW64 objects")
+  separate_arguments(UC_WIN_WOW64_C_FLAGS_LIST NATIVE_COMMAND "${UC_WIN_WOW64_C_FLAGS}")
+  set(UC_WIN_WOW64_NATIVE_C_FLAGS ${UC_WIN_C_FLAGS} ${UC_WIN_WOW64_C_FLAGS_LIST}
+    /O2 /GS- /Zl /DWINUC_WOW64_NATIVE
+    /clang:-ffreestanding /clang:-fno-builtin /clang:-fno-addrsig
+    /clang:-Xclang=-fexceptions /clang:-Xclang=-fasync-exceptions
+    /I${CMAKE_CURRENT_SOURCE_DIR}/src /I${UC_WIN_WOW64_OUT}
+    /imsvc${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/include)
+  set(wow64_nx_layout_source ${UC_WIN_WOW64_DIR}/context/nx_layout.c)
+  set(wow64_nx_layout_object ${UC_WIN_WOW64_OUT}/nx_layout.amd64.obj)
+  set(wow64_nx_layout_header ${UC_WIN_WOW64_OUT}/nx_layout.h)
+  set(wow64_nx_layout_generator ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen-wow64-nx-layout.py)
+  add_custom_command(OUTPUT ${wow64_nx_layout_header}
+    BYPRODUCTS ${wow64_nx_layout_object}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${UC_WIN_WOW64_OUT}
+    COMMAND ${CMAKE_C_COMPILER} ${UC_WIN_WOW64_NATIVE_C_FLAGS} --target=x86_64-pc-windows-msvc
+            /Fo${wow64_nx_layout_object} /c ${wow64_nx_layout_source}
+    COMMAND ${Python3_EXECUTABLE} ${wow64_nx_layout_generator} ${wow64_nx_layout_object} ${wow64_nx_layout_header}
+    DEPENDS ${wow64_nx_layout_source} ${UC_WIN_WOW64_DIR}/context/nx.h ${wow64_nx_layout_generator}
+    VERBATIM)
+  add_custom_target(wow64_nx_layout DEPENDS ${wow64_nx_layout_header})
+  add_dependencies(ucwin_backend wow64_nx_layout)
+  target_include_directories(ucwin_backend PRIVATE ${UC_WIN_WOW64_OUT})
+endif()
+
 enable_language(ASM_MASM)
 set(UC_WIN_API_CONTEXT_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/api/api.c
@@ -84,7 +113,7 @@ endif()
 if(UC_WIN_ARCH STREQUAL "x64")
   add_executable(test_wow64_region EXCLUDE_FROM_ALL
     tests/test_wow64_region.c
-    src/backend/runtime/wow64/wow64_region.c
+    src/backend/runtime/wow64/memory/region.c
     src/backend/runtime/memory/region.c)
   target_compile_options(test_wow64_region PRIVATE ${UC_WIN_C_FLAGS})
   target_include_directories(test_wow64_region PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -101,6 +130,12 @@ set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
 add_subdirectory(src/third_party/unicorn)
 # unicorn-common 也使用扩展后的 uc_priv.h，须能定位后端声明。
 target_include_directories(unicorn-common PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(UC_WIN_ARCH STREQUAL "x86")
+  foreach(uc_target unicorn-common x86_64-softmmu)
+    target_include_directories(${uc_target} PRIVATE ${UC_WIN_WOW64_OUT})
+    add_dependencies(${uc_target} wow64_nx_layout)
+  endforeach()
+endif()
 # 后端直接编入 Unicorn：动态库 unicorn 与静态库 unicorn_static 都含 uc.c，二者同样加入后端。
 # 两种承载 ABI 使用各自的全量签名图。PE32 的原生观察另使用 AMD64 NT 日志图。
 # 契约见 docs/modules/L2-runtime/api.md#签名生成器。
@@ -120,6 +155,7 @@ function(uc_win_add_sigdb target arch output)
             -Groups ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb -Out "${output}"
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen-sigdb.ps1
             ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb/generator.cs
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/volume.h
             ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb ${UC_WIN_SIGDB_GROUPS}
     VERBATIM)
   add_custom_target(${target} DEPENDS "${output}" "${exports}")
@@ -141,9 +177,6 @@ set(UC_WIN_RUNTIME_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/loader/init.c
   ${UC_WIN_HANDLER_SOURCES}
   ${UC_WIN_SIGDB})
-if(UC_WIN_ARCH STREQUAL "x86")
-  list(APPEND UC_WIN_RUNTIME_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/wow64/wow64_host.c)
-endif()
 # 源文件属性按目录生效：后端源由 Unicorn 子目录的目标编译，属性须设在该目录。
 set_source_files_properties(${UC_WIN_RUNTIME_SOURCES} DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn
   PROPERTIES COMPILE_OPTIONS "${UC_WIN_C_FLAGS};-Wno-unused-command-line-argument") # Unicorn 目标自带 /std:c11，由 gnu11 覆盖
@@ -162,75 +195,93 @@ if(CMAKE_ASM_MASM_COMPILER MATCHES "llvm-ml")
     DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn PROPERTIES COMPILE_DEFINITIONS "WINUC_LLVM_ML=1")
 endif()
 if(UC_WIN_ARCH STREQUAL "x86")
-  find_package(Python3 REQUIRED COMPONENTS Interpreter)
-  set(UC_WIN_WOW64_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/wow64)
-  set(UC_WIN_WOW64_OUT ${CMAKE_CURRENT_BINARY_DIR}/wow64)
-  set(UC_WIN_WOW64_C_FLAGS "" CACHE STRING "Additional AMD64 compiler flags for the WoW64 objects")
-  separate_arguments(UC_WIN_WOW64_C_FLAGS_LIST NATIVE_COMMAND "${UC_WIN_WOW64_C_FLAGS}")
   set(UC_WIN_WOW64_PACK ${CMAKE_CURRENT_SOURCE_DIR}/scripts/pack-wow64-object.py)
   set(UC_WIN_WOW64_HEADERS
-    ${UC_WIN_WOW64_DIR}/wow64.h ${UC_WIN_WOW64_DIR}/wow64_x64.h ${UC_WIN_WOW64_DIR}/wow64_region.h
-    ${UC_WIN_WOW64_DIR}/wow64_exception.h ${UC_WIN_WOW64_DIR}/wow64_api.h
+    ${UC_WIN_WOW64_DIR}/runtime.h ${UC_WIN_WOW64_DIR}/native.h ${UC_WIN_WOW64_DIR}/memory/region.h
+    ${UC_WIN_WOW64_DIR}/exception.h ${UC_WIN_WOW64_DIR}/api/api.h ${UC_WIN_WOW64_DIR}/context/nx.h
+    ${UC_WIN_WOW64_DIR}/handler/policy.h
+    ${UC_WIN_WOW64_DIR}/../runtime.h
     ${UC_WIN_WOW64_DIR}/../memory/memory.h ${UC_WIN_WOW64_DIR}/../memory/region_table.h
     ${UC_WIN_WOW64_DIR}/../context/context.h ${UC_WIN_WOW64_DIR}/../context/context_teb.h
     ${UC_WIN_WOW64_DIR}/../api/api.h ${UC_WIN_WOW64_DIR}/../api/call_format.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/common.h)
-  foreach(source wow64_ntdll.c wow64_memory.c wow64_region.c wow64_context.c
-      wow64_exception.c wow64_api.c sigdb.c wow64_x64.S)
+    ${UC_WIN_WOW64_DIR}/../api/syscall_entry.h ${UC_WIN_WOW64_DIR}/../handler/hardware/hardware.h
+    ${UC_WIN_WOW64_DIR}/../handler/volume.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/common.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/trace_format.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/text_format.h)
+  foreach(source ntdll.c common.c memory/memory.c memory/region.c context/context.c context/context_veh.c
+      exception.c api/api.c handler/memory_hook.c handler/thread.c handler/process.c handler/registry.c
+      handler/time.c handler/system.c handler/device.c handler/volume.c
+      ../time.c ../handler/hardware/hardware_topology.c ../handler/hardware/hardware_device.c sigdb.c)
+    string(REGEX REPLACE "^\\.\\./" "" object_name "${source}")
     set(native_source ${UC_WIN_WOW64_DIR}/${source})
     set(signature_header)
     if(source STREQUAL "sigdb.c")
       set(native_source ${UC_WIN_WOW64_OUT}/${source})
-    elseif(source STREQUAL "wow64_api.c")
+    elseif(source MATCHES "^(api|handler)/")
       set(signature_header ${UC_WIN_WOW64_OUT}/sigdb_exports.h)
     endif()
-    set(native_object ${UC_WIN_WOW64_OUT}/${source}.amd64.obj)
-    set(carried_object ${UC_WIN_WOW64_OUT}/${source}.obj)
-    if(source MATCHES "\\.c$")
-      set(compile_flags ${UC_WIN_C_FLAGS} ${UC_WIN_WOW64_C_FLAGS_LIST}
-        /O2 /GS- /Zl /DWINUC_WOW64_NATIVE
-        /clang:-ffreestanding /clang:-fno-builtin /clang:-fno-addrsig
-        /clang:-Xclang=-fexceptions /clang:-Xclang=-fasync-exceptions
-        /I${CMAKE_CURRENT_SOURCE_DIR}/src /I${UC_WIN_WOW64_OUT}
-        /imsvc${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/include)
-      set(output_flags /Fo${native_object} /c)
-    else()
-      set(compile_flags --driver-mode=gcc -x assembler-with-cpp)
-      set(output_flags -o ${native_object} -c)
-    endif()
+    set(native_object ${UC_WIN_WOW64_OUT}/${object_name}.amd64.obj)
+    set(carried_object ${UC_WIN_WOW64_OUT}/${object_name}.obj)
+    get_filename_component(object_dir "${native_object}" DIRECTORY)
     add_custom_command(OUTPUT ${carried_object}
       BYPRODUCTS ${native_object}
-      COMMAND ${CMAKE_COMMAND} -E make_directory ${UC_WIN_WOW64_OUT}
-      COMMAND ${CMAKE_C_COMPILER} ${compile_flags} --target=x86_64-pc-windows-msvc
-              ${output_flags} ${native_source}
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${object_dir}
+      COMMAND ${CMAKE_C_COMPILER} ${UC_WIN_WOW64_NATIVE_C_FLAGS} --target=x86_64-pc-windows-msvc
+              /Fo${native_object} /c ${native_source}
       COMMAND ${Python3_EXECUTABLE} ${UC_WIN_WOW64_PACK} ${native_object} ${carried_object}
       DEPENDS ${native_source} ${signature_header} ${UC_WIN_WOW64_HEADERS} ${UC_WIN_WOW64_PACK}
       VERBATIM)
     list(APPEND UC_WIN_WOW64_OBJECTS ${carried_object})
   endforeach()
-  set(x86_abi_object ${UC_WIN_WOW64_OUT}/wow64_x86.S.obj)
+  if(CMAKE_ASM_MASM_COMPILER MATCHES "llvm-ml")
+    set(wow64_masm64 ${CMAKE_ASM_MASM_COMPILER} --m64)
+    set(wow64_masm_definitions /DWINUC_LLVM_ML=1)
+  else()
+    get_filename_component(masm_dir "${CMAKE_ASM_MASM_COMPILER}" DIRECTORY)
+    find_program(UC_WIN_WOW64_MASM64 NAMES ml64 HINTS "${masm_dir}/../x64" REQUIRED)
+    set(wow64_masm64 ${UC_WIN_WOW64_MASM64})
+  endif()
+  set(x64_abi_source ${UC_WIN_WOW64_DIR}/context/context_x64.asm)
+  set(x64_native_object ${UC_WIN_WOW64_OUT}/context/context_x64.asm.amd64.obj)
+  set(x64_abi_object ${UC_WIN_WOW64_OUT}/context/context_x64.asm.obj)
+  add_custom_command(OUTPUT ${x64_abi_object}
+    BYPRODUCTS ${x64_native_object}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${UC_WIN_WOW64_OUT}/context
+    COMMAND ${wow64_masm64} ${wow64_masm_definitions} /nologo /Fo${x64_native_object} /c ${x64_abi_source}
+    COMMAND ${Python3_EXECUTABLE} ${UC_WIN_WOW64_PACK} ${x64_native_object} ${x64_abi_object}
+    DEPENDS ${x64_abi_source} ${UC_WIN_WOW64_PACK} VERBATIM)
+
+  set(x86_abi_source ${UC_WIN_WOW64_DIR}/context/context_x86.asm)
+  set(x86_abi_object ${UC_WIN_WOW64_OUT}/context/context_x86.asm.obj)
   add_custom_command(OUTPUT ${x86_abi_object}
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${UC_WIN_WOW64_OUT}
-    COMMAND ${CMAKE_C_COMPILER} --driver-mode=gcc --target=i686-pc-windows-msvc
-            -c ${UC_WIN_WOW64_DIR}/wow64_x86.S -o ${x86_abi_object}
-    DEPENDS ${UC_WIN_WOW64_DIR}/wow64_x86.S VERBATIM)
-  list(APPEND UC_WIN_WOW64_OBJECTS ${x86_abi_object})
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${UC_WIN_WOW64_OUT}/context
+    COMMAND ${CMAKE_ASM_MASM_COMPILER} ${wow64_masm_definitions}
+            /nologo /safeseh /Fo${x86_abi_object} /c ${x86_abi_source}
+    DEPENDS ${x86_abi_source} VERBATIM)
+  list(APPEND UC_WIN_WOW64_OBJECTS ${x64_abi_object} ${x86_abi_object})
   add_custom_target(wow64_objects DEPENDS ${UC_WIN_WOW64_OBJECTS})
-  add_dependencies(wow64_objects wow64_sigdb)
+  add_dependencies(wow64_objects wow64_sigdb wow64_nx_layout)
   set_source_files_properties(${UC_WIN_WOW64_OBJECTS} DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn
     PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
 endif()
+if(CMAKE_HOST_WIN32)
+  set(UC_WIN_HANDLE_LIB OneCore)
+else()
+  set(UC_WIN_HANDLE_LIB kernelbase)
+endif()
 foreach(uc_target unicorn unicorn_static)
   target_sources(${uc_target} PRIVATE ${UC_WIN_RUNTIME_SOURCES})
+  target_include_directories(${uc_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR})
   if(UC_WIN_ARCH STREQUAL "x86")
     target_sources(${uc_target} PRIVATE ${UC_WIN_WOW64_OBJECTS})
+    target_include_directories(${uc_target} PRIVATE ${UC_WIN_WOW64_OUT})
     add_dependencies(${uc_target} wow64_objects)
   endif()
-  target_include_directories(${uc_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR})
   target_include_directories(${uc_target} SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/include)
   # COM / DXGI 主动初始化及 GUID；oleaut32 在 WMI 创建后使用（docs/handlers/hardware/hardware.md#专项方法绑定）。
   # UI 的窗口确认消息使用 user32；comctl32 原入口由实际导出绑定借用。
-  target_link_libraries(${uc_target} PRIVATE ucwin_backend ntdll kernelbase synchronization wbemuuid dxgi dxguid uuid ole32 oleaut32 advapi32 user32)
+  target_link_libraries(${uc_target} PRIVATE ucwin_backend ntdll ${UC_WIN_HANDLE_LIB} synchronization wbemuuid dxgi dxguid uuid ole32 oleaut32 advapi32 user32)
   add_dependencies(${uc_target} sigdb_generate)
 endforeach()
 target_include_directories(x86_64-softmmu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

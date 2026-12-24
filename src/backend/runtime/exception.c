@@ -1,11 +1,68 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
 #include "runtime.h"
+#include <stdio.h>
 #if !defined(_WIN64)
-#include "wow64/wow64.h"
+#include "backend/runtime/wow64/runtime.h"
 #endif
 
 static gaddr_t previous_unhandled_filter = 0;
+
+NTSYSAPI NTSTATUS NTAPI NtRaiseException(EXCEPTION_RECORD *record, CONTEXT *context, BOOLEAN first);
+__declspec(noreturn) void __fastcall runtime_exception_entry(const uintptr_t *arguments, uintptr_t origin_pc);
+
+__declspec(noreturn) void runtime_exception_raise(EXCEPTION_RECORD *record, CONTEXT *fault, BOOLEAN first)
+{
+    NTSTATUS status = NtRaiseException(record, fault, first);
+    common_failure_fatal("runtime_failure operation=NtRaiseException status=0x%08x", (unsigned)status);
+}
+
+void runtime_exception_deliver(runtime_cpu_state_t *cpu, const EXCEPTION_RECORD64 *fault, bool first)
+{
+#if !defined(_WIN64)
+    if (cpu->segment[1].flags & CONTEXT_LONG_CODE) {
+        runtime_host_tls_t *tls = common_thread_tls();
+        context_thread_env_t *env = &tls->context;
+        wow64_exception_deliver_amd64(cpu, &env->views, &env->wow64, fault, first, env->host_context);
+        return;
+    }
+#endif
+    DWORD target_size = (DWORD)g_context_size;
+    DWORD fault_size = target_size;
+    void *target_storage = __builtin_alloca(target_size);
+    void *fault_storage = __builtin_alloca(fault_size);
+    CONTEXT *target = NULL;
+    CONTEXT *fault_cpu = NULL;
+    if (!InitializeContext2(target_storage, g_context_flags, &target, &target_size, g_context_xstate))
+        common_failure_fatal("runtime_failure operation=InitializeContext2(GUEST) error=%u", (unsigned)GetLastError());
+    if (!InitializeContext2(fault_storage, g_context_flags, &fault_cpu, &fault_size, g_context_xstate))
+        common_failure_fatal("runtime_failure operation=InitializeContext2(fault) error=%u", (unsigned)GetLastError());
+    context_cpu_write(cpu, target);
+    context_cpu_write(cpu, fault_cpu);
+
+    EXCEPTION_RECORD record = {
+        .ExceptionCode = fault->ExceptionCode,
+        .ExceptionFlags = fault->ExceptionFlags,
+        .ExceptionAddress = (void *)(uintptr_t)fault->ExceptionAddress,
+        .NumberParameters = fault->NumberParameters,
+    };
+    for (DWORD i = 0; i < fault->NumberParameters; ++i)
+        record.ExceptionInformation[i] = (ULONG_PTR)fault->ExceptionInformation[i];
+    uintptr_t arguments[] = {(uintptr_t)&record, (uintptr_t)fault_cpu, first};
+#if defined(_WIN64)
+    target->Rip = (uintptr_t)runtime_exception_entry;
+    target->Rsp -= sizeof(uintptr_t);
+    target->Rcx = (uintptr_t)arguments;
+    target->Rdx = fault_cpu->Rip;
+#else
+    target->Eip = (DWORD)(uintptr_t)runtime_exception_entry;
+    target->Esp -= sizeof(uintptr_t);
+    target->Ecx = (DWORD)(uintptr_t)arguments;
+    target->Edx = fault_cpu->Eip;
+#endif
+    target->EFlags &= ~(0x100u | 0x400u);
+    context_run_guest(cpu, target);
+}
 
 static DWORD floating_code(unsigned causes, bool stack_fault)
 {
@@ -24,7 +81,7 @@ bool runtime_exception_convert(uc_engine * uc, const runtime_exception_facts_t *
 {
     memset(exception, 0, sizeof(*exception));
     exception->ExceptionAddress = fault->pc;
-    bool amd64 = uc_win_x86_is_amd64(uc);
+    bool amd64 = uc_win_guest_is_amd64(uc);
     gaddr_t invalid_address = amd64 ? UINT64_MAX : UINT32_MAX;
     gaddr_t pc = fault->pc;
     bool first = true;
@@ -102,6 +159,18 @@ bool runtime_exception_convert(uc_engine * uc, const runtime_exception_facts_t *
     return first;
 }
 
+void runtime_exception_log_unhandled(const EXCEPTION_RECORD64 * record)
+{
+    char parameters[EXCEPTION_MAXIMUM_PARAMETERS * 24 + 3] = {0};
+    size_t used = 0;
+    for (DWORD i = 0; i < record->NumberParameters; ++i)
+        used += (size_t)snprintf(parameters + used, sizeof(parameters) - used, "%s0x%llx",
+            i ? ", " : "", (unsigned long long)record->ExceptionInformation[i]);
+    trace_log("未处理异常：ExceptionCode=0x%08x，ExceptionAddress=0x%llx，NumberParameters=%u，ExceptionInformation=[%s]",
+        (unsigned)record->ExceptionCode, (unsigned long long)record->ExceptionAddress,
+        (unsigned)record->NumberParameters, parameters);
+}
+
 static LONG WINAPI runtime_unhandled_exception(EXCEPTION_POINTERS * info)
 {
     LONG result = EXCEPTION_CONTINUE_SEARCH;
@@ -119,7 +188,7 @@ static LONG WINAPI runtime_unhandled_exception(EXCEPTION_POINTERS * info)
 #else
     if (!env->host_context->ContextFlags) return result;
 #endif
-    uc_engine * uc = tls->record->runtime_thread_uc;
+    uc_engine * uc = tls->record.runtime_thread_uc;
     if (!uc) return result;
     const EXCEPTION_RECORD * source = info->ExceptionRecord;
     EXCEPTION_RECORD64 * target = &uc->win_exit.memory_fault;
@@ -139,11 +208,12 @@ static LONG WINAPI runtime_unhandled_exception(EXCEPTION_POINTERS * info)
 #if !defined(_WIN64)
     if (cpu) {
         context_read_wow64_x86(cpu, info->ContextRecord, flags, xstate);
-        wow64_context_landing_x86();
-    }
+    } else
 #endif
-    env->context_nx_flags = context_cpu_read(&env->context_nx_cpu, info->ContextRecord, flags, xstate);
-    context_transfer(tls->record, false, env->host_context);
+    {
+        env->context_nx_flags = context_cpu_read(&env->context_nx_cpu, info->ContextRecord, flags, xstate);
+    }
+    context_switch(&tls->record, NULL);
     __builtin_unreachable();
 }
 

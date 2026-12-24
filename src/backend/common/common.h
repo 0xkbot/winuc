@@ -63,6 +63,8 @@ bool pe_export_lookup(gaddr_t base, const char * name, gaddr_t * out);
 /* trace_init 保存初始化 cwd 下 trace 目录的绝对路径，进程期持有。
  * runtime 的线程登记帧借用目录建立 <pid>-<tid>.log。 */
 extern const wchar_t * g_trace_dir;
+/* The native WoW64 diagnostic writer borrows the existing file handle. */
+extern uint64_t trace_fault_file;
 /* common_init 后的唯一 HOST 初始化帧，无项目锁、非 VEH；
  * 目录与文件 IO 可阻塞，资源持有到进程结束，不执行 guest。 */
 void trace_init(void);

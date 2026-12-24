@@ -5,7 +5,9 @@
 #include "sigdb_exports.h"
 #include <wchar.h>
 #include <limits.h>
+#if defined(_INC__MINGW_H)
 WINBASEAPI BOOL WINAPI GetSystemCpuSetInformation(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
+#endif
 NTSYSAPI NTSTATUS NTAPI NtQuerySystemInformationEx(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PVOID, ULONG, PULONG);
 
 typedef struct system_platform { gaddr_t minimum_address, maximum_address; WORD architecture, native_architecture; } system_platform_t;

@@ -88,15 +88,22 @@ flowchart TD
     NATIVE --> RETURN
 ```
 
-PE32 原生入口只将本次参数转入同一个 NT API handler，不创建另一套 IO 状态。
+每个实际 ABI 的普通入口与指令入口共用同一个 NT API handler 和同一套 IO 干预策略。
 
 ### 设备的原生 x64 后端入口
 
-原生 x64 后端的 NtDeviceIoControlFile 在原 AMD64 帧直接调用同源编译的硬件生成器，写实际输出和原生 IO_STATUS_BLOCK，并在同一帧完成干预日志。表外请求按准确原型和原参数调用 Windows，不借用 C32 生成包或执行辅助跨位调用。
+PE32 的 AMD64 NT 入口和独立 PE32+ 后端均在原 AMD64 帧执行 `NtDeviceIoControlFile` 干预，消费硬件生成器的结果，按原生 ABI 写实际输出和 `IO_STATUS_BLOCK`，并在同一帧完成干预日志。表外请求以准确原型和原参数调用实际 x64 ntdll 入口。
 
 硬件生成器的原型、输入输出借用期和部分交付规则统一见[设备 IO 单次分派](hardware/hardware.md#设备-io-单次分派)。
 
-该入口保留生成器的输入先消费和同址输入输出语义。原生路径的编码只消费固定画像，使用系统 RTL 的显式长度 ACP 转换，普通 A/W 接口继续使用所属 Win32 转换，不把原生画像转换作为一般编码接口。
+生成器在 `hardware_device.c` 中按实际 ABI 编译，读取同一进程期只读画像。该入口保留生成器的输入先消费和同址输入输出语义。原生路径的编码只消费固定画像，使用系统 RTL 的显式长度 ACP 转换，普通 A/W 接口继续使用所属 Win32 转换，不把原生画像转换作为一般编码接口。
+
+```c
+/* wow64/handler/device.c，PE32 的 AMD64 GUEST 普通及指令入口共用。 */
+static NTSTATUS NTAPI policy_device_control(HANDLE file, HANDLE event, PIO_APC_ROUTINE apc,
+    PVOID context, PIO_STATUS_BLOCK status, ULONG control, PVOID input, ULONG input_length,
+    PVOID output, ULONG output_length);
+```
 
 这些入口在真实 GUEST 帧借用所属 ABI 的 IO 参数和 IOSB，直接完成同一个设备 API 的处理；syscall 的必要参数适配在实际 ABI 调用点完成，所属 ABI 代码地址由所属静态 handler 定义项给出。画像命中时填写固定结构与 IOSB 并同步返回，表外请求保留原 API 行为。
 

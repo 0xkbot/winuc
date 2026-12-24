@@ -44,7 +44,7 @@ static void cache_publish(uint64_t begin, uint64_t end, bool all)
         ++event->readers;
         runtime_thread_record_t * record = (runtime_thread_record_t *)((BYTE *)node - offsetof(runtime_thread_record_t, cache));
         uc_engine * uc = record->runtime_thread_uc;
-        if ((!tls || record != tls->record) && !uc->emulation_done) cpu_exit(uc->cpu);
+        if ((!tls || record != &tls->record) && !uc->emulation_done) cpu_exit(uc->cpu);
     }
     if (events_tail) events_tail->next = event; else events_head = event;
     events_tail = event;
@@ -66,7 +66,7 @@ void runtime_cache_attach(uc_engine * uc)
 {
     (void)uc;
     runtime_host_tls_t * tls = common_thread_tls();
-    runtime_cache_registration_t * node = &tls->record->cache;
+    runtime_cache_registration_t * node = &tls->record.cache;
     AcquireSRWLockExclusive(&cache_lock);
     node->pending = NULL; node->next = cache_registrations; cache_registrations = node;
     ReleaseSRWLockExclusive(&cache_lock);
@@ -74,7 +74,7 @@ void runtime_cache_attach(uc_engine * uc)
 void runtime_cache_detach(void)
 {
     runtime_host_tls_t * tls = common_thread_tls();
-    runtime_cache_registration_t * node = &tls->record->cache;
+    runtime_cache_registration_t * node = &tls->record.cache;
     AcquireSRWLockExclusive(&cache_lock);
     runtime_cache_registration_t ** link = &cache_registrations;
     while (*link != node) link = &(*link)->next;
@@ -89,7 +89,7 @@ void runtime_cache_detach(void)
 void runtime_cache_sync(uc_engine * uc)
 {
     runtime_host_tls_t * tls = common_thread_tls();
-    runtime_cache_registration_t * node = &tls->record->cache;
+    runtime_cache_registration_t * node = &tls->record.cache;
     AcquireSRWLockExclusive(&cache_lock);
     runtime_cache_event_t * first = node->pending;
     runtime_cache_event_t * last = first ? events_tail : NULL;

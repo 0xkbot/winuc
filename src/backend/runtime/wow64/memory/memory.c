@@ -1,4 +1,4 @@
-#include "wow64_x64.h"
+#include "backend/runtime/wow64/native.h"
 #include <string.h>
 #include <intrin.h>
 
@@ -83,7 +83,7 @@ memory_copy_result_t wow64_native_memory_copy(gaddr_t address, void * bytes, uin
             DWORD ignored = 0;
             NTSTATUS status = wow64_native_protect_memory(&protection_base,
                 &protection_size, old | ((old & 0xf0) ? PAGE_TARGETS_NO_UPDATE : 0), &ignored);
-            if (status < 0) wow64_x86_failure("NtProtectVirtualMemory(mem restore)", status);
+            if (status < 0) wow64_native_failure_status("NtProtectVirtualMemory(mem restore)", status);
         }
     }
     return result;

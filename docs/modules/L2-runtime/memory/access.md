@@ -10,7 +10,7 @@ flowchart TD
     STOP -->|否| VIEW["HOST：runtime_memory_query<br/>Windows 连续区间、region 与改道边界"]
     VIEW --> FETCH{"本次取指去向"}
     FETCH -->|EMULATE| EXEC["按原宽度读取指令字节<br/>交原 UC 翻译与执行"]
-    FETCH -->|WINDOWS| ACCESS["唯一 context_transfer 安装 GUEST<br/>实际访问及异常交 Windows"]
+    FETCH -->|WINDOWS| ACCESS["唯一 context_switch 安装 GUEST<br/>实际访问及异常交 Windows"]
     FETCH -->|FAULT| HOOK["原 UC 取指权限 hook<br/>重试 / 停止 / 未消费后投递系统"]
     FETCH -->|NATIVE| NATIVE["恢复 GUEST 现场及环境<br/>沿真实目标或原 Windows 调用帧继续"]
 ```
@@ -27,7 +27,7 @@ flowchart TD
     HOOK -->|处理并要求重试| RETRY["重新读取 CPU、地址与页面视图"]
     HOOK -->|请求停止| STOP["原 UC 停止，不投递"]
     HOOK -->|未处理| UCFAULT["runtime_memory_fault<br/>样本 PC + 实际故障片段地址<br/>退出内层并投递 Windows"]
-    SOURCE -->|保护不允许 / NOACCESS / 未提交 / 保留 / guard| ACTUAL["唯一 context_transfer 安装 GUEST<br/>完成本次真实访问"]
+    SOURCE -->|保护不允许 / NOACCESS / 未提交 / 保留 / guard| ACTUAL["唯一 context_switch 安装 GUEST<br/>完成本次真实访问"]
     ACTUAL -->|正常完成| RESULT["交付实际读值或已完成写入<br/>不再次访问、不进入 invalid-memory hook"]
     ACTUAL -->|异常| WINDOWS["Windows 原分派<br/>消费一次性 guard、增长栈、搜索与展开"]
     UCFAULT --> WINDOWS
@@ -60,7 +60,7 @@ void runtime_memory_fault(uc_engine * uc, const EXCEPTION_RECORD64 * record);
 
 ```c
 /* memory.h：本线程 HOST、无项目锁、非 VEH；仅实际页面访问路径使用。
- * 经唯一 context_transfer 完成当次 GUEST 访问；正常返回交付实际结果，异常沿系统流程。 */
+ * 经唯一 context_switch 完成当次 GUEST 访问；正常返回交付实际结果，异常沿系统流程。 */
 uint64_t runtime_access_read(uc_engine * uc, uint64_t address, unsigned size);
 void runtime_access_write(uc_engine * uc, uint64_t address, unsigned size, uint64_t value);
 /* memory.h 声明，access.c 实现，仅固定汇编调用点使用。actual 为当前真实地址；result 由仍存活的本次 HOST 帧持有；HOST 现场直接定位配对环境的唯一槽。

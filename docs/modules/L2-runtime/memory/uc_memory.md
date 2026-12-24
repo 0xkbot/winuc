@@ -72,7 +72,7 @@ runtime_memory_view_t runtime_memory_query(gaddr_t address);
 bool runtime_teb_page(gaddr_t page);
 /* 按 address/size 读取 GUEST 环境字段或实际页；不取得对象，原生异常交系统。
  * 样本 PE 对应的静态 TLS 根字段按实际重叠字节处理：
- * allocation 非空或 root_written 为 true 时返回 runtime_tls_view.root，
+ * allocation 非空或 root_written 为 true 时返回 context.guest_tls.root，
  * 否则读取真实 TEB 当前字段，不返回初始化快照。
  * 只使用该固定 PE 的字段宽度；PE32 切入 AMD64 不增加另一套样本表。 */
 uint64_t runtime_redirect_read(uint64_t address, unsigned size);
@@ -119,7 +119,7 @@ Python mem_map_ptr 使用请求perms，mmio_map 使用默认 UC_PROT_ALL。两�
 
 ### 公开内存枚举
 
-`runtime_mem_regions` 每次调用开始时只查询一次 [`uc_win_x86_is_amd64(uc)`](../execute.md#创建配置与当前模式)，调用内部接口 [`region_snapshot(amd64, &blocks)`](region.md#读侧查询与借用接口)。`amd64` 是本次查询结果。CPU 尚未初始化时按创建模式取值，枚举不触发初始化。已交付的快照独立于后续模式和范围变更。PE32 的 x86 模式只取低于 4 GiB 的低表，AMD64 模式有序取两张表。PE32+ 取本构建的表。
+`runtime_mem_regions` 将本次 [`uc_win_guest_is_amd64(uc)`](../execute.md#创建配置与当前模式) 的结果作为 [`region_snapshot(include_high, &blocks)`](region.md#读侧查询与借用接口) 的 `include_high` 参数。CPU 尚未初始化时按创建模式取值，枚举不触发初始化。已交付的快照独立于后续模式和范围变更。PE32 的 x86 模式只取低于 4 GiB 的低表，AMD64 模式有序取两张表。PE32+ 取本构建的表。
 
 在 [WoW64 扩展设计](region.md#wow64-扩展的分表与回收)中，同一 Uc 的逻辑模式可能变化，枚举必须以当前 GUEST 状态为准。x86 只列出低表，AMD64 按地址顺序先列出低表再列出高表。Python 位数和 Uc 创建配置均不足以区分这两种结果。
 
@@ -158,7 +158,12 @@ flowchart TD
 
 ### AMD64 HOST 地址访问
 
-PE32 的显式内存接口保留完整地址和长度。在 4 GiB 及以上执行查询、保留、提交、改权、解除提交和释放时，调用实际的 AMD64 HOST 函数。横跨分界线的一次 Windows VM 请求仍使用完整范围。系统操作返回后，原 PE32 所有者按完成范围更新 region 和缓存，Uc 关闭释放其保留范围。内存枚举在 x86 模式只读取低表，在 AMD64 模式依地址读取两张表。
+PE32 的显式内存接口保留完整地址和长度。x86 HOST 直接处理可由 x86 完整交付的 VM 操作，包含高地址的一次 VM 请求经固定原型完整交给 AMD64 HOST。系统操作返回后，x86 HOST 直接更新低表，按实际完成范围把高段交给原 AMD64 所有者，然后由 PE32 发布缓存失效。Uc 关闭释放其保留范围。内存枚举在 x86 模式读取低表，在 AMD64 模式按地址读取两张表。 [双表元数据接口](region.md#双表元数据接口)
+
+```c
+/* memory.h，PE32。起址、长度或请求范围无法由 PE32 完整交付时返回 true。 */
+static inline bool memory_range_exceeds_pe32(gaddr_t address, uint64_t size);
+```
 
 取指、读写和对齐的直接 CAS 按本次实际地址和操作宽度选择 HOST 函数。高地址代码页用完整 GUEST 地址参与缓存，Unicorn 通过原访存 helper 取得字节。公开读写由原 HOST 路径选取 Windows 区间和权限，AMD64 调用点在原 PE32 HOST 栈上建立实际调用帧并执行复制。返回后原 UC 调用点消费结果，原缓存所有者发布并消费失效。
 
@@ -197,7 +202,7 @@ flowchart TD
     INPUT --> WINDOWS["Windows/Wine 分派<br/>调用样本 VEH/SEH，完成修复、搜索与展开"]
     NATIVE["GUEST 原生代码产生的异常"] --> WINDOWS
     WINDOWS -->|系统恢复执行| CONT
-    WINDOWS -->|到达标准未处理异常入口| UNHANDLED["已登记的未处理回调<br/>同一 context_transfer 切回 HOST"]
+    WINDOWS -->|到达标准未处理异常入口| UNHANDLED["已登记的未处理回调<br/>同一 context_switch 切回 HOST"]
     UNHANDLED --> PY["UC_ERR_EXCEPTION → Python 通知 / 介入<br/>不保证可靠恢复，不自动丢弃 pending"]
     WINDOWS -->|系统实际终止| END["原线程 / 进程终止"]
 ```

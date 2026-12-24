@@ -241,20 +241,20 @@ index 0be8bcf..cd1340c 100644
  typedef struct TargetPageBits TargetPageBits;
  typedef struct TCGContext TCGContext;
  
-+/* 接管 CPU/context 的段访问定位，不扩大本位数寄存器集合，不进入公开 uc_mode。 */
-+#define UC_MODE_WIN_X86 (1U << 30)
++/* Windows 接管的寄存器访问规则，供内部 Uc 和 context 访问使用。 */
++#define UC_MODE_WIN_MANAGED (1U << 30)
 +#define UC_MODE_WIN_CONTEXT (1U << 29)
 +#define UC_MODE_WIN_PRIVATE_GDT (1U << 28)
 +
 +/* 集成补丁：后端（src/backend）直接使用的 Unicorn 内部函数。 */
-+uc_err uc_win_x86_context_restore(struct uc_struct *uc, uc_context *context);
++uc_err uc_win_context_restore(struct uc_struct *uc, uc_context *context);
 +uc_err uc_destroy(struct uc_struct *uc); /* Internal resource-only destruction. */
-+void uc_win_x86_attach(struct uc_struct *uc); /* runtime平台初态、段与CPL3 */
++void uc_win_cpu_attach(struct uc_struct *uc); /* runtime平台初态、段与CPL3 */
 +struct runtime_cpu_state;
 +/* 接管实例 CPU 状态整体读写：通用寄存器、PC、EFLAGS、x87/SSE（FXSAVE 映像）与 YMM 上半部（env 的 CONTEXT 导出/导入） */
-+void uc_win_x86_cpuid(struct uc_struct *uc, unsigned leaf, unsigned sub, unsigned regs[4]);
-+void uc_win_x86_state_get(struct uc_struct *uc, struct runtime_cpu_state *state);
-+void uc_win_x86_state_set(struct uc_struct *uc, const struct runtime_cpu_state *state);
++void uc_win_cpuid(struct uc_struct *uc, unsigned leaf, unsigned sub, unsigned regs[4]);
++void uc_win_cpu_state_get(struct uc_struct *uc, struct runtime_cpu_state *state);
++void uc_win_cpu_state_set(struct uc_struct *uc, const struct runtime_cpu_state *state);
 +
  struct uc_struct {
      uc_arch arch;
@@ -287,7 +287,7 @@ index 0be8bcf..cd1340c 100644
 +/* 接管实例按本位数寄存器集合访问；附加位只选择段访问路径。 */
 +static inline int uc_reg_mode(const uc_engine *uc)
 +{
-+    return uc->win ? (int)(uc->mode | UC_MODE_WIN_X86) : (int)uc->mode;
++    return uc->win ? (int)(uc->mode | UC_MODE_WIN_MANAGED) : (int)uc->mode;
 +}
 +
  // Metadata stub for the variable-size cpu context used with uc_context_*()
@@ -863,7 +863,7 @@ index 77168f3..b920525 100644
 +        if (!catched && uc->win) {
 +            /* Native Windows dispatch consumes unhandled faults and system-call instructions. */
 +#if !defined(_WIN64)
-+            if (cpu->exception_index == 0x2e && env->exception_is_int) {
++            if (cpu->exception_index == 0x2e && env->exception_is_int && !(env->hflags & HF_CS64_MASK)) {
 +                uc->win_exit.kind = RUNTIME_EXIT_SYSCALL;
 +                uc->win_exit.syscall.gate = RUNTIME_GATE_INT2E;
 +                uc->win_exit.syscall.next_pc = env->eip;
@@ -1190,7 +1190,7 @@ index 3d0bebd..8abad49 100644
 +{
 +    struct uc_struct *uc = env->uc;
 +    uintptr_t mmu_idx = get_mmuidx(oi);
-+    for (;;) {
++    while (true) {
 +        /* Every callback/guest return ends the previous fill's lifetime. */
 +        tlb_fill(env_cpu(env), address, size, type, mmu_idx, retaddr);
 +        CPUTLBEntry *entry = tlb_entry(env, mmu_idx, address);
@@ -1543,7 +1543,7 @@ index 3d0bebd..8abad49 100644
 +        result.new_value = win_atomic_new(operation, result.old_value, compare, value, size);
 +    } else {
 +        win_atomic_cas(env, address, size, retaddr, &zero, &zero, &candidate);
-+        for (;;) {
++        while (true) {
 +            result.old_value = win_atomic_endian(candidate, size, op);
 +            result.new_value = win_atomic_new(operation, result.old_value, compare, value, size);
 +            runtime_atomic_value_t physical = win_atomic_endian(result.new_value, size, op);
@@ -1961,7 +1961,7 @@ index 0e7938d..f7a8e6d 100644
              part.cls = float_class_zero;
              part.frac = 0;
          } else {
-+            if (status->x86_denormal_operand) {
++            if (status->report_denormal_operand) {
 +                float_raise(float_flag_input_denormal, status);
 +            }
              int shift = clz64(part.frac) - 1;
@@ -1972,7 +1972,7 @@ index 0e7938d..f7a8e6d 100644
  float32 float32_squash_input_denormal(float32 a, float_status *status)
  {
 -    if (status->flush_inputs_to_zero) {
-+    if (status->flush_inputs_to_zero || status->x86_denormal_operand) {
++    if (status->flush_inputs_to_zero || status->report_denormal_operand) {
          FloatParts p = float32_unpack_raw(a);
 -        if (parts_squash_denormal(p, status)) {
 +        if (parts_squash_denormal(p, status) && status->flush_inputs_to_zero) {
@@ -1984,7 +1984,7 @@ index 0e7938d..f7a8e6d 100644
  float64 float64_squash_input_denormal(float64 a, float_status *status)
  {
 -    if (status->flush_inputs_to_zero) {
-+    if (status->flush_inputs_to_zero || status->x86_denormal_operand) {
++    if (status->flush_inputs_to_zero || status->report_denormal_operand) {
          FloatParts p = float64_unpack_raw(a);
 -        if (parts_squash_denormal(p, status)) {
 +        if (parts_squash_denormal(p, status) && status->flush_inputs_to_zero) {
@@ -2088,8 +2088,8 @@ index 565dced..851c3ea 100644
      flag flush_to_zero;
      /* should denormalised inputs go to zero and set the input_denormal flag? */
      flag flush_inputs_to_zero;
-+    /* Managed x86 status: report non-flushed denormal operands. */
-+    flag x86_denormal_operand;
++    /* Report denormal operands even when inputs are preserved. */
++    flag report_denormal_operand;
      flag default_nan_mode;
      /* not always used -- see snan_bit_is_one() in softfloat-specialize.h */
      flag snan_bit_is_one;
@@ -3760,7 +3760,7 @@ index 97447fe..6566a19 100644
              break;
      }
  
-+    if (uc->win && !hooked) {
++    if (uc->win && !hooked && (env->hflags & HF_CS64_MASK)) {
 +        /* Keep the original instruction and its continuation for logging and the handler's own ABI. */
 +        cpu_restore_state(uc->cpu, GETPC(), true);
 +        uc->win_exit.kind = RUNTIME_EXIT_SYSCALL;
@@ -3774,27 +3774,32 @@ index 97447fe..6566a19 100644
      env->eip += next_eip_addend;
  }
  #endif
-@@ -2359,6 +2373,7 @@ void helper_sysenter(CPUX86State *env, int next_eip_addend)
+@@ -2359,6 +2373,9 @@ void helper_sysenter(CPUX86State *env, int next_eip_addend)
      struct hook *hook;
      uc_engine *uc = env->uc;
      bool synced = false;
++#if !defined(_WIN64)
 +    bool hooked = false;
++#endif
  
      HOOK_FOREACH_VAR_DECLARE;
      HOOK_FOREACH(env->uc, hook, UC_HOOK_INSN) {
-@@ -2367,6 +2382,7 @@ void helper_sysenter(CPUX86State *env, int next_eip_addend)
+@@ -2367,6 +2384,9 @@ void helper_sysenter(CPUX86State *env, int next_eip_addend)
          if (!HOOK_BOUND_CHECK(hook, env->eip))
              continue;
          if (hook->insn == UC_X86_INS_SYSENTER) {
++#if !defined(_WIN64)
 +            hooked = true;
++#endif
              uintptr_t pc = GETPC();
              if (!synced && !uc->skip_sync_pc_on_exit && pc) {
                  cpu_restore_state(uc->cpu, pc, false);
-@@ -2380,6 +2396,17 @@ void helper_sysenter(CPUX86State *env, int next_eip_addend)
+@@ -2380,6 +2400,19 @@ void helper_sysenter(CPUX86State *env, int next_eip_addend)
              break;
      }
  
-+    if (uc->win && !hooked) {
++#if !defined(_WIN64)
++    if (uc->win && !hooked && !(env->hflags & HF_CS64_MASK)) {
 +        /* Keep the original instruction and its continuation for logging and the handler's own ABI. */
 +        cpu_restore_state(uc->cpu, GETPC(), true);
 +        uc->win_exit.kind = RUNTIME_EXIT_SYSCALL;
@@ -3804,11 +3809,12 @@ index 97447fe..6566a19 100644
 +        cpu_exit(uc->cpu);
 +        cpu_loop_exit(uc->cpu);
 +    }
++#endif
 +
      env->eip += next_eip_addend;
  }
  
-@@ -2629,7 +2656,8 @@ static inline void check_io(CPUX86State *env, int addr, int size,
+@@ -2629,7 +2662,8 @@ static inline void check_io(CPUX86State *env, int addr, int size,
      /* all bits must be zero to allow the I/O */
      if ((val & mask) != 0) {
      fail:
@@ -4558,8 +4564,8 @@ index 1e79b94..4e6c40d 100644
 + * their original write semantics and buffer sizes in both Uc and snapshots. */
 +static int win_register_mode(int mode, unsigned int regid)
 +{
-+    int creation = mode & ~(UC_MODE_WIN_X86 | UC_MODE_WIN_CONTEXT | UC_MODE_WIN_PRIVATE_GDT);
-+    if ((mode & UC_MODE_WIN_X86) && creation == UC_MODE_32 &&
++    int creation = mode & ~(UC_MODE_WIN_MANAGED | UC_MODE_WIN_CONTEXT | UC_MODE_WIN_PRIVATE_GDT);
++    if ((mode & UC_MODE_WIN_MANAGED) && creation == UC_MODE_32 &&
 +        ((regid >= UC_X86_REG_RAX && regid <= UC_X86_REG_RIP) ||
 +         regid == UC_X86_REG_RSI || regid == UC_X86_REG_RSP ||
 +         regid == UC_X86_REG_BPL || regid == UC_X86_REG_DIL ||
@@ -4671,7 +4677,7 @@ index 1e79b94..4e6c40d 100644
      CPUX86State *env = _env;
 +    uc_context *context = win_register_context(_env, mode);
      uc_err ret = UC_ERR_ARG;
-+    if (mode & UC_MODE_WIN_X86) {
++    if (mode & UC_MODE_WIN_MANAGED) {
 +        int segment = -1;
 +        switch (regid) {
 +        case UC_X86_REG_ES: segment = R_ES; break;
@@ -4725,7 +4731,7 @@ index 1e79b94..4e6c40d 100644
 +
 +/* 接管实例的创建配置保持不变，当前译码由虚拟 CPU 的段缓存决定。 */
 +
-+bool uc_win_x86_is_amd64(uc_engine *uc)
++bool uc_win_guest_is_amd64(uc_engine *uc)
 +{
 +    if (!uc->init_done) {
 +        return (uc->mode & UC_MODE_64) != 0;
@@ -4734,7 +4740,7 @@ index 1e79b94..4e6c40d 100644
 +    return (env->hflags & HF_CS64_MASK) != 0;
 +}
 +
-+void uc_win_x86_cpuid(struct uc_struct *uc, unsigned leaf, unsigned sub, unsigned regs[4])
++void uc_win_cpuid(struct uc_struct *uc, unsigned leaf, unsigned sub, unsigned regs[4])
 +{
 +    cpu_x86_cpuid(uc->cpu->env_ptr, leaf, sub, &regs[0], &regs[1], &regs[2], &regs[3]);
 +}
@@ -4775,7 +4781,7 @@ index 1e79b94..4e6c40d 100644
 +    return UC_ERR_OK;
 +}
 +
-+uc_err uc_win_x86_context_restore(struct uc_struct *uc, uc_context *context)
++uc_err uc_win_context_restore(struct uc_struct *uc, uc_context *context)
 +{
 +    CPUX86State *env = uc->cpu->env_ptr;
 +    const CPUX86State *saved = (const CPUX86State *)context->data;
@@ -4811,11 +4817,11 @@ index 1e79b94..4e6c40d 100644
 +    return UC_ERR_OK;
 +}
 +
-+void uc_win_x86_attach(struct uc_struct *uc)
++void uc_win_cpu_attach(struct uc_struct *uc)
 +{
 +    CPUX86State *env = &((X86CPU *)uc->cpu)->env;
-+    runtime_x86_platform_t platform = {0};
-+    runtime_x86_platform(&platform);
++    runtime_platform_t platform = {0};
++    runtime_platform(&platform);
 +    const runtime_cpu_segment_t *amd64_code = &platform.amd64_code;
 +    unsigned count = amd64_code->selector ? (amd64_code->selector >> 3) + 1 : 0;
 +    int i;
@@ -4830,7 +4836,7 @@ index 1e79b94..4e6c40d 100644
 +    uc->win_gdt_size = count * sizeof(*descriptors);
 +    uc->context_size = win_context_size;
 +    uc->context_save = win_context_save;
-+    uc->context_restore = uc_win_x86_context_restore;
++    uc->context_restore = uc_win_context_restore;
 +    for (i = 0; i < 6; i++) {
 +        const runtime_cpu_segment_t *segment = &platform.segment[i];
 +        if (segment->selector != 0) {
@@ -4859,11 +4865,11 @@ index 1e79b94..4e6c40d 100644
 +    env->hflags = (env->hflags & ~HF_CPL_MASK) | 3;
 +    env->cr[0] |= CR0_NE_MASK;
 +    env->cr[4] |= CR4_OSXMMEXCPT_MASK | CR4_PAE_MASK;
-+    env->sse_status.x86_denormal_operand = true;
++    env->sse_status.report_denormal_operand = true;
 +}
 +
 +/* FXSAVE 映像与 env 的互转，布局同 do_fxsave / do_fxrstor（fpu_helper.c）；包括 FIP/FDP/FOP 与 x86 选择子。 */
-+void uc_win_x86_state_get(struct uc_struct *uc, runtime_cpu_state_t *s)
++void uc_win_cpu_state_get(struct uc_struct *uc, runtime_cpu_state_t *s)
 +{
 +    CPUX86State *env = &((X86CPU *)uc->cpu)->env;
 +    const int nregs = sizeof(s->gpr) / sizeof(s->gpr[0]);
@@ -4915,7 +4921,7 @@ index 1e79b94..4e6c40d 100644
 +    }
 +}
 +
-+void uc_win_x86_state_set(struct uc_struct *uc, const runtime_cpu_state_t *s)
++void uc_win_cpu_state_set(struct uc_struct *uc, const runtime_cpu_state_t *s)
 +{
 +    CPUX86State *env = &((X86CPU *)uc->cpu)->env;
 +    const int nregs = sizeof(s->gpr) / sizeof(s->gpr[0]);
@@ -5607,7 +5613,7 @@ index 75b89a0..cd95e32 100644
 +        if (!uc->context_restore && uc->arch == UC_ARCH_X86 &&
 +            (context->mode & UC_MODE_WIN_CONTEXT)) {
 +            // Explicit architecture import. Ordinary VM memory remains ordinary.
-+            uc->context_restore = uc_win_x86_context_restore;
++            uc->context_restore = uc_win_context_restore;
 +        }
 +#endif
          if (!uc->context_restore) {

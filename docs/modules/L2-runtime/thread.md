@@ -21,7 +21,7 @@
  * 尚无配对时以 ORIGIN_GUEST 建立；资源关系见线程登记与回收图，实际失败沿 common。 */
 void runtime_thread_open(void);
 /* runtime.h：本位数 HOST 原生入口，由首次 NX 在独立 HOST 栈上进入。
- * 原地消费已保存的 NX 输入，取得或复用本线程唯一 Uc，进入原 UC 核心。
+ * 取得或复用本线程唯一 Uc，导入本次 x86 或 AMD64 NX 来源有效组，进入原 UC 核心。
  * 没有公开调用方；执行意外返回按本模块既有致命边界处理，不返回到 GUEST 假帧。 */
 void runtime_thread_entry(void);
 ```
@@ -36,29 +36,30 @@ extern gaddr_t runtime_main_tls_index_address;
 ```
 
 ```c
-/* 当前真实线程 HOST、无项目锁、非 VEH；每次 vm_start 前调用，按下文准备图建立视图。
+/* 当前真实线程 HOST、无项目锁、非 VEH；每次进入 runtime_execute 时调用一次。
  * 数组来自 common 私有堆，元素借用 Windows 模块块；不取得系统 TLS 锁或改真实根。
  * 保留 guest 显式根值；实际分配可阻塞，失败沿 common，不交付部分视图。 */
 void runtime_tls_prepare(void);
 ```
 
 ```c
-/* runtime.h；配对建立时发布，解除配对时摘链；Uc 关闭不删除记录。
+/* runtime.h；内嵌于后端静态 TLS，配对建立时发布，解除配对时摘链。
  * 身份叶锁保护链和 Uc 槽；缓存字段按 cache 模块的叶锁契约访问。
- * 本线程经 TLS 块 record 指针取得，不保存第二份 Uc，也不为系统 TLS 更新保存地址。
+ * teb 借用配对线程承载 ABI 的真实 TEB，发布后由 context 在配对期间读取。
  * Suspend/Resume 在身份锁外读写暂停现场；样本负责这些调用及目标生命周期的同步，
  * 身份锁不保护样本操作顺序，不跨原 Windows 调用或现场安装持有。 */
 typedef struct runtime_thread_record {
     uint64_t identity_handle;    /* 自有真实当前线程句柄，独立于样本句柄。 */
+    BYTE * teb;                   /* 目标线程承载 ABI 的真实 TEB，配对期间借用。 */
     uc_engine * runtime_thread_uc;   /* 本真实线程唯一 Uc 的权威槽。 */
     struct runtime_thread_record * next; /* 身份叶锁保护，仅借用各线程记录。 */
     runtime_cache_registration_t cache;      /* 缓存登记节点；cache 叶锁保护，见 [cache](memory/cache.md#缓存事件与登记内部声明)。 */
 } runtime_thread_record_t;
 /* runtime.h：调用方在当前 HOST 或 GUEST 中按统一内部接口访问，且不得持项目锁或位于 VEH 中。
  * 线程 handler 用本接口定位目标记录及其中的唯一 Uc，并定位目标 context；Get/Set 在原调用成功后查询。
- * 本线程执行直接读 TLS 块 record->runtime_thread_uc，不查索引。
+ * 本线程执行直接读 TLS 块 record.runtime_thread_uc。
  * handle 是目标线程的完整句柄值，只在本次调用中借用。
- * 按线程对象身份查全局线程记录，返回记录的借用指针；未配对返回 NULL，记录的 Uc 槽仍可为空。
+ * 按线程对象身份查全局身份链，返回内嵌记录的借用指针；未配对返回 NULL，已配对的 Uc 槽可为空。
  * 可能等待身份叶锁，不等待目标线程完成执行；只定位，不读写目标 CPU；调用方可在本次上下文中按目标数据布局普通读写，不执行目标 Uc。
  * 身份叶锁只保护定位，返回后由样本维持同步及生命周期，不延长对象寿命。 */
 runtime_thread_record_t * runtime_thread_find(uint64_t handle);
@@ -67,7 +68,7 @@ runtime_thread_record_t * runtime_thread_find(uint64_t handle);
 ### TLS 视图与注销内部声明
 
 ```c
-/* runtime.h；实例在 runtime_host_tls_t 内，仅本线程访问。 */
+/* context/context.h；实例为 runtime_host_tls_t.context.guest_tls，仅本线程访问。 */
 typedef struct runtime_tls_view {
     /* common 私有堆取得的固定样本数组，线程 detach 释放。
      * 长度为样本实际索引 n + 1，表项按 PE32 的 4 字节或 PE64 的 8 字节排列。
@@ -96,7 +97,7 @@ void runtime_thread_unregister(void);
 
 用途：将 Get/Set 调用方提供的真实线程句柄按对象身份关联到已登记线程的唯一 Uc。身份比较在当前真实调用帧直接使用 CompareObjectHandles；不按句柄数值相等判断，也不通过 GetThreadId 增加样本句柄的查询权限前提。
 
-身份查询返回同一条线程记录，handler 从中取得唯一 Uc，并定位目标配对环境。Uc 中的 GUEST 逻辑 CPU 不等于目标真实线程执行 HOST 后端时的系统现场。Get/Set handler 直接读写前者；Suspend 原调用成功后，先采集已暂停目标的 HOST CONTEXT，保存到目标 context 的唯一 `host_context`，再安装 Uc 表示的 GUEST 现场及环境；Resume 从同一 context 槽恢复 HOST 现场及环境，再调用原入口。暂停现场包括实际恢复需要的整数、控制、段、浮点/XSTATE 和硬件调试寄存器，不受普通函数 ABI 非易失寄存器范围限制。栈边界、错误值及异常环境仍使用目标既有 context 字段，不在身份记录中再存一套环境，见[线程职责](handler/thread.md#线程职责)。
+身份查询返回目标 TLS 内嵌记录。handler 从中取得唯一 Uc，context 从成员地址定位所属 TLS 并借用该记录的 TEB 地址。Uc 中的 GUEST 逻辑 CPU 不等于目标真实线程执行 HOST 后端时的系统现场。Get/Set handler 直接读写前者；Suspend 原调用成功后，先采集已暂停目标的 HOST CONTEXT，保存到目标 context 的唯一 `host_context`，再安装 Uc 表示的 GUEST 现场及环境；Resume 从同一 context 槽恢复 HOST 现场及环境，再调用原入口。暂停现场包括实际恢复需要的整数、控制、段、浮点/XSTATE 和硬件调试寄存器，不受普通函数 ABI 非易失寄存器范围限制。栈边界、错误值及异常环境仍使用目标既有 context 字段，不在身份记录中再存一套环境，见[线程职责](handler/thread.md#线程职责)。
 
 GetThreadContext 需要 THREAD_GET_CONTEXT，SetThreadContext 需要 THREAD_SET_CONTEXT，而 GetThreadId 需要 THREAD_QUERY_INFORMATION 或 THREAD_QUERY_LIMITED_INFORMATION；因此前两者的合法输入不保证满足线程 ID 查询条件。本次绑定的原 Get/Set 先消费请求，权限或参数失败直接返回原错误；成功后 handler 才通过身份匹配定位 Uc，执行自定义 CPU 任务。身份匹配只用于关联，不取代原调用，也不增加权限预查。依据：[GetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadcontext)、[SetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadcontext)、[GetThreadId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadid)。对象身份按 [CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles) 的 BOOL 结果消费。
 
@@ -123,22 +124,24 @@ void runtime_thread_detach(void);
 
 普通函数调用与 syscall 共用 [call 的 `call_state_t` 与 `call_pending_t`](api.md#待返回状态与接口)，由 `call_return` 在 HOST 观察实际返回并打印日志。syscall 只是实际 ABI 不同的特殊函数调用，不另建线程状态或返回消费者；这些日志记录不参与调用执行、恢复栈或选择续行。Windows 的真实调用关系留在 GUEST 原调用流程中。
 
-`runtime_host_tls_t` 是项目自有的后端每线程元数据结构，实例 `runtime_host_tls_block` 位于 HOST 后端模块的静态 TLS 数据块中。它持有日志、线程记录指针、环境保存值、仿真视图及日志待返回记录；不是 Windows TLS 指针表，也不新增线程环境或执行实例。结构定义在 `runtime.h`，字段按承载 ABI 的内部布局声明。
+`runtime_host_tls_t` 是项目自有的后端每线程元数据结构，实例 `runtime_host_tls_block` 位于 HOST 后端模块的静态 TLS 数据块中。它持有日志、内嵌线程记录、环境保存值、仿真视图及日志待返回记录。结构定义在 `runtime.h`，字段按承载 ABI 的内部布局声明。
 
-PE32 后端的 `runtime_host_tls_block` 只在 `thread.c` 定义，每个真实线程在系统维护的后端静态 TLS 中有一份实例。HOST 直接访问该对象，GUEST 经 `common_thread_tls()` 借用同一对象。`record` 只借用全局线程记录，TLS 内没有第二个 Uc 槽。原生 PE32+ 后端按本构建布局独立持有相同职责的对象。
+两种构建的 `runtime_host_tls_block` 均在 `thread.c` 定义，每个真实线程在系统维护的后端静态 TLS 中有一份实例。HOST 直接访问该对象，GUEST 经 `common_thread_tls()` 借用同一对象。全局身份链借用 `record` 成员，其中的 Uc 槽也是本线程执行所用的槽。
 
-[WoW64 扩展草案](../../wow64-design.md#31-既有状态与共享元数据)单独说明拟追加的 TLS 存储。下列声明对应当前实现。
+PE32 同一 TLS 块另持有 context 管理的 `wow64_nx` 字节区。存储容量与有效组的期限见[首次 AMD64 NX 输入](context.md#nx-输入的保存与消费)。
 
 ```c
 /* runtime.h；HOST 承载版本在 runtime/thread.c 唯一定义变量 runtime_host_tls_block。
  * thread_log_file 为首字段，trace 经 common_thread_tls 按 uint64_t 读取块首句柄；其余字段归各模块所有。 */
 typedef struct runtime_host_tls {
     uint64_t thread_log_file;                        /* trace 仅借用写入，资源期限见线程登记与回收图。 */
-    runtime_thread_record_t * record;        /* 借用本线程全局记录。 */
-    runtime_tls_view_t runtime_tls_view;             /* thread：静态 TLS 寻址视图 */
+    runtime_thread_record_t record;          /* 本线程唯一记录，配对期间登记到全局身份链。 */
     gaddr_t runtime_thread_host_stack_allocation;    /* thread：线程自有 HOST 栈分配基址 */
-    context_thread_env_t context;                    /* context：两端线程环境保存值、续行槽与 NX 输入，类型见 context 的线程环境保存值声明 */
+    context_thread_env_t context;                    /* 两端环境、续行槽、NX 输入与 GUEST 仿真 TLS 寻址视图。 */
     call_state_t call;                               /* call：普通调用与 syscall 共用，仅 HOST 读写 */
+#if !defined(_WIN64)
+    wow64_nx_storage_t wow64_nx;                        /* context：首次 AMD64 NX 输入 */
+#endif
 } runtime_host_tls_t;
 
 /* runtime/thread.c 的 HOST 承载版本唯一定义；与上述完整布局使用同源头。 */
@@ -149,26 +152,24 @@ extern __declspec(thread) runtime_host_tls_t runtime_host_tls_block;
 
 ### 首次线程接入与资源回收
 
-首次接入发生在本真实线程尚无 Uc 时的受管 NX。后端模块已由 Windows 装载，当前 TEB 的系统 TLS 原表和模块索引可以定位模块块；`common_host_tls_slot == 0` 仅表示尚未配对。依据见 [PE TLS](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-section)。
+首次接入发生在本线程的受管 NX 没有可恢复的 HOST 续行时。它可复用已有配对和 Uc，也可建立缺少的资源。PE32 的 x86 和 AMD64 VEH 从该真实线程的 TEB32 系统 TLS 原表及模块索引定位同一块。`common_host_tls_slot == 0` 表示尚未配对。系统已发布 PE32 模块 TLS 才有首次 AMD64 NX 输入的存储。依据见 [PE TLS](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-section)及[异常处理范围](exception.md#异常处理范围)。
 
 ```mermaid
 flowchart TD
-    NX["GUEST：真实线程进入受管地址"] --> VEH["VEH：原地保存必要 CPU 值、有效组与 XSTATE 范围<br/>随后改写系统恢复落点"]
-    VEH --> LAND["VEH 外 landing"]
-    LAND --> HAS{"记录中已有 Uc？"}
-    HAS -->|无| OPEN["runtime_thread_open<br/>尚无配对时先建立 GUEST 来源配对<br/>再取得所需 HOST 栈及日志"]
-    OPEN --> SWITCH["context_transfer 安装独立 HOST 栈及环境"]
-    SWITCH --> NEW["HOST runtime_thread_entry<br/>建立唯一 Uc"]
-    NEW --> REG["runtime_thread_register：关联到已有记录"]
-    HAS -->|有| FRAME{"仍有实际 HOST 续行？"}
-    FRAME -->|有| RESTORE["context_transfer 恢复该 HOST 帧"]
-    FRAME -->|无| CALL["复用线程资源，建立本次真实 HOST 调用帧"]
-    REG --> IMPORT["按来源有效组合入 NX 输入<br/>从同一 Uc 直接读取完整 PC"]
-    IMPORT --> CORE["HOST：uc_emu_start_internal → runtime_execute"]
+    NX["GUEST：真实线程进入受管地址"] --> VEH["按来源模式保存本次输入及有效组"]
+    VEH --> LAND["系统在原 GUEST 栈上恢复到同位数 landing"]
+    LAND --> FRAME{"有可恢复的 HOST 续行？"}
+    FRAME -->|有| RESTORE["在同位数 HOST 落点恢复原调用帧"]
+    FRAME -->|无| OPEN["取得或复用线程配对、HOST 栈和日志"]
+    OPEN --> SWITCH["安装同位数 HOST 入口和独立 HOST 环境"]
+    SWITCH --> ENTRY["runtime_thread_entry：取得或建立唯一 Uc"]
+    ENTRY --> IMPORT["导入来源有效组并结束本次输入期限"]
+    IMPORT --> CORE["HOST：从原 GUEST PC 执行同一 Uc"]
     RESTORE --> CORE
-    CALL --> IMPORT
     CORE -->|无公开调用方且执行意外返回| FATAL["runtime-fault.log 记录实际 uc_err 与原因，终止"]
 ```
+
+首次 AMD64 NX 的系统恢复与 HOST 入口使用 AMD64 SDK 现场。AMD64 GUEST 落点在 VEH 外将本次 SDK 记录转换为数值现场，借已有固定 ABI 调用取得 PE32 线程资源并交付有效组。PE32 在同一静态 TLS 块保存数值输入。到达 AMD64 HOST 入口后，经同一 HOST 端内的 ABI 交接进入 PE32 的 `runtime_thread_entry`，直接向唯一 Uc 合入该输入。先前已关闭 Uc 的线程复用其配对与 HOST 栈，并将新实例登记至原记录。
 
 新建 Uc 时，登记后首次读取完整 RIP 触发 Unicorn 的 CPU 初始化。此时尚未导入 NX 输入，首次读取的数值不用于启动。新建和复用路径均在导入完成后通过 `uc->get_pc(uc)` 取得本次起点。
 
@@ -182,6 +183,8 @@ NX 输入仅含 Windows 来源有效组，缺席组按 [CONTEXT 转换规则](co
 
 `RtlCreateUserStack` 返回的 StackBase、StackLimit、StackAllocationBase 用于形成 HOST 初始环境，最后一项对应 DeallocationStack。后续栈增长及即时 StackLimit 交 Windows；资源释放使用实际 allocation base，环境保存值按 [context](context.md#线程环境字段)维护。
 
+PE32 首次 AMD64 接入使用同一真实 HOST 栈。AMD64 HOST 入口用实际 ABI 对齐栈并保留 shadow space；进入 PE32 `runtime_thread_entry` 时在同一栈上排列 x86 调用帧。新建线程先取得该栈，已有线程复用其 HOST 栈。栈分配和回收仍归 thread。见[首次原生接入](../../wow64-design.md#104-输入保存交回和结果消费)。
+
 目标 TEB 安装到系统完成 CPU/SP 安装之间，只执行现场恢复必需的 ABI 指令及系统 stub。安装实际返回时恢复来源环境，在发现处按 [common 致命终止](../L1-common/trace.md#致命终止)记录后端诊断并终止。
 
 ### 线程登记与回收
@@ -190,8 +193,8 @@ NX 输入仅含 Windows 来源有效组，缺席组按 [CONTEXT 转换规则](co
 
 | 本线程状态 | 实际持有的资源 | 后续动作 |
 |---|---|---|
-| `common_host_tls_slot` 为空 | 系统维护静态 TLS 块，尚无配对记录 | 首次接入由 context 建立配对。未接入就退出时无配对资源可释放 |
-| 已配对，`record->runtime_thread_uc` 为空 | 记录、身份句柄、环境及该线程已取得的资源 | 在原记录登记新实例。首次构造前和旧 Uc 注销后都可处于此状态 |
+| `common_host_tls_slot` 为空 | 系统维护静态 TLS 块，记录尚未登记 | 首次接入由 context 建立配对。未接入就退出时无配对资源可释放 |
+| 已配对，`record->runtime_thread_uc` 为空 | 记录、身份句柄、环境及该线程已取得的资源 | 公开构造或两种模式的首次受管 NX 接入在原记录登记新实例 |
 | 已配对，Uc 槽有值 | 记录借用当前实例，缓存使用该记录的登记节点 | 停止、返回和继续沿用该 Uc。关闭按[实例关闭](execute.md#实例关闭)撤销登记 |
 
 ```mermaid
@@ -202,7 +205,7 @@ flowchart TD
     HOSTPAIR --> PUBLICUC
     NATIVE["GUEST：首次接入，尚无 Uc"] --> OPEN["runtime_thread_open<br/>未配对才建立配对，按需取得自有 HOST 栈"]
     OPEN --> FIRST["切入 HOST → runtime_thread_entry 建立线程 Uc"]
-    HOSTPAIR --> PAIR["context 持有：身份句柄、线程记录、唯一 HOST 现场存储<br/>TLS 借用记录指针；系统 TLS 根及模块块归 Windows"]
+    HOSTPAIR --> PAIR["context 持有身份句柄、唯一 HOST 现场存储<br/>身份链借用静态 TLS 内嵌记录"]
     OPEN --> PAIR
     PUBLICUC --> REGISTER["runtime_thread_register<br/>身份叶锁内写记录的唯一 Uc 槽"]
     FIRST --> REGISTER
@@ -223,7 +226,7 @@ flowchart TD
     WHICH -->|否| OWNER["公开 Uc 未按约定关闭<br/>detach 不代为销毁或移交实例"]
     FREEUC --> FREETHREAD["call_close 释放待返回记录<br/>样本通知结束后仅释放样本表 allocation<br/>释放自有 HOST 栈、关闭日志"]
     OWNER --> FREETHREAD
-    FREETHREAD --> UNPAIR["context_env_close：身份叶锁内摘链<br/>锁外释放 HOST 存储、关闭身份句柄、释放记录<br/>清空 tls->record，最后清空 common_host_tls_slot"]
+    FREETHREAD --> UNPAIR["context_env_close：身份叶锁内摘链<br/>锁外释放 HOST 存储、关闭身份句柄<br/>最后清空 common_host_tls_slot"]
     UNPAIR --> SYSTEM["Windows 继续通知及系统 TLS / 原 GUEST 栈回收"]
     PAIR -.持有至解除配对.-> UNPAIR
     THREAD -.持有至线程退出.-> FREETHREAD
@@ -239,7 +242,7 @@ flowchart TD
 
 用途是让受管主 EXE 的硬编码槽 0 和标准模块索引访问同一个系统样本数据块，同时保持 Python、后端及其他 DLL 的真实 TLS 行为。Windows 按模块索引维护各模块数据，依据见 [PE TLS 规范](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-section)。runtime 不隔离所有模块，也不构造或同步第二套系统 TLS。
 
-固定样本表只表示样本自身寻址，不镜像完整进程表。唯一存储是 `runtime_host_tls_t.runtime_tls_view`，完整声明见 [TLS 视图](#tls-视图与注销内部声明)。loader 成功登记样本载体后，交付 `runtime_main_tls_index_address`；runtime 直接读取该 VA 中的 DWORD 实际索引，按该索引建立固定样本表。
+固定样本表只表示样本自身寻址。唯一视图为同一线程后端 TLS 内的 `runtime_host_tls_t.context.guest_tls`，由 thread 在配对期间管理数组期限。完整声明见 [TLS 视图](#tls-视图与注销内部声明)。loader 成功登记样本载体后，交付 `runtime_main_tls_index_address`；runtime 直接读取该 VA 中的 DWORD 实际索引，按该索引建立固定样本表。
 
 一个进程只服务一个样本，见 [后端生命周期](../L3-loader/init.md#后端生命周期)。带静态 TLS 的主 EXE 在各真实线程首次仿真前建立一次数组，之后内部无映像 Uc、同一样本的 raw 执行及真实 callback 继续使用它。独立 DLL、raw 或无静态 TLS 样本没有主 EXE 索引事实，直接使用系统原表。Uc 关闭和重建不改变进程样本身份。
 
@@ -262,20 +265,20 @@ flowchart LR
 | 主 EXE 仿真自身静态 TLS | 样本表槽 0 和槽 n 均引用真实系统样本块，数组其余项清零，不表示其他模块 |
 | 共享 DLL 的普通原生执行 | 使用真实 TEB 系统原表，不经过样本表；扩容、索引分配及模块块生命周期交 Windows |
 | 独立 DLL/raw、无静态 TLS 样本 | 无主 EXE 别名；默认读取系统当前原表 |
-| PE32 | TEB32 +0x2c，4 字节表项。扩展设计沿用此表，见 [WoW64 草案](../../wow64-design.md#33-teb-视图与环境消费) |
+| PE32 | TEB32 +0x2c，4 字节表项。同一 Uc 的 AMD64 指令显式访问 TEB32 的该字段时使用同一张表。见 [WoW64 线程环境](../../wow64-design.md#33-teb-视图与环境消费) |
 | PE64 | TEB64 +0x58，8 字节表项 |
 | 显式改写仿真 TLS 根 | 保留 guest 写入值，包括 0；不改真实 TEB，不接手自定义根的释放 |
 | 公开 mem_read / mem_write | 按真实 VA 访问，不经仿真 TEB 改道；不返回另一份系统表镜像 |
 | 原生槽 0 访问 | 本机制只提供仿真别名，不承诺改写未接管原生代码的槽 0 读取 |
 | 明确不修改 | 样本指令、_tls_index、模板和初始化 guard/epoch；不复制数据块，不将样本表交系统释放 |
 
-`runtime_tls_prepare` 保留在 `runtime_execute` 内每次 `vm_start` 前的原调用位置，实际资源只取得一次。表项宽度由既有样本 PE 布局决定，GUEST 根地址数值保留完整宽度，数组对象指针使用承载 ABI 宽度；不按当前 CS 增加位数状态，不使用 Windows 私有向量头或 HeapSize 获取容量。
+`runtime_execute` 在进入仿真循环前调用一次 `runtime_tls_prepare`。同一次执行中的后续 `vm_start` 直接使用本线程当前的 TLS 视图。表项宽度由既有样本 PE 布局决定，GUEST 根地址数值保留完整宽度，数组对象指针使用承载 ABI 宽度；不按当前 CS 增加位数状态，不使用 Windows 私有向量头或 HeapSize 获取容量。
 
 ```mermaid
 flowchart TD
-    EDGE["每次 vm_start 前，HOST、无项目锁、非 VEH"] --> PREP["runtime_tls_prepare"]
+    EDGE["runtime_execute 入口，HOST、无项目锁、非 VEH"] --> PREP["runtime_tls_prepare"]
     PREP --> NEED{"主 EXE 索引已发布<br/>allocation 为空<br/>root_written 为 false？"}
-    NEED -->|否，保留当前结果| VM["vm_start"]
+    NEED -->|否，保留当前结果| VM["进入仿真循环"]
     NEED -->|是| READ["读取 DWORD 索引 n<br/>真实 TEB 当前系统表的第 n 项"]
     READ --> FILL["common 分配 n+1 项清零数组<br/>槽 0 和槽 n 写同一样本块，设置默认 root"]
     FILL --> VM
@@ -302,8 +305,12 @@ flowchart LR
     SLOT --> STATE["runtime_host_tls_block<br/>本线程唯一后端元数据"]
     HOST["HOST：直接访问模块变量"] --> STATE
     GUEST["GUEST：common_thread_tls + 权威 C 布局偏移<br/>按本构建布局借用"] --> STATE
-    STATE -->|record 指针借用| RECORD["全局线程记录<br/>唯一 Uc 槽及缓存节点"]
+    STATE -->|内嵌| RECORD["线程记录<br/>身份句柄、承载 ABI 的 TEB、唯一 Uc 槽及缓存节点"]
+    INDEX["全局身份链"] -.->|配对期间借用| RECORD
     STATE --> CALL["唯一 call_state<br/>仅 HOST 读写"]
+    STATE --> NX["PE32 首次 AMD64 NX 单次输入"]
+    SYSTEM --> AMD64["AMD64 VEH 按实际 TEB32 与模块偏移定位"]
+    AMD64 --> NX
     SYSTEM --> SAMPLE["独立样本模块块"]
     SYSTEM --> OTHER["其它 DLL 共享模块块"]
 ```

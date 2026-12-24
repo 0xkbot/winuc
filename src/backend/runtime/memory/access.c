@@ -7,7 +7,7 @@ __declspec(noreturn) void runtime_access_guest(uintptr_t actual, unsigned size, 
     if (write) memcpy((void *)actual, &value, size);
     else memcpy(result, (const void *)actual, size);
     runtime_host_tls_t * tls = common_thread_tls();
-    context_transfer(tls->record, false, tls->context.host_context);
+    context_switch(&tls->record, NULL);
     __builtin_unreachable();
 }
 
@@ -16,36 +16,22 @@ static uint64_t access_guest_call(uc_engine * uc, uint64_t address, unsigned siz
 {
     runtime_host_tls_t * tls = common_thread_tls();
     runtime_cpu_state_t cpu = {0};
-    uc_win_x86_state_get(uc, &cpu);
-    DWORD length = (DWORD)g_context_size;
-    BYTE * storage = __builtin_alloca(length);
-    CONTEXT * next = NULL;
-    if (!InitializeContext2(storage, g_context_flags, &next, &length, g_context_xstate))
-        common_failure_fatal("runtime_failure operation=InitializeContext2(memory access) error=%u", (unsigned)GetLastError());
-    context_cpu_write(&cpu, next);
-    next->EFlags &= ~(0x100u | 0x400u);
+    uc_win_cpu_state_get(uc, &cpu);
     uint64_t result = 0;
 #if defined(_WIN64)
     uintptr_t arguments[] = {(uintptr_t)address, size, write, (uintptr_t)value,
         (uintptr_t)&result};
-    next->Rip = (uintptr_t)context_access_call;
-    next->Rsp = cpu.gpr[4] - 8;
-    next->Rcx = (uintptr_t)arguments; next->Rdx = cpu.pc;
 #else
     uintptr_t arguments[] = {(uintptr_t)address, size, write, (uintptr_t)value,
         (uintptr_t)(value >> 32), (uintptr_t)&result};
-    next->Eip = (DWORD)(uintptr_t)context_access_call;
-    next->Esp = (DWORD)(cpu.gpr[4] - 4);
-    next->Ecx = (DWORD)(uintptr_t)arguments; next->Edx = (DWORD)cpu.pc;
+    context_guest_use_host_code(&cpu);
 #endif
-    volatile bool resumed = false;
-    context_host_capture(tls->context.host_context);
-    if (!resumed) {
-        resumed = true;
-        context_transfer(tls->record, true, next);
-        __builtin_unreachable();
-    }
-    tls->context.host_context->ContextFlags = 0;
+    cpu.eflags &= ~(0x100u | 0x400u);
+    cpu.gpr[4] -= sizeof(uintptr_t);
+    cpu.gpr[1] = (uintptr_t)arguments;
+    cpu.gpr[2] = cpu.pc;
+    cpu.pc = (uintptr_t)context_access_call;
+    context_switch(&tls->record, &cpu);
     return result;
 }
 

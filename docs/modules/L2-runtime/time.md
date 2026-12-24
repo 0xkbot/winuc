@@ -8,7 +8,7 @@
 
 ## 类型与接口
 
-公共声明归 `src/backend/runtime/runtime.h`；时间状态和辅助声明由 `src/backend/runtime/time.c` 文件私有持有。
+公共声明归 `src/backend/runtime/runtime.h`。时间状态的布局、唯一存储及辅助算法归 `src/backend/runtime/time.c`。PE32 在 AMD64 专用单元中同源编译供原生 handler 消费的查询和推进函数，两份代码使用同一存储。
 
 ### 时间视图公共声明
 
@@ -46,6 +46,16 @@ uint64_t time_shared_read(uint64_t offset, unsigned size);
 uint64_t time_tsc(void);
 ```
 
+PE32 的 AMD64 原生 handler 在当前 ABI 直接调用下列接口。两个 ABI 都用实际本机 QPC 入口采样，并对同一时间状态按相同算法读写。
+
+```c
+/* wow64/handler/policy.h，AMD64 GUEST 普通帧、无项目锁、非 VEH。 */
+uint64_t wow64_native_time_elapsed(void);
+void wow64_native_time_advance(uint64_t target);
+uint64_t wow64_native_time_wall(void);
+uint64_t wow64_native_time_qpc(void);
+```
+
 ### 唯一时间状态内部声明
 
 ```c
@@ -58,7 +68,15 @@ typedef struct time_state {
     _Alignas(8) _Atomic(uint64_t) offset; /* runtime_time_advance 在缩短延时正常完成后 CAS 补足的 100ns 偏移。 */
     _Alignas(8) _Atomic(uint64_t) floor; /* 全部视图以 CAS 推进的经过时间下限（100ns），并发查询不能将它写小。 */
 } time_state_t;
+/* PE32 的 x86 time.c 唯一定义，AMD64 同源单元使用 extern 声明。
+ * 独立 PE32+ 产品由本机构建 time.c 持有文件私有存储。 */
+#if defined(WINUC_WOW64_NATIVE)
+extern time_state_t g_time_state;
+#elif defined(_WIN64)
 static time_state_t g_time_state;
+#else
+time_state_t g_time_state;
+#endif
 ```
 
 ### 局部常量与私有声明
@@ -105,7 +123,7 @@ flowchart TD
     ADVANCE --> RETURN
 ```
 
-wall 为 `wall_base` 加共享经过时间，uptime 为 `uptime_base` 加共享经过时间，QPC 为 `qpc_base` 加经过时间按 `qpc_frequency` 换算的计数。按目标时点补差使并行延时共用已经推进的时段；runtime 不保存延时请求或完成状态，缩短条件归[时间 handler](handler/time.md#纯延时)。
+wall 为 `wall_base` 加共享经过时间，uptime 为 `uptime_base` 加共享经过时间，QPC 为 `qpc_base` 加经过时间按 `qpc_frequency` 换算的计数。PE32 的 AMD64 查询和补时循环直接调用已绑定的 x64 ntdll `RtlQueryPerformanceCounter`。初始化、共享页及虚拟 TSC 由承载 ABI 执行。按目标时点补差使并行延时共用已经推进的时段。缩短条件归[时间 handler](handler/time.md#纯延时)。
 
 QPC 频率不改写：系统频率固定，见 [QueryPerformanceFrequency](https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancefrequency)。
 

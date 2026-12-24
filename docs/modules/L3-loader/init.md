@@ -109,25 +109,21 @@ static BOOL CALLBACK loader_backend_init(PINIT_ONCE once, PVOID parameter, PVOID
 ```mermaid
 flowchart TD
     INIT["首次 UC_CTL_WIN_INIT：InitOnceExecuteOnce"] --> BASE["common_init()<br/>trace_init → common_platform_init"]
-    BASE --> REGION["初始化承载 ABI 的 region 表"]
-    REGION --> WOW64["PE32：进入 AMD64 绑定 x64 ntdll、登记展开表，再进入 AMD64 初始化高表"]
-    REGION -->|PE32+| STATE["context_init()：承载 ABI 的现场、环境和 VEH"]
-    WOW64 --> STATE
-    STATE -->|PE32| STATE64["进入 AMD64 准备现场布局及登记 VEH"]
-    STATE64 --> EXCEPTION["runtime_exception_init()：承载 ABI 的未处理通知"]
-    STATE -->|PE32+| EXCEPTION
+    BASE --> REGION["region_init()：PE32 低表或 PE32+ 本机表"]
+    REGION --> STATE["context_init()：承载 ABI 的现场、环境和 VEH"]
+    STATE --> EXCEPTION["runtime_exception_init()：承载 ABI 的未处理通知"]
     EXCEPTION --> VIEW["system_init()、统一时间、硬件画像与策略资源"]
     VIEW --> API["api_init()：承载 ABI 的 DLL 通知、模块登记和 WMI / DXGI COM 方法主动获取"]
-    API -->|PE32| API64["进入 AMD64 建立普通 NT 地址观察索引"]
-    API64 --> INSTANCE["runtime_init 取得当前实例与线程资源，再调用 loader_image_init"]
+    API -->|PE32| WOW64["一次固定 ABI 调用：AMD64 进程初始化"]
+    WOW64 -->|交付实际 AMD64 CS，返回 x86 HOST| INSTANCE["runtime_init 取得当前实例与线程资源，再按 path 调用 loader_image_init"]
     API -->|PE32+| INSTANCE
 ```
 
-context 建立现场布局、配对及 NX 入口，PE32 构建还登记 WoW64 AMD64 VEH。exception 按承载 ABI 登记既有标准未处理回调。真实原生异常的记录及故障现场由系统异常帧交付。系统 TLS 原表由 Windows 维护，[固定样本视图](../L2-runtime/thread.md#静态-tls-寻址视图)归 thread。API 静态 handler 和签名按名称登记，运行期 ntdll 登记建立承载 ABI 的服务号索引，WMI 和 DXGI 方法由 api 主动获取。完整契约归 runtime。
+context 建立承载 ABI 的现场布局、配对及 NX 入口。exception 按承载 ABI 登记标准未处理回调。API 静态 handler 和签名按名称登记，运行期 ntdll 登记建立承载 ABI 的服务号索引，WMI 和 DXGI 方法由 api 主动获取。
+
+PE32 的 x86 阶段完成后，context 从本线程 TEB32 的系统 TLS 原表取得后端模块块基址，计算 `context.wow64` 和 `wow64_nx` 的模块内字节偏移。x86 HOST 将偏移、XSTATE 掩码和接收实际 AMD64 代码段描述的地址交给固定原型 `wow64_init`。AMD64 HOST 在同一次调用内绑定本进程的 x64 ntdll，登记承载映像的展开表，初始化高地址 region 表、AMD64 SDK 现场及异常投递，登记 AMD64 VEH，再构建 AMD64 普通 NT 地址索引及服务号索引，关联各入口的 handler 和签名。调用沿原 x86 帧返回，context 按值持有结果，供 PE32 的 Uc 构造默认 GDT。InitOnce 完成后才取得 Uc 实例资源。 [WoW64 进程初始化](../../wow64-design.md#12-初始化与模块协作)
 
 初始化依赖由上述调用顺序和系统 InitOnce 的完成边界保证。进程期资源在进程结束时由 Windows 回收；实例和线程资源仍由原取得方按各自期限释放。初始化失败沿 diagnostic 的通道可用边界处理，SetProcessDEPPolicy 的返回值继续按既定契约不作判定。
-
-WoW64 扩展将上述 PE32 初始化收束为两个连续阶段。先完成 x86 初始化，再通过一次 ABI 调用完成全部 AMD64 初始化，返回后取得实例资源。 [WoW64 进程初始化](../../wow64-design.md#12-初始化与模块协作)
 
 ## RUN 线性启动与 DLL CONTEXT
 

@@ -1,5 +1,5 @@
 #include "memory.h"
-#include "../wow64/wow64.h"
+#include "backend/runtime/wow64/runtime.h"
 #include <string.h>
 
 /* 节点及 next 由 memory 的 `reservation_lock` 叶锁保护；Windows 保留状态不复制到节点，节点摘除后锁外释放。
@@ -46,7 +46,7 @@ void memory_query_information(gaddr_t address, MEMORY_BASIC_INFORMATION64 * resu
 bool memory_protect_range(gaddr_t address, uint64_t size, DWORD protection, DWORD * old)
 {
 #if !defined(_WIN64)
-    if (memory_uses_amd64(address, size)) {
+    if (memory_range_exceeds_pe32(address, size)) {
         NTSTATUS status = wow64_protect_memory(&address, &size, protection, old);
         if (status < 0) SetLastError(RtlNtStatusToDosError(status));
         return status >= 0;
@@ -58,7 +58,7 @@ bool memory_protect_range(gaddr_t address, uint64_t size, DWORD protection, DWOR
 static gaddr_t memory_allocate_range(gaddr_t base, uint64_t size, DWORD type, DWORD protection)
 {
 #if !defined(_WIN64)
-    if (memory_uses_amd64(base, size))
+    if (memory_range_exceeds_pe32(base, size))
         return wow64_allocate_memory(&base, &size, type, protection) >= 0 ? base : 0;
 #endif
     return (uintptr_t)VirtualAlloc((void *)(uintptr_t)base, (SIZE_T)size, type, protection);
@@ -67,7 +67,7 @@ static gaddr_t memory_allocate_range(gaddr_t base, uint64_t size, DWORD type, DW
 static bool memory_free_range(gaddr_t base, uint64_t size, DWORD type)
 {
 #if !defined(_WIN64)
-    if (memory_uses_amd64(base, size)) {
+    if (memory_range_exceeds_pe32(base, size)) {
         NTSTATUS status = wow64_free_memory(&base, &size, type);
         if (status < 0) SetLastError(RtlNtStatusToDosError(status));
         return status >= 0;
@@ -79,7 +79,7 @@ static bool memory_free_range(gaddr_t base, uint64_t size, DWORD type)
 void runtime_memory_read(gaddr_t address, void * bytes, uint64_t size)
 {
 #if !defined(_WIN64)
-    if (memory_uses_amd64(address, size)) {
+    if (memory_range_exceeds_pe32(address, size)) {
         wow64_memory_read(address, bytes, size);
         return;
     }
@@ -90,7 +90,7 @@ void runtime_memory_read(gaddr_t address, void * bytes, uint64_t size)
 void runtime_memory_write(gaddr_t address, const void * bytes, uint64_t size)
 {
 #if !defined(_WIN64)
-    if (memory_uses_amd64(address, size)) {
+    if (memory_range_exceeds_pe32(address, size)) {
         wow64_memory_write(address, bytes, size);
         return;
     }
@@ -145,58 +145,24 @@ static bool script_reservation_segment(uc_engine * owner, gaddr_t address,
     return found;
 }
 
-bool memory_track_code(gaddr_t p, uint64_t n)
-{
-    bool removed = false;
-    gaddr_t end = (p + n + g_page_size - 1) & ~(uint64_t)(g_page_size - 1);
-    p &= ~(uint64_t)(g_page_size - 1);
-    while (p < end) {
-        MEMORY_BASIC_INFORMATION64 info = {0};
-        memory_query_information(p, &info);
-        gaddr_t stop = info.BaseAddress + info.RegionSize;
-        if (stop > end) stop = end;
-        while (p < stop) {
-            region_info_t region = {0};
-            if (region_lookup(p, &region)) {
-                gaddr_t finish = region.base + region.size;
-                p = finish < stop ? finish : stop;
-                continue;
-            }
-            gaddr_t gap = p + g_page_size;
-            while (gap < stop && !region_lookup(gap, &region)) gap += g_page_size;
-            DWORD protection = info.Protect;
-            if (info.State == MEM_COMMIT && (protection & 0xf0)) {
-                bool host_x = info.Type == MEM_IMAGE;
-                if (!host_x) {
-                    DWORD plain = (protection & BASE_MASK) == PAGE_EXECUTE ? PAGE_READONLY : (protection & BASE_MASK) >> 4;
-                    DWORD old = 0;
-                    if (!memory_protect_range(p, gap - p,
-                        plain | (protection & ~BASE_MASK & ~PAGE_TARGETS_NO_UPDATE), &old))
-                        common_failure_fatal("runtime_failure operation=VirtualProtect(NX) error=%u", (unsigned)GetLastError());
-                    removed = true;
-                }
-                region_track(p, gap - p, host_x);
-            }
-            p = gap;
-        }
-    }
-    return removed;
-}
-
 bool memory_commit_protection(gaddr_t base, uint64_t size, DWORD protection)
 {
     bool x = (protection & 0xf0) != 0;
     bool removed = false;
     region_protect(base, size, x);
     if (x) {
-        gaddr_t p = base, end = base + size;
-        while (p < end) {
-            DWORD actual = 0;
-            gaddr_t stop = mapped_segment(p, end, &actual);
+        for (gaddr_t p = base, end = base + size; p < end;) {
+            MEMORY_BASIC_INFORMATION64 info = {0};
+            memory_query_information(p, &info);
+            gaddr_t limit = info.BaseAddress + info.RegionSize;
+            if (limit > end) limit = end;
             region_info_t region = {0};
-            if (region_lookup(p, &region)) {
-                if (region.base + region.size < stop) stop = region.base + region.size;
-                if (!region.host_x && (actual & 0xf0)) {
+            gaddr_t stop = 0;
+            bool managed = region_lookup_span(p, limit, &region, &stop);
+            DWORD actual = info.Protect;
+            if (info.State == MEM_COMMIT && (actual & 0xf0)) {
+                bool host_x = managed ? region.host_x : info.Type == MEM_IMAGE;
+                if (!host_x) {
                     DWORD old = 0;
                     DWORD plain = ((actual & BASE_MASK) == PAGE_EXECUTE ? PAGE_READONLY : (actual & BASE_MASK) >> 4)
                         | (actual & ~BASE_MASK & ~PAGE_TARGETS_NO_UPDATE);
@@ -204,12 +170,7 @@ bool memory_commit_protection(gaddr_t base, uint64_t size, DWORD protection)
                         common_failure_fatal("runtime_failure operation=VirtualProtect(NX) error=%u", (unsigned)GetLastError());
                     removed = true;
                 }
-            } else {
-                /* A native VirtualQuery segment may contain later managed blocks. */
-                gaddr_t gap = p + g_page_size;
-                while (gap < stop && !region_lookup(gap, &region)) gap += g_page_size;
-                stop = gap;
-                removed |= memory_track_code(p, stop - p);
+                if (!managed) region_track(p, stop - p, host_x);
             }
             p = stop;
         }

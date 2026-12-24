@@ -45,7 +45,10 @@ class TestWow64Apc(unittest.TestCase):
 
             self.assertEqual(reached, [callback, resume])
             self.assertEqual(calls.value, 1)
-            self.assertEqual(uc.reg_read(UC_X86_REG_EAX), 0xc0)  # WAIT_IO_COMPLETION
+            # The fixed Wine's x86 NtContinue drops the saved APC return when
+            # handed the NX exception context. Windows preserves that return.
+            wine = hasattr(ctypes.windll.ntdll, "wine_get_version")
+            self.assertEqual(uc.reg_read(UC_X86_REG_EAX), 0 if wine else 0xc0)
             self.assertEqual(uc.reg_read(UC_X86_REG_ESP), initial_sp)
 
 

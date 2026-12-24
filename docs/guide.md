@@ -44,7 +44,7 @@ flowchart LR
 
 后端自有 C 源码按 GNU C11 编译，GNU 汇编片段使用 AT&T 语法。CMake 对线程 handler 另外启用 Clang 前端的异步异常语义，使外部 CONTEXT 的实际访存故障落入其局部 SEH；完整行为归 [线程异常边界](modules/L2-runtime/handler/thread.md#失败边界)。
 
-PE32 产品构建中的 `wow64_objects` 以 AMD64 ABI 编译内存、region、上下文、异常、NT 观察及对应签名图，以两种目标分别汇编固定原型的调用点。承载脚本将 AMD64 COFF 的节、符号及重定位交给 PE32 链接器。loader 初始化时注册最终映像中的 AMD64 展开表。[承载脚本](../scripts/pack-wow64-object.py) [AMD64 对象承载](wow64-design.md#42-承载重定位和展开)
+PE32 产品构建中的 `wow64_objects` 以 AMD64 ABI 编译内存、region、上下文、异常、NT 观察和干预及对应签名图，以两种目标分别汇编固定原型的调用点。PE32 静态 TLS 中的 AMD64 首次 NX 存储采用 AMD64 编译目标给出的容量和对齐。承载脚本将 AMD64 COFF 的节、符号及重定位交给 PE32 链接器。x86 初始化完成后，loader 通过一次 AMD64 调用完成本机初始化，并在启用原生异常入口前注册最终映像中的 AMD64 展开表。 [承载脚本](../scripts/pack-wow64-object.py) [AMD64 对象承载](wow64-design.md#42-承载重定位和展开) [进程初始化](modules/L3-loader/init.md#初始化顺序)
 
 以下 PowerShell 命令均从仓库根目录执行。将 `LLVMDir` 和 `VCVars` 的值替换为构建机上的实际安装路径。
 
@@ -83,7 +83,7 @@ build/x86/src/third_party/unicorn/unicorn.dll
 cmake --build build/x86 --target wow64_sigdb
 ```
 
-该目标通过 `scripts/gen-sigdb.ps1 -Arch x64 -Wow64NT` 从全部采集组保留查询键以 `Nt` 或 `Zw` 开头的签名。输出为 `build/x86/wow64/sigdb.c` 和 `build/x86/wow64/sigdb_exports.h`。常规 PE32 构建将该签名图交给 AMD64 HOST 格式化原生 NT 普通调用日志。[静态日志类型图](modules/L2-runtime/api.md#独立-amd64-日志图)
+该目标通过 `scripts/gen-sigdb.ps1 -Arch x64 -Wow64NT` 从全部采集组保留查询键以 `Nt` 或 `Zw` 开头的签名。输出为 `build/x86/wow64/sigdb.c` 和 `build/x86/wow64/sigdb_exports.h`。常规 PE32 构建将该签名图交给 AMD64 HOST 按入口 ABI 格式化普通 NT 调用与直接系统调用日志。 [静态日志类型图](modules/L2-runtime/api.md#独立-amd64-日志图)
 
 #### 构建 Python wheel
 
@@ -132,7 +132,7 @@ C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`
 | `-Arch` | `vcvarsall.bat` 参数 | C 目标选项 | 汇编器 | 构建目录 |
 |---|---|---|---|---|
 | `x64` | `x64` | 使用 x64 工具链默认目标 | `ml64.exe` | `build/x64` |
-| `x86` | `x64_x86` | `-m32` | `ml.exe` | `build/x86` |
+| `x86` | `x64_x86` | `-m32` | `ml.exe`、WoW64 AMD64 单元用 `ml64.exe` | `build/x86` |
 
 两种目标共用根目录 CMakeLists.txt 中的后端选项。二开 C 源码使用 `/clang:-std=gnu11`；`/W4 -Wswitch-enum -Werror` 将告警和闭集枚举遗漏作为编译错误，`-Wno-unused-parameter` 允许同原型 handler 保留未使用的形参。Windows 目标宏为 `_WIN32_WINNT=0x0A00`、`WIN32_LEAN_AND_MEAN`、`UNICODE` 和 `_UNICODE`。这些语言和告警选项不扩大到第三方未修改源码。
 
@@ -311,6 +311,8 @@ PE32 的高地址回归使用真实的 4 GiB 以上映射，覆盖显式读写�
 PE32 还在独立子进程内触发 AMD64 HOST 复制的真实访问违例，观察原 PE32 HOST 栈上的未处理异常是否沿系统流程终止该进程。见 [AMD64 HOST 地址访问](modules/L2-runtime/memory/uc_memory.md#amd64-host-地址访问)。
 
 PE32 的原生往返回归从同一 Uc 调用普通 AMD64 算术例程，沿真实返回帧在受管代码页触发 NX，并读取交回时的寄存器及栈位置。见 [AMD64 原生往返](modules/L2-runtime/context.md#已配对线程的-amd64-原生往返)。
+
+PE32 还分别运行跨模式原生往返、线程接入、TEB 保存值、故障投递、x86 APC 和 NT 调用场景。Windows WoW64 与固定 Wine 分别使用其原生分派和返回行为。各场景的预期结果见 [WoW64 功能回归](wow64-design.md#功能回归)。 [跨模式往返](../tests/test_wow64_cross_mode.py) [线程接入](../tests/test_wow64_thread_start.py) [NT 线程控制](../tests/test_wow64_thread_control.py) [TEB 环境](../tests/test_wow64_teb_state.py) [原生故障](../tests/test_wow64_native_fault.py) [x86 APC](../tests/test_wow64_apc.py) [NT 调用](../tests/test_wow64_nt_observation.py) [NT 内存](../tests/test_wow64_nt_memory.py)
 
 从仓库根目录运行，沿用上文已安装当前项目对应位数绑定的 Windows Python。Windows 使用[部署目录](#部署文件与-windows-启动)中的两个宿主。
 

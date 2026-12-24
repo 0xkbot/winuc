@@ -6,6 +6,7 @@
 #include <wchar.h>
 #include <limits.h>
 #include <setupapi.h>
+#include <initguid.h>
 #include <devpkey.h>
 
 static BOOL setup_output(hardware_value_t *value, PDWORD type, PBYTE output, DWORD length, PDWORD returned)

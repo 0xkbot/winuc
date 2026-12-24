@@ -6,7 +6,7 @@ memory 统一定义真实分配和 reservation 归属、NX 与影子执行权限
 
 ## 用途
 
-本模块位于执行主线中仿真访存与内存 API 的交接位置：样本指令的取指、读、写与原子访问在此按真实地址模型消费 Windows 页面语义和 region 影子 X；脚本经 UC 内存接口及样本经承载 ABI 受监控内存 API 取得的分配、映射与改权，在此登记归属并发布执行范围；WoW64 的 AMD64 API 沿原生流程执行，不经 handler 发布这些范围。Windows 持有页面提交、读写保护、guard 及文件/section 内容；实际 Windows API 的同原型干预归 [内存 handler](../handler/memory_hook.md)，现场安装和辅助指令归 [context](../context.md)。
+样本指令的取指、读、写及原子访问使用 Windows 的实际页面语义和 region 的样本执行权限。UC 内存入口及受监控内存 API 在实际分配、映射与改权完成后登记范围。WoW64 的 AMD64 内存 handler 调用本位数原生 NT 入口，随后按实际范围交付 region 和缓存更新。Windows 持有页面提交、读写保护、guard 及文件映射内容。 [内存 handler](../handler/memory_hook.md) [同位数交接](../context.md)
 
 | 目标实现 | 本模块内的职责 |
 |---|---|
@@ -33,10 +33,6 @@ memory 统一定义真实分配和 reservation 归属、NX 与影子执行权限
 ### 真实内存公共声明
 
 ```c
-/* memory.h；本线程、无后端锁、非 VEH。系统查询与撤 X 在锁外完成，
- * 实际失败沿原有致命边界处理；不转移资源所有权。 */
-bool memory_track_code(gaddr_t p, uint64_t n);
-
 typedef struct memory_mapping memory_mapping_t;
 /* 本线程、无项目锁、非 VEH；系统查询/撤 X 实际失败沿 common 致命边界。 */
 memory_mapping_t * memory_mapping_prepare(gaddr_t base, uint64_t size);
@@ -138,7 +134,7 @@ flowchart TD
     LIVE -->|样本 MEM_DECOMMIT| KEEP["保留 reservation 归属和 region<br/>完成点发布范围失效"]
 ```
 
-分配结果是后续访问和解除映射的地址来源，loader 的 raw 文件 IO 失败同样由 `memory_script_close` 清理。`uc_mem_map` 的指定地址契约见[接管内存接口](uc_memory.md#接管内存接口)。释放实际失败沿后端内部失败边界处理。系统依据：[VirtualAlloc](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc)、[VirtualFree](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualfree)。
+分配结果是后续访问和解除映射的地址来源，loader 的 raw 文件 IO 失败同样由 `memory_script_close` 清理。PE32 的 AMD64 `NtFreeVirtualMemory` 实际释放成功后，经固定原型将系统返回的完整区间交给原 PE32 `memory_release`。该调用一次完成脚本归属摘除、region 移除及缓存失效。释放实际失败沿后端内部失败边界处理。 [接管内存接口](uc_memory.md#接管内存接口) [VirtualAlloc](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc) [VirtualFree](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualfree)
 
 ### 映像构造准备
 
@@ -159,7 +155,7 @@ flowchart LR
 
 | 实际变更 | 完成点 | 发布范围 |
 |---|---|---|
-| Protect / 脚本 `uc_mem_protect` | `memory_commit_protection`（含 `memory_track_code` 的缺口登记） | 系统实际完成范围 |
+| Protect / 脚本 `uc_mem_protect` | `memory_commit_protection` | 系统实际完成范围 |
 | 分配 / 提交、映射 / 脚本 map | 分配与映射 HOOK 完成点（`region_allocate`、`memory_add_mapped` 之后）与 `runtime_mem_map` | 系统实际完成范围 |
 | release / 解除映射 / 脚本 unmap | `memory_release`、解除映射 HOOK 完成点与 `runtime_mem_unmap` | 系统实际完成范围 |
 | decommit | 释放 HOOK 完成点与 `runtime_mem_unmap` | 系统实际完成范围；Win32 零长度请求成功后查询并发布完整分配范围，见[释放范围](../handler/memory_hook.md#释放)；不改变 region 表 |

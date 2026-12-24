@@ -1,6 +1,6 @@
 #include "../runtime.h"
 #if !defined(_WIN64)
-#include "../wow64/wow64.h"
+#include "backend/runtime/wow64/runtime.h"
 #endif
 
 static PVOID veh_handle = NULL;
@@ -38,7 +38,7 @@ static LONG CALLBACK context_veh(EXCEPTION_POINTERS * info)
     runtime_cpu_state_t * cpu = context_wow64_cpu(env);
     if (cpu) {
         context_read_wow64_x86(cpu, source, source->ContextFlags, xstate);
-        source->Eip = (DWORD)(uintptr_t)wow64_context_landing_x86;
+        source->Eip = (DWORD)(uintptr_t)context_landing;
         source->EFlags &= ~(0x100u | 0x400u);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
@@ -49,7 +49,7 @@ static LONG CALLBACK context_veh(EXCEPTION_POINTERS * info)
 #else
     source->Eip = (DWORD)(uintptr_t)context_landing;
 #endif
-    source->EFlags &= ~0x100u;
+    source->EFlags &= ~(0x100u | 0x400u);
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 

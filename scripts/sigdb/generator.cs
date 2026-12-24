@@ -115,7 +115,7 @@ public static class SigdbGenerator
     static bool Wide(CXType t)
     {
         CXType cur = t;
-        for (;;) {
+        while (true) {
             if (cur.kind == T_TYPEDEF) {
                 if (Str(clang_getTypedefName(cur)) == "wchar_t")
                     return true;
@@ -134,7 +134,7 @@ public static class SigdbGenerator
     static int Classify(CXType t)
     {
         CXType cur = t;
-        for (;;) {
+        while (true) {
             if (cur.kind == T_TYPEDEF) {
                 string name = Str(clang_getTypedefName(cur));
                 if (name == "NTSTATUS" || name == "HRESULT")

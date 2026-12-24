@@ -7,42 +7,33 @@
 #include "api/api.h"
 #include "memory/memory.h"
 #include <string.h>
+#if !defined(_WIN64)
+#include "backend/runtime/wow64/runtime.h"
+#endif
 
-/* runtime.h；配对建立时发布，解除配对时摘链；Uc 关闭不删除记录。
+/* runtime.h；内嵌于后端静态 TLS，配对建立时发布，解除配对时摘链。
  * 身份叶锁保护链和 Uc 槽；缓存字段按 cache 模块的叶锁契约访问。
- * 本线程经 TLS 块 record 指针取得，不保存第二份 Uc，也不为系统 TLS 更新保存地址。
+ * teb 借用配对线程承载 ABI 的真实 TEB，发布后由 context 在配对期间读取。
  * Suspend/Resume 在身份锁外访问目标 context 唯一现场；样本负责调用及目标生命周期的同步，
  * 身份锁不保护样本操作顺序，不跨原 Windows 调用或现场安装持有。 */
 typedef struct runtime_thread_record {
     uint64_t identity_handle;    /* 配对取得的真实当前线程句柄；解除配对摘链后锁外关闭。 */
+    BYTE * teb;
     uc_engine * runtime_thread_uc;   /* 唯一 Uc 权威槽；Uc 建立写入，关闭或线程回收清除；执行开始/停止/返回不改写。 */
     struct runtime_thread_record * next; /* 身份链指针，身份叶锁内维护；仅借用各线程记录。 */
     runtime_cache_registration_t cache;      /* 缓存登记节点；cache 叶锁保护，见 [cache](memory/cache.md#缓存事件与登记内部声明)。 */
 } runtime_thread_record_t;
-/* runtime.h；唯一实例在 runtime_host_tls_t 内，仅本线程访问，无新增锁。 */
-typedef struct runtime_tls_view {
-    /* common 私有堆取得的固定样本数组，线程 detach 释放。
-     * 长度为样本实际索引 n + 1，表项按 PE32 的 4 字节或 PE64 的 8 字节排列。
-     * 槽 0 和槽 n 只借用同一个 Windows 样本数据块；其余项清零，不表示其他模块。 */
-    void * allocation;
-    /* 仿真 TEB 可见根，默认指向 allocation；guest 可显式改写，包括写入 0。
-     * 自定义地址只借用，不转移所有权。 */
-    gaddr_t root;
-    /* 区分尚未建立默认视图与 guest 已显式写入根值，后续 prepare 不覆盖。 */
-    bool root_written;
-} runtime_tls_view_t;
-/* prepare 建立 allocation 和默认 root，仿真 TEB 写入更新 root 并置 root_written。
- * 跨停止、继续及 Uc 关闭保留，线程 detach 仅释放 allocation。
- * 不以 root 的数值推断是否显式写入，也不释放 root 指向的 guest 自有对象。 */
 /* runtime.h；HOST 承载版本在 runtime/thread.c 唯一定义变量 runtime_host_tls_block。
  * thread_log_file 为首字段，trace 经 common_thread_tls 按 uint64_t 读取块首句柄；其余字段归各模块所有。 */
 typedef struct runtime_host_tls {
     uint64_t thread_log_file;                        /* thread 登记取得、detach 关闭；trace 借用写入，停止与返回保留。 */
-    runtime_thread_record_t * record;        /* 本线程全局线程记录指针；配对建立时写 */
-    runtime_tls_view_t runtime_tls_view;             /* thread：静态 TLS 寻址视图 */
+    runtime_thread_record_t record;                  /* 本线程唯一记录，配对期间登记到全局身份链。 */
     gaddr_t runtime_thread_host_stack_allocation;    /* thread：线程自有 HOST 栈分配基址 */
     context_thread_env_t context;                    /* context：两端线程环境保存值、续行槽与 NX 输入，类型见 context 的线程环境保存值声明 */
     call_state_t call;                               /* call：普通调用与 syscall 共用，仅 HOST 读写 */
+#if !defined(_WIN64)
+    wow64_nx_storage_t wow64_nx;
+#endif
 } runtime_host_tls_t;
 
 /* runtime/thread.c 的 HOST 承载版本唯一定义；与上述完整布局使用同源头。 */
@@ -160,15 +151,18 @@ void runtime_reg_read(uc_engine * uc, int id, void * out);
 void runtime_exception_init(void);
 bool runtime_exception_convert(uc_engine * uc, const runtime_exception_facts_t * fault,
     EXCEPTION_RECORD64 * exception);
-__declspec(noreturn) void runtime_exception_raise(EXCEPTION_RECORD * record, CONTEXT * fault, BOOLEAN first);
+/* 当前 HOST 借用本次仿真故障现场，投递后沿原 HOST 续行交回。无项目锁、非 VEH。 */
+void runtime_exception_deliver(runtime_cpu_state_t *cpu, const EXCEPTION_RECORD64 *fault, bool first);
+/* HOST 已导入交回现场，借用系统未处理记录，同步输出本线程通知日志。 */
+void runtime_exception_log_unhandled(const EXCEPTION_RECORD64 * record);
 /* HOST 普通帧只读查询当前 GUEST 模式。CPU 初始化前按创建模式判断，不触发初始化。 */
-bool uc_win_x86_is_amd64(uc_engine * uc);
-void uc_win_x86_cpuid(uc_engine * uc, unsigned leaf, unsigned sub, unsigned * regs);
+bool uc_win_guest_is_amd64(uc_engine * uc);
+void uc_win_cpuid(uc_engine * uc, unsigned leaf, unsigned sub, unsigned * regs);
 
-/* runtime.h 定义内层退出输入；生产者写入后请求退出，runtime_execute 完全退出内层后消费并把 kind 置 NONE。
+/* 内层退出和系统未处理回调在对应的 HOST 续行消费本次事件，随后把 kind 置 NONE。
  * NONE 表示无退出输入：原 UC 的停止、完成及重入原因由原 UC 返回码表达，不在此结构。
- * SYSCALL 只记 gate；下一条指令与 SP 取自 Uc CPU 与 context。
- * 非受管取指不写 win_exit，原生续行目标端按 SP 所属栈决定（见 [context](../L2-runtime/context/context.md#切换完成边界)）。 */
+ * SYSCALL 交付指令种类和原指令续行，SP 取自 Uc CPU。
+ * 非受管取指不写 win_exit，原生续行目标端按 SP 所属栈决定。 */
 typedef enum runtime_exit_kind {
     RUNTIME_EXIT_NONE,
     RUNTIME_EXIT_SYSCALL,
