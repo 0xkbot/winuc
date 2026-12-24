@@ -241,7 +241,6 @@ bash scripts/build-wine.sh src/third_party/wine build/wine-context
 
 | 补丁 | 当前固定源码中的职责 |
 |---|---|
-| `wine-wow64-context.patch` | [现场安装与异常桥](modules/L2-runtime/exception.md#wine-现场安装与异常桥)中的 FP/XSTATE 和异常交接 |
 | `wine-registry-output.patch` | [注册表失败输出](modules/L2-runtime/handler/registry.md#输出与编码) |
 | `wine-peb-affinity.patch` | [Wine 亲和性兼容](modules/L2-runtime/handler/process.md#wine-亲和性兼容) |
 

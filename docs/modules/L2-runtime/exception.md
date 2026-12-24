@@ -153,7 +153,7 @@ sequenceDiagram
     E->>U: 保存本次 NX 输入；landing 直接恢复 HOST，由原循环导入有效组并继续
 ```
 
-内部 `EXCEPTION_RECORD64` 和原始 fault CONTEXT 在系统调用边界转换为实际 ABI 布局。GUEST 薄入口的安装输入与原始 fault CONTEXT 分开，不能回写 Uc；薄入口只使用实际 ABI 所需帧，不建立局部 CONTEXT 或额外异常栈。Windows 交付后，由系统分派帧持有处理器消费的副本，处理器修改由系统恢复。安装窗口见 [context](context.md#现场安装与续行原语)，系统交付见[首次机会](../../windows/exception.md#首次机会如何交付用户态)，Wine 浮点输入见[异常桥](#wine-现场安装与异常桥)。
+内部 `EXCEPTION_RECORD64` 和原始 fault CONTEXT 在系统调用边界转换为实际 ABI 布局。GUEST 薄入口的安装输入与原始 fault CONTEXT 分开，不能回写 Uc；薄入口只使用实际 ABI 所需帧，不建立局部 CONTEXT 或额外异常栈。Windows 交付后，由系统分派帧持有处理器消费的副本，处理器修改由系统恢复。安装窗口见 [context](context.md#现场安装与续行原语)，系统交付见[首次机会](../../windows/exception.md#首次机会如何交付用户态)。
 
 真实原生异常的信息直接来自 Windows 在原生异常栈上交付的 `EXCEPTION_POINTERS`：`ExceptionRecord` 提供异常事实，`ContextRecord` 提供故障现场。NX 和未处理回调在系统借用期内保存其实际消费者需要的内容，再沿已有上下文切换交回 HOST；不以落点重新捕获的寄存器替代原故障现场。仿真故障尚无系统异常帧，仍按 Unicorn 的生产事实构造系统投递输入；不通过初始化断点探测、专用栈或持久 PC 偏移改写这些输入。
 
@@ -345,10 +345,6 @@ WoW64 x86 承载宿主不以 NX 兼容方式启动。`scripts/make-x86-host.ps1`
 转移入口在安装 CONTEXT 前，使目标域的实际栈视图覆盖目标 SP；栈增长仍交 Windows。目标现场是否被接受由系统决定，安装调用实际返回时沿 common 的致命边界处理，不为不同系统结果建立额外恢复协议。系统现场恢复边界见 [恢复执行](../../windows/unwind.md#恢复执行的实际边界)。
 
 HOST 捕获范围与 NT 安装窗口见 [context](context.md#现场安装与续行原语)；系统未处理回调和普通 callback 入口保留 Windows 要求的 x86 SEH 链与 x64 unwind 信息。
-
-### Wine 现场安装与异常桥
-
-项目固定 Wine 12.0-rc2 使用修补版 `patches/wine-wow64-context.patch`（部署见 [Wine 构建与运行](../../guide.md#wine-构建与运行)）：补丁使 `NtContinue` 与 `NtRaiseException` 按请求的浮点 / XSTATE 有效组同步并安装实际上下文，保留原 CONTEXT 进入用户分派，并在 WoW64 异常桥中按原始 AMD64 `ContextFlags` 转换有效组；同时请求时 x87 取 FLOAT、SSE 取 EXTENDED，未请求组件保持原值。后端继续使用系统 CONTEXT、`NtContinue` 与 `NtRaiseException`，不增加浮点现场副本或替代分派；Wine 侧系统路径见 [Windows 参考资料](../../windows/wow64.md#wow64-异常的跨架构往返)。
 
 ### Wine AMD64 展开失败边界
 
