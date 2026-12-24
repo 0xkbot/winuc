@@ -220,16 +220,27 @@ PE32 的 `runtime_execute` 选择原生 GUEST 目标后，以目标 CS 的实际
 
 x86 切出前，同一 HOST 调用链的实际 AMD64 保存点提供 SDK 底本。固定 ABI 入口在调用 AMD64 C 代码前保存 WoW64 工作帧所需的 `R13`、`R14`、`R15`。AMD64 切出前的 x86 帧保存原返回位置和实际 ABI 保留值。两种方向都在 VEH 返回后构造临时目标，先按实际 NX 来源位数安装 HOST，再沿所属 HOST 调用帧继续。有效 CPU 组、栈及原续行位置通过对应的 SDK 布局解释。见 [原生工作帧](../../windows/wow64.md#一次-x86-系统服务的完整往返)。
 
+#### 跨位数 CONTEXT 转换
+
 ```c
+/* wow64/context/context.c，AMD64。两份来源现场和目标存储均由本次交回借用。 */
+static void wow64_native_context_x86_to_amd64(const WOW64_CONTEXT *source32,
+    const CONTEXT *saved64, gaddr_t landing, CONTEXT *target64);
 /* wow64/runtime.h，PE32。交回时交换 TEB64 环境保存值，结束本次原生交接的借用。
  * 返回 frame32 或本次填充的 target32，供紧接着的 x86 NtContinue 使用。 */
 const CONTEXT *wow64_context_prepare_x86_resume(gaddr_t environment,
     const CONTEXT *frame32, CONTEXT *target32);
+/* wow64/context/context.c，AMD64。按 AMD64 SDK 中的 WOW64_CONTEXT 布局消费 x86 帧。 */
+const WOW64_CONTEXT *wow64_native_context_prepare_x86_resume(gaddr_t environment,
+    const WOW64_CONTEXT *frame32, WOW64_CONTEXT *target32);
 ```
 
-AMD64 NX 交回直接调用 `wow64_native_context_x86_to_amd64` 构造临时现场，恢复 HOST 后由落点沿固定 ABI 返回原 x86 帧。x86 交回在一次 AMD64 调用中准备原或等效的 x86 续行，保存适用的 GUEST TEB64 字段，恢复 HOST 错误值并结束本次借用。同一 `context_switch(thread, NULL)` 中，承载单元保存并安装 TEB32 环境，由 x86 `NtContinue` 安装所选现场。当前原生执行和故障投递的固定 ABI 返回 `void`。见 [两个转换的输入与结果](../../wow64-design.md#跨位数-context-转换函数)。
+| NX 来源 | 等效 HOST 现场的输入与写入 |
+|---|---|
+| AMD64，原续行为 x86 | `target64` 以 `saved64` 为底本，沿用实际段值及 `R13`、`R14`、`R15`。`Rip` 取 `wow64_host_landing_x86`，`Rsp` 和 `Rcx` 取原 `Esp`，`Rdx` 取原 `Eip`。`Rax`、`Rbx`、`Rbp`、`Rsi`、`Rdi` 和 `EFlags` 取原 x86 对应值。有效浮点组按 x86 扩展区覆盖相应的 FXSAVE 内容和 MXCSR。恢复到 AMD64 HOST 落点后沿原 x86 帧继续。 |
+| x86，原续行为 AMD64 | `target32` 以仍存活的固定入站帧 `frame32` 为底本，该帧提供原 x86 续行的 `Eip`、`Esp` 和保存值。实际浮点组有效时，保留 x86 MXCSR 的低六位状态，以 AMD64 HOST 现场补入控制位。 |
 
-AMD64 GUEST 通过固定 ABI 调用 PE32 资源所有者时，该调用帧保存 AMD64 调用者的寄存器，借用同一次原生往返保存的实际 WoW64 工作值进入 PE32。PE32 编译代码可使用 x87 实现整数操作，实际 ABI 帧以 `FXSAVE64` 保存调用者浮点现场，以 `FNINIT` 建立调用使用的空 x87 栈，正常返回以 `FXRSTOR64` 恢复。PE32 调用及其系统转换沿本次 GUEST 帧执行。
+临时缓冲由本次交回帧按目标 SDK 的容量和对齐取得，有效组和 XSTATE 沿[系统布局与复制](#系统布局与复制)处理。x86 落点经固定 AMD64 调用取得原或等效现场，同次调用保存适用的 GUEST TEB64 字段、恢复 HOST 错误值并结束借用。承载单元在同一个 `context_switch(thread, NULL)` 保存并安装 TEB32 环境，再用 x86 `NtContinue` 安装返回的现场。原生执行和故障投递的固定 ABI 返回 `void`。
 
 ```mermaid
 flowchart LR
@@ -243,9 +254,22 @@ flowchart LR
     H2 --> U
 ```
 
+#### WoW64 线程环境
+
 x86 目标沿 WoW64 的真实系统工作栈继续。在 x86 交接时，TEB64 保留该系统工作栈的边界，交换已隔离的错误值。在 AMD64 交接时，保存来源 TEB32、TEB64 的实际环境字段并安装目标端保存值。TEB32 的 x86 SEH 链随所属端恢复。原生栈边界随系统实际变化保存。
 
 PE32 仿真访问落在 TEB64 的已隔离字段时，经 AMD64 context 读写同一份 GUEST 环境。首次需要该环境时从实际 TEB64 取得栈字段初值，两端错误值按所属端建立。新建或更换 PE32 GUEST 栈只初始化 TEB32。仿真中修改的已隔离 TEB64 字段在后续 AMD64 切换时直接安装。仿真改道按访问的实际 TEB 和字段宽度选择，见[真实地址访存模型](memory/uc_memory.md#真实地址访存模型)。
+
+```c
+/* wow64/runtime.h。PE32 仿真访问 TEB64 已隔离字段。offset 是字段字节偏移，
+ * size 是访问字节数，最大为 8。views 和 environment 借用至返回。 */
+uint64_t wow64_context_teb_read(context_teb_views_t *views,
+    gaddr_t *environment, unsigned offset, unsigned size);
+void wow64_context_teb_write(context_teb_views_t *views,
+    gaddr_t *environment, unsigned offset, unsigned size, uint64_t value);
+/* 解除配对时释放 AMD64 原分配基址。 */
+void wow64_context_close(gaddr_t environment);
+```
 
 ### AMD64 仿真故障的原生投递
 
@@ -257,13 +281,34 @@ PE32 `execute` 从内层退出取得故障记录和同一 Uc 的 AMD64 数值现
 
 | 边界 | 处理内容 |
 |---|---|
-| HOST 内部与系统调用 | 同位数函数直接调用，跨位数函数使用[固定的双向 ABI 入口](../../wow64-design.md#双向-abi-交接代码)。WoW64 系统转换由 Windows/Wine 完成 |
+| HOST 内部与系统调用 | 同位数函数直接调用，跨位数函数使用[固定的双向 ABI 入口](#双向-abi-交接代码)。WoW64 系统转换由 Windows/Wine 完成 |
 | GUEST API / handler | 按实际目标地址关联同 ABI handler 和签名，直接使用该版本的真实原型 |
 | Windows、CRT、COM 参数 | 按真实外部布局转换字段；原 x86 导入地址不能作为 x64 入口执行 |
 | HOST/GUEST 交接 | 在 context_switch 内保存来源并恢复目标的实际模式、独立栈与环境 |
 | 系统 CONTEXT / TEB | 按所属端实际布局处理必要字段，不把两种系统布局扩散为两套内部对象或独立 ABI 转换协议 |
 
 普通内部指针与 SDK 原型按各自实际 ABI 声明。GUEST 地址数值不先转为承载指针再扩展；只有实际消费地址的代码才构造所需原生指针，不增加来源标记、窄化预检或指针副本。
+
+#### 双向 ABI 交接代码
+
+x86 与 AMD64 的普通函数调用在当前 HOST 或 GUEST 内沿同一个真实栈交接。两套汇编宏按目标原型排布实参并返回原调用者。需要另一位数可寻址的对象、系统现场或专属资源时，调用相应固定入口。通过 `gaddr_t` 传递完整地址，指针、句柄和整数结果按照各原型解释。PE32 链接时使用[承载对象与展开表](../../guide.md#amd64-对象承载)。[Microsoft x64 调用约定](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention) · [Microsoft x86 参数及调用约定](https://learn.microsoft.com/en-us/cpp/cpp/argument-passing-and-naming-conventions)
+
+| 方向 | 实参、调用帧与返回 |
+|---|---|
+| x86 发起 AMD64 调用 | `x86_to_amd64` 用 ECX 交付原 ESP，经远返回进入 `amd64_landing`。该落点用 R10 定位 x86 参数区，按原型从单个 4 字节槽或相邻两个槽取值。前四个 AMD64 参数进入 RCX、RDX、R8、R9。调用前 RSP 按 16 字节对齐并保留 32 字节 shadow space，第五参数位于调用前的 `RSP+0x20`。需要 WoW64 工作值的原生入口先在实际帧中保存 `R13`、`R14`、`R15`。正常返回经 `wow64_return_x86` 或专用落点继续原帧，窄结果交 EAX，64 位整数交 EDX:EAX。 |
+| AMD64 发起 x86 调用 | `amd64_to_x86` 在原 x86 可寻址的栈上按各形参宽度写入 `__cdecl` 参数。x86 落点用普通 CALL 调用 PE32 目标，再经 `wow64_return_<name>` 恢复 AMD64 调用帧并清理参数。当 PE32 目标需要实际 WoW64 工作值时，汇编从本次原生往返或首次接入输入中取得 `R13`、`R14`、`R15`。调用帧用 `FXSAVE64` 保存 AMD64 浮点现场，`FNINIT` 建立供 PE32 代码使用的空 x87 栈，正常返回用 `FXRSTOR64` 恢复。实际窄整数或指针结果按入口契约从 EAX 零扩展。 |
+
+高地址查询的参数是完整地址和 PE32 输出指针。反向分配的参数是完整长度，返回 PE32 指针。以下是两种调用在对应汇编文件中的实际宏实例。AMD64 入口用 `PROC FRAME` 描述真实帧和展开动作。[x86 汇编](../../../src/backend/runtime/wow64/context/context_x86.asm) · [AMD64 汇编](../../../src/backend/runtime/wow64/context/context_x64.asm) · [Microsoft PROC FRAME](https://learn.microsoft.com/en-us/cpp/assembler/masm/proc)
+
+```masm
+; context_x86.asm
+x86_to_amd64 query_memory
+x86_landing alloc, common_alloc
+
+; context_x64.asm
+amd64_landing query_memory, 8, 4
+amd64_to_x86 alloc, 8, , , , 4
+```
 
 ### 切换完成边界
 
@@ -531,6 +576,24 @@ typedef struct runtime_platform {
 /* 完整填写out初态，无分配/项目锁。
  * 不执行 guest、不建立等待协议；普通系统访问异常沿当前 Windows 调用帧处理。 */
 void runtime_platform(runtime_platform_t * out);
+```
+
+#### AMD64 SDK 现场入口
+
+PE32 的 AMD64 context、异常投递和线程控制在各自的原生调用帧使用本机 SDK 对象。调用方持有按所需组取得的缓冲，系统布局和 XSTATE 由 AMD64 入口解释。PE32 侧的 CPU 数值和地址按原固定原型交付。当前线程交接使用相应 ntdll 的 `NtContinue(target, FALSE)`，暂停目标继续由相应 ABI 的 Get/Set 操作交付实际状态和调试组。 [现场安装与续行原语](#现场安装与续行原语) · [暂停目标的现场交接接口](#暂停目标的现场交接接口)
+
+```c
+/* wow64/native.h，AMD64。进程初始化时接收 PE32 模块 TLS 字段偏移和 XSTATE 掩码，
+ * amd64_code 仅借用至返回。 */
+void wow64_native_context_initialize(uint32_t context_offset, uint32_t nx_cpu_offset,
+    uint32_t nx_flags_offset, uint64_t xstate, runtime_cpu_segment_t *amd64_code);
+/* 容量以字节计，覆盖 AMD64 本构建请求的最大现场。storage 由调用方持有。 */
+ULONG wow64_context_length(void);
+DWORD wow64_context_flags(void);
+CONTEXT *wow64_context_initialize_storage(void *storage, DWORD flags);
+/* SDK 对象和数值现场均只在当前调用内借用。 */
+void wow64_context_guest_export(const runtime_cpu_state_t *cpu, CONTEXT *target);
+void wow64_context_cpu_read(runtime_cpu_state_t *cpu, const CONTEXT *source);
 ```
 
 #### 平台初态采集

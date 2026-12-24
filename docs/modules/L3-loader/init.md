@@ -124,7 +124,18 @@ flowchart TD
 
 context 建立承载 ABI 的现场布局、配对及 NX 入口。exception 按承载 ABI 登记标准未处理回调。API 静态 handler 和签名按名称登记，运行期 ntdll 登记建立承载 ABI 的服务号索引，WMI 和 DXGI 方法由 api 主动获取。
 
-PE32 的 x86 阶段完成后，context 从本线程 TEB32 的系统 TLS 原表取得后端模块块基址，计算 `context.wow64`、`context.context_nx_cpu` 和 `context.context_nx_flags` 的模块内字节偏移。x86 HOST 将偏移、XSTATE 掩码和接收实际 AMD64 代码段描述的地址交给固定原型 `wow64_init`。AMD64 HOST 在同一次调用内绑定本进程的 x64 ntdll，登记承载映像的展开表，初始化高地址 region 表、AMD64 SDK 现场及异常投递，登记 AMD64 VEH，再构建 AMD64 普通 NT 地址索引及服务号索引，关联各入口的 handler 和签名。调用沿原 x86 帧返回，context 按值持有结果，供 PE32 的 Uc 构造默认 GDT。InitOnce 完成后才取得 Uc 实例资源。 [WoW64 进程初始化](../../wow64-design.md#12-初始化与模块协作)
+PE32 的 x86 阶段完成后，context 从本线程 TEB32 的系统 TLS 原表取得后端模块块基址，计算 `context.wow64`、`context.context_nx_cpu` 和 `context.context_nx_flags` 的模块内字节偏移。x86 HOST 将偏移、XSTATE 掩码和接收实际 AMD64 代码段描述的地址交给固定原型 `wow64_init`。AMD64 HOST 在同一次调用内绑定本进程的 x64 ntdll 并登记承载映像的展开表，随后建立高地址 region 表、绑定异常投递、初始化 AMD64 SDK 现场并登记 AMD64 VEH。内存 handler 的原生依赖和两套 NT 索引也在此帧内取得。调用沿原 x86 帧返回，context 按值持有结果，供 PE32 的 Uc 构造默认 GDT。InitOnce 完成后才取得 Uc 实例资源。 [AMD64 对象承载](../../guide.md#amd64-对象承载) · [NT 索引](../L2-runtime/api.md#pe32-的-amd64-nt-观察)
+
+```c
+/* wow64/runtime.h，PE32 HOST 固定入口。 */
+NTSTATUS wow64_init(uint32_t context_offset, uint32_t nx_cpu_offset, uint32_t nx_flags_offset,
+    uint64_t xstate, runtime_cpu_segment_t *amd64_code, uint64_t *failed_operation);
+/* wow64/native.h，AMD64 HOST。两个输出对象仅借用至返回。 */
+NTSTATUS wow64_native_init(uint32_t context_offset, uint32_t nx_cpu_offset, uint32_t nx_flags_offset,
+    uint64_t xstate, runtime_cpu_segment_t *amd64_code, uint64_t *failed_operation);
+```
+
+成功时 `amd64_code` 接收实际 CS 选择子和描述符。AMD64 原生诊断入口建立前，查找 x64 ntdll 或初始诊断入口的实际失败通过 NTSTATUS 和 `failed_operation` 交回，后者是承载映像内静态操作名的地址数值。原 x86 帧记录操作和状态后终止。AMD64 诊断入口可用后，后续失败由原生发现处记录并终止。 [诊断通道](../L1-common/trace.md#致命终止)
 
 初始化依赖由上述调用顺序和系统 InitOnce 的完成边界保证。进程期资源在进程结束时由 Windows 回收；实例和线程资源仍由原取得方按各自期限释放。初始化失败沿 diagnostic 的通道可用边界处理，SetProcessDEPPolicy 的返回值继续按既定契约不作判定。
 

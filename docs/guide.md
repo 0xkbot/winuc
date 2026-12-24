@@ -44,7 +44,7 @@ flowchart LR
 
 后端自有 C 源码按 GNU C11 编译，GNU 汇编片段使用 AT&T 语法。CMake 对线程 handler 另外启用 Clang 前端的异步异常语义，使外部 CONTEXT 的实际访存故障落入其局部 SEH；完整行为归 [线程异常边界](modules/L2-runtime/handler/thread.md#失败边界)。
 
-PE32 产品构建中的 `wow64_objects` 以 AMD64 ABI 编译内存、region、上下文、异常、NT 观察和干预及对应签名图，以两种目标分别汇编固定原型的调用点。承载脚本将 AMD64 COFF 的节、符号及重定位交给 PE32 链接器。x86 初始化完成后，loader 通过一次 AMD64 调用交付 PE32 TLS 中 NX 数值输入的字段偏移并完成本机初始化，在启用原生异常入口前注册最终映像中的 AMD64 展开表。 [承载脚本](../scripts/pack-wow64-object.py) [AMD64 对象承载](wow64-design.md#42-承载重定位和展开) [进程初始化](modules/L3-loader/init.md#初始化顺序)
+PE32 构建另行将 [AMD64 对象和展开数据](#amd64-对象承载)链接进同一个产品映像。
 
 以下 PowerShell 命令均从仓库根目录执行。将 `LLVMDir` 和 `VCVars` 的值替换为构建机上的实际安装路径。
 
@@ -74,6 +74,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 `
 build/x64/src/third_party/unicorn/unicorn.dll
 build/x86/src/third_party/unicorn/unicorn.dll
 ```
+
+#### AMD64 对象承载
+
+`wow64_objects` 为 PE32 产品按 AMD64 ABI 编译内存、region、上下文、异常、NT 观察与干预以及对应的 `wow64_sigdb` 签名图。固定 ABI 切入和返回点依各自目标汇编。MSVC 工具链使用 `ml.exe` 和 `ml64.exe`，LLVM MASM 使用对应目标模式。 [构建入口](../CMakeLists.txt) · [双向 ABI 交接代码](modules/L2-runtime/context.md#双向-abi-交接代码)
+
+| AMD64 COFF 输入 | PE32 承载节 |
+|---|---|
+| `.text`、MASM 的 `.text$mn` | `.w64text` |
+| `.pdata` | `.w64pd$M`，由 x86 单元的 `.w64pd$A` 和 `.w64pd$Z` 提供边界 |
+| `.xdata` | `.w64xd` |
+
+承载脚本按 PE32 链接器使用的格式转换节、符号、COFF 重定位和展开引用。指向 PE32 映像的 AMD64 静态指针由 PE32 装载器重定位低 32 位，生成时的高 32 位保持为零。x86 汇编单元交付后端 TLS 块的节相对偏移及 AMD64 函数表边界。`wow64_native_init` 使用承载映像基址和函数表边界调用 x64 `RtlAddFunctionTable`，随后启用的原生入口按该函数表展开。AMD64 系统入口从已加载的 x64 ntdll 绑定。 [承载脚本](../scripts/pack-wow64-object.py) · [进程初始化](modules/L3-loader/init.md#初始化顺序)
 
 #### 独立生成 AMD64 日志图
 
@@ -310,12 +322,6 @@ PE32 的高地址回归使用真实的 4 GiB 以上映射，覆盖显式读写�
 
 PE32 还在独立子进程内触发 AMD64 HOST 复制的真实访问违例，观察原 PE32 HOST 栈上的未处理异常是否沿系统流程终止该进程。见 [AMD64 HOST 地址访问](modules/L2-runtime/memory/uc_memory.md#amd64-host-地址访问)。
 
-PE32 的原生往返回归从同一 Uc 调用普通 AMD64 算术例程，沿真实返回帧在受管代码页触发 NX，并读取交回时的寄存器及栈位置。见 [AMD64 原生往返](modules/L2-runtime/context.md#已配对线程的-amd64-原生往返)。
-
-PE32 还分别运行跨模式原生往返、线程接入、TEB 保存值、故障投递、x86 APC 和 NT 调用场景。Windows WoW64 与固定 Wine 分别使用其原生分派和返回行为。各场景的预期结果见 [WoW64 功能回归](wow64-design.md#功能回归)。 [跨模式往返](../tests/test_wow64_cross_mode.py) [线程接入](../tests/test_wow64_thread_start.py) [NT 线程控制](../tests/test_wow64_thread_control.py) [TEB 环境](../tests/test_wow64_teb_state.py) [原生故障](../tests/test_wow64_native_fault.py) [x86 APC](../tests/test_wow64_apc.py) [NT 调用](../tests/test_wow64_nt_observation.py) [NT 内存](../tests/test_wow64_nt_memory.py)
-
-PE32 的 `test_wow64_cache` 使用两个真实线程及接管 Uc，观察暂停的 x86 Uc 恢复时取得新代码、活跃的 AMD64 Uc 保持其翻译缓存，以及真实 `FlushInstructionCache` 触发两个 Uc 同步。构建目标后从 `build/x86/src/third_party/unicorn` 运行 `test_wow64_cache.exe`。 [双 Uc 缓存用例](../tests/test_wow64_cache.c)
-
 从仓库根目录运行，沿用上文已安装当前项目对应位数绑定的 Windows Python。Windows 使用[部署目录](#部署文件与-windows-启动)中的两个宿主。
 
 ```powershell
@@ -329,6 +335,28 @@ Wine 沿用[启动 Windows Python](#启动-windows-python)中的环境变量和�
 "$wine_root/bin/wine" "$runtime_root/python-x86/python-host.exe" tests/test_uc_state.py
 "$wine_root/bin/wine" "$runtime_root/python-x64/python.exe" tests/test_uc_state.py
 ```
+
+### WoW64 功能回归
+
+Windows WoW64 与固定 Wine 分别运行以下 PE32 场景，预期结果沿用各平台实际的分派和返回契约。
+
+| 场景 | 预期外部结果 |
+|---|---|
+| x86 HOST 从同一 Uc 调用 AMD64 算术例程 | 真实返回帧在受管页触发 NX，往返均经 AMD64 HOST 落点，沿原 x86 HOST 帧继续。同一 Uc 获得交回的 AMD64 寄存器及栈位置。 [跨模式用例](../tests/test_wow64_cross_mode.py) |
+| GUEST 在原生执行中切换 x86/AMD64 后触发 NX | 交回进入与 NX 来源同位数的 HOST 落点，沿原 HOST 帧继续，同一 Uc 合入来源有效组。 [跨模式用例](../tests/test_wow64_cross_mode.py) |
+| 首次 AMD64 受管 NX | PE32 模块 TLS 已发布的线程从原 RIP 开始仿真。Uc 已关闭时复用线程配对，系统交付的有效 AVX 高半部可随 Uc 再次切出。 [线程接入用例](../tests/test_wow64_thread_start.py) |
+| TEB 字段保存与安装 | AMD64 GUEST 读写自身栈边界和错误值，交回后 HOST 恢复自己的栈边界和错误值。 [TEB 环境用例](../tests/test_wow64_teb_state.py) |
+| Suspend/Resume 暂停实际处于 AMD64 HOST 的目标 | Suspend 成功后系统保持挂起，目标使用已安装的 GUEST 现场。Resume 恢复被暂停的 HOST 指令及调试组，期间成功提交的 SetContext 修改仍由原 Uc 消费。 [线程控制用例](../tests/test_wow64_thread_control.py) |
+| AMD64 仿真故障和系统回调 | 系统沿真实异常及回调链执行，受管入口交回同一 Uc。 [原生故障用例](../tests/test_wow64_native_fault.py) |
+| PE32 x86 可警报等待收到 x86 APC | 系统沿原 x86 分派帧执行受管回调，由同一 Uc 仿真，等待结果由实际平台交付。 [APC 用例](../tests/test_wow64_apc.py) · [Windows 与固定 Wine 的 APC 恢复路径](windows/wow64.md#apc系统回调与嵌套执行) |
+| x64 ntdll 普通调用和直接 syscall | 各入口按自身 ABI 消费参数，未纳入监控的有效服务继续执行，数值相同的服务号按来源 ABI 解释。 [NT 调用用例](../tests/test_wow64_nt_observation.py) |
+| 撤 X 页上的 x86 直接系统调用无 handler | 从 x86 可执行入口使用原参数和调用帧。平台实际正常返回时沿原控制流继续，进入受管代码后由同一 Uc 仿真。 [原生入口与续行契约](modules/L2-runtime/api.md#撤-x-指令的原生入口) |
+| 撤 X 页上的 AMD64 `SYSCALL` 无 handler | Windows 及启用 syscall user dispatch 的固定 Wine 使用原服务号、寄存器和调用帧。正常回到 `next_pc` 时 RCX 为同一地址，栈及实际结果保留。进入受管代码后由同一 Uc 仿真。 [NT 调用用例](../tests/test_wow64_nt_observation.py) |
+| AMD64 NT 操作改写低地址 region 或跨受管范围查询 | 低表更新由 PE32 所有者发布，两种模式读取同一低表。普通及 syscall 查询均返回第一段可见保护连续的页范围。 [NT 内存用例](../tests/test_wow64_nt_memory.py) |
+| 一个 Uc 积压失效，另一个 Uc 持续同步 | 暂停的 x86 Uc 恢复时全清一次并读取新代码，活跃的 AMD64 Uc 继续消费区间失效。实际 `FlushInstructionCache` 触发两个 Uc 同步。 [双 Uc 缓存用例](../tests/test_wow64_cache.c) |
+| 高地址内存、双表及公开枚举 | 读写和改权使用完整实际地址，枚举范围随同一 Uc 的逻辑模式变化，交付的快照独立于后续更新。 [双表元数据接口](modules/L2-runtime/memory/region.md#双表元数据接口) |
+
+构建 PE32 的 `test_wow64_cache` 目标后，从 `build/x86/src/third_party/unicorn` 运行 `test_wow64_cache.exe`。
 
 完成 [Windows x64 构建配置](#windows-构建)后，在已载入 x64 MSVC 环境的 PowerShell 中从仓库根目录单独运行[双表元数据测试](modules/L2-runtime/memory/region.md#双表元数据接口)。`tests/test_wow64_region.c` 用数值地址验证跨 4 GiB 的登记与分段查询、两种枚举范围以及更新后旧快照的独立性。该目标使用 `EXCLUDE_FROM_ALL`，不进入默认构建或产品。
 

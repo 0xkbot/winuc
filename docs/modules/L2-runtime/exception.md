@@ -14,6 +14,8 @@ PE32 产品另登记 AMD64 VEH。处理器在实际 AMD64 系统异常帧内读�
 
 PE32 按故障发生时的 GUEST 逻辑模式选择 x86 或 AMD64 故障投递。PE32 的未处理异常通知使用原 x86 回调，已有 HOST 续行时经 x86 落点安装 x86 HOST 现场。PE32+ 使用本构建的 AMD64 现场与分派链。系统内部的 WoW64 异常转换由 Windows/Wine 完成。跨位数时按原 HOST 帧构造等效现场，见 [现场交接](context.md#已配对线程的-amd64-原生往返)。
 
+PE32 WoW64 的 x86 APC 沿系统的 x86 分派帧执行，受管回调经同位数交接继续仿真，等待结果由系统交付。本设计的 APC 覆盖范围为 x86 回调。 [APC、系统回调与嵌套执行](../../windows/wow64.md#apc系统回调与嵌套执行)
+
 本页样本异常的归属以发生时推进的 GUEST 逻辑或原生现场为准。HOST 在仿真 x64 样本时发生的后端内部错误，仍属于 HOST 执行；它不会因 Uc 的逻辑 CS 为 x64 就成为样本 x64 异常。GUEST 原生异常则消费系统当场捕获的真实现场，与 HOST 后端寄存器及 WoW64 转换临时寄存器分别处理，见[执行要素及其消费者](../../architecture.md#执行要素及其消费者)。
 
 32 位与 64 位样本按承载位数装载。PE32 样本在已配对线程中可按当前逻辑模式进入 AMD64 原生 GUEST。
@@ -76,6 +78,10 @@ void runtime_exception_init(void);
 bool runtime_exception_convert(uc_engine * uc,
     const runtime_exception_facts_t * fault,
     EXCEPTION_RECORD64 * exception);
+/* HOST 在 VEH 外借用本次仿真故障及其 CPU 现场，无项目锁。 */
+void runtime_exception_deliver(runtime_cpu_state_t *cpu, const EXCEPTION_RECORD64 *fault, bool first);
+/* wow64/exception.h，AMD64 进程初始化，绑定原生投递和状态入口。 */
+void wow64_exception_init(void);
 /* HOST 已导入交回现场，借用系统未处理记录，同步输出本线程通知日志。 */
 void runtime_exception_log_unhandled(const EXCEPTION_RECORD64 * record);
 ```

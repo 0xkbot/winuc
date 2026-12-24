@@ -163,11 +163,26 @@ PE32 的显式内存接口保留完整地址和长度。x86 HOST 直接处理可
 ```c
 /* memory.h，PE32。起址、长度或请求范围无法由 PE32 完整交付时返回 true。 */
 static inline bool memory_range_exceeds_pe32(gaddr_t address, uint64_t size);
+
+/* memory.h。公开 UC 复制的单段结果。 */
+typedef enum memory_copy_result {
+    MEMORY_COPY_UNAVAILABLE, /* 复制尚未开始。 */
+    MEMORY_COPY_COMPLETE,    /* 本段已复制。 */
+    MEMORY_COPY_FAULT,       /* 本段实际复制异常，由公开路径消费。 */
+} memory_copy_result_t;
+
+/* wow64/runtime.h。PE32 HOST 固定入口，按 AMD64 ABI 执行实际读写；
+ * bytes 为本次借用的 PE32 可寻址缓冲。地址和长度保留完整宽度。 */
+void wow64_memory_read(gaddr_t address, void *bytes, uint64_t size);
+void wow64_memory_write(gaddr_t address, const void *bytes, uint64_t size);
+/* 非零 temporary 由本次原生复制帧临时改权，恢复边界与实际复制共用。 */
+memory_copy_result_t wow64_memory_copy(gaddr_t address, void *bytes,
+    uint64_t size, bool write, DWORD temporary);
 ```
 
 取指、读写和对齐的直接 CAS 按本次实际地址和操作宽度选择 HOST 函数。高地址代码页用完整 GUEST 地址参与缓存，Unicorn 通过原访存 helper 取得字节。公开读写由原 HOST 路径选取 Windows 区间和权限，AMD64 调用点在原 PE32 HOST 栈上建立实际调用帧并执行复制。返回后原 UC 调用点消费结果，原缓存所有者发布并消费失效。
 
-AMD64 复制的硬件异常沿系统原生分派。系统执行局部处理器及其 `finally` 时，原 UC 调用点处理错误，临时保护沿该帧恢复。如果原 PE32 HOST 栈超出系统接受的 AMD64 展开范围且异常保持未处理，系统沿第二次机会和终止流程处理，UC 调用可能随进程终止。见 [Windows 用户态分派](../../../windows/exception.md#首次机会如何交付用户态)和[第二次机会](../../../windows/termination.md#第二次机会与系统错误处理通道)。需要真实 GUEST 环境的原生访问与异常归 [WoW64 原生交接](../../../wow64-design.md#10-原生现场异常与同一次上下文交接)。
+AMD64 复制的硬件异常沿系统原生分派。系统执行局部处理器及其 `finally` 时，原 UC 调用点处理错误，临时保护沿该帧恢复。如果原 PE32 HOST 栈超出系统接受的 AMD64 展开范围且异常保持未处理，系统沿第二次机会和终止流程处理，UC 调用可能随进程终止。见 [Windows 用户态分派](../../../windows/exception.md#首次机会如何交付用户态)和[第二次机会](../../../windows/termination.md#第二次机会与系统错误处理通道)。需要真实 GUEST 环境的原生访问与异常归 [WoW64 原生交接](../context.md#已配对线程的-amd64-原生往返)。
 
 接管实例没有引擎私有 RAM。Unicorn 的软件访存映射使用 guest 地址直接定位本进程真实页：页面的提交和读写权限取自 Windows 的基本页面查询结果，样本可见执行权限取自 region。HOST 的原 x86 页查询继续沿 WoW64 原系统路径使用。PE32 HOST 通过 AMD64 内存函数查询和访问高地址，PE32+ 直接用本 ABI 查询和访问。runtime_memory_query 交付连续范围，TLB 按页安装下表的直接访问、字段改道或实际访问路径；无直接权限的项不能命中对应快路径。
 
@@ -212,6 +227,24 @@ hook 明确要求继续时，重新读取可能被其修改的 CPU、地址和 T
 ### 虚拟内存适配入口
 
 本线程 HOST、无项目锁、非 VEH；TLB/redirect 使用本线程 GUEST 视图。普通内部读取使用本处原生指针和 memcpy，不调用跨端读写服务。脚本 mem_* 的 UC 输出及资源契约归[接管内存接口](#接管内存接口)。
+
+PE32 HOST 通过下列固定入口调用 AMD64 HOST。基址、长度和输出缓冲由当前帧持有，系统状态和实际完成范围沿同次调用交回。AMD64 执行单元绑定本进程 x64 ntdll 的对应入口，按真实 `PVOID` 和 `SIZE_T` 消费参数。 [初始化顺序](../../L3-loader/init.md#初始化顺序)
+
+```c
+/* wow64/runtime.h，PE32 固定入口。输出均仅借用至返回。 */
+NTSTATUS wow64_query_memory(gaddr_t address, MEMORY_BASIC_INFORMATION64 *information);
+NTSTATUS wow64_allocate_memory(gaddr_t *base, uint64_t *size, DWORD type, DWORD protection);
+NTSTATUS wow64_protect_memory(gaddr_t *base, uint64_t *size, DWORD protection, DWORD *old);
+NTSTATUS wow64_free_memory(gaddr_t *base, uint64_t *size, DWORD type);
+NTSTATUS wow64_flush_instruction_cache(gaddr_t address, uint64_t size);
+
+/* wow64/native.h，进程期借用已加载的原生 ntdll。 */
+extern NTSTATUS (NTAPI *wow64_nt_query_vm)(HANDLE, PVOID, ULONG, PVOID, SIZE_T, PSIZE_T);
+extern NTSTATUS (NTAPI *wow64_nt_allocate_vm)(HANDLE, PVOID *, ULONG_PTR, PSIZE_T, ULONG, ULONG);
+extern NTSTATUS (NTAPI *wow64_nt_protect_vm)(HANDLE, PVOID *, PSIZE_T, ULONG, PULONG);
+extern NTSTATUS (NTAPI *wow64_nt_free_vm)(HANDLE, PVOID *, PSIZE_T, ULONG);
+extern NTSTATUS (NTAPI *wow64_nt_flush_icache)(HANDLE, PVOID, SIZE_T);
+```
 
 ### 页面视图的私有声明
 

@@ -19,7 +19,7 @@ WinUc 在同一进程中衔接 Unicorn 仿真与真实 Windows 执行。每个�
 3. **当前实现按 32 位与 64 位分别构建和执行，平台范围与上下文归属分别定义。**
    Python、后端与样本的装载和原生入口使用配套位数。PE32 在同一 Uc 内按实际 CS 仿真 x86 和 AMD64 指令，并承载 AMD64 HOST 内存操作及高地址 region 表。PE32+ 使用本构建的 AMD64 路径。PE32 按实际目标 ABI 交接 AMD64 原生调用，NT 日志和干预消费 AMD64 调用帧，仿真故障使用实际 GUEST 模式投递，未处理通知沿 x86 回调。已发布 PE32 模块 TLS 的线程可从首次 AMD64 受管 NX 接入。32 位程序在 Windows/Wine 上仍使用系统 WoW64，普通 x86 API 的系统转换、工作栈及返回由系统维护。普通 HOST 续行按实际交接点的 ABI 保存，GUEST 现场由同一 Uc 持有，切换恢复目标端自己的栈、寄存器与环境。
 
-   以上描述当前实现范围，不将位数定义为线程上下文归属。WoW64 跨模式扩展按[已确认设计](docs/wow64-design.md)推进；已接入的 HOST 地址路径见[内存契约](docs/modules/L2-runtime/memory/uc_memory.md#amd64-host-地址访问)，已配对的 AMD64 原生往返见 [context 契约](docs/modules/L2-runtime/context.md#已配对线程的-amd64-原生往返)。
+   WoW64 的实际 CPU 模式、HOST/GUEST 归属及调用 ABI 分别由各自的执行点决定。模块与实现入口见 [WoW64 源码与资源入口](docs/modules/L2-runtime/runtime.md#wow64-源码与资源入口)，HOST 高地址访问见[内存契约](docs/modules/L2-runtime/memory/uc_memory.md#amd64-host-地址访问)，已配对的 AMD64 原生往返见 [context 契约](docs/modules/L2-runtime/context.md#已配对线程的-amd64-原生往返)。
 
 4. **普通函数按真实地址连接实际 ABI 调用链。**
    runtime 按实际调用 ABI 登记模块、目标地址、handler 与签名。PE32 的 x86 和 PE32+ 的 AMD64 路径保持本位数的完整监控。普通调用使用当前实际 ABI 对应的系统入口。PE32 的 AMD64 单元从本进程已加载的 x64 ntdll 绑定原生入口，并按实际地址观察普通 NT 调用、执行既定 NT 干预。函数参数、回调、调用帧和返回值遵循调用点的真实 ABI。

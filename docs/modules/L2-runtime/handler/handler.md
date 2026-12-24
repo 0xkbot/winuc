@@ -12,7 +12,7 @@ handler 是 runtime 内部的动态 API 处理整体：每个 handler 是按实�
 
 ## 主线角色
 
-handler 位于[架构执行主线](../../../architecture.md#执行主线)中 api 分发之后的 GUEST 调用帧。调用方经 [api 的调用准备与日志](../api.md#同原型-hook-完成一次调用)进入绑定入口，在原线程的 GUEST 栈上按实际系统 ABI 调用 Windows。受管 callback 经唯一 HOST/GUEST 切换使用当前线程的 Uc。WoW64 原生 AMD64 handler 在原 GUEST 调用链中按固定原型借用 PE32 所有者提供的低地址 region、缓存、线程身份或已确认的策略接口。实际地址按完整数值传递，PE32 对象由原所有者读写。[AMD64 NT handler 的 PE32 资源访问](../../../wow64-design.md#55-共享存储与原生系统资源)
+handler 位于[架构执行主线](../../../architecture.md#执行主线)中 api 分发之后的 GUEST 调用帧。调用方经 [api 的调用准备与日志](../api.md#同原型-hook-完成一次调用)进入绑定入口，在原线程的 GUEST 栈上按实际系统 ABI 调用 Windows。受管 callback 经唯一 HOST/GUEST 切换使用当前线程的 Uc。WoW64 原生 AMD64 handler 在原 GUEST 调用链中按固定原型借用 PE32 所有者提供的低地址 region、缓存、线程身份或已确认的策略接口。实际地址按完整数值传递，PE32 对象由原所有者读写。实际系统调用成功后的 region、缓存和结果改写归原完成点，跨进程写入归档沿原 handler 帧执行。 [双向 ABI 交接代码](../context.md#双向-abi-交接代码) · [WoW64 资源入口](../runtime.md#wow64-源码与资源入口) · [跨进程写入归档](memory_hook.md#跨进程写入归档)
 
 api_init 等 HOST 初始化代码会直接使用 Windows/COM 取得模块、方法与后端资源，这些原生调用仍属于 HOST。样本从 Unicorn 交接到 handler 的路径才安装 GUEST 环境；同名 API 被后端自身调用，不会仅因名称或存在 handler 就变成样本调用。handler 内对共享元数据的访问保持本次 GUEST 归属，Windows/CRT/COM 参数及调用帧按其真实外部 ABI 处理。
 

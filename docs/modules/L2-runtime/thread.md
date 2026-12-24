@@ -184,7 +184,7 @@ NX 输入仅含 Windows 来源有效组，缺席组按 [CONTEXT 转换规则](co
 
 `RtlCreateUserStack` 返回的 StackBase、StackLimit、StackAllocationBase 用于形成 HOST 初始环境，最后一项对应 DeallocationStack。后续栈增长及即时 StackLimit 交 Windows；资源释放使用实际 allocation base，环境保存值按 [context](context.md#线程环境字段)维护。
 
-PE32 首次 AMD64 接入使用同一真实 HOST 栈。AMD64 HOST 入口用实际 ABI 对齐栈并保留 shadow space；进入 PE32 `runtime_thread_entry` 时在同一栈上排列 x86 调用帧。新建线程先取得该栈，已有线程复用其 HOST 栈。栈分配和回收仍归 thread。见[首次原生接入](../../wow64-design.md#104-输入保存交回和结果消费)。
+PE32 首次 AMD64 接入使用同一真实 HOST 栈。AMD64 HOST 入口用实际 ABI 对齐栈并保留 shadow space；进入 PE32 `runtime_thread_entry` 时在同一栈上排列 x86 调用帧。新建线程先取得该栈，已有线程复用其 HOST 栈。栈分配和回收仍归 thread。见 [NX 落点](context.md#nx-落点)。
 
 目标 TEB 安装到系统完成 CPU/SP 安装之间，只执行现场恢复必需的 ABI 指令及系统 stub。安装实际返回时恢复来源环境，在发现处按 [common 致命终止](../L1-common/trace.md#致命终止)记录后端诊断并终止。
 
@@ -266,7 +266,7 @@ flowchart LR
 | 主 EXE 仿真自身静态 TLS | 样本表槽 0 和槽 n 均引用真实系统样本块，数组其余项清零，不表示其他模块 |
 | 共享 DLL 的普通原生执行 | 使用真实 TEB 系统原表，不经过样本表；扩容、索引分配及模块块生命周期交 Windows |
 | 独立 DLL/raw、无静态 TLS 样本 | 无主 EXE 别名；默认读取系统当前原表 |
-| PE32 | TEB32 +0x2c，4 字节表项。同一 Uc 的 AMD64 指令显式访问 TEB32 的该字段时使用同一张表。见 [WoW64 线程环境](../../wow64-design.md#33-teb-视图与环境消费) |
+| PE32 | TEB32 +0x2c，4 字节表项。同一 Uc 的 AMD64 指令显式访问 TEB32 的该字段时使用同一张表。见 [WoW64 线程环境](context.md#wow64-线程环境) |
 | PE64 | TEB64 +0x58，8 字节表项 |
 | 显式改写仿真 TLS 根 | 保留 guest 写入值，包括 0；不改真实 TEB，不接手自定义根的释放 |
 | 公开 mem_read / mem_write | 按真实 VA 访问，不经仿真 TEB 改道；不返回另一份系统表镜像 |

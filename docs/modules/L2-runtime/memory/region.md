@@ -257,6 +257,12 @@ AMD64 的 VEH 和内存 handler 在当前原生 GUEST 帧借用低表所有者�
 PE32 初始化先用 `region_init()` 建立低表，再在 AMD64 初始化调用内用 `wow64_native_region_init()` 建立高表。`wow64/memory/region.h` 声明实际 ABI 可用的入口，独立 AMD64 测试目标使用 `wow64_region_init()` 初始化其高表。进入写入接口时调用方不持有项目锁。高表版本由 `wow64/memory/region.c` 私有，条目使用 `region_info_t`，查询按值交付。
 
 ```c
+/* 进程初始化的 AMD64 HOST 入口。 */
+void wow64_native_region_init(void);
+/* wow64/native.h。只消费按 AMD64 布局持有的本机锁。 */
+extern void (NTAPI *wow64_rtl_acquire_lock)(SRWLOCK *);
+extern void (NTAPI *wow64_rtl_release_lock)(SRWLOCK *);
+
 void wow64_region_add(gaddr_t p, uint64_t n, region_execute_t x);
 void wow64_region_allocate(gaddr_t p, uint64_t n, DWORD type, region_execute_t x);
 void wow64_region_protect(gaddr_t p, uint64_t n, region_execute_t x);
@@ -324,4 +330,4 @@ flowchart LR
 
 两张表分别沿用[发布与回收流程](#region-状态与发布)。AMD64 读取低表时按 PE32 布局解释，计入低表读者。高表按值交付范围和权限，PE32 不持有高表内部指针。各表复制完即归还本表借用。模式改变时两表原地保留。
 
-低表版本归 PE32 所有者。跨 ABI 写入由 PE32 所有者使用本表叶锁发布版本并回收旧版本。高表版本归 AMD64 所有者，初始和后续版本都通过已绑定的 x64 ntdll `NtAllocateVirtualMemory` 取得，按原分配基址调用 `NtFreeVirtualMemory` 释放。跨 ABI 的公开枚举结果仍由 PE32 低表所有者分配，归调用方释放。 [跨 ABI 的资源访问](../../../wow64-design.md#55-共享存储与原生系统资源) [WoW64 进程初始化](../../../wow64-design.md#12-初始化与模块协作)
+低表版本归 PE32 所有者。跨 ABI 写入由 PE32 所有者使用本表叶锁发布版本并回收旧版本。高表版本归 AMD64 所有者，初始和后续版本都通过已绑定的 x64 ntdll `NtAllocateVirtualMemory` 取得，按原分配基址调用 `NtFreeVirtualMemory` 释放。跨 ABI 的公开枚举结果仍由 PE32 低表所有者分配，归调用方释放。 [WoW64 资源入口](../runtime.md#wow64-源码与资源入口) · [初始化顺序](../../L3-loader/init.md#初始化顺序)

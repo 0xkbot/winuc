@@ -14,6 +14,11 @@ typedef struct runtime_atomic_value {
 /* observed 正常返回时为真实旧值。 */
 void runtime_atomic_cmpxchg_direct(uint64_t address, unsigned size,
     const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value, runtime_atomic_value_t * observed);
+/* wow64/runtime.h。PE32 HOST 进入 AMD64 HOST 执行直接 CAS，size 为 1/2/4/8/16 字节。
+ * 操作数只借用至返回，observed 取得实际观察到的原值。 */
+void wow64_atomic_cmpxchg(gaddr_t address, unsigned size,
+    const runtime_atomic_value_t *compare, const runtime_atomic_value_t *value,
+    runtime_atomic_value_t *observed);
 /* 同承载线程进入GUEST执行一次真实CAS；正常返回交付observed，匹配由observed与compare判断；异常交系统。 */
 /* 本次 compare/value/observed 仅借用到实际往返结束；真实处理器决定提交与原生异常，不返回辅助故障对象。 */
 void runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,

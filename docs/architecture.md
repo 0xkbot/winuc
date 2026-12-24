@@ -1,6 +1,6 @@
 # 架构、执行主线与状态所有权
 
-本文面向维护者，说明 WinUc 的职责边界、整体执行主线、平台范围与状态归属。模块的详细契约从[文档入口](README.md#内部设计)进入；编写分析脚本先读 [Python 接口](python.md)。
+本文说明 WinUc 的职责边界、执行主线、平台范围与状态归属。各模块的详细契约见[文档导航](README.md#内部设计)。
 
 ## 项目定位
 
@@ -366,8 +366,6 @@ src/backend/
 ```
 
 runtime/time.c 维护共用时间基准，handler/time.c 完成实际时间 API；runtime/thread.c 维护线程环境和身份，handler/thread.c 完成线程 API，两者按实际职责直接协作。每个实际 API 是完整动态干预单元，普通真实调用、callback 和异常展开交 Windows 处理。
-
-文档按同样的三个功能整体组织，具体主题、子文档及阅读路径见[统一入口](README.md#内部设计)。源码目录承载实现分工，文档主题连续说明完整职责和协作；例如 `api/api.c` 与 `api/call.c` 的索引、调用、系统调用及日志共同归 [API 主题](modules/L2-runtime/api.md)，WMI 的固定类、属性、实例路径与取值归 [wbem_profile](modules/L2-runtime/handler/wbem/wbem_profile.md)。
 
 ## 协作与规范
 

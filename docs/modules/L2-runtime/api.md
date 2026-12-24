@@ -144,7 +144,7 @@ void api_init(void);
 
 ### 注册节范围
 
-承载 ABI 的两类静态登记分别放入 `ucapi$m` 与 `ucsys$m`。`api.c` 定义 `$a`、`$z` 的空指针边界，按本机指针宽度遍历两边界之间的模块指针。PE32 中承载的 AMD64 普通登记和 syscall 登记分别使用 `w64api$m` 与 `w64sys$m`，由 `wow64/api/api.c` 定义其 AMD64 指针边界。静态登记指针及定义内部指针都采用登记代码的 ABI，AMD64 的登记项和指针由 AMD64 单元持有和解释。 [AMD64 对象承载](../../wow64-design.md#42-承载重定位和展开)
+承载 ABI 的两类静态登记分别放入 `ucapi$m` 与 `ucsys$m`。`api.c` 定义 `$a`、`$z` 的空指针边界，按本机指针宽度遍历两边界之间的模块指针。PE32 中承载的 AMD64 普通登记和 syscall 登记分别使用 `w64api$m` 与 `w64sys$m`，由 `wow64/api/api.c` 定义其 AMD64 指针边界。静态登记指针及定义内部指针都采用登记代码的 ABI，AMD64 的登记项和指针由 AMD64 单元持有和解释。 [AMD64 对象承载](../../guide.md#amd64-对象承载)
 
 ```c
 /* api.c 文件私有；对应只读注册节的边界对象，进程期有效。 */
@@ -406,6 +406,8 @@ Windows 10+ 使用实际加载的 Windows ntdll，固定 Wine 使用项目补丁
 | x86 `SYSENTER` | 复制实际指令，原 EDX 交付调用帧，参数从原 EDX+8 起。系统安排实际回程，返回到生成入口时才执行其续行指令。 |
 | AMD64 `SYSCALL` | 复制实际指令，正常返回时将原 64 位 `next_pc` 写入 RCX 并跳转至该地址。原 RSP、RAX、R11 和返回标志位随系统现场继续。系统在入口取得的续行地址位于生成页。 |
 
+采用 32 位 `SYSEXIT` 的 `SYSENTER` 回程由 EDX 和 ECX 分别交付返回 EIP 和 ESP。系统消费原调用帧中的用户态返回入口时，直接接回原控制流。AMD64 `SYSCALL` 将执行时的 RFLAGS 保存到 R11，将实际生成页的下一条地址写入 RCX。生成入口的续行代码将 RCX 和 RIP 恢复为原 `next_pc`。固定 Wine 启用 syscall user dispatch 时由 `sigsys_handler` 将实际现场交给原生分派，回程由 Wine 的实际分派帧决定。 [Intel 系统调用约定](https://cdrdv2-public.intel.com/874249/253668-090-sdm-vol-3a.pdf#page=187) · [Intel 中断与返回约定](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=3348) · [WoW64 系统服务往返](../../windows/wow64.md#一次-x86-系统服务的完整往返) · [固定 Wine 信号入口](../../../src/third_party/wine/dlls/ntdll/unix/signal_x86_64.c#L2623) · [固定 Wine 分派帧](../../../src/third_party/wine/dlls/ntdll/unix/signal_x86_64.c#L1861)
+
 API 在本进程首次需要生成入口时分配两张代码页。每次实际调用原子领取一个空槽，写入本次指令与续行，按写偏移轮转寻找后续空槽。所有已发布页都领不到空槽时，分配一张新代码页并原子发布。并发发布失败的线程释放自己尚未发布的页，再尝试领槽。
 
 HOST 用 `VirtualAlloc` 直接分配 RWX 页，每个槽内存放本次代码、固定尾段和占用字节。HOST 写入和 GUEST 执行使用同一槽地址。PE32 的 x86 和 AMD64 共用承载 ABI 所分配的页池。AMD64 HOST 经固定原型借用本次槽的地址，按原指令 PC 读取原字节并写入续行。HOST 在交付执行地址前同步本次生成代码的指令缓存。 [动态代码与指令缓存](../../windows/memory.md#动态代码与指令缓存)
@@ -433,7 +435,7 @@ void wow64_api_syscall_write(gaddr_t pc, gaddr_t next_pc, uint8_t * entry);
 void wow64_native_api_syscall_write(gaddr_t pc, gaddr_t next_pc, uint8_t * entry);
 ```
 
-系统调用正常返回到原控制流后仍在 GUEST。原续行进入受管代码时沿既有 NX 交回同一 Uc，由 `call_return` 观察实际返回。成功后转移现场或终止的服务沿系统原流程继续。指令和固定 Wine 的具体续行依据见 [WoW64 跨模式执行设计](../../wow64-design.md#6-syscall-的识别干预与实际执行)。
+系统调用正常返回到原控制流后仍在 GUEST。原续行进入受管代码时沿既有 NX 交回同一 Uc，由 `call_return` 观察实际返回。成功后转移现场或终止的服务沿系统原流程继续。
 
 ## 签名图与查询
 
@@ -581,7 +583,7 @@ x86 构建目录中的 [`wow64_sigdb` 目标](../../guide.md#独立生成-amd64-
 
 ### PE32 的 AMD64 NT 观察
 
-`wow64_native_init` 绑定本进程原生 ntdll 后，在同一次 AMD64 HOST 初始化中调用 `wow64_native_api_initialize`。该函数枚举具有实际地址的具名 `Nt*`、`Zw*` 导出，普通地址与服务号分别使用 AMD64 原生 `api_export_t` 建立索引。普通项按导出名绑定显式 AMD64 handler 和生成签名。同址别名共用干预，日志按已有签名和名称规则选择。服务号索引只解析 AMD64 syscall 注册区选中的实际 ntdll 服务入口，使用完整编号分别关联对应的指令 ABI 入口和签名。两类索引完成排序和别名归并后，普通索引回填静态定义的 `function`。AMD64 单元用本机分配持有过程与结果，索引借用原生 ntdll 和签名图至进程退出。 [进程初始化](../../wow64-design.md#12-初始化与模块协作) [PE32 的 AMD64 NT 登记](handler/api_exports.md#pe32-的-amd64-nt-登记)
+`wow64_native_init` 绑定本进程原生 ntdll 后，在同一次 AMD64 HOST 初始化中调用 `wow64_native_api_initialize`。该函数枚举具有实际地址的具名 `Nt*`、`Zw*` 导出，普通地址与服务号分别使用 AMD64 原生 `api_export_t` 建立索引。普通项按导出名绑定显式 AMD64 handler 和生成签名。同址别名共用干预，日志按已有签名和名称规则选择。服务号索引只解析 AMD64 syscall 注册区选中的实际 ntdll 服务入口，使用完整编号分别关联对应的指令 ABI 入口和签名。两类索引完成排序和别名归并后，普通索引回填静态定义的 `function`。AMD64 单元用本机分配持有过程与结果，索引借用原生 ntdll 和签名图至进程退出。 [初始化顺序](../L3-loader/init.md#初始化顺序) · [PE32 的 AMD64 NT 登记](handler/api_exports.md#pe32-的-amd64-nt-登记)
 
 `call_prepare_wow64` 消费同一 Uc 导出的 AMD64 CPU 现场。普通调用按实际地址查询，从原 RSP 读取八字节返回地址，首参从 RCX 取得。直接 `SYSCALL` 按完整 EAX 查询，从本次指令事件获得原续行，首参从 R10 取得。两种入口的首个栈参数均在原 RSP+0x28。AMD64 HOST 交付实际 hook 地址，将观察所需的名称、原始实参值、签名引用及返回边界追加到同一 PE32 待返回栈。签名和日志缓冲只供观察，实际调用按本次指令或函数 ABI 继续。
 

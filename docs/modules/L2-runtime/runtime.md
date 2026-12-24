@@ -22,6 +22,39 @@ runtime 将执行、线程环境、上下文切换、异常、真实内存、reg
 
 region 的表根、读者计数和叶锁由 region.c 文件私有持有；时间基准由 time.c 文件私有持有。
 
+### WoW64 源码与资源入口
+
+PE32 的 WoW64 专用单元位于 `src/backend/runtime/wow64/`。`runtime.h` 交付 PE32 固定入口，`native.h` 交付 AMD64 单元按本机 ABI 调用的声明。硬件画像的 `hardware_topology.c` 和 `hardware_device.c` 按各自 SDK 布局编译，供两种 ABI 消费同一份画像。 [硬件画像](handler/hardware/hardware.md) · [AMD64 对象承载](../../guide.md#amd64-对象承载)
+
+| `wow64/` 文件 | 所属主题 |
+|---|---|
+| `ntdll.c` | 已加载 x64 ntdll 的绑定、原生诊断入口、展开表及 [AMD64 初始化](../L3-loader/init.md#初始化顺序) |
+| `context/context.c`、`context/context_veh.c` | [AMD64 SDK 现场、TEB64、NX 认领与落点](context.md#nx-交接) |
+| `context/context_x86.asm`、`context/context_x64.asm` | [双向 ABI 汇编入口](context.md#双向-abi-交接代码)、上下文落点及原生投递帧 |
+| `exception.h`、`exception.c` | [AMD64 异常记录及投递](exception.md#仿真指令故障向-windows-投递) |
+| `api/api.h`、`api/api.c` | [AMD64 NT 观察](api.md#pe32-的-amd64-nt-观察)、地址与服务号索引、签名和日志、原生 syscall 入口 |
+| `handler/memory_hook.c`、`handler/thread.c` | [内存 NT 干预](handler/memory_hook.md)及[线程 NT 控制](handler/thread.md#pe32-的-amd64-nt-入口) |
+| `handler/` 下的 `process.c`、`registry.c`、`system.c`、`time.c`、`device.c`、`volume.c` | [对应策略的 AMD64 NT 入口](handler/api_exports.md#pe32-的-amd64-nt-登记) |
+| `memory/memory.c` | [高地址查询、虚拟内存操作、实际复制及局部异常边界](memory/uc_memory.md#amd64-host-地址访问)，以及[直接原子操作](memory/atomic.md#原子值与比较交换声明) |
+| `memory/region.h`、`memory/region.c` | [AMD64 高表、低表调用及发布回收](memory/region.md#双表元数据接口) |
+| `common.c` | AMD64 自有分配、日志、格式化及[致命诊断](../L1-common/trace.md#致命终止) |
+
+AMD64 原生对象用已绑定的 x64 ntdll 分配和释放。低表版本及交给 PE32 日志消费者的缓冲由 PE32 所有者取得和回收。原生 ntdll 的映像及其直接导出由系统装载器持有。 [表版本所有权](memory/region.md#wow64-产品的表归属) · [日志缓冲的归还](api.md#pe32-的-amd64-nt-观察)
+
+```c
+/* wow64/native.h，AMD64。本机对象经 x64 ntdll 取得及归还，释放原分配基址。 */
+void *wow64_native_alloc(uint64_t size);
+void wow64_native_free(void *allocation);
+/* 当前 ABI 帧固定调用 PE32 私有堆。PE32 消费者也可按其既有堆接口归还。 */
+void *wow64_x86_alloc(uint64_t size);
+void wow64_x86_free(void *allocation);
+/* 已绑定的 x64 ntdll 映像及直接导出借用至进程退出。 */
+void *wow64_ntdll_export(const char *name);
+const BYTE *wow64_ntdll_image(void);
+/* AMD64 展开转发入口借用 x64 ntdll 的 __C_specific_handler。 */
+extern void *wow64_c_specific_handler;
+```
+
 ## 主线位置与协作图
 
 ```mermaid

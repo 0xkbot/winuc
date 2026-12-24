@@ -1,7 +1,0 @@
-[tid=228 t=8051703486947] _time32 时间改写
-[tid=228 t=8051703989529] SleepEx 延时改写：80ms 改为 50ms
-[tid=228 t=8051703990189] SleepEx(0x50, 0) 返回=0x0
-[tid=228 t=8051703990402] NtQuerySystemTime 时间改写：time=134422643692181662
-[tid=228 t=8051703990505] NtQuerySystemTime([9e 98 0a a7 ae 90 dd 01]) 返回=0x00000000
-[tid=228 t=8051703990612] IsDebuggerPresent 反调试改写
-[tid=228 t=8051703990789] SystemFunction033 复用 SystemFunction032
