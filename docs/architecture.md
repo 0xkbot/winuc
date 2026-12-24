@@ -249,7 +249,7 @@ flowchart TD
 | GUEST 地址与 CPU | 数值按实际需要保存，不将数值宽度等同于 C 指针宽度 |
 | Windows 参数及现场 | CONTEXT、TEB、回调、栈与系统输出均按本构建 ABI 解释 |
 | 系统操作 | 使用本构建的普通 Windows API，x86 的系统 WoW64 转换由 Windows/Wine 完成 |
-| HOST/GUEST 切换 | context_transfer 保存来源环境并恢复同位数目标的现场和独立栈；完成后沿真实调用帧继续 |
+| HOST/GUEST 切换 | 交接保存来源环境并安装目标的实际现场和独立栈。PE32 主执行循环在 AMD64 HOST 交接点捕获续行，按 GUEST 目标模式安装现场，交回时恢复已捕获的 HOST 续行 |
 | 原生代码 | 随本位数后端正常编译链接，不嵌入另一位数代码或转换 COFF 容器 |
 | handler 链接 | 使用普通内部函数符号，实际参数遵循准确函数原型 |
 

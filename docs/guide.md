@@ -254,7 +254,6 @@ bash scripts/build-wine.sh src/third_party/wine build/wine-context
 | 补丁 | 当前固定源码中的职责 |
 |---|---|
 | `wine-amd64-exception-flags.patch` | [AMD64 软件异常分派](modules/L2-runtime/exception.md#wine-amd64-软件异常分派)时清除分派器的 TF、DF、AC，保留故障现场 |
-| `wine-wow64-apc-continuation.patch` | 在 [WoW64 的 APC 恢复路径](windows/wow64.md#apc系统回调与嵌套执行)中按原 x86 `CONTEXT` 摘除已返回的 APC，保留其余待返回的系统现场 |
 | `wine-registry-output.patch` | [注册表失败输出](modules/L2-runtime/handler/registry.md#输出与编码) |
 | `wine-peb-affinity.patch` | [Wine 亲和性兼容](modules/L2-runtime/handler/process.md#wine-亲和性兼容) |
 

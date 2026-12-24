@@ -316,7 +316,7 @@ APC、异常和内核发起的用户回调分别有自己的分派路径，它�
 
 WoW64 为每次待返回的 x86 APC 保留原 x86 `CONTEXT` 的地址和对应的原生续行现场。Windows 10 和 Windows 11 23H2 的 `Wow64NtContinue` 先安装传入的 x86 现场，再以该地址查找系统保存的 APC 项。在回调中恢复异常现场时，传入的是该次异常的 `CONTEXT`，未命中时 APC 链保持原状。x86 APC 分派器随后提交原 `CONTEXT`，WoW64 摘除匹配项并按对应的原生现场继续等待路径。经普通 `QueueUserAPC` 交付后，受中断的可警报等待按系统契约报告 `WAIT_IO_COMPLETION`。 [Windows 10 wow64.dll](https://msdl.microsoft.com/download/symbols/wow64.dll/8C1A0C5B59000/wow64.dll) · [Windows 11 23H2 wow64.dll](https://msdl.microsoft.com/download/symbols/wow64.dll/FD0387EE57000/wow64.dll) · [QueueUserAPC](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-queueuserapc)
 
-项目固定 Wine 的 [WoW64 APC 续行补丁](../../patches/wine-wow64-apc-continuation.patch) 在系统 `wow64_NtContinueEx` 中按同样的规则维护 APC 链。WinUc 仍沿正常异常与恢复入口交还回调，系统继续持有 APC 现场并返回等待结果。
+固定 Wine 的 `wow64_NtContinueEx` 在传入的 x86 `CONTEXT` 未命中时清空 APC 链。使用该路径运行 WinUc 的受管 x86 APC 用例时，回调执行一次，样本到达原续行，`SleepEx` 实际返回 `0`。 [Wine 源码](../../src/third_party/wine/dlls/wow64/syscall.c) · [APC 回归用例](../../tests/test_wow64_apc.py)
 
 GUI 系统回调还涉及 Win32k 与用户态之间的数据转换，属于 `wow64win` 的职责范围。应用回调可以再次调用系统服务，因此实际执行可形成嵌套的 x86 / 原生调用链。普通回调返回、内核回调返回和异常恢复各自沿真实系统帧完成，不存在由改写 CS 自动建立的统一回调返回协议。
 

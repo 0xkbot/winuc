@@ -114,7 +114,9 @@ uc_err uc_emu_start_internal(uc_engine * uc, uint64_t begin, uint64_t until,
 
 PE32 接管实例以 `UC_MODE_32` 创建，虚拟 CPU 在长模式的 x86 兼容子模式启动。仿真期间，当前 CS 的描述符决定下一段代码按 x86 还是 AMD64 译码。两种模式共用同一逻辑 CPU、虚拟寄存器和仿真执行循环。真实线程在 x86 HOST 执行 Unicorn，需要高地址访问时通过固定原型短暂进入 AMD64 HOST。PE32+ 按原 AMD64 初态启动，普通 Unicorn 实例保留上游行为。
 
-`uc_win_x86_attach` 在装载平台段缓存前设置虚拟 CPU 的长模式能力及 EFER。Unicorn 复用 `cpu_x86_load_seg_cache` 更新代码段执行标志，翻译块的查找键含这些标志。同一地址在两种模式下可对应不同指令。
+`uc_win_x86_attach` 在装载平台段缓存前设置虚拟 CPU 的长模式能力及 EFER。x86 → AMD64 和 AMD64 → x86 的转移都在同一逻辑 CPU 上重新装载 CS，再按指令语义继续到目标 PC。Unicorn 复用 `cpu_x86_load_seg_cache` 更新执行标志。当前模式对该逻辑 CPU 的后续执行持续生效，跨越函数、模块和翻译块；翻译块查找及需要区分 GUEST 模式的后端路径都读取该状态。纯仿真的远跳在 Uc 内完成，实际进入原生 GUEST 时才捕获 HOST 续行。
+
+远跳重新装载 CS 和 PC 时沿用同一组通用寄存器。进入 AMD64 后，指令可以访问完整操作数和 R8–R15 等扩展寄存器。新建 Uc 时通用寄存器存储初始化为零，后续指令、寄存器写入和导入现场各按自身语义更新现值。AMD64 远跳入口直接消费这些现值。
 
 PE32 默认 GDT 包含当前线程的实际用户段和 AMD64 HOST 代码段。新 Uc 可通过默认表在 x86 与 AMD64 间仿真远转移，包括首次经 x86 NX 接入的 Windows 线程。调用方显式写入 GDTR 后，虚拟 CPU 使用该外部表，恢复快照后仍由调用方维持其存储。AMD64 模式的受管指令和数据可使用 [HOST 高地址内存路径](memory/uc_memory.md#amd64-host-地址访问)。已配对线程的普通 AMD64 GUEST 调用与受管 NX 交回沿 [AMD64 原生往返](context.md#已配对线程的-amd64-原生往返)。
 
@@ -233,7 +235,7 @@ execute 一侧的边界：[执行入口与宿主续行](#执行入口与宿主�
 
 已配对的 PE32 线程取指进入原生目标时，内层先退出，再由[原生往返](context.md#已配对线程的-amd64-原生往返)交给该真实目标。原生代码在 GUEST 内改变模式时，NX 来源只决定如何读取实际有效组，HOST 恢复本次已捕获的续行。脚本继续使用同一 Uc 的 `run` / `emu_start` 和寄存器接口。
 
-AMD64 普通 NT 入口以原调用帧中的返回地址登记观察边界，由同一 Uc 在实际交回后消费返回记录。未消费的 CPU 或内存仿真故障将完整异常记录和故障现场交给 [AMD64 原生投递](context.md#amd64-仿真故障的原生投递)。PE32 受管页中的 AMD64 直接 `syscall` 归同一 Uc 的 HOST 仿真。已有指令 hook 在 HOST 消费，未命中 hook 的服务结果待定义。[直接系统调用设计](../../wow64-design.md#6-syscall-的识别干预与实际执行)
+AMD64 普通 NT 入口以原调用帧中的返回地址登记观察边界，由同一 Uc 在实际交回后消费返回记录。未消费的 CPU 或内存仿真故障将完整异常记录和故障现场交给 [AMD64 原生投递](context.md#amd64-仿真故障的原生投递)。PE32 受管页中的 AMD64 直接 `syscall` 由同一 Uc 译码，已有指令 hook 在 HOST 消费。未被 hook 消费的直接 `syscall` 尚未接入 AMD64 原生执行。 [直接系统调用设计](../../wow64-design.md#6-syscall-的识别干预与实际执行)
 
 ```mermaid
 flowchart TD

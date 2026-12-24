@@ -248,7 +248,7 @@ PE32 产品使用 4 GiB 分表。低表由原 `region.c` 持有，高表由 AMD6
 
 AMD64 VEH 可在当前原生 GUEST 帧借用低表。它使用低表所有者的读者计数与 32 位表根，按 `region_low_blocks_offset` 读取有序的 `region_info_t` 数值块。借用期内按值交付查询结果，随后减少原读者计数。
 
-`wow64/wow64_region.h` 声明以下普通 C 接口。调用方先用 `region_init()` 建立低表，再用 `wow64_region_init()` 单独建立高表。之后通过下列接口操作双表，写入时调用方不持有项目锁。PE32 产品通过低表所有者的固定 ABI 入口交付低地址部分。高表的 [`wow64_region_info_t` 和 `wow64_region_table_t`](../../../wow64-design.md#查询与遍历) 仅供 `wow64_region.c` 内部使用，两表不互转内部指针。
+`wow64/wow64_region.h` 声明以下普通 C 接口。调用方先用 `region_init()` 建立低表，再用 `wow64_region_init()` 单独建立高表。之后通过下列接口操作双表，写入时调用方不持有项目锁。PE32 产品通过低表所有者的固定 ABI 入口交付低地址部分。高表版本由 `wow64_region.c` 私有，条目使用 `region_info_t`，查询按值交付。
 
 ```c
 void wow64_region_init(void);
@@ -265,12 +265,21 @@ region_info_t * wow64_region_snapshot(bool amd64, uint64_t * count);
 
 ```c
 /* wow64_region.c 私有 */
-typedef wow64_region_info_t region_block_t;
+typedef struct wow64_region_table {
+    uint64_t count;
+    struct wow64_region_table *retired_next;
+    region_info_t blocks[];
+} wow64_region_table_t;
+
+static _Atomic(wow64_region_table_t *) region_current_table = NULL;
+static _Atomic(uint64_t) region_readers = 0;
+static SRWLOCK region_lock = SRWLOCK_INIT;
+static wow64_region_table_t *retired = NULL;
+
+typedef region_info_t region_block_t;
 typedef wow64_region_table_t region_table_t;
 /* 返回 [p, p+n) 低于 4 GiB 的字节数。 */
 static uint64_t low_size(gaddr_t p, uint64_t n);
-/* 在高表借用期内按值复制块，结果不延长借用。 */
-static region_info_t region_value(const wow64_region_info_t * block);
 ```
 
 写入沿用[既有登记动作](#写参数与登记接口)，将 `[p, p+n)` 按 4 GiB 分成与各表相交的非空段，分别在表内合并。单地址查询按地址选表，命中时按值交付 `region_info_t`。`wow64_region_access_segment` 返回从起址连续、`managed/current_x` 一致且不超过 `size` 的长度。命中段和缺口都止于本表地址域上界，即使两侧属性相同也在边界断开。
@@ -288,7 +297,7 @@ PE32 产品的地址分界与公开枚举范围如下。
 | 受管地址 | 唯一所有者 | 公开枚举可见模式 |
 |---|---|---|
 | 低于 4 GiB，含 `0xFFFF_FFFF` | PE32 的 `memory/region.c`，沿用上文的表布局 | x86、AMD64 |
-| 自 `0x1_0000_0000` 起 | `wow64/wow64_region.c`，使用[高地址表私有布局](../../../wow64-design.md#查询与遍历) | AMD64 |
+| 自 `0x1_0000_0000` 起 | `wow64/wow64_region.c`，使用[高地址表私有布局](#双表元数据接口) | AMD64 |
 
 产品按实际生效范围登记。涉及低表的 AMD64 HOST 操作通过固定原型在低表所有者的 x86 帧执行。分段只涉及元数据，原操作的完成量、[脚本分配归属](memory.md#脚本分配归属)与缓存失效发布点保持不变。
 
@@ -305,4 +314,6 @@ flowchart LR
 
 两张表分别沿用[发布与回收流程](#region-状态与发布)。AMD64 读取低表时按 PE32 布局解释，计入低表读者。高表按值交付范围和权限，PE32 不持有高表内部指针。各表复制完即归还本表借用。模式改变时两表原地保留。
 
-低表版本按[共享存储契约](../../../wow64-design.md#55-共享存储与原生系统资源)取得和归还，所有低表写者共用 PE32 所有者的同步契约。高表版本由高表所有者独立取得和回收。
+低表版本由 PE32 所有者取得和归还。AMD64 调用者通过固定 ABI 入口执行低表操作，由 PE32 所有者使用原有叶锁完成发布并负责旧表回收。高表版本由高表所有者独立取得和回收。 [跨 ABI 的资源访问](../../../wow64-design.md#55-共享存储与原生系统资源)
+
+在 WoW64 分段初始化设计中，高表所有者以 AMD64 ABI 直接调用已绑定的 x64 ntdll 分配和释放入口。初始高表和后续版本使用同一分配释放配对，高表初始化在一次 AMD64 调用内完成。 [WoW64 进程初始化](../../../wow64-design.md#12-初始化与模块协作)
