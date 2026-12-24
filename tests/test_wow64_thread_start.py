@@ -1,4 +1,4 @@
-"""Run both code modes on a WoW64 thread started at a managed x86 entry."""
+"""Run real WoW64 threads entering managed x86 and AMD64 code."""
 
 import ctypes
 import re
@@ -24,6 +24,18 @@ class TestWow64ThreadStart(unittest.TestCase):
         result = self.run_thread_probe(first_amd64=True)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
 
+    def test_amd64_nx_reuses_the_pair_after_its_previous_uc_is_closed(self):
+        result = self.run_thread_probe(first_amd64=True, paired=True)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+
+    def test_first_managed_nx_from_amd64_preserves_avx(self):
+        get_features = ctypes.windll.kernel32.GetEnabledXStateFeatures
+        get_features.restype = ctypes.c_uint64
+        if not get_features() & (1 << 2):
+            self.skipTest("requires AVX XSTATE")
+        result = self.run_thread_probe(first_amd64=True, avx=True)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+
     def test_native_x86_fault_reaches_thread_notification(self):
         with tempfile.TemporaryDirectory() as directory:
             result = self.run_thread_probe(fault=True, cwd=directory)
@@ -34,15 +46,15 @@ class TestWow64ThreadStart(unittest.TestCase):
             log = (Path(directory) / "trace" / f"{log_name[1]}.log").read_text(encoding="utf-8")
             self.assertIn("未处理异常：ExceptionCode=0xe0001234", log)
 
-    def run_thread_probe(self, fault=False, cwd=None, first_amd64=False):
+    def run_thread_probe(self, fault=False, cwd=None, first_amd64=False, paired=False, avx=False):
         probe = ("import runpy, sys\n"
                  f"sys.path[:] = {sys.path!r}\n"
                  f"runpy.run_path({__file__!r})['TestWow64ThreadStart']()"
-                 f".exercise_thread_start({fault!r}, {first_amd64!r})\n")
+                 f".exercise_thread_start({fault!r}, {first_amd64!r}, {paired!r}, {avx!r})\n")
         return subprocess.run([sys.executable, "-B", "-c", probe],
                               capture_output=True, timeout=20, cwd=cwd)
 
-    def exercise_thread_start(self, fault, first_amd64):
+    def exercise_thread_start(self, fault, first_amd64, paired, avx):
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.SetErrorMode(0x0002)  # SEM_NOGPFAULTERRORBOX
         kernel32.CreateThread.argtypes = (
@@ -68,6 +80,7 @@ class TestWow64ThreadStart(unittest.TestCase):
         entry = 0x30000000
         entry64, return32 = entry + 0x20, entry + 0x40
         x86_cs, amd64_cs = 0x23, 0x33
+        pair_completed = []
         with closing(Uc(UC_ARCH_X86, UC_MODE_32)) as uc:
             uc.mem_map(entry, 0x1000)
             native = None
@@ -80,20 +93,53 @@ class TestWow64ThreadStart(unittest.TestCase):
                 high = 0x241000000
                 uc.mem_map(high, 0x1000)
                 uc.mem_write(return32, bytes.fromhex("c2 04 00"))
-                uc.mem_write(high, bytes.fromhex("44 89 c8 83 c0 07 48 ff 2d 00 00 00 00")
-                             + struct.pack("<QH", return32, x86_cs))
+                x86_code = b""
+                if paired:
+                    pair_target = entry + 7
+                    pair_code = bytes.fromhex("65 8b 04 25 68 00 00 00")
+                    uc.mem_write(entry, b"\xea" + struct.pack("<IH", pair_target, amd64_cs) + pair_code)
+
+                    @ctypes.WINFUNCTYPE(None)
+                    def pair_thread():
+                        # A GUEST TEB64.LastErrorValue read creates the AMD64 environment.
+                        with closing(Uc(UC_ARCH_X86, UC_MODE_32)) as previous:
+                            previous.emu_start(entry, pair_target + len(pair_code))
+                        pair_completed.append(True)
+
+                    x86_code = b"\xb8" + struct.pack("<I", ctypes.cast(pair_thread, ctypes.c_void_p).value)
+                    x86_code += bytes.fromhex("ff d0")
+
+                # The real thread starts outside user-code regions, then enters the managed AMD64 page.
+                amd64_code = bytes.fromhex("44 8b 4c 24 04")  # Load the original thread argument into R9D.
+                if avx:
+                    avx_source = ctypes.create_string_buffer(bytes.fromhex("18fe4761b3c28a4524f18a681794d298"), 16)
+                    avx_result = ctypes.create_string_buffer(16)
+                    amd64_code += b"\x48\xb8" + struct.pack("<Q", ctypes.addressof(avx_source))
+                    amd64_code += bytes.fromhex("c4 63 05 18 38 01")  # VINSERTF128 YMM15,YMM15,[RAX],1.
+                    amd64_code += b"\x49\xba" + struct.pack("<Q", ctypes.addressof(avx_result))
+                jump = bytes.fromhex("41 ff e3")  # JMP R11.
+                amd64_code += b"\x49\xbb" + struct.pack("<Q", high) + jump
                 native = kernel32.VirtualAlloc(None, 0x1000, 0x3000, 0x04)
                 if not native:
                     raise ctypes.WinError(ctypes.get_last_error())
-                # The real thread starts outside user-code regions, then enters the managed AMD64 page.
-                amd64 = (bytes.fromhex("44 8b 4c 24 04 49 bb") + struct.pack("<Q", high)
-                         + bytes.fromhex("41 ff e3"))
-                ctypes.memmove(native, b"\xea" + struct.pack("<IH", native + 7, amd64_cs) + amd64,
-                               7 + len(amd64))
+                trampoline = (x86_code + b"\xea" + struct.pack("<IH", native + len(x86_code) + 7, amd64_cs)
+                              + amd64_code)
+                guest_code = bytes.fromhex("44 89 c8 83 c0 07")
+                far_return = bytes.fromhex("48 ff 2d 00 00 00 00") + struct.pack("<QH", return32, x86_cs)
+                if avx:
+                    # The real AMD64 continuation observes YMM15 after the Uc has run.
+                    guest_code += b"\x49\xbb" + struct.pack("<Q", native + len(trampoline)) + jump
+                    trampoline += bytes.fromhex("c4 43 7d 19 3a 01")  # VEXTRACTF128 [R10],YMM15,1.
+                    # Return to the original x86 caller through the adjacent native RET 4.
+                    trampoline += bytes.fromhex("6a 23 4c 8d 1d 04 00 00 00 41 53 48 cb c2 04 00")
+                else:
+                    guest_code += far_return
+                uc.mem_write(high, guest_code)
+                ctypes.memmove(native, trampoline, len(trampoline))
                 old = wintypes.DWORD()
                 if not kernel32.VirtualProtect(native, 0x1000, 0x20, ctypes.byref(old)):
                     raise ctypes.WinError(ctypes.get_last_error())
-                if not kernel32.FlushInstructionCache(kernel32.GetCurrentProcess(), native, 7 + len(amd64)):
+                if not kernel32.FlushInstructionCache(kernel32.GetCurrentProcess(), native, len(trampoline)):
                     raise ctypes.WinError(ctypes.get_last_error())
             else:
                 # Read the x86 thread argument and far jump to the default AMD64 code segment.
@@ -119,6 +165,10 @@ class TestWow64ThreadStart(unittest.TestCase):
                 if not kernel32.GetExitCodeThread(thread, ctypes.byref(status)):
                     raise ctypes.WinError(ctypes.get_last_error())
                 self.assertEqual(status.value, 42)
+                if paired:
+                    self.assertEqual(pair_completed, [True])
+                if avx:
+                    self.assertEqual(avx_result.raw, avx_source.raw)
             finally:
                 kernel32.CloseHandle(thread)
                 if native:

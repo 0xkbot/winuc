@@ -1,0 +1,123 @@
+#include "qemu/osdep.h"
+#include "uc_priv.h"
+#include <windows.h>
+
+#define EXPECT(expr) do { \
+    if (!(expr)) { \
+        fprintf(stderr, "%s:%d failed %s\n", __FILE__, __LINE__, #expr); \
+        exit(EXIT_FAILURE); \
+    } \
+} while (0)
+
+enum {
+    page_size = 0x1000,
+    idle_code = 0x31000000,
+    active_code = 0x32000000,
+    active_data = 0x33000000,
+    flush_code = idle_code + 0x100,
+};
+
+typedef struct cache_test_events {
+    HANDLE idle_step;
+    HANDLE active_step;
+} cache_test_events_t;
+
+static const uint8_t return_code[] = {0xb8, 0x11, 0, 0, 0, 0x90}; /* mov eax, 17; nop */
+
+static uc_engine * open_uc(void)
+{
+    uc_engine * uc = NULL;
+    uc_win_info info = {0};
+    EXPECT(uc_open(UC_ARCH_X86, UC_MODE_32, &uc) == UC_ERR_OK);
+    EXPECT(uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_INIT, 3),
+        (const wchar_t *)NULL, UINT64_C(0), &info) == UC_ERR_OK);
+    return uc;
+}
+
+static uint32_t execute(uc_engine * uc, uint64_t address, size_t length)
+{
+    uint32_t result = 0;
+    EXPECT(uc_emu_start(uc, address, address + length, 0, 0) == UC_ERR_OK);
+    EXPECT(uc_reg_read(uc, UC_X86_REG_EAX, &result) == UC_ERR_OK);
+    return result;
+}
+
+static void wait_step(HANDLE signal)
+{
+    EXPECT(WaitForSingleObject(signal, 20000) == WAIT_OBJECT_0);
+}
+
+static DWORD WINAPI run_active_uc(void * argument)
+{
+    const cache_test_events_t * events = argument;
+    uc_engine * uc = open_uc();
+    EXPECT(uc_mem_map(uc, active_code, page_size, UC_PROT_ALL) == UC_ERR_OK);
+    EXPECT(uc_mem_map(uc, active_data, page_size, UC_PROT_READ | UC_PROT_WRITE) == UC_ERR_OK);
+    EXPECT(uc_mem_write(uc, active_code, return_code, sizeof(return_code)) == UC_ERR_OK);
+    uint16_t cs = 0x33;
+    EXPECT(uc_reg_write(uc, UC_X86_REG_CS, &cs) == UC_ERR_OK);
+    EXPECT(execute(uc, active_code, sizeof(return_code)) == 17);
+    EXPECT(SetEvent(events->active_step));
+    wait_step(events->idle_step);
+
+    unsigned flush_count = uc->tb_flush_count;
+    for (unsigned i = 0; i < 130; ++i) {
+        uint8_t data = (uint8_t)i;
+        EXPECT(uc_mem_write(uc, active_data, &data, sizeof(data)) == UC_ERR_OK);
+        EXPECT(execute(uc, active_code, sizeof(return_code)) == 17);
+    }
+    uint8_t immediate = 23;
+    EXPECT(uc_mem_write(uc, idle_code + 1, &immediate, sizeof(immediate)) == UC_ERR_OK);
+    EXPECT(uc->tb_flush_count == flush_count);
+    EXPECT(SetEvent(events->active_step));
+    wait_step(events->idle_step);
+
+    EXPECT(execute(uc, active_code, sizeof(return_code)) == 17);
+    EXPECT(uc->tb_flush_count == flush_count + 1);
+    EXPECT(uc_close(uc) == UC_ERR_OK);
+    return 0;
+}
+
+int main(void)
+{
+    uc_engine * uc = open_uc();
+    EXPECT(uc_mem_map(uc, idle_code, page_size, UC_PROT_ALL) == UC_ERR_OK);
+    EXPECT(uc_mem_write(uc, idle_code, return_code, sizeof(return_code)) == UC_ERR_OK);
+    uint8_t flush_call[] = {
+        0xdb, 0xe3,             /* fninit */
+        0x6a, 0, 0x6a, 0,      /* push size; push address */
+        0x6a, 0xff,            /* push GetCurrentProcess() pseudohandle */
+        0xb8, 0, 0, 0, 0,     /* mov eax, FlushInstructionCache */
+        0xff, 0xd0, 0x90,      /* call eax; nop */
+    };
+    uintptr_t target = (uintptr_t)FlushInstructionCache;
+    memcpy(flush_call + 9, &target, sizeof(target));
+    EXPECT(uc_mem_write(uc, flush_code, flush_call, sizeof(flush_call)) == UC_ERR_OK);
+    EXPECT(execute(uc, idle_code, sizeof(return_code)) == 17);
+
+    cache_test_events_t events = {
+        .idle_step = CreateEventW(NULL, FALSE, FALSE, NULL),
+        .active_step = CreateEventW(NULL, FALSE, FALSE, NULL),
+    };
+    EXPECT(events.idle_step && events.active_step);
+    HANDLE active = CreateThread(NULL, 0, run_active_uc, &events, 0, NULL);
+    EXPECT(active);
+    wait_step(events.active_step);
+    EXPECT(execute(uc, idle_code, sizeof(return_code)) == 17);
+    unsigned flush_count = uc->tb_flush_count;
+    EXPECT(SetEvent(events.idle_step));
+
+    wait_step(events.active_step);
+    EXPECT(execute(uc, idle_code, sizeof(return_code)) == 23);
+    EXPECT(uc->tb_flush_count == flush_count + 1);
+    EXPECT(execute(uc, flush_code, sizeof(flush_call)) != 0);
+    EXPECT(uc->tb_flush_count == flush_count + 2);
+    EXPECT(SetEvent(events.idle_step));
+    wait_step(active);
+
+    EXPECT(CloseHandle(active));
+    EXPECT(CloseHandle(events.idle_step));
+    EXPECT(CloseHandle(events.active_step));
+    EXPECT(uc_close(uc) == UC_ERR_OK);
+    return EXIT_SUCCESS;
+}

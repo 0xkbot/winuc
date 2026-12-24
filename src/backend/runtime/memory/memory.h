@@ -174,7 +174,7 @@ enum { CACHE_RANGE_PAGE_LIMIT = 0x400 };
 typedef struct runtime_cache_event {
     struct runtime_cache_event * next; /* 发布者在叶锁内串链；消费/回收遍历，节点引用归零后锁外释放。 */
     uint64_t begin, end; /* 实际变更生产的半开区间；发布后只读，所属 Uc 同步消费。 */
-    uint64_t readers; /* 发布时登记的实例数；sync/detach在cache锁内递减，归零后锁外释放。后建Uc没有旧TB，不引用旧事件。 */
+    uint64_t readers; /* 领取事件的 Uc 数，含 HOST 正在消费的引用。cache 锁内增减，归零后锁外释放。 */
     bool all; /* 全清事件置 true：覆盖共享 section 的执行别名，或范围超过页数上限升级；普通范围不合并不相交修改，只失效相交 TB。 */
 } runtime_cache_event_t;
 /* 缓存登记节点，位于静态 TLS 内嵌的 runtime_thread_record_t.cache；HOST/GUEST 发布者共享访问，
@@ -182,6 +182,7 @@ typedef struct runtime_cache_event {
 typedef struct runtime_cache_registration {
     struct runtime_cache_registration * next; /* attach/detach 维护进程登记链，仅借用各线程记录。 */
     runtime_cache_event_t * pending; /* 发布者写首个待消费事件，所属 HOST 推进；detach 撤销引用。 */
+    bool flush_all; /* 本 Uc 积压折叠后由 HOST 取走；置位期间 pending 为 NULL。 */
 } runtime_cache_registration_t;
 
 /* Only the owning HOST touches TB/TLB; metadata is shared under leaf locks. */

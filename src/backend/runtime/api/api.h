@@ -107,7 +107,7 @@ struct api_signature {
  * 返回现场 PC 等于 return_pc 时，保存实参与实际结果统一格式化输出，随后释放该记录的自有存储。
  * 分析停止、执行返回及未处理异常通知均保留在途记录，Uc 关闭或线程退出时回收。 */
 typedef struct call_pending {
-    char * name; // 入口复制实际绑定名称；返回打印，随记录消费、丢弃或关闭释放，不借用可卸载模块的名称区
+    char * name; // 实际绑定名称副本，也是记录拥有的分配基址
 #if !defined(_WIN64)
     bool format_via_wow64; // 返回时选用入口对应的 WoW64 AMD64 日志路径
     union {
@@ -117,7 +117,7 @@ typedef struct call_pending {
 #else
     const api_signature_t * signature; // 进程期生成签名的只读借用；无签名为 NULL
 #endif
-    uint8_t * arguments; // 入口保存的实参值字节区；布局及所有权见下文，不保存指针目标内容
+    uint8_t * arguments; // 借用 name 分配内的实参字节，无实参字节时为 NULL
     gaddr_t return_pc;      /* 入口提供的实际返回边界：普通调用取真实帧返回地址，系统调用取原续行；只供日志 PC 匹配 */
     gaddr_t result_address; /* ret 为 INDIRECT 时的隐藏返回缓冲区地址，入口读取；无签名、void 或直接返回为 0 */
 } call_pending_t;

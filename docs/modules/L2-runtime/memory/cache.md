@@ -24,14 +24,14 @@ void runtime_cache_flush(void);
 ```c
 /* memory.h：cache 发布与 Unicorn 内部缓存请求共用相同页数阈值，超过时全清。 */
 enum { CACHE_RANGE_PAGE_LIMIT = 0x400 };
-/* cache.c 文件私有常量：登记节点未消费事件达到该节点数时折叠为 all。 */
+/* cache.c 文件私有常量：登记节点未消费事件达到上限时折叠为该 Uc 的全清请求。 */
 enum { CACHE_PENDING_LIMIT = 64 };
 /* runtime 内部事件；对象及链指针使用承载 ABI 宽度，范围与读者数保留声明的数值宽度和所需对齐。
  * 发布后范围不再修改，readers 在 cache 叶锁下消费。 */
 typedef struct runtime_cache_event {
     struct runtime_cache_event * next;
     uint64_t begin, end; /* 实际变更生产的半开区间；发布后只读，所属 Uc 同步消费。 */
-    uint64_t readers; /* 后建 Uc 没有旧 TB，不引用旧事件。 */
+    uint64_t readers; /* 实际领取事件的 Uc 数，含所属 HOST 正在消费的引用。 */
     bool all; /* 全清事件置 true：覆盖共享 section 的执行别名，或范围超过页数上限升级；普通范围不合并不相交修改，只失效相交 TB。 */
 } runtime_cache_event_t;
 /* 缓存登记节点，位于静态 TLS 内嵌的 runtime_thread_record_t.cache；HOST/GUEST 发布者共享访问，
@@ -39,6 +39,7 @@ typedef struct runtime_cache_event {
 typedef struct runtime_cache_registration {
     struct runtime_cache_registration * next;
     runtime_cache_event_t * pending;
+    bool flush_all;
 } runtime_cache_registration_t;
 
 /* memory.h：uc 必须属于本承载线程；无请求不变更缓存。 */
@@ -59,15 +60,18 @@ void runtime_cache_detach(void);
 ```mermaid
 flowchart TD
     CHANGE["HOST/GUEST 实际写入或内存变更"] --> ALLOC["cache_publish：锁外分配事件"]
-    ALLOC --> PUB["cache 叶锁内发布<br/>引用数取当时登记的 Uc 数<br/>更新 pending、向其它执行中 Uc 请求内层退出"]
-    PUB --> RETURN["释放叶锁，发布调用返回"]
-    EDGE["所属 Uc HOST：hook 返回 / 原生交接 / 执行边界"] --> SYNC["runtime_cache_sync<br/>锁内取事件首尾、清 pending，保留消费引用"]
-    SYNC --> APPLY["锁外失效本 Uc 的 TB / TLB<br/>保持公开 count / timeout 和其它退出来源"]
+    ALLOC --> PUB["cache 叶锁内发布<br/>各节点领取范围事件或折叠为本 Uc 全清<br/>向其它执行中 Uc 请求内层退出"]
+    PUB --> RETURN["锁内摘下无引用事件前缀<br/>释放叶锁后回收存储并返回"]
+    EDGE["所属 Uc HOST：hook 返回 / 原生交接 / 执行边界"] --> SYNC["runtime_cache_sync<br/>锁内取走并清空节点的请求"]
+    SYNC -->|无请求| DONE
+    SYNC -->|局部全清| FLUSH["锁外全清本 Uc 的 TB / TLB 一次"]
+    SYNC -->|事件链| APPLY["锁外消费事件首尾并失效 TB / TLB"]
     APPLY --> DROP["重新取得 cache 锁，撤销消费引用"]
     DROP --> RETIRE["cache_retire：锁内摘下无引用事件前缀"]
     DETACH["runtime_cache_detach<br/>锁内摘登记、撤销 pending 引用"] --> RETIRE
     RETIRE --> FREE["cache_events_free：锁外释放摘下链"]
     FREE --> DONE["sync 继续原公开执行<br/>detach 完成本次清理"]
+    FLUSH --> DONE
 ```
 
 仿真 store 的精确 SMC、hook 返回及执行跳转归 [UC 集成补丁](../execute.md#unicorn-集成补丁)。发布者不直接操作其它正在运行的 Uc，不挂起线程；GUEST 发布后沿真实调用链返回 HOST 才消费，原本已在 HOST 的公开 UC 写入保持其同步完成契约。
@@ -104,11 +108,14 @@ flowchart LR
     UC["各 Uc<br/>自有 TB / TLB"]
     RECORD["线程记录的 cache 字段<br/>登记节点存储"] -->|cache 叶锁内借用串链| INDEX["cache_registrations"]
     INDEX -->|pending 引用| EVENTS["cache.c 持有事件链<br/>范围发布后只读，引用数受 cache 锁保护"]
+    INDEX -->|flush_all| UC
     EVENTS -->|所属 HOST 消费| UC
-    EVENTS -->|最后引用消费或注销| FREE["锁内摘链，锁外释放"]
+    EVENTS -->|最后引用消费、折叠或注销| FREE["锁内摘链，锁外释放"]
 ```
 
-每个登记节点的待消费事件链以 `CACHE_PENDING_LIMIT` 个节点为限。发布使某节点未消费事件达到上限时，发布者以 `all` 事件取代本次范围事件，并在同一叶锁内把该节点的待消费起点设为该 `all` 事件、撤销该节点对先前待消费事件的引用；折叠只改变该节点自身，不改变其它节点的消费进度。消费该 `all` 事件清除全部 TB 与 TLB，覆盖被折叠的范围事件。
+发布使某个登记节点达到 `CACHE_PENDING_LIMIT` 时，发布者在同一叶锁内撤销该节点的待消费引用，清空 `pending` 并置位 `flush_all`。该 Uc 直到所属 HOST 取走标记前的变更均由这一次全清覆盖。其他节点继续领取本次变更的原事件。显式全清或跨度过大的范围仍由共享事件的 `all` 字段交付。
+
+所属 HOST 在锁内取走当前局部全清标记或待消费事件范围，随后在锁外失效缓存。局部全清无事件引用需要归还。事件范围的引用保持到实际消费结束。取走请求后发生的新变更由发布者写入该节点的下一次待消费状态。
 
 `struct runtime_cache_event`、`struct runtime_cache_registration` 的类型定义见[缓存事件与登记内部声明](#缓存事件与登记内部声明)。唯一事件链和登记节点由 `cache.c` 管理。PE32 的 AMD64 NT handler 在实际系统调用完成后，通过固定入口向 PE32 缓存所有者交付完整失效范围或全清请求。该所有者使用现有登记节点发布事件，所属 HOST 在执行边界消费。 [内存 handler](../handler/memory_hook.md#指令缓存同步)
 
@@ -119,14 +126,14 @@ static runtime_cache_registration_t * cache_registrations;
 
 ### 实例缓存登记接口
 
-调用方无项目锁、非 VEH；cache 锁只保护登记、pending 和引用数，不在锁内运行 Unicorn。登记节点经 `common_thread_tls()->record` 定位，见[线程记录](../thread.md#线程身份索引)。
+调用方无项目锁、非 VEH；cache 锁保护登记、待消费状态和引用数，所属 HOST 在锁外失效 TB/TLB。登记节点经 `common_thread_tls()->record` 定位，见[线程记录](../thread.md#线程身份索引)。
 
 ```mermaid
 flowchart LR
     CREATE["HOST：本线程唯一 Uc 创建<br/>CPU attach 完成"] --> ATTACH["runtime_cache_attach(uc)<br/>cache 锁内登记记录 cache 字段"]
-    ATTACH --> LIVE["停止 / 返回保留登记及 pending<br/>下次 HOST 执行边界继续消费"]
+    ATTACH --> LIVE["停止 / 返回保留登记及待消费状态<br/>下次 HOST 执行边界继续消费"]
     LIVE --> CLOSE["Uc 关闭 / 线程回收"]
-    CLOSE --> DETACH["本线程当前 HOST/GUEST：runtime_cache_detach()<br/>锁内摘链、撤销 pending 引用"]
+    CLOSE --> DETACH["本线程当前 HOST/GUEST：runtime_cache_detach()<br/>锁内摘链、撤销 pending 引用并清除局部全清标记"]
     DETACH --> FREE["锁外释放已无人引用事件<br/>随后才释放 Uc 或结束线程"]
 ```
 
@@ -138,8 +145,8 @@ static runtime_cache_event_t * cache_retire(void);
 /* 调用方已释放 cache 锁；消费 events 链的所有权。 */
 static void cache_events_free(runtime_cache_event_t * events);
 /* HOST/GUEST，调用方无项目锁、非VEH；begin/end/all来自实际变更。
- * 跨度页数超过 CACHE_RANGE_PAGE_LIMIT 或某登记节点未消费事件达到 CACHE_PENDING_LIMIT 时按 all 发布；
- * 折叠只推进该节点起点并撤销其旧引用；分配失败沿 common，不撤销已完成的 Windows 变更。 */
+ * 跨度页数超过 CACHE_RANGE_PAGE_LIMIT 时按 all 发布；登记节点积压达到 CACHE_PENDING_LIMIT 时
+ * 撤销该节点引用并记录局部全清。分配失败沿 common。 */
 static void cache_publish(uint64_t begin, uint64_t end, bool all);
 ```
 

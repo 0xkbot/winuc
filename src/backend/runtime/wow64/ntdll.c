@@ -109,7 +109,7 @@ static void ntdll_init(void)
         wow64_native_failure_status("RtlAddFunctionTable", (NTSTATUS)0xc0000001u);
 }
 
-NTSTATUS wow64_native_init(uint32_t context_offset, uint32_t nx_offset,
+NTSTATUS wow64_native_init(uint32_t context_offset, uint32_t nx_cpu_offset, uint32_t nx_flags_offset,
     uint64_t xstate, runtime_cpu_segment_t * amd64_code, uint64_t *failed_operation)
 {
     native_ntdll = ntdll_base();
@@ -125,7 +125,7 @@ NTSTATUS wow64_native_init(uint32_t context_offset, uint32_t nx_offset,
     ntdll_init();
     wow64_native_region_init();
     wow64_exception_init();
-    wow64_native_context_initialize(context_offset, nx_offset, xstate, amd64_code);
+    wow64_native_context_initialize(context_offset, nx_cpu_offset, nx_flags_offset, xstate, amd64_code);
     wow64_native_memory_handler_init();
     wow64_native_api_initialize();
     return 0;

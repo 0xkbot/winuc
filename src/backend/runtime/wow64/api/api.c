@@ -233,13 +233,12 @@ gaddr_t wow64_native_api_capture(const runtime_cpu_state_t *cpu, gaddr_t target,
     gaddr_t result_address = 0;
     if (signature && signature->ret.type && signature->ret.location->mode == API_ABI_INDIRECT)
         value_fetch(&source, signature->ret.location, sizeof(result_address), (uint8_t *)&result_address);
-    size_t length = native_strlen(function->name) + 1;
-    char * name = wow64_x86_alloc(length);
-    memcpy(name, function->name, length);
+    uint8_t * arguments = NULL;
+    char * name = call_capture_data(function->name, &source, signature, wow64_x86_alloc, &arguments);
     *observation = (wow64_call_observation_t){
         .name = (gaddr_t)(uintptr_t)name,
         .signature = (gaddr_t)(uintptr_t)signature,
-        .arguments = (gaddr_t)(uintptr_t)(signature ? call_capture_arguments(&source, signature, wow64_x86_alloc) : NULL),
+        .arguments = (gaddr_t)(uintptr_t)arguments,
         .return_pc = return_pc,
         .result_address = result_address,
     };

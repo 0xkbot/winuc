@@ -96,31 +96,32 @@ void wow64_region_remove(gaddr_t p, uint64_t n)
 }
 
 #if defined(WINUC_WOW64_NATIVE)
-/* The PE32 owner publishes a 32-bit pointer. VEH may borrow this table from
- * an AMD64 GUEST stack and shares the owner's reader lifetime protocol. */
+/* AMD64 VEH and handlers borrow the PE32 owner's published table with
+ * the owner's reader count and 32-bit root. */
 extern _Atomic(uint32_t) region_low_current_table;
 extern _Atomic(uint64_t) region_low_readers;
 extern const uint32_t region_low_blocks_offset;
 
-static bool wow64_low_lookup(gaddr_t address, region_info_t * out)
+static bool wow64_low_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop)
 {
     atomic_fetch_add(&region_low_readers, 1);
     const BYTE * table = (const void *)(uintptr_t)atomic_load(&region_low_current_table);
     const region_info_t * blocks = (const void *)(table + region_low_blocks_offset);
     uint64_t count = *(const uint64_t *)table;
-    uint64_t index = region_blocks_lower_bound(blocks, count, address);
-    bool found = index < count && address >= blocks[index].base;
-    if (found) *out = blocks[index];
+    bool found = region_blocks_lookup_span(blocks, count, address, limit, out, stop);
     atomic_fetch_sub(&region_low_readers, 1);
     return found;
 }
 #else
-#define wow64_low_lookup region_lookup
+#define wow64_low_lookup_span region_lookup_span
 #endif
 
 bool wow64_region_lookup(gaddr_t p, region_info_t * out)
 {
-    if (p < REGION_LOW_LIMIT) return wow64_low_lookup(p, out);
+    if (p < REGION_LOW_LIMIT) {
+        gaddr_t stop = 0;
+        return wow64_low_lookup_span(p, REGION_LOW_LIMIT, out, &stop);
+    }
     const high_region_table_t * table = region_table_borrow();
     uint64_t index = region_lower_bound(table, p);
     bool found = index < table->count && p >= table->blocks[index].base;
@@ -131,10 +132,8 @@ bool wow64_region_lookup(gaddr_t p, region_info_t * out)
 
 bool wow64_region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop)
 {
-#if !defined(WINUC_WOW64_NATIVE)
     if (address < REGION_LOW_LIMIT)
-        return region_lookup_span(address, address + region_low_size(address, limit - address), out, stop);
-#endif
+        return wow64_low_lookup_span(address, address + region_low_size(address, limit - address), out, stop);
     return table_lookup_span(address, limit, out, stop);
 }
 

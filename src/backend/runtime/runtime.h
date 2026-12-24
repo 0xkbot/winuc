@@ -31,9 +31,6 @@ typedef struct runtime_host_tls {
     gaddr_t runtime_thread_host_stack_allocation;    /* thread：线程自有 HOST 栈分配基址 */
     context_thread_env_t context;                    /* context：两端线程环境保存值、续行槽与 NX 输入，类型见 context 的线程环境保存值声明 */
     call_state_t call;                               /* call：普通调用与 syscall 共用，仅 HOST 读写 */
-#if !defined(_WIN64)
-    wow64_nx_storage_t wow64_nx;
-#endif
 } runtime_host_tls_t;
 
 /* runtime/thread.c 的 HOST 承载版本唯一定义；与上述完整布局使用同源头。 */

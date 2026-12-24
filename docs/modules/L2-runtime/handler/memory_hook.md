@@ -198,7 +198,7 @@ flowchart TD
     RESULT -->|成功| KIND{操作}
     KIND -->|分配| ALLOC[alloc_commit：撤 X；region_allocate]
     KIND -->|改权| PROTECT[memory_commit_protection：撤 X、更新元数据并修正旧保护]
-    KIND -->|查询| QUERY[query_view：修正 Protect / AllocationProtect / RegionSize]
+    KIND -->|查询| QUERY[memory_query_view：修正 Protect / AllocationProtect / RegionSize]
     KIND -->|映射| MAP[memory_mapping_prepare / publish：按实际保护撤 X 并登记]
     KIND -->|release| FREE[memory_release：撤销脚本归属、移除 region]
     KIND -->|解除映射| UNMAP[region_remove]
@@ -318,9 +318,9 @@ Win32 原调用返回非 NULL，或 Nt 原调用满足 `NT_SUCCESS`（含 `STATU
 
 ### 改权
 
-调用前，HOOK 用 `region_lookup` 读取首页状态。如果首页在 region 内且 `host_x` 为 false，HOOK 会在本次调用栈上保存该块的 `current_x`，用于在成功后修正旧保护输出。
+承载 ABI 的 HOOK 在原调用前读取请求首页的 region 状态。PE32 的 AMD64 原生 HOOK 在原调用成功后、发布新权限前读取系统回写基址的 region 状态。首页受管且 `host_x` 为 false 时，使用该次读取的 `current_x` 修正旧保护输出。
 
-原 Windows 调用成功后，`memory_commit_protection` 先对完整实际生效范围调用一次 `region_protect`，更新既有块的当前 X、保留 `allocation_x` 和 `host_x`，再遍历处理各块撤 X 与缺口登记，最后对完整实际生效范围发布一次缓存失效。Win32 入口根据原请求对齐范围；NT 入口读取系统回写的基址和长度。
+原 Windows 调用成功后，承载路径的 `memory_commit_protection` 与 AMD64 原生路径的 `memory_protection_commit` 先按完整实际生效范围更新既有块的当前 X，保留 `allocation_x` 和 `host_x`。随后每轮在系统区段、region 块或缺口和请求范围中取最早的末端，处理撤 X 与缺口登记，再从该地址继续。各路径由实际 ABI 调用系统改权，Windows 按页施加权限。完成后对完整实际生效范围发布一次缓存失效。Win32 入口根据原请求对齐范围，NT 入口读取系统回写的基址和长度。
 
 | 请求 | 原调用 | 成功后 |
 |---|---|---|
@@ -335,7 +335,7 @@ Win32 原调用返回非 NULL，或 Nt 原调用满足 `NT_SUCCESS`（含 `STATU
 
 ### 基本查询
 
-VirtualQuery(Ex) 返回非零，或 NtQueryVirtualMemory 以 `MemoryBasicInformation` 成功后，HOOK 对 `MEM_FREE` 输出保持原样。对于其余基本查询输出，HOOK 保留本次 Windows 返回的原始 Protect / AllocationProtect，以 BaseAddress 为首个采样页，在原生区段内跳到每个 region 块或缺口末端对应的下一采样页。每段都使用同一对原始保护值计算最终可见值。
+VirtualQuery(Ex) 返回非零，或 NtQueryVirtualMemory 以 `MemoryBasicInformation` 成功后，HOOK 对 `MEM_FREE` 输出保持原样。对于其余基本查询输出，两种 ABI 共用 `memory_query_view`，直接处理各自原生布局的 `MEMORY_BASIC_INFORMATION`。函数保留本次 Windows 返回的原始 Protect / AllocationProtect，以 BaseAddress 为首个采样页，在原生区段内跳到每个 region 块或缺口末端对应的下一采样页。每段都使用同一对原始保护值计算最终可见值。
 
 | 当前页归属 | 可见 Protect | 可见 AllocationProtect |
 |---|---|---|
@@ -409,9 +409,6 @@ static void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buff
 ```c
 /* runtime/handler/memory_hook.c 的文件私有声明。 */
 static bool alloc_commit(DWORD type, DWORD protect, gaddr_t base, uint64_t n); /* 提交实际分配效果；返回是否发生我方 NX 干预供日志使用。 */
-/* 转换我方执行权限影子。 */
-static DWORD memory_host_protection(DWORD protection);
-static DWORD memory_guest_protection(DWORD protection, bool executable);
 /* 原缓存刷新已经成功；按请求的实际映射类型发布范围或全清事件。
  * 内部查询失败沿 common。 */
 static void cache_flush_request(const void *address, SIZE_T size);
@@ -419,7 +416,14 @@ static void cache_flush_request(const void *address, SIZE_T size);
  * release / 解除映射在原调用前使用；Win32 零长度 decommit 在原调用成功后使用仍保留的 reservation。
  * 查询失败沿本章内部失败边界。 */
 static void allocation_range(gaddr_t address, gaddr_t *base, uint64_t *n);
-static void query_view(MEMORY_BASIC_INFORMATION64 * info); /* 统一64位内部查询值修正；外部32位输出仅在实际API交付处转换，不改系统查询结果状态。 */
+```
+
+```c
+/* 两个 handler 单元编译的 memory_query_view.h。 */
+static DWORD memory_host_protection(DWORD protection);
+static DWORD memory_guest_protection(DWORD protection, bool executable);
+/* 原系统调用成功后，按各 ABI 的本机布局修正保护值和 RegionSize。 */
+static void memory_query_view(MEMORY_BASIC_INFORMATION *info);
 ```
 
 ```c
@@ -430,15 +434,12 @@ enum { NAME_BYTES = 0x10000, WRITE_CHUNK = 0x10000 };
 ```c
 /* wow64/handler/memory_hook.c 的本机 GUEST 助手。地址及长度以完整数值交付。 */
 static bool memory_is_current_process(HANDLE process);
-static DWORD memory_host_protection(DWORD protection);
-static DWORD memory_guest_protection(DWORD protection, bool executable);
 static void memory_query(gaddr_t address, MEMORY_BASIC_INFORMATION *info);
 static void memory_remove_x(gaddr_t address, uint64_t size, DWORD protection);
 static NTSTATUS memory_allocation_range(gaddr_t address, gaddr_t *base, uint64_t *size);
 static void memory_unmap_commit(gaddr_t base, uint64_t size, NTSTATUS range_status);
 static void memory_allocation_commit(gaddr_t base, uint64_t size, DWORD type, DWORD protection);
 static bool memory_protection_commit(gaddr_t base, uint64_t size, DWORD protection);
-static void memory_query_view(MEMORY_BASIC_INFORMATION *info);
 static void memory_flush_request(gaddr_t address, uint64_t size);
 static void memory_mapping_commit(gaddr_t base, uint64_t size);
 static void memory_archive_close(HANDLE file);

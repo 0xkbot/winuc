@@ -4,12 +4,6 @@
 #include "../context/context.h"
 
 #if !defined(_WIN64)
-#include "nx_layout.h"
-
-typedef struct wow64_nx_storage {
-    _Alignas(WOW64_NX_INPUT_ALIGN) unsigned char storage[WOW64_NX_INPUT_SIZE];
-} wow64_nx_storage_t;
-
 /* TEB32.WowTebOffset is a signed displacement to this thread's TEB64. */
 static inline gaddr_t wow64_teb64_address(gaddr_t teb32)
 {
@@ -21,8 +15,8 @@ static inline gaddr_t wow64_teb64_address(gaddr_t teb32)
 /* PE32 HOST calls on its existing stack. The AMD64 functions borrow outputs
  * only for this call; VM operations report the actual NT status. */
 /* A diagnostic binding failure returns the operation's static PE32 image address. */
-NTSTATUS wow64_init(uint32_t context_offset, uint32_t nx_offset, uint64_t xstate,
-    runtime_cpu_segment_t * amd64_code, uint64_t *failed_operation);
+NTSTATUS wow64_init(uint32_t context_offset, uint32_t nx_cpu_offset, uint32_t nx_flags_offset,
+    uint64_t xstate, runtime_cpu_segment_t * amd64_code, uint64_t *failed_operation);
 /* Borrows the original PE32 HOST frame while the normal native continuation is active. */
 runtime_cpu_state_t * wow64_context_cpu(gaddr_t environment);
 void wow64_context_start_x86(runtime_cpu_state_t *cpu, context_teb_views_t *views,

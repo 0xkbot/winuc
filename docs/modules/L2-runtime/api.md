@@ -656,9 +656,9 @@ typedef struct wow64_api_binding {
 } wow64_api_binding_t;
 
 typedef struct wow64_call_observation {
-    gaddr_t name;           /* 交给 PE32 待返回记录持有的名称副本。 */
+    gaddr_t name;           /* 名称副本，也是交给 PE32 待返回记录的唯一分配基址。 */
     gaddr_t signature;      /* AMD64 签名地址，0 表示仅记录名称。 */
-    gaddr_t arguments;      /* 交给 PE32 待返回记录持有的原始实参区。 */
+    gaddr_t arguments;      /* 同一分配内的实参区地址，无实参字节时为 0。 */
     gaddr_t return_pc;      /* 本次实际返回的日志匹配地址。 */
     gaddr_t result_address; /* 原调用的间接返回缓冲区地址。 */
 } wow64_call_observation_t;
@@ -676,7 +676,7 @@ char *wow64_native_api_format(const runtime_cpu_state_t *cpu, gaddr_t signature,
 char *wow64_native_format_wide(const wchar_t *text, uint64_t count);
 ```
 
-受管代码交回 HOST 后，`call_return` 使用同一待返回规则识别实际返回。AMD64 记录由 AMD64 HOST 使用原入口签名解码返回现场和已存实参并格式化，日志仍由 PE32 的统一 trace 写入。记录保存的签名归属与返回点模式无关。AMD64 HOST 经现有 PE32 分配接口取得名称和实参。返回格式化的转码、字符缓存及生成中的文本由 AMD64 分配和归还。完成的 UTF-8 行复制到本次 PE32 堆缓冲，PE32 call 消费并释放其持有的缓冲。
+受管代码交回 HOST 后，`call_return` 使用同一待返回规则识别实际返回。AMD64 记录由 AMD64 HOST 使用原入口签名解码返回现场和已存实参并格式化，日志仍由 PE32 的统一 trace 写入。记录保存的签名归属与返回点模式无关。AMD64 HOST 在采集入口调用一次 PE32 分配接口，将名称与实参放在同一块内存。返回格式化的转码、字符缓存及生成中的文本由 AMD64 分配和归还。完成的 UTF-8 行复制到本次 PE32 堆缓冲，PE32 call 消费并释放其持有的缓冲。
 
 ## 调用与返回控制流
 
@@ -703,7 +703,7 @@ flowchart TD
 
 ## 待返回状态与接口
 
-两种构建都由本线程的 `runtime_host_tls_t.call` 持有一条记录栈。记录自入口起持有名称副本和实参字节区，签名只读借用至记录结束。格式化器在实际返回时按入口签名解释这些字节及返回值。
+两种构建都由本线程的 `runtime_host_tls_t.call` 持有一条记录栈。每条记录自入口起持有一块分配，存放含 NUL 的名称副本及紧接其后的实参字节区。名称指针是分配基址，实参指针借用块内字节，签名只读借用至记录结束。格式化器在实际返回时按入口签名解释这些字节及返回值。
 
 PE32 记录可携带 AMD64 签名引用，签名归属只选择解释入口签名的实现。AMD64 签名引用由 PE32 保存为完整地址数值并交还 AMD64 实现解释。下面的匹配、保留与释放规则适用于这两种记录。
 
@@ -711,7 +711,7 @@ PE32 记录可携带 AMD64 签名引用，签名归属只选择解释入口签�
 /* 本线程 runtime_host_tls_t.call 持有；只有 HOST 的 call 路径读写，无跨线程共享。
  * 记录只观察日志，不控制调用、栈恢复或续行；生命周期见待返回记录与范围图。 */
 typedef struct call_pending {
-    char * name; // 实际绑定名称的自有副本，不借用可卸载模块的名称区
+    char * name; // 实际绑定名称副本，也是记录拥有的分配基址
 #if !defined(_WIN64)
     bool format_via_wow64; // 返回时交由 WoW64 的 AMD64 日志路径格式化
     union {
@@ -721,7 +721,7 @@ typedef struct call_pending {
 #else
     const api_signature_t * signature; // 进程期生成签名的只读借用；无签名为 NULL
 #endif
-    uint8_t * arguments; // 入口保存的实参值字节区；布局及所有权见下文，不保存指针目标内容
+    uint8_t * arguments; // 借用 name 分配内的实参字节，无实参字节时为 NULL
     gaddr_t return_pc;      /* 入口提供的实际返回边界：普通调用取真实帧返回地址，系统调用取原续行；只供日志 PC 匹配 */
     gaddr_t result_address; /* ret 为 INDIRECT 时的隐藏返回缓冲区地址，入口读取；无签名、void 或直接返回为 0 */
 } call_pending_t;
@@ -745,20 +745,20 @@ state 和 pending 的普通指针使用承载 ABI 宽度；返回 PC 和 GUEST �
 flowchart TD
     ENTER["HOST：内层退出后的 call_prepare<br/>输入函数项只借用至准备返回"] --> HIT{"地址 / 服务号监控项命中？"}
     HIT -->|否| ORIGINAL["交给实际原生调用，无日志记录"]
-    HIT -->|是| CAPTURE["common 私有堆取得 name / arguments<br/>复制实际名称，按签名保存逻辑实参<br/>void 及无签名名称调用同样记录，入口不打印"]
-    CAPTURE --> OWN["本线程 TLS 的 call_state 持有 pending 数组<br/>记录拥有名称、实参区；借用进程期 signature<br/>隐藏返回对象只保存借用地址"]
+    HIT -->|是| CAPTURE["从承载 ABI 私有堆分配一次<br/>复制实际名称，按签名保存逻辑实参<br/>void 及无签名名称调用同样记录，入口不打印"]
+    CAPTURE --> OWN["本线程 TLS 的 call_state 持有 pending 数组<br/>name 持有分配，arguments 借用块内字节<br/>签名与隐藏返回对象按原期限借用"]
     OWN --> NATIVE["恢复 GUEST，进入 handler / 原 Windows 目标<br/>真实调用帧与异常展开归 Windows"]
     NATIVE -->|返回 / callback / 处理器进入受管代码| NX["NX → HOST：runtime 提供已有返回现场"]
     NX --> MATCH{"call_return：从栈顶向下<br/>首条 return_pc 等于实际 PC？"}
     MATCH -->|无| KEEP["记录栈不变，继续执行"]
-    MATCH -->|有| DROP["逐条释放其上记录的 name / arguments<br/>未观察到返回的调用不补打印"]
+    MATCH -->|有| DROP["逐条释放其上记录的 name 分配<br/>未观察到返回的调用不补打印"]
     DROP --> PRINT["取出匹配记录：保存参数 + 实际返回值<br/>call_log_complete → trace 同步一行输出"]
-    PRINT --> FREE["释放匹配记录的 name / arguments<br/>结束隐藏返回地址的借用"]
+    PRINT --> FREE["释放匹配记录的 name 分配<br/>结束隐藏返回地址的借用"]
     NATIVE -->|分析停止 / 公开执行返回 / 未处理通知| STOP["同一 state 保留所有在途记录<br/>不认定原调用或 Windows 展开已经完成"]
     STOP -->|继续执行 / Windows callback| NATIVE
     OWN -->|Uc 关闭或线程退出| CLOSE["runtime_close / runtime_thread_detach<br/>call_close 释放本线程记录栈"]
     STOP -->|Uc 关闭或线程退出| CLOSE
-    CLOSE --> EMPTY["释放剩余 name / arguments 和 pending 数组<br/>清零指针、计数和容量，不补打印"]
+    CLOSE --> EMPTY["按 name 释放剩余记录的分配，再释放 pending 数组<br/>清零指针、计数和容量，不补打印"]
     CAPTURE -->|实际存储分配失败| FAIL["发现处沿 common 致命边界处理"]
 ```
 
@@ -782,7 +782,7 @@ void call_close(call_state_t * state);
 | [runtime_close](execute.md#实例关闭) | 撤销缓存和 Uc 登记后调用 `call_close(&tls->call)`，随后释放脚本内存和实例栈。线程记录和日志句柄继续保留。 |
 | [runtime_thread_detach](thread.md#线程登记与回收) | 已配对线程在完成所属 Uc 的收尾后调用 `call_close(&tls->call)`。先前已关闭 Uc 时该状态为空。随后释放线程自有存储、关闭日志句柄并解除配对。 |
 
-`call_close` 对每条仍由栈持有的记录释放名称副本及已分配的实参字节区，再释放数组。签名图和隐藏返回缓冲区均只结束借用。释放过程无需访问 Uc、签名内容或 GUEST 内存，也不输出调用结果。[线程日志句柄](../L1-common/trace.md#线程日志句柄声明)由 thread 管理。
+`call_close` 对每条仍由栈持有的记录按 `name` 释放该记录的分配，再释放数组。签名图和隐藏返回缓冲区均只结束借用。释放过程无需访问 Uc、签名内容或 GUEST 内存，也不输出调用结果。[线程日志句柄](../L1-common/trace.md#线程日志句柄声明)由 thread 管理。
 
 ## 调用准备与日志
 
@@ -930,20 +930,20 @@ typedef struct value_place {
 下列函数在 HOST、无项目锁、非 VEH；入口只按 ABI 取得实参逻辑值，返回格式化使用保存字节及实际返回现场。私有存储取得、日志写入可能同步阻塞，不执行 guest，不为日志改变实际参数传递。字段和指针目标按下文的类型及格式规则展示。普通调用与系统调用共用本页的调用准备、入口采集、待返回栈、返回匹配及统一格式化；入口差异不保留为持久模式字段。
 
 ```c
-/* call.c 私有；共同记录步骤按实际入口 ABI 采集，普通调用与 syscall 共用。
- * source 只借用本次入口，其中 syscall 选择原门寄存器，signature 为进程期只读借用，无签名时调用方不调用本函数。
- * 返回按声明顺序拼接的逻辑实参值；零形参返回 NULL。只保存指针数值，ABI 间接按值对象按逻辑值采集。
- * 存储由调用方待返回记录接手，匹配消费、丢弃或关闭时 common_free；实际分配失败沿 common 边界。 */
-static uint8_t * call_capture_arguments(const abi_source_t * source, const api_signature_t * signature,
-    void * (*allocate)(uint64_t));
+/* call_format.h 私有；按实际入口 ABI 采集，普通调用与 syscall 共用。
+ * name、source 和可空的 signature 只借用至返回。allocate 使用承载 ABI 私有堆。
+ * 返回含 NUL 名称副本的分配基址。实参字节按签名顺序紧随名称，arguments 借用块内字节，无实参字节时为 NULL。
+ * 存储由调用方待返回记录接手，匹配消费、丢弃或关闭时释放基址。实际分配失败沿 common 边界。 */
+static char * call_capture_data(const char * name, const abi_source_t * source,
+    const api_signature_t * signature, void * (*allocate)(uint64_t), uint8_t ** arguments);
 /* call.c 私有；唯一 call_return 匹配实际返回后调用，普通调用与 syscall 共用。
- * name、signature、arguments 借用至同步打印结束；无签名只打印名称，void 不读取返回值。
- * arguments 为上面入口保存的逻辑值，result_address 为适用的隐藏返回缓冲区地址；直接返回为 0。
- * 名称、参数和返回值在本函数内组成同一行；DIRECT 从 uc 取值，INDIRECT 读 result_address。
+ * record 借用至同步打印结束；无签名只打印名称，void 不读取返回值。
+ * 名称、参数和返回值在本函数内组成同一行；DIRECT 从 uc 取值，INDIRECT 读记录保存的 result_address。
  * uc 已持有实际返回现场，不恢复入口寄存器或重读旧参数栈；不取得这些对象所有权。
  * 只在匹配到实际返回时调用；本函数不弹出记录，调用方打印后释放记录的自有存储。 */
-static void call_log_complete(const char * name, const api_signature_t * signature,
-    const uint8_t * arguments, gaddr_t result_address, uc_engine * uc);
+static void call_log_complete(const call_pending_t * record, uc_engine * uc);
+/* call.c 私有；完成消费或丢弃后释放 record->name 指向的分配，块内实参借用随之结束。 */
+static void record_release(call_pending_t * record);
 ```
 
 ```c
@@ -995,7 +995,7 @@ static text_t format_call(const api_signature_t * signature, const uint8_t * arg
     gaddr_t result_address, const abi_source_t * source);
 /* 共同 call_prepare 内部的记录步骤。
  * source/function 只借用至返回；复制名称、采集实参及适用的隐藏结果地址，追加同一 state。
- * return_pc 只供日志匹配，自有名称与实参存储归新增记录；不跨调用借用函数项。 */
+ * return_pc 只供日志匹配，包含名称与实参的分配归新增记录；不跨调用借用函数项。 */
 static void record_call(call_state_t * state, const api_export_t * function,
     const abi_source_t * source, gaddr_t return_pc);
 ```
@@ -1006,7 +1006,7 @@ API 日志统一在实际返回时打印 `函数名(参数内容, ...) 返回=<�
 
 有签名时，入口按生成的位置图采集全部已声明实参；无签名时只保存名称及返回匹配信息，实际返回只打印名称，不带括号，不把未知参数表示为零参数。原调用和业务 HOOK 按既定流程执行，记录不驱动参数传递。句柄保存其原值，返回打印按声明宽度解释；指针参数保存地址，不保存其目标的入口内容快照。
 
-`call_capture_arguments` 在实际入口消费 CPU 和参数栈，AMD64 系统调用首参从 R10 取值。返回时的 `format_argument` 使用记录保存的逻辑值，不再从返回 CPU 或旧栈重取入口实参。直接返回值从已有实际返回 CPU 读取，间接返回值使用入口保存的隐藏缓冲区地址。生成布局见[ABI 位置与取值](#abi-位置与取值)。
+`call_capture_data` 在实际入口消费 CPU 和参数栈，AMD64 系统调用首参从 R10 取值。返回时的 `format_argument` 使用记录保存的逻辑值，不再从返回 CPU 或旧栈重取入口实参。直接返回值从已有实际返回 CPU 读取，间接返回值使用入口保存的隐藏缓冲区地址。生成布局见[ABI 位置与取值](#abi-位置与取值)。
 
 API 日志展示调用参数和返回值，参数按既定类型和格式展示。指针目标的展开遵循下表，不引入成功状态、有效长度、异步完成情况或输入对象寿命的解引用判定。不为日志增加参数合法性预查、读权限探测或系统代读。
 
@@ -1130,7 +1130,7 @@ UI 自动确认的行为归 [ui](handler/ui.md#ui-自动确认)。直接确认�
 - `api_match` / `api_match_syscall` 返回所属模式函数项的只读借用，至所属模块实际移除有效；静态入口、名称及签名按各自来源期限使用。调用方不跨实际卸载保留动态函数项。
 调用记录的持有与回收见[待返回记录与范围](#待返回记录与范围)。
 
-- 返回格式化文本（text_t）、返回值临时字节区与 value_place_t 只活在本次格式化帧内；入口实参字节区由 pending 持有至消费。位置视图和 CPU 借用不写入 pending。
+- 返回格式化文本（text_t）、返回值临时字节区与 value_place_t 只活在本次格式化帧内；pending 持有包含名称与实参的分配直至消费。位置视图和 CPU 借用不写入 pending。
 - API 统一行由真实返回匹配路径唯一写出，干预动作行由所属 handler 写出；入口只保存数据，不设重复输出或去重标记。
 
 ## 失败边界

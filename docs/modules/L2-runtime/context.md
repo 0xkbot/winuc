@@ -627,13 +627,13 @@ static LONG CALLBACK context_veh(EXCEPTION_POINTERS *info);
 
 ### NX 输入的保存与消费
 
-VEH 在改写系统安装记录的 PC、SP 或标志前，按原 Windows CONTEXT 的有效组取得 HOST 随后实际导入所需的值。PE32 的普通 x86 与 AMD64 往返将交回的实际有效组交给本次 `context_switch` 的 `guest_cpu`。PE32+ 的 HOST 续行使用已有的 `context_nx_cpu` 和 `context_nx_flags` 输入导入 Uc。首次 AMD64 NX 使用同一 PE32 静态 TLS 的 `wow64_nx`，由 AMD64 VEH 在原系统借用期内保存本机现场及实际 AVX 数据。AMD64 GUEST 落点消费这份 SDK 记录并结束其有效期，经原 PE32 线程资源调用将数值现场及有效组写到同一 TLS 块的 `context_nx_cpu` 和 `context_nx_flags`。原记录未交付 AVX 时保留 Uc 已有的对应寄存器组。Uc 始终持有完整 GUEST 逻辑 CPU。
+VEH 在改写系统安装记录的 PC、SP 或标志前，按原 Windows CONTEXT 的有效组取得 HOST 随后实际导入所需的值。PE32 的普通 x86 与 AMD64 往返将交回的实际有效组交给本次 `context_switch` 的 `guest_cpu`。PE32+ 的 HOST 续行与各来源的首次接入使用本线程 `context_nx_cpu` 和 `context_nx_flags` 导入 Uc。首次 AMD64 NX 由 AMD64 VEH 在系统记录借用期内解释本机 SDK 组件，将数值现场及有效组直接写入该线程 PE32 模块 TLS 的这两个字段。首次输入只在系统交付有效 AVX 组时包含 YMM 高半部。普通往返仍沿其实际来源组的合并规则。Uc 始终持有完整 GUEST 逻辑 CPU。
 
 ```c
 /* runtime_host_tls_t.context 的 context_nx_cpu / context_nx_flags，列于 context_thread_env_t。
  * 配对环境建立后两端消费者直接访问同一块；GUEST 经 common_thread_tls() 与 offsetof 访问，不运行 Uc。
- * 首次 NX 使用当前已加载后端模块的同一块。x86 或 PE32+ 的 VEH 直接写数值输入，
- * PE32 的 AMD64 首次 landing 通过已有配对调用发布数值输入。
+ * 首次 NX 的各来源 VEH 直接写本线程后端模块 TLS 的数值输入。
+ * AMD64 VEH 使用 PE32 初始化提供的字段字节偏移。
  * 生产者按来源有效组填值，原CS/段已在CPU表示中，不另存ABI状态。
  * 已配对的 GUEST 直接写 HOST 权威块。uc_win_cpu_state_get 和 uc_win_cpu_state_set 供 VEH 外调用。
  * VEH返回后不再借用原EXCEPTION_POINTERS/CONTEXT；landing只消费已保存值。
@@ -660,41 +660,26 @@ flowchart TD
 
 | 位置 | 允许动作 / 边界 |
 |---|---|
-| VEH | 保存本次现场并改写恢复落点。AMD64 普通往返可写借用的 HOST CPU 值，首次 AMD64 接入写 PE32 TLS 中的 `wow64_nx`。x86 和 PE32+ 按承载格式保存单次输入 |
-| landing | 已有 HOST 续行时安装与 NX 来源同位数的原或等效 HOST 现场及环境。首次接入时按[线程接入流程](thread.md#首次线程接入与资源回收)取得或复用配对资源及 HOST 栈，并建立本次同位数 HOST 入口。PE32 的 AMD64 首次落点在该位数内解释源 SDK 组件 |
+| VEH | 保存本次现场并改写恢复落点。AMD64 普通往返写借用的 HOST CPU 值，首次 AMD64 接入写 PE32 TLS 的数值现场及有效组。x86 和 PE32+ 按承载格式保存单次输入 |
+| landing | 已有 HOST 续行时安装与 NX 来源同位数的原或等效 HOST 现场及环境。首次接入时按[线程接入流程](thread.md#首次线程接入与资源回收)取得或复用配对资源及 HOST 栈，并建立本次同位数 HOST 入口。PE32 的 AMD64 首次落点使用 TLS 输入中的 WoW64 工作寄存器 |
 | guest 自改系统模块 / 权限 | Windows 与 guest 处理；后端不恢复字节或保护 |
 
 ```c
-/* wow64/runtime.h，PE32。容量与对齐取自 AMD64 的 wow64_nx_input_t。 */
-typedef struct wow64_nx_storage {
-    _Alignas(WOW64_NX_INPUT_ALIGN) unsigned char storage[WOW64_NX_INPUT_SIZE];
-} wow64_nx_storage_t;
-
-/* wow64/context/nx.h，AMD64 编译目标。线程静态 TLS 内的单次输入。 */
-typedef struct wow64_nx_input {
-    CONTEXT cpu;
-    DWORD64 xstate;
-    M128A ymm_high[16];
-} wow64_nx_input_t;
-
-/* wow64/context/context.c，AMD64 GUEST 首次落点消费本机 SDK 输入。
- * 返回可合入的真实有效组并结束 input 的本次有效期。 */
-static DWORD read_first_nx(runtime_cpu_state_t *cpu, wow64_nx_input_t *input,
-    const BYTE *teb64, const BYTE *teb32);
-/* 取得线程资源并将数值输入交给 PE32 的同一静态 TLS。cpu 和 work 借用至返回。
- * work 指向本次系统现场的 R13、R14、R15，仅 AMD64 到 x86 的交接汇编读取。
+/* wow64/context/context.c。AMD64 VEH 借用系统现场，填写首次数值输入并返回有效组。 */
+static DWORD save_first_nx(runtime_cpu_state_t *cpu, const CONTEXT *source);
+/* 取得 PE32 线程资源。交接汇编借用 work 中本次的 R13、R14、R15 至返回。
  * 返回配对对象所持的 TEB32 环境保存值，供首次原生 HOST 安装。 */
-context_teb_views_t *wow64_x86_first_thread_open(const runtime_cpu_state_t *cpu, DWORD flags, const uint64_t *work);
-context_teb_views_t *context_wow64_first_thread_open(const runtime_cpu_state_t *cpu, DWORD flags);
+context_teb_views_t *wow64_x86_first_thread_open(const uint64_t *work);
+context_teb_views_t *context_wow64_first_thread_open(void);
 ```
 
-PE32 为单次输入预留 AMD64 编译目标给出的对象大小和对齐所需的字节。AMD64 VEH 与首次 GUEST 落点从同一 TLS 字节区定位本机 SDK 对齐的输入。初始化由 PE32 交付 `context.wow64` 与 `wow64_nx` 相对系统模块 TLS 块的偏移，AMD64 VEH 由实际 TEB32 系统 TLS 原表和后端索引定位该块。系统尚未发布模块 TLS 时，固定 Wine 继续系统分派。见[初始化顺序](../L3-loader/init.md#初始化顺序)。
+初始化由 PE32 交付 `context.wow64`、`context.context_nx_cpu` 和 `context.context_nx_flags` 相对系统模块 TLS 块的字段偏移。AMD64 VEH 由实际 TEB32 系统 TLS 原表和后端索引定位该块。系统尚未发布模块 TLS 时，固定 Wine 继续系统分派。见[初始化顺序](../L3-loader/init.md#初始化顺序)。
 
 ### NX 落点
 
-VEH 将系统安装记录的 PC 改写为与来源 ABI 配套的落点。PE32 的 x86 落点以 x86 SDK 现场交回，AMD64 落点以 AMD64 SDK 现场交回。无可恢复 HOST 续行时，分别进入各自的首次落点。首次 AMD64 落点由系统恢复至原 GUEST 栈，在 VEH 外消费 SDK 输入并沿原线程资源调用交付数值，再用同位数 `NtContinue` 安装 AMD64 HOST 入口。进入 HOST 后，沿固定 ABI 到达 PE32 的线程入口并直接导入 TLS 数值输入。
+VEH 将系统安装记录的 PC 改写为与来源 ABI 配套的落点。PE32 的 x86 落点以 x86 SDK 现场交回，AMD64 落点以 AMD64 SDK 现场交回。无可恢复 HOST 续行时，分别进入各自的首次落点。首次 AMD64 落点由系统恢复至原 GUEST 栈，在 VEH 外取得线程资源并用同位数 `NtContinue` 安装 AMD64 HOST 入口。进入 HOST 后，沿固定 ABI 到达 PE32 的线程入口并直接导入同一份 TLS 数值输入。
 
-AMD64 VEH 先保存原 GUEST CPU 有效组，再设置恢复记录的 `RIP`、`RSP` 和 `RCX`。`RSP` 在原 GUEST 栈上提供 AMD64 C 入口的返回槽和 32 字节 shadow space。普通交回以 `RCX` 交付配对环境，由 `wow64_native_context_landing` 安装原或等效 HOST 现场。首次接入以 `RCX` 交付已定位的 PE32 模块 TLS 块，由 `wow64_native_context_first_landing` 消费单次 NX 输入。首次取得线程资源的 x86 调用和进入 x86 HOST 的首次现场均使用该输入中的 `R13`、`R14`、`R15`，使实际 x86 API 的系统转换继续使用原 WoW64 工作帧。Windows 完成分派后直接进入相应的 C 入口，入口将无调用者的返回槽置零。
+AMD64 VEH 先保存原 GUEST CPU 有效组，再设置恢复记录的 `RIP`、`RSP` 和 `RCX`。`RSP` 在原 GUEST 栈上提供 AMD64 C 入口的返回槽和 32 字节 shadow space。普通交回以 `RCX` 交付配对环境，由 `wow64_native_context_landing` 安装原或等效 HOST 现场。首次接入以 `RCX` 交付已定位的 PE32 模块 TLS 块。首次取得线程资源的 x86 调用和进入 x86 HOST 的首次现场均使用该输入中的 `R13`、`R14`、`R15`，使实际 x86 API 的系统转换继续使用原 WoW64 工作帧。系统整数组缺席时，落点所用的这三个值置零，Uc 合入仍遵循有效组。Windows 完成分派后直接进入相应的 C 入口，入口将无调用者的返回槽置零。
 
 ```c
 /* context.h；VEH 将系统安装记录的 PC 改写为本落点入口，SP 保持本次 GUEST 栈。
@@ -760,7 +745,7 @@ flowchart LR
     LAYOUT -->|只读| INSTALL["实际分配、转换和安装调用点"]
     TLS["本线程 runtime_host_tls_t.context"] -->|持有| ENV["两端非 TLS 环境保存值<br/>栈地址仅借用"]
     TLS -->|持有| HOST["每次唯一活跃 HOST 现场<br/>SDK 存储按实际模式使用"]
-    TLS -->|持有| INPUT["本构建 NX 输入；PE32 另有首次 AMD64 NX 单次输入"]
+    TLS -->|持有| INPUT["同线程 NX 数值现场及有效组"]
     VEH["VEH"] -->|填入来源有效组| INPUT
     INPUT -->|HOST 导入同一 Uc 后结束本次有效期| CPU["Uc 的 GUEST 逻辑 CPU"]
     FRAME["实际交接调用帧"] -->|持有，仅借用至交接完成| TEMP["临时 runtime_cpu_state_t / 系统 CONTEXT"]

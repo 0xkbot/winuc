@@ -1,6 +1,7 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
 #include "../runtime.h"
+#include "memory_query_view.h"
 #include <stdio.h>
 #include <wchar.h>
 #include "sigdb_exports.h"
@@ -31,20 +32,6 @@ NTSYSAPI NTSTATUS NTAPI NtWriteVirtualMemory(HANDLE process, PVOID address, PVOI
 static api_export_define_t kernel32_exports[15];
 static api_export_define_t kernelbase_exports[25];
 static api_export_define_t ntdll_exports[11];
-
-/* These scalar transformations describe only the backend's execution shadow. */
-static DWORD memory_host_protection(DWORD protection)
-{
-    DWORD base = protection & 0xff;
-    return (base & 0xf0 ? base >> 4 : base) |
-        (protection & ~0xffu & ~PAGE_TARGETS_NO_UPDATE);
-}
-
-static DWORD memory_guest_protection(DWORD protection, bool executable)
-{
-    DWORD base = memory_host_protection(protection) & 0xff;
-    return (executable ? base << 4 : base) | (protection & ~0xffu);
-}
 
 /* Queries belong to the current native ABI; no region metadata supplies size. */
 static void allocation_range(gaddr_t address, gaddr_t *base, uint64_t *size)
@@ -84,30 +71,6 @@ static bool alloc_commit(DWORD type, DWORD protect, gaddr_t base, uint64_t size)
     region_allocate(base, span, type, (protect & 0xf0) != 0);
     runtime_cache_invalidate(base, span);
     return removed;
-}
-
-static void query_view(MEMORY_BASIC_INFORMATION64 *info)
-{
-    if (info->State == MEM_FREE) return;
-    DWORD protect = info->Protect, allocation = info->AllocationProtect;
-    gaddr_t start = info->BaseAddress, end = start + info->RegionSize;
-    uint64_t page_mask = (uint64_t)g_page_size - 1;
-    region_info_t first = {0};
-    gaddr_t stop = 0;
-    bool owned = region_lookup_span(start, end, &first, &stop);
-    DWORD visible = owned ? memory_guest_protection(protect, first.current_x) : protect;
-    DWORD allocated = owned ? memory_guest_protection(memory_host_protection(allocation), first.allocation_x) : allocation;
-    info->Protect = visible; info->AllocationProtect = allocated;
-    for (gaddr_t cursor = (stop + page_mask) & ~page_mask; cursor < end;
-        cursor = (stop + page_mask) & ~page_mask) {
-        region_info_t item = {0};
-        bool managed = region_lookup_span(cursor, end, &item, &stop);
-        DWORD current = managed ? memory_guest_protection(protect, item.current_x) : protect;
-        DWORD original = managed ? memory_guest_protection(memory_host_protection(allocation), item.allocation_x) : allocation;
-        if (managed != owned || current != visible || original != allocated) {
-            info->RegionSize = cursor - start; break;
-        }
-    }
 }
 
 static void cache_flush_request(const void *address, SIZE_T size)
@@ -264,28 +227,14 @@ static BOOL WINAPI hook_kernel32_flush_instruction_cache(HANDLE process, LPCVOID
 static SIZE_T WINAPI hook_kernel32_virtual_query(LPCVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T length)
 {
     SIZE_T result = ((__typeof__(&VirtualQuery))(uintptr_t)kernel32_exports[8].function->target)(address, info, length);
-    if (result != 0) {
-        MEMORY_BASIC_INFORMATION *native = info;
-        MEMORY_BASIC_INFORMATION64 view = {0};
-        view.BaseAddress = (uintptr_t)native->BaseAddress; view.AllocationBase = (uintptr_t)native->AllocationBase;
-        view.RegionSize = native->RegionSize; view.Protect = native->Protect; view.AllocationProtect = native->AllocationProtect; view.State = native->State;
-        query_view(&view);
-        native->RegionSize = (SIZE_T)view.RegionSize; native->Protect = view.Protect; native->AllocationProtect = view.AllocationProtect;
-    }
+    if (result != 0) memory_query_view(info);
     return result;
 }
 
 static SIZE_T WINAPI hook_kernel32_virtual_query_ex(HANDLE process, LPCVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T length)
 {
     SIZE_T result = ((__typeof__(&VirtualQueryEx))(uintptr_t)kernel32_exports[9].function->target)(process, address, info, length);
-    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) {
-        MEMORY_BASIC_INFORMATION *native = info;
-        MEMORY_BASIC_INFORMATION64 view = {0};
-        view.BaseAddress = (uintptr_t)native->BaseAddress; view.AllocationBase = (uintptr_t)native->AllocationBase;
-        view.RegionSize = native->RegionSize; view.Protect = native->Protect; view.AllocationProtect = native->AllocationProtect; view.State = native->State;
-        query_view(&view);
-        native->RegionSize = (SIZE_T)view.RegionSize; native->Protect = view.Protect; native->AllocationProtect = view.AllocationProtect;
-    }
+    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) memory_query_view(info);
     return result;
 }
 
@@ -385,14 +334,8 @@ static NTSTATUS NTAPI hook_ntdll_nt_flush_instruction_cache(HANDLE process, PVOI
 static NTSTATUS NTAPI hook_ntdll_nt_query_virtual_memory(HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length, PSIZE_T returned)
 {
     NTSTATUS result = ((__typeof__(&NtQueryVirtualMemory))(uintptr_t)ntdll_exports[5].function->target)(process, address, info_class, info, length, returned);
-    if (NT_SUCCESS(result) && (NtCompareObjects(process, GetCurrentProcess()) == 0) && info_class == MemoryBasicInformation) {
-        MEMORY_BASIC_INFORMATION *native = info;
-        MEMORY_BASIC_INFORMATION64 view = {0};
-        view.BaseAddress = (uintptr_t)native->BaseAddress; view.AllocationBase = (uintptr_t)native->AllocationBase;
-        view.RegionSize = native->RegionSize; view.Protect = native->Protect; view.AllocationProtect = native->AllocationProtect; view.State = native->State;
-        query_view(&view);
-        native->RegionSize = (SIZE_T)view.RegionSize; native->Protect = view.Protect; native->AllocationProtect = view.AllocationProtect;
-    }
+    if (NT_SUCCESS(result) && (NtCompareObjects(process, GetCurrentProcess()) == 0) && info_class == MemoryBasicInformation)
+        memory_query_view(info);
     return result;
 }
 

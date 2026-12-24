@@ -128,7 +128,7 @@ void runtime_thread_detach(void);
 
 两种构建的 `runtime_host_tls_block` 均在 `thread.c` 定义，每个真实线程在系统维护的后端静态 TLS 中有一份实例。HOST 直接访问该对象，GUEST 经 `common_thread_tls()` 借用同一对象。全局身份链借用 `record` 成员，其中的 Uc 槽也是本线程执行所用的槽。
 
-PE32 同一 TLS 块另持有 context 管理的 `wow64_nx` 字节区。存储容量与有效组的期限见[首次 AMD64 NX 输入](context.md#nx-输入的保存与消费)。
+PE32 的首次 AMD64 NX 由 VEH 写入同一 TLS 块中 `context` 持有的数值输入及有效组。生产、消费与有效期见 [NX 输入](context.md#nx-输入的保存与消费)。
 
 ```c
 /* runtime.h；HOST 承载版本在 runtime/thread.c 唯一定义变量 runtime_host_tls_block。
@@ -139,9 +139,6 @@ typedef struct runtime_host_tls {
     gaddr_t runtime_thread_host_stack_allocation;    /* thread：线程自有 HOST 栈分配基址 */
     context_thread_env_t context;                    /* 两端环境、续行槽、NX 输入与 GUEST 仿真 TLS 寻址视图。 */
     call_state_t call;                               /* call：普通调用与 syscall 共用，仅 HOST 读写 */
-#if !defined(_WIN64)
-    wow64_nx_storage_t wow64_nx;                        /* context：首次 AMD64 NX 输入 */
-#endif
 } runtime_host_tls_t;
 
 /* runtime/thread.c 的 HOST 承载版本唯一定义；与上述完整布局使用同源头。 */
@@ -169,7 +166,7 @@ flowchart TD
     CORE -->|无公开调用方且执行意外返回| FATAL["runtime-fault.log 记录实际 uc_err 与原因，终止"]
 ```
 
-首次 AMD64 NX 的系统恢复与 HOST 入口使用 AMD64 SDK 现场。AMD64 GUEST 落点在 VEH 外将本次 SDK 记录转换为数值现场，借已有固定 ABI 调用取得 PE32 线程资源并交付有效组。PE32 在同一静态 TLS 块保存数值输入。到达 AMD64 HOST 入口后，经同一 HOST 端内的 ABI 交接进入 PE32 的 `runtime_thread_entry`，直接向唯一 Uc 合入该输入。先前已关闭 Uc 的线程复用其配对与 HOST 栈，并将新实例登记至原记录。
+首次 AMD64 NX 的系统恢复与 HOST 入口使用 AMD64 SDK 现场。AMD64 VEH 在系统记录借用期内把数值现场和有效组写入 PE32 模块 TLS。AMD64 GUEST 落点在 VEH 外经固定 ABI 取得线程资源。到达 AMD64 HOST 入口后，经同一 HOST 端内的 ABI 交接进入 PE32 的 `runtime_thread_entry`，直接向唯一 Uc 合入该输入。先前已关闭 Uc 的线程复用其配对，按需取得 HOST 栈，并将新实例登记至原记录。
 
 新建 Uc 时，登记后首次读取完整 RIP 触发 Unicorn 的 CPU 初始化。此时尚未导入 NX 输入，首次读取的数值不用于启动。新建和复用路径均在导入完成后通过 `uc->get_pc(uc)` 取得本次起点。
 
@@ -308,7 +305,7 @@ flowchart LR
     STATE -->|内嵌| RECORD["线程记录<br/>身份句柄、承载 ABI 的 TEB、唯一 Uc 槽及缓存节点"]
     INDEX["全局身份链"] -.->|配对期间借用| RECORD
     STATE --> CALL["唯一 call_state<br/>仅 HOST 读写"]
-    STATE --> NX["PE32 首次 AMD64 NX 单次输入"]
+    STATE --> NX["context 的 NX 数值输入及有效组"]
     SYSTEM --> AMD64["AMD64 VEH 按实际 TEB32 与模块偏移定位"]
     AMD64 --> NX
     SYSTEM --> SAMPLE["独立样本模块块"]

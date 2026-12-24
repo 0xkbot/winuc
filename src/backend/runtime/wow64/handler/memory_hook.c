@@ -2,6 +2,7 @@
 #include "backend/runtime/api/api.h"
 #include "backend/runtime/wow64/api/api.h"
 #include "backend/runtime/wow64/memory/region.h"
+#include "backend/runtime/handler/memory_query_view.h"
 #include "sigdb_exports.h"
 #include <string.h>
 
@@ -42,19 +43,6 @@ void wow64_native_memory_handler_init(void)
 static bool memory_is_current_process(HANDLE process)
 {
     return nt_compare_objects(process, WOW64_CURRENT_PROCESS) == 0;
-}
-
-static DWORD memory_host_protection(DWORD protection)
-{
-    DWORD base = protection & 0xff;
-    return (base & 0xf0 ? base >> 4 : base) |
-        (protection & ~0xffu & ~PAGE_TARGETS_NO_UPDATE);
-}
-
-static DWORD memory_guest_protection(DWORD protection, bool executable)
-{
-    DWORD base = memory_host_protection(protection) & 0xff;
-    return (executable ? base << 4 : base) | (protection & ~0xffu);
 }
 
 static void memory_query(gaddr_t address, MEMORY_BASIC_INFORMATION *info)
@@ -119,62 +107,28 @@ static bool memory_protection_commit(gaddr_t base, uint64_t size, DWORD protecti
     bool executable = (protection & 0xf0) != 0;
     bool removed = false;
     wow64_native_region_protect(base, size, executable);
-    for (gaddr_t page = base, end = base + size; executable && page < end;) {
+    for (gaddr_t cursor = base, end = base + size; executable && cursor < end;) {
         MEMORY_BASIC_INFORMATION info = {0};
-        memory_query(page, &info);
+        memory_query(cursor, &info);
         gaddr_t limit = (uintptr_t)info.BaseAddress + info.RegionSize;
         if (limit > end) limit = end;
         DWORD actual = info.State == MEM_COMMIT ? info.Protect : PAGE_NOACCESS;
         bool actual_x = (actual & 0xf0) != 0;
         region_info_t region = {0};
-        bool managed = wow64_native_region_lookup(page, &region);
-        if (managed) {
-            gaddr_t region_end = region.base + region.size;
-            if (region_end < limit) limit = region_end;
-        } else {
-            gaddr_t gap = page + g_page_size;
-            while (gap < limit && !wow64_native_region_lookup(gap, &region))
-                gap += g_page_size;
-            limit = gap;
-        }
+        gaddr_t stop = 0;
+        bool managed = wow64_native_region_lookup_span(cursor, limit, &region, &stop);
         bool host_x = managed ? region.host_x : info.Type == MEM_IMAGE;
         if (actual_x && !host_x) {
             DWORD plain = memory_host_protection(actual);
             if ((actual & 0xff) == PAGE_EXECUTE) plain = (plain & ~0xffu) | PAGE_READONLY;
-            memory_remove_x(page, limit - page, plain);
+            memory_remove_x(cursor, stop - cursor, plain);
             removed = true;
         }
-        if (actual_x && !managed) wow64_native_region_track(page, limit - page, host_x);
-        page = limit;
+        if (actual_x && !managed) wow64_native_region_track(cursor, stop - cursor, host_x);
+        cursor = stop;
     }
     wow64_x86_cache_invalidate(base, size);
     return removed;
-}
-
-static void memory_query_view(MEMORY_BASIC_INFORMATION *info)
-{
-    if (info->State == MEM_FREE) return;
-    DWORD protect = info->Protect;
-    DWORD allocation = info->AllocationProtect;
-    gaddr_t start = (uintptr_t)info->BaseAddress;
-    gaddr_t end = start + info->RegionSize;
-    region_info_t first = {0};
-    bool owned = wow64_native_region_lookup(start, &first);
-    DWORD visible = owned ? memory_guest_protection(protect, first.current_x) : protect;
-    DWORD allocated = owned ? memory_guest_protection(memory_host_protection(allocation), first.allocation_x) : allocation;
-    info->Protect = visible;
-    info->AllocationProtect = allocated;
-    for (gaddr_t cursor = start + g_page_size; cursor < end;) {
-        region_info_t item = {0};
-        bool managed = wow64_native_region_lookup(cursor, &item);
-        DWORD current = managed ? memory_guest_protection(protect, item.current_x) : protect;
-        DWORD original = managed ? memory_guest_protection(memory_host_protection(allocation), item.allocation_x) : allocation;
-        if (managed != owned || current != visible || original != allocated) {
-            info->RegionSize = cursor - start;
-            break;
-        }
-        cursor = managed ? item.base + item.size : cursor + g_page_size;
-    }
 }
 
 static void memory_flush_request(gaddr_t address, uint64_t size)

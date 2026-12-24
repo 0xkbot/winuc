@@ -1,5 +1,4 @@
 #include "backend/runtime/wow64/native.h"
-#include "nx.h"
 #include "backend/runtime/context/context_teb.h"
 
 typedef struct wow64_context_ex wow64_context_ex_t;
@@ -25,7 +24,7 @@ static void (NTAPI * set_extended_mask)(wow64_context_ex_t *, DWORD64);
 static DWORD guest_flags;
 static DWORD64 guest_xstate;
 static ULONG guest_length;
-static uint32_t tls_slot_offset, tls_nx_offset;
+static uint32_t tls_slot_offset, tls_nx_cpu_offset, tls_nx_flags_offset;
 WORD wow64_native_cs;
 
 extern unsigned long _tls_index;
@@ -34,7 +33,7 @@ void wow64_context_capture(CONTEXT * context) __attribute__((returns_twice));
 static __declspec(noreturn) void wow64_native_context_landing(wow64_thread_context_t *env);
 static __declspec(noreturn) void wow64_native_context_first_landing(const BYTE *block);
 void wow64_host_landing_x86(void);
-context_teb_views_t *wow64_x86_first_thread_open(const runtime_cpu_state_t *cpu, DWORD flags, const uint64_t *work);
+context_teb_views_t *wow64_x86_first_thread_open(const uint64_t *work);
 __declspec(noreturn) void wow64_x86_first_thread_entry(void);
 
 static BYTE * teb64_address(void)
@@ -84,11 +83,6 @@ const uint64_t *wow64_native_bridge_registers(void)
     return env ? env->work : NULL;
 }
 
-static wow64_nx_input_t *nx_input(const BYTE *block)
-{
-    return (void *)(block + tls_nx_offset);
-}
-
 static inline __attribute__((always_inline)) void transfer_teb64(
     wow64_thread_context_t *env, bool to_guest, BYTE *teb64,
     bool save_stack, bool install_stack)
@@ -127,7 +121,7 @@ static void segment_read(runtime_cpu_segment_t * segment, WORD selector, gaddr_t
     *segment = (runtime_cpu_segment_t){base, limit, attributes, selector};
 }
 
-static void read_cpu(runtime_cpu_state_t *cpu, const CONTEXT *source,
+static void read_base_cpu(runtime_cpu_state_t *cpu, const CONTEXT *source,
     const BYTE *teb64, const BYTE *teb32)
 {
     DWORD flags = source->ContextFlags;
@@ -152,6 +146,13 @@ static void read_cpu(runtime_cpu_state_t *cpu, const CONTEXT *source,
         memcpy(cpu->fx, &source->FltSave, sizeof(cpu->fx));
         memcpy(cpu->fx + 24, &source->MxCsr, sizeof(source->MxCsr));
     }
+}
+
+void wow64_context_cpu_read(runtime_cpu_state_t *cpu, const CONTEXT *source)
+{
+    BYTE *teb64 = teb64_address();
+    read_base_cpu(cpu, source, teb64, teb32_address(teb64));
+    DWORD flags = source->ContextFlags;
     if ((flags & CONTEXT_XSTATE) == CONTEXT_XSTATE) {
         wow64_context_ex_t * ext = (void *)(source + 1);
         ULONG length = 0;
@@ -163,40 +164,24 @@ static void read_cpu(runtime_cpu_state_t *cpu, const CONTEXT *source,
     }
 }
 
-void wow64_context_cpu_read(runtime_cpu_state_t *cpu, const CONTEXT *source)
+static DWORD save_first_nx(runtime_cpu_state_t *cpu, const CONTEXT *source)
 {
     BYTE *teb64 = teb64_address();
-    read_cpu(cpu, source, teb64, teb32_address(teb64));
-}
-
-static DWORD read_first_nx(runtime_cpu_state_t *cpu, wow64_nx_input_t *input,
-    const BYTE *teb64, const BYTE *teb32)
-{
-    DWORD flags = input->cpu.ContextFlags & ~(CONTEXT_XSTATE & ~CONTEXT_AMD64);
-    input->cpu.ContextFlags = flags;
-    read_cpu(cpu, &input->cpu, teb64, teb32);
-    if (input->xstate & XSTATE_MASK_AVX) {
-        memcpy(cpu->ymmh, input->ymm_high, sizeof(cpu->ymmh));
-        flags |= CONTEXT_XSTATE;
-    }
-    input->cpu.ContextFlags = 0;
-    input->xstate = 0;
-    return flags;
-}
-
-static void save_first_nx(wow64_nx_input_t *input, const CONTEXT *source)
-{
-    memcpy(&input->cpu, source, sizeof(*source));
-    input->xstate = 0;
+    read_base_cpu(cpu, source, teb64, teb32_address(teb64));
+    DWORD flags = source->ContextFlags & ~(CONTEXT_XSTATE & ~CONTEXT_AMD64);
+    /* The first landing uses these work registers before the flag-gated Uc import. */
+    if ((flags & CONTEXT_INTEGER) != CONTEXT_INTEGER)
+        memset(cpu->gpr + 13, 0, 3 * sizeof(cpu->gpr[0]));
     if ((source->ContextFlags & CONTEXT_XSTATE) == CONTEXT_XSTATE) {
         wow64_context_ex_t *ext = (void *)(source + 1);
-        input->xstate = get_extended_mask(ext);
-        if (input->xstate & XSTATE_MASK_AVX) {
+        if (get_extended_mask(ext) & XSTATE_MASK_AVX) {
             ULONG length = 0;
             const void *avx = locate_extended(ext, XSTATE_AVX, &length);
-            memcpy(input->ymm_high, avx, sizeof(input->ymm_high));
+            memcpy(cpu->ymmh, avx, sizeof(cpu->ymmh));
+            flags |= CONTEXT_XSTATE;
         }
     }
+    return flags;
 }
 
 void wow64_context_guest_export(const runtime_cpu_state_t *cpu, CONTEXT *target)
@@ -231,7 +216,9 @@ void wow64_context_capture_nx(CONTEXT *source, const BYTE *block)
         source->Rcx = (uintptr_t)env;
         source->Rip = (uintptr_t)wow64_native_context_landing;
     } else {
-        save_first_nx(nx_input(block), source);
+        runtime_cpu_state_t *cpu = (void *)(block + tls_nx_cpu_offset);
+        DWORD *flags = (void *)(block + tls_nx_flags_offset);
+        *flags = save_first_nx(cpu, source);
         source->Rcx = (uintptr_t)block;
         source->Rip = (uintptr_t)wow64_native_context_first_landing;
     }
@@ -239,14 +226,15 @@ void wow64_context_capture_nx(CONTEXT *source, const BYTE *block)
     source->Rsp = (source->Rsp & ~UINT64_C(15)) - 0x28;
 }
 
-void wow64_native_context_initialize(uint32_t slot_offset, uint32_t nx_offset,
-    uint64_t xstate, runtime_cpu_segment_t *amd64_code)
+void wow64_native_context_initialize(uint32_t slot_offset, uint32_t nx_cpu_offset,
+    uint32_t nx_flags_offset, uint64_t xstate, runtime_cpu_segment_t *amd64_code)
 {
     WORD selector = 0;
     __asm__ volatile("movw %%cs, %0" : "=r"(selector));
     segment_read(amd64_code, selector, 0);
     tls_slot_offset = slot_offset;
-    tls_nx_offset = nx_offset;
+    tls_nx_cpu_offset = nx_cpu_offset;
+    tls_nx_flags_offset = nx_flags_offset;
     wow64_native_cs = selector;
     guest_xstate = xstate;
     guest_flags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS | CONTEXT_FLOATING_POINT;
@@ -510,18 +498,17 @@ static __declspec(noreturn) void wow64_native_context_first_landing(const BYTE *
 {
     *(uintptr_t *)_AddressOfReturnAddress() = 0;
     BYTE *teb64 = teb64_address();
-    const BYTE *teb32 = teb32_address(teb64);
     gaddr_t *environment = context_location(block);
-    runtime_cpu_state_t cpu = {0};
-    DWORD flags = read_first_nx(&cpu, nx_input(block), teb64, teb32);
-    context_teb_views_t *views = wow64_x86_first_thread_open(&cpu, flags, cpu.gpr + 13);
+    const runtime_cpu_state_t *cpu = (const void *)(block + tls_nx_cpu_offset);
+    const uint64_t *work = cpu->gpr + 13;
+    context_teb_views_t *views = wow64_x86_first_thread_open(work);
     wow64_thread_context_t *env = context_get(views, environment, teb64);
     views->host_teb64 = views->host;
     CONTEXT target = {0};
     wow64_context_capture(&target);
-    target.R13 = cpu.gpr[13];
-    target.R14 = cpu.gpr[14];
-    target.R15 = cpu.gpr[15];
+    target.R13 = work[0];
+    target.R14 = work[1];
+    target.R15 = work[2];
     target.Rip = (uintptr_t)wow64_x86_first_thread_entry;
     target.Rsp = (views->host.stack_base & ~UINT64_C(15)) - 0x28;
     *(gaddr_t *)(uintptr_t)target.Rsp = 0;

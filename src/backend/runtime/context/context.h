@@ -163,7 +163,7 @@ void context_run_guest(runtime_cpu_state_t *guest_cpu, CONTEXT *target);
 #if !defined(_WIN64)
 runtime_cpu_state_t * context_wow64_cpu(const context_thread_env_t * env);
 void context_read_wow64_x86(runtime_cpu_state_t * cpu, const CONTEXT * source, DWORD flags, uint64_t xstate);
-context_teb_views_t *context_wow64_first_thread_open(const runtime_cpu_state_t *cpu, DWORD flags);
+context_teb_views_t *context_wow64_first_thread_open(void);
 #endif
 void context_landing(void);
 __declspec(noreturn) void context_first_landing(void);

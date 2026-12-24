@@ -72,6 +72,15 @@ int main(void)
     EXPECT(wow64_region_lookup_span(boundary, boundary + page, &block, &stop));
     EXPECT(stop == boundary + page);
     expect_blocks(&block, 1, &halves[1], 1);
+    const gaddr_t edge = base - page + 3;
+    wow64_region_add(edge, 8, false);
+    EXPECT(!wow64_region_lookup_span(edge - 1, base, &block, &stop));
+    EXPECT(stop == edge);
+    EXPECT(wow64_region_lookup_span(edge, edge + 5, &block, &stop));
+    EXPECT(stop == edge + 5);
+    EXPECT(!wow64_region_lookup_span(edge + 8, edge + 9, &block, &stop));
+    EXPECT(stop == edge + 9);
+    wow64_region_remove(edge, 8);
     EXPECT(region_lookup(boundary - 1, &block));
     expect_blocks(&block, 1, &halves[0], 1);
     EXPECT(wow64_region_lookup(boundary, &block));

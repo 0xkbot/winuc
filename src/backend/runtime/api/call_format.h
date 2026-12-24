@@ -284,24 +284,32 @@ static void format_value(text_t * text, value_place_t place,
     }
 }
 
-static uint8_t * call_capture_arguments(const abi_source_t * source, const api_signature_t * signature,
-    void * (*allocate)(uint64_t))
+static char * call_capture_data(const char * name, const abi_source_t * source,
+    const api_signature_t * signature, void * (*allocate)(uint64_t), uint8_t ** arguments)
 {
-    uint64_t size = 0;
-    for (unsigned i = 0; i < signature->count; ++i) size += signature->args[i].value.type->size;
-    if (!size) return NULL;
-    uint8_t * arguments = allocate(size);
+    size_t name_size = strlen(name) + 1;
+    unsigned count = signature ? signature->count : 0;
+    uint64_t argument_size = 0;
+    for (unsigned i = 0; i < count; ++i) argument_size += signature->args[i].value.type->size;
+
+    char * data = allocate(name_size + argument_size);
+    memcpy(data, name, name_size);
+    *arguments = NULL;
+    if (!argument_size) return data;
+
+    uint8_t * bytes = (uint8_t *)data + name_size;
+    *arguments = bytes;
     uint64_t offset = 0;
-    for (unsigned i = 0; i < signature->count; ++i) {
+    for (unsigned i = 0; i < count; ++i) {
         const api_value_spec_t * value = &signature->args[i].value;
         if (value->location->mode == API_ABI_INDIRECT) {
             uintptr_t address = 0;
             value_fetch(source, value->location, sizeof(address), (uint8_t *)&address);
-            memcpy(arguments + offset, (const void *)address, (size_t)value->type->size);
-        } else value_fetch(source, value->location, value->type->size, arguments + offset);
+            memcpy(bytes + offset, (const void *)address, (size_t)value->type->size);
+        } else value_fetch(source, value->location, value->type->size, bytes + offset);
         offset += value->type->size;
     }
-    return arguments;
+    return data;
 }
 
 static void format_argument(text_t * line, const uint8_t * arguments,

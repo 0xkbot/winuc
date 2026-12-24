@@ -332,10 +332,11 @@ void context_wow64_init(void)
     memcpy(&root, (const BYTE *)NtCurrentTeb() + 0x2c, sizeof(root));
     const BYTE * block = root[_tls_index];
     uint32_t context_offset = (uint32_t)((BYTE *)&runtime_host_tls_block.context.wow64 - block);
-    uint32_t nx_offset = (uint32_t)((BYTE *)&runtime_host_tls_block.wow64_nx - block);
+    uint32_t nx_cpu_offset = (uint32_t)((BYTE *)&runtime_host_tls_block.context.context_nx_cpu - block);
+    uint32_t nx_flags_offset = (uint32_t)((BYTE *)&runtime_host_tls_block.context.context_nx_flags - block);
     uint64_t failed_operation = 0;
-    NTSTATUS status = wow64_init(context_offset, nx_offset, g_context_xstate, &amd64_code,
-        &failed_operation);
+    NTSTATUS status = wow64_init(context_offset, nx_cpu_offset, nx_flags_offset,
+        g_context_xstate, &amd64_code, &failed_operation);
     if (status < 0)
         common_failure_fatal("runtime_failure operation=%s status=0x%08x",
             (const char *)(uintptr_t)failed_operation, (unsigned)status);

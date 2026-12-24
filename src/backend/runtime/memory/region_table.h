@@ -46,20 +46,27 @@ static uint64_t region_lower_bound(const region_table_t * table, gaddr_t address
     return region_blocks_lower_bound(table->blocks, table->count, address);
 }
 
-static bool table_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop)
+static bool region_blocks_lookup_span(const region_block_t * blocks, uint64_t count,
+    gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop)
 {
-    const region_table_t * table = region_table_borrow();
-    uint64_t index = region_lower_bound(table, address);
+    uint64_t index = region_blocks_lower_bound(blocks, count, address);
     bool managed = false;
     gaddr_t boundary = limit;
-    if (index < table->count) {
-        const region_block_t * block = &table->blocks[index];
+    if (index < count) {
+        const region_block_t * block = &blocks[index];
         managed = address >= block->base;
         boundary = managed ? block->base + block->size : block->base;
         if (managed) *out = *block;
     }
-    region_table_release();
     *stop = boundary < limit ? boundary : limit;
+    return managed;
+}
+
+static bool table_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop)
+{
+    const region_table_t * table = region_table_borrow();
+    bool managed = region_blocks_lookup_span(table->blocks, table->count, address, limit, out, stop);
+    region_table_release();
     return managed;
 }
 

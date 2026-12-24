@@ -125,9 +125,6 @@ static void record_call(call_state_t * state, const api_export_t * function,
         snprintf(ordinal_name, sizeof(ordinal_name), "#%u", (unsigned)function->ordinal);
         name = ordinal_name;
     }
-    size_t length = strlen(name) + 1;
-    char * copy = common_alloc(length);
-    memcpy(copy, name, length);
     const api_signature_t * signature = function->signature;
     gaddr_t result_address = 0;
     if (signature && signature->ret.type && signature->ret.location->mode == API_ABI_INDIRECT) {
@@ -135,10 +132,12 @@ static void record_call(call_state_t * state, const api_export_t * function,
         value_fetch(source, signature->ret.location, sizeof(pointer), (uint8_t *)&pointer);
         result_address = pointer;
     }
+    uint8_t * arguments = NULL;
+    char * copy = call_capture_data(name, source, signature, common_alloc, &arguments);
     record_append(state, (call_pending_t){
         .name = copy,
         .signature = signature,
-        .arguments = signature ? call_capture_arguments(source, signature, common_alloc) : NULL,
+        .arguments = arguments,
         .return_pc = return_pc,
         .result_address = result_address,
     });
@@ -227,7 +226,6 @@ static void call_log_complete(const call_pending_t * record, uc_engine * uc)
 static void record_release(call_pending_t * record)
 {
     common_free(record->name);
-    if (record->arguments) common_free(record->arguments);
 }
 
 void call_return(call_state_t * state, uc_engine * uc)

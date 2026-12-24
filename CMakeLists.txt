@@ -51,21 +51,6 @@ if(UC_WIN_ARCH STREQUAL "x86")
     /clang:-Xclang=-fexceptions /clang:-Xclang=-fasync-exceptions
     /I${CMAKE_CURRENT_SOURCE_DIR}/src /I${UC_WIN_WOW64_OUT}
     /imsvc${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/include)
-  set(wow64_nx_layout_source ${UC_WIN_WOW64_DIR}/context/nx_layout.c)
-  set(wow64_nx_layout_object ${UC_WIN_WOW64_OUT}/nx_layout.amd64.obj)
-  set(wow64_nx_layout_header ${UC_WIN_WOW64_OUT}/nx_layout.h)
-  set(wow64_nx_layout_generator ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen-wow64-nx-layout.py)
-  add_custom_command(OUTPUT ${wow64_nx_layout_header}
-    BYPRODUCTS ${wow64_nx_layout_object}
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${UC_WIN_WOW64_OUT}
-    COMMAND ${CMAKE_C_COMPILER} ${UC_WIN_WOW64_NATIVE_C_FLAGS} --target=x86_64-pc-windows-msvc
-            /Fo${wow64_nx_layout_object} /c ${wow64_nx_layout_source}
-    COMMAND ${Python3_EXECUTABLE} ${wow64_nx_layout_generator} ${wow64_nx_layout_object} ${wow64_nx_layout_header}
-    DEPENDS ${wow64_nx_layout_source} ${UC_WIN_WOW64_DIR}/context/nx.h ${wow64_nx_layout_generator}
-    VERBATIM)
-  add_custom_target(wow64_nx_layout DEPENDS ${wow64_nx_layout_header})
-  add_dependencies(ucwin_backend wow64_nx_layout)
-  target_include_directories(ucwin_backend PRIVATE ${UC_WIN_WOW64_OUT})
 endif()
 
 enable_language(ASM_MASM)
@@ -128,14 +113,22 @@ set(UNICORN_INSTALL OFF CACHE BOOL "" FORCE)
 set(UNICORN_LEGACY_STATIC_ARCHIVE OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
 add_subdirectory(src/third_party/unicorn)
+if(UC_WIN_ARCH STREQUAL "x86")
+  add_executable(test_wow64_cache EXCLUDE_FROM_ALL tests/test_wow64_cache.c)
+  target_compile_options(test_wow64_cache PRIVATE ${UC_WIN_C_FLAGS})
+  target_include_directories(test_wow64_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_include_directories(test_wow64_cache SYSTEM PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/msvc
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/glib_compat
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu/tcg)
+  target_link_libraries(test_wow64_cache PRIVATE unicorn)
+  set_target_properties(test_wow64_cache PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:unicorn>")
+endif()
 # unicorn-common 也使用扩展后的 uc_priv.h，须能定位后端声明。
 target_include_directories(unicorn-common PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-if(UC_WIN_ARCH STREQUAL "x86")
-  foreach(uc_target unicorn-common x86_64-softmmu)
-    target_include_directories(${uc_target} PRIVATE ${UC_WIN_WOW64_OUT})
-    add_dependencies(${uc_target} wow64_nx_layout)
-  endforeach()
-endif()
 # 后端直接编入 Unicorn：动态库 unicorn 与静态库 unicorn_static 都含 uc.c，二者同样加入后端。
 # 两种承载 ABI 使用各自的全量签名图。PE32 的原生观察另使用 AMD64 NT 日志图。
 # 契约见 docs/modules/L2-runtime/api.md#签名生成器。
@@ -198,14 +191,14 @@ if(UC_WIN_ARCH STREQUAL "x86")
   set(UC_WIN_WOW64_PACK ${CMAKE_CURRENT_SOURCE_DIR}/scripts/pack-wow64-object.py)
   set(UC_WIN_WOW64_HEADERS
     ${UC_WIN_WOW64_DIR}/runtime.h ${UC_WIN_WOW64_DIR}/native.h ${UC_WIN_WOW64_DIR}/memory/region.h
-    ${UC_WIN_WOW64_DIR}/exception.h ${UC_WIN_WOW64_DIR}/api/api.h ${UC_WIN_WOW64_DIR}/context/nx.h
+    ${UC_WIN_WOW64_DIR}/exception.h ${UC_WIN_WOW64_DIR}/api/api.h
     ${UC_WIN_WOW64_DIR}/handler/policy.h
     ${UC_WIN_WOW64_DIR}/../runtime.h
     ${UC_WIN_WOW64_DIR}/../memory/memory.h ${UC_WIN_WOW64_DIR}/../memory/region_table.h
     ${UC_WIN_WOW64_DIR}/../context/context.h ${UC_WIN_WOW64_DIR}/../context/context_teb.h
     ${UC_WIN_WOW64_DIR}/../api/api.h ${UC_WIN_WOW64_DIR}/../api/call_format.h
     ${UC_WIN_WOW64_DIR}/../api/syscall_entry.h ${UC_WIN_WOW64_DIR}/../handler/hardware/hardware.h
-    ${UC_WIN_WOW64_DIR}/../handler/volume.h
+    ${UC_WIN_WOW64_DIR}/../handler/volume.h ${UC_WIN_WOW64_DIR}/../handler/memory_query_view.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/common.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/trace_format.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/text_format.h)
@@ -261,7 +254,7 @@ if(UC_WIN_ARCH STREQUAL "x86")
     DEPENDS ${x86_abi_source} VERBATIM)
   list(APPEND UC_WIN_WOW64_OBJECTS ${x64_abi_object} ${x86_abi_object})
   add_custom_target(wow64_objects DEPENDS ${UC_WIN_WOW64_OBJECTS})
-  add_dependencies(wow64_objects wow64_sigdb wow64_nx_layout)
+  add_dependencies(wow64_objects wow64_sigdb)
   set_source_files_properties(${UC_WIN_WOW64_OBJECTS} DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn
     PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
 endif()

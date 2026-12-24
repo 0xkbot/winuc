@@ -244,7 +244,7 @@ region 的内部对象按承载 ABI 使用原生布局；地址数值保留实�
 
 PE32 产品使用 4 GiB 分表。低表由原 `region.c` 持有，高表由 AMD64 `wow64/memory/region.c` 持有。当前调用点在表边界分发范围，同位数的表直接调用，另一张表的非空范围经固定 ABI 交付。表内算法与各表的发布及回收独立。跨 ABI 传递完整地址和属性值，调用方取得枚举副本后即可结束表借用。PE32+ 使用本构建的原表。
 
-AMD64 VEH 可在当前原生 GUEST 帧借用低表。它使用低表所有者的读者计数与 32 位表根，按 `region_low_blocks_offset` 读取有序的 `region_info_t` 数值块。借用期内按值交付查询结果，随后减少原读者计数。
+AMD64 的 VEH 和内存 handler 可在当前原生 GUEST 帧借用低表。读者先增加低表所有者的读者计数，再读取 32 位表根，按 `region_low_blocks_offset` 取得有序的 `region_info_t` 数值块。基本查询和改权在借用期内通过同一二分算法取得当前块或缺口的排他末端；低表的末端限制在 4 GiB。读者按值交付结果，返回前减少原读者计数。
 
 PE32 初始化先用 `region_init()` 建立低表，再在 AMD64 初始化调用内用 `wow64_native_region_init()` 建立高表。`wow64/memory/region.h` 声明实际 ABI 可用的入口，独立 AMD64 测试目标使用 `wow64_region_init()` 初始化其高表。进入写入接口时调用方不持有项目锁。高表版本由 `wow64/memory/region.c` 私有，条目使用 `region_info_t`，查询按值交付。
 
@@ -255,6 +255,9 @@ void wow64_region_protect(gaddr_t p, uint64_t n, bool x);
 void wow64_region_track(gaddr_t p, uint64_t n, bool host_x);
 void wow64_region_remove(gaddr_t p, uint64_t n);
 bool wow64_region_lookup(gaddr_t p, region_info_t * out);
+bool wow64_region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t *out, gaddr_t *stop);
+/* AMD64 入口按起址选表；PE32 固定 ABI 调用交付高地址。 */
+bool wow64_native_region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t *out, gaddr_t *stop);
 uint64_t wow64_region_access_segment(gaddr_t address, uint64_t size,
     bool * managed, bool * current_x);
 region_info_t * wow64_region_snapshot(bool include_high, uint64_t * count);
@@ -277,6 +280,12 @@ typedef region_info_t region_block_t;
 typedef high_region_table_t region_table_t;
 /* region_table.h。返回从 p 开始的 n 字节中低于 4 GiB 的长度。 */
 static inline uint64_t region_low_size(gaddr_t p, uint64_t n);
+/* 调用方在本次借用内提供块数组；命中时复制块。缺口止于下块或 limit。 */
+static bool region_blocks_lookup_span(const region_block_t *blocks, uint64_t count,
+    gaddr_t address, gaddr_t limit, region_info_t *out, gaddr_t *stop);
+static bool table_lookup_span(gaddr_t address, gaddr_t limit, region_info_t *out, gaddr_t *stop);
+/* wow64/memory/region.c，AMD64。低表借用在本次调用内结束。 */
+static bool wow64_low_lookup_span(gaddr_t address, gaddr_t limit, region_info_t *out, gaddr_t *stop);
 ```
 
 写入沿用[既有登记动作](#写参数与登记接口)，分表时先交付低段，再交付高段。`region_low_size` 按低表上界与起址之差定位分界。PE32 从 x86 入口直接更新低表，随后只把高段交给 AMD64。AMD64 从本位数入口发起时，通过原 PE32 所有者更新低段，随后直接更新高表。

@@ -91,7 +91,7 @@ wow64_landing_&entry_name PROC FRAME
 wow64_landing_&entry_name ENDP
 ENDM
 
-amd64_landing init, 4, 4, 8, 4, 4
+amd64_landing init, 4, 4, 4, 8, 4, 4
 amd64_landing query_memory, 8, 4
 amd64_landing allocate_memory, 4, 4, 4, 4
 amd64_landing protect_memory, 4, 4, 4, 4
@@ -134,7 +134,7 @@ ENDM
 
 ; The x86 owner uses an empty x87 stack. The actual frame preserves the
 ; AMD64 caller's floating state and the unwind-visible XMM6/XMM7.
-; The first NX bridge takes its WoW64 work values in the third AMD64 argument.
+; The first NX bridge takes its WoW64 work values in the first AMD64 argument.
 amd64_to_x86 MACRO entry_name:REQ, arg1:REQ, arg2:=<0>, arg3:=<0>, arg4:=<0>, result_bytes:=<0>, first_work:=<0>
     LOCAL bridge_ready
     EXTERN wow64_landing_&entry_name:BYTE
@@ -162,7 +162,7 @@ wow64_x86_&entry_name PROC FRAME
     .endprolog
     fninit
     IF first_work
-        mov rax, r8
+        mov rax, rcx
     ELSE
         IF arg1
             mov [rsp+64], rcx
@@ -245,7 +245,7 @@ amd64_to_x86 low_protect, 8, 8, 4
 amd64_to_x86 low_track, 8, 8, 4
 amd64_to_x86 low_remove, 8, 8
 amd64_to_x86 low_snapshot, 4, 8, 4, , 4
-amd64_to_x86 first_thread_open, 4, 4, , , 4, 1
+amd64_to_x86 first_thread_open, 0, , , , 4, 1
 amd64_to_x86 first_thread_entry, 0
 amd64_to_x86 thread_suspend, 4
 amd64_to_x86 thread_resume, 4

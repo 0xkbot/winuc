@@ -22,10 +22,10 @@ void * wow64_ntdll_export(const char * name);
 const BYTE * wow64_ntdll_image(void);
 void * wow64_native_alloc(uint64_t size);
 void wow64_native_free(void * allocation);
-NTSTATUS wow64_native_init(uint32_t context_offset, uint32_t nx_offset, uint64_t xstate,
-    runtime_cpu_segment_t * amd64_code, uint64_t *failed_operation);
-void wow64_native_context_initialize(uint32_t context_offset, uint32_t nx_offset, uint64_t xstate,
-    runtime_cpu_segment_t * amd64_code);
+NTSTATUS wow64_native_init(uint32_t context_offset, uint32_t nx_cpu_offset, uint32_t nx_flags_offset,
+    uint64_t xstate, runtime_cpu_segment_t * amd64_code, uint64_t *failed_operation);
+void wow64_native_context_initialize(uint32_t context_offset, uint32_t nx_cpu_offset,
+    uint32_t nx_flags_offset, uint64_t xstate, runtime_cpu_segment_t * amd64_code);
 void wow64_native_memory_handler_init(void);
 void wow64_native_trace(const char *format, ...);
 __declspec(noreturn) void wow64_native_failure(const char *format, ...);

@@ -2,8 +2,9 @@
 #define WINUC_WOW64_API_H
 #include "backend/runtime/context/context.h"
 
-/* AMD64 HOST fills a temporary handoff on a match. The name, argument bytes
- * and later UTF-8 line use the PE32 heap; the signature is borrowed for process life. */
+/* AMD64 HOST fills a temporary handoff on a match. The name is the PE32 heap
+ * allocation base. Arguments borrow bytes within it, or are zero without any bytes.
+ * The signature is borrowed for process life. */
 typedef struct wow64_call_observation {
     gaddr_t name, signature, arguments;
     gaddr_t return_pc, result_address;

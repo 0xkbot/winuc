@@ -2,7 +2,7 @@
 #include "uc_priv.h"
 #include "../runtime.h"
 
-/* 登记节点未消费事件达到该节点数时折叠为 all。 */
+/* 登记节点未消费事件达到上限时折叠为该 Uc 的全清请求。 */
 enum { CACHE_PENDING_LIMIT = 64 };
 
 static SRWLOCK cache_lock = SRWLOCK_INIT;
@@ -33,15 +33,18 @@ static void cache_publish(uint64_t begin, uint64_t end, bool all)
     runtime_host_tls_t * tls = common_thread_tls();
     AcquireSRWLockExclusive(&cache_lock);
     for (runtime_cache_registration_t * node = cache_registrations; node; node = node->next) {
-        unsigned count = 0;
-        for (runtime_cache_event_t * item = node->pending; item; item = item->next) ++count;
-        if (count + 1 >= CACHE_PENDING_LIMIT) {
-            event->all = true;
-            for (runtime_cache_event_t * item = node->pending; item; item = item->next) --item->readers;
-            node->pending = NULL;
+        if (!node->flush_all) {
+            unsigned count = 0;
+            for (runtime_cache_event_t * item = node->pending; item; item = item->next) ++count;
+            if (count + 1 >= CACHE_PENDING_LIMIT) {
+                for (runtime_cache_event_t * item = node->pending; item; item = item->next) --item->readers;
+                node->pending = NULL;
+                node->flush_all = true;
+            } else {
+                if (!node->pending) node->pending = event;
+                ++event->readers;
+            }
         }
-        if (!node->pending) node->pending = event;
-        ++event->readers;
         runtime_thread_record_t * record = (runtime_thread_record_t *)((BYTE *)node - offsetof(runtime_thread_record_t, cache));
         uc_engine * uc = record->runtime_thread_uc;
         if ((!tls || record != &tls->record) && !uc->emulation_done) cpu_exit(uc->cpu);
@@ -68,7 +71,8 @@ void runtime_cache_attach(uc_engine * uc)
     runtime_host_tls_t * tls = common_thread_tls();
     runtime_cache_registration_t * node = &tls->record.cache;
     AcquireSRWLockExclusive(&cache_lock);
-    node->pending = NULL; node->next = cache_registrations; cache_registrations = node;
+    *node = (runtime_cache_registration_t){.next = cache_registrations};
+    cache_registrations = node;
     ReleaseSRWLockExclusive(&cache_lock);
 }
 void runtime_cache_detach(void)
@@ -80,7 +84,7 @@ void runtime_cache_detach(void)
     while (*link != node) link = &(*link)->next;
     *link = node->next;
     for (runtime_cache_event_t * event = node->pending; event; event = event->next) --event->readers;
-    node->pending = NULL; node->next = NULL;
+    *node = (runtime_cache_registration_t){0};
     runtime_cache_event_t * reclaim = cache_retire();
     ReleaseSRWLockExclusive(&cache_lock);
     cache_events_free(reclaim);
@@ -93,8 +97,15 @@ void runtime_cache_sync(uc_engine * uc)
     AcquireSRWLockExclusive(&cache_lock);
     runtime_cache_event_t * first = node->pending;
     runtime_cache_event_t * last = first ? events_tail : NULL;
+    bool flush_all = node->flush_all;
     node->pending = NULL;
+    node->flush_all = false;
     ReleaseSRWLockExclusive(&cache_lock);
+    if (flush_all) {
+        uc->tb_flush(uc);
+        uc->tcg_flush_tlb(uc);
+        return;
+    }
     if (!first) return;
     for (runtime_cache_event_t * event = first;; event = event->next) {
         if (event->all) uc->tb_flush(uc);

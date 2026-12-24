@@ -217,12 +217,10 @@ void context_switch(runtime_thread_record_t *thread, runtime_cpu_state_t *guest_
 }
 
 #if !defined(_WIN64)
-context_teb_views_t *context_wow64_first_thread_open(const runtime_cpu_state_t *cpu, DWORD flags)
+context_teb_views_t *context_wow64_first_thread_open(void)
 {
     runtime_thread_open();
     runtime_host_tls_t *tls = common_thread_tls();
-    tls->context.context_nx_cpu = *cpu;
-    tls->context.context_nx_flags = flags;
     return &tls->context.views;
 }
 

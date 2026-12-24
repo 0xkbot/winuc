@@ -11,7 +11,8 @@ void wow64_native_region_protect(gaddr_t p, uint64_t n, bool x);
 void wow64_native_region_track(gaddr_t p, uint64_t n, bool host_x);
 void wow64_native_region_remove(gaddr_t p, uint64_t n);
 bool wow64_native_region_lookup(gaddr_t p, region_info_t * out);
-/* High-table query from the PE32 carrier. Both outputs are borrowed until return. */
+/* Selects by address and stops at the table boundary or limit. Copies out
+ * only on a hit. The PE32 carrier calls this for high addresses. */
 bool wow64_native_region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop);
 /* Called for a high-table address from the PE32 range query. */
 uint64_t wow64_native_region_access_segment(gaddr_t address, uint64_t size,

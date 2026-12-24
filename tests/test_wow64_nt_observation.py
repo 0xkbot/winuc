@@ -74,6 +74,10 @@ def _native_ntdll_address(process, name):
 @unittest.skipUnless(struct.calcsize("P") == 4, "requires Windows PE32 on AMD64")
 class TestWow64NTObservation(unittest.TestCase):
     def test_x86_nt_call_returns_to_caller_with_original_stack(self):
+        kernel32 = ctypes.windll.kernel32
+        process_id = kernel32.GetCurrentProcessId()
+        trace = Path("trace") / f"{process_id}-{kernel32.GetCurrentThreadId()}.log"
+        start = len(trace.read_text(encoding="utf-8").splitlines()) if trace.exists() else 0
         function = ctypes.windll.ntdll.NtQueryInformationProcess
         target = ctypes.cast(function, ctypes.c_void_p).value
         base, information, returned_size = 0x30000000, 0x30000200, 0x30000218
@@ -94,9 +98,31 @@ class TestWow64NTObservation(unittest.TestCase):
             uc.hook_add(UC_HOOK_CODE, observe_return)
             uc.emu_start(base, return_pc + 1)
             self.assertEqual(returned, [(0, initial_sp)])
-            self.assertEqual(int.from_bytes(uc.mem_read(information + 16, 4), "little"),
-                             ctypes.windll.kernel32.GetCurrentProcessId())
+            self.assertEqual(int.from_bytes(uc.mem_read(information + 16, 4), "little"), process_id)
             self.assertEqual(int.from_bytes(uc.mem_read(returned_size, 4), "little"), 24)
+            lines = trace.read_text(encoding="utf-8").splitlines()[start:]
+            matching = [line for line in lines if "NtQueryInformationProcess(" in line]
+            self.assertEqual(len(matching), 1, lines)
+            self.assertIn(f"0x{information:x}", matching[0])
+            self.assertTrue(matching[0].endswith(", 0x18) 返回=0x00000000"), matching[0])
+
+    def test_native_call_without_signature_logs_name_at_return(self):
+        target = native_ntdll_address("NtYieldExecution")
+        kernel32 = ctypes.windll.kernel32
+        trace = Path("trace") / f"{kernel32.GetCurrentProcessId()}-{kernel32.GetCurrentThreadId()}.log"
+        start = len(trace.read_text(encoding="utf-8").splitlines()) if trace.exists() else 0
+        base, entry = 0x30000000, 0x30000020
+        with closing(Uc(UC_ARCH_X86, UC_MODE_32)) as uc:
+            uc.mem_map(base, 0x1000)
+            uc.mem_write(base, b"\xea" + struct.pack("<IH", entry, 0x33))
+            code = (bytes.fromhex("48 83 ec 20 48 b8") + struct.pack("<Q", target)
+                    + bytes.fromhex("ff d0 48 83 c4 20 90"))
+            uc.mem_write(entry, code)
+            uc.emu_start(base, entry + len(code))
+            self.assertIn(uc.reg_read(x86.UC_X86_REG_EAX), (0, 0x40000024))
+            lines = trace.read_text(encoding="utf-8").splitlines()[start:]
+            matching = [line.split("] ", 1)[1] for line in lines if "NtYieldExecution" in line]
+            self.assertEqual(matching, ["NtYieldExecution"])
 
     def test_actual_nt_return_with_high_address_arguments(self):
         self.exercise_nt_process_call(direct=False)
