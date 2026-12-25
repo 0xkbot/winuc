@@ -101,6 +101,8 @@ void runtime_thread_unregister(void);
 
 GetThreadContext 需要 THREAD_GET_CONTEXT，SetThreadContext 需要 THREAD_SET_CONTEXT，而 GetThreadId 需要 THREAD_QUERY_INFORMATION 或 THREAD_QUERY_LIMITED_INFORMATION；因此前两者的合法输入不保证满足线程 ID 查询条件。本次绑定的原 Get/Set 先消费请求，权限或参数失败直接返回原错误；成功后 handler 才通过身份匹配定位 Uc，执行自定义 CPU 任务。身份匹配只用于关联，不取代原调用，也不增加权限预查。依据：[GetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadcontext)、[SetThreadContext](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadcontext)、[GetThreadId](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getthreadid)。对象身份按 [CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles) 的 BOOL 结果消费。
 
+`CompareObjectHandles` 遇到不同对象时可更新调用方的 `LastErrorValue` 和 `LastStatusValue`。`runtime_thread_find` 在扫描前从当前承载 ABI 的真实 TEB 读取这两个值，扫描结束后写回原值，再交付匹配结果。PE32 的 AMD64 handler 经 x86 原型进入身份查询时，读写的是该次查询所在的 TEB32。
+
 ```c
 /* 全局线程记录的唯一身份链与叶锁，归 runtime/thread.c。
  * 身份叶锁内定位/维护记录及 Uc 槽，并可为 RUN 等待复制已登记的线程句柄。 */

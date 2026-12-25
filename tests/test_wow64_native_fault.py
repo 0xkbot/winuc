@@ -83,7 +83,31 @@ def divide_fault_handler_x86(output):
             + handle + bytes.fromhex("31 c0 c2 04 00"))
 
 
-def exercise_same_abi_handler(fast_fail=False):
+def access_fault_handler(output, amd64):
+    if amd64:
+        # Save ExceptionAddress, Rip, Rsp and the two AV parameters.
+        handle = (bytes.fromhex("48 8b 51 08 49 b8") + struct.pack("<Q", output)
+                  + bytes.fromhex("4c 8b 48 10 4d 89 08"
+                                  "4c 8b 8a f8 00 00 00 4d 89 48 08"
+                                  "4c 8b 8a 98 00 00 00 4d 89 48 10"
+                                  "4c 8b 48 20 4d 89 48 18"
+                                  "4c 8b 48 28 4d 89 48 20"
+                                  # Skip the two-byte access in the original guest code.
+                                  "48 83 82 f8 00 00 00 02 b8 ff ff ff ff c3"))
+        return (bytes.fromhex("48 8b 01 81 38 05 00 00 c0 75") + bytes([len(handle)])
+                + handle + bytes.fromhex("31 c0 c3"))
+
+    # Save the corresponding x86 fields.
+    fields = ("8b 51 0c", "8b 90 b8 00 00 00", "8b 90 c4 00 00 00", "8b 51 14", "8b 51 18")
+    handle = bytes.fromhex("8b 40 04")
+    for index, load in enumerate(fields):
+        handle += bytes.fromhex(load + " 89 15") + struct.pack("<I", output + index * 4)
+    handle += bytes.fromhex("83 80 b8 00 00 00 02 b8 ff ff ff ff c2 04 00")
+    return (bytes.fromhex("8b 44 24 04 8b 08 81 39 05 00 00 c0 75") + bytes([len(handle)])
+            + handle + bytes.fromhex("31 c0 c2 04 00"))
+
+
+def exercise_same_abi_handler(fast_fail=False, access_fault=False):
     amd64 = ctypes.sizeof(ctypes.c_void_p) == 8
     kernel32 = ctypes.windll.kernel32
     kernel32.SetErrorMode(0x0002)  # SEM_NOGPFAULTERRORBOX
@@ -94,7 +118,7 @@ def exercise_same_abi_handler(fast_fail=False):
     kernel32.AddVectoredExceptionHandler.argtypes = (ctypes.c_ulong, ctypes.c_void_p)
     kernel32.AddVectoredExceptionHandler.restype = ctypes.c_void_p
     kernel32.RemoveVectoredExceptionHandler.argtypes = (ctypes.c_void_p,)
-    output = (ctypes.c_size_t * 2)()
+    output = (ctypes.c_size_t * (5 if access_fault else 2))()
     if fast_fail:
         # A first-chance callback would tail-call ExitProcess and yield a distinct status.
         exit_process = ctypes.cast(kernel32.ExitProcess, ctypes.c_void_p).value
@@ -103,6 +127,8 @@ def exercise_same_abi_handler(fast_fail=False):
         else:
             handler = bytes.fromhex("c7 44 24 04 11 00 00 00 b8") + struct.pack("<I", exit_process) + b"\xff\xe0"
         code = bytes.fromhex("b9 07 00 00 00 cd 29")
+    elif access_fault:
+        handler = access_fault_handler(ctypes.addressof(output), amd64)
     else:
         make_handler = divide_fault_handler if amd64 else divide_fault_handler_x86
         handler = make_handler(ctypes.addressof(output))
@@ -119,6 +145,19 @@ def exercise_same_abi_handler(fast_fail=False):
         assert registration
         try:
             uc.mem_map(BASE, PAGE)
+            if access_fault:
+                read_only = BASE + PAGE
+                uc.mem_map(read_only, PAGE, UC_PROT_READ)
+                stack_reg = x86.UC_X86_REG_RBX if amd64 else x86.UC_X86_REG_EBX
+                save_stack = bytes.fromhex("48 89 e3" if amd64 else "89 e3")
+                for address, write in ((0x50, False), (0x50, True), (read_only, True)):
+                    operation = bytes.fromhex("89 01" if write else "8b 01")
+                    code = save_stack + b"\xb9" + struct.pack("<I", address) + operation
+                    uc.mem_write(BASE, code)
+                    uc.emu_start(BASE, BASE + len(code))
+                    fault_pc = BASE + len(code) - len(operation)
+                    assert tuple(output) == (fault_pc, fault_pc, uc.reg_read(stack_reg), int(write), address)
+                return
             uc.mem_write(BASE, code)
             uc.emu_start(BASE, BASE + len(code))
             assert not fast_fail, "fast-fail returned to the caller"
@@ -131,6 +170,10 @@ def exercise_same_abi_handler(fast_fail=False):
 
 @unittest.skipUnless(sys.platform == "win32", "requires the Windows backend")
 class TestNativeFault(unittest.TestCase):
+    def test_same_abi_access_violation_preserves_guest_context(self):
+        result = run_probe("probes['exercise_same_abi_handler'](access_fault=True)")
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+
     def test_same_abi_handler_observes_fault_and_resumes(self):
         result = run_probe("probes['exercise_same_abi_handler']()")
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))

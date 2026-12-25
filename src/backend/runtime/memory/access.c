@@ -1,52 +1,62 @@
 #include "../runtime.h"
-#include <string.h>
 
-__declspec(noreturn) void runtime_access_guest(uintptr_t actual, unsigned size, bool write, uint64_t value,
-    uint64_t * result)
-{
-    if (write) memcpy((void *)actual, &value, size);
-    else memcpy(result, (const void *)actual, size);
-    runtime_host_tls_t * tls = common_thread_tls();
-    context_switch(&tls->record, NULL);
-    __builtin_unreachable();
-}
+#if !defined(_WIN64)
+#include "backend/runtime/wow64/runtime.h"
+#endif
 
-static uint64_t access_guest_call(uc_engine * uc, uint64_t address, unsigned size,
-    bool write, uint64_t value)
+/* These entries encode the physical access width. Their only data inputs
+ * are the target and a scalar belonging to the still-live HOST frame. */
+#define ACCESS_ENTRIES(name) \
+    extern const BYTE name##_1[], name##_2[], name##_4[], name##_8[]; \
+    static const BYTE *const name[] = {name##_1, name##_2, name##_4, name##_8}
+
+ACCESS_ENTRIES(context_guest_read);
+ACCESS_ENTRIES(context_guest_write);
+#if !defined(_WIN64)
+ACCESS_ENTRIES(wow64_guest_read);
+ACCESS_ENTRIES(wow64_guest_write);
+#endif
+#undef ACCESS_ENTRIES
+
+static void native_access(uc_engine *uc, gaddr_t address, unsigned size, bool write, uint64_t *value)
 {
-    runtime_host_tls_t * tls = common_thread_tls();
+    runtime_host_tls_t *tls = common_thread_tls();
     runtime_cpu_state_t cpu = {0};
     uc_win_cpu_state_get(uc, &cpu);
     cpu.eflags &= ~(0x100u | 0x400u);
+    unsigned width = __builtin_ctz(size);
+    const BYTE *entry = (write ? context_guest_write : context_guest_read)[width];
 #if !defined(_WIN64)
-    if (cpu.segment[1].flags & CONTEXT_LONG_CODE) {
+    bool amd64 = (cpu.segment[1].flags & CONTEXT_LONG_CODE) != 0;
+    if (amd64)
+        entry = (write ? wow64_guest_write : wow64_guest_read)[width];
+#else
+    const bool amd64 = true;
+#endif
+
+    if (amd64) {
         cpu.gpr[4] -= sizeof(uint64_t);
         cpu.gpr[1] = address;
-        cpu.gpr[2] = (uintptr_t)&value;
-        cpu.gpr[8] = size;
+        cpu.gpr[2] = (uintptr_t)value;
         cpu.gpr[11] = cpu.pc;
-        cpu.pc = (uintptr_t)(write ? wow64_guest_write : wow64_guest_read);
-        context_switch(&tls->record, &cpu);
-        return value;
+    } else {
+        cpu.gpr[4] -= sizeof(uint32_t);
+        cpu.gpr[0] = address;
+        cpu.gpr[1] = cpu.pc;
+        cpu.gpr[2] = (uintptr_t)value;
     }
-#endif
-    uint64_t result = 0;
-#if defined(_WIN64)
-    uintptr_t arguments[] = {(uintptr_t)address, size, write, (uintptr_t)value,
-        (uintptr_t)&result};
-#else
-    uintptr_t arguments[] = {(uintptr_t)address, size, write, (uintptr_t)value,
-        (uintptr_t)(value >> 32), (uintptr_t)&result};
-#endif
-    cpu.gpr[4] -= sizeof(uintptr_t);
-    cpu.gpr[1] = (uintptr_t)arguments;
-    cpu.gpr[2] = cpu.pc;
-    cpu.pc = (uintptr_t)context_access_call;
+    cpu.pc = (uintptr_t)entry;
     context_switch(&tls->record, &cpu);
-    return result;
 }
 
-uint64_t runtime_access_read(uc_engine * uc, uint64_t address, unsigned size)
-{ return access_guest_call(uc, address, size, false, 0); }
-void runtime_access_write(uc_engine * uc, uint64_t address, unsigned size, uint64_t value)
-{ access_guest_call(uc, address, size, true, value); }
+uint64_t runtime_access_read(uc_engine *uc, gaddr_t address, unsigned size)
+{
+    uint64_t value = 0;
+    native_access(uc, address, size, false, &value);
+    return value;
+}
+
+void runtime_access_write(uc_engine *uc, gaddr_t address, unsigned size, uint64_t value)
+{
+    native_access(uc, address, size, true, &value);
+}

@@ -111,7 +111,11 @@ int main(void)
     EXPECT(execute(uc, idle_code, sizeof(return_code)) == 23);
     EXPECT(uc->tb_flush_count == flush_count + 1);
     EXPECT(execute(uc, flush_code, sizeof(flush_call)) != 0);
-    EXPECT(uc->tb_flush_count == flush_count + 2);
+    uint8_t data = 42;
+    EXPECT(uc_mem_write(uc, active_data, &data, sizeof(data)) == UC_ERR_OK);
+    EXPECT(execute(uc, flush_code, sizeof(flush_call)) != 0);
+    /* The active Uc consumes both full flushes and the range as one batch. */
+    EXPECT(uc->tb_flush_count == flush_count + 3);
     EXPECT(SetEvent(events.idle_step));
     wait_step(active);
 

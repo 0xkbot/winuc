@@ -136,8 +136,9 @@ void call_prepare_native(call_state_t *state, uc_engine *uc, runtime_cpu_state_t
  * An AMD64 handler receives the original SYSCALL continuation in RCX. */
 void call_prepare_syscall(call_state_t *state, uc_engine *uc, runtime_cpu_state_t *cpu);
 /* 相同调用约束；真实返回 PC 匹配才打印并释放记录；未匹配保留全部记录。
- * 实际返回现场已导入 uc，仅本次只读借用，日志同步 IO 可阻塞。 */
-void call_return(call_state_t * state, uc_engine * uc);
+ * 实际返回现场已导入 uc。PE32 的 cpu 借用本次合入的现场，PE32+ 传 NULL。
+ * 仅本次只读借用，日志同步 IO 可阻塞。 */
+void call_return(call_state_t * state, uc_engine * uc, const runtime_cpu_state_t * cpu);
 /* Uc 关闭或线程退出，本线程已结束记录读写，非 VEH、无项目锁。
  * 释放 TLS 的 call 字段持有的名称、实参和数组，返回时 state 归零。 */
 void call_close(call_state_t * state);

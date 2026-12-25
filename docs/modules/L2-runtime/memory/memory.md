@@ -218,7 +218,8 @@ Windows 分配通过 `memory_script_*` 与真实 Windows 请求交互；handler 
 | region 发布 CAS 冲突 | 结束本轮借用、锁外释放 fresh 后重新构造，不丢失另一写者更新 |
 | 页状态查询、内部查询或内部读取失败 | 后端缺陷，沿地址来源和有效期修复；不作为页面语义结果、不缓存为 guard/NOACCESS 结论、不并入范围为空或默认值（真实 guard/NOACCESS 页面语义本身仍按 Windows 处理） |
 | UC 自身判定的取指或访存故障 | 先沿原 UC hook；未消费时按样本现场投递 Windows，见[页面语义](access.md#页面语义) |
-| Windows 页面保护、guard、未提交或保留页的实际访问 | GUEST 实际访问先交 Windows；系统修复后继续，最终未处理且进入标准未处理回调才通知 UC，不属于后端资源失败 |
+| 确定拒绝的仿真访问 | 原 UC hook 未消费后，用 GUEST 原指令现场交付 Windows |
+| guard 的实际访问 | 系统处理页面状态和原生异常，正常完成后交付实际结果 |
 | GUEST 原生代码、原子操作产生的异常 | Windows/Wine 原分派；不捕获、不改码、不改 PC、不另设终止分支 |
 | UC 内存接口的访问、映射、改权失败 | 按原型返回对应 `UC_ERR_*`（如 `UC_ERR_MAP`、`UC_ERR_ARG`、`UC_ERR_*_PROT`）；已完成段或已复制前缀保留，不回滚 |
 | 写入后原生指令缓存刷新失败 | `runtime_mem_access` 返回 `UC_ERR_WRITE_UNMAPPED`，不回滚已写字节或已发生的 TB 失效 |

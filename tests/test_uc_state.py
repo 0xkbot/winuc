@@ -749,6 +749,27 @@ class TestUcState(unittest.TestCase):
             uc.emu_start(uc.reg_read(PC), base + 12)
             self.assertEqual(uc.reg_read_batch((PC, acc)), (base + 12, 10))
 
+    def test_code_hook_moves_exit_inside_current_block(self):
+        base = 0x30000000
+        acc = x86.UC_X86_REG_EAX
+        changed = False
+
+        def move_exit(uc, address, size, data):
+            nonlocal changed
+            if not changed:
+                changed = True
+                uc.ctl_set_exits([base + 6])
+
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.mem_map(base, PAGE)
+            uc.mem_write(base, bytes.fromhex("83 c0 01") * 4)
+            uc.reg_write(acc, 0)
+            uc.ctl_exits_enabled(True)
+            uc.ctl_set_exits([base + 12])
+            uc.hook_add(UC_HOOK_CODE, move_exit, begin=base, end=base)
+            uc.emu_start(base, 0)
+            self.assertEqual(uc.reg_read_batch((PC, acc)), (base + 6, 2))
+
 
 if __name__ == "__main__":
     unittest.main()

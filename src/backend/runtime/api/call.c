@@ -234,15 +234,14 @@ void call_prepare_syscall(call_state_t *state, uc_engine *uc, runtime_cpu_state_
     cpu->pc = syscall_entry_emit(pc, next_pc, amd64);
 }
 
-static void call_log_complete(const call_pending_t * record, uc_engine * uc)
+static void call_log_complete(const call_pending_t * record, uc_engine * uc,
+    const runtime_cpu_state_t * cpu)
 {
     char * line = NULL;
 #if !defined(_WIN64)
     if (record->format_via_wow64) {
         if (record->wow64_signature_address) {
-            runtime_cpu_state_t cpu = {0};
-            uc_win_cpu_state_get(uc, &cpu);
-            line = wow64_api_format(&cpu, record->wow64_signature_address,
+            line = wow64_api_format(cpu, record->wow64_signature_address,
                 record->arguments, record->result_address);
         }
     } else
@@ -260,7 +259,7 @@ static void record_release(call_pending_t * record)
     common_free(record->name);
 }
 
-void call_return(call_state_t * state, uc_engine * uc)
+void call_return(call_state_t * state, uc_engine * uc, const runtime_cpu_state_t * cpu)
 {
     if (!state->pending_count) return;
     gaddr_t pc = 0;
@@ -271,7 +270,7 @@ void call_return(call_state_t * state, uc_engine * uc)
         for (uint64_t j = state->pending_count; j > i; --j)
             record_release(&state->pending[j - 1]);
         state->pending_count = i - 1;
-        call_log_complete(record, uc);
+        call_log_complete(record, uc, cpu);
         record_release(record);
         return;
     }

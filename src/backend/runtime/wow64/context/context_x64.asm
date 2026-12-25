@@ -8,6 +8,7 @@ EXTERN wow64_exception_raise:PROC
 EXTERN wow64_context_return_host:PROC
 
 INCLUDE context_capture_x64.inc
+INCLUDE context_access_x64.inc
 
 .code
 
@@ -96,6 +97,7 @@ ENDM
 
 amd64_landing init, 4, 4, 4, 8, 4, 4
 amd64_landing query_memory, 8, 4
+amd64_landing query_memory_segment, 8, 4, 4, 4, 4
 amd64_landing allocate_memory, 4, 4, 4, 4
 amd64_landing protect_memory, 4, 4, 4, 4
 amd64_landing free_memory, 4, 4, 4
@@ -124,7 +126,6 @@ amd64_landing region_track, 8, 8, 4, 4
 amd64_landing region_remove, 8, 8
 amd64_landing region_lookup, 8, 4
 amd64_landing region_lookup_span, 8, 8, 4, 4
-amd64_landing region_access_segment, 8, 8, 4, 4, , , , , , 8
 amd64_landing region_snapshot, 4, 4
 
 to_x86 MACRO arg_offset:REQ, arg_width:REQ, reg64:REQ, reg32:REQ
@@ -319,9 +320,28 @@ name PROC FRAME
 name ENDP
 ENDM
 
-guest_memory_call wow64_guest_read, wow64_native_memory_read
-guest_memory_call wow64_guest_write, wow64_native_memory_write
 guest_memory_call wow64_guest_cmpxchg, wow64_native_atomic_cmpxchg, 1
+
+wow64_guest_access_complete PROC FRAME
+    push rbp
+    .pushreg rbp
+    mov rbp, rsp
+    .setframe rbp, 0
+    .endprolog
+    and rsp, -16
+    sub rsp, 20h
+    call wow64_context_return_host
+    nop
+wow64_guest_access_complete ENDP
+
+GUEST_SCALAR_READ wow64_guest_read_1, al, wow64_guest_access_complete
+GUEST_SCALAR_READ wow64_guest_read_2, ax, wow64_guest_access_complete
+GUEST_SCALAR_READ wow64_guest_read_4, eax, wow64_guest_access_complete
+GUEST_SCALAR_READ wow64_guest_read_8, rax, wow64_guest_access_complete
+GUEST_SCALAR_WRITE wow64_guest_write_1, al, wow64_guest_access_complete
+GUEST_SCALAR_WRITE wow64_guest_write_2, ax, wow64_guest_access_complete
+GUEST_SCALAR_WRITE wow64_guest_write_4, eax, wow64_guest_access_complete
+GUEST_SCALAR_WRITE wow64_guest_write_8, rax, wow64_guest_access_complete
 
 PUBLIC memcpy
 memcpy PROC FRAME

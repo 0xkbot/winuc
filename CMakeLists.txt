@@ -62,11 +62,12 @@ set(UC_WIN_API_CONTEXT_SOURCES
 set(UC_WIN_CONTEXT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context)
 set(UC_WIN_CONTEXT_ASM ${UC_WIN_CONTEXT_DIR}/context_${UC_WIN_ARCH}.asm)
 set(UC_WIN_CONTEXT_CAPTURE ${UC_WIN_CONTEXT_DIR}/context_capture_x64.inc)
+set(UC_WIN_CONTEXT_ACCESS ${UC_WIN_CONTEXT_DIR}/context_access_x64.inc)
 if(UC_WIN_ARCH STREQUAL "x86")
   set_source_files_properties(${UC_WIN_CONTEXT_ASM} PROPERTIES COMPILE_OPTIONS "/safeseh")
 else()
   set_source_files_properties(${UC_WIN_CONTEXT_ASM} PROPERTIES
-    COMPILE_OPTIONS "/I${UC_WIN_CONTEXT_DIR}" OBJECT_DEPENDS "${UC_WIN_CONTEXT_CAPTURE}")
+    COMPILE_OPTIONS "/I${UC_WIN_CONTEXT_DIR}" OBJECT_DEPENDS "${UC_WIN_CONTEXT_CAPTURE};${UC_WIN_CONTEXT_ACCESS}")
 endif()
 # LLVM's MASM frontend spells the same COFF SECREL relocation differently.
 if(CMAKE_ASM_MASM_COMPILER MATCHES "llvm-ml")
@@ -200,7 +201,7 @@ if(UC_WIN_ARCH STREQUAL "x86")
 else()
   set_source_files_properties(${UC_WIN_CONTEXT_ASM}
     DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn PROPERTIES
-    COMPILE_OPTIONS "/I${UC_WIN_CONTEXT_DIR}" OBJECT_DEPENDS "${UC_WIN_CONTEXT_CAPTURE}")
+    COMPILE_OPTIONS "/I${UC_WIN_CONTEXT_DIR}" OBJECT_DEPENDS "${UC_WIN_CONTEXT_CAPTURE};${UC_WIN_CONTEXT_ACCESS}")
 endif()
 if(CMAKE_ASM_MASM_COMPILER MATCHES "llvm-ml")
   set_source_files_properties(${UC_WIN_CONTEXT_ASM}
@@ -254,7 +255,7 @@ if(UC_WIN_ARCH STREQUAL "x86")
     COMMAND ${CMAKE_COMMAND} -E make_directory ${UC_WIN_WOW64_OUT}/context
     COMMAND ${wow64_masm64} ${wow64_masm_definitions} /nologo /I${UC_WIN_CONTEXT_DIR} /Fo${x64_native_object} /c ${x64_abi_source}
     COMMAND ${Python3_EXECUTABLE} ${UC_WIN_WOW64_PACK} ${x64_native_object} ${x64_abi_object}
-    DEPENDS ${x64_abi_source} ${UC_WIN_CONTEXT_CAPTURE} ${UC_WIN_WOW64_PACK} VERBATIM)
+    DEPENDS ${x64_abi_source} ${UC_WIN_CONTEXT_CAPTURE} ${UC_WIN_CONTEXT_ACCESS} ${UC_WIN_WOW64_PACK} VERBATIM)
 
   set(x86_abi_source ${UC_WIN_WOW64_DIR}/context/context_x86.asm)
   set(x86_abi_object ${UC_WIN_WOW64_OUT}/context/context_x86.asm.obj)

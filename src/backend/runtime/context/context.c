@@ -4,7 +4,11 @@
 #include "backend/runtime/wow64/runtime.h"
 #endif
 
+#if defined(_WIN64)
+uintptr_t context_host_capture(CONTEXT *out) __attribute__((returns_twice));
+#else
 void context_host_capture(CONTEXT *out) __attribute__((returns_twice));
+#endif
 
 /* Only field moves may run between environment installation and NtContinue. */
 static inline __attribute__((always_inline)) void environment_save(context_thread_env_t * env, bool guest, const BYTE * teb)
@@ -93,9 +97,24 @@ void context_run_guest(runtime_cpu_state_t *guest_cpu, CONTEXT *target)
     context_thread_env_t *env = &tls->context;
     CONTEXT *host = env->host_context;
     volatile bool resumed = false;
+#if defined(_WIN64)
+    uintptr_t nx_resume = context_host_capture(host);
+#else
     context_host_capture(host);
+#endif
     if (resumed) {
+#if defined(_WIN64)
+        if (nx_resume == true) {
+            /* The system has restored the HOST stack. TEB still describes GUEST. */
+            BYTE *teb = tls->record.teb;
+            environment_save(env, true, teb);
+            environment_install(env, false, teb);
+        }
+#endif
         host->ContextFlags = 0;
+#if !defined(_WIN64)
+        context_resume_x86_nx(env, guest_cpu);
+#endif
         return;
     }
     resumed = true;
@@ -103,6 +122,7 @@ void context_run_guest(runtime_cpu_state_t *guest_cpu, CONTEXT *target)
     wow64_context_start_x86(guest_cpu, &env->views, &env->wow64, host);
 #else
     (void)guest_cpu;
+    host->Rax = false;
 #endif
     context_continue(env, true, tls->record.teb, target);
 }
@@ -120,6 +140,7 @@ void context_switch(runtime_thread_record_t *thread, runtime_cpu_state_t *guest_
     bool amd64_guest = to_guest && (guest_cpu->segment[1].flags & CONTEXT_LONG_CODE);
     if (current && amd64_guest) {
         wow64_context_run_amd64(guest_cpu, &env->views, &env->wow64, host);
+        context_resume_x86_nx(env, guest_cpu);
         return;
     }
 #endif
@@ -201,15 +222,6 @@ runtime_cpu_state_t * context_wow64_cpu(const context_thread_env_t * env)
     return env->wow64 ? wow64_context_cpu(env->wow64) : NULL;
 }
 
-void context_read_wow64_x86(runtime_cpu_state_t * cpu, const CONTEXT * source, DWORD flags, uint64_t xstate)
-{
-    const runtime_cpu_segment_t gs = cpu->segment[5];
-    context_cpu_read(cpu, source, flags, xstate);
-    /* The x86 system format supplies the selector but no native GS base. */
-    if (gs.selector == cpu->segment[5].selector
-        && gs.base == wow64_teb64_address((uintptr_t)NtCurrentTeb()))
-        cpu->segment[5].base = gs.base;
-}
 #endif
 
 __declspec(noreturn) void context_first_landing(void)

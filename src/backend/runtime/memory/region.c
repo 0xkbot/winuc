@@ -34,9 +34,12 @@ bool REGION_LOCAL(lookup)(gaddr_t p, region_info_t * out)
     return table_lookup_span(p, p + 1, out, &stop);
 }
 
-uint64_t REGION_LOCAL(access_segment)(gaddr_t address, uint64_t size,
+uint64_t region_access_segment(gaddr_t address, uint64_t size,
     bool * managed, region_execute_t * current_x)
 {
+#if !defined(_WIN64)
+    size = region_low_size(address, size);
+#endif
     return table_access_segment(address, size, managed, current_x);
 }
 
@@ -105,13 +108,6 @@ bool region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gad
 {
     if (address >= REGION_LOW_LIMIT) return wow64_region_lookup_span(address, limit, out, stop);
     return table_lookup_span(address, address + region_low_size(address, limit - address), out, stop);
-}
-
-uint64_t region_access_segment(gaddr_t address, uint64_t size, bool * managed, region_execute_t * current_x)
-{
-    if (address >= REGION_LOW_LIMIT)
-        return wow64_region_access_segment(address, size, managed, current_x);
-    return region_low_access_segment(address, region_low_size(address, size), managed, current_x);
 }
 
 #endif

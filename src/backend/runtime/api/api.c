@@ -4,6 +4,7 @@
 #include "../handler/wbem/wbem.h"
 #include "../handler/dxgi.h"
 #include <psapi.h>
+#include <stdlib.h>
 #include <wchar.h>
 
 /* Actual Windows loader ABI, borrowed only during the synchronous notification. */
@@ -55,6 +56,8 @@ typedef struct api_module {
     wchar_t * name;
     api_export_t * exports;
     uint64_t export_count;
+    api_export_t ** direct_exports;
+    uint64_t direct_export_count;
     api_forwarder_t *forwarders;
     uint64_t forwarder_count;
     char * names;
@@ -135,18 +138,47 @@ static api_module_t * module_find(gaddr_t address)
     return address - module->base < module->size ? module : NULL;
 }
 
-static api_export_t * export_find(api_module_t * module, gaddr_t target)
+static int direct_export_order(const void * left, const void * right)
 {
-    api_export_t * selected = NULL;
-    for (uint64_t i = 0; i < module->export_count; ++i) {
-        api_export_t * function = &module->exports[i];
-        /* Forwarders name another module's code; only its actual owner matches it. */
-        if (function->target != target || function->target != module->base + function->rva) continue;
-        unsigned weight = (function->hook ? 4u : 0u) + (function->signature ? 2u : 0u) + (function->name ? 1u : 0u);
-        unsigned selected_weight = selected ? (selected->hook ? 4u : 0u) + (selected->signature ? 2u : 0u) + (selected->name ? 1u : 0u) : 0;
-        if (!selected || weight > selected_weight) selected = function;
+    const api_export_t * a = *(api_export_t * const *)left;
+    const api_export_t * b = *(api_export_t * const *)right;
+    if (a->rva != b->rva) return a->rva < b->rva ? -1 : 1;
+    return (a > b) - (a < b);
+}
+
+static unsigned export_weight(const api_export_t * function)
+{
+    return (function->hook ? 4u : 0u) + (function->signature ? 2u : 0u) + (function->name ? 1u : 0u);
+}
+
+static api_export_t * export_select_group(const api_module_t * module, uint64_t * next)
+{
+    api_export_t * selected = module->direct_exports[(*next)++];
+    unsigned selected_weight = export_weight(selected);
+    while (*next < module->direct_export_count) {
+        api_export_t * function = module->direct_exports[*next];
+        if (function->rva != selected->rva) break;
+        unsigned weight = export_weight(function);
+        if (weight > selected_weight) {
+            selected = function;
+            selected_weight = weight;
+        }
+        ++*next;
     }
     return selected;
+}
+
+static api_export_t * export_find(api_module_t * module, gaddr_t target)
+{
+    gaddr_t rva = target - module->base;
+    uint64_t first = 0, last = module->direct_export_count;
+    while (first < last) {
+        uint64_t middle = first + (last - first) / 2;
+        if (module->direct_exports[middle]->rva < rva) first = middle + 1;
+        else last = middle;
+    }
+    if (first == module->direct_export_count || module->direct_exports[first]->rva != rva) return NULL;
+    return export_select_group(module, &first);
 }
 
 const api_signature_t * sigdb_find(const char * name)
@@ -202,12 +234,15 @@ static IMAGE_NT_HEADERS * module_headers(gaddr_t base)
 
 static void module_aliases(api_module_t * module)
 {
-    for (uint64_t i = 0; i < module->export_count; ++i) {
-        api_export_t * function = &module->exports[i];
-        if (!function->target || function->target != module->base + function->rva) continue;
-        api_export_t * actual = export_find(module, function->target);
-        function->hook = actual->hook;
-        function->signature = actual->signature;
+    uint64_t next = 0;
+    while (next < module->direct_export_count) {
+        uint64_t first = next;
+        const api_export_t * actual = export_select_group(module, &next);
+        for (uint64_t i = first; i < next; ++i) {
+            api_export_t * function = module->direct_exports[i];
+            function->hook = actual->hook;
+            function->signature = actual->signature;
+        }
     }
 }
 
@@ -440,7 +475,7 @@ static api_module_t *api_register_module(gaddr_t base, uint64_t size, const UNIC
     module->name = common_alloc((uint64_t)name->Length + sizeof(wchar_t));
     memcpy(module->name, name->Buffer, name->Length);
     if (exports.table) {
-        uint64_t name_bytes = 0, export_count = 0, forwarder_count = 0;
+        uint64_t name_bytes = 0, export_count = 0, direct_export_count = 0, forwarder_count = 0;
         for (DWORD n = 0; n < exports.table->NumberOfNames; ++n)
             name_bytes += strlen(pe_export_name(&exports, n)) + 1;
         for (DWORD f = 0; f < exports.table->NumberOfFunctions; ++f) {
@@ -449,12 +484,17 @@ static api_module_t *api_register_module(gaddr_t base, uint64_t size, const UNIC
                 if (exports.ordinals[n] == f) ++aliases;
             uint64_t entries = aliases ? aliases : 1;
             export_count += entries;
-            if (pe_export_is_forwarder(&exports, exports.functions[f])) {
-                name_bytes += strlen((const char *)image + exports.functions[f]) + 1;
+            DWORD rva = exports.functions[f];
+            if (pe_export_is_forwarder(&exports, rva)) {
+                name_bytes += strlen((const char *)image + rva) + 1;
                 forwarder_count += entries;
+            } else if (rva) {
+                direct_export_count += entries;
             }
         }
         if (export_count) module->exports = common_alloc(export_count * sizeof(*module->exports));
+        if (direct_export_count)
+            module->direct_exports = common_alloc(direct_export_count * sizeof(*module->direct_exports));
         if (name_bytes) module->names = common_alloc(name_bytes);
         if (forwarder_count) module->forwarders = common_alloc(forwarder_count * sizeof(*module->forwarders));
 
@@ -488,8 +528,14 @@ static api_module_t *api_register_module(gaddr_t base, uint64_t size, const UNIC
                         &module->exports[j], destination, symbol
                     };
                 destination += length;
+            } else if (target) {
+                for (uint64_t j = first; j < module->export_count; ++j)
+                    module->direct_exports[module->direct_export_count++] = &module->exports[j];
             }
         }
+        if (module->direct_export_count)
+            qsort(module->direct_exports, (size_t)module->direct_export_count,
+                sizeof(*module->direct_exports), direct_export_order);
     }
     /* Module notifications are serialized by Windows; capacity is obtained outside the leaf lock. */
     api_module_t ** expanded = NULL;
@@ -548,6 +594,7 @@ static void module_unload(gaddr_t base)
         runtime_cache_invalidate(base, module->size);
     }
     if (removed_syscalls) common_free(removed_syscalls);
+    if (module->direct_exports) common_free(module->direct_exports);
     if (module->exports) common_free(module->exports);
     if (module->names) common_free(module->names);
     if (module->forwarders) common_free(module->forwarders);

@@ -39,6 +39,10 @@ uint64_t wow64_context_teb_read(context_teb_views_t * views, gaddr_t * environme
 void wow64_context_teb_write(context_teb_views_t * views, gaddr_t * environment, unsigned offset, unsigned size, uint64_t value);
 void wow64_context_close(gaddr_t environment);
 NTSTATUS wow64_query_memory(gaddr_t address, MEMORY_BASIC_INFORMATION64 * information);
+/* High addresses only. Reports the system query status and the contiguous
+ * region span within the queried system range. All outputs are call-local. */
+NTSTATUS wow64_query_memory_segment(gaddr_t address, MEMORY_BASIC_INFORMATION64 * information,
+    uint64_t * size, bool * managed, region_execute_t * current_x);
 NTSTATUS wow64_allocate_memory(gaddr_t * base, uint64_t * size, DWORD type, DWORD protection);
 NTSTATUS wow64_protect_memory(gaddr_t * base, uint64_t * size, DWORD protection, DWORD * old);
 NTSTATUS wow64_free_memory(gaddr_t * base, uint64_t * size, DWORD type);
@@ -46,7 +50,6 @@ NTSTATUS wow64_flush_instruction_cache(gaddr_t address, uint64_t size);
 void wow64_memory_read(gaddr_t address, void * bytes, uint64_t size);
 void wow64_memory_write(gaddr_t address, const void * bytes, uint64_t size);
 /* Fixed AMD64 GUEST entry addresses installed by the next context_switch. */
-extern const uint8_t wow64_guest_read[], wow64_guest_write[];
 extern const uint8_t wow64_guest_cmpxchg[];
 void wow64_atomic_cmpxchg(gaddr_t address, unsigned size,
     const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value,

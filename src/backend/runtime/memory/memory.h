@@ -21,12 +21,19 @@ typedef enum runtime_fetch {
     RUNTIME_FETCH_NATIVE,
     RUNTIME_FETCH_FAULT,
 } runtime_fetch_t;
+typedef enum runtime_page_state {
+    RUNTIME_PAGE_COMMITTED,
+    RUNTIME_PAGE_UNCOMMITTED,
+    RUNTIME_PAGE_GUARD,
+    RUNTIME_PAGE_EXECUTE_ONLY,
+} runtime_page_state_t;
 typedef struct runtime_memory_view {
     gaddr_t base;
     uint64_t size;
     uint32_t rw; /* UC_PROT_READ / WRITE。 */
     runtime_fetch_t fetch;
     bool redirect;
+    runtime_page_state_t page;
 } runtime_memory_view_t;
 typedef enum memory_copy_result {
     MEMORY_COPY_UNAVAILABLE,
@@ -201,7 +208,7 @@ bool region_lookup(gaddr_t p, region_info_t * out);
 /* address < limit. Return the block or gap's exclusive end, cut at limit and
  * the table boundary. Copy out only on a hit. No table borrow survives return. */
 bool region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop);
-/* 当前线程 HOST、无项目锁、非 VEH；size 为输入上限。
+/* 当前线程 HOST、无项目锁、非 VEH；PE32 只接收低表地址，size 为输入上限。
  * 返回 managed/current_x 一致的连续长度；缺口输出 false/NONE，不取得资源。 */
 uint64_t region_access_segment(gaddr_t address, uint64_t size,
     bool * managed, region_execute_t * current_x);
@@ -211,8 +218,8 @@ uint64_t region_access_segment(gaddr_t address, uint64_t size,
 region_info_t * region_snapshot(bool include_high, uint64_t * count);
 /* Current instruction's HOST frame; native page access executes once in GUEST.
  * Normal return carries the actual value/completed store; native exceptions stay with Windows. */
-uint64_t runtime_access_read(uc_engine * uc, uint64_t address, unsigned size);
-void runtime_access_write(uc_engine * uc, uint64_t address, unsigned size, uint64_t value);
+uint64_t runtime_access_read(uc_engine * uc, gaddr_t address, unsigned size);
+void runtime_access_write(uc_engine * uc, gaddr_t address, unsigned size, uint64_t value);
 
 /* cache 发布与 Unicorn 内部缓存请求共用相同页数阈值，超过时全清。 */
 enum { CACHE_RANGE_PAGE_LIMIT = 0x400 };
@@ -235,8 +242,6 @@ typedef struct runtime_cache_registration {
 void runtime_cache_sync(uc_engine * uc);
 void runtime_cache_attach(void);
 void runtime_cache_detach(void);
-__declspec(noreturn) void runtime_access_guest(uintptr_t actual, unsigned size, bool write,
-    uint64_t value, uint64_t * result);
 __declspec(noreturn) void runtime_atomic_guest(uintptr_t address, unsigned size,
     const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value,
     runtime_atomic_value_t * observed);

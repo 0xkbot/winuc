@@ -34,7 +34,7 @@ Resume handler 以空 CPU 参数调用 `context_switch`，从同一槽恢复暂�
 
 Suspend/Resume 与普通 HOST/GUEST 交接共用同一[上下文切换](../context.md#线程上下文切换)。普通 HOST 切出按实际 ABI 保存，Suspend 后为恢复被中断指令保存易失寄存器、浮点、XSTATE 及调试组。PE32 目标的 HOST 和待安装的 GUEST 都为 x86 时，使用 PE32 的 `host_context`。任一端采用 AMD64 SDK 安装时，原真实现场保存在同一配对的 AMD64 环境所持的本机槽。原 HOST 以兼容 CS 执行时，Resume 使用原生 SDK 安装实际采集的兼容 CS 现场，恢复被 AMD64 GUEST 替换的真实控制流。同一次暂停与 Resume 消费同一份 HOST 现场。目标的同步、调用顺序及在途原生调用中的使用属于样本。尚无 Uc 的线程沿原 Windows Suspend/Resume 执行。
 
-handler 经 `runtime_thread_find` 借用目标 TLS 内嵌记录。context 由记录地址定位目标配对环境，并使用配对时保存的 TEB 地址和自有身份句柄完成实际 ABI 的现场交接。现场存储由目标 context 按实际 SDK 布局取得，由配对生命周期持有。身份锁保护身份链查询，现场采集、目标环境访问及系统安装均在锁外。见 [暂停目标的现场交接接口](../context.md#暂停目标的现场交接接口)。
+handler 经 `runtime_thread_find` 借用目标 TLS 内嵌记录，身份查询保留调用方本次调用的错误值。context 由记录地址定位目标配对环境，并使用配对时保存的 TEB 地址和自有身份句柄完成实际 ABI 的现场交接。现场存储由目标 context 按实际 SDK 布局取得，由配对生命周期持有。身份锁保护身份链查询，现场采集、目标环境访问及系统安装均在锁外。见[线程身份索引](../thread.md#线程身份索引)和[暂停目标的现场交接接口](../context.md#暂停目标的现场交接接口)。
 
 挂起计数、调度和实际暂停/恢复结果归 [SuspendThread](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-suspendthread) 与 [ResumeThread](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-resumethread)。handler 沿原接口交付结果，不根据次数维护另一套暂停、重装或回收流程。
 

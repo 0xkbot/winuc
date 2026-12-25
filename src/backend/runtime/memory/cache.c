@@ -111,10 +111,15 @@ void runtime_cache_sync(uc_engine * uc)
         uc->tcg_flush_tlb(uc);
         return;
     }
-    for (runtime_cache_event_t * event = first;; event = event->next) {
-        if (event->all) uc->tb_flush(uc);
-        else uc->uc_invalidate_tb(uc, event->begin, event->end - event->begin);
-        if (event == last) break;
+    runtime_cache_event_t * batch_event = first;
+    while (batch_event != last && !batch_event->all) batch_event = batch_event->next;
+    if (batch_event->all) {
+        uc->tb_flush(uc);
+    } else {
+        for (batch_event = first;; batch_event = batch_event->next) {
+            uc->uc_invalidate_tb(uc, batch_event->begin, batch_event->end - batch_event->begin);
+            if (batch_event == last) break;
+        }
     }
     uc->tcg_flush_tlb(uc);
     AcquireSRWLockExclusive(&cache_lock);

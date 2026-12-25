@@ -153,7 +153,7 @@ NTSTATUS wow64_native_init(uint32_t context_offset, uint32_t nx_cpu_offset, uint
 
 `loader_run` 在同一个真实 GUEST 启动帧中执行初始化及目标；参数和启动现场的跨暂停关系见[启动帧与实际调用点](#启动帧与实际调用点)。
 
-布置执行现场前，`loader_run` 通过原寄存器读取入口触发 Unicorn 的延迟 CPU 初始化，实际失败沿原 `uc_err` 返回；读取的 PC 不用于选择目标。
+`loader_run` 建立启动帧后，通过 `uc_win_prepare_run` 完成 Unicorn 延迟初始化并安装入口现场。实际失败沿原 `uc_err` 返回。
 
 ```c
 /* 当前线程 HOST 调用，不持项目锁，不在 VEH 中；可等待 Windows 调用及 callback。
@@ -261,6 +261,8 @@ flowchart TD
     ENTER -->|外层返回或展开| ENDARGS[外层实参数组期限结束]
 ```
 
+HOST 在建立本次启动帧后，调用 `uc_win_prepare_run` 完成 Unicorn 延迟初始化并安装承载 ABI 的实际 CS、入口 PC、SP 及 AMD64 寄存器参数。段描述只读取实际 CS，x86 参数由启动帧的栈槽交付。其余逻辑 CPU 字段沿当前 Uc 值使用。
+
 `loader_invoke` 在当前 GUEST 栈按本构建 ABI 调用。x86 推入机器字并兼容调用方或被调方收栈。AMD64 准备寄存器、shadow space 及栈参数，汇编帧提供 Windows 展开信息。实际栈增长由 Windows 处理。
 
 请求的目标正常返回时，汇编从实际调用返回地址采集本构建可见的整数、控制、段及浮点状态，然后恢复普通调用帧。原生目标、尾跳到原生 API 的受管目标和直接返回的受管目标使用同一返回地址。基础状态使用系统 CONTEXT 字段。浮点数据使用已对齐的局部存储，按系统启用情况采集 x87/SSE 和 AVX。两份局部输出都由 `loader_call` 的 GUEST 帧取得和消费。它在计时收尾及 DLL BOOL 处理前，将本构建实际采集的组用现有现场转换合入 Uc。PE32 保留实际 x86 现场无法表达的寄存器和高半部。前置 DLL 初始化沿普通 ABI 消费 BOOL。请求的 DLL 目标改写启动入口时，改写后的入口完成本次目标调用，其实际返回同样交付 Uc。声明归 `loader.h`，汇编实现归 `loader_x86.asm` / `loader_x64.asm`。
@@ -278,7 +280,7 @@ static uintptr_t loader_call(uc_engine *uc, uintptr_t target,
     const uintptr_t *arguments, size_t count);
 /* Unicorn 私有集成接口；在请求目标调用前、实际返回后于 GUEST 普通帧调用。
  * 本次公开控制为 RUN 时，调用前以 until VA / timeout 微秒安装目标限制，
- * 实际返回以 0/0 结束限制，包括停止并 join 已启动的原计时线程。
+ * 实际返回以 0/0 结束限制，包括唤醒并 join 已启动的计时线程。
  * 新的 emu_start 按其自身参数执行，本接口不以旧 RUN 参数覆盖该次控制。
  * 不执行 Uc、不运行用户 hook；公开停止时仍由原 UC 收尾 join 该次计时线程。 */
 void uc_win_run_target(uc_engine * uc, uint64_t until, uint64_t timeout);
@@ -303,7 +305,7 @@ struct {
 
 启动完成时，实际正常返回的目标现场已由 `loader_call` 合入同一 Uc。该次启动随后设置已有 `uc_struct.emulation_done`，runtime 在同次交回 HOST 后、导入 NX 输入前退出执行循环。原 UC 收尾保持计时线程 join。公开 RUN 通过实际停止请求与返回错误区分完成。 `use_exits` 在本次 HOST RUN 帧保存并在返回或展开时恢复。目标调用前才安装 until 并启动计时线程。请求目标为自动准备参数的 DLL 入口时，在该入口实际返回后先结束限制，再消费其改写的自动入口。自动入口在 RUN 的 until/timeout 限制结束后执行。显式 args 交付给普通目标时，该目标的整数结果仅作为返回现场，DLL 初始化的 BOOL 语义仍归自动准备参数的调用。停止后新的 emu_start 使用自身控制参数，旧 GUEST 启动帧继续实际调用。
 
-`loader_run` 在进入执行核心前将 `win_run` 置 true，并在已有的 `__finally` 中清除，同时恢复 `use_exits`；它只表示当前公开控制的来源，不表示 GUEST 启动帧是否仍在途。`uc_win_run_target` 仅在该控制期间更新本次 `exits` 槽；后续 `emu_start` 中即使旧启动帧才到达目标或返回目标，也不改变该次执行限制。计时线程的存活直接使用原 Windows `qemu_thread_data`。RUN 计时线程和实际目标耗时使用目标入场时的同一单调时钟起点。目标实际返回时采集结束时间，暂置 `emulation_done`，停止并 join 已启动的计时线程，再清除此位继续自动入口或启动收尾。公开停止时由原 UC 收尾 join 尚存的计时线程。
+`loader_run` 在进入执行核心前将 `win_run` 置 true，并在已有的 `__finally` 中清除，同时恢复 `use_exits`；它只表示当前公开控制的来源，不表示 GUEST 启动帧是否仍在途。`uc_win_run_target` 仅在该控制期间更新本次 `exits` 槽；后续 `emu_start` 中即使旧启动帧才到达目标或返回目标，也不改变该次执行限制。计时线程的存活直接使用原 Windows `qemu_thread_data`。RUN 计时线程和实际目标耗时使用目标入场时的同一单调时钟起点。目标实际返回时采集结束时间，向本次计时线程的完成事件发信号并 join，再继续自动入口或启动收尾。公开停止和错误退出由原 UC 收尾发信号并 join 尚存的计时线程。完成事件只交付本次计时结束，启动帧沿原流程设置 `emulation_done`。
 
 执行核心正常完成、计时线程已结束且 HOST 已恢复执行控制后，`loader_run` 将原微秒预算与目标耗时交给 [runtime 等待工作线程](../L2-runtime/thread.md#运行结束时等待工作线程)。仅初始化或无启动动作时，目标耗时为零。等候中的所有线程共用剩余预算。到期仍有未退出的受管工作线程时，设置原 `timed_out` 并按超时结果返回，保留已完成的目标返回现场。地址停止、目标执行超时、主动停止和错误沿原执行返回路径。
 

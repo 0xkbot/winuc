@@ -19,6 +19,17 @@ NTSTATUS wow64_native_query_memory(gaddr_t address, MEMORY_BASIC_INFORMATION64 *
     return status;
 }
 
+NTSTATUS wow64_native_query_memory_segment(gaddr_t address, MEMORY_BASIC_INFORMATION64 * information,
+    uint64_t * size, bool * managed, region_execute_t * current_x)
+{
+    NTSTATUS status = wow64_native_query_memory(address, information);
+    if (status >= 0) {
+        uint64_t length = information->RegionSize - (address - information->BaseAddress);
+        *size = wow64_native_region_access_segment(address, length, managed, current_x);
+    }
+    return status;
+}
+
 NTSTATUS wow64_native_allocate_memory(gaddr_t * base, uint64_t * size, DWORD type, DWORD protection)
 {
     PVOID allocation = (void *)*base;

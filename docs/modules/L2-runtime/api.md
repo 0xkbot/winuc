@@ -199,6 +199,8 @@ typedef struct api_module {
     wchar_t *name;               /* 本模块拥有的 UTF-16 模块名。 */
     api_export_t *exports;       /* 按 EAT 顺序建立的本模块导出项。 */
     uint64_t export_count;
+    api_export_t **direct_exports; /* 本模块持有的直接 RVA 有序引用，同址按导出顺序排列。 */
+    uint64_t direct_export_count;
     api_forwarder_t *forwarders; /* 来自本模块的转发关系。 */
     uint64_t forwarder_count;
     char *names;                 /* 本模块持有的导出名称和转发字符串。 */
@@ -235,12 +237,13 @@ handler 共用规则见 [handler 规范](handler/handler.md#定位)，原函数�
 
 `api_init` 在承载 ABI 的 Windows loader lock 内登记 DLL 通知并遍历当前 PEB 的 InMemoryOrderModuleList。初始枚举取得全部模块后，统一建立一次普通绑定及承载 ABI ntdll 服务号索引，随后释放系统锁，再创建 WMI / DXGI 临时对象并主动获取方法位置。Windows 的后续同步装卸通知和初始枚举共用模块登记流程，每次实际装载登记一次。PE32 的后续 AMD64 HOST 初始化一次建立本进程原生 ntdll 的地址与服务号索引。 [PE32 的 AMD64 NT 观察](#pe32-的-amd64-nt-观察)
 
-锁外按 EAT 建立模块的导出表、导出名称及转发数据。模块内直接导出的真实入口随该次映像生命期有效。转发记录索引源导出项，持有从该项复制的目标模块名及目标符号名称或序号字符串。它随来源模块存活。没有 handler 的导出仍按名取得同 ABI 签名，缺少签名时记录名称。
+锁外按 EAT 建立模块的导出表、导出名称及转发数据。模块同时持有按直接 RVA 排序的导出引用。同址引用保留原登记顺序，锁内查找用二分定位该组并按既有规则择优。归并及普通按址查找均消费该索引，卸载后与模块导出存储一起回收。模块内直接导出的真实入口随该次映像生命期有效。转发记录索引源导出项，持有从该项复制的目标模块名及目标符号名称或序号字符串。它随来源模块存活。没有 handler 的导出仍按名取得同 ABI 签名，缺少签名时记录名称。
 
 ```mermaid
 flowchart TD
-    IMAGE["已映射映像"] --> EAT["锁外读取/复制导出与转发来源"]
-    EAT --> ADD["索引叶锁：发布新模块"]
+    IMAGE["已映射映像"] --> EAT["锁外复制导出与转发来源，建立直接 RVA 索引"]
+    EAT --> INDEX["建立本模块直接 RVA 索引"]
+    INDEX --> ADD["索引叶锁：发布新模块"]
     SYS["真实卸载通知"] --> REMOVE["索引叶锁：移除已卸模块"]
     ADD --> BUILD["按仍驻留模块恢复普通静态绑定<br/>解析可关联的转发链、共享目标 hook 和签名"]
     REMOVE --> BUILD
@@ -798,9 +801,10 @@ void call_prepare_native(call_state_t *state, uc_engine *uc, runtime_cpu_state_t
  * 有 AMD64 handler 时 RCX 交付原 SYSCALL 续行。 */
 void call_prepare_syscall(call_state_t *state, uc_engine *uc, runtime_cpu_state_t *cpu);
 /* 本承载线程 HOST、非 VEH、无项目锁；state 为本线程 TLS 的 call 字段。
- * 实际现场已导入 uc，本次只读借用。存在待返回记录时读取 PC，匹配后按签名读取返回值。
+ * 实际现场已导入 uc，本次只读借用。PE32 的 cpu 借用本次合入的现场，PE32+ 传 NULL。
+ * 存在待返回记录时读取 PC，匹配后按签名读取返回值。
  * 匹配与释放见待返回图；同步日志 IO 可阻塞，内部地址错误不伪装为日志结果。 */
-void call_return(call_state_t * state, uc_engine * uc);
+void call_return(call_state_t * state, uc_engine * uc, const runtime_cpu_state_t * cpu);
 ```
 
 ```c
@@ -922,7 +926,7 @@ typedef struct value_place {
 
 采集从本构建 ABI 及 GUEST CPU 的 SP 确定参数区，具体调用 ABI 的寄存器和栈位置由目标生成签名给出。
 
-下列函数在 HOST、无项目锁、非 VEH；入口只按 ABI 取得实参逻辑值，返回格式化使用保存字节及实际返回现场。私有存储取得、日志写入可能同步阻塞，不执行 guest，不为日志改变实际参数传递。字段和指针目标按下文的类型及格式规则展示。普通调用与系统调用共用本页的调用准备、入口采集、待返回栈、返回匹配及统一格式化；入口差异不保留为持久模式字段。
+下列函数在 HOST、无项目锁、非 VEH；入口只按 ABI 取得实参逻辑值，返回格式化使用保存字节及实际返回现场。PE32 的 AMD64 NT 格式器借用本次 HOST 帧刚合入 Uc 的现场，借用在同步返回行完成后结束。直接返回值按照生成器的寄存器返回布局使用本帧临时存储，间接返回值使用入口保存的实际地址。私有存储取得、日志写入可能同步阻塞，不执行 guest，不为日志改变实际参数传递。字段和指针目标按下文的类型及格式规则展示。普通调用与系统调用共用本页的调用准备、入口采集、待返回栈、返回匹配及统一格式化；入口差异不保留为持久模式字段。
 
 ```c
 /* call_format.h 私有；按实际入口 ABI 采集，普通调用与 syscall 共用。
@@ -933,10 +937,11 @@ static char * call_capture_data(const char * name, const abi_source_t * source,
     const api_signature_t * signature, void * (*allocate)(uint64_t), uint8_t ** arguments);
 /* call.c 私有；唯一 call_return 匹配实际返回后调用，普通调用与 syscall 共用。
  * record 借用至同步打印结束；无签名只打印名称，void 不读取返回值。
- * 名称、参数和返回值在本函数内组成同一行；DIRECT 从 uc 取值，INDIRECT 按记录保存的 result_address 格式化。
+ * 名称、参数和返回值在本函数内组成同一行；DIRECT 使用匹配 ABI 的实际返回现场，INDIRECT 按记录保存的 result_address 格式化。
  * uc 已持有实际返回现场，不恢复入口寄存器或重读旧参数栈；不取得这些对象所有权。
  * 只在匹配到实际返回时调用；本函数不弹出记录，调用方打印后释放记录的自有存储。 */
-static void call_log_complete(const call_pending_t * record, uc_engine * uc);
+static void call_log_complete(const call_pending_t * record, uc_engine * uc,
+    const runtime_cpu_state_t * cpu);
 /* call.c 私有；完成消费或丢弃后释放 record->name 指向的分配，块内实参借用随之结束。 */
 static void record_release(call_pending_t * record);
 ```
@@ -1081,7 +1086,7 @@ API 日志展示调用参数和返回值。共享格式化器遇到空指针或�
 
 ## 真实返回现场
 
-`call_return` 在实际现场导入同一 Uc 后读取完整 PC。匹配到记录后，直接返回值按签名片段从 Uc 的 GPR、YMM 或逻辑 ST 取值。日志不再导出完整 CPU 现场。返回值类型与位置见 [ABI 位置与取值](#abi-位置与取值)。
+`call_return` 在实际现场导入同一 Uc 后读取完整 PC。匹配到记录后，承载 ABI 的直接返回值按签名片段从 Uc 的 GPR、YMM 或逻辑 ST 取值。PE32 的 AMD64 NT 返回值按同样规则从本次合入的现场取值。直接返回暂存区覆盖生成器允许的至多四个连续 32 字节同构向量成员。返回值类型与位置见 [ABI 位置与取值](#abi-位置与取值)。
 
 入口处在调用原目标前按签名 ret 的 INDIRECT 位置从入口现场读到隐藏返回指针，pending 保存该地址及本次实参逻辑值。实际返回时按本次日志的读权限规则格式化该对象。暂停及系统未处理异常通知保留地址，记录打印完成、丢弃或随[调用记录释放](#调用记录释放)回收时结束借用。
 

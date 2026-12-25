@@ -64,7 +64,7 @@ flowchart TD
     PENDING -->|空| DONE
     PENDING -->|有请求| SYNC["runtime_cache_sync<br/>锁内取走并清空节点的请求"]
     SYNC -->|局部全清| FLUSH["锁外全清本 Uc 的 TB / TLB 一次"]
-    SYNC -->|事件链| APPLY["锁外按事件逐项失效 TB<br/>然后全清本 Uc TLB 一次"]
+    SYNC -->|事件链| APPLY["锁外消费 TB 失效：有全清则整批全清一次<br/>否则按范围应用，最后全清 TLB 一次"]
     APPLY --> DROP["重新取得 cache 锁，撤销消费引用"]
     DROP --> RETIRE["cache_retire：锁内摘下无引用事件前缀"]
     DETACH["runtime_cache_detach<br/>锁内摘登记、撤销 pending 引用"] --> RETIRE
@@ -114,7 +114,7 @@ flowchart LR
 
 发布者在叶锁内交付待消费请求，再向其它执行中的 Uc 请求退出。登记节点达到 `CACHE_PENDING_LIMIT` 时，发布者撤销该节点的待消费引用，把 `pending` 从事件链首项直接更新为本 Uc 全清标记。归属 HOST 取走标记前的变更均由这一次全清覆盖。其它节点继续领取本次变更的原事件。显式全清或跨度过大的范围仍由共享事件的 `all` 字段交付。
 
-所属 HOST 对 `pending` 作 acquire 读取。读到空时结束本次同步，有请求时在叶锁内取走本 Uc 的全清标记或事件链首尾，再在锁外失效缓存。取走的事件引用保持到实际消费结束。取走后发生的新变更进入该节点下一次待消费状态。空读取之后的其它线程发布仍请求执行退出；同线程脚本写入在返回前同步。
+所属 HOST 对 `pending` 作 acquire 读取。读到空时结束本次同步，有请求时在叶锁内取走本 Uc 的全清标记或事件链首尾，再在锁外失效缓存。取走的事件引用保持到实际消费结束。同一批次含全清事件时，用一次 TB 全清覆盖批内所有范围及全清事件，随后全清 TLB 一次。取走后发生的新变更进入该节点下一次待消费状态。空读取之后的其它线程发布仍请求执行退出；同线程脚本写入在返回前同步。
 
 `struct runtime_cache_event`、`struct runtime_cache_registration` 的类型定义见[缓存事件与登记内部声明](#缓存事件与登记内部声明)。唯一事件链和登记节点由 `cache.c` 管理。PE32 的 AMD64 NT handler 在实际系统调用完成后，通过固定入口向 PE32 缓存所有者交付完整失效范围或全清请求。该所有者使用现有登记节点发布事件，所属 HOST 在执行边界消费。 [内存 handler](../handler/memory_hook.md#指令缓存同步)
 
@@ -160,7 +160,7 @@ bool uc_win_page_has_code(struct uc_struct *uc, uint64_t page);
 
 ## 页面与执行边界
 
-Windows 提交、R/W、guard 与 region 逻辑 X 由 runtime_memory_query 按连续区间交付，在原 UC 的页级 TLB 填充及实际访存路径消费。CPUIOTLBEntry 的 win_size/win_fetch 只交付本次填充结果，不另建长期区间缓存；代码页成员及 watchpoint 仍按页消费。失效范围由已有 `PageDesc` 与 UC 失效流程消费，撤销相交 TB 及直链。下次访问按实际页面状态重新填充 TLB。
+Windows 提交、R/W、guard 与 region 逻辑 X 由 runtime_memory_query 按连续区间交付，在原 UC 的页级 TLB 填充及实际访存路径消费。CPUIOTLBEntry 的 win_size、win_fetch 和 win_page 只交付本次填充结果；代码页成员及 watchpoint 仍按页消费。慢路径写入在每个实际覆盖页入口取一次代码成员，命中时按实际重叠字节执行精确失效。失效范围由已有 `PageDesc` 与 UC 失效流程消费，撤销相交 TB 及直链。下次访问按实际页面状态重新填充 TLB。
 
 接管实例的页键与失效范围保持完整 64 位宽度。范围迭代以本次实际处理的区间末端推进并在请求末端结束；最高地址页不能因页边界加法回绕到零后继续扫描整个地址空间。范围事件的跨度受 `CACHE_RANGE_PAGE_LIMIT` 约束，超过时按全清事件发布；失效成本不随地址跨度或地址空间大小增长。UC 内部缓存请求产生的范围也遵循同一失效契约，不作为样本参数拒绝。
 
@@ -174,11 +174,18 @@ Windows 提交、R/W、guard 与 region 逻辑 X 由 runtime_memory_query 按连
 
 ### 仿真停止与重新翻译
 
-每次进入仿真前，新的 `until` 或多出口地址可能位于上次的翻译块内部。仅检查块首会错过这个停止点。接管实例在 HOST 中复用 Unicorn 对出口前一字节的局部失效，撤销覆盖该边界的旧块和直链。重新翻译时，上一条指令结束在出口处便结束本块，下一块入口沿已有停止语义返回，不在块中嵌入本次出口的 HLT。变更只影响当前 Uc 的翻译，不发布内存写事件。普通 Unicorn 仍在执行后清除带有出口指令的块。
+公开执行入场、RUN 安装目标限制或公开设置出口后，新的 `until` 或多出口地址可能位于已有翻译块内部。出口的写入方交付一项待消费的本 Uc 翻译失效，HOST 在下一次内层执行或从当前 hook 继续前消费。普通原生交回沿用本次已生效的出口。仅检查块首会错过这个停止点。接管实例在 HOST 中复用 Unicorn 对出口前一字节的局部失效，撤销覆盖该边界的旧块和直链。重新翻译时，上一条指令结束在出口处便结束本块，下一块入口沿已有停止语义返回，不在块中嵌入本次出口的 HLT。变更只影响当前 Uc 的翻译，不发布内存写事件。普通 Unicorn 仍在执行后清除带有出口指令的块。
 
 ```c
-/* qemu/softmmu/cpus.c 私有。遍历本次单一或多个出口，仅使本 Uc 的对应翻译块失效。 */
-static void invalidate_exit_blocks(uc_engine *uc);
+/* 当前 HOST，消费本 Uc 待应用的出口边界，失效覆盖这些边界的块。 */
+void uc_win_sync_exits(uc_engine *uc);
+```
+
+```mermaid
+flowchart LR
+    UPDATE["公开执行入场 / RUN 目标限制 / 出口配置"] --> PENDING["同一 Uc 持有待生效的出口失效"]
+    PENDING --> APPLY["HOST 在内层入场或 hook 返回时消费"]
+    APPLY --> NEXT["失效交叉 TB，沿实际出口继续"]
 ```
 
 | 执行位置 / 动作 | 顺序与禁止事项 |

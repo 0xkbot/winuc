@@ -59,7 +59,6 @@ static inline __attribute__((always_inline)) void context_teb_save(
         values->deallocation_stack = 0;
         CONTEXT_TEB_FIELDS(CONTEXT_TEB_SAVE_32)
     }
-#undef CONTEXT_TEB_SAVE_32
 }
 
 static inline __attribute__((always_inline)) void context_teb_install(
@@ -74,22 +73,30 @@ static inline __attribute__((always_inline)) void context_teb_install(
     } else {
         CONTEXT_TEB_FIELDS(CONTEXT_TEB_INSTALL_32)
     }
-#undef CONTEXT_TEB_INSTALL_32
 }
 
-/* The x86 system transition keeps the TEB64 stack fields installed. */
-static inline __attribute__((always_inline)) void context_teb_save_errors64(
-    context_teb_values_t *values, const BYTE *teb)
+static inline __attribute__((always_inline)) void context_teb_save_errors(
+    context_teb_values_t *values, const BYTE *teb, bool amd64)
 {
-    CONTEXT_TEB_ERROR_FIELDS(CONTEXT_TEB_SAVE_64)
+    if (amd64) {
+        CONTEXT_TEB_ERROR_FIELDS(CONTEXT_TEB_SAVE_64)
+    } else {
+        CONTEXT_TEB_ERROR_FIELDS(CONTEXT_TEB_SAVE_32)
+    }
 }
 
-static inline __attribute__((always_inline)) void context_teb_install_errors64(
-    const context_teb_values_t *values, BYTE *teb)
+static inline __attribute__((always_inline)) void context_teb_install_errors(
+    const context_teb_values_t *values, BYTE *teb, bool amd64)
 {
-    CONTEXT_TEB_ERROR_FIELDS(CONTEXT_TEB_INSTALL_64)
+    if (amd64) {
+        CONTEXT_TEB_ERROR_FIELDS(CONTEXT_TEB_INSTALL_64)
+    } else {
+        CONTEXT_TEB_ERROR_FIELDS(CONTEXT_TEB_INSTALL_32)
+    }
 }
+#undef CONTEXT_TEB_SAVE_32
 #undef CONTEXT_TEB_SAVE_64
+#undef CONTEXT_TEB_INSTALL_32
 #undef CONTEXT_TEB_INSTALL_64
 #undef CONTEXT_TEB_FIELDS
 #undef CONTEXT_TEB_ERROR_FIELDS

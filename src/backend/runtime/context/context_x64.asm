@@ -4,6 +4,7 @@ EXTERN common_thread_tls:PROC
 EXTERN context_switch:PROC
 EXTERN context_first_landing:PROC
 INCLUDE context_capture_x64.inc
+INCLUDE context_access_x64.inc
 
 .code
 CONTEXT_CAPTURE_X64 context_host_capture
@@ -45,29 +46,32 @@ runtime_exception_entry PROC FRAME
     call runtime_exception_raise
 runtime_exception_entry ENDP
 
-EXTERN runtime_access_guest:PROC
-EXTERN runtime_atomic_guest:PROC
-
-PUBLIC context_access_call
-context_access_call PROC FRAME
-    mov [rsp], rdx
+context_access_complete PROC FRAME
     push rbp
     .pushreg rbp
     mov rbp, rsp
     .setframe rbp, 0
     .endprolog
     and rsp, -16
-    sub rsp, 30h
-    mov rax, rcx
-    mov rcx, [rax]
-    mov rdx, [rax+8]
-    mov r8, [rax+10h]
-    mov r9, [rax+18h]
-    mov r10, [rax+20h]
-    mov [rsp+20h], r10
-    call runtime_access_guest
-context_access_call ENDP
+    sub rsp, 20h
+    call common_thread_tls
+    mov ecx, [context_record_offset]
+    add rcx, rax
+    xor edx, edx
+    call context_switch
+    nop
+context_access_complete ENDP
 
+GUEST_SCALAR_READ context_guest_read_1, al, context_access_complete
+GUEST_SCALAR_READ context_guest_read_2, ax, context_access_complete
+GUEST_SCALAR_READ context_guest_read_4, eax, context_access_complete
+GUEST_SCALAR_READ context_guest_read_8, rax, context_access_complete
+GUEST_SCALAR_WRITE context_guest_write_1, al, context_access_complete
+GUEST_SCALAR_WRITE context_guest_write_2, ax, context_access_complete
+GUEST_SCALAR_WRITE context_guest_write_4, eax, context_access_complete
+GUEST_SCALAR_WRITE context_guest_write_8, rax, context_access_complete
+
+EXTERN runtime_atomic_guest:PROC
 PUBLIC context_atomic_call
 context_atomic_call PROC FRAME
     mov [rsp], rdx

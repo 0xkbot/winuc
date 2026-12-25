@@ -141,7 +141,7 @@ flowchart TD
 
 ## 仿真指令故障向 Windows 投递
 
-本节沿用[函数控制流交接图](#函数控制流交接图)中 UC hook 的消费及异常处理范围。普通故障使用首次机会投递；fast-fail 使用同一交接入口的第二次机会输入。真实页保护、guard 与原生 CAS 异常沿 Windows 当场捕获的记录处理，见[真实地址访存模型](memory/uc_memory.md#真实地址访存模型)。
+本节沿用[函数控制流交接图](#函数控制流交接图)中 UC hook 的消费及异常处理范围。普通故障使用首次机会投递；fast-fail 使用同一交接入口的第二次机会输入。仿真已确定的读、写和取指权限故障沿上述入口投递。需要实际页面处理的 guard 访问与原生 CAS 异常沿 Windows 当场捕获的记录处理，见[真实地址访存模型](memory/uc_memory.md#真实地址访存模型)。
 
 ```mermaid
 sequenceDiagram

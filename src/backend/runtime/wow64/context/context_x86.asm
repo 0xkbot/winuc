@@ -44,6 +44,7 @@ ENDM
 
 x86_to_amd64 init
 x86_to_amd64 query_memory
+x86_to_amd64 query_memory_segment
 x86_to_amd64 allocate_memory
 x86_to_amd64 protect_memory
 x86_to_amd64 free_memory
@@ -72,7 +73,6 @@ x86_to_amd64 region_track
 x86_to_amd64 region_remove
 x86_to_amd64 region_lookup
 x86_to_amd64 region_lookup_span
-x86_to_amd64 region_access_segment
 x86_to_amd64 region_snapshot
 
 PUBLIC _wow64_return_x86

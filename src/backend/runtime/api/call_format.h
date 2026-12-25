@@ -587,10 +587,10 @@ static text_t format_call(const api_signature_t * signature,
             if (!put_pointer_sentinel(&line, result_address))
                 format_guest_value(&line, &memory, result_address, result->type, 0);
         } else {
-            uint8_t * bytes = common_alloc(result->type->size);
+            /* sigdb Plan emits at most four packed HVA leaves of up to 32 bytes each. */
+            uint8_t bytes[4 * 32];
             value_fetch(source, result->location, result->type->size, bytes);
             format_value(&line, &memory, (value_place_t){VALUE_PLACE_FRAME, bytes, 0}, result->type, 0);
-            common_free(bytes);
         }
     }
     return line;

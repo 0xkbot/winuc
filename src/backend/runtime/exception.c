@@ -24,6 +24,7 @@ void runtime_exception_deliver(runtime_cpu_state_t *cpu, const EXCEPTION_RECORD6
         runtime_host_tls_t *tls = common_thread_tls();
         context_thread_env_t *env = &tls->context;
         wow64_exception_deliver_amd64(cpu, &env->views, &env->wow64, fault, first, env->host_context);
+        context_resume_x86_nx(env, cpu);
         return;
     }
 #endif

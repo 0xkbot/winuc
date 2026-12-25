@@ -158,30 +158,14 @@ static void loader_guest_start(uc_engine * uc, uintptr_t target,
 static uc_err loader_execute(uc_engine *uc, uintptr_t target, const uint64_t *arguments,
     size_t count, bool init, uint64_t until, uint64_t timeout)
 {
-    uc_err error = UC_ERR_OK;
-    /* 原寄存器入口建立 Unicorn 的延迟 CPU，随后才可直接访问其现场。 */
-#if defined(_WIN64)
-    uint64_t pc = 0;
-    error = uc_reg_read(uc, UC_X86_REG_RIP, &pc);
-#else
-    uint32_t pc = 0;
-    error = uc_reg_read(uc, UC_X86_REG_EIP, &pc);
-#endif
-    if (error != UC_ERR_OK) return error;
     runtime_host_tls_t * tls = common_thread_tls();
+    uintptr_t pc = (uintptr_t)loader_guest_start;
     uintptr_t sp = (uintptr_t)tls->context.views.guest.stack_base - 0x100;
-    uc_win_run_code_segment(uc);
-    runtime_cpu_state_t cpu = {0};
-    uc_win_cpu_state_get(uc, &cpu);
-    cpu.pc = (uintptr_t)loader_guest_start;
 #if defined(_WIN64)
     sp = (sp & ~(uintptr_t)15) - 0x48;
     uintptr_t * frame = (uintptr_t *)sp;
     memset(frame, 0, 0x48);
-    cpu.gpr[1] = (uintptr_t)uc;
-    cpu.gpr[2] = target;
-    cpu.gpr[8] = (uintptr_t)arguments;
-    cpu.gpr[9] = count;
+    const uintptr_t amd64_args[] = {(uintptr_t)uc, target, (uintptr_t)arguments, count};
     frame[5] = init;
     frame[6] = (uintptr_t)until;
     frame[7] = (uintptr_t)timeout;
@@ -198,14 +182,15 @@ static uc_err loader_execute(uc_engine *uc, uintptr_t target, const uint64_t *ar
     frame[7] = (uintptr_t)(until >> 32);
     frame[8] = (uintptr_t)timeout;
     frame[9] = (uintptr_t)(timeout >> 32);
+    const uintptr_t * amd64_args = NULL;
 #endif
-    cpu.gpr[4] = sp;
-    uc_win_cpu_state_set(uc, &cpu);
+    uc_err error = uc_win_prepare_run(uc, pc, sp, amd64_args);
+    if (error != UC_ERR_OK) return error;
     bool use_exits = uc->use_exits;
     uc->use_exits = false;
     uc->win_run = true;
     __try {
-        error = uc_emu_start_internal(uc, cpu.pc, 0, 0, 0);
+        error = uc_emu_start_internal(uc, pc, 0, 0, 0);
     } __finally {
         uc->win_run = false;
         uc->use_exits = use_exits;
@@ -218,10 +203,11 @@ uc_err loader_call_guest(uc_engine *uc, uintptr_t target, const uint64_t *argume
 {
     uc_err error = loader_execute(uc, target, arguments, count, false, 0, 0);
     if (error != UC_ERR_OK) return error;
-    runtime_cpu_state_t cpu = {0};
-    uc_win_cpu_state_get(uc, &cpu);
-    *result = (uintptr_t)cpu.gpr[0];
-    return UC_ERR_OK;
+#if defined(_WIN64)
+    return uc_reg_read(uc, UC_X86_REG_RAX, result);
+#else
+    return uc_reg_read(uc, UC_X86_REG_EAX, result);
+#endif
 }
 
 uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,

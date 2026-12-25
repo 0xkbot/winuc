@@ -187,7 +187,7 @@ C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`
 
 ### WinUc Python 宿主
 
-从仓库根目录为两套 Windows Python 生成 `python-host.exe`。生成器复制同目录的 `python.exe`，将副本嵌入清单的执行级别设为 `requireAdministrator`，并为 x86 副本清除 `IMAGE_DLLCHARACTERISTICS_NX_COMPAT`。x86 标志的依据见[平台约束](modules/L2-runtime/exception.md#平台约束)。
+从仓库根目录为两套 Windows Python 生成 `python-host.exe`。生成器复制同目录的 `python.exe`，将副本嵌入清单的执行级别设为 `requireAdministrator`。生成 x86 宿主时，按源映像的基址重定位表将首选基址改为 `0x20000000`，并清除 `IMAGE_DLLCHARACTERISTICS_NX_COMPAT`。x86 宿主使用较高的首选基址，减少与首选基址为 `0x00400000` 的样本冲突。ASLR 仍参与实际选址。x86 标志的依据见[平台约束](modules/L2-runtime/exception.md#平台约束)。
 
 ```powershell
 & 'C:\Python-x64\python.exe' scripts/make-python-host.py 'C:\Python-x64\python.exe'

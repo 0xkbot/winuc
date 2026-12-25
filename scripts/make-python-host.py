@@ -16,7 +16,15 @@ LOAD_LIBRARY_AS_DATAFILE = 0x00000002
 LOAD_LIBRARY_AS_IMAGE_RESOURCE = 0x00000020
 IMAGE_FILE_MACHINE_I386 = 0x014C
 IMAGE_DLLCHARACTERISTICS_NX_COMPAT = 0x0100
-DLL_CHARACTERISTICS = 4 + 20 + 70  # PE signature, COFF header, optional header field.
+IMAGE_REL_BASED_ABSOLUTE = 0
+IMAGE_REL_BASED_HIGHLOW = 3
+X86_HOST_IMAGE_BASE = 0x20000000
+COFF_HEADER_SIZE = 20
+SECTION_HEADER_SIZE = 40
+PE32_IMAGE_BASE_OFFSET = 28
+DLL_CHARACTERISTICS_OFFSET = 70
+PE32_BASE_RELOCATION_DIRECTORY_OFFSET = 96 + 5 * 8
+BASE_RELOCATION_HEADER_SIZE = 8
 TRUST_NAMESPACE = "urn:schemas-microsoft-com:asm.v3"
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -96,18 +104,65 @@ def write_manifests(executable, manifests):
         raise ctypes.WinError(ctypes.get_last_error())
 
 
-def clear_x86_nx_compat(executable):
-    with executable.open("r+b") as image:
-        image.seek(0x3C)
-        pe_offset, = struct.unpack("<I", image.read(4))
-        image.seek(pe_offset + 4)
-        machine, = struct.unpack("<H", image.read(2))
-        if machine == IMAGE_FILE_MACHINE_I386:
-            offset = pe_offset + DLL_CHARACTERISTICS
-            image.seek(offset)
-            characteristics, = struct.unpack("<H", image.read(2))
-            image.seek(offset)
-            image.write(struct.pack("<H", characteristics & ~IMAGE_DLLCHARACTERISTICS_NX_COMPAT))
+def rebase_x86_image(image, optional_header, section_table, section_count):
+    base_offset = optional_header + PE32_IMAGE_BASE_OFFSET
+    old_base, = struct.unpack_from("<I", image, base_offset)
+    if old_base == X86_HOST_IMAGE_BASE:
+        return
+
+    directory = optional_header + PE32_BASE_RELOCATION_DIRECTORY_OFFSET
+    relocation_rva, relocation_size = struct.unpack_from("<II", image, directory)
+    if not relocation_size:
+        raise ValueError("The x86 Python image has no base relocations.")
+
+    sections = [
+        struct.unpack_from("<III", image, section_table + index * SECTION_HEADER_SIZE + 12)
+        for index in range(section_count)
+    ]
+
+    def file_offset(rva):
+        for section_rva, raw_size, raw_offset in sections:
+            if section_rva <= rva < section_rva + raw_size:
+                return raw_offset + (rva - section_rva)
+        raise ValueError(f"PE RVA {rva:#x} has no file data.")
+
+    delta = X86_HOST_IMAGE_BASE - old_base
+    block = file_offset(relocation_rva)
+    end = block + relocation_size
+    while block < end:
+        page_rva, block_size = struct.unpack_from("<II", image, block)
+        count = (block_size - BASE_RELOCATION_HEADER_SIZE) // 2
+        entries = struct.unpack_from(f"<{count}H", image, block + BASE_RELOCATION_HEADER_SIZE)
+        for entry in entries:
+            kind = entry >> 12
+            if kind == IMAGE_REL_BASED_ABSOLUTE:
+                continue
+            if kind != IMAGE_REL_BASED_HIGHLOW:
+                raise ValueError(f"Unsupported x86 Python base relocation type {kind}.")
+            target = file_offset(page_rva + (entry & 0xFFF))
+            address, = struct.unpack_from("<I", image, target)
+            struct.pack_into("<I", image, target, (address + delta) & 0xFFFFFFFF)
+        block += block_size
+
+    struct.pack_into("<I", image, base_offset, X86_HOST_IMAGE_BASE)
+
+
+def configure_x86_image(executable):
+    image = bytearray(executable.read_bytes())
+    pe_offset, = struct.unpack_from("<I", image, 0x3C)
+    coff_header = pe_offset + 4
+    machine, section_count = struct.unpack_from("<HH", image, coff_header)
+    if machine != IMAGE_FILE_MACHINE_I386:
+        return
+
+    optional_header = coff_header + COFF_HEADER_SIZE
+    optional_size, = struct.unpack_from("<H", image, coff_header + 16)
+    rebase_x86_image(image, optional_header, optional_header + optional_size, section_count)
+
+    offset = optional_header + DLL_CHARACTERISTICS_OFFSET
+    characteristics, = struct.unpack_from("<H", image, offset)
+    struct.pack_into("<H", image, offset, characteristics & ~IMAGE_DLLCHARACTERISTICS_NX_COMPAT)
+    executable.write_bytes(image)
 
 
 def main():
@@ -122,7 +177,7 @@ def main():
         staged = Path(directory) / output.name
         shutil.copyfile(source, staged)
         write_manifests(staged, manifests)
-        clear_x86_nx_compat(staged)
+        configure_x86_image(staged)
         staged.replace(output)
 
 

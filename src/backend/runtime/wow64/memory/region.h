@@ -14,7 +14,7 @@ bool wow64_native_region_lookup(gaddr_t p, region_info_t * out);
 /* Selects by address and stops at the table boundary or limit. Copies out
  * only on a hit. The PE32 carrier calls this for high addresses. */
 bool wow64_native_region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop);
-/* Called for a high-table address from the PE32 range query. */
+/* Local AMD64 high-table query within the system range selected for the view. */
 uint64_t wow64_native_region_access_segment(gaddr_t address, uint64_t size,
     bool * managed, region_execute_t * current_x);
 region_info_t * wow64_native_region_snapshot(bool include_high, uint64_t * count);
@@ -34,9 +34,11 @@ void wow64_region_remove(gaddr_t p, uint64_t n);
 /* 命中时按值复制。PE32 查询高表，独立 AMD64 目标按地址选表。 */
 bool wow64_region_lookup(gaddr_t p, region_info_t * out);
 bool wow64_region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop);
-/* 连续长度含缺口，均止于本表边界。 */
+#if defined(_WIN64)
+/* 独立 AMD64 双表目标的连续长度，含缺口，止于所选表边界。 */
 uint64_t wow64_region_access_segment(gaddr_t address, uint64_t size,
     bool * managed, region_execute_t * current_x);
+#endif
 /* include_high 决定是否追加高表。返回独立的有序副本，调用方用 common_free 释放。 */
 region_info_t * wow64_region_snapshot(bool include_high, uint64_t * count);
 /* The table owner copies its visible ranges and leaves tail_count slots for

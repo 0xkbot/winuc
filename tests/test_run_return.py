@@ -132,6 +132,22 @@ class TestRunReturn(unittest.TestCase):
             self.assertTrue(uc.run(entry=target, init=False))
             self.assertEqual(uc.reg_read(x86.UC_X86_REG_EAX), get_pid())
 
+    def test_timeout_during_native_target_preserves_its_actual_return(self):
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateEventW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
+        kernel32.CreateEventW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        target = ctypes.cast(kernel32.WaitForSingleObject, ctypes.c_void_p).value
+        event = kernel32.CreateEventW(None, True, False, None)
+        self.assertTrue(event)
+        try:
+            with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+                self.assertFalse(uc.run(entry=target, args=(event, 200), init=False, timeout=20_000))
+                self.assertTrue(uc.query(UC_QUERY_TIMEOUT))
+                self.assertEqual(uc.reg_read(x86.UC_X86_REG_EAX), WAIT_TIMEOUT)
+        finally:
+            kernel32.CloseHandle(event)
+
     @unittest.skipUnless(MODE == UC_MODE_64, "AMD64 native stack alignment")
     def test_virtual_alloc_logs_with_guest_stack_offset(self):
         kernel32 = ctypes.windll.kernel32

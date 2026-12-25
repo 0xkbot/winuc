@@ -39,6 +39,13 @@ static void segment_read(runtime_cpu_segment_t * segment, WORD selector, unsigne
 #endif
 }
 
+void context_current_code_segment(runtime_cpu_segment_t * out)
+{
+    WORD selector = 0;
+    __asm__ volatile("movw %%cs, %0" : "=r"(selector));
+    segment_read(out, selector, 1);
+}
+
 void runtime_platform(runtime_platform_t * out)
 {
     WORD selectors[6] = {0};
@@ -205,53 +212,84 @@ void context_guest_export(uc_engine * uc, CONTEXT * out)
     context_cpu_write(&cpu, out);
 }
 
-void context_guest_import_nx(uc_engine * uc, const context_thread_env_t * env)
+static void context_merge_nx(context_thread_env_t * env, runtime_cpu_state_t * cpu)
 {
     const runtime_cpu_state_t * source = &env->context_nx_cpu;
     DWORD flags = env->context_nx_flags;
     bool amd64 = !(flags & WOW64_CONTEXT_i386);
-    runtime_cpu_state_t cpu = {0};
-    uc_win_cpu_state_get(uc, &cpu);
 
     if (flags & (WOW64_CONTEXT_INTEGER & ~WOW64_CONTEXT_i386)) {
         if (amd64) {
-            memcpy(cpu.gpr, source->gpr, 4 * sizeof(uint64_t));
-            memcpy(cpu.gpr + 5, source->gpr + 5, 11 * sizeof(uint64_t));
+            memcpy(cpu->gpr, source->gpr, 4 * sizeof(uint64_t));
+            memcpy(cpu->gpr + 5, source->gpr + 5, 11 * sizeof(uint64_t));
         } else {
-            for (unsigned i = 0; i < 4; ++i) memcpy(&cpu.gpr[i], &source->gpr[i], sizeof(DWORD));
-            memcpy(&cpu.gpr[6], &source->gpr[6], sizeof(DWORD));
-            memcpy(&cpu.gpr[7], &source->gpr[7], sizeof(DWORD));
+            for (unsigned i = 0; i < 4; ++i) memcpy(&cpu->gpr[i], &source->gpr[i], sizeof(DWORD));
+            memcpy(&cpu->gpr[6], &source->gpr[6], sizeof(DWORD));
+            memcpy(&cpu->gpr[7], &source->gpr[7], sizeof(DWORD));
         }
     }
     if (flags & (WOW64_CONTEXT_CONTROL & ~WOW64_CONTEXT_i386)) {
-        if (amd64) cpu.gpr[4] = source->gpr[4];
+        if (amd64) cpu->gpr[4] = source->gpr[4];
         else {
-            memcpy(&cpu.gpr[4], &source->gpr[4], sizeof(DWORD));
-            memcpy(&cpu.gpr[5], &source->gpr[5], sizeof(DWORD));
+            memcpy(&cpu->gpr[4], &source->gpr[4], sizeof(DWORD));
+            memcpy(&cpu->gpr[5], &source->gpr[5], sizeof(DWORD));
         }
-        cpu.pc = source->pc;
-        cpu.eflags = source->eflags;
-        cpu.segment[1] = source->segment[1];
-        cpu.segment[2] = source->segment[2];
+        cpu->pc = source->pc;
+        cpu->eflags = source->eflags;
+        cpu->segment[1] = source->segment[1];
+        cpu->segment[2] = source->segment[2];
     }
     if (flags & (WOW64_CONTEXT_SEGMENTS & ~WOW64_CONTEXT_i386)) {
-        cpu.segment[0] = source->segment[0];
-        memcpy(cpu.segment + 3, source->segment + 3, 3 * sizeof(cpu.segment[0]));
+        cpu->segment[0] = source->segment[0];
+        memcpy(cpu->segment + 3, source->segment + 3, 3 * sizeof(cpu->segment[0]));
     }
     if (amd64) {
         if (flags & (WOW64_CONTEXT_FLOATING_POINT & ~WOW64_CONTEXT_i386))
-            memcpy(cpu.fx, source->fx, sizeof(cpu.fx));
+            memcpy(cpu->fx, source->fx, sizeof(cpu->fx));
     } else if (flags & (WOW64_CONTEXT_EXTENDED_REGISTERS & ~WOW64_CONTEXT_i386)) {
-        memcpy(cpu.fx, source->fx, X86_FXSAVE_BYTES);
+        memcpy(cpu->fx, source->fx, X86_FXSAVE_BYTES);
     } else if (flags & (WOW64_CONTEXT_FLOATING_POINT & ~WOW64_CONTEXT_i386)) {
-        memcpy(cpu.fx, source->fx, 24);
-        memcpy(cpu.fx + 32, source->fx + 32, 8 * 16);
+        memcpy(cpu->fx, source->fx, 24);
+        memcpy(cpu->fx + 32, source->fx + 32, 8 * 16);
     }
     if (flags & (WOW64_CONTEXT_XSTATE & ~WOW64_CONTEXT_i386))
-        memcpy(cpu.ymmh, source->ymmh, amd64 ? sizeof(cpu.ymmh) : X86_YMM_HIGH_BYTES);
+        memcpy(cpu->ymmh, source->ymmh, amd64 ? sizeof(cpu->ymmh) : X86_YMM_HIGH_BYTES);
 
+    env->context_nx_flags = 0;
+}
+
+void context_guest_import_nx(uc_engine * uc, context_thread_env_t * env)
+{
+    runtime_cpu_state_t cpu = {0};
+    uc_win_cpu_state_get(uc, &cpu);
+    context_merge_nx(env, &cpu);
     uc_win_cpu_state_set(uc, &cpu);
 }
+
+#if !defined(_WIN64)
+static void context_preserve_wow64_gs(runtime_cpu_state_t * cpu, const runtime_cpu_segment_t * gs)
+{
+    /* The x86 system format supplies the selector but no native GS base. */
+    if (gs->selector == cpu->segment[5].selector
+        && gs->base == wow64_teb64_address((uintptr_t)NtCurrentTeb()))
+        cpu->segment[5].base = gs->base;
+}
+
+void context_resume_x86_nx(context_thread_env_t * env, runtime_cpu_state_t * cpu)
+{
+    if (!env->context_nx_flags) return;
+    const runtime_cpu_segment_t gs = cpu->segment[5];
+    context_merge_nx(env, cpu);
+    context_preserve_wow64_gs(cpu, &gs);
+}
+
+void context_read_wow64_x86(runtime_cpu_state_t * cpu, const CONTEXT * source, DWORD flags, uint64_t xstate)
+{
+    const runtime_cpu_segment_t gs = cpu->segment[5];
+    context_cpu_read(cpu, source, flags, xstate);
+    context_preserve_wow64_gs(cpu, &gs);
+}
+#endif
 
 void context_init(void)
 {

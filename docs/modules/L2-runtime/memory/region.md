@@ -98,7 +98,8 @@ VEH lookup 无锁、不等待、不分配。表借用不跨 UC 执行、guest �
 ```c
 /* memory.h；当前线程 HOST、无项目锁、非 VEH；size 为输入上限。
  * 返回从 address 开始 managed/current_x 一致的长度，不取得资源。
- * 未登记缺口交付 managed=false、current_x=REGION_EXECUTE_NONE。 */
+ * 未登记缺口交付 managed=false、current_x=REGION_EXECUTE_NONE。
+ * PE32 的承载 ABI 本次查询位于低表。高地址视图在其 AMD64 HOST 调用内定位高表。 */
 uint64_t region_access_segment(gaddr_t address, uint64_t size,
     bool *managed, region_execute_t *current_x);
 /* region_table.h：在本表借用期内按上述规则取得连续长度。 */
@@ -229,7 +230,7 @@ bool region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t *out, gadd
 region_info_t * region_snapshot(bool include_high, uint64_t * count);
 ```
 
-[公开内存枚举](uc_memory.md#公开内存枚举)按当前 GUEST 模式决定 `include_high`。`include_high=false` 取各块与 `[0, 0x1_0000_0000)` 的非空交集，跨界块只缩短副本的 `size`。`include_high=true` 取全部块。两者均保留块的三个权限字段，空结果的 `count` 为 0。PE32+ 的公开枚举取完整表。`region_lookup`、`region_access_segment` 和写入入口按显式地址工作。
+[公开内存枚举](uc_memory.md#公开内存枚举)按当前 GUEST 模式决定 `include_high`。`include_high=false` 取各块与 `[0, 0x1_0000_0000)` 的非空交集，跨界块只缩短副本的 `size`。`include_high=true` 取全部块。两者均保留块的三个权限字段，空结果的 `count` 为 0。PE32+ 的公开枚举取完整表。`region_lookup` 和写入入口按显式地址工作。访问区间在实际查询所到达的表内取得。
 
 ```c
 /* 登记读者并加载当前不可变表，返回本次借用；在同一调用帧与 release 配对。
@@ -272,7 +273,8 @@ bool wow64_region_lookup(gaddr_t p, region_info_t * out);
 bool wow64_region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t *out, gaddr_t *stop);
 /* AMD64 入口按起址选表；PE32 固定 ABI 调用交付高地址。 */
 bool wow64_native_region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t *out, gaddr_t *stop);
-uint64_t wow64_region_access_segment(gaddr_t address, uint64_t size,
+/* AMD64 HOST 查询高表；独立 AMD64 测试在两张表中按起址分流。 */
+uint64_t wow64_native_region_access_segment(gaddr_t address, uint64_t size,
     bool * managed, region_execute_t * current_x);
 region_info_t * wow64_region_snapshot(bool include_high, uint64_t * count);
 ```
@@ -298,7 +300,7 @@ static bool wow64_low_lookup_span(gaddr_t address, gaddr_t limit, region_info_t 
 
 写入沿用[既有登记动作](#写参数与登记接口)，分表时先交付低段，再交付高段。`region_low_size` 按低表上界与起址之差定位分界。PE32 从 x86 入口直接更新低表，随后只把高段交给 AMD64。AMD64 从本位数入口发起时，通过原 PE32 所有者更新低段，随后直接更新高表。
 
-单地址和区间查询按起址选表。PE32 在 x86 帧直接查询低表，通过固定 ABI 向 AMD64 查询高表。命中时 `region_lookup_span` 返回实际块属性和末端，`region_access_segment` 返回 `managed/current_x` 一致的连续长度。两种区间查询的命中段和缺口都止于本表地址域上界。独立 AMD64 测试目标在其同位数的两张表上分流。
+单地址和区间查询按起址选表。PE32 在 x86 帧直接查询低表，通过固定 ABI 向 AMD64 查询高表。命中时 `region_lookup_span` 返回实际块属性和末端。访问视图在完成系统页查询的 ABI 内读取同一地址所属表，取得 `managed/current_x` 一致的连续长度。两种区间查询的命中段和缺口都止于本表地址域上界。独立 AMD64 测试目标在其同位数的两张表上分流。
 
 `wow64_region_snapshot(false, count)` 直接取得 `region_table_snapshot(false, 0, count)` 的低表快照。枚举两表时，先无锁借用高表，将该版本的块数作为 `tail_count` 传给 `region_table_snapshot(false, tail_count, count)`。低表一次分配整个数组，复制可见块并结束低表借用。随后从同一高表版本按值填入数组尾部，将高表条目计入 `*count`，归还高表借用。
 

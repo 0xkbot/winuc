@@ -193,8 +193,8 @@ flowchart TD
     EXCEPTION --> TRANSFER
     TRANSFER --> CONTEXT["捕获 HOST ABI 续行<br/>context_switch<br/>安装 GUEST 环境及目标 CONTEXT"]
     CONTEXT --> GUEST["GUEST：真实 Windows API / syscall / handler<br/>按实际 ABI 执行；调用返回和展开归 Windows"]
-    GUEST -->|受管 callback / 返回样本| NX["context_veh → NX landing"]
-    NX --> RETURN["context_switch：GUEST → HOST<br/>原 HOST 流程直接消费实际 CPU"]
+    GUEST -->|受管 callback / 返回样本| NX["VEH 保存实际 GUEST 现场"]
+    NX --> RETURN["NX 交回恢复 HOST 续行与环境<br/>原 HOST 流程直接消费实际 CPU"]
     RETURN --> LOG["call_return：消费统一记录栈中真实返回的日志<br/>不控制栈恢复、续行或调用完成"]
     LOG --> LOOP
     GUEST -->|正常返回调用方| CALLER["真实调用方消费结果<br/>同一次 GUEST → HOST 切换"]

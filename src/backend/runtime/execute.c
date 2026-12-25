@@ -118,7 +118,11 @@ void runtime_execute(uc_engine * uc)
             uc->invalid_error = UC_ERR_EXCEPTION;
             break;
         }
-        call_return(&tls->call, uc);
+#if !defined(_WIN64)
+        call_return(&tls->call, uc, &cpu);
+#else
+        call_return(&tls->call, uc, NULL);
+#endif
     }
 }
 

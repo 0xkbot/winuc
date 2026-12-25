@@ -69,19 +69,36 @@ static uint64_t redirect_segment(gaddr_t address, uint64_t size, bool * redirect
     return length;
 }
 
-static runtime_memory_view_t memory_view(gaddr_t address,
-    const MEMORY_BASIC_INFORMATION64 * info, region_execute_t * current_x)
+static runtime_memory_view_t memory_view_query(gaddr_t address,
+    MEMORY_BASIC_INFORMATION64 * info, region_execute_t * current_x)
 {
     bool managed = false;
-    uint64_t length = info->RegionSize - (address - info->BaseAddress);
-    length = region_access_segment(address, length, &managed, current_x);
+    uint64_t length = 0;
+#if !defined(_WIN64)
+    if (address > UINTPTR_MAX) {
+        NTSTATUS status = wow64_query_memory_segment(address, info, &length, &managed, current_x);
+        if (status < 0)
+            common_failure_fatal("runtime_failure operation=NtQueryVirtualMemory status=0x%08x", (unsigned)status);
+    } else
+#endif
+    {
+        memory_query_information(address, info);
+        length = info->RegionSize - (address - info->BaseAddress);
+        length = region_access_segment(address, length, &managed, current_x);
+    }
     runtime_memory_view_t view = {.base = address,
         .rw = view_perms(info->State, info->Protect, REGION_EXECUTE_NONE)};
     view.size = redirect_segment(address, length, &view.redirect);
+    if (info->State != MEM_COMMIT) view.page = RUNTIME_PAGE_UNCOMMITTED;
+    else if (info->Protect & PAGE_GUARD) view.page = RUNTIME_PAGE_GUARD;
+    else if ((info->Protect & 0xffu) == PAGE_EXECUTE) view.page = RUNTIME_PAGE_EXECUTE_ONLY;
+
     if (!managed) view.fetch = RUNTIME_FETCH_NATIVE;
-    else if (info->State != MEM_COMMIT || (info->Protect & (PAGE_GUARD | PAGE_NOACCESS)))
-        view.fetch = RUNTIME_FETCH_WINDOWS;
-    else view.fetch = *current_x != REGION_EXECUTE_NONE ? RUNTIME_FETCH_EMULATE : RUNTIME_FETCH_FAULT;
+    else if (view.page == RUNTIME_PAGE_GUARD) view.fetch = RUNTIME_FETCH_WINDOWS;
+    else if (view.page == RUNTIME_PAGE_UNCOMMITTED || (info->Protect & PAGE_NOACCESS)
+             || *current_x == REGION_EXECUTE_NONE)
+        view.fetch = RUNTIME_FETCH_FAULT;
+    else view.fetch = RUNTIME_FETCH_EMULATE;
     return view;
 }
 
@@ -89,8 +106,7 @@ runtime_memory_view_t runtime_memory_query(gaddr_t address)
 {
     MEMORY_BASIC_INFORMATION64 info = {0};
     region_execute_t current_x = REGION_EXECUTE_NONE;
-    memory_query_information(address, &info);
-    return memory_view(address, &info, &current_x);
+    return memory_view_query(address, &info, &current_x);
 }
 
 #if !defined(_WIN64)
@@ -228,8 +244,7 @@ uc_err runtime_mem_access(uc_engine * uc, uint64_t address, uint32_t prot,
     for (uint64_t end = address + size; address < end;) {
         MEMORY_BASIC_INFORMATION64 info = {0};
         region_execute_t current_x = REGION_EXECUTE_NONE;
-        memory_query_information(address, &info);
-        runtime_memory_view_t view = memory_view(address, &info, &current_x);
+        runtime_memory_view_t view = memory_view_query(address, &info, &current_x);
         uint64_t length = view.size < end - address ? view.size : end - address;
         uint32_t perms = view_perms(info.State, info.Protect, current_x);
         if (prot && (perms & prot) != prot)

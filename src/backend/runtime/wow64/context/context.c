@@ -100,12 +100,12 @@ static inline __attribute__((always_inline)) void transfer_teb64(
     if (save_stack) {
         context_teb_save(from, teb64, true);
     } else {
-        context_teb_save_errors64(from, teb64);
+        context_teb_save_errors(from, teb64, true);
     }
     if (install_stack) {
         context_teb_install(to, teb64, true);
     } else {
-        context_teb_install_errors64(to, teb64);
+        context_teb_install_errors(to, teb64, true);
     }
 }
 
@@ -273,7 +273,7 @@ CONTEXT *wow64_context_initialize_storage(void *storage, DWORD flags)
 }
 
 static wow64_thread_context_t * context_get(context_teb_views_t *views, gaddr_t *environment,
-    const BYTE *teb64)
+    const BYTE *teb64, context_env_origin_t origin)
 {
     if (*environment) return (void *)*environment;
     void * allocation = NULL;
@@ -286,10 +286,13 @@ static wow64_thread_context_t * context_get(context_teb_views_t *views, gaddr_t 
     host->ContextFlags = 0;
     env->host_context = host;
     env->views = views;
-    context_teb_save(&views->host_teb64, teb64, true);
-    views->guest_teb64 = views->host_teb64;
-    views->guest_teb64.last_error = 0;
-    views->guest_teb64.last_status = 0;
+    bool from_guest = origin == CONTEXT_ENV_ORIGIN_GUEST;
+    context_teb_values_t *source = from_guest ? &views->guest_teb64 : &views->host_teb64;
+    context_teb_values_t *target = from_guest ? &views->host_teb64 : &views->guest_teb64;
+    context_teb_save(source, teb64, true);
+    *target = *source;
+    target->last_error = 0;
+    target->last_status = 0;
     *environment = (uintptr_t)env;
     return env;
 }
@@ -298,7 +301,7 @@ static BYTE * context_guest_teb_byte(context_teb_views_t * views, gaddr_t * envi
 {
     int saved = context_teb_saved_offset(offset, true);
     if (saved < 0) return teb64_address() + offset;
-    context_get(views, environment, teb64_address());
+    context_get(views, environment, teb64_address(), CONTEXT_ENV_ORIGIN_HOST);
     return (BYTE *)&views->guest_teb64 + saved;
 }
 
@@ -379,7 +382,7 @@ __declspec(noreturn) void wow64_context_return_host(void)
 void wow64_context_run_guest(runtime_cpu_state_t *cpu, context_teb_views_t *views,
     gaddr_t *environment, const uint64_t *work, CONTEXT *target)
 {
-    wow64_thread_context_t *env = context_get(views, environment, teb64_address());
+    wow64_thread_context_t *env = context_get(views, environment, teb64_address(), CONTEXT_ENV_ORIGIN_HOST);
     env->cpu = cpu;
     env->work = work;
     env->x86_host = NULL;
@@ -399,7 +402,7 @@ void wow64_native_context_start_x86(runtime_cpu_state_t *cpu, context_teb_views_
     gaddr_t *environment, const WOW64_CONTEXT *host)
 {
     BYTE *teb64 = teb64_address();
-    wow64_thread_context_t *env = context_get(views, environment, teb64);
+    wow64_thread_context_t *env = context_get(views, environment, teb64, CONTEXT_ENV_ORIGIN_HOST);
     env->cpu = cpu;
     env->x86_host = host;
     transfer_teb64(env, true, teb64, false, false);
@@ -629,15 +632,18 @@ static __declspec(noreturn) void wow64_native_context_first_landing(const BYTE *
     const runtime_cpu_state_t *cpu = (const void *)(block + tls_nx_cpu_offset);
     const uint64_t *work = cpu->gpr + 13;
     context_teb_views_t *views = wow64_x86_first_thread_open(work);
-    wow64_thread_context_t *env = context_get(views, environment, teb64);
-    views->host_teb64 = views->host;
+    wow64_thread_context_t *env = context_get(views, environment, teb64, CONTEXT_ENV_ORIGIN_GUEST);
+    views->host_teb64.stack_base = views->host.stack_base;
+    views->host_teb64.stack_limit = views->host.stack_limit;
+    views->host_teb64.deallocation_stack = views->host.deallocation_stack;
+    views->host_teb64.guaranteed_stack = views->host.guaranteed_stack;
     CONTEXT target = {0};
     wow64_context_capture(&target);
     target.R13 = work[0];
     target.R14 = work[1];
     target.R15 = work[2];
     target.Rip = (uintptr_t)wow64_x86_first_thread_entry;
-    target.Rsp = (views->host.stack_base & ~UINT64_C(15)) - 0x28;
+    target.Rsp = (views->host_teb64.stack_base & ~UINT64_C(15)) - 0x28;
     *(gaddr_t *)(uintptr_t)target.Rsp = 0;
     wow64_context_switch(env, NULL, NULL, NULL, &target);
     __builtin_unreachable();
@@ -648,7 +654,7 @@ bool wow64_native_context_suspend(HANDLE thread, context_teb_views_t *views,
     const runtime_cpu_state_t *cpu, const uint64_t *debug)
 {
     BYTE *teb64 = teb64_from_teb32(teb32);
-    wow64_thread_context_t *env = context_get(views, environment, teb64);
+    wow64_thread_context_t *env = context_get(views, environment, teb64, CONTEXT_ENV_ORIGIN_HOST);
     CONTEXT *host = env->host_context;
     host->ContextFlags = guest_flags | CONTEXT_DEBUG_REGISTERS;
     if (guest_xstate) set_extended_mask((void *)(host + 1), guest_xstate);

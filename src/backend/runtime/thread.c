@@ -1,6 +1,7 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
 #include "runtime.h"
+#include "context/context_teb.h"
 #include "qemu/timer.h"
 #include <wchar.h>
 
@@ -47,12 +48,17 @@ void runtime_thread_unregister(void)
 runtime_thread_record_t * runtime_thread_find(HANDLE handle)
 {
     runtime_thread_record_t * found = NULL;
+    BYTE *teb = (BYTE *)NtCurrentTeb();
+    const bool amd64 = sizeof(void *) == 8;
+    context_teb_values_t errors = {0};
+    context_teb_save_errors(&errors, teb, amd64);
     AcquireSRWLockShared(&thread_index_lock);
     for (runtime_thread_record_t * record = thread_record_head; record; record = record->next)
         if (CompareObjectHandles(handle, record->identity_handle)) {
             found = record; break;
         }
     ReleaseSRWLockShared(&thread_index_lock);
+    context_teb_install_errors(&errors, teb, amd64);
     return found;
 }
 
@@ -174,7 +180,6 @@ void runtime_thread_entry(void)
         runtime_reg_read(uc, UC_X86_REG_RIP, &pc);
     }
     context_guest_import_nx(uc, &tls->context);
-    tls->context.context_nx_flags = 0;
     uc_err error = uc_emu_start_internal(uc, uc->get_pc(uc), 0, 0, 0);
     common_failure_fatal("runtime_failure operation=runtime_thread_entry returned error=%u", (unsigned)error);
 }

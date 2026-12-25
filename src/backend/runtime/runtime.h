@@ -85,6 +85,11 @@ void runtime_exit_request(uc_engine * uc);
  * 线程日志、配对环境和静态TLS视图继续按线程期限存活；进程期映像事实不随Uc关闭清除。 */
 void runtime_close(uc_engine * uc);
 
+/* 当前 HOST 调用帧，按原 UC 延迟初始化并安装 RUN 的实际 CS、PC 和 SP。
+ * AMD64 从 amd64_args 借用四个机器字写入寄存器。x86 参数已由 loader 写入栈。 */
+uc_err uc_win_prepare_run(uc_engine * uc, uintptr_t pc, uintptr_t sp,
+    const uintptr_t * amd64_args);
+
 /* Unicorn 私有执行核心：所属 Uc 的本线程、HOST 入场，无项目锁、非 VEH。
  * uc 仅借用；begin/until 是本次执行地址，timeout 为微秒，count 为原 UC 指令限制。
  * 同步执行并可能等待原生调用、callback 或本轮计时线程；正常返回沿原 UC 收尾。

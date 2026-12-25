@@ -1,7 +1,4 @@
 #include "../runtime.h"
-#if !defined(_WIN64)
-#include "backend/runtime/wow64/runtime.h"
-#endif
 
 static PVOID veh_handle = NULL;
 static SRWLOCK veh_lock = SRWLOCK_INIT;
@@ -34,17 +31,30 @@ static LONG CALLBACK context_veh(EXCEPTION_POINTERS * info)
     if ((source->ContextFlags & CONTEXT_XSTATE) == CONTEXT_XSTATE
         && !GetXStateFeaturesMask(source, &xstate))
         common_failure_fatal("runtime_failure operation=GetXStateFeaturesMask(NX) error=%u", (unsigned)GetLastError());
-#if !defined(_WIN64)
-    runtime_cpu_state_t * cpu = context_wow64_cpu(env);
-    if (cpu) {
-        context_read_wow64_x86(cpu, source, source->ContextFlags, xstate);
-        source->Eip = (DWORD)(uintptr_t)context_landing;
-        source->EFlags &= ~(0x100u | 0x400u);
-        return EXCEPTION_CONTINUE_EXECUTION;
-    }
-#endif
     env->context_nx_flags = context_cpu_read(&env->context_nx_cpu, source, source->ContextFlags, xstate);
 #if defined(_WIN64)
+    if (g_platform_wine && common_host_tls_slot && env->host_context->ContextFlags) {
+        const CONTEXT *host = env->host_context;
+        /* Resume context_host_capture with the HOST ABI state. The system
+         * continues to own the debug and extended state in this record. */
+        source->Rax = true;
+        source->Rbx = host->Rbx;
+        source->Rbp = host->Rbp;
+        source->Rsi = host->Rsi;
+        source->Rdi = host->Rdi;
+        source->R12 = host->R12;
+        source->R13 = host->R13;
+        source->R14 = host->R14;
+        source->R15 = host->R15;
+        source->Rip = host->Rip;
+        source->Rsp = host->Rsp;
+        source->SegCs = host->SegCs;
+        source->SegSs = host->SegSs;
+        source->EFlags = host->EFlags;
+        source->MxCsr = host->MxCsr;
+        source->FltSave = host->FltSave;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     source->Rip = (uintptr_t)context_landing;
 #else
     source->Eip = (DWORD)(uintptr_t)context_landing;

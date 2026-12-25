@@ -97,12 +97,35 @@ void uc_win_cpuid(uc_engine * uc, unsigned leaf, unsigned sub,
 ### UC 执行核心内部声明
 
 ```c
+/* 当前 HOST 调用帧，按原 UC 延迟初始化并安装 RUN 的实际 CS、PC 和 SP。
+ * AMD64 从 amd64_args 借用四个机器字写入寄存器。x86 参数已由 loader 写入栈。 */
+uc_err uc_win_prepare_run(uc_engine * uc, uintptr_t pc, uintptr_t sp,
+    const uintptr_t * amd64_args);
+
 /* Unicorn 私有执行核心：所属 Uc 的本线程、HOST 入场，无项目锁、非 VEH。
  * uc 仅借用；begin/until 是本次执行地址，timeout 为微秒，count 为原 UC 指令限制。
  * 同步执行并可能等待原生调用、callback 或本轮计时线程；正常返回沿原 UC 收尾。
  * 返回原 uc_err；不转移 Uc 所有权，停止后的 CPU 和在途 GUEST 帧仍由实例保留。 */
 uc_err uc_emu_start_internal(uc_engine * uc, uint64_t begin, uint64_t until,
     uint64_t timeout, size_t count);
+```
+
+### 接管实例的执行计时
+
+非零 `timeout` 沿本次执行的既有计时线程交付。`emu_start` 仍以计时线程进入时取得的单调时钟为起点，RUN 使用目标入场的起点。计时线程以剩余预算作为 Windows 对完成事件的原生等待期限，按 100ns 单位向上取整。到期沿 `uc_emu_stop` 请求停止后续仿真，原生 Windows 调用按其实际续行边界交回控制。
+
+启动方持有完成事件和创建取得的实际线程句柄。正常目标返回、公开停止或错误退出时，原计时收尾点发送完成事件并 join，随后关闭线程句柄和事件。执行的完成与返回仍由所属调用帧决定。实际计时资源失败沿 [common 致命终止](../L1-common/trace.md#致命终止) 记录。RUN 目标时间与工作线程等待见 [启动帧与实际调用点](../L3-loader/init.md#启动帧与实际调用点)。
+
+```mermaid
+flowchart LR
+    START["本次执行启动计时"] --> EVENT["Uc 持有本次完成事件"]
+    START --> THREAD["原线程句柄由计时线程记录持有"]
+    EVENT -.-> WAIT["计时线程借用事件，以剩余预算等待"]
+    WAIT -->|预算用尽| STOP["请求 uc_emu_stop"]
+    END["本次目标返回 / 执行收尾"] -->|发送完成信号| EVENT
+    END --> JOIN["等待实际线程退出"]
+    THREAD -.-> JOIN
+    JOIN --> RELEASE["关闭线程句柄和完成事件"]
 ```
 
 ### 同一 Uc 的逻辑执行模式
@@ -209,10 +232,10 @@ C 调用方用 `uc_context_alloc` 取得的快照由 `uc_context_free` 释放。
 | HOST | Unicorn、Python hooks、后端自身系统调用和本端支持代码 | 切出前捕获本次 HOST 续行 |
 | GUEST | 样本 Windows API、handler、实际辅助指令及其异常处理 | 受管取指经 NX 交回 HOST；普通返回使用同一环境切换 |
 | 同一端内部 | 初始化、日志、访存及 handler 普通调用 | 函数按本构建 ABI 使用统一内部数据，真实调用帧承担寄存器、栈及返回责任 |
-| 当前线程跨 HOST/GUEST | 来源环境保存、目标环境安装、现场恢复 | `context_switch` 从给定的 GUEST 数值现场准备本机安装输入，或在 CPU 参数为空时安装已准备的 HOST 续行，到达目标后按实际 ABI 继续普通调用 |
+| 当前线程跨 HOST/GUEST | 来源环境保存、目标环境安装、现场恢复 | `context_switch` 从给定的 GUEST 数值现场准备本机安装输入，或在 CPU 参数为空时安装已准备的 HOST 续行。NX 沿[对应平台的恢复落点](context.md#nx-落点)交回 HOST |
 | 已暂停线程跨 HOST/GUEST | 挂起期间安装可供实际调度消费的现场和环境 | 使用同一 `context_switch` 的方向及环境边界，目标保持系统挂起 |
 
-HOST/GUEST 各自使用独立的栈和环境。跨端交接的来源点与目标点使用同一实际模式的现场和系统恢复入口。context_switch 安装目标现场及环境，到达真实续行即完成切换，其后的函数调用和返回沿该端真实调用帧执行。syscall 是实际 ABI 不同的特殊函数调用，与普通 API 共用 call 的调用准备、handler、日志记录及 `call_return`。地址或服务号查询只确定监控和干预，不决定执行许可。已绑定的 handler 继续完成既定干预，签名为空只影响观察格式化；无 handler 或监控索引未命中时，以原地址或原服务号、原寄存器与 SP 及原参数区交 Windows 执行，不要求未覆盖服务具备 C 原型。PE32 的 x86 和 AMD64 调用由同一执行循环交付，PE32+ 使用本机构建的 AMD64 路径。
+HOST/GUEST 各自使用独立的栈和环境。跨端交接的来源点与目标点使用同一实际模式的现场和系统恢复入口。目标现场和环境安装完成后，沿该端真实调用帧继续执行函数调用和返回。syscall 是实际 ABI 不同的特殊函数调用，与普通 API 共用 call 的调用准备、handler、日志记录及 `call_return`。地址或服务号查询只确定监控和干预，不决定执行许可。已绑定的 handler 继续完成既定干预，签名为空只影响观察格式化；无 handler 或监控索引未命中时，以原地址或原服务号、原寄存器与 SP 及原参数区交 Windows 执行，不要求未覆盖服务具备 C 原型。PE32 的 x86 和 AMD64 调用由同一执行循环交付，PE32+ 使用本机构建的 AMD64 路径。
 
 普通函数分支把同一 Uc 和本次 GUEST 数值现场交给 `call_prepare_native`。call 按实际 ABI 和 PC 查询索引，从原调用帧读取返回地址和日志实参，并为已绑定的 handler 更新待安装的 PC。原栈与参数区由实际调用点消费。恢复 HOST 并导入实际现场后调用 `call_return(&tls->call, uc)`，实例关闭和线程退出使用同一记录栈。
 
@@ -264,7 +287,7 @@ flowchart TD
 
 `vm_start` 返回时，HOST 取走本轮 `win_exit.kind` 并将其置为 `NONE`。原 UC 已请求停止或返回错误时，本轮事件在此结束。继续执行时按取走的事件类型准备交接。`NONE` 用当前 PC 查找 region，命中即继续仿真，其余按普通原生目标准备。syscall 从本次事件取得指令和续行信息。CPU 故障先由[异常转换](exception.md#异常转换与初始化接口)更新同一 Uc 的提交 PC，内存故障使用已形成的系统记录。需要切出 HOST 的分支各导出一次 CPU。
 
-`context_switch` 交回 HOST 后先消费 loader 的 `emulation_done`，其余路径先把交回现场导入同一 Uc。若有系统未处理通知，交异常模块输出本线程日志，清除事件并通过 UC 错误通道返回。普通交回在导入现场后由 `call_return` 观察本次 PC，再继续仿真。
+恢复 HOST 续行和环境后先消费 loader 的 `emulation_done`，其余路径先把交回现场导入同一 Uc。若有系统未处理通知，交异常模块输出本线程日志，清除事件并通过 UC 错误通道返回。普通交回在导入现场后由 `call_return` 观察本次 PC，再继续仿真。
 
 | 事件 | 保留的原有语义 |
 |---|---|
@@ -429,7 +452,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    API["GUEST：真实 Windows API / handler"] -->|Windows 调用受管 callback| NX["NX 保存实际必要现场<br/>同一 context_switch 恢复 HOST"]
+    API["GUEST：真实 Windows API / handler"] -->|Windows 调用受管 callback| NX["NX 保存实际必要现场<br/>恢复 HOST 续行和环境"]
     NX --> CPU["HOST：导入 Uc，仿真 callback"]
     CPU -->|callback 离开受管代码| RETURN["准备 GUEST 续行与实际系统现场<br/>context_switch 恢复其执行模式及独立环境"]
     RETURN --> API

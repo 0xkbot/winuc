@@ -52,6 +52,8 @@ void uc_win_cpu_state_set(uc_engine * uc, const runtime_cpu_state_t * state);
 
 /* 当前实际线程，借用 out 至返回；无分配或项目锁，不运行 Uc。 */
 void runtime_platform(runtime_platform_t * out);
+/* 当前 HOST 调用帧，读取承载 ABI 的实际 CS 供本次 RUN 入场。 */
+void context_current_code_segment(runtime_cpu_segment_t * out);
 /* 真实 RtlAddVectoredExceptionHandler 成功且 First 非零后调用；非 VEH、无调用方锁。
  * 只维护本 ABI 的后端链首；Add/Remove 失败在释放叶锁后沿 common 终止。 */
 void runtime_veh_rehead(void);
@@ -141,7 +143,7 @@ void context_wow64_debug_read(uc_engine *uc, uint64_t *debug);
 void context_wow64_debug_write(uc_engine *uc, const uint64_t *debug);
 #endif
 void context_guest_export(uc_engine * uc, CONTEXT * out);
-void context_guest_import_nx(uc_engine * uc, const context_thread_env_t * env);
+void context_guest_import_nx(uc_engine * uc, context_thread_env_t * env);
 /* System/CPU conversion, shared by ordinary transfer and the VEH input producer.
  * No Uc access, allocation or locks; only groups present in flags/xstate are read or written.
  * x86 CONTEXT supplies only the low DWORD of each GPR, and the entire x86 PC. */
@@ -158,6 +160,8 @@ void context_switch(runtime_thread_record_t *thread, runtime_cpu_state_t *guest_
 void context_run_guest(runtime_cpu_state_t *guest_cpu, CONTEXT *target);
 #if !defined(_WIN64)
 runtime_cpu_state_t * context_wow64_cpu(const context_thread_env_t * env);
+/* HOST resumes the frame which supplied cpu. Consume an x86 NX input when present. */
+void context_resume_x86_nx(context_thread_env_t * env, runtime_cpu_state_t * cpu);
 void context_read_wow64_x86(runtime_cpu_state_t * cpu, const CONTEXT * source, DWORD flags, uint64_t xstate);
 context_teb_views_t *context_wow64_first_thread_open(void);
 #endif
@@ -166,7 +170,6 @@ __declspec(noreturn) void context_first_landing(void);
 bool context_veh_register(void);
 /* These fixed native call sites construct their real ABI frames after GUEST
  * installation; the argument image belongs to the still-live HOST caller. */
-__declspec(noreturn) void __fastcall context_access_call(const uintptr_t * arguments, uintptr_t origin_pc);
 __declspec(noreturn) void __fastcall context_atomic_call(const uintptr_t * arguments, uintptr_t origin_pc);
 extern const uint8_t context_atomic_cas_1[], context_atomic_cas_2[];
 extern const uint8_t context_atomic_cas_4[], context_atomic_cas_8[];

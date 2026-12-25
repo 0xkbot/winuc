@@ -84,21 +84,37 @@ PUBLIC @runtime_exception_entry@8
     call _runtime_exception_raise
 @runtime_exception_entry@8 ENDP
 
-EXTERN _runtime_access_guest:PROC
+_context_access_complete PROC
+    and esp, -16
+    call _common_thread_tls
+    add eax, [_context_record_offset]
+    sub esp, 8
+    push 0
+    push eax
+    call _context_switch
+_context_access_complete ENDP
+
+; EAX = target, EDX = HOST scalar, ECX = original GUEST PC.
+GUEST_SCALAR_X86 MACRO name:REQ, operation:REQ, scratch:REQ, dest:REQ, source:REQ
+PUBLIC name
+name PROC
+    mov [esp], ecx
+    operation scratch, [source]
+    operation [dest], scratch
+    jmp _context_access_complete
+name ENDP
+ENDM
+
+GUEST_SCALAR_X86 _context_guest_read_1, mov, cl, edx, eax
+GUEST_SCALAR_X86 _context_guest_read_2, mov, cx, edx, eax
+GUEST_SCALAR_X86 _context_guest_read_4, mov, ecx, edx, eax
+GUEST_SCALAR_X86 _context_guest_read_8, movq, xmm0, edx, eax
+GUEST_SCALAR_X86 _context_guest_write_1, mov, cl, eax, edx
+GUEST_SCALAR_X86 _context_guest_write_2, mov, cx, eax, edx
+GUEST_SCALAR_X86 _context_guest_write_4, mov, ecx, eax, edx
+GUEST_SCALAR_X86 _context_guest_write_8, movq, xmm0, eax, edx
+
 EXTERN _runtime_atomic_guest:PROC
-
-PUBLIC @context_access_call@8
-@context_access_call@8 PROC
-    mov [esp], edx
-    push DWORD PTR [ecx+20]
-    push DWORD PTR [ecx+16]
-    push DWORD PTR [ecx+12]
-    push DWORD PTR [ecx+8]
-    push DWORD PTR [ecx+4]
-    push DWORD PTR [ecx+0]
-    call _runtime_access_guest
-@context_access_call@8 ENDP
-
 PUBLIC @context_atomic_call@8
 @context_atomic_call@8 PROC
     mov [esp], edx
