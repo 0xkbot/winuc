@@ -12,9 +12,9 @@
 
 ## 内置登记
 
-下表是编译期静态登记的清单：每个登记候选在各 DLL 的静态 handler 表中各有一项普通定义，同址导出别名登记相同真实 handler，不为每个名称生成不同入口。装载时只为当前映像实际存在的直接导出填写 hook 与签名，零 RVA、forwarder 及同址别名按[导出解析](../../L1-common/pe.md#导出解析)和[地址查询](../api.md#方法绑定与地址查询)处理；表内模块未装载时由 DLL 装载通知填表，不存在的直接导出保留函数项但不建立 hook。Zw* 不另列静态登记项，与 Nt* 同址时经实际地址命中同一导出函数项。
+下表是编译期静态登记清单。每个候选在对应 DLL 的静态 handler 表中有一项普通定义。模块装载时按名称匹配实际导出。转发解析成功后，目标已有直接 hook 时使用目标的绑定，否则实际目标可继承转发记录的 hook 与签名；同址别名共用最终绑定。Zw* 与 Nt* 同址时经实际地址命中同一导出函数项。解析范围见[导出解析](../../L1-common/pe.md#导出解析)和[地址查询](../api.md#方法绑定与地址查询)。
 
-普通入口用 `API_EXPORT` 引用本原型生成签名。旧 msvcrt 的字面 `time` 别名直接填写同一 `api_export_define_t` 布局，名称仍为 `time`，入口及签名复用本构建真实的 `_time32` / `_time64` 项；完整声明和宽度依据见 [CRT 时间入口](time.md#接口与调用约束)。
+有具名签名的普通入口用 `API_EXPORT` 引用本原型生成的签名。SystemFunction033 用 `API_EXPORT_UNSIGNED` 登记入口，实际返回后只打印 API 名称。旧 msvcrt 的字面 `time` 别名直接填写同一 `api_export_define_t` 布局，名称仍为 `time`，入口及签名复用本构建真实的 `_time32` / `_time64` 项；完整声明和宽度依据见 [CRT 时间入口](time.md#接口与调用约束)。
 
 线程创建 API 和 CRT 创建入口不建立仅为预登记服务的 HOOK。它们的实际调用、句柄、调度和生命周期交 Windows/CRT；名称、参数和返回值仍沿普通导出识别及通用日志路径处理。线程只有实际接入执行或首次 NX 时才取得后端资源。
 
@@ -67,7 +67,7 @@ GetModuleHandle 系列和资源查询沿 Windows 原流程消费主模块身份�
 | GetLogicalProcessorInformationEx（system 画像拓扑） | kernelbase | kernel32 同名入口 |
 | EnumDisplayDevicesW、EnumDisplayDevicesA（display 画像） | user32 | — |
 | MessageBoxA/W、MessageBoxExA/W、MessageBoxIndirectA/W、MessageBoxTimeoutA/W、DialogBoxParamA/W、DialogBoxIndirectParamA/W（[ui](ui.md#ui-自动确认)） | user32 的实际直接导出 | 按实际导出解析 |
-| SystemFunction033（[crypto](crypto.md#系统加密)） | advapi32、cryptsp 的实际直接导出 | 按实际转发/同址别名处理 |
+| SystemFunction033（[crypto](crypto.md#系统加密)） | advapi32、cryptsp 的实际导出 | 按实际转发/同址别名处理 |
 | TaskDialog、TaskDialogIndirect（[ui](ui.md#ui-自动确认)） | comctl32 的实际直接导出 | 按实际导出解析 |
 | RegQueryValueExA/W、RegGetValueA/W、RegEnumValueA/W（registry） | advapi32、kernelbase | — |
 | NtQueryValueKey（registry） | ntdll | — |
@@ -75,7 +75,7 @@ GetModuleHandle 系列和资源查询沿 Windows 原流程消费主模块身份�
 | DeviceIoControl（device） | kernel32、kernelbase | — |
 | NtDeviceIoControlFile（device）、NtQueryVolumeInformationFile（volume） | ntdll | — |
 
-UI 与 crypto 行按实际装载模块导出登记；Timeout 原型与行为边界见 [UI](ui.md#ui-自动确认)。表内模块未装载时，由 DLL 装载通知按导出函数名匹配静态 handler 表；不存在的直接导出不建立 hook。
+UI 与 crypto 行按实际装载模块导出登记；Timeout 原型与行为边界见 [UI](ui.md#ui-自动确认)。
 
 ### PE32 的 AMD64 NT 登记
 
@@ -85,7 +85,7 @@ AMD64 处理单元使用相同的登记宏，以 AMD64 布局生成 `api_export_
 
 ## 静态登记宏
 
-实际同原型 handler 及静态监控定义归各 API 的实现文件，完整声明分别见 [memory](memory_hook.md#实际同原型-api-入口)、[thread](thread.md#实际同原型-api-入口)、[process](process.md#实际同原型-api-入口)、[crypto](crypto.md#实际同原型-api-入口)、[ui](ui.md#实际同原型-api-入口)及各画像/时间实现文档。普通模式用 `API_EXPORT_MODULE` / `API_EXPORT`，syscall 模式用 `API_SYSCALL_MODULE` / `API_SYSCALL`；均按导出标识符形成名称并引用同 ABI 的具名签名，不设集中装配入口或全局 API 索引枚举。完整结构与宏声明见 [api](../api.md#函数项与静态登记接口)。
+实际同原型 handler 及静态监控定义归各 API 的实现文件，完整声明分别见 [memory](memory_hook.md#实际同原型-api-入口)、[thread](thread.md#实际同原型-api-入口)、[process](process.md#实际同原型-api-入口)、[crypto](crypto.md#实际同原型-api-入口)、[ui](ui.md#实际同原型-api-入口)及各画像/时间实现文档。普通模式用 `API_EXPORT_MODULE` 交付由 `API_EXPORT` 或 `API_EXPORT_UNSIGNED` 定义的候选，syscall 模式用 `API_SYSCALL_MODULE` / `API_SYSCALL`。名称来自导出标识符，具名签名按实际 ABI 引用。完整结构与宏声明见 [api](../api.md#函数项与静态登记接口)。
 
 ```c
 static api_export_define_t kernel32_exports[] = {
@@ -112,7 +112,7 @@ PE32 业务静态登记按承载 ABI 使用本映像的原生指针和地址槽�
 
 ## 失败边界
 
-本页的静态登记只描述候选，不产生单独的错误结果：表内模块未装载或直接导出实际不存在时不建立 hook，由 DLL 装载通知在模块实际装载时匹配填表；零 RVA、forwarder 及同址别名按[导出解析](../../L1-common/pe.md#导出解析)和[地址查询](../api.md#方法绑定与地址查询)处理。线程创建 API、CRT 创建入口、GetModuleHandle 系列与资源查询、本进程退出与子进程入口不登记 HOOK，其请求的结果与错误值沿 Windows/CRT 原调用返回。
+静态登记只描述候选。模块装载通知在实际装载后匹配名称，零 RVA 和未解析的转发项没有可供安装 hook 的实际地址。线程创建 API、CRT 创建入口、GetModuleHandle 系列与资源查询、本进程退出与子进程入口不登记 HOOK，其请求的结果与错误值沿 Windows/CRT 原调用返回。
 
 显式具名签名引用的未声明符号或静态绑定的 ABI 类型不符属于编译期错误；这不同于运行期函数项允许 signature 为空，后者不阻止调用执行，也不取消已绑定 handler 的既定干预。模块登记及初始化的实际失败边界归 [api](../api.md#注册与填表)。
 

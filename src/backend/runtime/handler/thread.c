@@ -41,8 +41,15 @@ static NTSTATUS thread_context(uc_engine *uc, CONTEXT *guest, bool output)
     DWORD length = (DWORD)g_context_size;
     BYTE *storage = __builtin_alloca(length);
     CONTEXT *local = NULL;
-    if (!InitializeContext2(storage, g_context_flags | CONTEXT_FLOATING_POINT | CONTEXT_DEBUG_REGISTERS,
-        &local, &length, g_context_xstate))
+    DWORD local_flags = g_context_flags | CONTEXT_FLOATING_POINT | CONTEXT_DEBUG_REGISTERS;
+    DWORD64 local_xstate = g_context_xstate;
+#if defined(_WIN64)
+    if (output) {
+        local_flags &= ~(CONTEXT_XSTATE & ~CONTEXT_AMD64);
+        local_xstate = 0;
+    }
+#endif
+    if (!InitializeContext2(storage, local_flags, &local, &length, local_xstate))
         common_failure_fatal("runtime_failure operation=InitializeContext2(thread context) error=%u", (unsigned)GetLastError());
     runtime_cpu_state_t cpu = {0};
     uc_win_cpu_state_get(uc, &cpu);
@@ -54,12 +61,13 @@ static NTSTATUS thread_context(uc_engine *uc, CONTEXT *guest, bool output)
         uc_err error = uc_reg_read(uc, ids[i], &debug[i]);
         if (error != UC_ERR_OK) common_failure_fatal("runtime_failure operation=uc_reg_read(debug) error=%u", (unsigned)error);
     }
-    if (g_context_xstate && !SetXStateFeaturesMask(local, g_context_xstate))
+    if (local_xstate && !SetXStateFeaturesMask(local, local_xstate))
         common_failure_fatal("runtime_failure operation=SetXStateFeaturesMask error=%u", (unsigned)GetLastError());
 #if defined(_WIN64)
     bool include_debug = (flags & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS;
-    status = output ? thread_context_copy_amd64(RtlCopyContext, guest, local, flags, include_debug ? debug : NULL)
-        : thread_context_copy_amd64(RtlCopyContext, local, guest, flags, NULL);
+    status = output ? thread_context_copy_amd64(RtlCopyContext, guest, local, flags,
+                         include_debug ? debug : NULL, &cpu)
+                    : thread_context_copy_amd64(RtlCopyContext, local, guest, flags, NULL, NULL);
 #else
     local->Dr0 = (uintptr_t)debug[0]; local->Dr1 = (uintptr_t)debug[1];
     local->Dr2 = (uintptr_t)debug[2]; local->Dr3 = (uintptr_t)debug[3];

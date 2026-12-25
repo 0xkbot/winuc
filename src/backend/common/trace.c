@@ -30,8 +30,8 @@ void trace_init(void)
     for (unsigned i = 0; i < sizeof(fault_suffix) / sizeof(wchar_t); ++i) {
         path[directory_length + i] = fault_suffix[i];
     }
-    HANDLE fault = CreateFileW(path, GENERIC_WRITE,
-        FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE fault = CreateFileW(path, FILE_APPEND_DATA,
+        FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (fault == INVALID_HANDLE_VALUE) trace_terminate();
     trace_fault_file = (uintptr_t)fault;
 

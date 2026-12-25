@@ -138,13 +138,13 @@ typedef struct wbem_class {
 
 ## 传感器
 
-传感器与设备信息画像一样返回固定值：无论宿主是否存在该类实例，样本都看到下表的画像实例与读数。单位由本地属性定义及取值换算共同确定。
+传感器与设备信息画像一样返回固定实例和读数。下表的单位说明数值的换算方式。画像对象的属性限定符查询沿 [WMI 失败边界](wbem.md#失败边界) 返回 `WBEM_E_NOT_SUPPORTED`。
 
 | namespace | 类 | 固定实例与属性 |
 |---|---|---|
-| `ROOT\WMI` | `MSAcpi_ThermalZoneTemperature` | `InstanceName` = `ACPI\ThermalZone\TZ00_0`；`CurrentTemperature`（uint32，限定符 “tenths of degrees Kelvin”）= 3182（45.0°C）；`Active` = TRUE |
-| `ROOT\CIMV2` | `Win32_TemperatureProbe` | `DeviceID` = `TemperatureProbe0`；`Name` = `Numeric Sensor`；`CurrentReading`（sint32，Units “tenths of degrees centigrade”）= 450；`Status` = `OK` |
-| `ROOT\CIMV2` | `Win32_Fan` | `DeviceID` = `Fan0`；`Name` = `Cooling Device`；`DesiredSpeed`（uint64，Units “revolutions per minute”）= 1200；`ActiveCooling` = TRUE；`VariableSpeed` = TRUE；`Status` = `OK` |
+| `ROOT\WMI` | `MSAcpi_ThermalZoneTemperature` | `InstanceName` = `ACPI\ThermalZone\TZ00_0`，`CurrentTemperature`（uint32，0.1 K）= 3182（45.0 °C），`Active` = TRUE |
+| `ROOT\CIMV2` | `Win32_TemperatureProbe` | `DeviceID` = `TemperatureProbe0`，`Name` = `Numeric Sensor`，`CurrentReading`（sint32，0.1 °C）= 450，`Status` = `OK` |
+| `ROOT\CIMV2` | `Win32_Fan` | `DeviceID` = `Fan0`，`Name` = `Cooling Device`，`DesiredSpeed`（uint64，转/分钟）= 1200，`ActiveCooling` = TRUE，`VariableSpeed` = TRUE，`Status` = `OK` |
 
 ## 画像查询与取值接口
 

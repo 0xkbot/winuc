@@ -164,24 +164,29 @@ sequenceDiagram
     participant H as handler / 局部 task 帧
     participant W as Windows TaskDialogIndirect
     participant C as 原回调
-    H->>H: 复制 TASKDIALOGCONFIG；仅替换 pfCallback / lpCallbackData
-    H->>W: 配置副本，lpCallbackData 指向本帧
-    loop 系统通知
-        W->>H: task_proc
-        alt 配置存在原回调
-            H->>C: 原通知、参数和 original_data
-            C-->>H: 本次通知结果 = 原 HRESULT
-        else 原回调为空
-            H->>H: 本次通知结果 = S_OK
+    alt 配置指针为 NULL
+        H->>W: 原参数
+        W-->>H: 实际 HRESULT
+    else 有配置供回调适配
+        H->>H: 复制 TASKDIALOGCONFIG；仅替换 pfCallback / lpCallbackData
+        H->>W: 配置副本，lpCallbackData 指向本帧
+        loop 系统通知
+            W->>H: task_proc
+            alt 配置存在原回调
+                H->>C: 原通知、参数和 original_data
+                C-->>H: 本次通知结果 = 原 HRESULT
+            else 原回调为空
+                H->>H: 本次通知结果 = S_OK
+            end
+            opt TDN_CREATED：原回调已完成（如有）且选到按钮
+                H->>W: PostMessageW(TDM_CLICK_BUTTON, button, 0)
+            end
+            H-->>W: 本次通知结果
         end
-        opt TDN_CREATED：原回调已完成（如有）且选到按钮
-            H->>W: PostMessageW(TDM_CLICK_BUTTON, button, 0)
-        end
-        H-->>W: 本次通知结果
+        Note over W,C: TDN_BUTTON_CLICKED 返回 S_FALSE 时窗口保持打开
+        W-->>H: 实际 HRESULT / button / radio / verification
+        Note over H: 正常返回或 Windows 展开结束本次 task 帧与配置副本
     end
-    Note over W,C: TDN_BUTTON_CLICKED 返回 S_FALSE 时窗口保持打开
-    W-->>H: 实际 HRESULT / button / radio / verification
-    Note over H: 正常返回或 Windows 展开结束本次 task 帧与配置副本
 ```
 
 按钮通知见 [TDM_CLICK_BUTTON](https://learn.microsoft.com/en-us/windows/win32/controls/tdm-click-button) 和 [TDN_BUTTON_CLICKED](https://learn.microsoft.com/en-us/windows/win32/controls/tdn-button-clicked)。

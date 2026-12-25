@@ -236,19 +236,27 @@ void hardware_init(void);
 
 ### 设备 IO 单次分派
 
-一次 `hardware_device_output` 同时完成范围选择与固定输出生成；受控范围为[画像入口](#画像入口)列出的控制码、PropertyStandardQuery 与四项存储属性。
+一次 `hardware_device_output` 同时完成范围选择与固定输出生成；受控范围为[画像入口](#画像入口)列出的控制码、PropertyStandardQuery 与四项存储属性。存储属性查询的输入字节数不足以提供完整的 `STORAGE_PROPERTY_QUERY` 时，原 API 直接消费原指针及长度。
 
 ```c
 /* hardware_device.c 的生成器由两个设备 IO handler 在原线程的 GUEST 调用帧中调用。
  * 调用时不持有项目锁，也不在 VEH 中执行。
  * true：本次已生成最终 NTSTATUS 与实际交付 bytes，包括缓冲不足或部分输出；
  * false：表外请求，未写 guest 输出，调用方以原形参直接调用原 API，忽略 status / bytes。
- * input 先消费至本次局部结果，允许 input / output 共用缓冲。 */
-bool hardware_device_output(ULONG control, const void * input, void * output,
+ * input_length 为原调用的输入字节数。input 先消费至本次局部结果，
+ * 允许 input / output 共用缓冲。 */
+bool hardware_device_output(ULONG control, const void * input, ULONG input_length, void * output,
     ULONG capacity, NTSTATUS * status, uint64_t * bytes);
 ```
 
-DeviceIoControl 与 NtDeviceIoControlFile 的实际 handler 调用同一设备生成器。PE32 的 AMD64 NT handler 调用同源编译的 `wow64_native_hardware_device_output`，签名与上面一致。生成器使用实际 ABI 的普通输入指针，字节数按[数据访问与执行上下文](../../../../architecture.md#数据访问与执行上下文)保留其计数宽度，返回之后才按实际 Win32/NT 输出槽宽度写出结果。Win32 入口使用 status / bytes 填写 returned、OVERLAPPED 与 BOOL；失败时将 BUFFER_OVERFLOW 映射为 ERROR_MORE_DATA，其余缓冲不足结果映射为 ERROR_INSUFFICIENT_BUFFER，成功时不改 LastError。
+DeviceIoControl 与 NtDeviceIoControlFile 的实际 handler 调用同一设备生成器。PE32 的 AMD64 NT handler 调用同源编译的入口：
+
+```c
+bool wow64_native_hardware_device_output(ULONG control, const void * input, ULONG input_length,
+    void * output, ULONG capacity, NTSTATUS * status, uint64_t * bytes);
+```
+
+生成器使用实际 ABI 的普通输入指针，字节数按[数据访问与执行上下文](../../../../architecture.md#数据访问与执行上下文)保留其计数宽度，返回之后才按实际 Win32/NT 输出槽宽度写出结果。Win32 入口使用 status / bytes 填写 returned、OVERLAPPED 与 BOOL；失败时将 BUFFER_OVERFLOW 映射为 ERROR_MORE_DATA，其余缓冲不足结果映射为 ERROR_INSUFFICIENT_BUFFER，成功时不改 LastError。
 
 各后端的受监控 NT 入口填写实际 ABI 的 IO_STATUS_BLOCK（IOSB），并直接返回生成器给出的同一 NTSTATUS。Win32 的实际错误输出由入口写入。长度协议见[失败边界](#失败边界)，卷信息入口独立按信息类生成。
 

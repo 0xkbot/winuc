@@ -51,7 +51,7 @@ uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_ALLOC, 3), &base, size, perms);
 |---|---|---|
 | 正常完成 | completed=1 | True；函数返回值从 CPU/内存读取 |
 | 地址、超时或 emu_stop | completed=0；保留 CPU 与在途帧 | False；以当前 PC 调用 emu_start 继续 |
-| DLL PE 入口返回 FALSE | `UC_ERR_MAP` | UcError |
+| 由后端自动准备参数的 DLL PE 入口返回 FALSE | `UC_ERR_MAP` | UcError |
 | 样本执行异常 | hook 未消费则投递 Windows/Wine；到达系统未处理异常回调并交回本次 HOST 续行时为 UC_ERR_EXCEPTION | UcError；系统实际终止时不转换为返回 |
 | 调用控制或接口自身失败 | 原 uc_err | UcError；不等同于样本异常 |
 | Python hook 自身异常 | 原绑定的异常返回 | 重新抛回脚本 |
@@ -242,7 +242,12 @@ flowchart TD
     ENTER --> COPY[首次样本调用前：复制输入数组为本帧机器字<br/>复制期间尚不运行 hook 或 callback]
     COPY -->|调用 DLL 入口时| NESTED[嵌套 loader_dll_start 帧：持有临时 CONTEXT]
     NESTED --> DLL[DllMain 与入口 hook 借用 CONTEXT 第三参数]
-    DLL -->|DLL 返回| CONSUME[消费真实 BOOL；成功后读取启动入口及参数<br/>必要时调用改写后的自动入口]
+    DLL -->|请求目标正常返回| CAPTURE[实际调用返回地址：采集本 ABI 的寄存器和浮点状态<br/>使用当前启动帧的局部存储合入同一 Uc]
+    DLL -->|前置入口正常返回| CONSUME
+    COPY -->|普通目标| TARGET[实际 ABI 调用]
+    TARGET -->|正常返回| CAPTURE
+    CAPTURE -->|自动准备参数的 DLL 入口| CONSUME[消费真实 BOOL；成功后读取启动入口及参数<br/>必要时调用改写后的自动入口]
+    CAPTURE -->|普通目标| ENDARGS
     CONSUME -->|loader_dll_start 返回| ENDBORROW[CONTEXT 借用结束，继续外层启动帧]
     NESTED -->|该帧被 Windows 展开| UNWIND[CONTEXT 借用结束；继续原展开]
     ENTER -->|停止或未处理异常通知| STOP[保留同一 CPU、仍在途的 GUEST 帧及 pending<br/>包括尚未返回的 DLL 嵌套帧]
@@ -250,13 +255,21 @@ flowchart TD
     ENTER -->|外层返回或展开| ENDARGS[外层实参数组期限结束]
 ```
 
-`loader_invoke` 在当前 GUEST 栈按本构建 ABI 调用：x86 推入机器字并兼容调用方或被调方收栈；AMD64 准备寄存器、shadow space 及栈参数，汇编帧提供 Windows 展开信息。实际栈增长由 Windows 处理。声明归 `loader.h`，实现归 `loader_x86.asm` / `loader_x64.asm`。
+`loader_invoke` 在当前 GUEST 栈按本构建 ABI 调用。x86 推入机器字并兼容调用方或被调方收栈。AMD64 准备寄存器、shadow space 及栈参数，汇编帧提供 Windows 展开信息。实际栈增长由 Windows 处理。
+
+请求的目标正常返回时，汇编从实际调用返回地址采集本构建可见的整数、控制、段及浮点状态，然后恢复普通调用帧。原生目标、尾跳到原生 API 的受管目标和直接返回的受管目标使用同一返回地址。基础状态使用系统 CONTEXT 字段。浮点数据使用已对齐的局部存储，按系统启用情况采集 x87/SSE 和 AVX。两份局部输出都由 `loader_call` 的 GUEST 帧取得和消费。它在计时收尾及 DLL BOOL 处理前，将本构建实际采集的组用现有现场转换合入 Uc。PE32 保留实际 x86 现场无法表达的寄存器和高半部。前置 DLL 初始化沿普通 ABI 消费 BOOL。请求的 DLL 目标改写启动入口时，改写后的入口完成本次目标调用，其实际返回同样交付 Uc。声明归 `loader.h`，汇编实现归 `loader_x86.asm` / `loader_x64.asm`。
 
 ```c
-/* 当前 GUEST 真实调用帧；arguments 借用 count 个本构建机器字至调用实际返回。
- * 可执行样本及 Windows callback；异常与展开沿 Windows 原调用帧。
- * 返回本构建整数返回槽；完整样本返回现场已由同一 Uc 在原生续行前取得。 */
-uintptr_t loader_invoke(uintptr_t target, const uintptr_t * arguments, size_t count);
+/* 当前 GUEST 真实调用帧。arguments 借用 count 个本构建机器字至实际返回。
+ * capture 为清零的本构建 CONTEXT，floating 为清零、64 字节对齐的 832 字节缓冲。
+ * avx 为系统启用的 XSTATE_MASK_AVX 位或零。正常返回后两个缓冲交付实际返回现场。
+ * capture 为 NULL 时只按实际 ABI 返回整数结果，floating 和 avx 不消费。
+ * 可执行样本及 Windows callback，异常与展开沿 Windows 原调用帧。 */
+uintptr_t loader_invoke(uintptr_t target, const uintptr_t *arguments, size_t count,
+    CONTEXT *capture, void *floating, uint32_t avx);
+/* init.c 私有，持有本次局部现场，合入同一 Uc 后返回本 ABI 的整数返回槽。 */
+static uintptr_t loader_call(uc_engine *uc, uintptr_t target,
+    const uintptr_t *arguments, size_t count);
 /* Unicorn 私有集成接口；在请求目标调用前、实际返回后于 GUEST 普通帧调用。
  * 本次公开控制为 RUN 时，调用前以 until VA / timeout 微秒安装目标限制，
  * 实际返回以 0/0 结束限制，包括停止并 join 已启动的原计时线程。
@@ -273,7 +286,16 @@ static void loader_guest_start(uc_engine * uc, uintptr_t target,
 static bool loader_dll_start(uc_engine * uc, uintptr_t entry, bool requested);
 ```
 
-启动完成直接设置已有 `uc_struct.emulation_done`，runtime 在同次交回 HOST 后、导入 NX 输入前退出执行循环，不将旧 NX 输入重新覆盖目标实际返回 CPU。原 UC 收尾保持计时线程 join；公开 RUN 通过实际停止请求与返回错误区分完成，不保留额外完成字段、PC 或启动阶段。`use_exits` 在本次 HOST RUN 帧保存并在返回或展开时恢复；原分析退出树不修改。目标调用前才安装 until 并启动计时线程；请求目标为自动准备参数的 DLL 入口时，在该入口实际返回后先结束限制，再消费其改写的自动入口，因而自动入口同样不受 RUN 的 until/timeout 限制。停止后新的 emu_start 使用自身控制参数，旧 GUEST 启动帧只继续实际调用，不覆盖新控制的限制。
+在 `loader_call` 的实际调用帧中，浮点输出与本构建的 `CONTEXT capture` 一起使用。汇编把 x87/SSE 交给 `floating.state.LegacyState`，启用 AVX 时从硬件 XSAVE 头的有效位确定是否合入 `ymm_high` 或其初始零值。
+
+```c
+struct {
+    XSAVE_AREA state;
+    BYTE ymm_high[256];
+} __attribute__((aligned(64))) floating;
+```
+
+启动完成时，实际正常返回的目标现场已由 `loader_call` 合入同一 Uc。该次启动随后设置已有 `uc_struct.emulation_done`，runtime 在同次交回 HOST 后、导入 NX 输入前退出执行循环。原 UC 收尾保持计时线程 join。公开 RUN 通过实际停止请求与返回错误区分完成。 `use_exits` 在本次 HOST RUN 帧保存并在返回或展开时恢复。目标调用前才安装 until 并启动计时线程。请求目标为自动准备参数的 DLL 入口时，在该入口实际返回后先结束限制，再消费其改写的自动入口。自动入口在 RUN 的 until/timeout 限制结束后执行。显式 args 交付给普通目标时，该目标的整数结果仅作为返回现场，DLL 初始化的 BOOL 语义仍归自动准备参数的调用。停止后新的 emu_start 使用自身控制参数，旧 GUEST 启动帧继续实际调用。
 
 `loader_run` 在进入执行核心前将 `win_run` 置 true，并在已有的 `__finally` 中清除，同时恢复 `use_exits`；它只表示当前公开控制的来源，不表示 GUEST 启动帧是否仍在途。`uc_win_run_target` 仅在该控制期间更新本次 `exits` 槽；后续 `emu_start` 中即使旧启动帧才到达目标或返回目标，也不改变该次执行限制。计时线程的存活直接使用原 Windows `qemu_thread_data`：本项目只有原 UC 计时器创建 QemuThread，创建时写入，join 时清除，不另存 started 标志。目标实际返回时暂置 `emulation_done`，停止并 join 已启动的计时线程，再清除此位继续自动入口或启动收尾；公开返回则在设置 `emulation_done` 后 join 尚存的计时线程，包含在目标调用前才启动、未由 `uc_emu_start_internal` 的 timeout 参数表达的 RUN 计时器。
 

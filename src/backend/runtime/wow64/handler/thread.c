@@ -1,5 +1,6 @@
 #include "backend/runtime/wow64/native.h"
 #include "backend/runtime/api/api.h"
+#include "backend/runtime/context/context_amd64.h"
 #include "backend/runtime/handler/thread_api.h"
 #include "backend/runtime/handler/thread_context_amd64.h"
 #include "sigdb_exports.h"
@@ -22,14 +23,16 @@ static NTSTATUS thread_context(void *uc, CONTEXT *guest, bool output)
     wow64_x86_thread_cpu_get(uc, &cpu, output && include_debug ? debug : NULL);
 
     void *storage = __builtin_alloca(wow64_context_length());
-    CONTEXT *local = wow64_context_initialize_storage(storage,
-        wow64_context_flags() | CONTEXT_DEBUG_REGISTERS);
+    DWORD local_flags = wow64_context_flags() | CONTEXT_DEBUG_REGISTERS;
+    if (output) local_flags &= ~(CONTEXT_XSTATE & ~CONTEXT_AMD64);
+    CONTEXT *local = wow64_context_initialize_storage(storage, local_flags);
     if (output) {
-        wow64_context_guest_export(&cpu, local);
-        return thread_context_copy_amd64(wow64_rtl_copy_context, guest, local, flags, include_debug ? debug : NULL);
+        context_amd64_write(&cpu, local);
+        return thread_context_copy_amd64(wow64_rtl_copy_context, guest, local, flags,
+            include_debug ? debug : NULL, &cpu);
     }
 
-    status = thread_context_copy_amd64(wow64_rtl_copy_context, local, guest, flags, NULL);
+    status = thread_context_copy_amd64(wow64_rtl_copy_context, local, guest, flags, NULL, NULL);
     if (status < 0) return status;
     local->ContextFlags &= flags;
     gaddr_t fs_base = cpu.segment[4].base;

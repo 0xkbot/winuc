@@ -35,7 +35,7 @@ static ULONG descriptor_string(BYTE *bytes, ULONG offset, const wchar_t *text)
 #endif
     return offset + count;
 }
-bool hardware_device_output(ULONG control, const void *input, void *output, ULONG capacity,
+bool hardware_device_output(ULONG control, const void *input, ULONG input_length, void *output, ULONG capacity,
     NTSTATUS *status, uint64_t *bytes)
 {
     union { BYTE bytes[512]; DISK_GEOMETRY_EX geometry; STORAGE_READ_CAPACITY capacity; } local = {0};
@@ -53,7 +53,9 @@ bool hardware_device_output(ULONG control, const void *input, void *output, ULON
         local.capacity.NumberOfBlocks.QuadPart = (LONGLONG)(g_hardware_profile.disk_bytes / g_hardware_profile.disk_bytes_per_sector);
         local.capacity.DiskLength.QuadPart = (LONGLONG)g_hardware_profile.disk_bytes; size = sizeof(STORAGE_READ_CAPACITY);
     } else if (control == IOCTL_STORAGE_QUERY_PROPERTY) {
-        STORAGE_PROPERTY_QUERY query = {0}; memcpy(&query, input, offsetof(STORAGE_PROPERTY_QUERY, AdditionalParameters));
+        STORAGE_PROPERTY_QUERY query = {0};
+        if (input_length < sizeof(query)) return false;
+        memcpy(&query, input, offsetof(STORAGE_PROPERTY_QUERY, AdditionalParameters));
         if (query.QueryType != PropertyStandardQuery) return false;
         if (query.PropertyId == StorageDeviceProperty) {
             STORAGE_DEVICE_DESCRIPTOR *d = (STORAGE_DEVICE_DESCRIPTOR *)local.bytes;

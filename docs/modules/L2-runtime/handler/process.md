@@ -146,7 +146,7 @@ flowchart TD
 
 ### 进程查询入口
 
-本模块在实际 handler 调用帧直接按 HANDLE 原型调用本 ABI 的私有 NtCompareObjects，以状态是否为零判断本进程身份，反调试结果见下一节。GetProcessAffinityMask 先执行原 API，保留其进程掩码和 BOOL 返回值；本进程的系统掩码使用 `hardware_processor_mask()`，该字段改写不以原查询成功为前提。其它进程保留原查询输出。[进程掩码是系统掩码子集](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getprocessaffinitymask)属于接口语义；固定 Wine 的掩码来源由[既有平台补丁](#wine-亲和性兼容)处理，handler 不增加掩码比对、拒绝或成功兜底。画像输出与实际线程调度属于各自职责，后端不据此改变样本亲和性或补建调度。后端画像及策略初始化阶段由 process_init 清零 PEB.BeingDebugged / NtGlobalFlag。
+本模块在实际 handler 调用帧直接按 HANDLE 原型调用本 ABI 的私有 NtCompareObjects，以状态是否为零判断本进程身份，反调试结果见下一节。GetProcessAffinityMask 先执行原 API，保留其进程掩码和 BOOL 返回值；本进程的系统掩码使用 `hardware_processor_mask()`，该字段改写不以原查询成功为前提。其它进程保留原查询输出。[进程掩码是系统掩码子集](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getprocessaffinitymask)属于接口语义；固定 Wine 的掩码来源由[既有平台补丁](#wine-亲和性兼容)处理，handler 不增加掩码比对、拒绝或成功兜底。画像输出与实际线程调度属于各自职责，后端不据此改变样本亲和性或补建调度。策略初始化时，`process_init` 清零 `PEB.BeingDebugged`，并清除 `PEB.NtGlobalFlag` 中掩码为 `0x70` 的位。
 
 ### 反调试
 

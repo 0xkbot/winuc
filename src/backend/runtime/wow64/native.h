@@ -41,6 +41,7 @@ DWORD wow64_context_flags(void);
 CONTEXT *wow64_context_initialize_storage(void *storage, DWORD flags);
 void wow64_context_guest_export(const runtime_cpu_state_t *cpu, CONTEXT *target);
 void wow64_context_cpu_read(runtime_cpu_state_t *cpu, const CONTEXT *source);
+void *wow64_context_active_avx(CONTEXT *context);
 /* Enter AMD64 GUEST on a prepared SDK target. Borrow cpu for NX output and work
  * from the active WoW64 ABI frame until HOST resumes. */
 void wow64_context_run_guest(runtime_cpu_state_t *cpu, context_teb_views_t *views,

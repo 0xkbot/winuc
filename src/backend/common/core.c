@@ -27,7 +27,9 @@ void common_platform_init(void)
     const BYTE *ntdll = (const void *)GetModuleHandleW(L"ntdll.dll");
     pe_exports_t exports = pe_exports_open(ntdll);
     g_platform_wine = pe_export_find_direct(&exports, "wine_get_version") != NULL;
-    SetProcessDEPPolicy(PROCESS_DEP_ENABLE);
+#if !defined(_WIN64)
+    SetProcessDEPPolicy(PROCESS_DEP_ENABLE | PROCESS_DEP_DISABLE_ATL_THUNK_EMULATION);
+#endif
 }
 
 void * common_alloc(uint64_t size)

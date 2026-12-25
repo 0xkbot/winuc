@@ -18,7 +18,7 @@ static NTSTATUS device_nt_control(__typeof__(&NtDeviceIoControlFile) original,
 {
     NTSTATUS result = 0;
     uint64_t bytes = 0;
-    if (!device_output(control, input, output, output_length, &result, &bytes))
+    if (!device_output(control, input, input_length, output, output_length, &result, &bytes))
         return original(file, event, apc, context, status, control, input, input_length, output, output_length);
     status->Status = result;
     status->Information = (ULONG_PTR)bytes;

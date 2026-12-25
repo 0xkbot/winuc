@@ -4,7 +4,7 @@
 
 ## 1 用途
 
-SystemFunction033 由同原型 handler 接管：Windows 原生分支直接调用本次导出函数项的原 SystemFunction033；Wine 分支复用系统提供的真实 SystemFunction032 执行 RC4，不自写算法、不修改样本、不修改 Wine DLL、不自行生成成功或进行额外参数预检。入口及私有类型归本实现文件，登记接口归 `api/api.h`，实现归 `src/backend/runtime/handler/crypto.c`，API_EXPORT 静态定义分别在 advapi32.dll 与 cryptsp.dll 的 SystemFunction033 导出项上登记 hook；转发及同址别名由原导出机制处理。没有 crypto_init、SDK 自造签名或 Python 接口。
+SystemFunction033 由同原型 handler 接管：Windows 原生分支直接调用本次导出函数项的原 SystemFunction033；Wine 分支复用系统提供的真实 SystemFunction032 执行 RC4，不自写算法、不修改样本、不修改 Wine DLL、不自行生成成功或进行额外参数预检。入口及私有类型归本实现文件，登记接口归 `api/api.h`，实现归 `src/backend/runtime/handler/crypto.c`。`API_EXPORT_UNSIGNED` 分别在 advapi32.dll 与 cryptsp.dll 的 SystemFunction033 导出项上登记 hook；转发及同址别名由原导出机制处理。没有 crypto_init、SDK 自造签名或 Python 接口。
 
 Windows 分支始终调用原 SystemFunction033，不依赖 SystemFunction032 与 033 是否同址；Wine 中 SystemFunction033 为 stub，RC4 由真实 SystemFunction032 执行，平台依据见 [Windows 参考](../../../windows.md)。
 
@@ -34,7 +34,7 @@ static NTSTATUS WINAPI hook_advapi32_system_function033(crypto_ustring_t *data, 
 static NTSTATUS WINAPI hook_cryptsp_system_function033(crypto_ustring_t *data, const crypto_ustring_t *key);
 ```
 
-静态登记遵循 [API_EXPORT 与 API_EXPORT_MODULE](../api.md#函数项与静态登记接口)。
+静态登记使用 [API_EXPORT_UNSIGNED 与 API_EXPORT_MODULE](../api.md#函数项与静态登记接口)。
 
 ### 系统加密适配的内部声明
 
@@ -73,4 +73,4 @@ GetModuleHandleExW 或 GetProcAddress 实际失败时，在发现处使用 [comm
 
 真实 032 返回失败或产生异常时保持系统行为，不转换为后端致命错误、不重放或重试调用；如果发生部分原位写入，保留实际内容。Windows 原生分支由原 033 决定结果。
 
-Wine 分支只在真实 032 返回后，用 `trace_log` 记录入口名与复用 SystemFunction032 的动作；真实 NTSTATUS 返回调用方，由返回后的统一 API 日志记录。参数签名缺失时继续沿既有名称日志，不读取或泄露密钥/缓冲内容，不新增 sigdb 签名。停止保留当前执行现场；未返回或被 Windows 展开的调用不生成完成结果，也不回滚系统已写入的内容。
+真实 NTSTATUS 返回调用方。返回匹配后的统一 API 日志只打印入口名称。Wine 分支另在真实 032 返回后用 `trace_log` 记录复用动作。停止保留当前执行现场；未返回或被 Windows 展开的调用不生成完成结果，也不回滚系统已写入的内容。

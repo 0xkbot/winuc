@@ -31,9 +31,9 @@ class Uc:
 | `mode` | 创建模式与 Windows Python、后端及样本匹配，x86 用 `UC_MODE_32`，x64 用 `UC_MODE_64` |
 | `cpu` | 可选的 Unicorn CPU 型号；省略时使用默认型号，也可在首次 CPU 操作前用 `ctl_set_cpu_model` 设置 |
 | `path` | 字符串或 PathLike，可指向 EXE、DLL 或非 PE 原始二进制；相对路径由 Windows 按构造时的当前目录解析为完整路径，PE 的模块路径查询返回该原文件完整路径。省略时只准备实例和栈，由脚本分配并写入代码 |
-| `base` | `0` 由 Windows 选址，非零为 PE/raw 首选地址请求。实际地址读取 `uc.win_info.image_base`。PE 首选副本装载失败可按原文件装载。raw 首选地址不能取得时交 Windows 选址，PE32 raw 使用本构建可执行的低地址范围 |
+| `base` | `0` 由 Windows 选址，非零为 PE/raw 首选地址请求。实际地址读取 `uc.win_info.image_base`。Windows 先装载原 PE，首选副本未能采用时沿用系统已装载的原映像。raw 首选地址不能取得时交 Windows 选址，PE32 raw 使用本构建可执行的低地址范围 |
 
-PE32 的 `Uc` 从 x86 开始。默认 GDT 提供真实的 x86 和 AMD64 用户代码段，同一 Uc 可在两种模式下仿真。通过 GDTR 指定外部表时，调用方须在使用期间保留其内存。写入 CS 或仿真远转移按目标描述符改变译码，停止、继续和快照恢复均保留当前模式。AMD64 指令与数据可使用 4 GiB 以上的受管内存。已配对的 PE32 线程在普通原生调用期间可从 x86 或 AMD64 的受管 NX 交回同一 Uc，普通 AMD64 NT 调用在实际返回时写入线程日志。仿真故障按故障模式投递 Windows，PE32 的未处理通知沿 x86 回调。见[逻辑执行模式](modules/L2-runtime/execute.md#同一-uc-的逻辑执行模式)、[异常处理范围](modules/L2-runtime/exception.md#异常处理范围)和[仿真示例](../tests/test_uc_state.py)。
+PE32 的 `Uc` 从 x86 开始。默认 GDT 提供真实的 x86 和 AMD64 用户代码段，同一 Uc 可在两种模式下仿真。通过 GDTR 指定外部表时，调用方须在使用期间保留其内存，表地址可以位于 4 GiB 以上。写入 CS 或仿真远转移按目标描述符改变译码，停止、继续和快照恢复均保留当前模式。AMD64 指令与数据可使用 4 GiB 以上的受管内存。已配对的 PE32 线程在普通原生调用期间可从 x86 或 AMD64 的受管 NX 交回同一 Uc，普通 AMD64 NT 调用在实际返回时写入线程日志。仿真故障按故障模式投递 Windows，PE32 的未处理通知沿 x86 回调。见[逻辑执行模式](modules/L2-runtime/execute.md#同一-uc-的逻辑执行模式)、[异常处理范围](modules/L2-runtime/exception.md#异常处理范围)和[仿真示例](../tests/test_uc_state.py)。
 
 构造只装载文件、准备环境，不调用目标映像的入口、初始 TLS callback 或 DllMain；普通依赖 DLL 的装载初始化由 Windows 处理，见[装载职责](modules/L3-loader/image.md#执行职责边界)。文件以 MZ 开头时交 PE 装载路径，其余按原始字节装载；PE 装载失败不会退回 raw。初始化输出见下节 win_info。
 
@@ -79,7 +79,7 @@ def run(self, entry=None, args=None, *, init=True, until=None, timeout=None) -> 
 
 没有默认入口且未指定非零 `entry` 时，`run` 只执行所请求的前置初始化；没有前置动作时直接完成。
 
-`run` 在目标正常返回或无目标的调用正常完成时返回 `True`，达到地址、超时或主动停止时返回 `False`。这个布尔值表示本次调用是否完成，**不是目标函数的返回值**；目标返回值用 `reg_read` 或 `mem_read` 读取。DLL PE 入口返回 FALSE 时抛出 `UcError(UC_ERR_MAP)`。 `run` 的完成、停止和错误只结束本次 Uc 执行；其它真实线程继续由 Windows 调度，线程同步由样本和脚本安排。
+`run` 在目标正常返回或无目标的调用正常完成时返回 `True`，达到地址、超时或主动停止时返回 `False`。布尔结果表示本次调用是否完成。目标的实际返回值通过 `reg_read` 或 `mem_read` 读取。由后端自动准备参数的 DLL PE 入口返回 FALSE 时抛出 `UcError(UC_ERR_MAP)`。以 `init=False` 且传入显式 `args` 调用同一入口时，函数按普通目标执行，返回零也可正常完成。其他真实线程继续由 Windows 调度，线程同步由样本和脚本安排。
 
 调用已知 DLL 函数的例子如下。`target_rva` 和函数原型需要由分析者提供；此处约定它接收一个缓冲区指针和长度：
 
@@ -143,13 +143,13 @@ uc.emu_start(uc.reg_read(UC_X86_REG_RIP), until_va)
 
 | 接口 | 行为与返回 |
 |---|---|
-| `uc.mem_map(address, size, perms=UC_PROT_ALL)` | 在指定真实地址分配并登记样本内存；地址和长度按页对齐 |
+| `uc.mem_map(address, size, perms=UC_PROT_ALL)` | 在指定真实地址分配并登记样本内存；地址和长度按页对齐。接管实例指定地址 `0` 时抛出 `UcError(UC_ERR_MAP)` |
 | `uc.mem_map_ptr(address, size, perms, ptr)` | Windows/Wine 鸭子方法：直接分配真实 Windows 内存，address 只请求首选地址；按 perms 登记，成功返回最终地址整数 |
 | `uc.mmio_map(address, size, read_cb=None, read_ud=None, write_cb=None, write_ud=None)` | Windows/Wine 鸭子方法：直接分配真实 Windows 内存，address 只请求首选地址；成功返回最终地址整数 |
 | `uc.mem_read(address, size)` | 读取并返回 `bytearray` |
 | `uc.mem_write(address, data)` | 将 `bytes` 写入真实内存；已有数据缓冲区无需重复映射 |
 | `uc.mem_protect(address, size, perms=UC_PROT_ALL)` | 修改页面权限；地址和长度按页对齐，执行权限按后端样本视图处理 |
-| `uc.mem_unmap(address, size)` | 按页撤销提交；保留地址范围直到所属实例关闭，同一实例可重新提交 |
+| `uc.mem_unmap(address, size)` | 按页撤销提交并移除该段的 `mem_regions()` 登记。实例保留 reservation 并可重新提交 |
 | `uc.mem_regions()` | 按地址升序迭代当前 GUEST 逻辑模式可见的已登记样本范围。每项为 `(begin, end, perms)`，含末地址 `end` |
 | `uc.query(UC_QUERY_MODE)` / `uc.ctl_get_mode()` | 当前 Windows/Wine 接管实例均返回创建时的模式整数 `UC_MODE_32` 或 `UC_MODE_64` |
 | `uc.reg_read(reg_id, aux=None)` | 返回寄存器值；通用寄存器为整数，特殊寄存器采用绑定规定的值格式 |
@@ -159,7 +159,7 @@ uc.emu_start(uc.reg_read(UC_X86_REG_RIP), until_va)
 | `uc.context_save()` | 返回保存当前 CPU 状态的 `UcContext` |
 | `uc.context_update(context)` | 用当前 CPU 状态更新已有的 `UcContext` |
 | `uc.context_restore(context)` | 将保存的 CPU 状态恢复到实例 |
-| `uc.ctl_remove_cache(lbound, ubound)` / `uc.ctl_flush_tb()` | 清除指定范围或全部指令翻译缓存；脚本内存写入自动失效受影响缓存；直接通过原生指针改代码时，调用 Windows 指令缓存刷新或本栏 UC 接口完成同步，见[代码一致性](modules/L2-runtime/memory/cache.md#代码一致性) |
+| `uc.ctl_remove_cache(lbound, ubound)` / `uc.ctl_flush_tb()` | 清除指定范围或全部指令翻译缓存。脚本通过 `mem_write` 写入会自动失效受影响的缓存，通过 HOST 原生指针写入后用这两个 UC 接口同步。样本发起的受监控 Windows 指令缓存刷新也会发布失效，见[代码一致性](modules/L2-runtime/memory/cache.md#代码一致性) |
 
 上表中未列返回值的修改操作成功时返回 `None`。Windows 接管下，`mem_map_ptr` 与 `mmio_map` 的 address=0 表示直接由 Windows 选址；非零只请求首选地址，不能取得该首选范围时改由 Windows 选址，不因地址不同而报错。两者成功返回实际 VA，分配实际失败抛出 `UcError(UC_ERR_MAP)`；调用方以返回值进行后续访问、登记和 `mem_unmap`。该调整不改变 `mem_map` 的指定地址契约，非 Windows 的原始 Uc 继续使用原 Unicorn 行为。
 
@@ -242,7 +242,9 @@ hook 可以读取和修改同一实例的寄存器与内存。Windows API 内实
 
 执行或内存等接口失败通常抛出 `UcError`，其 `errno` 对应 `UC_ERR_*`；Python hook 中抛出的异常会重新抛回脚本。
 
-仿真异常先按 Unicorn 的 hook 规则处理。WoW64 后端只处理 x86 异常，不处理跨位数异常；原生 x64 后端处理 AMD64 异常，完整边界见[异常处理范围](modules/L2-runtime/exception.md#异常处理范围)。在该范围内，未被消费的异常交给 Windows/Wine 与样本处理器。处理成功时沿系统恢复的现场继续；到达后端登记的[系统未处理异常回调](modules/L2-runtime/exception.md#未处理异常通知)时，WinUc 经同一环境切换，以正常 `UC_ERR_EXCEPTION` 返回本线程分析调用，由原 Python 绑定抛出 `UcError`。
+仿真故障先按 Unicorn 的 hook 规则处理。未被 hook 消费的故障由 WinUc 投递给 Windows/Wine。PE32 按故障发生时的 GUEST 逻辑模式选择 x86 或 AMD64 投递，PE32+ 使用 AMD64 投递。样本处理器处理成功后，执行沿系统恢复的现场继续。见[异常处理范围](modules/L2-runtime/exception.md#异常处理范围)。
+
+PE32 的[系统未处理异常通知](modules/L2-runtime/exception.md#未处理异常通知)沿 x86 回调，PE32+ 沿 AMD64 回调。Windows/Wine 实际调用后端登记的回调、原应用过滤器未要求继续执行，且故障线程仍有可恢复的 HOST 执行现场时，WinUc 将故障现场交回同一 Uc，当前 Python 执行调用抛出 `UcError(UC_ERR_EXCEPTION)`。
 
 这是让脚本获知、记录或尝试介入的通知：可用原寄存器、context 和内存接口读取故障现场，系统异常码、地址与参数见[线程通知日志](modules/L2-runtime/exception.md#未处理异常通知日志)。它不表示 Windows 调用已经结束或完成展开，不自动丢弃在途日志，也不保证修改后能够可靠继续。系统未进入通知回调而实际终止时，不承诺返回脚本；其它 UC 错误和 hook 自身的 Python 异常沿原绑定处理。
 

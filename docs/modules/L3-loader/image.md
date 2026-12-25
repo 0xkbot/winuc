@@ -61,7 +61,7 @@ raw 路径没有 PE 重定位、导入、TLS 或 DllMain，也不替换 PEB 的�
 
 | 装载职责 | 当前 loader 的处理 |
 |---|---|
-| 映像映射、页面保护及系统模块登记 | 调用 `LoadLibraryExW(映射文件, NULL, DONT_RESOLVE_DLL_REFERENCES)`，复用 Windows 的装载结果；`base` 为 0 时使用 `path`，否则先用[指定基址](#指定基址)副本请求首选地址，实际装载失败后改用原文件 |
+| 映像映射、页面保护及系统模块登记 | 先调用 `LoadLibraryExW(path, NULL, DONT_RESOLVE_DLL_REFERENCES)` 取得可用的原映像。需要[试用首选地址](#指定基址)时，从原映像取得布局，装载副本后选择实际映像。 |
 | 系统映射后的重定位 | 原文件与首选地址副本装载成功后汇合：DLL 使用系统已完成的重定位，不再次改写重定位目标；作为分析映像装载的 EXE 按实际基址与映射头部 ImageBase 的差值补充重定位。两者将头部 ImageBase 更新为实际地址；空目录没有转换项，不据此拒绝。`info`、主模块身份及受管范围均使用实际 `HMODULE` |
 | 导入绑定 | 按导入描述符逐项调用 `LoadLibraryA` 装载依赖，再以 `GetProcAddress`（名称或序号）填写 IAT。Windows 负责依赖的初始化、转发与 API set 解析。依赖按 [region 的取指归属判定](../L2-runtime/memory/access.md#取指归属判定)属于普通模块，采用原生执行 |
 | 静态 TLS 数据 | 样本带 TLS directory 时正常装载真实 DLL 载体，由 Windows 注册同一 TLS 模板与索引，见[静态 TLS 与真实线程通知](#静态-tls-与真实线程通知) |
@@ -77,7 +77,7 @@ DLL 的系统重定位与 EXE 的补充重定位采用不同职责：固定 Wine
 
 ### 重定位地址与文件布局
 
-重定位调用传入完整映像或文件缓冲地址、实际文件头指针及目录。处理已映射映像时，RVA 相对映像基址；处理文件副本时，按该 PE32 / PE32+ 的节表换算为文件位置。地址数值保留真实宽度，普通指针使用承载 ABI 宽度，PE 字段宽度按文件格式解释。
+处理已映射映像时，RVA 相对映像基址。转换首选地址副本时，根据原 `HMODULE` 取得实际装载文件，按该映像的节表将 RVA 换算为文件位置，更新文件的写时复制视图。地址数值保留真实宽度，普通指针使用承载 ABI 宽度，PE 字段宽度按实际映像格式解释。
 
 ### 指定基址
 
@@ -85,24 +85,27 @@ DLL 的系统重定位与 EXE 的补充重定位采用不同职责：固定 Wine
 
 ```mermaid
 flowchart TD
-    request{base 是否为 0}
-    request -->|是| original[LoadLibraryExW 原文件]
-    request -->|否| copy[按首选地址转换文件副本]
+    original[LoadLibraryExW 原文件] -->|实际失败| failed[记录原系统错误并返回 UC_ERR_MAP]
+    original -->|成功| request{新映像需要试用首选地址}
+    request -->|否| accepted[使用原 HMODULE]
+    request -->|是| copy[使用原映像布局转换文件副本]
     copy --> preferred[LoadLibraryExW 副本]
-    preferred -->|成功| accepted[使用实际 HMODULE]
-    preferred -->|实际失败| original
-    original -->|成功| accepted
-    original -->|Windows 返回失败| failed[按实际调用失败返回]
+    copy -->|文件操作失败| accepted
+    preferred -->|成功| selected[使用副本 HMODULE 并归还原引用]
+    preferred -->|实际失败| accepted
     accepted --> relocate[EXE 补充实际地址差值 / DLL 保留系统重定位]
+    selected --> relocate
     relocate --> bind[绑定导入 / 登记 TLS / 登记实际受管范围]
     bind --> info[返回实际 image_base / 入口 / TLS 地址]
 ```
 
-首选请求使用既有文件副本转换：按文件中的重定位项对 `HIGHLOW` / `DIR64` 加地址差值，跳过 `ABSOLUTE`；目录为空时没有转换项，不拒绝。副本头部 `ImageBase` 写为请求地址，清除 `DYNAMIC_BASE`（0x40）与 `FORCE_INTEGRITY`（0x80），使 Windows 按该首选地址装载；副本中的签名不再成立。副本写入 `%TEMP%\uc-<pid>\<原文件名>`，通过 `LoadLibraryExW(..., DONT_RESOLVE_DLL_REFERENCES)` 交 Windows。
+`base` 为零、原文件已装在请求地址或原文件已对应已发布映像时，直接使用该装载结果。PE32 无法表示的地址请求由 Windows 使用原文件选址。其余首选请求用 `GetModuleFileNameW` 取得原 `HMODULE` 的实际装载路径，并打开该文件供转换。Windows 的模块路径重定向会改变实际装载来源，转换字节和节布局都由选中的原映像决定。用写时复制视图处理 `HIGHLOW` / `DIR64` 重定位，副本头部 `ImageBase` 写为请求地址并清除 `DYNAMIC_BASE` 与 `FORCE_INTEGRITY`。副本写入 `%TEMP%\uc-<pid>\<原文件名>` 并以同一装载标志交给 Windows。转换帧释放文件句柄、视图和映射句柄。对外模块路径仍使用构造时解析的原样本路径。 [LoadLibraryExW 的路径重定向](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw#remarks)
 
-副本 IO 或 Windows 装载实际失败后，直接用原文件交 Windows 装载；Windows 成功返回任何地址都接受。成功装载副本后，在实际映像中恢复原 `DllCharacteristics`，不按请求地址访问映像。两种文件来源随后共用映像收尾：DLL 保留系统重定位结果，EXE 按实际地址与映射头部 `ImageBase` 的差值补充重定位；副本已按请求地址转换，系统装载后仍有实际地址差值时也由此步骤补齐。两者将头部 `ImageBase` 更新为实际地址，空目录不构成失败。固定 Wine 12.0-rc2 的 [map_image_view](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/ntdll/unix/virtual.c#L2945) 在首选地址被占用后继续选择其它地址，成功并不保证实际地址等于请求。装载日志合并本次成功来源的文件转换和映像地址差值，不计入已失败副本的转换。实际地址通过 `uc_win_info.image_base` 返回，entry 与 TLS 数组地址取自该实际映像并保持 VA；RUN 的显式 entry 则按 [loader 控制接口](init.md#c-控制接口) 接收相对实际 image_base 的 RVA。无 PE 入口的映像返回 entry=0。PE32 无法表示的首选地址直接由 Windows 使用原文件选址。
+重定位块或目标在文件视图中缺少本次转换所需字节，以及副本文件操作或装载失败时，继续使用本次已取得的原映像引用。副本装载成功时，采用 Windows 交付的实际地址，在新映像恢复原 `DllCharacteristics`，并在绑定依赖前归还原映像引用。若 Windows 交付同一映像，两次取得的引用归还其中一次，保留该映像原状态。两个装载调用产生的模块通知仍由 Windows 分派，只有最终选中的映像进入 WinUc 的导入绑定、TLS 载体和 region 发布。
 
-文件副本及取得的映像引用保留至进程结束。目录通过 `GetTempPathW` 与 `CreateDirectoryW` 取得，`ERROR_ALREADY_EXISTS` 沿用已存在目录，文件以 `CREATE_ALWAYS` 写入。资源、IO 和 Windows 调用的实际失败沿既有失败边界处理，不增加 PE 格式判定。
+选中的映像共用收尾。DLL 保留系统重定位结果，EXE 按实际地址与映射头部 `ImageBase` 的差值补充重定位。头部 `ImageBase` 更新为实际地址，空重定位目录不产生转换项。固定 Wine 12.0-rc2 的 [map_image_view](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/ntdll/unix/virtual.c#L2945) 在首选地址被占用后继续选择其它地址。装载日志合并选中映像的文件转换和地址差值。实际地址通过 `uc_win_info.image_base` 返回，entry 和 TLS 数组地址取自该映像并保持 VA。无 PE 入口时返回 entry=0。RUN 的显式 entry 仍按 [loader 控制接口](init.md#c-控制接口) 使用相对实际基址的 RVA。
+
+目录通过 `GetTempPathW` 与 `CreateDirectoryW` 取得，`ERROR_ALREADY_EXISTS` 沿用已存在目录，文件以 `CREATE_ALWAYS` 写入。成功发布的映像引用保留至进程结束。资源、IO 和 Windows 调用的实际失败沿既有失败边界处理。
 
 ## 静态 TLS 与真实线程通知
 
@@ -137,6 +140,8 @@ flowchart TD
     CALL --> RAW[memory：唯一 Uc 的 raw reservation]
     RAW -->|构造失败或 uc_close| RAWFREE[memory_script_close]
     CALL --> PE[image_pe_init：样本与依赖系统引用]
+    PE --> CHOICE[原映像或副本取得系统引用]
+    CHOICE -->|副本成功| ORIGINAL[依赖装载前归还原引用]
     PE --> ARRAY[deps 准备数组：记录已取得依赖]
     ARRAY -->|成败及展开均经 finally| ARRAYFREE[释放 deps 数组；成功依赖引用仍保留]
     PE --> PREPARED[NX prepared 记录]
@@ -163,7 +168,7 @@ flowchart TD
     PATH -->|复用已发布路径| ATTACH
     PATH --> FILE["打开文件并读取开头两个字节"]
     FILE --> KIND{"MZ / 原始二进制"}
-    KIND -->|MZ| PE["image_pe_init<br/>load_preferred 或 LoadLibraryExW"]
+    KIND -->|MZ| PE["image_pe_init<br/>LoadLibraryExW 原文件，按请求尝试 load_preferred"]
     PE --> PREP["image_relocate → memory_mapping_prepare<br/>暂存我方撤 X 记录，尚未发布 region"]
     PREP --> BIND["image_bind<br/>LoadLibraryA 依赖 → GetProcAddress → image_write IAT"]
     BIND --> TLS["image_tls_register<br/>写 TLS 载体 → LoadLibraryW"]
@@ -192,10 +197,13 @@ flowchart TD
 /* 本次 HOST 装载帧、无后端锁；value 借用 size 字节，临时改权写入后恢复保护。
  * 改权系统调用实际失败沿 common；普通复制异常沿 Windows 原流程。 */
 static void image_write(void * target, const void * value, uint64_t size);
-/* file_nt 为 NULL 时按已映射映像解释 RVA，否则按文件节表换算为文件位置。 */
-static BYTE * reloc_at(gaddr_t base, const IMAGE_NT_HEADERS * file_nt, DWORD rva);
-/* 按 dir 和 delta 在映像或文件字节中应用重定位；file_nt 的含义同 reloc_at。 */
-static void reloc_apply(gaddr_t base, const IMAGE_NT_HEADERS * file_nt,
+/* file_nt 为 NULL 时按已映射映像解释 RVA；否则从实际文件视图定位 size 字节。
+ * file_size 为整个文件视图长度，文件布局无法提供所需区间时返回 NULL。 */
+static BYTE * reloc_at(gaddr_t base, const IMAGE_NT_HEADERS * file_nt, uint64_t file_size,
+    uint64_t rva, size_t size);
+/* 按 dir 和 delta 在映像或文件字节中应用重定位；file_nt 的含义同 reloc_at。
+ * 文件转换无法消费本次重定位区间时返回 false，原映像继续可用。 */
+static bool reloc_apply(gaddr_t base, const IMAGE_NT_HEADERS * file_nt, uint64_t file_size,
     const IMAGE_DATA_DIRECTORY * dir, uint64_t delta);
 /* 在 HOST 装载帧中原地处理实际映像；返回值表示是否发生地址差值重定位，供装载日志使用。
  * false 表示没有需要应用的差值，不表示装载失败。 */
@@ -214,10 +222,9 @@ static void NTAPI image_tls_bridge(PVOID module, DWORD reason, PVOID reserved);
  * 模板和 AddressOfIndex 使用原样本地址，系统取得表及模块块的分配、更新和回收责任。
  * 实际 IO/装载失败返回 false，外层按 UC_ERR_MAP 处理。 */
 static bool image_tls_register(const IMAGE_NT_HEADERS * sample, const IMAGE_TLS_DIRECTORY * sample_tls);
-/* base 是首选地址请求；文件转换和同步装载可以阻塞。
- * 成功返回取得的映像完整地址，并由 relocated 写出文件转换事实；失败返回 0，
- * 外层随后按本节约定装载原文件，而不是把 0 当作整个构造已经失败。 */
-static gaddr_t load_preferred(const wchar_t * path, gaddr_t base, bool * relocated);
+/* 借用 Windows 交付的原映像并打开其实际文件；不接手原引用。
+ * base 为首选 VA。成功返回副本实际映像地址及文件转换事实；失败返回 0，调用方继续用原映像。 */
+static gaddr_t load_preferred(const wchar_t * path, HMODULE original, gaddr_t base, bool * relocated);
 /* 在 HOST 中同步装载，依赖初始化可以运行和阻塞。
  * 调用方不能持后端锁或位于 VEH 中。成功时发布或复用实际映像；
  * 实际装载失败返回 UC_ERR_MAP；发生异常时保留原展开。 */

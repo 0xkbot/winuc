@@ -14,7 +14,7 @@ uint64_t wow64_native_time_wall(void);
 uint64_t wow64_native_time_qpc(void);
 
 /* Same generators, compiled with native AMD64 SDK output layouts. */
-bool wow64_native_hardware_device_output(ULONG control, const void *input, void *output,
+bool wow64_native_hardware_device_output(ULONG control, const void *input, ULONG input_length, void *output,
     ULONG capacity, NTSTATUS *status, uint64_t *bytes);
 uint64_t wow64_native_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, BYTE *out);
 bool wow64_native_relation_known(LOGICAL_PROCESSOR_RELATIONSHIP relation);

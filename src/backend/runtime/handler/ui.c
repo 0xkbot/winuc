@@ -283,11 +283,15 @@ static HRESULT WINAPI hook_comctl32_task_dialog(HWND owner, HINSTANCE instance, 
 static HRESULT WINAPI hook_comctl32_task_dialog_indirect(const TASKDIALOGCONFIG *config, int *button, int *radio, BOOL *verification)
 {
     const api_export_t *function = comctl32_exports[1].function;
+    __typeof__(&TaskDialogIndirect) original = (__typeof__(&TaskDialogIndirect))function->target;
+    if (!config)
+        return original(config, button, radio, verification);
+
     ui_task_frame_t frame = {function, config->pfCallback, config->lpCallbackData, config};
     TASKDIALOGCONFIG local = *config;
     local.pfCallback = task_proc;
     local.lpCallbackData = (LONG_PTR)&frame;
-    return ((__typeof__(&TaskDialogIndirect))function->target)(&local, button, radio, verification);
+    return original(&local, button, radio, verification);
 }
 
 static api_export_define_t user32_exports[12] = {

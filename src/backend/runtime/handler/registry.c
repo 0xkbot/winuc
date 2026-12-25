@@ -63,8 +63,11 @@ static LSTATUS registry_output(hardware_value_t *value, LPDWORD type, PVOID outp
 }
 static bool get_value_uses_original(DWORD flags, PVOID output, LPDWORD length)
 {
-    return (flags & ~(RRF_RT_ANY | RRF_NOEXPAND | RRF_ZEROONFAILURE | RRF_SUBKEY_WOW6464KEY | RRF_SUBKEY_WOW6432KEY)) ||
-        ((flags & RRF_SUBKEY_WOW6464KEY) && (flags & RRF_SUBKEY_WOW6432KEY)) || (output && !length);
+    DWORD types = flags & RRF_RT_ANY;
+    return (flags & ~(RRF_RT_ANY | RRF_NOEXPAND | RRF_ZEROONFAILURE | RRF_SUBKEY_WOW6464KEY | RRF_SUBKEY_WOW6432KEY))
+        || ((types & RRF_RT_REG_EXPAND_SZ) && types != RRF_RT_ANY && !(flags & RRF_NOEXPAND))
+        || ((flags & RRF_SUBKEY_WOW6464KEY) && (flags & RRF_SUBKEY_WOW6432KEY))
+        || (output && !length);
 }
 static LSTATUS get_value_type(DWORD flags, const hardware_value_t *value)
 {

@@ -86,9 +86,9 @@ void runtime_redirect_write(uint64_t address, unsigned size, uint64_t value);
  * 逐段复制、保护恢复及失败后的结果见脚本读写流程图。 */
 uc_err runtime_mem_access(uc_engine *uc, uint64_t address, uint32_t prot,
     void * bytes, uint64_t size, bool write);
-/* 严格按address映射：新范围按系统粒度保留，仅提交请求页；同Uc已有reservation内直接提交。
+/* 严格按 address 映射。新范围按系统粒度保留，仅提交请求页；同 Uc 已有 reservation 内直接提交。
  * 成功段的current_x/allocation_x取perms中的EXEC，真实X请求成功后撤X并登记region，按完成点发布实际范围失效。
- * Windows分配失败返回UC_ERR_MAP，已完成段保留；我方撤X失败沿内部致命边界。
+ * address 为 0 或 Windows 分配失败时返回 UC_ERR_MAP，已完成段保留；我方撤 X 失败沿内部致命边界。
  * reservation归uc，由关闭路径释放；不同于Python鸭子方法的首选地址分配。 */
 uc_err runtime_mem_map(uc_engine *uc, uint64_t address, uint64_t size, uint32_t perms);
 /* 按perms请求真实Protect；成功后与原生handler共用NX/region完成流程（含实际范围失效发布），
@@ -111,9 +111,9 @@ uc_err runtime_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *cou
 
 WinUc 直接使用真实 Windows 地址。Windows/Wine 接管下，Python 的 `mem_map_ptr` 与 `mmio_map` 是同名鸭子方法：从 Windows 地址空间取得实际范围，传入地址仅为首选请求，返回最终地址；不沿用原 UC 的外部缓冲映射或 MMIO 回调模型，不修改 `uc_mem_map_ptr` / `uc_mmio_map` 的公开 C 原型。普通实例保持原 UC 语义。调用发生在调用方线程的 HOST 域，可位于用户 hook 内；调用时无项目锁，且不在 VEH 中。映射、改权与解除映射的失效由完成点按[变更失效发布](memory.md#变更失效发布)发布范围事件，各 Uc 在自身 HOST 执行边界消费。
 
-Python mem_map_ptr 使用请求perms，mmio_map 使用默认 UC_PROT_ALL。两者均成功返回最终地址整数，分配失败抛 UcError(UC_ERR_MAP)；ptr不参与复制或别名映射，不登记MMIO回调或借用用户数据。uc_vmem_translate 的输出始终等于输入地址。
+Python `mem_map_ptr` 使用请求的 `perms`，`mmio_map` 分配 `UC_PROT_READ | UC_PROT_WRITE` 内存。两者成功时返回最终地址整数，分配失败时抛出 `UcError(UC_ERR_MAP)`。`uc_vmem_translate` 的输出始终等于输入地址。
 
-这两项首选地址分配直接消费 Windows 的实际分配结果，不预查地址是否空闲，不枚举备用地址。实际基址是后续访问、映射登记及解除映射的唯一地址来源；申请值与实际值不同不构成失败。这两项变更不改变 `uc_mem_map` 的指定地址契约。
+首选地址为 0 时由 Windows 选址。两项分配均按实际基址提供后续访问、映射登记及解除映射。`uc_mem_map` 使用固定地址，传入地址 0 时返回 `UC_ERR_MAP`。
 
 分配、解除映射和关闭的所有权见[脚本分配归属图](memory.md#脚本分配归属)；ptr、MMIO 回调及用户数据不参与本次分配的借用或回收。
 

@@ -176,11 +176,11 @@ sequenceDiagram
     H-->>H: 按原 ABI 返回
 ```
 
-替代用的 NT interval 只在本次 HOOK 的 C 帧中存活，不改写原输入缓冲或样本参数槽。HOOK 在当前 GUEST 帧按外部原型的字段宽度，以本处原生指针和 memcpy 读取 interval；内存读取不要求位数切换。
+替代用的 NT interval 只在本次 HOOK 的 C 帧中存活，不改写原输入缓冲或样本参数槽。可警告或 interval 为 NULL 的 NT 请求直接以原参数交付系统。其余 NT 请求在当前 GUEST 帧以原生指针和 memcpy 读取 interval，决定是否缩短。
 
 只有正常完成（Sleep 返回、SleepEx 返回 0、NtDelayExecution 返回 `STATUS_SUCCESS`）才补足完整请求的时长；实际失败时保留原结果。补时以开始时点加请求时长为目标，通过 `runtime_time_advance(target)` 由该接口补足尚缺时长，因此并发重叠的延时不会重复累加。
 
-不超过 50ms 的延时、Sleep(0)、无限等待（Sleep 的 `INFINITE`，NT 的 interval `0x8000000000000000`，即 kernelbase 对 `INFINITE` 传入的值）、绝对 NT 时间（interval ≥ 0）、SleepEx(x, TRUE) 及对象、消息、多对象等待均交 Windows 处理。可警告调用中的真实 APC 回调沿 NX 路径执行，之后继续原调用。
+不超过 50ms 的延时、Sleep(0)、无限等待（Sleep 的 `INFINITE`、NT interval 的 `0x8000000000000000`，固定 Wine 也接受空 NT interval）、绝对 NT 时间（interval ≥ 0）、SleepEx(x, TRUE) 及对象、消息、多对象等待均交 Windows/Wine 处理。可警告调用中的真实 APC 回调沿 NX 路径执行，之后继续原调用。
 
 #### 时间查询
 

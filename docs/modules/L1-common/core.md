@@ -47,8 +47,7 @@ extern DWORD g_allocation_granularity;
  * 诊断通道建立前的失败见初始化失败。 */
 void common_init(void);
 /* 同一初始化线程在 trace_init 后调用；不持项目锁、不执行 guest。
- * 发布平台事实并执行 DEP 策略。
- * SetProcessDEPPolicy 的返回值按既定策略不作判定。 */
+ * 发布平台事实。PE32 一次启用 DEP 并关闭 ATL thunk 仿真，继续使用系统实际执行策略。 */
 void common_platform_init(void);
 ```
 

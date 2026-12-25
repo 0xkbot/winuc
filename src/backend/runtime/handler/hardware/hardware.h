@@ -60,7 +60,7 @@ void hardware_gpu_id(wchar_t id[128]);
 void hardware_disk_instance_id(wchar_t id[128]);
 void hardware_disk_id(wchar_t id[128]);
 void hardware_cpu_id(wchar_t id[256]);
-bool hardware_device_output(ULONG control, const void *input, void *output,
+bool hardware_device_output(ULONG control, const void *input, ULONG input_length, void *output,
     ULONG capacity, NTSTATUS *status, uint64_t *bytes);
 bool hardware_device_value(const GUID *class_id, DWORD property, hardware_value_t *value);
 bool hardware_device_instance(const GUID *class_id, hardware_value_t *value);

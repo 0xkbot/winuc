@@ -22,6 +22,10 @@ void loader_image_detach(uc_engine * owner);
 /* 当前 GUEST 帧，按本构建 ABI 遍历映像当前的 TLS callback 数组。 */
 void loader_image_tls_notify(uintptr_t base, DWORD reason, PVOID reserved);
 
-/* GUEST 普通 ABI 调用；参数借用到真实返回，Windows 管理 callback 与展开。 */
-uintptr_t loader_invoke(uintptr_t target, const uintptr_t * arguments, size_t count);
+/* GUEST 普通 ABI 调用；参数借用到真实返回，Windows 管理 callback 与展开。
+ * capture 为清零的本 ABI CONTEXT；floating 为清零、64 字节对齐的 832 字节缓冲。
+ * avx 只含启用的 XSTATE_MASK_AVX 位；正常返回后交付实际返回现场。
+ * capture 为 NULL 时只交付整数结果。 */
+uintptr_t loader_invoke(uintptr_t target, const uintptr_t *arguments, size_t count,
+    CONTEXT *capture, void *floating, uint32_t avx);
 #endif

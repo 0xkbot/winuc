@@ -46,7 +46,7 @@ void memory_commit_mapping(gaddr_t base, uint64_t size);
 /* Windows 已成功保留或提交给定范围；完成撤 X、region 和缓存发布，返回是否撤 X。 */
 bool memory_commit_allocation(gaddr_t base, uint64_t size, DWORD type, DWORD protection);
 
-/* 本线程、非 VEH、无后端锁；实际 Windows 分配失败返回 UC_ERR_MAP。 */
+/* 本线程、非 VEH、无后端锁。固定地址为 0 或 Windows 分配失败时返回 UC_ERR_MAP。 */
 uc_err memory_script_map(uc_engine * owner, gaddr_t address,
                          uint64_t size, uint32_t perms);
 /* 首选地址分配，供 loader 原始二进制和 Python 鸭子分配方法使用；本线程、非 VEH、无后端锁。
@@ -142,15 +142,18 @@ static void memory_commit_native_mapping(gaddr_t base, uint64_t size);
 
 ### 脚本分配归属
 
-Windows 不记录 reservation 所属的 Uc，memory 因此保存实际 base、size 和 owner；页面提交、保护及内容仍以 Windows 为准。reservation 按系统 allocation granularity 保留，只提交请求页；同一 owner 可提交其中邻页。地址冲突由真实分配结果决定，跨 reservation 请求逐段消费实际结果，已经完成的提交段保留。
+Windows 不记录 reservation 所属的 Uc，memory 因此保存实际 base、size 和 owner；页面提交、保护及内容仍以 Windows 为准。reservation 按系统 allocation granularity 保留，只提交请求页；同一 owner 可提交其中邻页。固定地址映射要求非零地址，Windows 将空地址用于自动选址。地址冲突由真实分配结果决定，跨 reservation 请求逐段消费实际结果，已经完成的提交段保留。
 
 ```mermaid
 flowchart TD
-    MAP["memory_script_map：指定地址<br/>memory_script_allocate：首选地址，失败后交 Windows 选址"] --> WIN["Windows 保留 / 提交请求页"]
-    WIN -->|新 reservation 成功| ADD["锁外分配 script_reservation_t<br/>reservation_lock 内记录 base / size / owner"]
-    WIN -->|同 owner 现有 reservation| COMMIT["提交请求页"]
-    ADD --> COMMIT
-    COMMIT --> NX["处理 NX、登记 region<br/>完成点发布范围失效"]
+    MAP["memory_script_map：固定地址"] -->|地址为 0| MAP_ERROR["返回 UC_ERR_MAP"]
+    MAP -->|非零地址| WIN["取得 reservation"]
+    ALLOCATE["memory_script_allocate：首选或由 Windows 选址"] --> WIN
+    WIN -->|本次新取得或同 owner 已持有| COMMIT["提交请求页"]
+    WIN -->|系统实际分配失败| MAP_ERROR
+    COMMIT -->|新 reservation 提交成功| ADD["锁外分配 script_reservation_t<br/>reservation_lock 内记录 base / size / owner"]
+    ADD --> NX["处理 NX、登记 region<br/>完成点发布范围失效"]
+    COMMIT -->|已有 reservation 提交成功| NX
     COMMIT -->|提交失败| FAIL["释放本次新取得的 reservation<br/>返回 UC_ERR_MAP，保留先前已完成段"]
     NX --> LIVE["memory 持有归属记录<br/>owner 借用 Uc 身份，须在 Uc 销毁前清理"]
     LIVE -->|mem_unmap| DECOMMIT["MEM_DECOMMIT、移除目标 region<br/>发布范围失效，保留 reservation 与归属"]
@@ -177,14 +180,15 @@ flowchart LR
 
 ## 变更失效发布
 
-失效事件的唯一发布点是实际完成系统内存变更的完成点：系统调用实际成功后，完成函数在系统实际完成的范围上调用一次 `runtime_cache_invalidate`；未完成部分不作为成功变更发布。region 的拓扑写入口只更新范围元数据，不发布失效；cache 事件是 TB/TLB 失效的唯一通知通道，不另设范围版本或轮询。范围跨度超过 `CACHE_RANGE_PAGE_LIMIT` 时由 cache 按全清事件发布，失效成本不随地址跨度或地址空间大小增长；`runtime_cache_sync` 在所属 Uc 的 HOST 执行边界对事件范围失效相交 TB 与对应 TLB，见[代码一致性](cache.md#代码一致性)。
+系统调用实际成功后，完成函数在系统实际完成的范围上调用一次 `runtime_cache_invalidate`。region 的拓扑写入口只更新范围元数据，TB/TLB 通过该事件获知系统内存变更。`runtime_cache_sync` 在所属 Uc 的 HOST 执行边界按范围失效相交 TB，消费这一批事件后全清该 Uc 的 TLB。跨度超过 `CACHE_RANGE_PAGE_LIMIT` 的事件还会全清 TB，见[代码一致性](cache.md#代码一致性)。
 
 | 实际变更 | 完成点 | 发布范围 |
 |---|---|---|
 | Protect / 脚本 `uc_mem_protect` | `memory_commit_protection` | 系统实际完成范围 |
 | 分配 / 提交、映射 / 脚本 map | `memory_commit_allocation`、`memory_commit_mapping` 与 loader 发布映像的完成点 | 系统实际完成范围 |
-| release / 解除映射 / 脚本 unmap | `memory_release`、解除映射 HOOK 完成点与 `runtime_mem_unmap` | 系统实际完成范围 |
-| decommit | 释放 HOOK 完成点与 `runtime_mem_unmap` | 系统实际完成范围；Win32 零长度请求成功后查询并发布完整分配范围，见[释放范围](../handler/memory_hook.md#释放)；不改变 region 表 |
+| release / 解除映射 | `memory_release`、解除映射 HOOK 完成点 | 系统实际完成范围，移除 region 登记 |
+| 脚本 `mem_unmap` | `runtime_mem_unmap` → `memory_script_unmap` | 每段成功 decommit 的范围同步移除 region 登记，reservation 继续归属原 Uc |
+| 样本原生 decommit | 释放 HOOK 完成点 | 发布系统实际完成范围，保留 region 登记。Win32 零长度请求成功后查询并发布完整分配范围，见[释放范围](../handler/memory_hook.md#释放) |
 | 显式写入与指令缓存刷新 | 写入与刷新完成点 | 写入或尝试范围，见[代码一致性](cache.md#代码一致性) |
 
 样本仿真 store 与原子写沿 UC 精确 SMC 失效路径，不发布全局失效事件，见[代码一致性](cache.md#代码一致性)。完成点只在系统操作成功后发布，不因失败或未完成部分发布。
@@ -197,7 +201,7 @@ flowchart TD
     HANDLER["原 Windows 内存 API 实际完成"] --> CHANGE["memory 的权限 / 归属完成点"]
     CHANGE --> META["NX 及 region 更新<br/>region 只维护范围元数据"]
     META --> INVALIDATE["runtime_cache_invalidate<br/>仅发布系统实际完成范围"]
-    INVALIDATE --> SYNC["所属 Uc 的 HOST 执行边界<br/>runtime_cache_sync 失效相交 TB / TLB"]
+    INVALIDATE --> SYNC["所属 Uc 的 HOST 执行边界<br/>runtime_cache_sync 按事件失效 TB、全清 TLB"]
 ```
 
 Windows 分配通过 `memory_script_*` 与真实 Windows 请求交互；handler 侧的同原型入口及结果消费见[内存函数控制流交接图](../handler/memory_hook.md#内存函数控制流交接图)。

@@ -67,13 +67,15 @@ void runtime_execute(uc_engine * uc)
         runtime_cache_sync(uc);
         uc->cpu->halted = 0;
         uc->vm_start(uc);
+        runtime_exit_kind_t kind = input->kind;
+        input->kind = RUNTIME_EXIT_NONE;
         if (uc->stop_request || uc->invalid_error != UC_ERR_OK) break;
 
         runtime_cpu_state_t cpu = {0};
         EXCEPTION_RECORD64 record = {0};
         const EXCEPTION_RECORD64 * fault = NULL;
         bool first = false;
-        switch (input->kind) {
+        switch (kind) {
         case RUNTIME_EXIT_NONE: {
             region_info_t region = {0};
             if (region_lookup(uc->get_pc(uc), &region)) continue;
@@ -99,7 +101,6 @@ void runtime_execute(uc_engine * uc)
         case RUNTIME_EXIT_UNHANDLED:
             __builtin_unreachable(); /* GUEST notification returns via the captured HOST continuation. */
         }
-        input->kind = RUNTIME_EXIT_NONE;
         if (fault)
             runtime_exception_deliver(&cpu, fault, first);
         else

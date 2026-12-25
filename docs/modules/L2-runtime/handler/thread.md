@@ -124,14 +124,23 @@ static NTSTATUS guest_context_copy(CONTEXT * guest, CONTEXT * local,
 
 两条 AMD64 路径使用 `handler/thread_context_amd64.h` 处理样本 CONTEXT 的请求组。浮点组复制成功后显式搬运顶层 `MxCsr`，让导出和合入使用同一实际值。Get 只用 Uc 覆盖六项虚拟调试寄存器，保留原调用交付的分支记录等系统字段。Set 保留目标 Uc 的 FS 和 GS 基址。自定义操作成功时交付原调用结果。外部 CONTEXT 的读取和写入仍在本次 handler 的 SEH 边界内。
 
+AMD64 Get 在原调用成功后建立只含基础组的本次临时现场。`RtlCopyContext` 只复制这些组。样本 CONTEXT 若已由系统交付有效 AVX，使用本 ABI 的 ntdll 接口定位该组件，直接写入 Uc 的 YMM 高半部。样本 CONTEXT 的 XSTATE 布局、有效掩码、压缩掩码和其他扩展组件仍为原 Get 结果。系统返回的有效掩码表示输出状态，输入请求可能已在调用中被覆盖。对于系统未交付有效 AVX 的结果，保留其初始化状态。参考 [GetXStateFeaturesMask](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getxstatefeaturesmask)。
+
 ```c
 typedef NTSTATUS (NTAPI *thread_copy_context_t)(PCONTEXT, ULONG, PCONTEXT);
+#if !defined(WINUC_WOW64_NATIVE)
+struct _CONTEXT_EX;
+NTSYSAPI DWORD64 NTAPI RtlGetExtendedFeaturesMask(struct _CONTEXT_EX *context);
+NTSYSAPI void * NTAPI RtlLocateExtendedFeature(struct _CONTEXT_EX *context,
+    ULONG feature, PULONG length);
+#endif
 static inline NTSTATUS thread_context_flags_amd64(
     const CONTEXT *context, DWORD *flags);
-/* debug 仅在 Get 请求调试组时指向六个寄存器，否则传 NULL。 */
+/* Get 借用 output 的 AVX 数值至返回，Set 的 output 为 NULL。
+ * debug 仅在 Get 请求调试组时指向六个寄存器，否则传 NULL。 */
 static inline NTSTATUS thread_context_copy_amd64(
     thread_copy_context_t copy_context, CONTEXT *destination, CONTEXT *source,
-    DWORD flags, const uint64_t *debug);
+    DWORD flags, const uint64_t *debug, const runtime_cpu_state_t *output);
 ```
 
 ### 函数指针声明（thread.c）
@@ -269,7 +278,7 @@ x86 Set 依照[系统现场合入规则](../context.md#现场导出导入与-hos
 
 原生 x64 后端的 NtCreateThreadEx 直接执行原 Windows 调用；NtGetContextThread、NtSetContextThread 的 handler 使用真实 AMD64 原型。原生 x64 后端的 NtSuspendThread / NtResumeThread 使用实际 AMD64 原型，沿相同的先暂停、保存 HOST 再安装 GUEST，先恢复 HOST 后调用 Resume 的时序执行；原型不改变目标上下文交接职责，也不把调用方的 GUEST 环境恢复等同于目标线程转换。受管 Get/Set 通过当前帧固定布局 CPU/虚拟调试寄存器临时值访问唯一 Uc 状态，不缓存 Get/Set 的临时 CONTEXT；Suspend 保存的 HOST 系统现场归目标 context 唯一槽，按实际目标格式采集和恢复。
 
-原生 64 位调用帧先调用对应原目标，失败原样返回；成功后的自定义转换以[系统现场接口](../context.md#系统布局与复制)建立临时 AMD64 系统布局，共用 runtime 的 CPU 字段映射。Get 从 Uc 导出临时现场，由 RtlCopyContext 按调用方请求复制基础组；AVX 按调用方请求的 XSTATE 特性掩码定位，保留调用方的布局及压缩掩码，按请求处理浮点组。Set 先从 Uc 建立完整临时现场，再由 RtlCopyContext 合入请求组，转换后在本次 handler 返回前写回同一 Uc。
+原生 64 位调用帧先调用对应原目标，失败原样返回。成功后的自定义转换以[系统现场接口](../context.md#系统布局与复制)建立临时 AMD64 系统布局，共用 runtime 的 CPU 字段映射。Get 按[转换入口](#getset-转换的内部声明)分别写出基础组和系统已交付的有效 AVX。Set 先从 Uc 建立完整临时现场，再由 RtlCopyContext 合入请求组，转换后在本次 handler 返回前写回同一 Uc。
 
 ### VEH 链首维护
 

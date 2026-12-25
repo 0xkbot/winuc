@@ -136,12 +136,20 @@ static DWORD ex_size(LOGICAL_PROCESSOR_RELATIONSHIP kind)
 static void ex_record(const topo_record_t *r, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e)
 {
     DWORD size = ex_size(r->kind); memset(e, 0, size); e->Relationship = r->kind; e->Size = size;
+    const WORD group_count = 1;
     if (r->kind == RelationCache) {
         e->Cache.Level = (BYTE)r->cache->level; e->Cache.Associativity = (BYTE)r->cache->ways;
         e->Cache.LineSize = (WORD)g_hardware_profile.cache_line_bytes; e->Cache.CacheSize = r->cache->bytes;
         e->Cache.Type = r->cache->type; e->Cache.GroupMask.Mask = (KAFFINITY)r->mask;
+        /* SDK layouts with GroupCount use the final WORD of the old reserved area. */
+        if (sizeof(e->Cache.Reserved) == 18)
+            memcpy((BYTE *)&e->Cache + offsetof(CACHE_RELATIONSHIP, Reserved) + sizeof(e->Cache.Reserved),
+                &group_count, sizeof(group_count));
     } else if (r->kind == RelationNumaNode) {
         e->NumaNode.NodeNumber = 0; e->NumaNode.GroupMask.Mask = (KAFFINITY)r->mask;
+        if (sizeof(e->NumaNode.Reserved) == 18)
+            memcpy((BYTE *)&e->NumaNode + offsetof(NUMA_NODE_RELATIONSHIP, Reserved) + sizeof(e->NumaNode.Reserved),
+                &group_count, sizeof(group_count));
     } else if (r->kind == RelationGroup) {
         e->Group.MaximumGroupCount = 1; e->Group.ActiveGroupCount = 1;
         e->Group.GroupInfo[0].MaximumProcessorCount = (BYTE)hardware_logical_processors();
@@ -151,7 +159,7 @@ static void ex_record(const topo_record_t *r, SYSTEM_LOGICAL_PROCESSOR_INFORMATI
         e->Processor.Flags = r->flags;
         /* EfficiencyClass follows Flags in the actual Windows output layout. */
         ((BYTE *)&e->Processor)[1] = r->efficiency;
-        e->Processor.GroupCount = 1; e->Processor.GroupMask[0].Mask = (KAFFINITY)r->mask;
+        e->Processor.GroupCount = group_count; e->Processor.GroupMask[0].Mask = (KAFFINITY)r->mask;
     }
 }
 static void legacy_record(const topo_record_t *r, SYSTEM_LOGICAL_PROCESSOR_INFORMATION *e)

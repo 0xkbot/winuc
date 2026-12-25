@@ -9,8 +9,41 @@
 
 NTSYSAPI NTSTATUS NTAPI NtCompareObjects(HANDLE first, HANDLE second);
 
-static api_export_define_t kernel32_exports[15];
-static api_export_define_t kernelbase_exports[25];
+enum {
+    MEMORY_VIRTUAL_ALLOC,
+    MEMORY_VIRTUAL_ALLOC_EX,
+    MEMORY_VIRTUAL_ALLOC_EX_NUMA,
+    MEMORY_VIRTUAL_PROTECT,
+    MEMORY_VIRTUAL_PROTECT_EX,
+    MEMORY_VIRTUAL_FREE,
+    MEMORY_VIRTUAL_FREE_EX,
+    MEMORY_FLUSH_INSTRUCTION_CACHE,
+    MEMORY_VIRTUAL_QUERY,
+    MEMORY_VIRTUAL_QUERY_EX,
+    MEMORY_MAP_VIEW_OF_FILE,
+    MEMORY_MAP_VIEW_OF_FILE_EX,
+    MEMORY_MAP_VIEW_OF_FILE_EX_NUMA,
+    MEMORY_UNMAP_VIEW_OF_FILE,
+    MEMORY_WRITE_PROCESS_MEMORY,
+    MEMORY_SHARED_EXPORTS,
+};
+
+enum {
+    KERNELBASE_VIRTUAL_ALLOC2,
+    KERNELBASE_VIRTUAL_ALLOC_FROM_APP,
+    KERNELBASE_VIRTUAL_ALLOC2_FROM_APP,
+    KERNELBASE_VIRTUAL_PROTECT_FROM_APP,
+    KERNELBASE_MAP_VIEW_OF_FILE3,
+    KERNELBASE_MAP_VIEW_OF_FILE3_FROM_APP,
+    KERNELBASE_MAP_VIEW_OF_FILE_FROM_APP,
+    KERNELBASE_MAP_VIEW_OF_FILE_NUMA2,
+    KERNELBASE_UNMAP_VIEW_OF_FILE2,
+    KERNELBASE_UNMAP_VIEW_OF_FILE_EX,
+    KERNELBASE_MEMORY_FIRST,
+};
+
+static api_export_define_t kernel32_exports[MEMORY_SHARED_EXPORTS];
+static api_export_define_t kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_SHARED_EXPORTS];
 static api_export_define_t ntdll_exports[11];
 
 /* Queries belong to the current native ABI; no region metadata supplies size. */
@@ -117,48 +150,167 @@ static void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buff
     }
 }
 
+typedef __typeof__(&VirtualAlloc) virtual_alloc_t;
+
+static LPVOID memory_virtual_alloc(virtual_alloc_t original,
+    LPVOID address, SIZE_T size, DWORD type, DWORD protect)
+{
+    LPVOID result = original(address, size, type, protect);
+    if (result != 0) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
+    return result;
+}
+
 static LPVOID WINAPI hook_kernel32_virtual_alloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect)
 {
-    LPVOID result = ((__typeof__(&VirtualAlloc))(uintptr_t)kernel32_exports[0].function->target)(address, size, type, protect);
-    if (result != 0) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
+    virtual_alloc_t original = (virtual_alloc_t)(uintptr_t)
+        kernel32_exports[MEMORY_VIRTUAL_ALLOC].function->target;
+    return memory_virtual_alloc(original, address, size, type, protect);
+}
+
+static LPVOID WINAPI hook_kernelbase_virtual_alloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect)
+{
+    virtual_alloc_t original = (virtual_alloc_t)(uintptr_t)
+        kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_VIRTUAL_ALLOC].function->target;
+    return memory_virtual_alloc(original, address, size, type, protect);
+}
+
+typedef __typeof__(&VirtualAllocEx) virtual_alloc_ex_t;
+
+static LPVOID memory_virtual_alloc_ex(virtual_alloc_ex_t original,
+    HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect)
+{
+    LPVOID result = original(process, address, size, type, protect);
+    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
     return result;
 }
 
 static LPVOID WINAPI hook_kernel32_virtual_alloc_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect)
 {
-    LPVOID result = ((__typeof__(&VirtualAllocEx))(uintptr_t)kernel32_exports[1].function->target)(process, address, size, type, protect);
+    virtual_alloc_ex_t original = (virtual_alloc_ex_t)(uintptr_t)
+        kernel32_exports[MEMORY_VIRTUAL_ALLOC_EX].function->target;
+    return memory_virtual_alloc_ex(original, process, address, size, type, protect);
+}
+
+static LPVOID WINAPI hook_kernelbase_virtual_alloc_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect)
+{
+    virtual_alloc_ex_t original = (virtual_alloc_ex_t)(uintptr_t)
+        kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_VIRTUAL_ALLOC_EX].function->target;
+    return memory_virtual_alloc_ex(original, process, address, size, type, protect);
+}
+
+typedef __typeof__(&VirtualAllocExNuma) virtual_alloc_ex_numa_t;
+
+static LPVOID memory_virtual_alloc_ex_numa(virtual_alloc_ex_numa_t original,
+    HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect, DWORD node)
+{
+    LPVOID result = original(process, address, size, type, protect, node);
     if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
     return result;
 }
 
 static LPVOID WINAPI hook_kernel32_virtual_alloc_ex_numa(HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect, DWORD node)
 {
-    LPVOID result = ((__typeof__(&VirtualAllocExNuma))(uintptr_t)kernel32_exports[2].function->target)(process, address, size, type, protect, node);
-    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
+    virtual_alloc_ex_numa_t original = (virtual_alloc_ex_numa_t)(uintptr_t)
+        kernel32_exports[MEMORY_VIRTUAL_ALLOC_EX_NUMA].function->target;
+    return memory_virtual_alloc_ex_numa(original, process, address, size, type, protect, node);
+}
+
+static LPVOID WINAPI hook_kernelbase_virtual_alloc_ex_numa(HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect, DWORD node)
+{
+    virtual_alloc_ex_numa_t original = (virtual_alloc_ex_numa_t)(uintptr_t)
+        kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_VIRTUAL_ALLOC_EX_NUMA].function->target;
+    return memory_virtual_alloc_ex_numa(original, process, address, size, type, protect, node);
+}
+
+typedef __typeof__(&VirtualProtect) virtual_protect_t;
+
+static BOOL memory_virtual_protect(virtual_protect_t original,
+    LPVOID address, SIZE_T size, DWORD protect, PDWORD previous)
+{
+    BOOL result = original(address, size, protect, previous);
+    if (result != 0) win32_protection_commit("VirtualProtect", (uintptr_t)address, size, protect, previous);
     return result;
 }
 
 static BOOL WINAPI hook_kernel32_virtual_protect(LPVOID address, SIZE_T size, DWORD protect, PDWORD previous)
 {
-    BOOL result = ((__typeof__(&VirtualProtect))(uintptr_t)kernel32_exports[3].function->target)(address, size, protect, previous);
-    if (result != 0) win32_protection_commit("VirtualProtect", (uintptr_t)address, size, protect, previous);
-    return result;
+    virtual_protect_t original = (virtual_protect_t)(uintptr_t)
+        kernel32_exports[MEMORY_VIRTUAL_PROTECT].function->target;
+    return memory_virtual_protect(original, address, size, protect, previous);
 }
 
-static BOOL WINAPI hook_kernel32_virtual_protect_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD protect, PDWORD previous)
+static BOOL WINAPI hook_kernelbase_virtual_protect(LPVOID address, SIZE_T size, DWORD protect, PDWORD previous)
 {
-    BOOL result = ((__typeof__(&VirtualProtectEx))(uintptr_t)kernel32_exports[4].function->target)(process, address, size, protect, previous);
+    virtual_protect_t original = (virtual_protect_t)(uintptr_t)
+        kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_VIRTUAL_PROTECT].function->target;
+    return memory_virtual_protect(original, address, size, protect, previous);
+}
+
+typedef __typeof__(&VirtualProtectEx) virtual_protect_ex_t;
+
+static BOOL memory_virtual_protect_ex(virtual_protect_ex_t original,
+    HANDLE process, LPVOID address, SIZE_T size, DWORD protect, PDWORD previous)
+{
+    BOOL result = original(process, address, size, protect, previous);
     if (result != 0 && NtCompareObjects(process, GetCurrentProcess()) == 0)
         win32_protection_commit("VirtualProtectEx", (uintptr_t)address, size, protect, previous);
     return result;
 }
 
-static BOOL WINAPI hook_kernel32_virtual_free(LPVOID address, SIZE_T size, DWORD type)
+static BOOL WINAPI hook_kernel32_virtual_protect_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD protect, PDWORD previous)
+{
+    virtual_protect_ex_t original = (virtual_protect_ex_t)(uintptr_t)
+        kernel32_exports[MEMORY_VIRTUAL_PROTECT_EX].function->target;
+    return memory_virtual_protect_ex(original, process, address, size, protect, previous);
+}
+
+static BOOL WINAPI hook_kernelbase_virtual_protect_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD protect, PDWORD previous)
+{
+    virtual_protect_ex_t original = (virtual_protect_ex_t)(uintptr_t)
+        kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_VIRTUAL_PROTECT_EX].function->target;
+    return memory_virtual_protect_ex(original, process, address, size, protect, previous);
+}
+
+typedef __typeof__(&VirtualFree) virtual_free_t;
+
+static BOOL memory_virtual_free(virtual_free_t original,
+    LPVOID address, SIZE_T size, DWORD type)
 {
     gaddr_t base = 0; uint64_t span = 0;
     if ((type & MEM_RELEASE) && size == 0) allocation_range((uintptr_t)address, &base, &span);
-    BOOL result = ((__typeof__(&VirtualFree))(uintptr_t)kernel32_exports[5].function->target)(address, size, type);
+    BOOL result = original(address, size, type);
     if (result != 0) {
+        if (size) { base = (uintptr_t)address & ~(uint64_t)(g_page_size - 1); span = (((uintptr_t)address + size + g_page_size - 1) & ~(uint64_t)(g_page_size - 1)) - base; }
+        else if (type & MEM_DECOMMIT) allocation_range((uintptr_t)address, &base, &span);
+        if (type & MEM_RELEASE) memory_release(base, span); else runtime_cache_invalidate(base, span);
+    }
+    return result;
+}
+
+static BOOL WINAPI hook_kernel32_virtual_free(LPVOID address, SIZE_T size, DWORD type)
+{
+    virtual_free_t original = (virtual_free_t)(uintptr_t)
+        kernel32_exports[MEMORY_VIRTUAL_FREE].function->target;
+    return memory_virtual_free(original, address, size, type);
+}
+
+static BOOL WINAPI hook_kernelbase_virtual_free(LPVOID address, SIZE_T size, DWORD type)
+{
+    virtual_free_t original = (virtual_free_t)(uintptr_t)
+        kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_VIRTUAL_FREE].function->target;
+    return memory_virtual_free(original, address, size, type);
+}
+
+typedef __typeof__(&VirtualFreeEx) virtual_free_ex_t;
+
+static BOOL memory_virtual_free_ex(virtual_free_ex_t original,
+    HANDLE process, LPVOID address, SIZE_T size, DWORD type)
+{
+    gaddr_t base = 0; uint64_t span = 0;
+    bool self = NtCompareObjects(process, GetCurrentProcess()) == 0;
+    if (self && (type & MEM_RELEASE) && size == 0) allocation_range((uintptr_t)address, &base, &span);
+    BOOL result = original(process, address, size, type);
+    if (result != 0 && self) {
         if (size) { base = (uintptr_t)address & ~(uint64_t)(g_page_size - 1); span = (((uintptr_t)address + size + g_page_size - 1) & ~(uint64_t)(g_page_size - 1)) - base; }
         else if (type & MEM_DECOMMIT) allocation_range((uintptr_t)address, &base, &span);
         if (type & MEM_RELEASE) memory_release(base, span); else runtime_cache_invalidate(base, span);
@@ -168,63 +320,114 @@ static BOOL WINAPI hook_kernel32_virtual_free(LPVOID address, SIZE_T size, DWORD
 
 static BOOL WINAPI hook_kernel32_virtual_free_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD type)
 {
-    gaddr_t base = 0; uint64_t span = 0;
-    bool self = NtCompareObjects(process, GetCurrentProcess()) == 0;
-    if (self && (type & MEM_RELEASE) && size == 0) allocation_range((uintptr_t)address, &base, &span);
-    BOOL result = ((__typeof__(&VirtualFreeEx))(uintptr_t)kernel32_exports[6].function->target)(process, address, size, type);
-    if (result != 0 && self) {
-        if (size) { base = (uintptr_t)address & ~(uint64_t)(g_page_size - 1); span = (((uintptr_t)address + size + g_page_size - 1) & ~(uint64_t)(g_page_size - 1)) - base; }
-        else if (type & MEM_DECOMMIT) allocation_range((uintptr_t)address, &base, &span);
-        if (type & MEM_RELEASE) memory_release(base, span); else runtime_cache_invalidate(base, span);
-    }
+    virtual_free_ex_t original = (virtual_free_ex_t)(uintptr_t)
+        kernel32_exports[MEMORY_VIRTUAL_FREE_EX].function->target;
+    return memory_virtual_free_ex(original, process, address, size, type);
+}
+
+static BOOL WINAPI hook_kernelbase_virtual_free_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD type)
+{
+    virtual_free_ex_t original = (virtual_free_ex_t)(uintptr_t)
+        kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_VIRTUAL_FREE_EX].function->target;
+    return memory_virtual_free_ex(original, process, address, size, type);
+}
+
+typedef __typeof__(&FlushInstructionCache) flush_instruction_cache_t;
+
+static BOOL memory_flush_instruction_cache(flush_instruction_cache_t original,
+    HANDLE process, LPCVOID address, SIZE_T size)
+{
+    BOOL result = original(process, address, size);
+    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) cache_flush_request(address, size);
     return result;
 }
 
 static BOOL WINAPI hook_kernel32_flush_instruction_cache(HANDLE process, LPCVOID address, SIZE_T size)
 {
-    BOOL result = ((__typeof__(&FlushInstructionCache))(uintptr_t)kernel32_exports[7].function->target)(process, address, size);
-    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) cache_flush_request(address, size);
+    flush_instruction_cache_t original = (flush_instruction_cache_t)(uintptr_t)
+        kernel32_exports[MEMORY_FLUSH_INSTRUCTION_CACHE].function->target;
+    return memory_flush_instruction_cache(original, process, address, size);
+}
+
+static BOOL WINAPI hook_kernelbase_flush_instruction_cache(HANDLE process, LPCVOID address, SIZE_T size)
+{
+    flush_instruction_cache_t original = (flush_instruction_cache_t)(uintptr_t)
+        kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_FLUSH_INSTRUCTION_CACHE].function->target;
+    return memory_flush_instruction_cache(original, process, address, size);
+}
+
+typedef __typeof__(&VirtualQuery) virtual_query_t;
+
+static SIZE_T memory_virtual_query(virtual_query_t original,
+    LPCVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T length)
+{
+    SIZE_T result = original(address, info, length);
+    if (result != 0) memory_query_view(info);
     return result;
 }
 
 static SIZE_T WINAPI hook_kernel32_virtual_query(LPCVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T length)
 {
-    SIZE_T result = ((__typeof__(&VirtualQuery))(uintptr_t)kernel32_exports[8].function->target)(address, info, length);
-    if (result != 0) memory_query_view(info);
+    virtual_query_t original = (virtual_query_t)(uintptr_t)
+        kernel32_exports[MEMORY_VIRTUAL_QUERY].function->target;
+    return memory_virtual_query(original, address, info, length);
+}
+
+static SIZE_T WINAPI hook_kernelbase_virtual_query(LPCVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T length)
+{
+    virtual_query_t original = (virtual_query_t)(uintptr_t)
+        kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_VIRTUAL_QUERY].function->target;
+    return memory_virtual_query(original, address, info, length);
+}
+
+typedef __typeof__(&VirtualQueryEx) virtual_query_ex_t;
+
+static SIZE_T memory_virtual_query_ex(virtual_query_ex_t original,
+    HANDLE process, LPCVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T length)
+{
+    SIZE_T result = original(process, address, info, length);
+    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) memory_query_view(info);
     return result;
 }
 
 static SIZE_T WINAPI hook_kernel32_virtual_query_ex(HANDLE process, LPCVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T length)
 {
-    SIZE_T result = ((__typeof__(&VirtualQueryEx))(uintptr_t)kernel32_exports[9].function->target)(process, address, info, length);
-    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) memory_query_view(info);
-    return result;
+    virtual_query_ex_t original = (virtual_query_ex_t)(uintptr_t)
+        kernel32_exports[MEMORY_VIRTUAL_QUERY_EX].function->target;
+    return memory_virtual_query_ex(original, process, address, info, length);
+}
+
+static SIZE_T WINAPI hook_kernelbase_virtual_query_ex(HANDLE process, LPCVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T length)
+{
+    virtual_query_ex_t original = (virtual_query_ex_t)(uintptr_t)
+        kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_VIRTUAL_QUERY_EX].function->target;
+    return memory_virtual_query_ex(original, process, address, info, length);
 }
 
 static PVOID WINAPI hook_kernelbase_virtual_alloc2(HANDLE process, PVOID address, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count)
 {
-    PVOID result = ((__typeof__(&VirtualAlloc2))(uintptr_t)kernelbase_exports[0].function->target)(process, address, size, type, protect, parameters, count);
+    PVOID result = ((__typeof__(&VirtualAlloc2))(uintptr_t)kernelbase_exports[KERNELBASE_VIRTUAL_ALLOC2].function->target)(process, address, size, type, protect, parameters, count);
     if (result != 0 && (process == NULL || NtCompareObjects(process, GetCurrentProcess()) == 0)) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
     return result;
 }
 
 static PVOID WINAPI hook_kernelbase_virtual_alloc_from_app(PVOID address, SIZE_T size, ULONG type, ULONG protect)
 {
-    PVOID result = ((__typeof__(&VirtualAllocFromApp))(uintptr_t)kernelbase_exports[1].function->target)(address, size, type, protect);
+    PVOID result = ((__typeof__(&VirtualAllocFromApp))(uintptr_t)kernelbase_exports[KERNELBASE_VIRTUAL_ALLOC_FROM_APP].function->target)(address, size, type, protect);
     if (result != 0) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
     return result;
 }
 
 static PVOID WINAPI hook_kernelbase_virtual_alloc2_from_app(HANDLE process, PVOID address, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count)
 {
-    PVOID result = ((__typeof__(&VirtualAlloc2FromApp))(uintptr_t)kernelbase_exports[2].function->target)(process, address, size, type, protect, parameters, count);
+    PVOID result = ((__typeof__(&VirtualAlloc2FromApp))(uintptr_t)kernelbase_exports[KERNELBASE_VIRTUAL_ALLOC2_FROM_APP].function->target)(process, address, size, type, protect, parameters, count);
     if (result != 0 && (process == NULL || NtCompareObjects(process, GetCurrentProcess()) == 0)) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
     return result;
 }
 
 static BOOL WINAPI hook_kernelbase_virtual_protect_from_app(PVOID address, SIZE_T size, ULONG protect, PULONG previous)
 {
-    BOOL result = ((__typeof__(&VirtualProtectFromApp))(uintptr_t)kernelbase_exports[3].function->target)(address, size, protect, previous);
+    BOOL result = ((__typeof__(&VirtualProtectFromApp))(uintptr_t)kernelbase_exports[KERNELBASE_VIRTUAL_PROTECT_FROM_APP].function->target)(address, size, protect, previous);
     if (result != 0) win32_protection_commit("VirtualProtectFromApp", (uintptr_t)address, size, protect, previous);
     return result;
 }
@@ -278,9 +481,38 @@ static NTSTATUS NTAPI hook_ntdll_nt_query_virtual_memory(HANDLE process, PVOID a
     return result;
 }
 
+typedef __typeof__(&MapViewOfFile) map_view_of_file_t;
+
+static LPVOID memory_map_view_of_file(map_view_of_file_t original,
+    HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size)
+{
+    LPVOID result = original(mapping, access, offset_high, offset_low, size);
+    if (result != 0) {
+        mapping_commit_address((uintptr_t)result);
+    }
+    return result;
+}
+
 static LPVOID WINAPI hook_kernel32_map_view_of_file(HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size)
 {
-    LPVOID result = ((__typeof__(&MapViewOfFile))(uintptr_t)kernel32_exports[10].function->target)(mapping, access, offset_high, offset_low, size);
+    map_view_of_file_t original = (map_view_of_file_t)(uintptr_t)
+        kernel32_exports[MEMORY_MAP_VIEW_OF_FILE].function->target;
+    return memory_map_view_of_file(original, mapping, access, offset_high, offset_low, size);
+}
+
+static LPVOID WINAPI hook_kernelbase_map_view_of_file(HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size)
+{
+    map_view_of_file_t original = (map_view_of_file_t)(uintptr_t)
+        kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_MAP_VIEW_OF_FILE].function->target;
+    return memory_map_view_of_file(original, mapping, access, offset_high, offset_low, size);
+}
+
+typedef __typeof__(&MapViewOfFileEx) map_view_of_file_ex_t;
+
+static LPVOID memory_map_view_of_file_ex(map_view_of_file_ex_t original,
+    HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size, LPVOID address)
+{
+    LPVOID result = original(mapping, access, offset_high, offset_low, size, address);
     if (result != 0) {
         mapping_commit_address((uintptr_t)result);
     }
@@ -289,7 +521,24 @@ static LPVOID WINAPI hook_kernel32_map_view_of_file(HANDLE mapping, DWORD access
 
 static LPVOID WINAPI hook_kernel32_map_view_of_file_ex(HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size, LPVOID address)
 {
-    LPVOID result = ((__typeof__(&MapViewOfFileEx))(uintptr_t)kernel32_exports[11].function->target)(mapping, access, offset_high, offset_low, size, address);
+    map_view_of_file_ex_t original = (map_view_of_file_ex_t)(uintptr_t)
+        kernel32_exports[MEMORY_MAP_VIEW_OF_FILE_EX].function->target;
+    return memory_map_view_of_file_ex(original, mapping, access, offset_high, offset_low, size, address);
+}
+
+static LPVOID WINAPI hook_kernelbase_map_view_of_file_ex(HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size, LPVOID address)
+{
+    map_view_of_file_ex_t original = (map_view_of_file_ex_t)(uintptr_t)
+        kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_MAP_VIEW_OF_FILE_EX].function->target;
+    return memory_map_view_of_file_ex(original, mapping, access, offset_high, offset_low, size, address);
+}
+
+typedef __typeof__(&MapViewOfFileExNuma) map_view_of_file_ex_numa_t;
+
+static LPVOID memory_map_view_of_file_ex_numa(map_view_of_file_ex_numa_t original,
+    HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size, LPVOID address, DWORD node)
+{
+    LPVOID result = original(mapping, access, offset_high, offset_low, size, address, node);
     if (result != 0) {
         mapping_commit_address((uintptr_t)result);
     }
@@ -298,27 +547,49 @@ static LPVOID WINAPI hook_kernel32_map_view_of_file_ex(HANDLE mapping, DWORD acc
 
 static LPVOID WINAPI hook_kernel32_map_view_of_file_ex_numa(HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size, LPVOID address, DWORD node)
 {
-    LPVOID result = ((__typeof__(&MapViewOfFileExNuma))(uintptr_t)kernel32_exports[12].function->target)(mapping, access, offset_high, offset_low, size, address, node);
-    if (result != 0) {
-        mapping_commit_address((uintptr_t)result);
-    }
-    return result;
+    map_view_of_file_ex_numa_t original = (map_view_of_file_ex_numa_t)(uintptr_t)
+        kernel32_exports[MEMORY_MAP_VIEW_OF_FILE_EX_NUMA].function->target;
+    return memory_map_view_of_file_ex_numa(original, mapping, access, offset_high, offset_low, size, address, node);
 }
 
-static BOOL WINAPI hook_kernel32_unmap_view_of_file(LPCVOID address)
+static LPVOID WINAPI hook_kernelbase_map_view_of_file_ex_numa(HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size, LPVOID address, DWORD node)
+{
+    map_view_of_file_ex_numa_t original = (map_view_of_file_ex_numa_t)(uintptr_t)
+        kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_MAP_VIEW_OF_FILE_EX_NUMA].function->target;
+    return memory_map_view_of_file_ex_numa(original, mapping, access, offset_high, offset_low, size, address, node);
+}
+
+typedef __typeof__(&UnmapViewOfFile) unmap_view_of_file_t;
+
+static BOOL memory_unmap_view_of_file(unmap_view_of_file_t original,
+    LPCVOID address)
 {
     gaddr_t base = 0; uint64_t span = 0;
     allocation_range((uintptr_t)address, &base, &span);
-    BOOL result = ((__typeof__(&UnmapViewOfFile))(uintptr_t)kernel32_exports[13].function->target)(address);
+    BOOL result = original(address);
     if (result != 0) {
         region_remove(base, span); runtime_cache_invalidate(base, span);
     }
     return result;
 }
 
+static BOOL WINAPI hook_kernel32_unmap_view_of_file(LPCVOID address)
+{
+    unmap_view_of_file_t original = (unmap_view_of_file_t)(uintptr_t)
+        kernel32_exports[MEMORY_UNMAP_VIEW_OF_FILE].function->target;
+    return memory_unmap_view_of_file(original, address);
+}
+
+static BOOL WINAPI hook_kernelbase_unmap_view_of_file(LPCVOID address)
+{
+    unmap_view_of_file_t original = (unmap_view_of_file_t)(uintptr_t)
+        kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_UNMAP_VIEW_OF_FILE].function->target;
+    return memory_unmap_view_of_file(original, address);
+}
+
 static PVOID WINAPI hook_kernelbase_map_view_of_file3(HANDLE mapping, HANDLE process, PVOID address, ULONG64 offset, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count)
 {
-    PVOID result = ((__typeof__(&MapViewOfFile3))(uintptr_t)kernelbase_exports[4].function->target)(mapping, process, address, offset, size, type, protect, parameters, count);
+    PVOID result = ((__typeof__(&MapViewOfFile3))(uintptr_t)kernelbase_exports[KERNELBASE_MAP_VIEW_OF_FILE3].function->target)(mapping, process, address, offset, size, type, protect, parameters, count);
     if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) {
         mapping_commit_address((uintptr_t)result);
     }
@@ -327,7 +598,7 @@ static PVOID WINAPI hook_kernelbase_map_view_of_file3(HANDLE mapping, HANDLE pro
 
 static PVOID WINAPI hook_kernelbase_map_view_of_file3_from_app(HANDLE mapping, HANDLE process, PVOID address, ULONG64 offset, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count)
 {
-    PVOID result = ((__typeof__(&MapViewOfFile3FromApp))(uintptr_t)kernelbase_exports[5].function->target)(mapping, process, address, offset, size, type, protect, parameters, count);
+    PVOID result = ((__typeof__(&MapViewOfFile3FromApp))(uintptr_t)kernelbase_exports[KERNELBASE_MAP_VIEW_OF_FILE3_FROM_APP].function->target)(mapping, process, address, offset, size, type, protect, parameters, count);
     if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) {
         mapping_commit_address((uintptr_t)result);
     }
@@ -336,7 +607,7 @@ static PVOID WINAPI hook_kernelbase_map_view_of_file3_from_app(HANDLE mapping, H
 
 static PVOID WINAPI hook_kernelbase_map_view_of_file_from_app(HANDLE mapping, ULONG access, ULONG64 offset, SIZE_T size)
 {
-    PVOID result = ((__typeof__(&MapViewOfFileFromApp))(uintptr_t)kernelbase_exports[6].function->target)(mapping, access, offset, size);
+    PVOID result = ((__typeof__(&MapViewOfFileFromApp))(uintptr_t)kernelbase_exports[KERNELBASE_MAP_VIEW_OF_FILE_FROM_APP].function->target)(mapping, access, offset, size);
     if (result != 0) {
         mapping_commit_address((uintptr_t)result);
     }
@@ -345,7 +616,7 @@ static PVOID WINAPI hook_kernelbase_map_view_of_file_from_app(HANDLE mapping, UL
 
 static PVOID WINAPI hook_kernelbase_map_view_of_file_numa2(HANDLE mapping, HANDLE process, ULONG64 offset, PVOID address, SIZE_T size, ULONG type, ULONG protect, ULONG node)
 {
-    PVOID result = ((__typeof__(&MapViewOfFileNuma2))(uintptr_t)kernelbase_exports[7].function->target)(mapping, process, offset, address, size, type, protect, node);
+    PVOID result = ((__typeof__(&MapViewOfFileNuma2))(uintptr_t)kernelbase_exports[KERNELBASE_MAP_VIEW_OF_FILE_NUMA2].function->target)(mapping, process, offset, address, size, type, protect, node);
     if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) {
         mapping_commit_address((uintptr_t)result);
     }
@@ -357,7 +628,7 @@ static BOOL WINAPI hook_kernelbase_unmap_view_of_file2(HANDLE process, PVOID add
     gaddr_t base = 0; uint64_t span = 0;
     bool self = NtCompareObjects(process, GetCurrentProcess()) == 0;
     if (self) allocation_range((uintptr_t)address, &base, &span);
-    BOOL result = ((__typeof__(&UnmapViewOfFile2))(uintptr_t)kernelbase_exports[8].function->target)(process, address, flags);
+    BOOL result = ((__typeof__(&UnmapViewOfFile2))(uintptr_t)kernelbase_exports[KERNELBASE_UNMAP_VIEW_OF_FILE2].function->target)(process, address, flags);
     if (result != 0 && self) {
         region_remove(base, span); runtime_cache_invalidate(base, span);
     }
@@ -368,7 +639,7 @@ static BOOL WINAPI hook_kernelbase_unmap_view_of_file_ex(PVOID address, ULONG fl
 {
     gaddr_t base = 0; uint64_t span = 0;
     allocation_range((uintptr_t)address, &base, &span);
-    BOOL result = ((__typeof__(&UnmapViewOfFileEx))(uintptr_t)kernelbase_exports[9].function->target)(address, flags);
+    BOOL result = ((__typeof__(&UnmapViewOfFileEx))(uintptr_t)kernelbase_exports[KERNELBASE_UNMAP_VIEW_OF_FILE_EX].function->target)(address, flags);
     if (result != 0) {
         region_remove(base, span); runtime_cache_invalidate(base, span);
     }
@@ -419,12 +690,29 @@ static NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section_ex(HANDLE process, PVO
     return result;
 }
 
-static BOOL WINAPI hook_kernel32_write_process_memory(HANDLE process, LPVOID address, LPCVOID buffer, SIZE_T size, SIZE_T *written)
+typedef __typeof__(&WriteProcessMemory) write_process_memory_t;
+
+static BOOL memory_write_process_memory(write_process_memory_t original,
+    HANDLE process, LPVOID address, LPCVOID buffer, SIZE_T size, SIZE_T *written)
 {
-    BOOL result = ((__typeof__(&WriteProcessMemory))(uintptr_t)kernel32_exports[14].function->target)(process, address, buffer, size, written);
+    BOOL result = original(process, address, buffer, size, written);
     if (NtCompareObjects(process, GetCurrentProcess()) == 0) runtime_cache_invalidate((uintptr_t)address, size);
     else if (size > 0x100) memory_archive_write((uintptr_t)process, (uintptr_t)address, (uintptr_t)buffer, size, result != 0);
     return result;
+}
+
+static BOOL WINAPI hook_kernel32_write_process_memory(HANDLE process, LPVOID address, LPCVOID buffer, SIZE_T size, SIZE_T *written)
+{
+    write_process_memory_t original = (write_process_memory_t)(uintptr_t)
+        kernel32_exports[MEMORY_WRITE_PROCESS_MEMORY].function->target;
+    return memory_write_process_memory(original, process, address, buffer, size, written);
+}
+
+static BOOL WINAPI hook_kernelbase_write_process_memory(HANDLE process, LPVOID address, LPCVOID buffer, SIZE_T size, SIZE_T *written)
+{
+    write_process_memory_t original = (write_process_memory_t)(uintptr_t)
+        kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_WRITE_PROCESS_MEMORY].function->target;
+    return memory_write_process_memory(original, process, address, buffer, size, written);
 }
 
 static NTSTATUS NTAPI hook_ntdll_nt_write_virtual_memory(HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written)
@@ -435,51 +723,66 @@ static NTSTATUS NTAPI hook_ntdll_nt_write_virtual_memory(HANDLE process, PVOID a
     return result;
 }
 
-static api_export_define_t kernel32_exports[15] = {
-    API_EXPORT(VirtualAlloc, hook_kernel32_virtual_alloc),
-    API_EXPORT(VirtualAllocEx, hook_kernel32_virtual_alloc_ex),
-    API_EXPORT(VirtualAllocExNuma, hook_kernel32_virtual_alloc_ex_numa),
-    API_EXPORT(VirtualProtect, hook_kernel32_virtual_protect),
-    API_EXPORT(VirtualProtectEx, hook_kernel32_virtual_protect_ex),
-    API_EXPORT(VirtualFree, hook_kernel32_virtual_free),
-    API_EXPORT(VirtualFreeEx, hook_kernel32_virtual_free_ex),
-    API_EXPORT(FlushInstructionCache, hook_kernel32_flush_instruction_cache),
-    API_EXPORT(VirtualQuery, hook_kernel32_virtual_query),
-    API_EXPORT(VirtualQueryEx, hook_kernel32_virtual_query_ex),
-    API_EXPORT(MapViewOfFile, hook_kernel32_map_view_of_file),
-    API_EXPORT(MapViewOfFileEx, hook_kernel32_map_view_of_file_ex),
-    API_EXPORT(MapViewOfFileExNuma, hook_kernel32_map_view_of_file_ex_numa),
-    API_EXPORT(UnmapViewOfFile, hook_kernel32_unmap_view_of_file),
-    API_EXPORT(WriteProcessMemory, hook_kernel32_write_process_memory),
+static api_export_define_t kernel32_exports[MEMORY_SHARED_EXPORTS] = {
+    [MEMORY_VIRTUAL_ALLOC] = API_EXPORT(VirtualAlloc, hook_kernel32_virtual_alloc),
+    [MEMORY_VIRTUAL_ALLOC_EX] = API_EXPORT(VirtualAllocEx, hook_kernel32_virtual_alloc_ex),
+    [MEMORY_VIRTUAL_ALLOC_EX_NUMA] = API_EXPORT(VirtualAllocExNuma, hook_kernel32_virtual_alloc_ex_numa),
+    [MEMORY_VIRTUAL_PROTECT] = API_EXPORT(VirtualProtect, hook_kernel32_virtual_protect),
+    [MEMORY_VIRTUAL_PROTECT_EX] = API_EXPORT(VirtualProtectEx, hook_kernel32_virtual_protect_ex),
+    [MEMORY_VIRTUAL_FREE] = API_EXPORT(VirtualFree, hook_kernel32_virtual_free),
+    [MEMORY_VIRTUAL_FREE_EX] = API_EXPORT(VirtualFreeEx, hook_kernel32_virtual_free_ex),
+    [MEMORY_FLUSH_INSTRUCTION_CACHE] = API_EXPORT(FlushInstructionCache, hook_kernel32_flush_instruction_cache),
+    [MEMORY_VIRTUAL_QUERY] = API_EXPORT(VirtualQuery, hook_kernel32_virtual_query),
+    [MEMORY_VIRTUAL_QUERY_EX] = API_EXPORT(VirtualQueryEx, hook_kernel32_virtual_query_ex),
+    [MEMORY_MAP_VIEW_OF_FILE] = API_EXPORT(MapViewOfFile, hook_kernel32_map_view_of_file),
+    [MEMORY_MAP_VIEW_OF_FILE_EX] = API_EXPORT(MapViewOfFileEx, hook_kernel32_map_view_of_file_ex),
+    [MEMORY_MAP_VIEW_OF_FILE_EX_NUMA] = API_EXPORT(MapViewOfFileExNuma, hook_kernel32_map_view_of_file_ex_numa),
+    [MEMORY_UNMAP_VIEW_OF_FILE] = API_EXPORT(UnmapViewOfFile, hook_kernel32_unmap_view_of_file),
+    [MEMORY_WRITE_PROCESS_MEMORY] = API_EXPORT(WriteProcessMemory, hook_kernel32_write_process_memory),
 };
 API_EXPORT_MODULE(L"kernel32.dll", kernel32_exports);
 
-static api_export_define_t kernelbase_exports[25] = {
-    API_EXPORT(VirtualAlloc2, hook_kernelbase_virtual_alloc2),
-    API_EXPORT(VirtualAllocFromApp, hook_kernelbase_virtual_alloc_from_app),
-    API_EXPORT(VirtualAlloc2FromApp, hook_kernelbase_virtual_alloc2_from_app),
-    API_EXPORT(VirtualProtectFromApp, hook_kernelbase_virtual_protect_from_app),
-    API_EXPORT(MapViewOfFile3, hook_kernelbase_map_view_of_file3),
-    API_EXPORT(MapViewOfFile3FromApp, hook_kernelbase_map_view_of_file3_from_app),
-    API_EXPORT(MapViewOfFileFromApp, hook_kernelbase_map_view_of_file_from_app),
-    API_EXPORT(MapViewOfFileNuma2, hook_kernelbase_map_view_of_file_numa2),
-    API_EXPORT(UnmapViewOfFile2, hook_kernelbase_unmap_view_of_file2),
-    API_EXPORT(UnmapViewOfFileEx, hook_kernelbase_unmap_view_of_file_ex),
-    API_EXPORT(VirtualAlloc, hook_kernel32_virtual_alloc),
-    API_EXPORT(VirtualAllocEx, hook_kernel32_virtual_alloc_ex),
-    API_EXPORT(VirtualAllocExNuma, hook_kernel32_virtual_alloc_ex_numa),
-    API_EXPORT(VirtualProtect, hook_kernel32_virtual_protect),
-    API_EXPORT(VirtualProtectEx, hook_kernel32_virtual_protect_ex),
-    API_EXPORT(VirtualFree, hook_kernel32_virtual_free),
-    API_EXPORT(VirtualFreeEx, hook_kernel32_virtual_free_ex),
-    API_EXPORT(FlushInstructionCache, hook_kernel32_flush_instruction_cache),
-    API_EXPORT(VirtualQuery, hook_kernel32_virtual_query),
-    API_EXPORT(VirtualQueryEx, hook_kernel32_virtual_query_ex),
-    API_EXPORT(MapViewOfFile, hook_kernel32_map_view_of_file),
-    API_EXPORT(MapViewOfFileEx, hook_kernel32_map_view_of_file_ex),
-    API_EXPORT(MapViewOfFileExNuma, hook_kernel32_map_view_of_file_ex_numa),
-    API_EXPORT(UnmapViewOfFile, hook_kernel32_unmap_view_of_file),
-    API_EXPORT(WriteProcessMemory, hook_kernel32_write_process_memory),
+static api_export_define_t kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_SHARED_EXPORTS] = {
+    [KERNELBASE_VIRTUAL_ALLOC2] = API_EXPORT(VirtualAlloc2, hook_kernelbase_virtual_alloc2),
+    [KERNELBASE_VIRTUAL_ALLOC_FROM_APP] = API_EXPORT(VirtualAllocFromApp, hook_kernelbase_virtual_alloc_from_app),
+    [KERNELBASE_VIRTUAL_ALLOC2_FROM_APP] = API_EXPORT(VirtualAlloc2FromApp, hook_kernelbase_virtual_alloc2_from_app),
+    [KERNELBASE_VIRTUAL_PROTECT_FROM_APP] = API_EXPORT(VirtualProtectFromApp, hook_kernelbase_virtual_protect_from_app),
+    [KERNELBASE_MAP_VIEW_OF_FILE3] = API_EXPORT(MapViewOfFile3, hook_kernelbase_map_view_of_file3),
+    [KERNELBASE_MAP_VIEW_OF_FILE3_FROM_APP] = API_EXPORT(MapViewOfFile3FromApp, hook_kernelbase_map_view_of_file3_from_app),
+    [KERNELBASE_MAP_VIEW_OF_FILE_FROM_APP] = API_EXPORT(MapViewOfFileFromApp, hook_kernelbase_map_view_of_file_from_app),
+    [KERNELBASE_MAP_VIEW_OF_FILE_NUMA2] = API_EXPORT(MapViewOfFileNuma2, hook_kernelbase_map_view_of_file_numa2),
+    [KERNELBASE_UNMAP_VIEW_OF_FILE2] = API_EXPORT(UnmapViewOfFile2, hook_kernelbase_unmap_view_of_file2),
+    [KERNELBASE_UNMAP_VIEW_OF_FILE_EX] = API_EXPORT(UnmapViewOfFileEx, hook_kernelbase_unmap_view_of_file_ex),
+    [KERNELBASE_MEMORY_FIRST + MEMORY_VIRTUAL_ALLOC] =
+        API_EXPORT(VirtualAlloc, hook_kernelbase_virtual_alloc),
+    [KERNELBASE_MEMORY_FIRST + MEMORY_VIRTUAL_ALLOC_EX] =
+        API_EXPORT(VirtualAllocEx, hook_kernelbase_virtual_alloc_ex),
+    [KERNELBASE_MEMORY_FIRST + MEMORY_VIRTUAL_ALLOC_EX_NUMA] =
+        API_EXPORT(VirtualAllocExNuma, hook_kernelbase_virtual_alloc_ex_numa),
+    [KERNELBASE_MEMORY_FIRST + MEMORY_VIRTUAL_PROTECT] =
+        API_EXPORT(VirtualProtect, hook_kernelbase_virtual_protect),
+    [KERNELBASE_MEMORY_FIRST + MEMORY_VIRTUAL_PROTECT_EX] =
+        API_EXPORT(VirtualProtectEx, hook_kernelbase_virtual_protect_ex),
+    [KERNELBASE_MEMORY_FIRST + MEMORY_VIRTUAL_FREE] =
+        API_EXPORT(VirtualFree, hook_kernelbase_virtual_free),
+    [KERNELBASE_MEMORY_FIRST + MEMORY_VIRTUAL_FREE_EX] =
+        API_EXPORT(VirtualFreeEx, hook_kernelbase_virtual_free_ex),
+    [KERNELBASE_MEMORY_FIRST + MEMORY_FLUSH_INSTRUCTION_CACHE] =
+        API_EXPORT(FlushInstructionCache, hook_kernelbase_flush_instruction_cache),
+    [KERNELBASE_MEMORY_FIRST + MEMORY_VIRTUAL_QUERY] =
+        API_EXPORT(VirtualQuery, hook_kernelbase_virtual_query),
+    [KERNELBASE_MEMORY_FIRST + MEMORY_VIRTUAL_QUERY_EX] =
+        API_EXPORT(VirtualQueryEx, hook_kernelbase_virtual_query_ex),
+    [KERNELBASE_MEMORY_FIRST + MEMORY_MAP_VIEW_OF_FILE] =
+        API_EXPORT(MapViewOfFile, hook_kernelbase_map_view_of_file),
+    [KERNELBASE_MEMORY_FIRST + MEMORY_MAP_VIEW_OF_FILE_EX] =
+        API_EXPORT(MapViewOfFileEx, hook_kernelbase_map_view_of_file_ex),
+    [KERNELBASE_MEMORY_FIRST + MEMORY_MAP_VIEW_OF_FILE_EX_NUMA] =
+        API_EXPORT(MapViewOfFileExNuma, hook_kernelbase_map_view_of_file_ex_numa),
+    [KERNELBASE_MEMORY_FIRST + MEMORY_UNMAP_VIEW_OF_FILE] =
+        API_EXPORT(UnmapViewOfFile, hook_kernelbase_unmap_view_of_file),
+    [KERNELBASE_MEMORY_FIRST + MEMORY_WRITE_PROCESS_MEMORY] =
+        API_EXPORT(WriteProcessMemory, hook_kernelbase_write_process_memory),
 };
 API_EXPORT_MODULE(L"kernelbase.dll", kernelbase_exports);
 

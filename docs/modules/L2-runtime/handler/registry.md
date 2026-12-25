@@ -111,11 +111,11 @@ flowchart TD
 
 ### 输出与编码
 
-固定值路径中的 RegGetValueA/W 沿 [RegGetValueW](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-reggetvaluew) 的类型限制、失败清零和子键视图语义交付画像。指定视图时，路径身份取 Windows 在该视图实际打开的键；辅助打开或路径定位未取得画像目录时，以原参数调用原 RegGetValue，由 Windows 完成实际错误与 `RRF_ZEROONFAILURE` 输出清零。表外查询同样交原 API。
+固定值路径中的 RegGetValueA/W 沿 [RegGetValueW](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-reggetvaluew) 的类型限制、失败清零和子键视图语义交付画像。类型限制包含 `RRF_RT_REG_EXPAND_SZ`，且既未允许全部类型也未指定 `RRF_NOEXPAND` 时，以原参数调用原 RegGetValue。指定视图时，路径身份取 Windows 在该视图实际打开的键；辅助打开或路径定位未取得画像目录时，以原参数调用原 RegGetValue，由 Windows 完成实际错误与 `RRF_ZEROONFAILURE` 输出清零。表外查询同样交原 API。
 
 子键打开失败时按本次输入容量清零失败输出，保留原错误及未取得的类型、长度输出；成功查询与类型限制沿系统原实现执行。Wine 平台依据见 [Windows 参考](../../../windows.md)。
 
-`RegEnumValueA/W` 命中目录内的值时，按各自容量交付名称和数据。名称或请求的数据缓冲区不足时返回 `ERROR_MORE_DATA`，两者均满足时返回 `ERROR_SUCCESS`。完成输出后只记录一次最终返回码及数据长度。
+`RegEnumValueA/W` 命中目录内的值时，按各自容量交付名称和数据。名称或请求的数据缓冲区不足时返回 `ERROR_MORE_DATA`，两者均满足时返回 `ERROR_SUCCESS`。数据输出路径完成时，画像干预行记录类型及数据长度。最终返回码由[统一 API 日志](../api.md#返回时统一打印)记录。
 
 ### 注册表的原生 x64 后端入口
 
@@ -158,4 +158,4 @@ flowchart LR
 
 目录未命中、表外查询由原 Reg / Nt API 消费原参数并返回真实结果；辅助 NtQueryKey 无法取得路径时，handler 释放本次临时存储，再由原 API 消费原参数，处理普通句柄、权限和参数错误。辅助路径查询失败调用原 NtQueryValueKey；内部自有资源失败沿 common 失败边界处理，普通参数不增加预检。
 
-请求命中画像目录后，缺失字段、枚举终点、请求类型及缓冲不足按具体接口交付：未知值返回不存在，枚举到目录末尾返回结束；`RegEnumValueA/W` 名称或数据缓冲区不足返回 `ERROR_MORE_DATA`，两者均满足返回 `ERROR_SUCCESS`，完成输出后只记录一次最终返回码及数据长度。指定视图时辅助打开或路径定位未取得画像目录时交原 RegGetValue，由 Windows 完成 `RRF_ZEROONFAILURE` 输出清零与实际错误。
+请求命中画像目录后，未知值返回不存在，枚举到目录末尾返回结束。请求类型、缓冲不足和原调用的交付边界见[输出与编码](#输出与编码)。

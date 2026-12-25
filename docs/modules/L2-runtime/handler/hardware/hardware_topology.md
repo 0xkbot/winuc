@@ -58,10 +58,13 @@ static DWORD ex_size(LOGICAL_PROCESSOR_RELATIONSHIP kind);
  * Cache：Level/Associativity/LineSize/Size/Type取cache规格，掩码覆盖共享线程。
  * NumaNode：NodeNumber=0、mask=0xFFFFFF。
  * Group：MaximumGroupCount=ActiveGroupCount=1；GroupInfo[0]的最大/活动处理器数均24、mask=0xFFFFFF。
- * Ex的GroupCount=1，GroupMask.Group=0，保留字节为0。 */
+ * Ex 处理器、Cache 和 NUMA 记录各交付一个 GroupMask，Group=0。
+ * SDK 将该位置声明为 GroupCount 时填 1，其余保留字节为 0。 */
 static void ex_record(const topo_record_t * r, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX * e);
 static void legacy_record(const topo_record_t * r, SYSTEM_LOGICAL_PROCESSOR_INFORMATION * e);
 ```
+
+Cache 和 NUMA 的当前 SDK 结构在 18 字节保留区后放置 `WORD GroupCount`。旧 SDK 的 20 字节保留区继续保持为零，组掩码按本 ABI 的 SDK 布局输出。 [Cache 布局](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-cache_relationship) · [NUMA 布局](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-numa_node_relationship)
 
 ## 拓扑记录
 

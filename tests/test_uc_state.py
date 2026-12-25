@@ -11,7 +11,7 @@ from contextlib import closing
 from ctypes import wintypes
 from pathlib import Path
 
-from unicorn import (Uc, UcError, UC_ARCH_X86, UC_HOOK_CODE, UC_HOOK_INSN_INVALID,
+from unicorn import (Uc, UcError, UC_ARCH_X86, UC_ERR_EXCEPTION, UC_HOOK_CODE, UC_HOOK_INSN_INVALID,
                      UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MODE_32, UC_MODE_64,
                      UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE, UC_QUERY_MODE)
 from unicorn import x86_const as x86
@@ -104,6 +104,37 @@ class TestUcState(unittest.TestCase):
             self.assertEqual(invalid, [base])
             self.assertEqual(lengths, [3])
 
+    def test_invalid_instruction_stop_does_not_deliver_fault_on_next_native_call(self):
+        base = 0x25000000
+        resume = base + 0x10
+        get_pid = ctypes.windll.kernel32.GetCurrentProcessId
+        target = ctypes.cast(get_pid, ctypes.c_void_p).value
+        if MODE == UC_MODE_64:
+            # Reserve shadow space, call the native function, and restore RSP.
+            code = b"\x48\x83\xec\x20\x48\xb8" + struct.pack("<Q", target) + b"\xff\xd0\x48\x83\xc4\x20"
+        else:
+            code = b"\xb8" + struct.pack("<I", target) + b"\xff\xd0"
+        stopped = []
+
+        def stop_at_invalid(uc, data):
+            stopped.append(uc.reg_read(PC))
+            uc.emu_stop()
+            return False
+
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.mem_map(base, PAGE)
+            # The unsupported VEX instruction exits the inner execution loop.
+            uc.mem_write(base, bytes.fromhex("c5 f8 58 c1"))
+            uc.mem_write(resume, code)
+            uc.hook_add(UC_HOOK_INSN_INVALID, stop_at_invalid)
+            uc.emu_start(base, base + 4)
+            self.assertEqual(stopped, [base])
+            uc.reg_write(PC, resume)
+            uc.emu_start(uc.reg_read(PC), resume + len(code))
+            self.assertEqual(uc.reg_read_batch((PC, x86.UC_X86_REG_EAX)),
+                             (resume + len(code), get_pid()))
+            self.assertEqual(stopped, [base])
+
     @unittest.skipUnless(MODE == UC_MODE_64, "requires the native AMD64 backend")
     def test_first_native_nx_preserves_amd64_entry_arguments(self):
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -176,6 +207,19 @@ class TestUcState(unittest.TestCase):
                 uc.reg_write(x86.UC_X86_REG_CS, amd64_cs)
                 self.assertTrue(uc.run(args=(7, 11)))
                 self.assertEqual(uc.reg_read(x86.UC_X86_REG_EAX), 18)
+
+    def test_fixed_map_rejects_null_address(self):
+        from unicorn import UC_ERR_MAP
+
+        writable = UC_PROT_READ | UC_PROT_WRITE
+        base = 0x30000000
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            with self.assertRaises(UcError) as failure:
+                uc.mem_map(0, PAGE, writable)
+            self.assertEqual(failure.exception.errno, UC_ERR_MAP)
+
+            uc.mem_map(base, PAGE, writable)
+            self.assertIn((base, base + PAGE - 1, writable), list(uc.mem_regions()))
 
     def test_pointer_and_mmio_methods_allocate_real_memory(self):
         def reject_callback(*args):
@@ -368,6 +412,41 @@ class TestUcState(unittest.TestCase):
             uc.context_restore(saved)
             uc.emu_start(uc.reg_read(x86.UC_X86_REG_RIP), last + 1)
             self.assertEqual(uc.reg_read_batch(regs), (compat, last + 1, start + 10, 14))
+
+    @unittest.skipUnless(MODE == UC_MODE_32, "PE32 在高地址外部 GDT 中加载段描述符")
+    def test_high_external_gdt_round_trip(self):
+        base, table = 0x30000000, 0x241000000
+        target = base + 0x40
+        cs, gdtr = x86.UC_X86_REG_CS, x86.UC_X86_REG_GDTR
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.mem_map(base, PAGE)
+            uc.mem_map(table, PAGE, UC_PROT_READ | UC_PROT_WRITE)
+            _, long_code = install_code_segments(uc, base + 0x100)
+            low_gdtr = uc.reg_read(gdtr)
+            uc.reg_write(cs, long_code)
+            compat, _ = install_code_segments(uc, table)
+            self.assertEqual(uc.reg_read(gdtr)[1:3], (table, 23))
+
+            saved = pickle.loads(pickle.dumps(uc.context_save()))
+            self.assertEqual(saved.reg_read(gdtr)[1:3], (table, 23))
+            saved.reg_write(cs, compat)
+            uc.reg_write(gdtr, low_gdtr)
+            uc.context_restore(saved)
+            self.assertEqual(uc.reg_read(gdtr)[1:3], (table, 23))
+            self.assertEqual(uc.reg_read(cs), compat)
+            uc.reg_write(cs, long_code)
+
+            uc.mem_write(base, b"\x48\xff\x2d\x00\x00\x00\x00" + struct.pack("<QH", target, compat))
+            uc.mem_write(target, b"\x40")
+            uc.reg_write(x86.UC_X86_REG_EAX, 7)
+            uc.emu_start(base, target + 1)
+            self.assertEqual(uc.reg_read_batch((cs, x86.UC_X86_REG_EAX)), (compat, 8))
+
+            uc.mem_write(table + (long_code & ~7), bytes(8))
+            with self.assertRaises(UcError) as error:
+                uc.reg_write(cs, long_code)
+            self.assertEqual(error.exception.errno, UC_ERR_EXCEPTION)
+            self.assertEqual(uc.reg_read(cs), compat)
 
     def test_region_snapshot(self):
         with closing(Uc(UC_ARCH_X86, MODE, cpu=x86.UC_CPU_X86_WESTMERE)) as uc:

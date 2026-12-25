@@ -184,7 +184,7 @@ uc.emu_start(uc.reg_read(UC_X86_REG_RIP), until_va)
 
 ## 运行日志
 
-首次初始化时，后端在进程工作目录下建立 `trace`，每线程写入 `<pid>-<tid>.log`，后端自身失败写入 `runtime-fault.log`。承载 ABI 的 API 调用名称、参数、结果和干预行为日志始终开启。PE32 可在同一 Uc 中[纯仿真两种位数的指令](docs/modules/L2-runtime/execute.md#同一-uc-的逻辑执行模式)。原生执行和监控仍限本构建位数。
+首次初始化时，后端在进程工作目录下建立 `trace`，每线程写入 `<pid>-<tid>.log`，后端自身失败追加到 `runtime-fault.log`。承载 ABI 的 API 调用名称、参数、结果和干预行为日志始终开启。PE32 在同一 Uc 中[仿真 x86 和 AMD64 指令](docs/modules/L2-runtime/execute.md#同一-uc-的逻辑执行模式)，可沿 AMD64 原生路径往返并监控本进程 x64 ntdll 的受监控 NT 调用。
 
 日志格式、保存方式和跨进程写入归档见 [阅读日志](docs/guide.md#日志与跨进程写入归档)。
 

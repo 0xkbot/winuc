@@ -161,6 +161,13 @@ void wow64_context_guest_export(const runtime_cpu_state_t *cpu, CONTEXT *target)
     }
 }
 
+void *wow64_context_active_avx(CONTEXT *context)
+{
+    wow64_context_ex_t *extended = (void *)(context + 1);
+    if (!(get_extended_mask(extended) & XSTATE_MASK_AVX)) return NULL;
+    return locate_extended(extended, XSTATE_AVX, NULL);
+}
+
 void wow64_context_capture_nx(CONTEXT *source, const BYTE *block)
 {
     wow64_thread_context_t *env = (void *)*context_location(block);
@@ -321,9 +328,7 @@ static void wow64_context_switch(wow64_thread_context_t *env, HANDLE suspended_t
     NTSTATUS status = continue_thread(next, FALSE);
     transfer_teb32(env, !to_guest, teb32);
     transfer_teb64(env, !to_guest, teb64, true, true);
-    if (to_guest) wow64_native_failure_status("NtContinue(AMD64 GUEST)", status);
-    wow64_rtl_raise_status(status);
-    __builtin_unreachable();
+    wow64_native_failure_status(to_guest ? "NtContinue(AMD64 GUEST)" : "NtContinue(AMD64 HOST)", status);
 }
 
 __declspec(noreturn) void wow64_context_return_host(void)

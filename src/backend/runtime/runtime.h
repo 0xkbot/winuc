@@ -156,10 +156,10 @@ void runtime_exception_log_unhandled(const EXCEPTION_RECORD64 * record);
 bool uc_win_guest_is_amd64(uc_engine * uc);
 void uc_win_cpuid(uc_engine * uc, unsigned leaf, unsigned sub, unsigned * regs);
 
-/* 内层退出和系统未处理回调在对应的 HOST 续行消费本次事件，随后把 kind 置 NONE。
+/* vm_start 返回时取走本轮 kind 并置 NONE。系统未处理通知在交回 HOST 后消费并清除。
  * NONE 表示无退出输入：原 UC 的停止、完成及重入原因由原 UC 返回码表达，不在此结构。
  * SYSCALL 交付指令种类和原指令续行，SP 取自 Uc CPU。
- * 非受管取指不写 win_exit，原生续行目标端按 SP 所属栈决定。 */
+ * 非受管取指不写 win_exit。context 按交付的 GUEST CPU 现场选择方向，SP 随目标现场安装。 */
 typedef enum runtime_exit_kind {
     RUNTIME_EXIT_NONE,
     RUNTIME_EXIT_SYSCALL,

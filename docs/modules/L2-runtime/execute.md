@@ -113,7 +113,7 @@ PE32 接管实例以 `UC_MODE_32` 创建，虚拟 CPU 在长模式的 x86 兼容
 
 远跳重新装载 CS 和 PC 时沿用同一组通用寄存器。进入 AMD64 后，指令可以访问完整操作数和 R8–R15 等扩展寄存器。新建 Uc 时通用寄存器存储初始化为零，后续指令、寄存器写入和导入现场各按自身语义更新现值。AMD64 远跳入口直接消费这些现值。
 
-PE32 默认 GDT 包含当前线程的实际用户段和 AMD64 HOST 代码段。新 Uc 可通过默认表在 x86 与 AMD64 间仿真远转移，包括首次经 x86 或 AMD64 NX 接入的 Windows 线程。调用方显式写入 GDTR 后，虚拟 CPU 使用该外部表，恢复快照后仍由调用方维持其存储。AMD64 模式的受管指令和数据可使用 [HOST 高地址内存路径](memory/uc_memory.md#amd64-host-地址访问)。已配对线程的普通 AMD64 GUEST 调用与受管 NX 交回沿 [AMD64 原生往返](context.md#已配对线程的-amd64-原生往返)。
+PE32 默认 GDT 包含当前线程的实际用户段和 AMD64 HOST 代码段。新 Uc 可通过默认表在 x86 与 AMD64 间仿真远转移，包括首次经 x86 或 AMD64 NX 接入的 Windows 线程。调用方通过公开接口写入 GDTR 后，虚拟 CPU 使用该外部表，包括 4 GiB 以上的表。表地址在寄存器读写和纯 CPU 快照中保持完整宽度，调用方负责表在使用期间的存储。AMD64 模式的受管指令和数据可使用 [HOST 高地址内存路径](memory/uc_memory.md#amd64-host-地址访问)。已配对线程的普通 AMD64 GUEST 调用与受管 NX 交回沿 [AMD64 原生往返](context.md#已配对线程的-amd64-原生往返)。
 
 ```mermaid
 flowchart TD
@@ -134,7 +134,7 @@ CPU 传输类型 `runtime_cpu_segment_t`、`runtime_cpu_state_t` 归 `context.h`
 
 `runtime_platform_t` 定义在 `src/backend/runtime/context/context.h`，完整类型与初态采集接口见 [CPU 与平台声明](context.md#cpu-与平台声明)。
 
-完整平台初态及其段描述符用于后端平台初始化和 CPU attach。PE32 进程初始化的 AMD64 阶段取得实际 CS 选择子、属性和界限，随后由每个 Uc 的 CPU attach 将其登记在本实例自有 GDT。六个活动段缓存来自本线程实际初态，附加的 AMD64 描述符供后续装载 CS 使用。后续现场捕获按本次 Windows CONTEXT 的有效组读取选择子和描述符。Unicorn 持有本实例段表至 CPU 释放，真实 Windows GDT 与 TEB 由系统持有。公开段寄存器写入按当前 GDTR/LDT 的实际描述符更新段缓存，失效的描述符、权限或实际读取失败沿 UC 寄存器接口返回。
+完整平台初态及其段描述符用于后端平台初始化和 CPU attach。PE32 进程初始化的 AMD64 阶段取得实际 CS 选择子、属性和界限，随后由每个 Uc 的 CPU attach 将其登记在本实例自有 GDT。六个活动段缓存来自本线程实际初态，附加的 AMD64 描述符供后续装载 CS 使用。后续现场捕获按本次 Windows CONTEXT 的有效组读取选择子和描述符。Unicorn 持有本实例段表至 CPU 释放，真实 Windows GDT 与 TEB 由系统持有。公开段寄存器写入按当前 GDTR/LDT 的实际描述符更新段缓存。PE32 的公开寄存器和离线快照在读取超出 x86 HOST 寻址范围的描述符时，使用既有 [AMD64 HOST 复制入口](memory/uc_memory.md#amd64-host-地址访问)。无效描述符、段权限错误及局部处理器捕获的读取异常沿 UC 寄存器接口返回 `UC_ERR_EXCEPTION`。实际复制异常的系统分派遵循该复制入口的边界。仿真指令仍通过原 guest 访存语义加载描述符。
 
 Windows/Wine 接管实例在 CPU attach 时一次性设置浮点初态。x87 的 `FCW` 为 `0x027f`，`FSW` 和 `TOP` 为零，八个栈槽都为空。SSE 的 `MXCSR` 为 `0x1f80`。两者屏蔽浮点异常并舍入到最近，x87 使用双精度。公开寄存器写入、快照恢复和后续原生交接沿用该 Uc 的实际浮点状态。Windows 线程首次从受管 NX 接入时，系统交付的有效现场组覆盖对应初值。控制位的系统依据见 [Windows x64 ABI](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention#fpcsr)。
 
@@ -162,6 +162,7 @@ Windows/Wine 接管的 `UC_ARCH_X86` 实例可通过 `uc_reg_*` 读写同一 GUE
 | XMM0–15、YMM0–15 | 分别为 16、32 字节，XMM 对应同号 YMM 低 128 位 |
 | FP0–7、ST0–7 | 各 10 字节，FP 按 x87 物理槽编号，ST 按栈顶 TOP 的相对位置编号 |
 | 段选择子 | 2 字节。选择子写入沿用上文的描述符与段缓存规则 |
+| GDTR | `uc_x86_mmr`，两种创建模式均按完整 64 位基址和 16 位实际界限访问 |
 | CR、DR、FS_BASE | 原有寄存器按创建模式取宽度，`UC_MODE_32` 为 4 字节，`UC_MODE_64` 为 8 字节 |
 | GS_BASE | 8 字节，含 `UC_MODE_32` 接管实例 |
 
@@ -261,7 +262,7 @@ flowchart TD
 
 ### 事件处理
 
-`vm_start` 返回后，先处理原 UC 的停止请求和错误，再按 `win_exit.kind` 准备本次交接。`NONE` 用当前 PC 查找 region，命中即继续仿真，其余按普通原生目标准备。syscall 从本次事件取得指令和续行信息。CPU 故障先由[异常转换](exception.md#异常转换与初始化接口)更新同一 Uc 的提交 PC，内存故障使用已形成的系统记录。需要切出 HOST 的分支各导出一次 CPU，交接前清除已消费的 `kind`。
+`vm_start` 返回时，HOST 取走本轮 `win_exit.kind` 并将其置为 `NONE`。原 UC 已请求停止或返回错误时，本轮事件在此结束。继续执行时按取走的事件类型准备交接。`NONE` 用当前 PC 查找 region，命中即继续仿真，其余按普通原生目标准备。syscall 从本次事件取得指令和续行信息。CPU 故障先由[异常转换](exception.md#异常转换与初始化接口)更新同一 Uc 的提交 PC，内存故障使用已形成的系统记录。需要切出 HOST 的分支各导出一次 CPU。
 
 `context_switch` 交回 HOST 后先消费 loader 的 `emulation_done`，其余路径先把交回现场导入同一 Uc。若有系统未处理通知，交异常模块输出本线程日志，清除事件并通过 UC 错误通道返回。普通交回在导入现场后由 `call_return` 观察本次 PC，再继续仿真。
 
@@ -319,12 +320,13 @@ loader 启动帧正常完成时设置原 UC 的 `emulation_done` 并恢复当前
 以下成员直接加入既有 Unicorn `uc_struct`；它们是后端所需的实例成员，不定义另一份实例或执行对象。CPU 当前 SP 与即时环境栈边界继续由原 CPU 和线程环境持有，不以资源释放字段代替这些值。`uc_struct` 的后端成员在本节与 loader 的[装载与启动字段归属](../L3-loader/init.md#装载与启动字段归属)中完整定义；后端线程元数据的完整定义见 [thread 的后端线程 TLS 统一布局](thread.md#后端线程-tls-统一布局)。
 
 ```c
-/* runtime.h 定义执行交接的事件输入；内层退出和系统未处理回调分别在对应的 HOST 续行消费，随后把 kind 置 NONE。
+/* runtime.h 定义执行交接的事件输入；vm_start 返回时取走本轮 kind 并置 NONE。
+ * 系统未处理回调的事件在 GUEST 交回 HOST 后消费，随后把 kind 置 NONE。
  * NONE 表示无退出输入：原 UC 的停止、完成及重入原因由原 UC 返回码表达，不在此结构。
  * SYSCALL 交付指令种类及原指令续行；Uc CPU 的 PC 保留在尚未原生执行的原指令，SP 仍取自 CPU。
  * next_pc 是原指令真实续行：统一调用日志用于观察，已绑定 handler 在自身实际 ABI 帧中消费。
  * 它不驱动原指令执行，不另建公共返回匹配队列；清 kind 不清该次联合体，handler 首次消费后保存在自身帧。
- * 非受管取指不写 win_exit，原生续行目标端按 SP 所属栈决定（见 [context](../L2-runtime/context.md#切换完成边界)）。 */
+ * 非受管取指不写 win_exit。context 依据是否收到 GUEST CPU 现场确定方向，SP 随目标现场安装。 */
 typedef enum runtime_exit_kind {
     RUNTIME_EXIT_NONE,
     RUNTIME_EXIT_SYSCALL,

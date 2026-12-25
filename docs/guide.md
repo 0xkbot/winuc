@@ -123,7 +123,7 @@ unicorn-2.1.4+winuc.2-py3-none-win32.whl
 
 分发名和导入包名均保留 `unicorn`。`2.1.4+winuc.2` 是本项目分发版本，底层 Unicorn API 版本仍为 2.1.4。wheel 包含完整 Python 绑定、对应位数的 `unicorn/lib/unicorn.dll` 以及上游许可文件；通过绑定现有的包内查找路径加载 DLL。标签采用 [wheel 平台标签](https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/)，分发版本采用[本地版本标识](https://packaging.python.org/en/latest/specifications/version-specifiers/#local-version-identifiers)，供离线安装或内部包源使用。
 
-安装 wheel 不需要 MSVC、LLVM 或源代码，也不需要设置 `PYTHONPATH`、`LIBUNICORN_PATH`。Python 接口和执行控制方式不随安装形式变化。
+安装 wheel 使用对应位数的 Windows Python。Python 3.7 或 3.8 离线安装时，包源还须提供 `importlib_resources` 及其安装依赖。Python 接口和执行控制方式不随安装形式变化。
 
 ### 工具路径与脚本编码
 
@@ -135,7 +135,7 @@ PowerShell 脚本保存为带 BOM 的 UTF-8，使 Windows PowerShell 5.1 按 UTF
 
 仅构建 L1 common 时，在同一 clang-cl / MSVC 环境中使用 `cmake -S . -B build/common-x64 -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=RelWithDebInfo -DUC_WIN_COMMON_ONLY=ON`，然后执行 `cmake --build build/common-x64`。x86 使用对应 MSVC 环境并追加 `-DCMAKE_C_FLAGS=-m32`。此入口生成 `ucwin_backend` 的 core 和 trace 对象，core 直接编入共用的 PE 导出读取。完整后端使用常规构建入口。
 
-独立构建 runtime 对象时，可在相同工具链配置中设置 `-DUC_WIN_RUNTIME_ONLY=ON`；该入口编译 common、api/context 及 execute、thread、exception、time、memory，产物为对象文件。完整 DLL 由 `scripts/build.ps1` 构建，并链接线程身份比较所需的 `kernelbase`（[CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles)）。
+`-DUC_WIN_API_CONTEXT_ONLY=ON` 编译 common、API、context 和本位数汇编对象。`-DUC_WIN_RUNTIME_ONLY=ON` 还编译 execute、thread、exception、time 和 memory。两个入口都使用 Unicorn 源码内的 QEMU 头文件及 MSVC 配置头。完整 DLL 由 `scripts/build.ps1` 构建。构建机在 Windows 上使用 `OneCore` 链接 `CompareObjectHandles`，其余构建环境使用 `kernelbase`。[CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles)
 
 `scripts/build.ps1` 使用 Ninja 单配置生成器，固定设置 `CMAKE_BUILD_TYPE=RelWithDebInfo`，生成带调试信息的优化构建。构建和 wheel 打包共用此配置；脚本没有单独选择 Debug / Release 的参数。配置含义见 [CMake 构建类型](https://cmake.org/cmake/help/latest/variable/CMAKE_BUILD_TYPE.html)。
 
@@ -244,7 +244,7 @@ Lib\site-packages
 
 ### 构建隔离 Wine
 
-当前源码固定为 Wine 上游 master 提交 `ebef8a7e271b403529f7f757c1e3e9e699165ff9`，版本标识为 12.0-rc2。Linux 构建机需要 C/C++、x86/x64 PE 交叉编译器、aria2 以及 Wine 的完整构建依赖。
+当前源码固定为 Wine 上游 master 提交 `ebef8a7e271b403529f7f757c1e3e9e699165ff9`，版本标识为 12.0-rc2。Linux 构建机需要 C/C++、x86/x64 PE 交叉编译器、aria2、curl、patch、Python 3 和 Wine 的完整构建依赖。
 
 从仓库根目录执行：
 
@@ -310,7 +310,7 @@ cd "$runtime_root"
 
 ## Windows 与 Wine 功能回归
 
-[tests/test_uc_state.py](../tests/test_uc_state.py) 使用 Python 标准库 `unittest`，只执行受管指令，不随 wheel 发布。两种构建分别运行，观察以下行为。
+[tests/test_uc_state.py](../tests/test_uc_state.py) 使用 Python 标准库 `unittest`。两种构建分别运行，覆盖受管执行、Windows 线程首次 NX 接入和下列状态操作。PE32 还覆盖 AMD64 原生往返。
 
 - 首次内存枚举、迭代期间的范围可见性，以及缓存块内变更 `until` 和多个出口。
 - 虚拟寄存器与离线快照、自有 GDTR 的重定位、外部表地址的保留，以及 x87 栈顶 TOP 改变后 ST 与 FP 的对应关系。
@@ -342,11 +342,11 @@ Windows WoW64 与固定 Wine 分别运行以下 PE32 场景，预期结果沿用
 
 | 场景 | 预期外部结果 |
 |---|---|
-| x86 HOST 从同一 Uc 调用 AMD64 算术例程 | 真实返回帧在受管页触发 NX，往返均经 AMD64 HOST 落点，沿原 x86 HOST 帧继续。同一 Uc 获得交回的 AMD64 寄存器及栈位置。 [跨模式用例](../tests/test_wow64_cross_mode.py) |
+| x86 HOST 从同一 Uc 调用 AMD64 算术例程 | 真实返回帧在受管页触发 NX，往返均经 AMD64 HOST 落点，沿原 x86 HOST 帧继续。同一 Uc 获得交回的 AMD64 寄存器及栈位置。 [CPU 状态用例](../tests/test_uc_state.py) |
 | GUEST 在原生执行中切换 x86/AMD64 后触发 NX | 交回进入与 NX 来源同位数的 HOST 落点，沿原 HOST 帧继续，同一 Uc 合入来源有效组。 [跨模式用例](../tests/test_wow64_cross_mode.py) |
 | 首次 AMD64 受管 NX | PE32 模块 TLS 已发布的线程从原 RIP 开始仿真。Uc 已关闭时复用线程配对，系统交付的有效 AVX 高半部可随 Uc 再次切出。 [线程接入用例](../tests/test_wow64_thread_start.py) |
 | TEB 字段保存与安装 | AMD64 GUEST 读写自身栈边界和错误值，交回后 HOST 恢复自己的栈边界和错误值。 [TEB 环境用例](../tests/test_wow64_teb_state.py) |
-| Suspend/Resume 暂停实际处于 AMD64 HOST 的目标 | Suspend 成功后系统保持挂起，目标使用已安装的 GUEST 现场。Resume 恢复被暂停的 HOST 指令及调试组，期间成功提交的 SetContext 修改仍由原 Uc 消费。 [线程控制用例](../tests/test_wow64_thread_control.py) |
+| AMD64 NT 入口控制正在仿真 AMD64 GUEST 的 PE32 线程 | Suspend 后用 GetContext 读取 Uc 的 GUEST 现场，通过 SetContext 修改后 Resume，观察同一 Uc 消费修改。 [线程控制用例](../tests/test_wow64_thread_control.py) |
 | AMD64 仿真故障和系统回调 | 系统沿真实异常及回调链执行，受管入口交回同一 Uc。 [原生故障用例](../tests/test_wow64_native_fault.py) |
 | PE32 x86 可警报等待收到 x86 APC | 系统沿原 x86 分派帧执行受管回调，由同一 Uc 仿真，等待结果由实际平台交付。 [APC 用例](../tests/test_wow64_apc.py) · [Windows 与固定 Wine 的 APC 恢复路径](windows/wow64.md#apc系统回调与嵌套执行) |
 | x64 ntdll 普通调用和直接 syscall | 各入口按自身 ABI 消费参数，未纳入监控的有效服务继续执行，数值相同的服务号按来源 ABI 解释。 [NT 调用用例](../tests/test_wow64_nt_observation.py) |

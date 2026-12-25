@@ -72,6 +72,14 @@ endif()
 if(CMAKE_ASM_MASM_COMPILER MATCHES "llvm-ml")
   set_source_files_properties(${UC_WIN_CONTEXT_ASM} PROPERTIES COMPILE_DEFINITIONS "WINUC_LLVM_ML=1")
 endif()
+if(UC_WIN_API_CONTEXT_ONLY OR UC_WIN_RUNTIME_ONLY)
+  target_include_directories(ucwin_backend SYSTEM PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/msvc
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/glib_compat
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu/tcg)
+endif()
 if(UC_WIN_API_CONTEXT_ONLY)
   target_sources(ucwin_backend PRIVATE ${UC_WIN_API_CONTEXT_SOURCES} ${UC_WIN_CONTEXT_ASM})
   return()
@@ -89,12 +97,6 @@ set(UC_WIN_EXECUTION_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/memory/cache.c)
 if(UC_WIN_RUNTIME_ONLY)
   target_sources(ucwin_backend PRIVATE ${UC_WIN_API_CONTEXT_SOURCES} ${UC_WIN_CONTEXT_ASM} ${UC_WIN_EXECUTION_SOURCES})
-  target_include_directories(ucwin_backend SYSTEM PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/msvc
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/glib_compat
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu/tcg)
   return()
 endif()
 

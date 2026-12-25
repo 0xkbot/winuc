@@ -24,17 +24,20 @@ enum { TIME_DELAY_MS = 50, TIME_DELAY_100NS = TIME_DELAY_MS * TIME_UNITS_PER_MS 
 static NTSTATUS time_nt_delay(__typeof__(&NtDelayExecution) original, BOOLEAN alertable,
     PLARGE_INTEGER interval)
 {
+    if (alertable || !interval)
+        return original(alertable, interval);
+
     LONGLONG requested = 0;
     memcpy(&requested, interval, sizeof(requested));
-    bool shortened = !alertable && requested < -TIME_DELAY_100NS && requested != INT64_MIN;
-    uint64_t target = shortened ? time_elapsed() + (uint64_t)-requested : 0;
+    if (requested >= -TIME_DELAY_100NS || requested == INT64_MIN)
+        return original(alertable, interval);
+
+    uint64_t target = time_elapsed() + (uint64_t)-requested;
     LARGE_INTEGER replacement = {.QuadPart = -TIME_DELAY_100NS};
-    NTSTATUS result = original(alertable, shortened ? &replacement : interval);
-    if (shortened) {
-        if (result == 0)
-            time_advance(target);
-        time_trace("NtDelayExecution 延时改写：%lld 改为 %ld", requested, -(long)TIME_DELAY_100NS);
-    }
+    NTSTATUS result = original(alertable, &replacement);
+    if (result == 0)
+        time_advance(target);
+    time_trace("NtDelayExecution 延时改写：%lld 改为 %ld", requested, -(long)TIME_DELAY_100NS);
     return result;
 }
 

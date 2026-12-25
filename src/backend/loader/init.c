@@ -41,6 +41,38 @@ uc_err loader_init(uc_engine * uc, const wchar_t * path, uint64_t base, uc_win_i
     return UC_ERR_OK;
 }
 
+static uintptr_t loader_call(uc_engine *uc, uintptr_t target,
+    const uintptr_t *arguments, size_t count)
+{
+    CONTEXT capture = {0};
+    struct {
+        XSAVE_AREA state;
+        BYTE ymm_high[256];
+    } __attribute__((aligned(64))) floating = {0};
+    uint32_t avx = (uint32_t)(g_context_xstate & XSTATE_MASK_AVX);
+    uintptr_t result = loader_invoke(target, arguments, count, &capture, &floating, avx);
+
+    runtime_cpu_state_t cpu = {0};
+    uc_win_cpu_state_get(uc, &cpu);
+#if defined(_WIN64)
+    memcpy(&capture.FltSave, &floating.state.LegacyState, sizeof(capture.FltSave));
+    capture.MxCsr = capture.FltSave.MxCsr;
+    const size_t avx_bytes = sizeof(cpu.ymmh);
+#else
+    memcpy(capture.ExtendedRegisters, &floating.state.LegacyState, sizeof(capture.ExtendedRegisters));
+    const size_t avx_bytes = 8 * 16;
+#endif
+    context_cpu_read(&cpu, &capture, capture.ContextFlags, 0);
+    if (avx) {
+        if (floating.state.Header.Mask & XSTATE_MASK_AVX)
+            memcpy(cpu.ymmh, floating.ymm_high, avx_bytes);
+        else
+            memset(cpu.ymmh, 0, avx_bytes);
+    }
+    uc_win_cpu_state_set(uc, &cpu);
+    return result;
+}
+
 static bool loader_dll_start(uc_engine * uc, uintptr_t entry, bool requested)
 {
     DWORD length = (DWORD)g_context_size;
@@ -61,7 +93,8 @@ static bool loader_dll_start(uc_engine * uc, uintptr_t entry, bool requested)
     startup->Ebx = (DWORD)(uintptr_t)NtCurrentTeb()->ProcessEnvironmentBlock;
 #endif
     uintptr_t arguments[] = {(uintptr_t)uc->win_image_base, DLL_PROCESS_ATTACH, (uintptr_t)startup};
-    uintptr_t result = loader_invoke(entry, arguments, 3);
+    uintptr_t result = requested ? loader_call(uc, entry, arguments, 3)
+        : loader_invoke(entry, arguments, 3, NULL, NULL, 0);
 dll_returned:
     if (requested) uc_win_run_target(uc, 0, 0);
     if (!(BOOL)result) return false;
@@ -76,7 +109,8 @@ dll_returned:
         trace_log("异常事件：DllMain 改写启动入口，模块=0x%llx，字段=%s，原入口=0x%llx，新入口=0x%llx",
             (unsigned long long)uc->win_image_base, field,
             (unsigned long long)continuation, (unsigned long long)target);
-        loader_invoke(target, &parameter, 1);
+        if (requested) loader_call(uc, target, &parameter, 1);
+        else loader_invoke(target, &parameter, 1, NULL, NULL, 0);
     }
     return true;
 }
@@ -104,15 +138,14 @@ static void loader_guest_start(uc_engine * uc, uintptr_t target,
         } else {
             if (!copied && uc->win_image_kind == UC_WIN_IMAGE_PE_EXE && target == uc->win_entry) {
                 uintptr_t peb = (uintptr_t)NtCurrentTeb()->ProcessEnvironmentBlock;
-                loader_invoke(target, &peb, 1);
+                loader_call(uc, target, &peb, 1);
             } else {
-                loader_invoke(target, copied, copied ? count : 0);
+                loader_call(uc, target, copied, copied ? count : 0);
             }
             uc_win_run_target(uc, 0, 0);
         }
     }
-    /* The target's return CPU was imported before its native caller resumed.
-     * Completion consumes that result; it is not another NX input. */
+    /* loader_call has already imported the actual ABI return state into Uc. */
     uc->invalid_error = error;
     uc->emulation_done = true;
     runtime_host_tls_t *tls = common_thread_tls();

@@ -249,7 +249,7 @@ EXCEPTION_RECORD64 record = {
 
 ### CPU 故障事实与记录转换
 
-本节使用 Unicorn 在真实故障生产处记录的必要原因，不原生重放普通样本指令；系统调用按[实际指令与 ABI](api.md#指令种类与原参数位置)进入共同 call 路径。hook 未消费时，将同一份事实交给 runtime，完全退出内层后转换并投递。事实只在该实例本次异常退出期间有效，由下一次异常覆盖，不建立线程期 CONTEXT 镜像或临时可执行槽。
+本节使用 Unicorn 在真实故障生产处记录的必要原因，不原生重放普通样本指令；系统调用按[实际指令与 ABI](api.md#指令种类与原参数位置)进入共同 call 路径。hook 未消费时，将同一份事实交给 runtime，完全退出内层后按[事件处理](execute.md#事件处理)转换并投递。本轮停止或出错时，内层退出事实随本次返回结束使用。继续执行从当前 Uc 现场开始。
 
 **类型定义位置：** `src/backend/runtime/runtime.h`（`enum runtime_exception_cause`、`struct runtime_exception_facts`）。
 
@@ -347,7 +347,7 @@ x64 使用本架构的现场。WoW64 x86 的接管在执行 guest 前启用 DEP�
 
 x86 宿主使用 `/NXCOMPAT:NO`，且不带 DEP creation policy 启动。SafeSEH 与异常链的有效性仍由系统处理；后端不能假定被系统拒绝的处理器还会产生可接管的 NX。系统搜索边界见 [x86 异常注册链](../../windows/exception.md#x86teb32-的异常注册链)。
 
-后端初始化时调用一次 `SetProcessDEPPolicy(PROCESS_DEP_ENABLE | PROCESS_DEP_DISABLE_ATL_THUNK_EMULATION)`，不预查执行标志，也不修改系统分派器。
+PE32 后端初始化时调用一次 `SetProcessDEPPolicy(PROCESS_DEP_ENABLE | PROCESS_DEP_DISABLE_ATL_THUNK_EMULATION)`。执行策略及异常分派由系统维护。
 
 两种位数都要求承载进程未启用 CET 用户态影子栈。HOOK 由仿真调用进入、由真实 `ret` 返回，没有配对的硬件 call；通过系统 CONTEXT 安装 guest 续行时，也不会建立这类配对。
 

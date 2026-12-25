@@ -29,7 +29,7 @@ void wow64_native_trace(const char * format, ...);
 /* 初始化 cwd 下 trace 目录的绝对路径；guest 改变 cwd 不改变输出位置。 */
 extern const wchar_t * g_trace_dir;
 /* guest 前初始化线程在 HOST 调用一次，无项目锁、非 VEH；目录和文件 IO 可阻塞。
- * 诊断文件打开后从私有堆保存持久目录。 */
+ * 按追加语义打开诊断文件后，从私有堆保存持久目录。 */
 void trace_init(void);
 ```
 
@@ -63,7 +63,7 @@ static void trace_write_line(HANDLE file, bool with_prefix, uint32_t tid, uint64
 ```mermaid
 flowchart TD
     COMMON[common_init 完成] --> INIT[trace_init：取得 cwd、建立 trace 目录]
-    INIT --> OPEN[预开 runtime-fault.log，再保存长期目录]
+    INIT --> OPEN[以追加方式打开 runtime-fault.log，再保存长期目录]
     OPEN --> THREAD[runtime_thread_open：建立线程日志]
     OPEN --> DIAG[诊断通道可用：含线程日志建立前及 VEH]
     THREAD --> LOG[trace_log / trace_vlog]
@@ -96,7 +96,11 @@ API 的[调用结果行](../L2-runtime/api.md#调用结果记录)由 runtime 在
 
 ## 状态、所有权与期限
 
-### 线程日志句柄声明
+### 文件句柄
+
+诊断文件 `runtime-fault.log` 以 `FILE_APPEND_DATA / FILE_SHARE_READ / OPEN_ALWAYS / FILE_ATTRIBUTE_NORMAL` 打开。系统在文件末尾写入诊断，同一工作目录的后续进程继续使用此前内容。承载 ABI 和 PE32 的 AMD64 诊断借用同一句柄。
+
+<a id="线程日志句柄声明"></a>
 
 线程文件名为 `<真实pid>-<真实tid>.log`，CreateFileW 使用 `GENERIC_WRITE / FILE_SHARE_READ / CREATE_ALWAYS / FILE_ATTRIBUTE_NORMAL`；同名旧文件截断，本线程独占写入。完整 TLS 组合布局归 runtime，取得与回收入口见 [线程登记与回收](../L2-runtime/thread.md#线程登记与回收)。
 

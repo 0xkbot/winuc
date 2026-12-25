@@ -64,7 +64,7 @@ flowchart TD
     EDGE["所属 Uc HOST：hook 返回 / 原生交接 / 执行边界"] --> SYNC["runtime_cache_sync<br/>锁内取走并清空节点的请求"]
     SYNC -->|无请求| DONE
     SYNC -->|局部全清| FLUSH["锁外全清本 Uc 的 TB / TLB 一次"]
-    SYNC -->|事件链| APPLY["锁外消费事件首尾并失效 TB / TLB"]
+    SYNC -->|事件链| APPLY["锁外按事件逐项失效 TB<br/>然后全清本 Uc TLB 一次"]
     APPLY --> DROP["重新取得 cache 锁，撤销消费引用"]
     DROP --> RETIRE["cache_retire：锁内摘下无引用事件前缀"]
     DETACH["runtime_cache_detach<br/>锁内摘登记、撤销 pending 引用"] --> RETIRE
@@ -93,11 +93,11 @@ Unicorn 原有的 SMC 检测依赖引擎私有 RAM 块与 `MemoryRegion`，接�
 |---|---|
 | 本实例仿真 store / 原子写 | 写入路径按实际地址与长度失效相交 TB，并解除直链；再次执行才重译 |
 | `uc_mem_write` / `uc_vmem_write` | 写入区段在返回前失效相交 TB；复制可能部分完成时也失效本次尝试区段，不谎报精确完成量、不回滚字节；原生指令缓存刷新失败不撤销已经发生的 TB 失效 |
-| Protect、decommit、release、解除映射及同址重新映射 | 在系统实际完成的范围发布失效，同时刷新必要 TLB；未完成部分不作为成功变更发布 |
-| 承载 ABI 受监控的本进程 `FlushInstructionCache` / `NtFlushInstructionCache` 成功 | 系统原调用照常完成，再发布翻译失效；整进程请求（`lpBaseAddress == NULL`）或请求范围涉及 section 映射（`MEM_IMAGE` / `MEM_MAPPED`，存在同一 section 的执行别名）时发布全清事件，其余私有内存按请求范围发布范围事件；handler 侧的发布时序见[指令缓存同步](../handler/memory_hook.md#指令缓存同步) |
+| Protect、decommit、release、解除映射及同址重新映射 | 在系统实际完成的范围发布失效。范围决定失效哪些 TB，所属 Uc 消费事件后全清 TLB |
+| 受监控的 GUEST 本进程 `FlushInstructionCache` / `NtFlushInstructionCache` 成功 | 系统原调用完成后发布翻译失效。整进程请求（`lpBaseAddress == NULL`）或请求范围涉及 section 映射（`MEM_IMAGE` / `MEM_MAPPED`，存在同一 section 的执行别名）时发布全清事件，其余私有内存按请求范围发布范围事件。发布时序见[指令缓存同步](../handler/memory_hook.md#指令缓存同步) |
 | 原 UC 显式范围失效或全部清除 | 保留原接口与语义；范围失效直接消费接管实例的真实 guest 页键，不先读取已改权或解除映射的代码 |
 
-原生代码修改沿 Windows 的[动态代码与指令缓存](../../../windows/memory.md#动态代码与指令缓存)契约完成同步。后端把系统指令缓存刷新适配到 UC 翻译失效；普通 API 返回和正常 callback 本身不是写入证据，不触发全量代码核对。没有写入通知、保护/映射变化或指令缓存刷新事件的原生裸写，不额外承诺在下一 TB 自动发现；不为它保留轮询，也不新增样本拒绝或错误分支。
+原生取指遵守 Windows 的[动态代码与指令缓存](../../../windows/memory.md#动态代码与指令缓存)契约。HOST 脚本通过原生指针修改后续要仿真的代码时，使用 `uc.ctl_remove_cache` 或 `uc.ctl_flush_tb` 使 Unicorn 重新翻译。HOST 直接调用 Windows 刷新只同步系统指令缓存。GUEST 命中受监控的刷新入口时，handler 发布 Unicorn 翻译失效。仅发生指针写入时，已存在的 TB 仍可被复用。
 
 ### 跨实例变更与所有权
 
@@ -160,7 +160,7 @@ bool uc_win_page_has_code(struct uc_struct *uc, uint64_t page);
 
 ## 页面与执行边界
 
-Windows 提交、R/W、guard 与 region 逻辑 X 由 runtime_memory_query 按连续区间交付，在原 UC 的页级 TLB 填充及实际访存路径消费。CPUIOTLBEntry 的 win_size/win_fetch 只交付本次填充结果，不另建长期区间缓存；代码页成员及 watchpoint 仍按页消费。变更完成点使相关 TLB/TB 失效；不能只清 TLB 而继续复用已撤销资格的 TB。清除 TB 和解除直链使用已有 `PageDesc` 与 UC 失效流程，不在失效时重新读代码或查询权限。
+Windows 提交、R/W、guard 与 region 逻辑 X 由 runtime_memory_query 按连续区间交付，在原 UC 的页级 TLB 填充及实际访存路径消费。CPUIOTLBEntry 的 win_size/win_fetch 只交付本次填充结果，不另建长期区间缓存；代码页成员及 watchpoint 仍按页消费。失效范围由已有 `PageDesc` 与 UC 失效流程消费，撤销相交 TB 及直链。下次访问按实际页面状态重新填充 TLB。
 
 接管实例的页键与失效范围保持完整 64 位宽度。范围迭代以本次实际处理的区间末端推进并在请求末端结束；最高地址页不能因页边界加法回绕到零后继续扫描整个地址空间。范围事件的跨度受 `CACHE_RANGE_PAGE_LIMIT` 约束，超过时按全清事件发布；失效成本不随地址跨度或地址空间大小增长。UC 内部缓存请求产生的范围也遵循同一失效契约，不作为样本参数拒绝。
 
@@ -180,7 +180,7 @@ static void invalidate_exit_blocks(uc_engine *uc);
 | 已停止 | 不探测下一指令页面，不触发其 guard 或访存异常 |
 | CODE / BLOCK / 提交前 MEM 中修改 | 写入、改权、显式清缓存走同一变更路径 |
 | hook 返回 | 消费实际失效；必要时退出旧 JIT 重取指，不再次查询页面或比较字节 |
-| 原生指针修改代码 | 脚本调用 Windows 指令缓存刷新或 UC 原有缓存清除接口；不以旧指令长度或字节副本证明仍可执行 |
+| HOST 脚本通过原生指针修改代码 | 调用 UC 显式缓存清除接口，随后进入仿真时重新翻译 |
 | 内部失效重试 | 沿既有计数器处理尚未完成指令 |
 
 相同保护且代码未变不触发反复重译。实际停止、原生转移及故障先于内部重试消费；内部重试不返回脚本，不重建公开执行层、不重置 count／timeout，也不暂停和恢复样本线程。普通 Uc 保留既有 inline 优化。

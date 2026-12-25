@@ -78,7 +78,7 @@ flowchart TD
     VALUE --> MATCH{"画像覆盖？"}
     MATCH -->|否| ORIGINAL["原 SetupAPI 调用 → 真实结果"]
     MATCH -->|是| OUTPUT["setup_output / 对应属性布局<br/>A 入口转换字符串；写类型、长度与输出"]
-    IO["hook_kernel32_device_io_control<br/>hook_ntdll_nt_device_io_control_file"] --> DISPATCH["hardware_device_output<br/>按 control、input、capacity 生成输出"]
+    IO["hook_kernel32_device_io_control<br/>hook_ntdll_nt_device_io_control_file"] --> DISPATCH["hardware_device_output<br/>按 control、input、input_length、capacity 生成输出"]
     DISPATCH --> HANDLED{"是否处理该 IO？"}
     HANDLED -->|否| NATIVE["原 DeviceIoControl / NtDeviceIoControlFile<br/>原参数及原系统完成流程"]
     HANDLED -->|是| RESULT["当前 handler 写 returned / OVERLAPPED 字段<br/>或 IO_STATUS_BLOCK<br/>按本接口转换 BOOL / NTSTATUS 与 LastError"]

@@ -89,7 +89,7 @@ static BOOL device_control(__typeof__(&DeviceIoControl) original, HANDLE file, D
 {
     NTSTATUS status = 0;
     uint64_t bytes = 0;
-    if (!hardware_device_output(control, input, output, output_length, &status, &bytes))
+    if (!hardware_device_output(control, input, input_length, output, output_length, &status, &bytes))
         return original(file, control, input, input_length, output, output_length, returned, overlapped);
     if (returned)
         *returned = (DWORD)bytes;

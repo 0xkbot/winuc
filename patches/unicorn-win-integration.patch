@@ -4699,7 +4699,7 @@ index 8278774..c01358b 100644
  
      dc->base.pc_next = pc_next;
 diff --git a/qemu/target/i386/unicorn.c b/qemu/target/i386/unicorn.c
-index 1e79b94..cc1b0c2 100644
+index 1e79b94..b2ce205 100644
 --- a/qemu/target/i386/unicorn.c
 +++ b/qemu/target/i386/unicorn.c
 @@ -8,6 +8,7 @@
@@ -4718,7 +4718,7 @@ index 1e79b94..cc1b0c2 100644
  }
  
  static void reg_reset(struct uc_struct *uc)
-@@ -234,12 +236,58 @@ static int x86_msr_write(CPUX86State *env, uc_x86_msr *msr)
+@@ -234,12 +236,59 @@ static int x86_msr_write(CPUX86State *env, uc_x86_msr *msr)
      return 0;
  }
  
@@ -4760,7 +4760,8 @@ index 1e79b94..cc1b0c2 100644
 +         (regid >= UC_X86_REG_R8B && regid <= UC_X86_REG_R15W) ||
 +         (regid >= UC_X86_REG_XMM8 && regid <= UC_X86_REG_XMM15) ||
 +         (regid >= UC_X86_REG_YMM8 && regid <= UC_X86_REG_YMM15) ||
-+         regid == UC_X86_REG_RFLAGS || regid == UC_X86_REG_GS_BASE)) {
++         regid == UC_X86_REG_RFLAGS || regid == UC_X86_REG_GS_BASE ||
++         regid == UC_X86_REG_GDTR)) {
 +        return UC_MODE_64;
 +    }
 +    return creation;
@@ -4777,7 +4778,7 @@ index 1e79b94..cc1b0c2 100644
  
      switch (regid) {
      default:
-@@ -567,7 +615,8 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
+@@ -567,7 +616,8 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
          case UC_X86_REG_GDTR:
              CHECK_REG_TYPE(uc_x86_mmr);
              ((uc_x86_mmr *)value)->limit = (uint16_t)env->gdt.limit;
@@ -4787,7 +4788,7 @@ index 1e79b94..cc1b0c2 100644
              break;
          case UC_X86_REG_LDTR:
              CHECK_REG_TYPE(uc_x86_mmr);
-@@ -951,7 +1000,8 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
+@@ -951,7 +1001,8 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
          case UC_X86_REG_GDTR:
              CHECK_REG_TYPE(uc_x86_mmr);
              ((uc_x86_mmr *)value)->limit = (uint16_t)env->gdt.limit;
@@ -4797,7 +4798,7 @@ index 1e79b94..cc1b0c2 100644
              break;
          case UC_X86_REG_LDTR:
              CHECK_REG_TYPE(uc_x86_mmr);
-@@ -1101,12 +1151,94 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
+@@ -1101,12 +1152,105 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
      return ret;
  }
  
@@ -4822,11 +4823,22 @@ index 1e79b94..cc1b0c2 100644
 +    if ((selector & 4) == 0 && context != NULL && (context->mode & UC_MODE_WIN_PRIVATE_GDT)) {
 +        table_base = win_context_gdt_base(context);
 +    }
++    gaddr_t address = table_base + offset;
 +    uint32_t descriptor[2] = {0};
-+    __try {
-+        memcpy(descriptor, (const void *)(uintptr_t)(table_base + offset), sizeof(descriptor));
-+    } __except(EXCEPTION_EXECUTE_HANDLER) {
-+        return UC_ERR_EXCEPTION;
++#if !defined(_WIN64)
++    if (memory_range_exceeds_pe32(address, sizeof(descriptor))) {
++        if (wow64_memory_copy(address, descriptor, sizeof(descriptor), false, 0)
++            != MEMORY_COPY_COMPLETE) {
++            return UC_ERR_EXCEPTION;
++        }
++    } else
++#endif
++    {
++        __try {
++            memcpy(descriptor, (const void *)(uintptr_t)address, sizeof(descriptor));
++        } __except(EXCEPTION_EXECUTE_HANDLER) {
++            return UC_ERR_EXCEPTION;
++        }
 +    }
 +    uint32_t high = descriptor[1];
 +    uint32_t rpl = selector & 3, dpl = (high >> DESC_DPL_SHIFT) & 3;
@@ -4892,7 +4904,7 @@ index 1e79b94..cc1b0c2 100644
  
      switch (regid) {
      default:
-@@ -1447,7 +1579,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
+@@ -1447,7 +1591,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
          case UC_X86_REG_GDTR:
              CHECK_REG_TYPE(uc_x86_mmr);
              env->gdt.limit = (uint16_t)((uc_x86_mmr *)value)->limit;
@@ -4901,7 +4913,7 @@ index 1e79b94..cc1b0c2 100644
              break;
          case UC_X86_REG_LDTR:
              CHECK_REG_TYPE(uc_x86_mmr);
-@@ -1861,7 +1993,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
+@@ -1861,7 +2005,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
          case UC_X86_REG_GDTR:
              CHECK_REG_TYPE(uc_x86_mmr);
              env->gdt.limit = (uint16_t)((uc_x86_mmr *)value)->limit;
@@ -4910,7 +4922,7 @@ index 1e79b94..cc1b0c2 100644
              break;
          case UC_X86_REG_LDTR:
              CHECK_REG_TYPE(uc_x86_mmr);
-@@ -2087,3 +2219,262 @@ void uc_init(struct uc_struct *uc)
+@@ -2087,3 +2231,262 @@ void uc_init(struct uc_struct *uc)
  }
  
  /* vim: set ts=4 sts=4 sw=4 et:  */

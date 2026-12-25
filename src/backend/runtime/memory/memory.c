@@ -204,6 +204,8 @@ void memory_mapping_discard(memory_mapping_t * mapping)
 
 uc_err memory_script_map(uc_engine * owner, gaddr_t address, uint64_t size, uint32_t perms)
 {
+    if (!address) return UC_ERR_MAP;
+
     gaddr_t end = address + size;
     DWORD protection = memory_uc_protection(perms);
     while (address < end) {

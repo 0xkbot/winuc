@@ -21,31 +21,52 @@ static void image_write(void * target, const void * value, uint64_t size)
     }
 }
 
-static BYTE * reloc_at(gaddr_t base, const IMAGE_NT_HEADERS * file_nt, DWORD rva)
+static BYTE * reloc_at(gaddr_t base, const IMAGE_NT_HEADERS * file_nt, uint64_t file_size,
+    uint64_t rva, size_t size)
 {
     BYTE * bytes = (BYTE *)(uintptr_t)base;
-    if (!file_nt || rva < file_nt->OptionalHeader.SizeOfHeaders) return bytes + rva;
-    const IMAGE_SECTION_HEADER * sections = IMAGE_FIRST_SECTION(file_nt);
-    for (WORD i = 0; i < file_nt->FileHeader.NumberOfSections; ++i) {
-        const IMAGE_SECTION_HEADER * section = &sections[i];
-        if (rva >= section->VirtualAddress
-            && rva - section->VirtualAddress < section->SizeOfRawData)
-            return bytes + section->PointerToRawData + rva - section->VirtualAddress;
+    if (!file_nt) return bytes + rva;
+    uint64_t offset = rva;
+    uint64_t limit = file_nt->OptionalHeader.SizeOfHeaders;
+    if (rva >= limit) {
+        const IMAGE_SECTION_HEADER * sections = IMAGE_FIRST_SECTION(file_nt);
+        WORD index = 0;
+        for (; index < file_nt->FileHeader.NumberOfSections; ++index) {
+            const IMAGE_SECTION_HEADER * section = &sections[index];
+            limit = (uint64_t)section->VirtualAddress + section->SizeOfRawData;
+            if (rva >= section->VirtualAddress && rva < limit) {
+                offset = section->PointerToRawData + (rva - section->VirtualAddress);
+                break;
+            }
+        }
+        if (index == file_nt->FileHeader.NumberOfSections) return NULL;
     }
-    return NULL;
+    return size <= limit - rva && offset <= file_size && size <= file_size - offset
+        ? bytes + offset : NULL;
 }
 
-static void reloc_apply(gaddr_t base, const IMAGE_NT_HEADERS * file_nt,
+static bool reloc_apply(gaddr_t base, const IMAGE_NT_HEADERS * file_nt, uint64_t file_size,
     const IMAGE_DATA_DIRECTORY * dir, uint64_t delta)
 {
     for (DWORD offset = 0; offset < dir->Size;) {
-        const IMAGE_BASE_RELOCATION * block = (const IMAGE_BASE_RELOCATION *)reloc_at(base, file_nt, dir->VirtualAddress + offset);
-        const WORD * entries = (const WORD *)(block + 1);
-        DWORD count = (block->SizeOfBlock - sizeof(*block)) / sizeof(*entries);
+        uint64_t rva = (uint64_t)dir->VirtualAddress + offset;
+        const IMAGE_BASE_RELOCATION * block = (const IMAGE_BASE_RELOCATION *)reloc_at(
+            base, file_nt, file_size, rva, sizeof(*block));
+        if (file_nt && !block) return false;
+        DWORD block_size = block->SizeOfBlock;
+        DWORD page = block->VirtualAddress;
+        if (file_nt && (block_size < sizeof(*block) || block_size > dir->Size - offset)) return false;
+        DWORD count = (block_size - sizeof(*block)) / sizeof(WORD);
+        const WORD * entries = (const WORD *)reloc_at(base, file_nt, file_size,
+            rva + sizeof(*block), count * sizeof(*entries));
+        if (file_nt && count && !entries) return false;
         for (DWORD i = 0; i < count; ++i) {
             unsigned type = entries[i] >> 12;
             if (type == IMAGE_REL_BASED_HIGHLOW || type == IMAGE_REL_BASED_DIR64) {
-                BYTE * target = reloc_at(base, file_nt, block->VirtualAddress + (entries[i] & 0xfff));
+                size_t size = type == IMAGE_REL_BASED_HIGHLOW ? sizeof(DWORD) : sizeof(uint64_t);
+                BYTE * target = reloc_at(base, file_nt, file_size,
+                    (uint64_t)page + (entries[i] & 0xfff), size);
+                if (file_nt && !target) return false;
                 if (type == IMAGE_REL_BASED_HIGHLOW) {
                     DWORD value = 0;
                     memcpy(&value, target, sizeof(value));
@@ -61,8 +82,9 @@ static void reloc_apply(gaddr_t base, const IMAGE_NT_HEADERS * file_nt,
                 }
             }
         }
-        offset += block->SizeOfBlock;
+        offset += block_size;
     }
+    return true;
 }
 
 static bool image_relocate(gaddr_t base)
@@ -71,7 +93,7 @@ static bool image_relocate(gaddr_t base)
     IMAGE_NT_HEADERS * nt = (IMAGE_NT_HEADERS *)(image + ((IMAGE_DOS_HEADER *)image)->e_lfanew);
     uint64_t delta = base - nt->OptionalHeader.ImageBase;
     bool relocated = delta && !(nt->FileHeader.Characteristics & IMAGE_FILE_DLL);
-    if (relocated) reloc_apply(base, NULL, &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC], delta);
+    if (relocated) reloc_apply(base, NULL, 0, &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC], delta);
 #if defined(_WIN64)
     ULONGLONG address = base;
 #else
@@ -258,47 +280,65 @@ static bool image_tls_register(const IMAGE_NT_HEADERS * sample, const IMAGE_TLS_
     return result;
 }
 
-static gaddr_t load_preferred(const wchar_t * path, gaddr_t base, bool * relocated)
+static gaddr_t load_preferred(const wchar_t * path, HMODULE original, gaddr_t base, bool * relocated)
 {
 #if !defined(_WIN64)
     if (base > UINT32_MAX) return 0;
 #endif
-    HANDLE input = INVALID_HANDLE_VALUE, output = INVALID_HANDLE_VALUE;
+    HANDLE file = INVALID_HANDLE_VALUE, mapping = NULL, output = INVALID_HANDLE_VALUE;
     BYTE * bytes = NULL;
+    wchar_t * source = NULL;
     wchar_t * temporary = NULL;
     gaddr_t result = 0;
     __try {
-        input = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (input == INVALID_HANDLE_VALUE) {
+        DWORD capacity = MAX_PATH;
+        for (;;) {
+            source = common_alloc((uint64_t)capacity * sizeof(wchar_t));
+            DWORD length = GetModuleFileNameW(original, source, capacity);
+            if (!length) {
+                common_failure_record("runtime_failure operation=GetModuleFileNameW(preferred source) error=%u", (unsigned)GetLastError());
+                __leave;
+            }
+            if (length < capacity) break;
+            common_free(source);
+            source = NULL;
+            capacity *= 2;
+        }
+        file = CreateFileW(source, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file == INVALID_HANDLE_VALUE) {
             common_failure_record("runtime_failure operation=CreateFileW(preferred source) error=%u", (unsigned)GetLastError());
             __leave;
         }
         LARGE_INTEGER size = {0};
-        if (!GetFileSizeEx(input, &size)) {
+        if (!GetFileSizeEx(file, &size)) {
             common_failure_record("runtime_failure operation=GetFileSizeEx(preferred) error=%u", (unsigned)GetLastError());
             __leave;
         }
-        bytes = common_alloc((uint64_t)size.QuadPart);
-        for (uint64_t offset = 0; offset < (uint64_t)size.QuadPart;) {
-            DWORD length = (DWORD)(((uint64_t)size.QuadPart - offset > UINT32_MAX) ? UINT32_MAX : (uint64_t)size.QuadPart - offset);
-            DWORD read = 0;
-            if (!ReadFile(input, bytes + (size_t)offset, length, &read, NULL)) {
-                common_failure_record("runtime_failure operation=ReadFile(preferred) error=%u", (unsigned)GetLastError());
-                __leave;
-            }
-            if (!read) {
-                common_failure_record("runtime_failure operation=ReadFile(preferred) error=%u", ERROR_HANDLE_EOF);
-                __leave;
-            }
-            offset += read;
+        mapping = CreateFileMappingW(file, NULL, PAGE_WRITECOPY, 0, 0, NULL);
+        if (!mapping) {
+            common_failure_record("runtime_failure operation=CreateFileMappingW(preferred) error=%u", (unsigned)GetLastError());
+            __leave;
         }
-        IMAGE_NT_HEADERS * nt = (IMAGE_NT_HEADERS *)(bytes + ((IMAGE_DOS_HEADER *)bytes)->e_lfanew);
+        bytes = MapViewOfFile(mapping, FILE_MAP_COPY, 0, 0, 0);
+        if (!bytes) {
+            common_failure_record("runtime_failure operation=MapViewOfFile(preferred) error=%u", (unsigned)GetLastError());
+            __leave;
+        }
+        const BYTE * image = (const BYTE *)original;
+        LONG nt_offset = ((const IMAGE_DOS_HEADER *)image)->e_lfanew;
+        const IMAGE_NT_HEADERS * layout = (const IMAGE_NT_HEADERS *)(image + nt_offset);
+        IMAGE_NT_HEADERS * nt = (IMAGE_NT_HEADERS *)(bytes + nt_offset);
         uint64_t delta = base - nt->OptionalHeader.ImageBase;
-        if (delta) reloc_apply((uintptr_t)bytes, nt, &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC], delta);
+        if (delta && !reloc_apply((uintptr_t)bytes, layout, (uint64_t)size.QuadPart,
+            &layout->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC], delta)) {
+            common_failure_record("runtime_failure operation=reloc_apply(preferred) base=0x%llx",
+                (unsigned long long)base);
+            __leave;
+        }
         nt->OptionalHeader.ImageBase = (uintptr_t)base;
-        WORD characteristics = nt->OptionalHeader.DllCharacteristics;
         nt->OptionalHeader.DllCharacteristics &= ~(IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE | IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY);
-        DWORD capacity = GetTempPathW(0, NULL);
+        capacity = GetTempPathW(0, NULL);
         if (!capacity) {
             common_failure_record("runtime_failure operation=GetTempPathW(preferred) error=%u", (unsigned)GetLastError());
             __leave;
@@ -348,16 +388,13 @@ static gaddr_t load_preferred(const wchar_t * path, gaddr_t base, bool * relocat
             __leave;
         }
         result = (uintptr_t)module;
-        if (result != runtime_image_module) {
-            BYTE * image = (BYTE *)module;
-            IMAGE_NT_HEADERS * mapped = (IMAGE_NT_HEADERS *)(image + ((IMAGE_DOS_HEADER *)image)->e_lfanew);
-            image_write(&mapped->OptionalHeader.DllCharacteristics, &characteristics, sizeof(characteristics));
-        }
         *relocated = delta != 0;
     } __finally {
-        if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
         if (output != INVALID_HANDLE_VALUE) CloseHandle(output);
-        if (bytes) common_free(bytes);
+        if (bytes) UnmapViewOfFile(bytes);
+        if (mapping) CloseHandle(mapping);
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        if (source) common_free(source);
         if (temporary) common_free(temporary);
     }
     return result;
@@ -372,12 +409,27 @@ static uc_err image_pe_init(const wchar_t * path, uint64_t base)
     memory_mapping_t * mapping = NULL;
     uc_err error = UC_ERR_MAP;
     __try {
-        if (base) module = load_preferred(path, base, &relocated);
+        module = (uintptr_t)LoadLibraryExW(path, NULL, DONT_RESOLVE_DLL_REFERENCES);
         if (!module) {
-            module = (uintptr_t)LoadLibraryExW(path, NULL, DONT_RESOLVE_DLL_REFERENCES);
-            if (!module) {
-                common_failure_record("runtime_failure operation=LoadLibraryExW(image) error=%u", (unsigned)GetLastError());
-                __leave;
+            common_failure_record("runtime_failure operation=LoadLibraryExW(image) error=%u", (unsigned)GetLastError());
+            __leave;
+        }
+        if (base && base != module && module != runtime_image_module) {
+            gaddr_t original = module;
+            const BYTE * image = (const BYTE *)(uintptr_t)original;
+            const IMAGE_NT_HEADERS * layout = (const IMAGE_NT_HEADERS *)(image + ((const IMAGE_DOS_HEADER *)image)->e_lfanew);
+            WORD characteristics = layout->OptionalHeader.DllCharacteristics;
+            gaddr_t preferred = load_preferred(path, (HMODULE)(uintptr_t)original, base, &relocated);
+            if (preferred) {
+                module = preferred;
+                FreeLibrary((HMODULE)(uintptr_t)original);
+                if (module != original && module != runtime_image_module) {
+                    BYTE * selected = (BYTE *)(uintptr_t)module;
+                    IMAGE_NT_HEADERS * nt = (IMAGE_NT_HEADERS *)(selected + ((IMAGE_DOS_HEADER *)selected)->e_lfanew);
+                    image_write(&nt->OptionalHeader.DllCharacteristics, &characteristics, sizeof(characteristics));
+                } else {
+                    relocated = false;
+                }
             }
         }
         if (module == runtime_image_module) {
