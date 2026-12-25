@@ -161,6 +161,63 @@ static bool format_range_readable(format_memory_t * memory, gaddr_t address, uin
     return true;
 }
 
+static unsigned network_word(const uint8_t * bytes)
+{
+    return ((unsigned)bytes[0] << 8) | bytes[1];
+}
+
+static void put_ip(text_t * text, int family, const uint8_t * ip)
+{
+    char address[sizeof("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")] = {0};
+    int length = family == AF_INET
+        ? snprintf(address, sizeof(address), "%u.%u.%u.%u",
+            (unsigned)ip[0], (unsigned)ip[1], (unsigned)ip[2], (unsigned)ip[3])
+        : snprintf(address, sizeof(address), "%x:%x:%x:%x:%x:%x:%x:%x",
+            network_word(ip), network_word(ip + 2), network_word(ip + 4), network_word(ip + 6),
+            network_word(ip + 8), network_word(ip + 10), network_word(ip + 12), network_word(ip + 14));
+    put(text, "\"", 1);
+    put(text, address, (uint64_t)length);
+    put(text, "\"", 1);
+}
+
+static void format_sockaddr(text_t * text, format_memory_t * memory, gaddr_t address, uint64_t size)
+{
+    if (put_pointer_sentinel(text, address)) return;
+
+    ADDRESS_FAMILY family = 0;
+    if (size >= sizeof(family) && format_range_readable(memory, address, sizeof(family)))
+        memcpy(&family, (const void *)(uintptr_t)address, sizeof(family));
+
+    unsigned port = 0;
+    ULONG scope_id = 0;
+    if (family == AF_INET && size >= sizeof(SOCKADDR_IN) &&
+        format_range_readable(memory, address, sizeof(SOCKADDR_IN))) {
+        SOCKADDR_IN socket_address = {0};
+        memcpy(&socket_address, (const void *)(uintptr_t)address, sizeof(socket_address));
+        put(text, "{sa_family=AF_INET, address=", sizeof("{sa_family=AF_INET, address=") - 1);
+        put_ip(text, family, (const uint8_t *)&socket_address.sin_addr);
+        port = network_word((const uint8_t *)&socket_address.sin_port);
+    } else if (family == AF_INET6 && size >= sizeof(SOCKADDR_IN6) &&
+        format_range_readable(memory, address, sizeof(SOCKADDR_IN6))) {
+        SOCKADDR_IN6 socket_address = {0};
+        memcpy(&socket_address, (const void *)(uintptr_t)address, sizeof(socket_address));
+        put(text, "{sa_family=AF_INET6, address=", sizeof("{sa_family=AF_INET6, address=") - 1);
+        put_ip(text, family, (const uint8_t *)&socket_address.sin6_addr);
+        port = network_word((const uint8_t *)&socket_address.sin6_port);
+        scope_id = socket_address.sin6_scope_id;
+    } else {
+        put_hex(text, address, 0);
+        return;
+    }
+    put(text, ", port=", sizeof(", port=") - 1);
+    put_signed(text, port);
+    if (scope_id) {
+        put(text, ", scope_id=", sizeof(", scope_id=") - 1);
+        put_signed(text, scope_id);
+    }
+    put(text, "}", 1);
+}
+
 static uint64_t string_length(gaddr_t address, uint64_t unit, uint64_t limit)
 {
     uint64_t count = 0;
@@ -222,6 +279,75 @@ static value_place_t place_offset(value_place_t place, uint64_t offset)
     case VALUE_PLACE_GUEST: place.address += offset; break;
     }
     return place;
+}
+
+static void format_bytes(text_t * text, value_place_t place, uint64_t size)
+{
+    put(text, "[", 1);
+    for (uint64_t i = 0; i < size; ++i) {
+        uint8_t byte = 0;
+        char encoded[2];
+        place_read(place, i, &byte, 1);
+        text_format_uint(encoded, byte, 16, 2, false);
+        if (i) put(text, " ", 1);
+        put(text, encoded, 2);
+    }
+    put(text, "]", 1);
+}
+
+static void format_byte_buffer(text_t * text, format_memory_t * memory, gaddr_t address, uint64_t size)
+{
+    if (put_pointer_sentinel(text, address)) return;
+    if (format_range_readable(memory, address, size))
+        format_bytes(text, (value_place_t){VALUE_PLACE_GUEST, NULL, address}, size);
+    else put_hex(text, address, 0);
+}
+
+static void format_host_vector(text_t * text, format_memory_t * memory, uintptr_t address, const HOSTENT * host)
+{
+    if (put_pointer_sentinel(text, address)) return;
+    put(text, "[", 1);
+    bool separated = false;
+    for (uintptr_t slot = address; ; slot += sizeof(uintptr_t)) {
+        if (!format_range_readable(memory, slot, sizeof(uintptr_t))) {
+            if (separated) put(text, ", ", 2);
+            put_hex(text, slot, 0);
+            break;
+        }
+        uintptr_t entry = 0;
+        memcpy(&entry, (const void *)slot, sizeof(entry));
+        if (!entry) break;
+        if (separated) put(text, ", ", 2);
+        separated = true;
+        if (put_pointer_sentinel(text, entry)) continue;
+        if (!host) put_log_string(text, memory, entry, 1);
+        else if ((host->h_addrtype == AF_INET && host->h_length == (int)sizeof(IN_ADDR)) ||
+                 (host->h_addrtype == AF_INET6 && host->h_length == (int)sizeof(IN6_ADDR))) {
+            if (format_range_readable(memory, entry, (uint64_t)host->h_length))
+                put_ip(text, host->h_addrtype, (const uint8_t *)entry);
+            else put_hex(text, entry, 0);
+        } else if (host->h_length > 0) format_byte_buffer(text, memory, entry, (uint64_t)host->h_length);
+        else put_hex(text, entry, 0);
+    }
+    put(text, "]", 1);
+}
+
+static void format_hostent(text_t * text, format_memory_t * memory, value_place_t place)
+{
+    HOSTENT host = {0};
+    place_read(place, 0, &host, sizeof(host));
+    put(text, "{h_name=", sizeof("{h_name=") - 1);
+    uintptr_t name = (uintptr_t)host.h_name;
+    if (!put_pointer_sentinel(text, name)) put_log_string(text, memory, name, 1);
+    put(text, ", h_aliases=", sizeof(", h_aliases=") - 1);
+    format_host_vector(text, memory, (uintptr_t)host.h_aliases, NULL);
+    put(text, ", h_addrtype=", sizeof(", h_addrtype=") - 1);
+    put_signed(text, host.h_addrtype);
+    put(text, ", h_length=", sizeof(", h_length=") - 1);
+    put_signed(text, host.h_length);
+    put(text, ", h_addr_list=", sizeof(", h_addr_list=") - 1);
+    format_host_vector(text, memory, (uintptr_t)host.h_addr_list, &host);
+    put(text, "}", 1);
 }
 
 static int64_t sign_extend(uint64_t value, uint64_t bits)
@@ -339,6 +465,11 @@ static void format_value(text_t * text, format_memory_t * memory, value_place_t 
         break;
     case API_VALUE_FUNCTION_POINTER:
         place_read(place, 0, &value, type->size); put_function(text, value); break;
+    case API_VALUE_SOCKADDR_POINTER:
+    case API_VALUE_BYTES_POINTER:
+        place_read(place, 0, &value, type->size);
+        if (!put_pointer_sentinel(text, value)) put_hex(text, value, 0);
+        break;
     case API_VALUE_ANSI:
     case API_VALUE_UTF16:
         place_read(place, 0, &value, type->size);
@@ -350,6 +481,8 @@ static void format_value(text_t * text, format_memory_t * memory, value_place_t 
     case API_VALUE_ANSI_STRING:
     case API_VALUE_UNICODE_STRING:
         format_record(text, memory, place, type, depth); break;
+    case API_VALUE_HOSTENT:
+        format_hostent(text, memory, place); break;
     case API_VALUE_ARRAY:
         if (type->element->kind == API_VALUE_ANSI || type->element->kind == API_VALUE_UTF16) {
             uint64_t size = type->count * type->element->size;
@@ -370,16 +503,7 @@ static void format_value(text_t * text, format_memory_t * memory, value_place_t 
         break;
     case API_VALUE_UNKNOWN:
     case API_VALUE_UNION:
-        put(text, "[", 1);
-        for (uint64_t i = 0; i < type->size; ++i) {
-            uint8_t byte = 0;
-            char encoded[2];
-            place_read(place, i, &byte, 1);
-            text_format_uint(encoded, byte, 16, 2, false);
-            if (i) put(text, " ", 1);
-            put(text, encoded, 2);
-        }
-        put(text, "]", 1); break;
+        format_bytes(text, place, type->size); break;
     }
 }
 
@@ -418,15 +542,23 @@ static void format_argument(text_t * line, format_memory_t * memory, const uint8
     for (unsigned i = 0; i < index; ++i) offset += signature->args[i].value.type->size;
     const api_parameter_t * parameter = &signature->args[index];
     const api_value_type_t * type = parameter->value.type;
-    if (parameter->text_extent && (type->kind == API_VALUE_ANSI || type->kind == API_VALUE_UTF16)) {
-        unsigned reference = (unsigned)(parameter->text_extent < 0 ? -parameter->text_extent : parameter->text_extent) - 1;
+    if (parameter->extent) {
+        unsigned reference = (unsigned)(parameter->extent < 0 ? -parameter->extent : parameter->extent) - 1;
         uint64_t reference_offset = 0;
         for (unsigned i = 0; i < reference; ++i) reference_offset += signature->args[i].value.type->size;
+        const api_value_type_t * count_type = signature->args[reference].value.type;
         uint64_t count = 0, address = 0;
-        memcpy(&count, arguments + reference_offset, (size_t)signature->args[reference].value.type->size);
+        memcpy(&count, arguments + reference_offset, (size_t)count_type->size);
         memcpy(&address, arguments + offset, (size_t)type->size);
+        if (type->kind == API_VALUE_SOCKADDR_POINTER || type->kind == API_VALUE_BYTES_POINTER) {
+            if (count_type->kind == API_VALUE_SIGNED && sign_extend(count, count_type->size * 8) < 0) {
+                if (!put_pointer_sentinel(line, address)) put_hex(line, address, 0);
+            } else if (type->kind == API_VALUE_SOCKADDR_POINTER) format_sockaddr(line, memory, address, count);
+            else format_byte_buffer(line, memory, address, count);
+            return;
+        }
         uint64_t unit = type->kind == API_VALUE_UTF16 ? 2 : 1;
-        if (parameter->text_extent < 0) count /= unit;
+        if (parameter->extent < 0) count /= unit;
         if (address >= 0x10000) {
             if (!put_pointer_sentinel(line, address)) put_log_text(line, memory, address, unit, count);
             return;

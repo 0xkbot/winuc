@@ -1,3 +1,5 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include "backend/runtime/wow64/native.h"
 #include "api.h"
 #include "backend/common/pe_exports.h"

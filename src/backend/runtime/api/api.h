@@ -45,10 +45,13 @@ typedef enum api_value_kind {
     API_VALUE_FLOAT,               // 已解码的声明浮点值
     API_VALUE_POINTER,             // element 描述指针目标类型
     API_VALUE_FUNCTION_POINTER,    // 显示地址及可识别名称，不执行目标
+    API_VALUE_SOCKADDR_POINTER,    // 用本次实参提供的字节长度展开 Windows 套接字地址
+    API_VALUE_BYTES_POINTER,       // 用本次实参提供的字节长度显示二进制数据
     API_VALUE_ANSI,                // ANSI 字符串指针或字节字符元素
     API_VALUE_UTF16,               // UTF-16 指针或双字节字符元素
     API_VALUE_ANSI_STRING,         // SDK 计数字节字符串成员布局
     API_VALUE_UNICODE_STRING,      // SDK 计数 UTF-16 字符串成员布局
+    API_VALUE_HOSTENT,             // 按 SDK 布局显示名称数组及定长网络地址数组
     API_VALUE_RECORD,             // fields 展开的结构体
     API_VALUE_UNION,              // 按 size 输出整个对象的原始字节，不遍历成员或解释指针
     API_VALUE_ARRAY               // count 个 element 组成的固定数组
@@ -93,7 +96,7 @@ typedef struct api_value_spec {
 } api_value_spec_t;
 typedef struct api_parameter {
     api_value_spec_t value;          // 生成器构造的形参类型及位置，入口实参采集和返回格式化共同消费
-    int text_extent;                 // 0 无，正数按字符、负数按字节，绝对值为形参序号从 1 开始
+    int extent;                      // 0 无，正数按字符、负数按字节，绝对值为形参序号从 1 开始
 } api_parameter_t;
 struct api_signature {
     const char * name;      // 生成的完整符号/方法键；sigdb_find 匹配、日志打印

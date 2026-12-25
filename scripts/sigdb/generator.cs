@@ -167,6 +167,8 @@ public static class SigdbGenerator
             if (pc.kind == T_RECORD) {
                 string record = Str(clang_getCursorSpelling(clang_getTypeDeclaration(pc)));
                 switch (record) {
+                case "sockaddr":
+                    return Scalar("API_VALUE_SOCKADDR_POINTER", pointerSize);
                 case "_iobuf":
                 case "__crt_locale_pointers":
                 case "localeinfo_struct":
@@ -190,14 +192,15 @@ public static class SigdbGenerator
             string spelling = Str(clang_getTypeSpelling(c));
             string kind = clang_getCursorKind(clang_getTypeDeclaration(c)) == CURSOR_UNION ? "API_VALUE_UNION"
                         : spelling == "struct _UNICODE_STRING" ? "API_VALUE_UNICODE_STRING"
-                        : spelling == "struct _STRING" ? "API_VALUE_ANSI_STRING" : "API_VALUE_RECORD";
+                        : spelling == "struct _STRING" ? "API_VALUE_ANSI_STRING"
+                        : spelling == "struct hostent" ? "API_VALUE_HOSTENT" : "API_VALUE_RECORD";
             string key = "R:" + parseKey + ":" + Str(clang_getCursorUSR(clang_getTypeDeclaration(c)));
             int id;
             if (nodeKeys.TryGetValue(key, out id))
                 return id;
             Node n = new Node(); n.kind = kind; n.size = size;
             id = Add(key, n); // 先登记，自引用成员经节点下标成环
-            if (kind == "API_VALUE_UNION") return id;
+            if (kind == "API_VALUE_UNION" || kind == "API_VALUE_HOSTENT") return id;
             List<Field> local = new List<Field>();
             FieldVisitor visitor = delegate(CXCursor f, IntPtr data) {
                 Field field = new Field();
@@ -205,7 +208,7 @@ public static class SigdbGenerator
                 CXType ft = clang_getCursorType(f);
                 bool anonymous = clang_Cursor_isAnonymousRecordDecl(clang_getTypeDeclaration(clang_getCanonicalType(ft))) != 0;
                 field.name = anonymous ? null : Str(clang_getCursorSpelling(f));
-                field.type = Classify(clang_getCursorType(f));
+                field.type = spelling == "struct _WSABUF" && field.name == "buf" ? OpaquePointer() : Classify(ft);
                 field.bitOffset = clang_Cursor_getOffsetOfField(f);
                 field.bitSize = clang_Cursor_isBitField(f) != 0 ? clang_getFieldDeclBitWidth(f) : nodes[field.type].size * 8;
                 if (field.bitSize != 0) local.Add(field);
@@ -282,6 +285,7 @@ public static class SigdbGenerator
         string[] names = new string[parameters.Count];
         for (int i = 0; i < names.Length; i++)
             names[i] = Str(clang_getCursorSpelling(parameters[i]));
+        string function = Str(clang_getCursorSpelling(declaration));
         CXSourceLocation start = clang_getCursorLocation(declaration);
         for (int i = 0; i < parameters.Count; i++) {
             CXCursor parameter = parameters[i];
@@ -290,6 +294,11 @@ public static class SigdbGenerator
             int kind = clang_getCanonicalType(clang_getCursorType(parameter)).kind;
             if (kind != T_POINTER && kind != T_LVALUEREF && kind != T_RVALUEREF)
                 continue;
+            if (nodes[signature.args[i]].kind == "API_VALUE_ANSI" &&
+                (((function == "send" || function == "sendto") && names[i] == "buf") ||
+                 (function == "setsockopt" && names[i] == "optval") ||
+                 (function == "gethostbyaddr" && names[i] == "addr")))
+                signature.args[i] = Scalar("API_VALUE_BYTES_POINTER", pointerSize);
             int count = 0;
             foreach (Match token in Regex.Matches(prefix,
                      @"\b(_[A-Za-z0-9_]+)\b(?:\s*\(((?:[^()]|\([^()]*\))*)\))?")) {
@@ -301,17 +310,19 @@ public static class SigdbGenerator
                     count = 0;
                     break;
                 }
-                if ((annotation.StartsWith("_In_reads_", StringComparison.Ordinal) ||
-                     annotation.StartsWith("_Inout_updates_", StringComparison.Ordinal)) &&
-                    (nodes[signature.args[i]].kind == "API_VALUE_ANSI" ||
-                     nodes[signature.args[i]].kind == "API_VALUE_UTF16")) {
+                bool reads = annotation.StartsWith("_In_reads_", StringComparison.Ordinal);
+                bool bytes = annotation.IndexOf("_bytes_", StringComparison.Ordinal) >= 0;
+                string kindName = nodes[signature.args[i]].kind;
+                bool text = kindName == "API_VALUE_ANSI" || kindName == "API_VALUE_UTF16";
+                if ((reads && bytes && (kindName == "API_VALUE_SOCKADDR_POINTER" || kindName == "API_VALUE_BYTES_POINTER")) ||
+                    (text && (reads || annotation.StartsWith("_Inout_updates_", StringComparison.Ordinal)))) {
                     int index = Array.IndexOf(names, token.Groups[2].Value.Trim());
                     if (index < 0)
                         continue;
                     Node length = nodes[signature.args[index]];
                     if (length.kind != "API_VALUE_SIGNED" && length.kind != "API_VALUE_UNSIGNED")
                         continue;
-                    count = annotation.IndexOf("_bytes_", StringComparison.Ordinal) >= 0 ? -(index + 1) : index + 1;
+                    count = bytes ? -(index + 1) : index + 1;
                 }
             }
             if (count != 0) {

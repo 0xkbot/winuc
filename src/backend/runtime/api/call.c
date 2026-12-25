@@ -1,3 +1,5 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include "qemu/osdep.h"
 #include "uc_priv.h"
 #include "../runtime.h"

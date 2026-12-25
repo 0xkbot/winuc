@@ -133,6 +133,22 @@ unicorn-2.1.4+winuc.2-py3-none-win32.whl
 
 PowerShell 脚本保存为带 BOM 的 UTF-8，使 Windows PowerShell 5.1 按 UTF-8 解析其中的中文；无 BOM 时该引擎使用系统 ANSI 代码页，见 [Microsoft 编码说明](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_character_encoding#the-byte-order-mark)。
 
+### MSVC DLL 链接
+
+x64 和 x86 的 WinUc DLL 在 `RelWithDebInfo` 下都需要用 `/INCREMENTAL:NO` 完整链接，`/DEBUG` 继续生成 PDB。MSVC 增量链接会在 API 注册节的输入段之间预留空间，初始化按连续的指针槽遍历时会把填充当成注册项，导致访问异常。注册节布局见 [API 模块](modules/L2-runtime/api.md#注册节布局)。
+
+现有 `build.ps1` 沿用 CMake 的链接配置。对已经配置好的构建目录，在对应位数的 MSVC 环境中从仓库根目录更新缓存，再运行原构建或 wheel 打包命令。
+
+```powershell
+# x64 MSVC 环境
+cmake -S . -B build/x64 "-DCMAKE_SHARED_LINKER_FLAGS_RELWITHDEBINFO=/DEBUG /INCREMENTAL:NO"
+
+# x86 MSVC 环境
+cmake -S . -B build/x86 "-DCMAKE_SHARED_LINKER_FLAGS_RELWITHDEBINFO=/DEBUG /INCREMENTAL:NO"
+```
+
+首次手动配置 CMake 时可在配置命令中一并传入该参数。重建构建目录时需要重新设置。
+
 ### 编译模式与关键选项
 
 仅构建 L1 common 时，在同一 clang-cl / MSVC 环境中使用 `cmake -S . -B build/common-x64 -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=RelWithDebInfo -DUC_WIN_COMMON_ONLY=ON`，然后执行 `cmake --build build/common-x64`。x86 使用对应 MSVC 环境并追加 `-DCMAKE_C_FLAGS=-m32`。此入口生成 `ucwin_backend` 的 core 和 trace 对象，core 直接编入共用的 PE 导出读取。完整后端使用常规构建入口。

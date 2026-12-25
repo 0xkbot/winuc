@@ -221,6 +221,10 @@ API 绑定在承载 ABI 的监控范围内从实际目标地址出发。原导�
 
 每份索引的模块、目标、handler 和签名使用同一实际 ABI。PE32 的原生 NT 索引使用 AMD64 原生指针布局，PE32 调用者只接收本次执行需要的地址数值及日志输出。[PE32 的 AMD64 NT 观察](#pe32-的-amd64-nt-观察)
 
+### 注册节布局
+
+承载 ABI 的 `ucapi` 与 `ucsys` 注册节把定义指针放在起止哨兵之间。链接器合并各实现文件的输入段后，每个原生指针宽度的槽对应一项定义。普通模块绑定和 syscall 索引初始化按这个步长读取。MSVC 增量链接会在输入段之间预留空间，破坏这种布局。完整链接的配置见 [MSVC DLL 链接](../../guide.md#msvc-dll-链接)。
+
 ### 同址导出与转发别名规则
 
 同一 DLL 内同址直接导出和已解析的转发别名指向同一实际函数：导出记录各自保留所在 DLL 的导出名、序号和 RVA，落到同一实际地址时共用同一组 `target`、`hook` 和 `signature`。不为别名复制 handler 或签名，也不生成第二条 handler 记录。
@@ -503,10 +507,13 @@ typedef enum api_value_kind {
     API_VALUE_FLOAT,               // 已解码的声明浮点值
     API_VALUE_POINTER,             // element 描述指针目标类型
     API_VALUE_FUNCTION_POINTER,    // 显示地址及可识别名称，不执行目标
+    API_VALUE_SOCKADDR_POINTER,    // 用本次实参提供的字节长度展开 Windows 套接字地址
+    API_VALUE_BYTES_POINTER,       // 用本次实参提供的字节长度显示二进制数据
     API_VALUE_ANSI,                // ANSI 字符串指针或字节字符元素
     API_VALUE_UTF16,               // UTF-16 指针或双字节字符元素
     API_VALUE_ANSI_STRING,         // SDK 计数字节字符串成员布局
     API_VALUE_UNICODE_STRING,      // SDK 计数 UTF-16 字符串成员布局
+    API_VALUE_HOSTENT,             // 按 SDK 布局显示名称数组及定长网络地址数组
     API_VALUE_RECORD,             // fields 展开的结构体
     API_VALUE_UNION,              // 按 size 输出整个对象的原始字节，不遍历成员或解释指针
     API_VALUE_ARRAY               // count 个 element 组成的固定数组
@@ -551,7 +558,7 @@ typedef struct api_value_spec {
 } api_value_spec_t;
 typedef struct api_parameter {
     api_value_spec_t value;          // 生成器构造的形参类型及位置，入口实参采集和返回格式化共同消费
-    int text_extent;                 // 0 无，正数按字符、负数按字节，绝对值为形参序号从 1 开始
+    int extent;                      // 0 无，正数按字符、负数按字节，绝对值为形参序号从 1 开始
 } api_parameter_t;
 typedef struct api_signature {
     const char * name;      // 生成的完整符号/方法键；sigdb_find 匹配、日志打印
@@ -579,7 +586,7 @@ extern const size_t sigdb_x86_count;
 
 ```mermaid
 flowchart LR
-    SIGNATURE["api_signature_t<br/>name / count"] --> ARGS["args：api_parameter_t 数组<br/>value / text_extent"]
+    SIGNATURE["api_signature_t<br/>name / count"] --> ARGS["args：api_parameter_t 数组<br/>value / extent"]
     SIGNATURE --> RET["ret：api_value_spec_t<br/>type 为 NULL 时不读取返回值"]
     ARGS --> VALUE["api_value_spec_t"]
     RET --> VALUE
@@ -1030,6 +1037,9 @@ API 日志展示调用参数和返回值。共享格式化器遇到空指针或�
 | 当前 ABI 中的全 1 指针值 | PE32 显示 `0xffffffff`，AMD64 显示 `0xffffffffffffffff`，不解引用 |
 | ANSI / UTF-16 字符串指针 | `"内容"` / `L"内容"`，按本参数的字符串长度规则读取；ANSI 经 Windows ACP 转为 UTF-8 |
 | 字符串类参数的值非零且小于 0x10000 | `#n`（n 为十进制值），不解引用；覆盖 GetProcAddress 序号、MAKEINTRESOURCE 等整数形式名称 |
+| `sockaddr *` 输入 | 由该参数的 SAL 字节长度实参限定读取范围。`AF_INET` 显示 IPv4 地址和十进制端口，`AF_INET6` 显示 IPv6 地址、十进制端口和非零作用域 ID。地址族按 Windows 布局读取，地址和端口按网络字节序解释。长度未知、对象读不到完整地址结构或地址族没有对应格式时显示指针 |
+| Winsock 字节输入 | `send`、`sendto` 的载荷、`setsockopt` 的选项值和 `gethostbyaddr` 的地址使用声明中的字节长度，按地址递增顺序显示两位小写十六进制字节。`WSABUF` 显示 `len` 和 `buf` 地址，缓冲容量本身不表示实际传输字节数 |
+| `HOSTENT` | `h_name` 显示名称，`h_aliases` 展开至首个空指针。`h_addr_list` 按指针数组读到空指针，每项用 `h_length` 限定范围，按 `h_addrtype` 显示 IP 地址或原始字节。保留 `h_addrtype` 和 `h_length` |
 | ANSI_STRING / UNICODE_STRING | 保留各成员，Buffer 按本次 Length 展开为字符串，MaximumLength 不充当内容长度 |
 | 结构体及其指针 | `{成员=值, ...}`；嵌套结构和指向已知结构的指针继续按布局展开 |
 | 联合体及其指针 | 按目标 ABI 的完整对象大小，以地址递增顺序输出原始字节，如 `[01 00 00 00 00 00 00 00]`；每字节两位小写十六进制、以空格分隔，包含对象内填充；不遍历成员、不识别有效成员、不解引用其中的指针位模式 |
@@ -1058,6 +1068,10 @@ API 日志展示调用参数和返回值。共享格式化器遇到空指针或�
 成员和数组元素沿 SDK 布局按字节偏移读取并格式化；联合体按其 `api_value_type_t.size` 显示整个对象的原始字节，不按重叠成员解释。该规则同时用于参数、返回值、结构体内嵌、数组元素和匿名联合体；匿名结构仍展开子成员，匿名联合体保留为一个无成员名的字节块，不平铺其成员。指针地址从保存的实参值读取后，对已知结构体、联合体或数组以 GUEST 位置递归格式化；联合体到其对象字节为止。展开层数最多为 `CALL_FORMAT_POINTER_DEPTH`；更深的指针只打印地址，不写环引用标记。每个成员按实际布局读取。
 
 生成签名时，`_Out_…`、`_Outptr_…` 和 `_Deref_out_…` 指针参数只保留地址类型。ANSI / UTF-16 参数的 `_In_reads_…` 或 `_Inout_updates_…` 标注引用另一个整型实参作为长度时，返回日志从保存的实参取长度，按字符单元读取；`_bytes_` 形式先将字节数换算为字符单元数。其余 NUL 结尾字符串指针读取到首个 NUL。`ANSI_STRING` 与 `UNICODE_STRING` 的 `Buffer` 使用自身 `Length`。字段取址使用所在位置（本帧字节区或 guest 内存）的偏移和布局宽度。
+
+对于 `sockaddr *`，生成器从 `_In_reads_bytes_…` 读取实际字节长度的整型实参引用。`connect`、`bind` 和 `WSAConnect` 等声明由同一规则生成。返回日志使用保存的指针和长度读取地址族，再按该族的 SDK 结构布局展开。原调用消费原始实参，日志范围只限制本次观察。例如 `connect(0x238, {sa_family=AF_INET, address="180.178.32.178", port=62841}, 16) 返回=-1`。 [WSAAPI connect](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-connect) · [SOCKADDR_IN](https://learn.microsoft.com/en-us/windows/win32/api/ws2def/ns-ws2def-sockaddr_in) · [SOCKADDR_IN6](https://learn.microsoft.com/en-us/windows/win32/api/ws2ipdef/ns-ws2ipdef-sockaddr_in6_lh)
+
+字符指针的用途由实际声明决定。生成器为已知的 Winsock 字节输入绑定 SAL 长度，并为 `HOSTENT` 保留结构的内容类别。`HOSTENT` 的地址项按该对象内的长度解释，`WSABUF.buf` 只表达缓冲区地址。三种内容均在原 API 返回后观察。 [HOSTENT](https://learn.microsoft.com/en-us/windows/win32/api/winsock/ns-winsock-hostent) · [WSABUF](https://learn.microsoft.com/en-us/windows/win32/api/ws2def/ns-ws2def-wsabuf) · [send](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-send)
 
 参数的 ABI 采集与内容格式化分处入口和返回两个时点。入口取得逻辑实参值写入本次 pending 的自有字节区；返回从保存值起步，按既定类型和格式读取目标内容。字段宽度由生成的目标 ABI 布局决定，完整地址用于实际读取，不经过 common 观察或复制协议。函数指针名称在返回格式化时经 api 模块符号索引识别。行缓冲随内容增长，结构体层级和字符串不作固定截断；入口不形成跨调用的格式化文本。`call_format_wide` 提供本次 UTF-16 文本格式化，调用方使用后 common_free。
 
