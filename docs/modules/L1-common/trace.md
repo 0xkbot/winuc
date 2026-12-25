@@ -66,7 +66,7 @@ static void trace_write_line(HANDLE file, bool with_prefix, uint32_t tid, uint64
 flowchart TD
     COMMON[common_init 完成] --> INIT[trace_init：取得 cwd、建立 trace 目录]
     INIT --> OPEN[以追加方式打开 runtime-fault.log，再保存长期目录]
-    OPEN --> THREAD[runtime_thread_open：建立线程日志]
+    OPEN --> THREAD[runtime_thread_open：打开线程日志文件]
     OPEN --> DIAG[诊断通道可用：含线程日志建立前及 VEH]
     THREAD --> LOG[trace_log / trace_vlog]
     THREAD --> AMD64[wow64_native_trace：PE32 的 AMD64 handler]
@@ -100,7 +100,7 @@ API 的[调用结果行](../L2-runtime/api.md#调用结果记录)由 runtime 在
 
 ### 文件句柄
 
-诊断文件 `runtime-fault.log` 以 `FILE_APPEND_DATA / FILE_SHARE_READ / OPEN_ALWAYS / FILE_ATTRIBUTE_NORMAL` 打开。系统在文件末尾写入诊断，同一工作目录的后续进程继续使用此前内容。承载 ABI 和 PE32 的 AMD64 诊断借用同一句柄。
+诊断文件 `runtime-fault.log` 以 `FILE_APPEND_DATA / FILE_SHARE_READ / OPEN_ALWAYS / FILE_ATTRIBUTE_NORMAL` 打开。系统在文件末尾写入诊断。同一工作目录的后续进程在前一写入句柄关闭后打开文件并继续追加。承载 ABI 和 PE32 的 AMD64 诊断借用同一句柄。
 
 <a id="线程日志句柄声明"></a>
 
@@ -126,31 +126,34 @@ extern uint64_t trace_fault_file;
 
 ## 失败边界
 
-诊断文件建立所需的初始化操作实际失败时沿初始化前终止边界。之后日志写入的实际失败结束当次输出，调用方沿原接口返回或终止。
+诊断文件建立所需的初始化操作实际失败时沿初始化前终止边界。首次打开线程日志文件时，`runtime_thread_open` 将 `CreateFileW` 的返回值存入线程 TLS。打开失败时线程接入照常继续，TLS 保留 `INVALID_HANDLE_VALUE`，本线程后续写入仍使用该值。写入失败结束当次输出，调用方沿原接口返回或终止。见 [线程接入失败边界](../L2-runtime/thread.md#失败边界)。
 
 ### 致命终止
 
-WoW64 的 x86 和 AMD64 调用点使用当前 ABI 记录并终止。PE32 已预开 `runtime-fault.log` 后，在原 AMD64 初始化调用中定位本进程的 AMD64 ntdll，并先绑定 `__chkstk`、`NtWriteFile` 和 `NtTerminateProcess`。此时的定位或绑定失败携带原状态和操作名沿初始化调用返回，由原 x86 HOST 调用点记录并终止。入口绑定后，AMD64 致命失败通过 AMD64 `NtWriteFile` 写同一文件，通过 AMD64 `NtTerminateProcess` 以 `STATUS_UNSUCCESSFUL` 终止。
+WoW64 的诊断入口使用当前 ABI 写入并终止。PE32 已预开 `runtime-fault.log` 后，在原 AMD64 初始化调用中定位本进程的 AMD64 ntdll，并先绑定 `__chkstk`、`NtWriteFile` 和 `NtTerminateProcess`。定位失败返回 `STATUS_DLL_NOT_FOUND`，绑定失败返回 `STATUS_ENTRYPOINT_NOT_FOUND`，两者均携带操作名，由原 x86 HOST 调用点记录并终止。入口绑定后，`wow64_native_failure` 通过 AMD64 `NtWriteFile` 写同一文件，再通过 AMD64 `NtTerminateProcess` 以 `STATUS_UNSUCCESSFUL` 终止。
 
 ```mermaid
 flowchart TD
     INITFAIL[诊断建立前：私有堆创建或诊断文件打开所需操作失败] --> DIRECT[直接 TerminateProcess<br/>STATUS_UNSUCCESSFUL]
-    FAIL[诊断建立后：后端实际失败，发现处记录一次] --> BOUNDARY{原接口能否返回}
+    FAIL[承载 ABI：归诊断处理的后端失败] --> BOUNDARY{原接口能否返回}
     BOUNDARY -->|能| RECORD[common_failure_record：写 runtime-fault.log]
     RECORD --> RETURN[调用方按原接口清理、返回错误]
     BOUNDARY -->|不能| FATAL[common_failure_fatal：写 runtime-fault.log]
     FATAL --> DIRECT
     BINDFAIL64[AMD64 诊断入口绑定失败] -->|返回初始化调用方| FATAL
-    FAIL64[AMD64 诊断入口已绑定后的致命失败] --> FATAL64[wow64_native_failure：写 runtime-fault.log]
+    FAIL64[PE32 的 AMD64 诊断入口已绑定：归诊断处理的致命失败] --> FATAL64[wow64_native_failure：写 runtime-fault.log]
     FATAL64 --> DIRECT64[AMD64 NtTerminateProcess<br/>STATUS_UNSUCCESSFUL]
+    RAISE64[PE32 的 AMD64：正式 NtRaiseException 实际返回<br/>或候选 NX 页查询失败] --> STATUS64[RtlRaiseStatus 提交原 NTSTATUS]
     GUEST[guest 指令异常或普通 API 错误] --> WINDOWS[按原 Windows / UC 语义处理]
 ```
 
-诊断只消费发现处已有的操作名、原状态及必要地址、长度或现场标量。NTSTATUS 使用原值低 32 位，Win32 扩展错误使用发现处取得的 GetLastError；未定义扩展错误的接口记录实际返回值。例如：
+诊断消费操作名、状态及必要的地址、长度或现场标量。NTSTATUS 使用原值低 32 位，Win32 扩展错误使用失败处取得的 `GetLastError`。接口只有失败标记时，诊断可使用该操作定义的状态。私有堆分配失败记作 `STATUS_NO_MEMORY`，PE32 的 AMD64 展开表注册失败记作 `STATUS_UNSUCCESSFUL`。下面是创建 GUEST 栈失败的实际输出格式。
 
 ```c
-common_failure_record("runtime_failure operation=RtlCreateUserStack status=0x%016llx",
-    (unsigned long long)(uint32_t)status);
+common_failure_record("runtime_failure operation=RtlCreateUserStack status=0x%08x",
+    (unsigned)status);
 ```
 
-自有现场安装或正式故障投递的 NtContinue / NtRaiseException 实际返回、无法完成既定 NX 交接，均沿不可返回分支；断点初始化测量仍由 exception 消费真实返回。UC_CTL_WIN_INIT 创建 guest 栈失败记录 RtlCreateUserStack 原状态后返回 UC_ERR_NOMEM。其余后端资源和系统调用失败的分支由所属接口决定，日志不承担分类或恢复。诊断建立前的边界见 [core 初始化失败](core.md#初始化失败)。
+自有现场安装的 `NtContinue` 实际返回时，各路径按当前 ABI 记录原 NTSTATUS 并终止。正式故障投递的 `NtRaiseException` 实际返回时，承载 ABI 记录原 NTSTATUS 并终止，PE32 的 AMD64 路径沿原生 GUEST 帧用 `RtlRaiseStatus` 提交系统状态。候选受管 NX 的页查询失败时，承载 ABI 记录原 Win32 错误并终止，PE32 的 AMD64 VEH 用 `RtlRaiseStatus` 提交原 NTSTATUS。相关行为见[异常投递](../L2-runtime/exception.md#仿真指令故障向-windows-投递)及 [context 失败边界](../L2-runtime/context.md#失败边界)。
+
+`UC_CTL_WIN_INIT` 创建 GUEST 栈失败时，记录 `RtlCreateUserStack` 原状态，再返回 `UC_ERR_NOMEM`。其余后端资源和系统调用失败的分支由所属接口决定。诊断建立前的处理见 [core 初始化失败](core.md#初始化失败)。

@@ -8,8 +8,7 @@ static uint32_t view_perms(DWORD state, DWORD protection, region_execute_t execu
     if (state != MEM_COMMIT || (protection & (PAGE_GUARD | PAGE_NOACCESS))) return 0;
     if (executable == REGION_EXECUTE_ONLY) return UC_PROT_EXEC;
     uint32_t perms = executable == REGION_EXECUTE_READABLE ? UC_PROT_EXEC : 0;
-    if (protection & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
-        | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) perms |= UC_PROT_READ;
+    if (memory_protection_readable(protection)) perms |= UC_PROT_READ;
     if (protection & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) perms |= UC_PROT_WRITE;
     return perms;
 }

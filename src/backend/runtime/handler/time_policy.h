@@ -21,9 +21,21 @@
 
 enum { TIME_DELAY_MS = 50, TIME_DELAY_100NS = TIME_DELAY_MS * TIME_UNITS_PER_MS };
 
-static NTSTATUS time_nt_delay(__typeof__(&NtDelayExecution) original, BOOLEAN alertable,
-    PLARGE_INTEGER interval)
+#define TIME_NT_HANDLERS(X) \
+    X(DELAY_EXECUTION, NtDelayExecution, hook_ntdll_nt_delay_execution, \
+      (BOOLEAN alertable, PLARGE_INTEGER interval), 2, 0) \
+    X(QUERY_SYSTEM_TIME, NtQuerySystemTime, hook_ntdll_nt_query_system_time, \
+      (PLARGE_INTEGER system_time), 1, 0) \
+    X(QUERY_PERFORMANCE_COUNTER, NtQueryPerformanceCounter, hook_ntdll_nt_query_performance_counter, \
+      (PLARGE_INTEGER counter, PLARGE_INTEGER frequency), 2, 0)
+
+API_NT_HANDLERS(TIME_NT_HANDLERS);
+#undef TIME_NT_HANDLERS
+
+/* Shorten eligible relative delays and advance the runtime clock after successful completion. */
+static NTSTATUS NTAPI hook_ntdll_nt_delay_execution(BOOLEAN alertable, PLARGE_INTEGER interval)
 {
+    __typeof__(&NtDelayExecution) original = hook_ntdll_nt_delay_execution_original();
     if (alertable || !interval)
         return original(alertable, interval);
 
@@ -41,9 +53,10 @@ static NTSTATUS time_nt_delay(__typeof__(&NtDelayExecution) original, BOOLEAN al
     return result;
 }
 
-static NTSTATUS time_nt_query_wall(__typeof__(&NtQuerySystemTime) original, PLARGE_INTEGER system_time)
+/* Replace a successful NT time query with the runtime wall clock. */
+static NTSTATUS NTAPI hook_ntdll_nt_query_system_time(PLARGE_INTEGER system_time)
 {
-    NTSTATUS result = original(system_time);
+    NTSTATUS result = hook_ntdll_nt_query_system_time_original()(system_time);
     if (NT_SUCCESS(result)) {
         system_time->QuadPart = (LONGLONG)time_wall();
         time_trace("NtQuerySystemTime 时间改写：time=%lld", system_time->QuadPart);
@@ -51,10 +64,10 @@ static NTSTATUS time_nt_query_wall(__typeof__(&NtQuerySystemTime) original, PLAR
     return result;
 }
 
-static NTSTATUS time_nt_query_qpc(__typeof__(&NtQueryPerformanceCounter) original,
-    PLARGE_INTEGER counter, PLARGE_INTEGER frequency)
+/* Replace a successful NT counter value and preserve the system frequency. */
+static NTSTATUS NTAPI hook_ntdll_nt_query_performance_counter(PLARGE_INTEGER counter, PLARGE_INTEGER frequency)
 {
-    NTSTATUS result = original(counter, frequency);
+    NTSTATUS result = hook_ntdll_nt_query_performance_counter_original()(counter, frequency);
     if (NT_SUCCESS(result)) {
         counter->QuadPart = (LONGLONG)time_qpc();
         time_trace("NtQueryPerformanceCounter 时间改写：counter=%lld", counter->QuadPart);

@@ -21,7 +21,7 @@ typedef struct runtime_thread_record {
     BYTE * teb;
     uc_engine * runtime_thread_uc;   /* 唯一 Uc 权威槽；Uc 建立写入，关闭或线程回收清除；执行开始/停止/返回不改写。 */
     struct runtime_thread_record * next; /* 身份链指针，身份叶锁内维护；仅借用各线程记录。 */
-    runtime_cache_registration_t cache;      /* 缓存登记节点；cache 叶锁保护，见 [cache](memory/cache.md#缓存事件与登记内部声明)。 */
+    runtime_cache_registration_t cache;      /* 缓存登记节点；访问见 [cache](memory/cache.md#缓存事件与登记内部声明)。 */
 } runtime_thread_record_t;
 /* runtime.h；HOST 承载版本在 runtime/thread.c 唯一定义变量 runtime_host_tls_block。
  * thread_log_file 为首字段，trace 经 common_thread_tls 按 uint64_t 读取块首句柄；其余字段归各模块所有。 */
@@ -185,6 +185,11 @@ typedef struct runtime_exit_input {
 
 /* Unicorn integration: existing PageDesc membership and callback exit handling. */
 bool uc_win_page_has_code(struct uc_struct * uc, uint64_t page);
+/* 所属 HOST 的 MEM hook 返回；jit_return 定位调用者的 TB。无项目锁。 */
 void uc_win_hook_return(uc_engine * uc, uintptr_t jit_return, unsigned flush_count, bool counted);
+struct TranslationBlock;
+/* 所属 HOST 的 CODE/BLOCK hook 返回；tb 由生成点借用，flush_count 匹配时才读取。无项目锁。 */
+void uc_win_hook_return_tb(uc_engine * uc, struct TranslationBlock * tb,
+                           unsigned flush_count, bool counted);
 
 #endif

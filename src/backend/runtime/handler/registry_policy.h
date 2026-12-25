@@ -20,9 +20,60 @@
 
 static const hardware_registry_directory_t *registry_nt_directory(HANDLE key);
 
-static NTSTATUS registry_nt_query_value(__typeof__(&NtQueryValueKey) original,
-    HANDLE key, PUNICODE_STRING name, ULONG info_class, PVOID output, ULONG length, PULONG returned)
+#define REGISTRY_NT_HANDLERS(X) \
+    X(QUERY_VALUE_KEY, NtQueryValueKey, hook_ntdll_nt_query_value_key, \
+      (HANDLE key, PUNICODE_STRING name, ULONG info_class, PVOID output, \
+       ULONG length, PULONG returned), 6, 2)
+
+API_NT_HANDLERS(REGISTRY_NT_HANDLERS);
+#undef REGISTRY_NT_HANDLERS
+
+/* Deliver the selected NT value layout, including partial output and required byte count. */
+static NTSTATUS registry_write_nt_value(PUNICODE_STRING name, USHORT name_bytes, ULONG info_class,
+    const hardware_value_t *value, PVOID output, ULONG length, PULONG returned)
 {
+    ULONG header[5] = {0};
+    ULONG base = 0, data_offset = 0;
+    bool full = info_class == 1 || info_class == 3;
+    if (full) {
+        ULONG padding = info_class == 3 ? 7 : 3;
+        base = sizeof(header);
+        data_offset = (base + name_bytes + padding) & ~padding;
+        header[1] = value->type;
+        header[2] = data_offset;
+        header[3] = value->length;
+        header[4] = name_bytes;
+    } else if (info_class == 2) {
+        base = data_offset = 12;
+        header[1] = value->type;
+        header[2] = value->length;
+    } else {
+        base = data_offset = 8;
+        header[0] = value->type;
+        header[1] = value->length;
+    }
+
+    ULONG required = data_offset + value->length;
+    if (returned)
+        *returned = required;
+    if (length < base)
+        return (NTSTATUS)0xc0000023u;
+    ULONG copied = length < required ? length : required;
+    memset(output, 0, copied);
+    memcpy(output, header, base);
+    if (full && copied > base)
+        memcpy((BYTE *)output + base, name->Buffer, copied - base < name_bytes ? copied - base : name_bytes);
+    if (copied > data_offset)
+        memcpy((BYTE *)output + data_offset, value->bytes, copied - data_offset);
+    registry_trace("NtQueryValueKey 画像生成：class=%lu，bytes=%lu", info_class, copied);
+    return length < required ? (NTSTATUS)0x80000005u : 0;
+}
+
+/* Answer covered keys and information classes from the profile. The system handles other queries. */
+static NTSTATUS NTAPI hook_ntdll_nt_query_value_key(HANDLE key, PUNICODE_STRING name,
+    ULONG info_class, PVOID output, ULONG length, PULONG returned)
+{
+    __typeof__(&NtQueryValueKey) original = hook_ntdll_nt_query_value_key_original();
     const hardware_registry_directory_t *directory = info_class >= 1 && info_class <= 4
         ? registry_nt_directory(key) : NULL;
     if (!directory)
@@ -38,41 +89,7 @@ static NTSTATUS registry_nt_query_value(__typeof__(&NtQueryValueKey) original,
     if (!matched)
         return (NTSTATUS)0xc0000034u;
 
-    ULONG header[5] = {0};
-    ULONG base = 0, data_offset = 0;
-    bool full = info_class == 1 || info_class == 3;
-    if (full) {
-        ULONG padding = info_class == 3 ? 7 : 3;
-        base = sizeof(header);
-        data_offset = (base + name_bytes + padding) & ~padding;
-        header[1] = value.type;
-        header[2] = data_offset;
-        header[3] = value.length;
-        header[4] = name_bytes;
-    } else if (info_class == 2) {
-        base = data_offset = 12;
-        header[1] = value.type;
-        header[2] = value.length;
-    } else {
-        base = data_offset = 8;
-        header[0] = value.type;
-        header[1] = value.length;
-    }
-
-    ULONG required = data_offset + value.length;
-    if (returned)
-        *returned = required;
-    if (length < base)
-        return (NTSTATUS)0xc0000023u;
-    ULONG copied = length < required ? length : required;
-    memset(output, 0, copied);
-    memcpy(output, header, base);
-    if (full && copied > base)
-        memcpy((BYTE *)output + base, name->Buffer, copied - base < name_bytes ? copied - base : name_bytes);
-    if (copied > data_offset)
-        memcpy((BYTE *)output + data_offset, value.bytes, copied - data_offset);
-    registry_trace("NtQueryValueKey 画像生成：class=%lu，bytes=%lu", info_class, copied);
-    return length < required ? (NTSTATUS)0x80000005u : 0;
+    return registry_write_nt_value(name, name_bytes, info_class, &value, output, length, returned);
 }
 
 #undef registry_alloc

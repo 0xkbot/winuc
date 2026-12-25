@@ -1,6 +1,7 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
 #include "../runtime.h"
+#include <stdatomic.h>
 
 /* 登记节点未消费事件达到上限时折叠为该 Uc 的全清请求。 */
 enum { CACHE_PENDING_LIMIT = 64 };
@@ -9,6 +10,7 @@ static SRWLOCK cache_lock = SRWLOCK_INIT;
 static runtime_cache_registration_t * cache_registrations = NULL;
 static runtime_cache_event_t * events_head = NULL;
 static runtime_cache_event_t * events_tail = NULL;
+static runtime_cache_event_t local_flush_marker;
 
 static runtime_cache_event_t * cache_retire(void)
 {
@@ -33,16 +35,16 @@ static void cache_publish(uint64_t begin, uint64_t end, bool all)
     runtime_host_tls_t * tls = common_thread_tls();
     AcquireSRWLockExclusive(&cache_lock);
     for (runtime_cache_registration_t * node = cache_registrations; node; node = node->next) {
-        if (!node->flush_all) {
+        runtime_cache_event_t * pending = atomic_load_explicit(&node->pending, memory_order_relaxed);
+        if (pending != &local_flush_marker) {
             unsigned count = 0;
-            for (runtime_cache_event_t * item = node->pending; item; item = item->next) ++count;
+            for (runtime_cache_event_t * item = pending; item; item = item->next) ++count;
             if (count + 1 >= CACHE_PENDING_LIMIT) {
-                for (runtime_cache_event_t * item = node->pending; item; item = item->next) --item->readers;
-                node->pending = NULL;
-                node->flush_all = true;
+                for (runtime_cache_event_t * item = pending; item; item = item->next) --item->readers;
+                atomic_store_explicit(&node->pending, &local_flush_marker, memory_order_release);
             } else {
-                if (!node->pending) node->pending = event;
                 ++event->readers;
+                if (!pending) atomic_store_explicit(&node->pending, event, memory_order_release);
             }
         }
         runtime_thread_record_t * record = (runtime_thread_record_t *)((BYTE *)node - offsetof(runtime_thread_record_t, cache));
@@ -70,7 +72,8 @@ void runtime_cache_attach(void)
     runtime_host_tls_t * tls = common_thread_tls();
     runtime_cache_registration_t * node = &tls->record.cache;
     AcquireSRWLockExclusive(&cache_lock);
-    *node = (runtime_cache_registration_t){.next = cache_registrations};
+    node->next = cache_registrations;
+    atomic_init(&node->pending, NULL);
     cache_registrations = node;
     ReleaseSRWLockExclusive(&cache_lock);
 }
@@ -82,8 +85,12 @@ void runtime_cache_detach(void)
     runtime_cache_registration_t ** link = &cache_registrations;
     while (*link != node) link = &(*link)->next;
     *link = node->next;
-    for (runtime_cache_event_t * event = node->pending; event; event = event->next) --event->readers;
-    *node = (runtime_cache_registration_t){0};
+    runtime_cache_event_t * pending = atomic_load_explicit(&node->pending, memory_order_relaxed);
+    if (pending != &local_flush_marker) {
+        for (runtime_cache_event_t * event = pending; event; event = event->next) --event->readers;
+    }
+    node->next = NULL;
+    atomic_store_explicit(&node->pending, NULL, memory_order_relaxed);
     runtime_cache_event_t * reclaim = cache_retire();
     ReleaseSRWLockExclusive(&cache_lock);
     cache_events_free(reclaim);
@@ -93,19 +100,17 @@ void runtime_cache_sync(uc_engine * uc)
 {
     runtime_host_tls_t * tls = common_thread_tls();
     runtime_cache_registration_t * node = &tls->record.cache;
+    if (!atomic_load_explicit(&node->pending, memory_order_acquire)) return;
     AcquireSRWLockExclusive(&cache_lock);
-    runtime_cache_event_t * first = node->pending;
-    runtime_cache_event_t * last = first ? events_tail : NULL;
-    bool flush_all = node->flush_all;
-    node->pending = NULL;
-    node->flush_all = false;
+    runtime_cache_event_t * first = atomic_load_explicit(&node->pending, memory_order_relaxed);
+    runtime_cache_event_t * last = events_tail;
+    atomic_store_explicit(&node->pending, NULL, memory_order_relaxed);
     ReleaseSRWLockExclusive(&cache_lock);
-    if (flush_all) {
+    if (first == &local_flush_marker) {
         uc->tb_flush(uc);
         uc->tcg_flush_tlb(uc);
         return;
     }
-    if (!first) return;
     for (runtime_cache_event_t * event = first;; event = event->next) {
         if (event->all) uc->tb_flush(uc);
         else uc->uc_invalidate_tb(uc, event->begin, event->end - event->begin);

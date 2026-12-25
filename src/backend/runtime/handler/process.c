@@ -2,10 +2,10 @@
 #include "uc_priv.h"
 #include "../runtime.h"
 #include "backend/runtime/handler/hardware/hardware.h"
-#include "process_policy.h"
 #include <wchar.h>
 #include <psapi.h>
 #include "sigdb_exports.h"
+#include "process_policy.h"
 
 /* Consume the current PEB identity; the loader owns its replacement and lifetime. */
 static bool sample_module(gaddr_t module)
@@ -22,6 +22,8 @@ static bool sample_module(gaddr_t module)
     }
     return runtime_image_module != 0 && module == runtime_image_module;
 }
+
+/* Format the selected module path with the ordinary or Ex truncation result. */
 static DWORD put_name(void *out, uint64_t unit, const void *text, uint64_t len, DWORD size, bool ex)
 {
     if (!size) {
@@ -40,10 +42,14 @@ static DWORD put_name(void *out, uint64_t unit, const void *text, uint64_t len, 
     }
     return (DWORD)len;
 }
+
+/* Write the runtime path in UTF-16 directly from its current storage. */
 static DWORD put_name_w(LPWSTR name, DWORD size, bool ex)
 {
     return put_name(name, sizeof(wchar_t), runtime_image_path, wcslen(runtime_image_path), size, ex);
 }
+
+/* Convert the path for the ANSI caller and free the temporary text in this frame. */
 static DWORD put_name_a(LPSTR name, DWORD size, bool ex)
 {
     int length = WideCharToMultiByte(CP_ACP, 0, runtime_image_path, -1, NULL, 0, NULL, NULL);
@@ -97,48 +103,61 @@ static BOOL WINAPI hook_kernelbase_is_debugger_present(void);
 static BOOL WINAPI hook_kernelbase_check_remote_debugger_present(HANDLE process, PBOOL present);
 static BOOL WINAPI hook_kernelbase_get_process_affinity_mask(HANDLE process, PDWORD_PTR process_mask,
                                                              PDWORD_PTR system_mask);
-static NTSTATUS NTAPI hook_ntdll_nt_query_information_process(HANDLE process, PROCESSINFOCLASS info_class,
-                                                              PVOID info, ULONG length, PULONG returned);
+
+enum {
+    PROCESS_GET_MODULE_FILE_NAME_A,
+    PROCESS_GET_MODULE_FILE_NAME_EX_A,
+    PROCESS_GET_MODULE_FILE_NAME_W,
+    PROCESS_GET_MODULE_FILE_NAME_EX_W,
+    PROCESS_IS_DEBUGGER_PRESENT,
+    PROCESS_CHECK_REMOTE_DEBUGGER_PRESENT,
+    PROCESS_GET_AFFINITY_MASK,
+};
+
+enum {
+    PROCESS_PSAPI_GET_MODULE_FILE_NAME_EX_A,
+    PROCESS_PSAPI_GET_MODULE_FILE_NAME_EX_W,
+};
+
 static api_export_define_t kernel32_exports[] = {
-    API_EXPORT(GetModuleFileNameA, hook_kernel32_get_module_file_name_a),
-    API_EXPORT(K32GetModuleFileNameExA, hook_kernel32_k32_get_module_file_name_ex_a),
-    API_EXPORT(GetModuleFileNameW, hook_kernel32_get_module_file_name_w),
-    API_EXPORT(K32GetModuleFileNameExW, hook_kernel32_k32_get_module_file_name_ex_w),
-    API_EXPORT(IsDebuggerPresent, hook_kernel32_is_debugger_present),
-    API_EXPORT(CheckRemoteDebuggerPresent, hook_kernel32_check_remote_debugger_present),
-    API_EXPORT(GetProcessAffinityMask, hook_kernel32_get_process_affinity_mask),
+    [PROCESS_GET_MODULE_FILE_NAME_A] = API_EXPORT(GetModuleFileNameA, hook_kernel32_get_module_file_name_a),
+    [PROCESS_GET_MODULE_FILE_NAME_EX_A] = API_EXPORT(K32GetModuleFileNameExA, hook_kernel32_k32_get_module_file_name_ex_a),
+    [PROCESS_GET_MODULE_FILE_NAME_W] = API_EXPORT(GetModuleFileNameW, hook_kernel32_get_module_file_name_w),
+    [PROCESS_GET_MODULE_FILE_NAME_EX_W] = API_EXPORT(K32GetModuleFileNameExW, hook_kernel32_k32_get_module_file_name_ex_w),
+    [PROCESS_IS_DEBUGGER_PRESENT] = API_EXPORT(IsDebuggerPresent, hook_kernel32_is_debugger_present),
+    [PROCESS_CHECK_REMOTE_DEBUGGER_PRESENT] = API_EXPORT(CheckRemoteDebuggerPresent, hook_kernel32_check_remote_debugger_present),
+    [PROCESS_GET_AFFINITY_MASK] = API_EXPORT(GetProcessAffinityMask, hook_kernel32_get_process_affinity_mask),
 };
 API_EXPORT_MODULE(L"kernel32.dll", kernel32_exports);
 static api_export_define_t kernelbase_exports[] = {
-    API_EXPORT(GetModuleFileNameA, hook_kernelbase_get_module_file_name_a),
-    API_EXPORT(K32GetModuleFileNameExA, hook_kernelbase_k32_get_module_file_name_ex_a),
-    API_EXPORT(GetModuleFileNameW, hook_kernelbase_get_module_file_name_w),
-    API_EXPORT(K32GetModuleFileNameExW, hook_kernelbase_k32_get_module_file_name_ex_w),
-    API_EXPORT(IsDebuggerPresent, hook_kernelbase_is_debugger_present),
-    API_EXPORT(CheckRemoteDebuggerPresent, hook_kernelbase_check_remote_debugger_present),
-    API_EXPORT(GetProcessAffinityMask, hook_kernelbase_get_process_affinity_mask),
+    [PROCESS_GET_MODULE_FILE_NAME_A] = API_EXPORT(GetModuleFileNameA, hook_kernelbase_get_module_file_name_a),
+    [PROCESS_GET_MODULE_FILE_NAME_EX_A] = API_EXPORT(K32GetModuleFileNameExA, hook_kernelbase_k32_get_module_file_name_ex_a),
+    [PROCESS_GET_MODULE_FILE_NAME_W] = API_EXPORT(GetModuleFileNameW, hook_kernelbase_get_module_file_name_w),
+    [PROCESS_GET_MODULE_FILE_NAME_EX_W] = API_EXPORT(K32GetModuleFileNameExW, hook_kernelbase_k32_get_module_file_name_ex_w),
+    [PROCESS_IS_DEBUGGER_PRESENT] = API_EXPORT(IsDebuggerPresent, hook_kernelbase_is_debugger_present),
+    [PROCESS_CHECK_REMOTE_DEBUGGER_PRESENT] = API_EXPORT(CheckRemoteDebuggerPresent, hook_kernelbase_check_remote_debugger_present),
+    [PROCESS_GET_AFFINITY_MASK] = API_EXPORT(GetProcessAffinityMask, hook_kernelbase_get_process_affinity_mask),
 };
 API_EXPORT_MODULE(L"kernelbase.dll", kernelbase_exports);
 static api_export_define_t psapi_exports[] = {
-    API_EXPORT(GetModuleFileNameExA, hook_psapi_get_module_file_name_ex_a),
-    API_EXPORT(GetModuleFileNameExW, hook_psapi_get_module_file_name_ex_w),
+    [PROCESS_PSAPI_GET_MODULE_FILE_NAME_EX_A] = API_EXPORT(GetModuleFileNameExA, hook_psapi_get_module_file_name_ex_a),
+    [PROCESS_PSAPI_GET_MODULE_FILE_NAME_EX_W] = API_EXPORT(GetModuleFileNameExW, hook_psapi_get_module_file_name_ex_w),
 };
 API_EXPORT_MODULE(L"psapi.dll", psapi_exports);
-static api_export_define_t ntdll_exports[] = {
-    API_EXPORT(NtQueryInformationProcess, hook_ntdll_nt_query_information_process),
-};
-API_EXPORT_MODULE(L"ntdll.dll", ntdll_exports);
 
+/* kernel32: Return the original sample path in ANSI for the selected module. */
 static DWORD WINAPI hook_kernel32_get_module_file_name_a(HMODULE module, LPSTR name, DWORD size)
 {
     if (sample_module((uintptr_t)module)) {
         trace_log("GetModuleFileNameA 样本原路径");
         return put_name_a(name, size, false);
     }
-    return ((DWORD(WINAPI *)(HMODULE module, LPSTR name, DWORD size))kernel32_exports[0].function->target)(
-        module, name, size);
+    __typeof__(&GetModuleFileNameA) original =
+        (__typeof__(&GetModuleFileNameA))kernel32_exports[PROCESS_GET_MODULE_FILE_NAME_A].function->target;
+    return original(module, name, size);
 }
 
+/* kernel32: Replace the ANSI path only for the sample module of the current process. */
 static DWORD WINAPI hook_kernel32_k32_get_module_file_name_ex_a(HANDLE process, HMODULE module, LPSTR name,
                                                                 DWORD size)
 {
@@ -146,20 +165,24 @@ static DWORD WINAPI hook_kernel32_k32_get_module_file_name_ex_a(HANDLE process, 
         trace_log("K32GetModuleFileNameExA 样本原路径");
         return put_name_a(name, size, true);
     }
-    return ((DWORD(WINAPI *)(HANDLE process, HMODULE module, LPSTR name, DWORD size))kernel32_exports[1]
-                .function->target)(process, module, name, size);
+    __typeof__(&K32GetModuleFileNameExA) original =
+        (__typeof__(&K32GetModuleFileNameExA))kernel32_exports[PROCESS_GET_MODULE_FILE_NAME_EX_A].function->target;
+    return original(process, module, name, size);
 }
 
+/* kernel32: Return the original sample path in UTF-16 for the selected module. */
 static DWORD WINAPI hook_kernel32_get_module_file_name_w(HMODULE module, LPWSTR name, DWORD size)
 {
     if (sample_module((uintptr_t)module)) {
         trace_log("GetModuleFileNameW 样本原路径");
         return put_name_w(name, size, false);
     }
-    return ((DWORD(WINAPI *)(HMODULE module, LPWSTR name, DWORD size))kernel32_exports[2].function->target)(
-        module, name, size);
+    __typeof__(&GetModuleFileNameW) original =
+        (__typeof__(&GetModuleFileNameW))kernel32_exports[PROCESS_GET_MODULE_FILE_NAME_W].function->target;
+    return original(module, name, size);
 }
 
+/* kernel32: Replace the UTF-16 path only for the sample module of the current process. */
 static DWORD WINAPI hook_kernel32_k32_get_module_file_name_ex_w(HANDLE process, HMODULE module, LPWSTR name,
                                                                 DWORD size)
 {
@@ -167,20 +190,24 @@ static DWORD WINAPI hook_kernel32_k32_get_module_file_name_ex_w(HANDLE process, 
         trace_log("K32GetModuleFileNameExW 样本原路径");
         return put_name_w(name, size, true);
     }
-    return ((DWORD(WINAPI *)(HANDLE process, HMODULE module, LPWSTR name, DWORD size))kernel32_exports[3]
-                .function->target)(process, module, name, size);
+    __typeof__(&K32GetModuleFileNameExW) original =
+        (__typeof__(&K32GetModuleFileNameExW))kernel32_exports[PROCESS_GET_MODULE_FILE_NAME_EX_W].function->target;
+    return original(process, module, name, size);
 }
 
+/* kernelbase: Return the original sample path in ANSI for the selected module. */
 static DWORD WINAPI hook_kernelbase_get_module_file_name_a(HMODULE module, LPSTR name, DWORD size)
 {
     if (sample_module((uintptr_t)module)) {
         trace_log("GetModuleFileNameA 样本原路径");
         return put_name_a(name, size, false);
     }
-    return ((DWORD(WINAPI *)(HMODULE module, LPSTR name, DWORD size))kernelbase_exports[0].function->target)(
-        module, name, size);
+    __typeof__(&GetModuleFileNameA) original =
+        (__typeof__(&GetModuleFileNameA))kernelbase_exports[PROCESS_GET_MODULE_FILE_NAME_A].function->target;
+    return original(module, name, size);
 }
 
+/* kernelbase: Replace the ANSI path only for the sample module of the current process. */
 static DWORD WINAPI hook_kernelbase_k32_get_module_file_name_ex_a(HANDLE process, HMODULE module, LPSTR name,
                                                                   DWORD size)
 {
@@ -188,20 +215,24 @@ static DWORD WINAPI hook_kernelbase_k32_get_module_file_name_ex_a(HANDLE process
         trace_log("K32GetModuleFileNameExA 样本原路径");
         return put_name_a(name, size, true);
     }
-    return ((DWORD(WINAPI *)(HANDLE process, HMODULE module, LPSTR name, DWORD size))kernelbase_exports[1]
-                .function->target)(process, module, name, size);
+    __typeof__(&K32GetModuleFileNameExA) original =
+        (__typeof__(&K32GetModuleFileNameExA))kernelbase_exports[PROCESS_GET_MODULE_FILE_NAME_EX_A].function->target;
+    return original(process, module, name, size);
 }
 
+/* kernelbase: Return the original sample path in UTF-16 for the selected module. */
 static DWORD WINAPI hook_kernelbase_get_module_file_name_w(HMODULE module, LPWSTR name, DWORD size)
 {
     if (sample_module((uintptr_t)module)) {
         trace_log("GetModuleFileNameW 样本原路径");
         return put_name_w(name, size, false);
     }
-    return ((DWORD(WINAPI *)(HMODULE module, LPWSTR name, DWORD size))kernelbase_exports[2].function->target)(
-        module, name, size);
+    __typeof__(&GetModuleFileNameW) original =
+        (__typeof__(&GetModuleFileNameW))kernelbase_exports[PROCESS_GET_MODULE_FILE_NAME_W].function->target;
+    return original(module, name, size);
 }
 
+/* kernelbase: Replace the UTF-16 path only for the sample module of the current process. */
 static DWORD WINAPI hook_kernelbase_k32_get_module_file_name_ex_w(HANDLE process, HMODULE module, LPWSTR name,
                                                                   DWORD size)
 {
@@ -209,10 +240,12 @@ static DWORD WINAPI hook_kernelbase_k32_get_module_file_name_ex_w(HANDLE process
         trace_log("K32GetModuleFileNameExW 样本原路径");
         return put_name_w(name, size, true);
     }
-    return ((DWORD(WINAPI *)(HANDLE process, HMODULE module, LPWSTR name, DWORD size))kernelbase_exports[3]
-                .function->target)(process, module, name, size);
+    __typeof__(&K32GetModuleFileNameExW) original =
+        (__typeof__(&K32GetModuleFileNameExW))kernelbase_exports[PROCESS_GET_MODULE_FILE_NAME_EX_W].function->target;
+    return original(process, module, name, size);
 }
 
+/* psapi: Replace the ANSI path only for the sample module of the current process. */
 static DWORD WINAPI hook_psapi_get_module_file_name_ex_a(HANDLE process, HMODULE module, LPSTR name,
                                                          DWORD size)
 {
@@ -220,10 +253,12 @@ static DWORD WINAPI hook_psapi_get_module_file_name_ex_a(HANDLE process, HMODULE
         trace_log("GetModuleFileNameExA 样本原路径");
         return put_name_a(name, size, true);
     }
-    return ((DWORD(WINAPI *)(HANDLE process, HMODULE module, LPSTR name, DWORD size))psapi_exports[0]
-                .function->target)(process, module, name, size);
+    __typeof__(&GetModuleFileNameExA) original =
+        (__typeof__(&GetModuleFileNameExA))psapi_exports[PROCESS_PSAPI_GET_MODULE_FILE_NAME_EX_A].function->target;
+    return original(process, module, name, size);
 }
 
+/* psapi: Replace the UTF-16 path only for the sample module of the current process. */
 static DWORD WINAPI hook_psapi_get_module_file_name_ex_w(HANDLE process, HMODULE module, LPWSTR name,
                                                          DWORD size)
 {
@@ -231,16 +266,19 @@ static DWORD WINAPI hook_psapi_get_module_file_name_ex_w(HANDLE process, HMODULE
         trace_log("GetModuleFileNameExW 样本原路径");
         return put_name_w(name, size, true);
     }
-    return ((DWORD(WINAPI *)(HANDLE process, HMODULE module, LPWSTR name, DWORD size))psapi_exports[1]
-                .function->target)(process, module, name, size);
+    __typeof__(&GetModuleFileNameExW) original =
+        (__typeof__(&GetModuleFileNameExW))psapi_exports[PROCESS_PSAPI_GET_MODULE_FILE_NAME_EX_W].function->target;
+    return original(process, module, name, size);
 }
 
+/* kernel32: Report the configured debugger state for the current process. */
 static BOOL WINAPI hook_kernel32_is_debugger_present(void)
 {
     trace_log("IsDebuggerPresent 反调试改写");
     return FALSE;
 }
 
+/* kernel32: Apply the configured debugger state to self queries and delegate other handles. */
 static BOOL WINAPI hook_kernel32_check_remote_debugger_present(HANDLE process, PBOOL present)
 {
     if (NtCompareObjects(process, GetCurrentProcess()) == 0) {
@@ -248,16 +286,18 @@ static BOOL WINAPI hook_kernel32_check_remote_debugger_present(HANDLE process, P
         trace_log("CheckRemoteDebuggerPresent 反调试改写");
         return TRUE;
     }
-    return ((BOOL(WINAPI *)(HANDLE process, PBOOL present))kernel32_exports[5].function->target)(process,
-                                                                                                 present);
+    __typeof__(&CheckRemoteDebuggerPresent) original =
+        (__typeof__(&CheckRemoteDebuggerPresent))kernel32_exports[PROCESS_CHECK_REMOTE_DEBUGGER_PRESENT].function->target;
+    return original(process, present);
 }
 
+/* kernel32: Keep the original BOOL and process mask, and apply the profile to the self system mask. */
 static BOOL WINAPI hook_kernel32_get_process_affinity_mask(HANDLE process, PDWORD_PTR process_mask,
                                                            PDWORD_PTR system_mask)
 {
-    BOOL result =
-        ((BOOL(WINAPI *)(HANDLE process, PDWORD_PTR process_mask, PDWORD_PTR system_mask))kernel32_exports[6]
-             .function->target)(process, process_mask, system_mask);
+    __typeof__(&GetProcessAffinityMask) original =
+        (__typeof__(&GetProcessAffinityMask))kernel32_exports[PROCESS_GET_AFFINITY_MASK].function->target;
+    BOOL result = original(process, process_mask, system_mask);
     if (NtCompareObjects(process, GetCurrentProcess()) == 0) {
         *system_mask = (DWORD_PTR)hardware_processor_mask();
         trace_log("GetProcessAffinityMask 系统掩码画像");
@@ -265,12 +305,14 @@ static BOOL WINAPI hook_kernel32_get_process_affinity_mask(HANDLE process, PDWOR
     return result;
 }
 
+/* kernelbase: Report the configured debugger state for the current process. */
 static BOOL WINAPI hook_kernelbase_is_debugger_present(void)
 {
     trace_log("IsDebuggerPresent 反调试改写");
     return FALSE;
 }
 
+/* kernelbase: Apply the configured debugger state to self queries and delegate other handles. */
 static BOOL WINAPI hook_kernelbase_check_remote_debugger_present(HANDLE process, PBOOL present)
 {
     if (NtCompareObjects(process, GetCurrentProcess()) == 0) {
@@ -278,34 +320,21 @@ static BOOL WINAPI hook_kernelbase_check_remote_debugger_present(HANDLE process,
         trace_log("CheckRemoteDebuggerPresent 反调试改写");
         return TRUE;
     }
-    return ((BOOL(WINAPI *)(HANDLE process, PBOOL present))kernelbase_exports[5].function->target)(process,
-                                                                                                   present);
+    __typeof__(&CheckRemoteDebuggerPresent) original =
+        (__typeof__(&CheckRemoteDebuggerPresent))kernelbase_exports[PROCESS_CHECK_REMOTE_DEBUGGER_PRESENT].function->target;
+    return original(process, present);
 }
 
+/* kernelbase: Keep the original BOOL and process mask, and apply the profile to the self system mask. */
 static BOOL WINAPI hook_kernelbase_get_process_affinity_mask(HANDLE process, PDWORD_PTR process_mask,
                                                              PDWORD_PTR system_mask)
 {
-    BOOL result = ((BOOL(WINAPI *)(HANDLE process, PDWORD_PTR process_mask,
-                                   PDWORD_PTR system_mask))kernelbase_exports[6]
-                       .function->target)(process, process_mask, system_mask);
+    __typeof__(&GetProcessAffinityMask) original =
+        (__typeof__(&GetProcessAffinityMask))kernelbase_exports[PROCESS_GET_AFFINITY_MASK].function->target;
+    BOOL result = original(process, process_mask, system_mask);
     if (NtCompareObjects(process, GetCurrentProcess()) == 0) {
         *system_mask = (DWORD_PTR)hardware_processor_mask();
         trace_log("GetProcessAffinityMask 系统掩码画像");
     }
     return result;
 }
-
-static NTSTATUS NTAPI hook_ntdll_nt_query_information_process(HANDLE process, PROCESSINFOCLASS info_class,
-                                                              PVOID info, ULONG length, PULONG returned)
-{
-    return process_query_information((__typeof__(&NtQueryInformationProcess))ntdll_exports[0].function->target,
-        process, info_class, info, length, returned);
-}
-
-HANDLER_INSTRUCTION_ENTRY(process_nt_query_information_process_instruction,
-    hook_ntdll_nt_query_information_process, (HANDLE process, PROCESSINFOCLASS info_class, PVOID info, ULONG length, PULONG returned), 5, 1)
-
-static api_export_define_t ntdll_syscalls[] = {
-    API_SYSCALL(NtQueryInformationProcess, process_nt_query_information_process_instruction),
-};
-API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);

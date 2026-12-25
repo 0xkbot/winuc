@@ -3,6 +3,7 @@
 #include "backend/common/pe_exports.h"
 #include "backend/runtime/api/api.h"
 #include "backend/runtime/api/syscall_entry.h"
+#include "backend/runtime/handler/system.h"
 
 /* Clang's AMD64 floating-point marker for this freestanding object. */
 int _fltused = 0x9875;
@@ -37,6 +38,7 @@ static int (*native_strcmp)(const char *, const char *);
 static int (*native_snprintf)(char *, size_t, const char *, ...);
 static NTSTATUS (NTAPI *native_ansi_size)(ULONG *, const char *, ULONG);
 static NTSTATUS (NTAPI *native_ansi_convert)(wchar_t *, ULONG, ULONG *, const char *, ULONG);
+static system_application_bounds_t native_application_bounds;
 
 static wow64_api_index_t ordinary;
 static wow64_api_index_t syscalls;
@@ -125,6 +127,16 @@ static void register_index(wow64_api_index_t *index, const api_export_module_t *
 
 void wow64_native_api_initialize(void)
 {
+    __typeof__(&NtQuerySystemInformation) query_system =
+        wow64_ntdll_export("NtQuerySystemInformation");
+    system_basic_information_t info = {0};
+    NTSTATUS status = query_system((SYSTEM_INFORMATION_CLASS)SYSTEM_CLASS_BASIC_INFORMATION,
+        &info, sizeof(info), NULL);
+    if (!NT_SUCCESS(status))
+        wow64_native_failure_status("NtQuerySystemInformation(SystemBasicInformation)", status);
+    native_application_bounds.minimum = info.minimum_address;
+    native_application_bounds.maximum = info.maximum_address;
+
     native_strlen = wow64_ntdll_export("strlen");
     native_strcmp = wow64_ntdll_export("strcmp");
     native_snprintf = wow64_ntdll_export("_snprintf");
@@ -203,6 +215,14 @@ static void value_fetch(const abi_source_t *source, const api_abi_location_t * l
             break;
         }
     }
+}
+
+static bool format_query_memory(gaddr_t address, MEMORY_BASIC_INFORMATION * info)
+{
+    if (address < native_application_bounds.minimum || address > native_application_bounds.maximum)
+        return false;
+    return wow64_nt_query_vm(WOW64_CURRENT_PROCESS, (void *)(uintptr_t)address, 0, /* MemoryBasicInformation */
+        info, sizeof(*info), NULL) >= 0;
 }
 
 #define common_alloc wow64_native_alloc

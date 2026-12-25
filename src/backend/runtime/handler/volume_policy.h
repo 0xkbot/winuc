@@ -21,52 +21,59 @@ typedef struct volume_full_size {
     ULONG sectors, bytes;
 } volume_full_size_t;
 
-static NTSTATUS volume_query(__typeof__(&NtQueryVolumeInformationFile) original,
-    HANDLE file, PIO_STATUS_BLOCK status, PVOID output, ULONG length, FS_INFORMATION_CLASS info_class)
+#define VOLUME_NT_HANDLERS(X) \
+    X(QUERY_VOLUME_INFORMATION_FILE, NtQueryVolumeInformationFile, hook_ntdll_nt_query_volume_information_file, \
+      (HANDLE file, PIO_STATUS_BLOCK status, PVOID output, ULONG length, FS_INFORMATION_CLASS info_class), 5, 1)
+
+API_NT_HANDLERS(VOLUME_NT_HANDLERS);
+#undef VOLUME_NT_HANDLERS
+
+/* Finish a fixed volume query and report the bytes actually delivered in the caller's IOSB. */
+static NTSTATUS volume_write_information(PIO_STATUS_BLOCK status, PVOID output, ULONG length,
+    FS_INFORMATION_CLASS info_class, const void *value, ULONG required)
 {
-    union {
-        volume_size_t size;
-        volume_full_size_t full;
-        ULONG sector[7];
-    } value = {0};
-    ULONG required = 0;
+    NTSTATUS result = length < required ? (NTSTATUS)0xc0000023u : 0;
+    status->Status = result;
+    status->Information = result ? 0 : required;
+    if (!result)
+        memcpy(output, value, required);
+    volume_trace("NtQueryVolumeInformationFile 画像生成：class=%lu，bytes=%llu",
+        (ULONG)info_class, (unsigned long long)status->Information);
+    return result;
+}
+
+/* Choose the fixed size, full-size or sector output. Windows handles other information classes. */
+static NTSTATUS NTAPI hook_ntdll_nt_query_volume_information_file(HANDLE file,
+    PIO_STATUS_BLOCK status, PVOID output, ULONG length, FS_INFORMATION_CLASS info_class)
+{
     ULONG bytes = g_hardware_profile.disk_bytes_per_sector;
     ULONG sectors = g_hardware_profile.disk_sectors_per_cluster;
     uint64_t unit = (uint64_t)bytes * sectors;
 
     switch ((ULONG)info_class) {
-    case 3:
-        value.size.total.QuadPart = g_hardware_profile.disk_bytes / unit;
-        value.size.available.QuadPart = g_hardware_profile.free_disk_bytes / unit;
-        value.size.sectors = sectors;
-        value.size.bytes = bytes;
-        required = sizeof(value.size);
-        break;
-    case 7:
-        value.full.total.QuadPart = g_hardware_profile.disk_bytes / unit;
-        value.full.available.QuadPart = value.full.caller_available.QuadPart =
-            g_hardware_profile.free_disk_bytes / unit;
-        value.full.sectors = sectors;
-        value.full.bytes = bytes;
-        required = sizeof(value.full);
-        break;
-    case 11:
-        value.sector[0] = value.sector[1] = value.sector[2] = value.sector[3] = bytes;
-        value.sector[4] = 3;
-        required = sizeof(value.sector);
-        break;
-    default:
-        return original(file, status, output, length, info_class);
+    case 3: {
+        volume_size_t value = {0};
+        value.total.QuadPart = g_hardware_profile.disk_bytes / unit;
+        value.available.QuadPart = g_hardware_profile.free_disk_bytes / unit;
+        value.sectors = sectors;
+        value.bytes = bytes;
+        return volume_write_information(status, output, length, info_class, &value, sizeof(value));
     }
-
-    NTSTATUS result = length < required ? (NTSTATUS)0xc0000023u : 0;
-    status->Status = result;
-    status->Information = result ? 0 : required;
-    if (!result)
-        memcpy(output, &value, required);
-    volume_trace("NtQueryVolumeInformationFile 画像生成：class=%lu，bytes=%llu",
-        (ULONG)info_class, (unsigned long long)status->Information);
-    return result;
+    case 7: {
+        volume_full_size_t value = {0};
+        value.total.QuadPart = g_hardware_profile.disk_bytes / unit;
+        value.available.QuadPart = value.caller_available.QuadPart = g_hardware_profile.free_disk_bytes / unit;
+        value.sectors = sectors;
+        value.bytes = bytes;
+        return volume_write_information(status, output, length, info_class, &value, sizeof(value));
+    }
+    case 11: {
+        const ULONG value[7] = {bytes, bytes, bytes, bytes, 3, 0, 0};
+        return volume_write_information(status, output, length, info_class, value, sizeof(value));
+    }
+    default:
+        return hook_ntdll_nt_query_volume_information_file_original()(file, status, output, length, info_class);
+    }
 }
 
 #undef volume_trace

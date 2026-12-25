@@ -23,7 +23,37 @@ API 时间输出与仿真 TSC、KUSER_SHARED_DATA 读取使用同一 runtime 时
 ### 同原型 API 入口与登记
 
 ```c
-/* time.c 文件私有入口。 */
+/* time.c 的普通导出项及文件私有入口。 */
+enum {
+    TIME_SLEEP,
+    TIME_SLEEP_EX,
+    TIME_GET_TICK_COUNT,
+    TIME_GET_TICK_COUNT64,
+    TIME_GET_SYSTEM_TIME_AS_FILE_TIME,
+    TIME_GET_SYSTEM_TIME_PRECISE_AS_FILE_TIME,
+    TIME_GET_SYSTEM_TIME,
+    TIME_GET_LOCAL_TIME,
+    TIME_KERNEL_COMMON_COUNT,
+};
+
+enum {
+    TIME_KERNEL32_TIME_GET_TIME = TIME_KERNEL_COMMON_COUNT,
+    TIME_QUERY_PERFORMANCE_COUNTER,
+};
+
+enum {
+    TIME_KERNELBASE_TIME64 = TIME_KERNEL_COMMON_COUNT,
+    TIME_KERNELBASE_TIME,
+};
+
+enum { TIME_RTL_QUERY_PERFORMANCE_COUNTER };
+
+enum {
+    TIME_CRT_TIME32,
+    TIME_CRT_TIME64,
+    TIME_CRT_CLOCK,
+    TIME_MSVCRT_TIME,
+};
 /* 只缩短既定有限纯延时；原调用正常完成后才补足虚拟经过时间。 */
 static VOID WINAPI hook_kernel32_sleep(DWORD milliseconds);
 /* alertable为TRUE时保持原请求，让APC/WAIT_IO_COMPLETION由Windows处理。 */
@@ -63,26 +93,31 @@ static clock_t __cdecl hook_msvcrt_clock(void);
 
 ### 系统调用的本地 ABI 入口
 
-下列入口由[编译期入口模板](api_exports.md#handler-指令-abi-入口模板)展开，只由本次原指令的 GUEST 现场进入，不供普通 C 调用；形参类型与其实际调用的同原型主体一致。原参数从实际指令 ABI 读取，登记引用该入口，业务仍由上列唯一 handler 完成。共同帧与展开契约见[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。
+两种 ABI 的实现单元共同使用以下声明。原目标访问函数从普通登记读取本 ABI 的函数指针，指令入口消费实际指令的 GUEST 现场并调用同一 handler。调用帧与返回约定见[指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。
 
 ```c
-static __attribute__((used, naked)) NTSTATUS NTAPI time_nt_delay_execution_instruction(BOOLEAN alertable, PLARGE_INTEGER interval);
-static __attribute__((used, naked)) NTSTATUS NTAPI time_nt_query_system_time_instruction(PLARGE_INTEGER system_time);
-static __attribute__((used, naked)) NTSTATUS NTAPI time_nt_query_performance_counter_instruction(PLARGE_INTEGER counter, PLARGE_INTEGER frequency);
+/* time_policy.h 的共享登记。 */
+#define TIME_NT_HANDLERS(X) \
+    X(DELAY_EXECUTION, NtDelayExecution, hook_ntdll_nt_delay_execution, \
+      (BOOLEAN alertable, PLARGE_INTEGER interval), 2, 0) \
+    X(QUERY_SYSTEM_TIME, NtQuerySystemTime, hook_ntdll_nt_query_system_time, \
+      (PLARGE_INTEGER system_time), 1, 0) \
+    X(QUERY_PERFORMANCE_COUNTER, NtQueryPerformanceCounter, hook_ntdll_nt_query_performance_counter, \
+      (PLARGE_INTEGER counter, PLARGE_INTEGER frequency), 2, 0)
+
+API_NT_HANDLERS(TIME_NT_HANDLERS);
+
+/* 编译期登记生成的本地原目标访问函数和指令入口。 */
+static inline __typeof__(&NtDelayExecution) hook_ntdll_nt_delay_execution_original(void);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_delay_execution_instruction(
+    BOOLEAN alertable, PLARGE_INTEGER interval);
+static inline __typeof__(&NtQuerySystemTime) hook_ntdll_nt_query_system_time_original(void);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_query_system_time_instruction(
+    PLARGE_INTEGER system_time);
+static inline __typeof__(&NtQueryPerformanceCounter) hook_ntdll_nt_query_performance_counter_original(void);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_query_performance_counter_instruction(
+    PLARGE_INTEGER counter, PLARGE_INTEGER frequency);
 ```
-
-本文件的实际模板登记明确给出主体、形参及两个 ABI 的固定机器槽布局：
-
-```c
-HANDLER_INSTRUCTION_ENTRY(time_nt_delay_execution_instruction,
-    hook_ntdll_nt_delay_execution, (BOOLEAN alertable, PLARGE_INTEGER interval), 2, 0)
-HANDLER_INSTRUCTION_ENTRY(time_nt_query_system_time_instruction,
-    hook_ntdll_nt_query_system_time, (PLARGE_INTEGER system_time), 1, 0)
-HANDLER_INSTRUCTION_ENTRY(time_nt_query_performance_counter_instruction,
-    hook_ntdll_nt_query_performance_counter, (PLARGE_INTEGER counter, PLARGE_INTEGER frequency), 2, 0)
-```
-
-上述普通入口与同名 NT 服务监控由 `time.c` 登记；共同规则见[静态登记宏](api_exports.md#静态登记宏)及[handler 调用链](handler.md#功能链路图)。
 
 ### 时间接口
 
@@ -93,6 +128,11 @@ HANDLER_INSTRUCTION_ENTRY(time_nt_query_performance_counter_instruction,
 ### 时间换算与查询的内部声明
 
 时间值由 runtime 共享视图提供，handler 消费下列缩短门槛。
+
+```c
+/* 同原型入口共用 UTC 换算，本地时间分支继续使用系统时区。 */
+static void time_write_calendar(LPSYSTEMTIME system_time, bool local);
+```
 
 ### 缩短延时的公共门槛
 
@@ -141,13 +181,13 @@ handler 只缩短非可警告、时长有限的纯延时，并在原调用正常
 /* time.c 的 msvcrt_exports 已有 _time32、_time64、clock 定义；
  * 字面 time 名称只增加别名项，不新增 handler 或签名。 */
 static api_export_define_t msvcrt_exports[] = {
-    API_EXPORT(_time32, hook_msvcrt__time32),
-    API_EXPORT(_time64, hook_msvcrt__time64),
-    API_EXPORT(clock, hook_msvcrt_clock),
+    [TIME_CRT_TIME32] = API_EXPORT(_time32, hook_msvcrt__time32),
+    [TIME_CRT_TIME64] = API_EXPORT(_time64, hook_msvcrt__time64),
+    [TIME_CRT_CLOCK] = API_EXPORT(clock, hook_msvcrt_clock),
 #if defined(_WIN64)
-    {"time", (uintptr_t)hook_msvcrt__time64, &API_SIGNATURE(_time64), NULL},
+    [TIME_MSVCRT_TIME] = {"time", (uintptr_t)hook_msvcrt__time64, &API_SIGNATURE(_time64), NULL},
 #else
-    {"time", (uintptr_t)hook_msvcrt__time32, &API_SIGNATURE(_time32), NULL},
+    [TIME_MSVCRT_TIME] = {"time", (uintptr_t)hook_msvcrt__time32, &API_SIGNATURE(_time32), NULL},
 #endif
 };
 ```
@@ -220,13 +260,6 @@ clock 时间改写
 PE32 的 AMD64 NT 入口和独立 PE32+ 后端均在真实 AMD64 帧处理 `NtDelayExecution`、`NtQuerySystemTime` 和 `NtQueryPerformanceCounter`。普通入口与指令入口共用其所属 NT handler，指令参数适配归实际 ABI 调用点。PE32+ 的 `RtlQueryPerformanceCounter` 沿承载 ABI 普通登记。每个进程使用 runtime 的唯一时间基准和状态。PE32 的 AMD64 handler 调用同源编译的 AMD64 查询和推进函数，采样使用 x64 ntdll 的实际 QPC 入口。正常缩短延时完成后推进时间视图，查询写完实际输出后记录改写动作。API 返回值由统一返回日志记录。真实计数器的取得见 [common](../../L1-common/core.md#真实计数器读取)。
 
 承载 NT 入口和 PE32 AMD64 NT 入口使用 `time_policy.h` 中的相同实现，按实际 ABI 借用从各自登记取得的原目标和实参。原调用结果、缩短后推进条件、时间覆盖与干预日志由该实现处理，延时替代值仅在本次调用中存活。
-
-```c
-/* wow64/handler/time.c，PE32 的 AMD64 普通与指令入口共用。 */
-static NTSTATUS NTAPI policy_delay(BOOLEAN alertable, PLARGE_INTEGER interval);
-static NTSTATUS NTAPI policy_system_time(PLARGE_INTEGER time);
-static NTSTATUS NTAPI policy_performance_counter(PLARGE_INTEGER counter, PLARGE_INTEGER frequency);
-```
 
 AMD64 查询和推进的真实声明见[时间视图公共声明](../time.md#时间视图公共声明)。
 

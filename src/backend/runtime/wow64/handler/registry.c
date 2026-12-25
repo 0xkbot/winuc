@@ -1,22 +1,14 @@
 #include "backend/runtime/wow64/native.h"
 #include "backend/runtime/api/api.h"
-#include "backend/runtime/handler/registry_policy.h"
 #include "sigdb_exports.h"
-#include <string.h>
-
-enum policy_export {
-    POLICY_QUERY_VALUE,
-    POLICY_EXPORT_COUNT,
-};
-static api_export_define_t policy_ordinary[POLICY_EXPORT_COUNT];
-
-#define POLICY_ORIGINAL(slot, name) ((__typeof__(&name))policy_ordinary[slot].function->target)
+#include "backend/runtime/handler/registry_policy.h"
 
 typedef struct policy_key_name {
     ULONG bytes;
     wchar_t name[];
 } policy_key_name_t;
 
+/* Resolve the actual NT key to the directory used by the profile query. */
 static const hardware_registry_directory_t *registry_nt_directory(HANDLE key)
 {
     if (key == HKEY_LOCAL_MACHINE)
@@ -39,23 +31,3 @@ static const hardware_registry_directory_t *registry_nt_directory(HANDLE key)
     wow64_x86_free(path);
     return directory;
 }
-
-static NTSTATUS NTAPI policy_query_value(HANDLE key, PUNICODE_STRING name, ULONG info_class,
-    PVOID output, ULONG length, PULONG returned)
-{
-    return registry_nt_query_value(POLICY_ORIGINAL(POLICY_QUERY_VALUE, NtQueryValueKey),
-        key, name, info_class, output, length, returned);
-}
-
-HANDLER_INSTRUCTION_ENTRY(policy_query_value_instruction, policy_query_value,
-    (HANDLE key, PUNICODE_STRING name, ULONG info_class, PVOID output, ULONG length, PULONG returned), 6, 2)
-
-static api_export_define_t policy_ordinary[POLICY_EXPORT_COUNT] = {
-    [POLICY_QUERY_VALUE] = API_EXPORT(NtQueryValueKey, policy_query_value),
-};
-API_EXPORT_MODULE(L"ntdll.dll", policy_ordinary);
-
-static api_export_define_t policy_syscalls[] = {
-    API_SYSCALL(NtQueryValueKey, policy_query_value_instruction),
-};
-API_SYSCALL_MODULE(L"ntdll.dll", policy_syscalls);

@@ -79,6 +79,8 @@ build/x86/src/third_party/unicorn/unicorn.dll
 
 `wow64_objects` 为 PE32 产品按 AMD64 ABI 编译内存、region、上下文、异常、NT 观察与干预以及对应的 `wow64_sigdb` 签名图。固定 ABI 切入和返回点依各自目标汇编。MSVC 工具链使用 `ml.exe` 和 `ml64.exe`，LLVM MASM 使用对应目标模式。 [构建入口](../CMakeLists.txt) · [双向 ABI 交接代码](modules/L2-runtime/context.md#双向-abi-交接代码)
 
+CMake 递归收集 `src/backend/runtime/wow64/handler/` 中的 C 实现。clang-cl 为各 AMD64 C 单元记录实际包含的项目头文件，Ninja 据此重编对应对象并重新生成 PE32 承载对象。生成的签名头随 `wow64_sigdb` 交付，并作为 WoW64 handler 的文件依赖。 [handler 登记](modules/L2-runtime/handler/api_exports.md#静态登记宏)
+
 | AMD64 COFF 输入 | PE32 承载节 |
 |---|---|
 | `.text`、MASM 的 `.text$mn` | `.w64text` |
@@ -433,7 +435,7 @@ WinUc 在 API 入口保存实参值与返回边界，在实际返回后统一打
 日志按可用的基础设施使用，不设计自身失败处理或备用输出。`runtime-fault.log` 用于定位后端自身的实际失败，记录失败的操作、状态码和该处需要的地址或长度。例如：
 
 ```text
-runtime_failure operation=NtRaiseException status=0x00000000c000000d
+runtime_failure operation=NtRaiseException status=0xc000000d
 ```
 
 上述内容只是格式示例。

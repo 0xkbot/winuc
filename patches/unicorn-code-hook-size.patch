@@ -1,5 +1,5 @@
 diff --git a/qemu/include/tcg/tcg-op.h b/qemu/include/tcg/tcg-op.h
-index 208218c..7f80cfb 100644
+index a4b34ce..38b547f 100644
 --- a/qemu/include/tcg/tcg-op.h
 +++ b/qemu/include/tcg/tcg-op.h
 @@ -29,9 +29,12 @@
@@ -30,12 +30,12 @@ index 208218c..7f80cfb 100644
 +    }
  }
  
- static inline void gen_uc_traceopcode(TCGContext *tcg_ctx, void* hook, TCGv_i64 arg1, TCGv_i64 arg2, uint32_t size, void *uc, uint64_t pc)
+ #ifdef TARGET_I386
 diff --git a/qemu/target/i386/translate.c b/qemu/target/i386/translate.c
-index c01358b..d1493cc 100644
+index fc621e7..a8187c4 100644
 --- a/qemu/target/i386/translate.c
 +++ b/qemu/target/i386/translate.c
-@@ -4861,8 +4861,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -4925,8 +4925,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
      target_ulong next_eip, tval;
      int rex_w, rex_r, rex_byte, rex_index;
      target_ulong pc_start = s->base.pc_next;
@@ -45,21 +45,25 @@ index c01358b..d1493cc 100644
  
      s->pc_start = tcg_ctx->pc_start = s->pc = pc_start;
      s->prefix = 0;
-@@ -4890,10 +4889,9 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -4955,13 +4954,12 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
          // Sync PC in advance
          gen_sync_pc(tcg_ctx, pc_start - s->cs_base);
  
 -        // save the last operand
 -        prev_op = tcg_last_op(tcg_ctx);
 -        insn_hook = true;
--        gen_uc_tracecode(tcg_ctx, 0xf1f1f1f1, UC_HOOK_CODE_IDX, env->uc, pc_start);
 +        /* WinUc reports an unknown length if decoding stops on an overlong instruction. */
 +        int32_t size = s->uc->win ? 0 : 0xf1f1f1f1;
-+        code_size_op = gen_uc_tracecode(tcg_ctx, size, UC_HOOK_CODE_IDX, s->uc, pc_start);
+         if (s->uc->win) {
+-            gen_win_uc_tracecode(tcg_ctx, 0xf1f1f1f1, UC_HOOK_CODE_IDX, s->uc, pc_start, s->base.tb);
++            code_size_op = gen_win_uc_tracecode(tcg_ctx, size, UC_HOOK_CODE_IDX, s->uc, pc_start, s->base.tb);
+         } else {
+-            gen_uc_tracecode(tcg_ctx, 0xf1f1f1f1, UC_HOOK_CODE_IDX, s->uc, pc_start);
++            code_size_op = gen_uc_tracecode(tcg_ctx, size, UC_HOOK_CODE_IDX, s->uc, pc_start);
+         }
  
          check_exit_request(tcg_ctx);
- 
-@@ -9288,30 +9286,21 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -9397,30 +9395,21 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
          gen_helper_win_atomic_retire(tcg_ctx, tcg_ctx->cpu_env,
              tcg_const_tl(tcg_ctx, s->pc - s->cs_base));
      }
@@ -98,10 +102,10 @@ index c01358b..d1493cc 100644
  }
  
 diff --git a/uc.c b/uc.c
-index eb74ab2..8612949 100644
+index cab2116..bee3a0d 100644
 --- a/uc.c
 +++ b/uc.c
-@@ -2236,9 +2236,8 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+@@ -2228,9 +2228,8 @@ static inline __attribute__((always_inline)) void dispatch_tracecode(
              continue;
          }
  

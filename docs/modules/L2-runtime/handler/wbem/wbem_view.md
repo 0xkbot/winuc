@@ -96,7 +96,8 @@ static void fixed_property(wbem_view_t * view, int index, BSTR * name, VARIANT *
  * 失败保留本节 HRESULT。 */
 static HRESULT STDMETHODCALLTYPE view_get_names(IWbemClassObject *self, LPCWSTR qualifier, long flags,
                                                 VARIANT *qualifier_value, SAFEARRAY **names);
-/* Get 对未定义或未投影字段返回 WBEM_E_NOT_FOUND；只交付本地值。 */
+/* Get 对未定义或未投影字段返回 WBEM_E_NOT_FOUND，只交付本地值。
+ * 写入值时，Get 在本次调用帧内复制属性名并保留原拼写，日志借用该副本至返回。 */
 static HRESULT STDMETHODCALLTYPE view_get(IWbemClassObject *self, LPCWSTR name, long flags, VARIANT *value,
                                           CIMTYPE *type, long *flavor);
 /* Begin/Next/End 仅操作本对象属性游标；Next 只交付投影内的可见字段。 */

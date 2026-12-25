@@ -11,7 +11,7 @@
 | 入口 | 登记 |
 |---|---|
 | SuspendThread、ResumeThread、GetThreadContext、SetThreadContext | kernel32、kernelbase 同原型 handler |
-| NtSuspendThread、NtResumeThread、NtGetContextThread、NtSetContextThread | ntdll 同原型 handler 及同名 API_SYSCALL 登记。PE32 的 AMD64 路径使用本进程原生 ntdll 的独立登记，实际函数入口和指令入口调用同一 AMD64 主体 |
+| NtSuspendThread、NtResumeThread、NtGetContextThread、NtSetContextThread | 承载 ABI 和 PE32 内 AMD64 从同一声明生成各自的普通与 syscall 定义，两种入口调用所在 ABI 的同一主体 |
 | RtlAddVectoredExceptionHandler | ntdll 原调用后的 VEH 链首维护；AddVectoredExceptionHandler 不登记，RemoveVectoredExceptionHandler 与 VCH 交 Windows |
 
 完整登记清单见 [api_exports 的内置登记](api_exports.md#内置登记)。
@@ -86,26 +86,31 @@ static NTSTATUS NTAPI hook_ntdll_nt_set_context_thread(HANDLE thread, PCONTEXT c
 下列入口由[编译期入口模板](api_exports.md#handler-指令-abi-入口模板)展开，只由本次原指令的 GUEST 现场进入，不供普通 C 调用；形参类型与其实际调用的同原型主体一致。原参数从实际指令 ABI 读取，登记引用该入口，业务仍由上列唯一 handler 完成。共同帧与展开契约见[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。
 
 ```c
-static __attribute__((used, naked)) NTSTATUS NTAPI thread_nt_suspend_thread_instruction(HANDLE thread, PULONG previous_count);
-static __attribute__((used, naked)) NTSTATUS NTAPI thread_nt_resume_thread_instruction(HANDLE thread, PULONG previous_count);
-static __attribute__((used, naked)) NTSTATUS NTAPI thread_nt_get_context_thread_instruction(HANDLE thread, PCONTEXT context);
-static __attribute__((used, naked)) NTSTATUS NTAPI thread_nt_set_context_thread_instruction(HANDLE thread, PCONTEXT context);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_suspend_thread_instruction(HANDLE thread, PULONG previous_count);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_resume_thread_instruction(HANDLE thread, PULONG previous_count);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_get_context_thread_instruction(HANDLE thread, PCONTEXT context);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_set_context_thread_instruction(HANDLE thread, PCONTEXT context);
 ```
 
-本文件的实际模板登记明确给出主体、形参及两个 ABI 的固定机器槽布局：
+`thread_api.h` 交付承载 ABI 和 PE32 内 AMD64 共用的 NT 声明。两个实现单元分别展开该声明，交付自己的普通定义、原目标访问函数、指令入口和 syscall 定义。实际 ABI 的主体通过下列原目标访问函数在当前 GUEST 帧调用普通定义绑定的原目标。指令入口的机器槽数由同一声明给出。 [共享登记规则](api_exports.md#同时干预普通-nt-调用和直接-syscall)
 
 ```c
-HANDLER_INSTRUCTION_ENTRY(thread_nt_suspend_thread_instruction,
-    hook_ntdll_nt_suspend_thread, (HANDLE thread, PULONG previous_count), 2, 0)
-HANDLER_INSTRUCTION_ENTRY(thread_nt_resume_thread_instruction,
-    hook_ntdll_nt_resume_thread, (HANDLE thread, PULONG previous_count), 2, 0)
-HANDLER_INSTRUCTION_ENTRY(thread_nt_get_context_thread_instruction,
-    hook_ntdll_nt_get_context_thread, (HANDLE thread, PCONTEXT context), 2, 0)
-HANDLER_INSTRUCTION_ENTRY(thread_nt_set_context_thread_instruction,
-    hook_ntdll_nt_set_context_thread, (HANDLE thread, PCONTEXT context), 2, 0)
-```
+#define THREAD_NT_HANDLERS(X) \
+    X(SUSPEND_THREAD, NtSuspendThread, hook_ntdll_nt_suspend_thread, \
+      (HANDLE thread, PULONG previous_count), 2, 0) \
+    X(RESUME_THREAD, NtResumeThread, hook_ntdll_nt_resume_thread, \
+      (HANDLE thread, PULONG previous_count), 2, 0) \
+    X(GET_CONTEXT_THREAD, NtGetContextThread, hook_ntdll_nt_get_context_thread, \
+      (HANDLE thread, PCONTEXT context), 2, 0) \
+    X(SET_CONTEXT_THREAD, NtSetContextThread, hook_ntdll_nt_set_context_thread, \
+      (HANDLE thread, PCONTEXT context), 2, 0)
 
-上述普通入口与同名 NT 服务监控由 `thread.c` 登记；共同规则见[静态登记宏](api_exports.md#静态登记宏)及[handler 调用链](handler.md#功能链路图)。
+API_NT_HANDLERS(THREAD_NT_HANDLERS);
+static inline __typeof__(&NtSuspendThread) hook_ntdll_nt_suspend_thread_original(void);
+static inline __typeof__(&NtResumeThread) hook_ntdll_nt_resume_thread_original(void);
+static inline __typeof__(&NtGetContextThread) hook_ntdll_nt_get_context_thread_original(void);
+static inline __typeof__(&NtSetContextThread) hook_ntdll_nt_set_context_thread_original(void);
+```
 
 ### Get/Set 转换的内部声明
 
@@ -114,6 +119,13 @@ Get/Set handler 先执行本次绑定的原 Windows 目标；原调用失败时�
 FXSAVE 与 x86 FLOATING_SAVE_AREA 的实际语义转换统一归 [context](../context.md#x87-系统格式转换接口) 的 context_fx_to_fnsave / context_fnsave_to_fx，handler 不复制同一算法。这些私有函数只供本次真实 Get/Set handler 调用；请求组选择、NTSTATUS 返回及 Win32 错误转换均遵守本页定义。
 
 ```c
+/* 原 Get/Set 已成功，定位目标后按 output 选择导出或合入请求组。 */
+static NTSTATUS thread_managed_context(HANDLE thread, CONTEXT *context, bool output);
+/* 接收原 Win32 结果，只转换本次追加操作的 NT 错误。 */
+static BOOL thread_win32_context_result(BOOL result, HANDLE thread, CONTEXT *context, bool output);
+/* 在原 Resume 调用前恢复受管目标的 HOST 现场。 */
+static void thread_resume_host(HANDLE thread);
+
 /* x86 CONTEXT 的实际访问位于局部 SEH 内，实际 AV/分页失败转为 NTSTATUS。
  * ContextFlags以volatile读取一次，保留该字段访问的异步故障边界；其余请求组由RtlCopyContext复制。
  * 内部Uc访问和系统调用均在外；不要求memcpy独立被调帧或禁止内建展开。 */
@@ -143,11 +155,7 @@ static inline NTSTATUS thread_context_copy_amd64(
     DWORD flags, const uint64_t *debug, const runtime_cpu_state_t *output);
 ```
 
-### 函数指针声明（thread.c）
-
-```c
-typedef NTSTATUS(NTAPI *nt_context_t)(HANDLE, CONTEXT *);
-```
+### 原系统函数声明
 
 ```c
 /* thread_api.h，线程 handler 与签名生成器共同使用的真实系统原型。 */
@@ -166,24 +174,8 @@ NTSYSAPI PVOID NTAPI RtlAddVectoredExceptionHandler(ULONG first,
 Get/Set 先把原线程句柄和原 AMD64 CONTEXT 交给本进程的原生 ntdll。原调用成功后查询目标唯一 Uc，临时数值现场和最多六个虚拟调试寄存器通过固定原型读写。AMD64 handler 直接在本帧解释完整的 AMD64 CONTEXT 地址和 SDK 请求组。Get 按请求覆盖 Uc 现场和虚拟 DR0、DR1、DR2、DR3、DR6、DR7，保留原调用交付的分支记录字段。Set 合入请求组时保留目标 FS 和 GS 的基址。读取 ContextFlags、复制请求组和写入样本调试字段沿本帧的访问异常边界处理。
 
 ```c
-/* wow64/handler/thread.c，AMD64 原生 ntdll 调用均从普通定义取实际地址。 */
-typedef NTSTATUS (NTAPI *nt_suspend_resume_t)(HANDLE, PULONG);
-typedef NTSTATUS (NTAPI *nt_context_t)(HANDLE, PCONTEXT);
-
-static NTSTATUS NTAPI hook_ntdll_nt_suspend_thread(HANDLE thread, PULONG previous_count);
-static NTSTATUS NTAPI hook_ntdll_nt_resume_thread(HANDLE thread, PULONG previous_count);
-static NTSTATUS NTAPI hook_ntdll_nt_get_context_thread(HANDLE thread, PCONTEXT context);
-static NTSTATUS NTAPI hook_ntdll_nt_set_context_thread(HANDLE thread, PCONTEXT context);
+/* wow64/handler/thread.c，原生 AMD64 NT 入口展开本篇共享声明。 */
 static NTSTATUS thread_context(void *uc, CONTEXT *guest, bool output);
-
-HANDLER_INSTRUCTION_ENTRY(wow64_nt_suspend_thread_instruction,
-    hook_ntdll_nt_suspend_thread, (HANDLE thread, PULONG previous_count), 2, 0)
-HANDLER_INSTRUCTION_ENTRY(wow64_nt_resume_thread_instruction,
-    hook_ntdll_nt_resume_thread, (HANDLE thread, PULONG previous_count), 2, 0)
-HANDLER_INSTRUCTION_ENTRY(wow64_nt_get_context_thread_instruction,
-    hook_ntdll_nt_get_context_thread, (HANDLE thread, PCONTEXT context), 2, 0)
-HANDLER_INSTRUCTION_ENTRY(wow64_nt_set_context_thread_instruction,
-    hook_ntdll_nt_set_context_thread, (HANDLE thread, PCONTEXT context), 2, 0)
 
 /* wow64/native.h，固定 ABI 调用借用当前 GUEST 帧及目标 Uc。
  * uc 是 PE32 所有者的借用指针，仅由该所有者解引用。
@@ -333,8 +325,8 @@ static NTSTATUS thread_context(uc_engine * uc, CONTEXT * guest, bool output);
 /* 原系统组复制入口；实际调用在样本CONTEXT访问故障边界内。 */
 NTSYSAPI NTSTATUS NTAPI RtlCopyContext(PCONTEXT destination, ULONG flags, PCONTEXT source);
 /* 本文件静态登记数组的索引，无运行期状态。 */
-enum { THREAD_INDEX_SUSPEND, THREAD_INDEX_RESUME, THREAD_INDEX_GET, THREAD_INDEX_SET };
-enum { THREAD_NT_SUSPEND, THREAD_NT_RESUME, THREAD_NT_GET, THREAD_NT_SET, THREAD_ADD_VEH };
+enum { THREAD_INDEX_SUSPEND, THREAD_INDEX_RESUME, THREAD_INDEX_GET, THREAD_INDEX_SET, THREAD_INDEX_COUNT };
+enum { THREAD_ADD_VEH, THREAD_NTDLL_ORDINARY_COUNT };
 ```
 
 `thread.c` 使用 clang 的 cc1 `-fexceptions` 与 `-fasync-exceptions` 语义生成局部 SEH。C 编译通过 `/clang:-Xclang=-fexceptions` 与 `/clang:-Xclang=-fasync-exceptions` 传入（等价于 `-Xclang -fexceptions -Xclang -fasync-exceptions`）；driver 层的同名选项在 C 模式可能不生效。外部 `ContextFlags` 仅作一次 volatile 字段读取，使 x86 的异步异常作用域覆盖该实际读取；不预查地址、也不要求复制调用成为独立函数帧。其余组复制仍由真实 RtlCopyContext 承担。

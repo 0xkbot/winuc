@@ -66,6 +66,8 @@ flowchart TD
 
 ### 函数项与静态登记接口
 
+同一主题用 `API_NT_HANDLERS(list)` 交付普通和直接 syscall 均有干预的 NT API。每个实现单元展开一次该清单，生成当前实际 ABI 的普通定义、原目标访问函数、指令入口和 syscall 定义。清单每行格式为 `X(id, name, hook, parameters, x86_words, x64_stack_slots)`。原目标访问函数名为 `hook` 加 `_original`，无参数，返回 `__typeof__(&name)`。它直接读取普通静态定义已绑定的入口。普通导出、纯 syscall 观察和 COM 方法的调用点见[静态登记宏](handler/api_exports.md#静态登记宏)。
+
 ```c
 /* 一条导出函数项：按 Windows DLL 导出表在模块装载时建立，一个实际函数一项。
  * 普通项按 EAT 建立；系统调用项复用同一布局，按实际 ABI 和服务号建立另一查找空间。
@@ -128,6 +130,34 @@ typedef struct api_export_module {
 #define API_SYSCALL_MODULE(module, table) \
     __declspec(allocate(API_SYSCALL_REGISTRATION_SECTION)) __attribute__((used)) static const api_export_module_t * const table##_registration = \
         &(const api_export_module_t){module, table, sizeof(table) / sizeof((table)[0])}
+
+/* One theme list, expanded in each ABI that implements its NT handlers.
+ * The generated original accessor borrows the ordinary binding in the
+ * current handler frame. The syscall definition never provides that target. */
+#define API_NT_SLOT(id, name, hook, parameters, x86_words, x64_stack_slots) API_NT_SLOT_##id,
+#define API_NT_PROTOTYPE(id, name, hook, parameters, x86_words, x64_stack_slots) \
+    static NTSTATUS NTAPI hook parameters;
+#define API_NT_EXPORT(id, name, hook, parameters, x86_words, x64_stack_slots) \
+    [API_NT_SLOT_##id] = API_EXPORT(name, hook),
+#define API_NT_ORIGINAL(id, name, hook, parameters, x86_words, x64_stack_slots) \
+    static inline __typeof__(&name) hook##_original(void) \
+    { \
+        return (__typeof__(&name))api_nt_exports[API_NT_SLOT_##id].function->target; \
+    }
+#define API_NT_GATE(id, name, hook, parameters, x86_words, x64_stack_slots) \
+    HANDLER_INSTRUCTION_ENTRY(hook##_instruction, hook, parameters, x86_words, x64_stack_slots)
+#define API_NT_SYSCALL(id, name, hook, parameters, x86_words, x64_stack_slots) \
+    API_SYSCALL(name, hook##_instruction),
+
+#define API_NT_HANDLERS(list) \
+    enum { list(API_NT_SLOT) API_NT_SLOT_COUNT }; \
+    list(API_NT_PROTOTYPE) \
+    static api_export_define_t api_nt_exports[API_NT_SLOT_COUNT] = { list(API_NT_EXPORT) }; \
+    API_EXPORT_MODULE(L"ntdll.dll", api_nt_exports); \
+    list(API_NT_ORIGINAL) \
+    list(API_NT_GATE) \
+    static api_export_define_t api_nt_syscalls[] = { list(API_NT_SYSCALL) }; \
+    API_SYSCALL_MODULE(L"ntdll.dll", api_nt_syscalls)
 ```
 
 ```c
@@ -896,7 +926,7 @@ static char * call_capture_data(const char * name, const abi_source_t * source,
     const api_signature_t * signature, void * (*allocate)(uint64_t), uint8_t ** arguments);
 /* call.c 私有；唯一 call_return 匹配实际返回后调用，普通调用与 syscall 共用。
  * record 借用至同步打印结束；无签名只打印名称，void 不读取返回值。
- * 名称、参数和返回值在本函数内组成同一行；DIRECT 从 uc 取值，INDIRECT 读记录保存的 result_address。
+ * 名称、参数和返回值在本函数内组成同一行；DIRECT 从 uc 取值，INDIRECT 按记录保存的 result_address 格式化。
  * uc 已持有实际返回现场，不恢复入口寄存器或重读旧参数栈；不取得这些对象所有权。
  * 只在匹配到实际返回时调用；本函数不弹出记录，调用方打印后释放记录的自有存储。 */
 static void call_log_complete(const call_pending_t * record, uc_engine * uc);
@@ -924,8 +954,8 @@ static void put_codepoint(text_t * o, uint32_t code);
 static void put_wide(text_t * o, const wchar_t * source, uint64_t count);
 /* unit 为 1/2：ACP 或 UTF-16，count 为明确代码单元数；本次临时转码存储返回前释放。 */
 static void put_text(text_t * o, gaddr_t address, uint64_t unit, uint64_t count);
-/* 按字符宽度从 guest 地址读取 NUL 结尾字符串并转义追加；unit 为 1 或 2 字节代码单元，limit 为读取上限。 */
-static void put_string(text_t * o, gaddr_t address, uint64_t unit, uint64_t limit);
+/* 从已允许读取的连续内存中查找首个 NUL，返回不超过 limit 的代码单元数。 */
+static uint64_t string_length(gaddr_t address, uint64_t unit, uint64_t limit);
 /* 解码借用的 x87 值为日志数值；不修改 guest 浮点现场。 */
 static double x87_to_double(const BYTE *r);
 /* 按 location 的片段把顶层值取入 frame：片段按 value_offset 填放，寄存器与向量片段取自 source->uc，
@@ -943,12 +973,14 @@ static void put_function(text_t * o, gaddr_t address);
 /* 按生成类型和布局分派打印：标量、指针、字符串、函数指针、结构体、联合体原始字节、固定数组；
  * API_VALUE_UNION 按 type->size 输出整个对象，不遍历字段或解引用其中的位模式；
  * depth 限定指针目标展开层数；内部非法读不转换为文本。 */
-static void format_value(text_t * o, value_place_t place, const api_value_type_t * type, unsigned depth);
+static void format_value(text_t * o, format_memory_t * memory, value_place_t place,
+    const api_value_type_t * type, unsigned depth);
 /* 按生成字段偏移打印结构体成员：匿名结构直接展开，匿名联合体只输出整体原始字节，
  * 位域在同一存储单元内按位偏移与宽度提取。 */
-static void format_record(text_t * o, value_place_t place, const api_value_type_t * type, unsigned depth);
+static void format_record(text_t * o, format_memory_t * memory, value_place_t place,
+    const api_value_type_t * type, unsigned depth);
 /* 从保存的 arguments 中取得第 index 个实参，按既定类型和格式追加到 line。 */
-static void format_argument(text_t * line, const uint8_t * arguments,
+static void format_argument(text_t * line, format_memory_t * memory, const uint8_t * arguments,
     const api_signature_t * signature, unsigned index);
 /* 返回本次格式化文本及已追加的长度，分配归实际编译 ABI。 */
 static text_t format_call(const api_signature_t * signature, const uint8_t * arguments,
@@ -969,6 +1001,10 @@ API 日志统一在实际返回时打印 `函数名(参数内容, ...) 返回=<�
 `call_capture_data` 在实际入口消费 CPU 和参数栈，AMD64 系统调用首参从 R10 取值。返回时的 `format_argument` 使用记录保存的逻辑值，不再从返回 CPU 或旧栈重取入口实参。直接返回值从已有实际返回 CPU 读取，间接返回值使用入口保存的隐藏缓冲区地址。生成布局见[ABI 位置与取值](#abi-位置与取值)。
 
 API 日志展示调用参数和返回值。共享格式化器遇到空指针或当前 ABI 中的全 1 指针值（`(uintptr_t)-1`），直接显示该值。该规则适用于顶层及嵌套指针、字符串缓冲区、函数指针和间接返回对象地址。其余指针沿下表的布局和长度规则展开。
+
+展开 guest 指针前，`format_call` 按本次格式化实际 HOST ABI 查询目标范围的系统页属性。缓存只存本行用过的四个系统区间及其可读结论，命中按区间复用。未命中时，位于本 ABI 应用地址上下界之外的地址直接显示原值，范围内的地址再查询页面。x86 和原生 x64 借用 [system 初始化取得的边界](handler/system.md#系统地址空间元数据)，查询使用 `VirtualQuery`。PE32 的 AMD64 日志在原生初始化时用 x64 ntdll 的 `SystemBasicInformation` 取得自己的边界，页面查询使用已绑定的原生 `NtQueryVirtualMemory`。初始化的边界查询实际失败沿原生初始化诊断边界终止。缓存归本次格式化调用帧，行内递归共同借用，构造完本行即结束。内容读取和页查询使用当前 HOST 指针可表示的完整地址。页面所属 region 与翻译缓存仍由原消费者使用。
+
+可读区间须已提交、当前保护允许读且没有 `PAGE_GUARD`。已知大小的对象和缓冲区要求整个读取范围符合该条件，跨系统区间时逐段消费。NUL 结尾文本在可读区间内扫描，遇到边界再取下一段。查询未取得结果、目标范围没有读权限、字符串在找到 NUL 前遇到这样的区间，或长度超出实际转换接口的表示范围时，打印原始地址。该规则只决定日志是否展开目标内容，入口取值及原 API 的调用和结果仍按原契约。查询结果描述该次观察的页面属性，目标对象的有效期和访问同步由实际调用方维持。
 
 每行统一添加 `[tid=<真实线程 ID，十进制> t=<计数>]` 前缀。`trace_vlog` 在本次日志调用帧中按系统真实原型调用 `QueryPerformanceCounter`，取得真实 QPC 计数，以十进制写入 `t`。该值不是毫秒，不经过 guest 时间视图，也不受 [time](handler/time.md#时间视图与纯延时) 的时间改写影响。
 
@@ -1033,7 +1069,7 @@ API 日志展示调用参数和返回值。共享格式化器遇到空指针或�
 
 `call_return` 在实际现场导入同一 Uc 后读取完整 PC。匹配到记录后，直接返回值按签名片段从 Uc 的 GPR、YMM 或逻辑 ST 取值。日志不再导出完整 CPU 现场。返回值类型与位置见 [ABI 位置与取值](#abi-位置与取值)。
 
-入口处在调用原目标前按签名 ret 的 INDIRECT 位置从入口现场读到隐藏返回指针，pending 保存该地址及本次实参逻辑值。实际返回时按该地址读取对象，不保存读取成功标记或指针目标内容快照。暂停及系统未处理异常通知保留地址，记录打印完成、丢弃或随[调用记录释放](#调用记录释放)回收时结束借用。
+入口处在调用原目标前按签名 ret 的 INDIRECT 位置从入口现场读到隐藏返回指针，pending 保存该地址及本次实参逻辑值。实际返回时按本次日志的读权限规则格式化该对象。暂停及系统未处理异常通知保留地址，记录打印完成、丢弃或随[调用记录释放](#调用记录释放)回收时结束借用。
 
 日志在所属执行域内完成；待返回记录仍按[待返回记录与范围](#待返回记录与范围)匹配、弹出与失效。TLS callback 按同原型直接调用，普通返回及 Windows 展开沿系统真实帧执行，不采集日志返回寄存器或建立 callback leave/post/abandon 协议。TLS 内普通 API 到达通用日志边界时照常记录。
 
@@ -1105,7 +1141,7 @@ UI 自动确认的行为归 [ui](handler/ui.md#ui-自动确认)。直接确认�
 - 服务号解析只关联可从真实入口取得的编号。未取得编号的导出沿普通地址登记，没有监控项的直接系统调用沿原调用执行。
 - 签名缺失或 handler 缺失不是失败：按[日志解析与签名](#日志解析与签名)保留名称日志；无 handler 时执行原目标，无签名时已绑定 handler 的干预照常执行。
 - 内部取址、位数或上下文错误不转换为参数读取失败、成员占位文本、不可读文本或默认值，也不捕获内部错误伪装为日志结果。
-- 入口实参按真实 ABI 和生成布局直接取值保存，指针目标内容在返回时按既定类型和格式读取；不为日志执行参数或权限预查。私有分配失败沿 common 边界，日志 IO 可阻塞，内部错误不伪装为日志结果。
+- 入口实参按真实 ABI 和生成布局直接取值保存。日志在实际返回后按[页面属性](#返回时统一打印)选择展开指针或打印地址。私有分配失败沿 common 边界，日志 IO 可阻塞，内部错误不伪装为日志结果。
 - 停止、执行返回与未处理异常通知不丢弃 pending；返回现场 PC 未匹配任何记录的返回地址时记录栈不变，不补打印未观察到实际返回的 API。
 
 ## 两模块对象构建

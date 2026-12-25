@@ -854,6 +854,7 @@ flowchart LR
 | `context_env_open` 身份句柄取得失败 | 释放 `host_allocation`，在发现处经后端诊断日志记录原系统错误并终止 |
 | `InitializeContext2` 容量查询 | `ERROR_INSUFFICIENT_BUFFER` 是系统给出大小的正常结果；其余实际系统失败在发现处记录并按原失败边界终止 |
 | `NtContinue` 实际返回到任一方向的安装调用点 | 恢复来源环境，在发现处按当前实际 ABI 记录目标端和原 NTSTATUS，经 [common 致命终止](../L1-common/trace.md#致命终止)结束进程 |
+| VEH 查询候选受管 NX 的页状态失败 | 认领前，承载 ABI 记录 `VirtualQuery` 的 Win32 错误并终止。PE32 的 AMD64 VEH 通过 `RtlRaiseStatus` 提交 `NtQueryVirtualMemory` 的原 NTSTATUS |
 | VEH 遇到非我方 NX | 返回 `EXCEPTION_CONTINUE_SEARCH`，交 Windows 搜索；不恢复 guest 修改的字节或权限 |
 | VEH 登记或摘除（Add/Remove）失败 | 先释放叶锁，再经后端诊断日志记录并终止，不发布部分登记 |
 | 系统未处理异常通知 | 经同一环境切换返回原 UC 错误通道；不表示展开或调用已完成，保留 pending，见 [真实调用返回与异常](execute.md#真实调用返回与异常) |

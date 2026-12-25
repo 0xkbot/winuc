@@ -289,4 +289,32 @@ char * call_format_wide(const wchar_t * text, uint64_t count);
                 [sysenter] "i"(RUNTIME_GATE_SYSENTER)); \
     }
 #endif
+
+/* One theme list, expanded in each ABI that implements its NT handlers.
+ * The generated original accessor borrows the ordinary binding in the
+ * current handler frame. The syscall definition never provides that target. */
+#define API_NT_SLOT(id, name, hook, parameters, x86_words, x64_stack_slots) API_NT_SLOT_##id,
+#define API_NT_PROTOTYPE(id, name, hook, parameters, x86_words, x64_stack_slots) \
+    static NTSTATUS NTAPI hook parameters;
+#define API_NT_EXPORT(id, name, hook, parameters, x86_words, x64_stack_slots) \
+    [API_NT_SLOT_##id] = API_EXPORT(name, hook),
+#define API_NT_ORIGINAL(id, name, hook, parameters, x86_words, x64_stack_slots) \
+    static inline __typeof__(&name) hook##_original(void) \
+    { \
+        return (__typeof__(&name))api_nt_exports[API_NT_SLOT_##id].function->target; \
+    }
+#define API_NT_GATE(id, name, hook, parameters, x86_words, x64_stack_slots) \
+    HANDLER_INSTRUCTION_ENTRY(hook##_instruction, hook, parameters, x86_words, x64_stack_slots)
+#define API_NT_SYSCALL(id, name, hook, parameters, x86_words, x64_stack_slots) \
+    API_SYSCALL(name, hook##_instruction),
+
+#define API_NT_HANDLERS(list) \
+    enum { list(API_NT_SLOT) API_NT_SLOT_COUNT }; \
+    list(API_NT_PROTOTYPE) \
+    static api_export_define_t api_nt_exports[API_NT_SLOT_COUNT] = { list(API_NT_EXPORT) }; \
+    API_EXPORT_MODULE(L"ntdll.dll", api_nt_exports); \
+    list(API_NT_ORIGINAL) \
+    list(API_NT_GATE) \
+    static api_export_define_t api_nt_syscalls[] = { list(API_NT_SYSCALL) }; \
+    API_SYSCALL_MODULE(L"ntdll.dll", api_nt_syscalls)
 #endif

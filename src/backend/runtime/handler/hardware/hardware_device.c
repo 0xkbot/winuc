@@ -35,6 +35,62 @@ static ULONG descriptor_string(BYTE *bytes, ULONG offset, const wchar_t *text)
 #endif
     return offset + count;
 }
+/* Generate the fixed storage property payload. A zero size leaves the request to Windows. */
+static ULONG storage_property(ULONG property, BYTE *output)
+{
+    switch (property) {
+    case StorageDeviceProperty: {
+        STORAGE_DEVICE_DESCRIPTOR *descriptor = (STORAGE_DEVICE_DESCRIPTOR *)output;
+        descriptor->Version = sizeof(*descriptor);
+        descriptor->DeviceType = 0;
+        descriptor->CommandQueueing = TRUE;
+        descriptor->BusType = BusTypeNvme;
+        ULONG offset = sizeof(*descriptor);
+        descriptor->VendorIdOffset = offset;
+        offset = descriptor_string(output, offset, g_hardware_profile.disk_manufacturer);
+        descriptor->ProductIdOffset = offset;
+        offset = descriptor_string(output, offset, g_hardware_profile.disk_model);
+        descriptor->ProductRevisionOffset = offset;
+        offset = descriptor_string(output, offset, g_hardware_profile.disk_firmware);
+        descriptor->SerialNumberOffset = offset;
+        offset = descriptor_string(output, offset, g_hardware_profile.disk_serial);
+        descriptor->Size = offset;
+        return offset;
+    }
+    case StorageAccessAlignmentProperty: {
+        STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR *descriptor = (STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR *)output;
+        descriptor->Version = sizeof(*descriptor);
+        descriptor->Size = sizeof(*descriptor);
+        descriptor->BytesPerLogicalSector = g_hardware_profile.disk_bytes_per_sector;
+        descriptor->BytesPerPhysicalSector = g_hardware_profile.disk_bytes_per_sector;
+        return sizeof(*descriptor);
+    }
+    case StorageAdapterProperty: {
+        STORAGE_ADAPTER_DESCRIPTOR *descriptor = (STORAGE_ADAPTER_DESCRIPTOR *)output;
+        descriptor->Version = sizeof(*descriptor);
+        descriptor->Size = sizeof(*descriptor);
+        descriptor->MaximumTransferLength = 1024 * 1024;
+        descriptor->MaximumPhysicalPages = 256;
+        descriptor->AlignmentMask = 0;
+        descriptor->CommandQueueing = TRUE;
+        descriptor->BusType = BusTypeNvme;
+        descriptor->BusMajorVersion = 1;
+        descriptor->BusMinorVersion = 4;
+        return sizeof(*descriptor);
+    }
+    case StorageDeviceSeekPenaltyProperty: {
+        DEVICE_SEEK_PENALTY_DESCRIPTOR *descriptor = (DEVICE_SEEK_PENALTY_DESCRIPTOR *)output;
+        descriptor->Version = sizeof(*descriptor);
+        descriptor->Size = sizeof(*descriptor);
+        descriptor->IncursSeekPenalty = FALSE;
+        return sizeof(*descriptor);
+    }
+    default:
+        return 0;
+    }
+}
+
+/* Select the fixed IO reply and apply its output capacity and partial-copy rules. */
 bool hardware_device_output(ULONG control, const void *input, ULONG input_length, void *output, ULONG capacity,
     NTSTATUS *status, uint64_t *bytes)
 {
@@ -57,28 +113,9 @@ bool hardware_device_output(ULONG control, const void *input, ULONG input_length
         if (input_length < sizeof(query)) return false;
         memcpy(&query, input, offsetof(STORAGE_PROPERTY_QUERY, AdditionalParameters));
         if (query.QueryType != PropertyStandardQuery) return false;
-        if (query.PropertyId == StorageDeviceProperty) {
-            STORAGE_DEVICE_DESCRIPTOR *d = (STORAGE_DEVICE_DESCRIPTOR *)local.bytes;
-            d->Version = sizeof(*d); d->DeviceType = 0; d->CommandQueueing = TRUE; d->BusType = BusTypeNvme;
-            ULONG offset = sizeof(*d);
-            d->VendorIdOffset = offset; offset = descriptor_string(local.bytes, offset, g_hardware_profile.disk_manufacturer);
-            d->ProductIdOffset = offset; offset = descriptor_string(local.bytes, offset, g_hardware_profile.disk_model);
-            d->ProductRevisionOffset = offset; offset = descriptor_string(local.bytes, offset, g_hardware_profile.disk_firmware);
-            d->SerialNumberOffset = offset; offset = descriptor_string(local.bytes, offset, g_hardware_profile.disk_serial);
-            d->Size = offset; size = offset; descriptor = true;
-        } else if (query.PropertyId == StorageAccessAlignmentProperty) {
-            STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR *d = (STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR *)local.bytes;
-            d->Version = sizeof(*d); d->Size = sizeof(*d); d->BytesPerLogicalSector = g_hardware_profile.disk_bytes_per_sector;
-            d->BytesPerPhysicalSector = g_hardware_profile.disk_bytes_per_sector; size = sizeof(*d);
-        } else if (query.PropertyId == StorageAdapterProperty) {
-            STORAGE_ADAPTER_DESCRIPTOR *d = (STORAGE_ADAPTER_DESCRIPTOR *)local.bytes;
-            d->Version = sizeof(*d); d->Size = sizeof(*d); d->MaximumTransferLength = 1024 * 1024;
-            d->MaximumPhysicalPages = 256; d->AlignmentMask = 0; d->CommandQueueing = TRUE;
-            d->BusType = BusTypeNvme; d->BusMajorVersion = 1; d->BusMinorVersion = 4; size = sizeof(*d);
-        } else if (query.PropertyId == StorageDeviceSeekPenaltyProperty) {
-            DEVICE_SEEK_PENALTY_DESCRIPTOR *d = (DEVICE_SEEK_PENALTY_DESCRIPTOR *)local.bytes;
-            d->Version = sizeof(*d); d->Size = sizeof(*d); d->IncursSeekPenalty = FALSE; size = sizeof(*d);
-        } else return false;
+        size = storage_property(query.PropertyId, local.bytes);
+        if (!size) return false;
+        descriptor = query.PropertyId == StorageDeviceProperty;
     } else return false;
     *bytes = 0;
     if (descriptor && capacity == sizeof(STORAGE_DESCRIPTOR_HEADER)) {

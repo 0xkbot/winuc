@@ -101,4 +101,6 @@ bool hardware_registry_value(const hardware_registry_directory_t * directory,
 /* index 由枚举调用方按目录 count 提供；写本次 value 与静态名称借用。 */
 void hardware_registry_at(const hardware_registry_directory_t * directory, uint64_t index,
     const wchar_t * * name, hardware_value_t * value);
+/* hardware_query.c：从已识别的 SYSTEM 路径后缀选择静态目录。 */
+static const hardware_registry_directory_t *hardware_registry_control_set(const wchar_t *suffix);
 ```

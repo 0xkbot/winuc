@@ -247,6 +247,8 @@ void hardware_init(void);
  * 允许 input / output 共用缓冲。 */
 bool hardware_device_output(ULONG control, const void * input, ULONG input_length, void * output,
     ULONG capacity, NTSTATUS * status, uint64_t * bytes);
+/* 按存储属性编号写本次局部输出，返回字节数；表外返回 0。 */
+static ULONG storage_property(ULONG property, BYTE *output);
 ```
 
 DeviceIoControl 与 NtDeviceIoControlFile 的实际 handler 调用同一设备生成器。PE32 的 AMD64 NT handler 调用同源编译的入口：

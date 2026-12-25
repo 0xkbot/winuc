@@ -53,7 +53,7 @@ typedef struct runtime_thread_record {
     BYTE * teb;                   /* 目标线程承载 ABI 的真实 TEB，配对期间借用。 */
     uc_engine * runtime_thread_uc;   /* 本真实线程唯一 Uc 的权威槽。 */
     struct runtime_thread_record * next; /* 身份叶锁保护，仅借用各线程记录。 */
-    runtime_cache_registration_t cache;      /* 缓存登记节点；cache 叶锁保护，见 [cache](memory/cache.md#缓存事件与登记内部声明)。 */
+    runtime_cache_registration_t cache;      /* 缓存登记节点；访问见 [cache](memory/cache.md#缓存事件与登记内部声明)。 */
 } runtime_thread_record_t;
 /* runtime.h：调用方在当前 HOST 或 GUEST 中按统一内部接口访问，且不得持项目锁或位于 VEH 中。
  * 线程 handler 用本接口定位目标记录及其中的唯一 Uc，并定位目标 context；Get/Set 在原调用成功后查询。

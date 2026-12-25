@@ -34,7 +34,16 @@ static NTSTATUS WINAPI hook_advapi32_system_function033(crypto_ustring_t *data, 
 static NTSTATUS WINAPI hook_cryptsp_system_function033(crypto_ustring_t *data, const crypto_ustring_t *key);
 ```
 
-静态登记使用 [API_EXPORT_UNSIGNED 与 API_EXPORT_MODULE](../api.md#函数项与静态登记接口)。
+两个 DLL 表各用同一具名槽登记并读取本模块的原函数项。 [静态登记接口](../api.md#函数项与静态登记接口)
+
+```c
+enum {
+    CRYPTO_SYSTEM_FUNCTION033,
+    CRYPTO_EXPORT_COUNT,
+};
+static api_export_define_t advapi32_exports[CRYPTO_EXPORT_COUNT];
+static api_export_define_t cryptsp_exports[CRYPTO_EXPORT_COUNT];
+```
 
 ### 系统加密适配的内部声明
 

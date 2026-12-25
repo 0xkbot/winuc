@@ -95,47 +95,64 @@ static NTSTATUS NTAPI hook_ntdll_nt_write_virtual_memory(HANDLE process, PVOID a
 下列入口由[编译期入口模板](api_exports.md#handler-指令-abi-入口模板)展开，只由本次原指令的 GUEST 现场进入，不供普通 C 调用；形参类型与其实际调用的同原型主体一致。原参数从实际指令 ABI 读取，登记引用该入口，业务仍由上列唯一 handler 完成。共同帧与展开契约见[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。
 
 ```c
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_allocate_virtual_memory_instruction(HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_allocate_virtual_memory_ex_instruction(HANDLE process, PVOID *address, PSIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_protect_virtual_memory_instruction(HANDLE process, PVOID *address, PSIZE_T size, ULONG protect, PULONG previous);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_free_virtual_memory_instruction(HANDLE process, PVOID *address, PSIZE_T size, ULONG type);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_flush_instruction_cache_instruction(HANDLE process, PVOID address, SIZE_T size);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_query_virtual_memory_instruction(HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length, PSIZE_T returned);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_map_view_of_section_instruction(HANDLE section, HANDLE process, PVOID *address, ULONG_PTR zero_bits, SIZE_T commit_size, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG inherit, ULONG type, ULONG protect);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_map_view_of_section_ex_instruction(HANDLE section, HANDLE process, PVOID *address, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_unmap_view_of_section_instruction(HANDLE process, PVOID address);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_unmap_view_of_section_ex_instruction(HANDLE process, PVOID address, ULONG flags);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_write_virtual_memory_instruction(HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_allocate_virtual_memory_instruction(HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_allocate_virtual_memory_ex_instruction(HANDLE process, PVOID *address, PSIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_protect_virtual_memory_instruction(HANDLE process, PVOID *address, PSIZE_T size, ULONG protect, PULONG previous);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_free_virtual_memory_instruction(HANDLE process, PVOID *address, PSIZE_T size, ULONG type);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_flush_instruction_cache_instruction(HANDLE process, PVOID address, SIZE_T size);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_query_virtual_memory_instruction(HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length, PSIZE_T returned);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section_instruction(HANDLE section, HANDLE process, PVOID *address, ULONG_PTR zero_bits, SIZE_T commit_size, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG inherit, ULONG type, ULONG protect);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section_ex_instruction(HANDLE section, HANDLE process, PVOID *address, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section_instruction(HANDLE process, PVOID address);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section_ex_instruction(HANDLE process, PVOID address, ULONG flags);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_write_virtual_memory_instruction(HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written);
 ```
 
-本文件的实际模板登记明确给出主体、形参及两个 ABI 的固定机器槽布局：
+`memory_api.h` 交付承载 ABI 和 PE32 内 AMD64 共用的 NT 声明。两个实现单元分别展开该声明，交付自己的普通定义、原目标访问函数、指令入口和 syscall 定义。实际 ABI 的主体通过下列原目标访问函数在当前 GUEST 帧调用普通定义绑定的原目标。指令入口的机器槽数由同一声明给出。 [共享登记规则](api_exports.md#同时干预普通-nt-调用和直接-syscall)
 
 ```c
-HANDLER_INSTRUCTION_ENTRY(memory_nt_allocate_virtual_memory_instruction,
-    hook_ntdll_nt_allocate_virtual_memory, (HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect), 6, 2)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_allocate_virtual_memory_ex_instruction,
-    hook_ntdll_nt_allocate_virtual_memory_ex, (HANDLE process, PVOID *address, PSIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count), 7, 3)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_protect_virtual_memory_instruction,
-    hook_ntdll_nt_protect_virtual_memory, (HANDLE process, PVOID *address, PSIZE_T size, ULONG protect, PULONG previous), 5, 1)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_free_virtual_memory_instruction,
-    hook_ntdll_nt_free_virtual_memory, (HANDLE process, PVOID *address, PSIZE_T size, ULONG type), 4, 0)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_flush_instruction_cache_instruction,
-    hook_ntdll_nt_flush_instruction_cache, (HANDLE process, PVOID address, SIZE_T size), 3, 0)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_query_virtual_memory_instruction,
-    hook_ntdll_nt_query_virtual_memory, (HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length, PSIZE_T returned), 6, 2)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_map_view_of_section_instruction,
-    hook_ntdll_nt_map_view_of_section, (HANDLE section, HANDLE process, PVOID *address, ULONG_PTR zero_bits, SIZE_T commit_size, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG inherit, ULONG type, ULONG protect), 10, 6)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_map_view_of_section_ex_instruction,
-    hook_ntdll_nt_map_view_of_section_ex, (HANDLE section, HANDLE process, PVOID *address, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count), 9, 5)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_unmap_view_of_section_instruction,
-    hook_ntdll_nt_unmap_view_of_section, (HANDLE process, PVOID address), 2, 0)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_unmap_view_of_section_ex_instruction,
-    hook_ntdll_nt_unmap_view_of_section_ex, (HANDLE process, PVOID address, ULONG flags), 3, 0)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_write_virtual_memory_instruction,
-    hook_ntdll_nt_write_virtual_memory, (HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written), 5, 1)
-```
+#define MEMORY_NT_HANDLERS(X) \
+    X(ALLOCATE_VIRTUAL_MEMORY, NtAllocateVirtualMemory, hook_ntdll_nt_allocate_virtual_memory, \
+      (HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, \
+       ULONG protect), 6, 2) \
+    X(ALLOCATE_VIRTUAL_MEMORY_EX, NtAllocateVirtualMemoryEx, hook_ntdll_nt_allocate_virtual_memory_ex, \
+      (HANDLE process, PVOID *address, PSIZE_T size, ULONG type, ULONG protect, \
+       MEM_EXTENDED_PARAMETER *parameters, ULONG count), 7, 3) \
+    X(PROTECT_VIRTUAL_MEMORY, NtProtectVirtualMemory, hook_ntdll_nt_protect_virtual_memory, \
+      (HANDLE process, PVOID *address, PSIZE_T size, ULONG protect, PULONG previous), 5, 1) \
+    X(FREE_VIRTUAL_MEMORY, NtFreeVirtualMemory, hook_ntdll_nt_free_virtual_memory, \
+      (HANDLE process, PVOID *address, PSIZE_T size, ULONG type), 4, 0) \
+    X(FLUSH_INSTRUCTION_CACHE, NtFlushInstructionCache, hook_ntdll_nt_flush_instruction_cache, \
+      (HANDLE process, PVOID address, SIZE_T size), 3, 0) \
+    X(QUERY_VIRTUAL_MEMORY, NtQueryVirtualMemory, hook_ntdll_nt_query_virtual_memory, \
+      (HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, \
+       SIZE_T length, PSIZE_T returned), 6, 2) \
+    X(MAP_VIEW_OF_SECTION, NtMapViewOfSection, hook_ntdll_nt_map_view_of_section, \
+      (HANDLE section, HANDLE process, PVOID *address, ULONG_PTR zero_bits, SIZE_T commit_size, \
+       PLARGE_INTEGER offset, PSIZE_T view_size, ULONG inherit, ULONG type, ULONG protect), 10, 6) \
+    X(MAP_VIEW_OF_SECTION_EX, NtMapViewOfSectionEx, hook_ntdll_nt_map_view_of_section_ex, \
+      (HANDLE section, HANDLE process, PVOID *address, PLARGE_INTEGER offset, PSIZE_T view_size, \
+       ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count), 9, 5) \
+    X(UNMAP_VIEW_OF_SECTION, NtUnmapViewOfSection, hook_ntdll_nt_unmap_view_of_section, \
+      (HANDLE process, PVOID address), 2, 0) \
+    X(UNMAP_VIEW_OF_SECTION_EX, NtUnmapViewOfSectionEx, hook_ntdll_nt_unmap_view_of_section_ex, \
+      (HANDLE process, PVOID address, ULONG flags), 3, 0) \
+    X(WRITE_VIRTUAL_MEMORY, NtWriteVirtualMemory, hook_ntdll_nt_write_virtual_memory, \
+      (HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written), 5, 1)
 
-上述普通入口与同名 NT 服务监控由 `memory_hook.c` 登记；共同规则见[静态登记宏](api_exports.md#静态登记宏)及[handler 调用链](handler.md#功能链路图)。
+API_NT_HANDLERS(MEMORY_NT_HANDLERS);
+static inline __typeof__(&NtAllocateVirtualMemory) hook_ntdll_nt_allocate_virtual_memory_original(void);
+static inline __typeof__(&NtAllocateVirtualMemoryEx) hook_ntdll_nt_allocate_virtual_memory_ex_original(void);
+static inline __typeof__(&NtProtectVirtualMemory) hook_ntdll_nt_protect_virtual_memory_original(void);
+static inline __typeof__(&NtFreeVirtualMemory) hook_ntdll_nt_free_virtual_memory_original(void);
+static inline __typeof__(&NtFlushInstructionCache) hook_ntdll_nt_flush_instruction_cache_original(void);
+static inline __typeof__(&NtQueryVirtualMemory) hook_ntdll_nt_query_virtual_memory_original(void);
+static inline __typeof__(&NtMapViewOfSection) hook_ntdll_nt_map_view_of_section_original(void);
+static inline __typeof__(&NtMapViewOfSectionEx) hook_ntdll_nt_map_view_of_section_ex_original(void);
+static inline __typeof__(&NtUnmapViewOfSection) hook_ntdll_nt_unmap_view_of_section_original(void);
+static inline __typeof__(&NtUnmapViewOfSectionEx) hook_ntdll_nt_unmap_view_of_section_ex_original(void);
+static inline __typeof__(&NtWriteVirtualMemory) hook_ntdll_nt_write_virtual_memory_original(void);
+```
 
 ### 导出名称记录
 
@@ -168,20 +185,14 @@ typedef __typeof__(&VirtualAllocExNuma) virtual_alloc_ex_numa_t;
 typedef PVOID(WINAPI *virtual_alloc_from_app_t)(PVOID, SIZE_T, ULONG, ULONG);
 typedef PVOID(WINAPI *virtual_alloc2_t)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG);
 typedef PVOID(WINAPI *virtual_alloc2_from_app_t)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG);
-typedef NTSTATUS(NTAPI *nt_allocate_t)(HANDLE, PVOID *, ULONG_PTR, PSIZE_T, ULONG, ULONG);
-typedef NTSTATUS(NTAPI *nt_allocate_ex_t)(HANDLE, PVOID *, PSIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG);
 typedef __typeof__(&VirtualProtect) virtual_protect_t;
 typedef __typeof__(&VirtualProtectEx) virtual_protect_ex_t;
 typedef BOOL(WINAPI *virtual_protect_from_app_t)(PVOID, SIZE_T, ULONG, PULONG);
-typedef NTSTATUS(NTAPI *nt_protect_t)(HANDLE, PVOID *, PSIZE_T, ULONG, PULONG);
 typedef __typeof__(&VirtualFree) virtual_free_t;
 typedef __typeof__(&VirtualFreeEx) virtual_free_ex_t;
-typedef NTSTATUS(NTAPI *nt_free_t)(HANDLE, PVOID *, PSIZE_T, ULONG);
 typedef __typeof__(&FlushInstructionCache) flush_instruction_cache_t;
-typedef NTSTATUS(NTAPI *nt_flush_t)(HANDLE, PVOID, SIZE_T);
 typedef __typeof__(&VirtualQuery) virtual_query_t;
 typedef __typeof__(&VirtualQueryEx) virtual_query_ex_t;
-typedef NTSTATUS(NTAPI *nt_query_t)(HANDLE, PVOID, MEMORY_INFORMATION_CLASS, PVOID, SIZE_T, PSIZE_T);
 typedef __typeof__(&MapViewOfFile) map_view_of_file_t;
 typedef __typeof__(&MapViewOfFileEx) map_view_of_file_ex_t;
 typedef __typeof__(&MapViewOfFileExNuma) map_view_of_file_ex_numa_t;
@@ -191,17 +202,10 @@ typedef PVOID(WINAPI *map_view_of_file3_t)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_
 typedef PVOID(WINAPI *map_view_of_file3_from_app_t)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG,
                                                     MEM_EXTENDED_PARAMETER *, ULONG);
 typedef PVOID(WINAPI *map_view_of_file_numa2_t)(HANDLE, HANDLE, ULONG64, PVOID, SIZE_T, ULONG, ULONG, ULONG);
-typedef NTSTATUS(NTAPI *nt_map_t)(HANDLE, HANDLE, PVOID *, ULONG_PTR, SIZE_T, PLARGE_INTEGER, PSIZE_T, ULONG, ULONG,
-                                  ULONG);
-typedef NTSTATUS(NTAPI *nt_map_ex_t)(HANDLE, HANDLE, PVOID *, PLARGE_INTEGER, PSIZE_T, ULONG, ULONG,
-                                     MEM_EXTENDED_PARAMETER *, ULONG);
 typedef __typeof__(&UnmapViewOfFile) unmap_view_of_file_t;
 typedef BOOL(WINAPI *unmap_view_of_file_ex_t)(PVOID, ULONG);
 typedef BOOL(WINAPI *unmap_view_of_file2_t)(HANDLE, PVOID, ULONG);
-typedef NTSTATUS(NTAPI *nt_unmap_t)(HANDLE, PVOID);
-typedef NTSTATUS(NTAPI *nt_unmap_ex_t)(HANDLE, PVOID, ULONG);
 typedef __typeof__(&WriteProcessMemory) write_process_memory_t;
-typedef NTSTATUS(NTAPI *nt_write_virtual_memory_t)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
 ```
 
 ### 同名普通定义的位置
@@ -514,6 +518,11 @@ static void cache_flush_request(const void *address, SIZE_T size);
  * release / 解除映射在原调用前使用；Win32 零长度 decommit 在原调用成功后使用仍保留的 reservation。
  * 查询失败沿本章内部失败边界。 */
 static void allocation_range(gaddr_t address, gaddr_t *base, uint64_t *n);
+/* Win32 与 NT 原写入返回后共用，按进程身份选择本地缓存或跨进程归档。 */
+static void memory_complete_write(HANDLE process, gaddr_t address, gaddr_t buffer,
+    uint64_t size, bool succeeded);
+/* 原解除映射成功后消费原先捕获的映射范围。 */
+static void memory_unmap_commit(gaddr_t base, uint64_t span);
 ```
 
 ```c

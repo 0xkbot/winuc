@@ -232,10 +232,13 @@ static void view_value_snapshot(wbem_view_t *view, uint64_t index, VARIANT *outp
     }
 }
 
+/* Take one reference to the local object view. */
 static ULONG STDMETHODCALLTYPE view_add_ref(IWbemClassObject *self)
 {
     return (ULONG)InterlockedIncrement(&((wbem_view_t *)self)->refs);
 }
+
+/* Release overlay values, query, and view with the last reference. */
 static ULONG STDMETHODCALLTYPE view_release(IWbemClassObject *self)
 {
     wbem_view_t *view = ((wbem_view_t *)self);
@@ -251,6 +254,8 @@ static ULONG STDMETHODCALLTYPE view_release(IWbemClassObject *self)
     }
     return refs;
 }
+
+/* Return the same local class object for supported interfaces. */
 static HRESULT STDMETHODCALLTYPE view_query_interface(IWbemClassObject *self, REFIID iid, void **out)
 {
     if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IWbemClassObject)) {
@@ -357,6 +362,7 @@ static void fixed_property(wbem_view_t *view, int index, BSTR *name, VARIANT *va
         *flavor = index < WBEM_SYSTEM_PROPERTY_COUNT ? WBEM_FLAVOR_ORIGIN_SYSTEM : WBEM_FLAVOR_ORIGIN_LOCAL;
 }
 
+/* Build the caller-owned property-name list from the projected view. */
 static HRESULT STDMETHODCALLTYPE view_get_names(IWbemClassObject *self, LPCWSTR qualifier, long flags,
                                                 VARIANT *qualifier_value, SAFEARRAY **names)
 {
@@ -387,6 +393,7 @@ static HRESULT STDMETHODCALLTYPE view_get_names(IWbemClassObject *self, LPCWSTR 
     return WBEM_S_NO_ERROR;
 }
 
+/* Read the selected property from the view's overlay or fixed profile. */
 static HRESULT STDMETHODCALLTYPE view_get(IWbemClassObject *self, LPCWSTR name, long flags, VARIANT *value,
                                           CIMTYPE *type, long *flavor)
 {
@@ -395,12 +402,20 @@ static HRESULT STDMETHODCALLTYPE view_get(IWbemClassObject *self, LPCWSTR name, 
     if (index < 0 || !wbem_query_selected(view->query, name))
         return WBEM_E_NOT_FOUND;
 
+    wchar_t *logged_name = NULL;
+    if (value != NULL) {
+        size_t bytes = (wcslen(name) + 1) * sizeof(*name);
+        logged_name = __builtin_alloca(bytes);
+        memcpy(logged_name, name, bytes);
+    }
     fixed_property(view, index, NULL, value, type, flavor);
     if (value != NULL)
-        wbem_profile_log("IWbemClassObject::Get", view->query->klass->name, name, value);
+        wbem_profile_log("IWbemClassObject::Get", view->query->klass->name, logged_name, value);
 
     return WBEM_S_NO_ERROR;
 }
+
+/* Start the local property enumeration using the requested flags. */
 static HRESULT STDMETHODCALLTYPE view_begin_enumeration(IWbemClassObject *self, long flags)
 {
 
@@ -412,6 +427,8 @@ static HRESULT STDMETHODCALLTYPE view_begin_enumeration(IWbemClassObject *self, 
 
     return WBEM_S_NO_ERROR;
 }
+
+/* End the local property enumeration and reset its cursor. */
 static HRESULT STDMETHODCALLTYPE view_end_enumeration(IWbemClassObject *self)
 {
 
@@ -422,6 +439,8 @@ static HRESULT STDMETHODCALLTYPE view_end_enumeration(IWbemClassObject *self)
 
     return WBEM_S_NO_ERROR;
 }
+
+/* Advance property enumeration and deliver the selected property's name and value. */
 static HRESULT STDMETHODCALLTYPE view_next(IWbemClassObject *self, long flags, BSTR *name, VARIANT *value,
                                            CIMTYPE *type, long *flavor)
 {
@@ -448,6 +467,8 @@ static HRESULT STDMETHODCALLTYPE view_next(IWbemClassObject *self, long flags, B
 
     return WBEM_S_NO_ERROR;
 }
+
+/* Return a new object view with its own mutable property overlay. */
 static HRESULT STDMETHODCALLTYPE view_clone(IWbemClassObject *self, IWbemClassObject **copy)
 {
     wbem_view_t *view = ((wbem_view_t *)self);
@@ -490,6 +511,7 @@ static bool append_property(text_buffer_t *out, wbem_view_t *view, int index, LP
     return written;
 }
 
+/* Render the projected fixed class or instance as MOF text owned by the caller. */
 static HRESULT STDMETHODCALLTYPE view_get_object_text(IWbemClassObject *self, long flags, BSTR *text)
 {
     wbem_view_t *view = (wbem_view_t *)self;
@@ -524,10 +546,13 @@ static HRESULT STDMETHODCALLTYPE view_get_object_text(IWbemClassObject *self, lo
     return status;
 }
 
+/* Report that the fixed view does not expose a class qualifier set. */
 static HRESULT STDMETHODCALLTYPE view_get_qualifier_set(IWbemClassObject *self, IWbemQualifierSet **set)
 {
     return WBEM_E_NOT_SUPPORTED;
 }
+
+/* Replace a writable projected value in this object's overlay. */
 static HRESULT STDMETHODCALLTYPE view_put(IWbemClassObject *self, LPCWSTR name, long flags, VARIANT *value,
                                           CIMTYPE type)
 {
@@ -548,58 +573,88 @@ static HRESULT STDMETHODCALLTYPE view_put(IWbemClassObject *self, LPCWSTR name, 
 
     return WBEM_S_NO_ERROR;
 }
+
+/* Report that deleting a property from this fixed view is unsupported. */
 static HRESULT STDMETHODCALLTYPE view_delete(IWbemClassObject *self, LPCWSTR name) { return WBEM_E_NOT_SUPPORTED; }
+
+/* Report that fixed properties do not expose qualifier sets. */
 static HRESULT STDMETHODCALLTYPE view_get_property_qualifier_set(IWbemClassObject *self, LPCWSTR property,
                                                                  IWbemQualifierSet **set)
 {
     return WBEM_E_NOT_SUPPORTED;
 }
+
+/* Report that the fixed class view cannot create derived classes. */
 static HRESULT STDMETHODCALLTYPE view_spawn_derived_class(IWbemClassObject *self, long flags, IWbemClassObject **out)
 {
     return WBEM_E_NOT_SUPPORTED;
 }
+
+/* Report that spawning a new instance from this fixed view is unsupported. */
 static HRESULT STDMETHODCALLTYPE view_spawn_instance(IWbemClassObject *self, long flags, IWbemClassObject **out)
 {
     return WBEM_E_NOT_SUPPORTED;
 }
+
+/* Report that provider-level object comparison is unsupported. */
 static HRESULT STDMETHODCALLTYPE view_compare_to(IWbemClassObject *self, long flags, IWbemClassObject *other)
 {
     return WBEM_E_NOT_SUPPORTED;
 }
+
+/* Report that this fixed view does not expose property ancestry. */
 static HRESULT STDMETHODCALLTYPE view_get_property_origin(IWbemClassObject *self, LPCWSTR name, BSTR *klass)
 {
     return WBEM_E_NOT_SUPPORTED;
 }
+
+/* Return the fixed view's negative ancestry result. */
 static HRESULT STDMETHODCALLTYPE view_inherits_from(IWbemClassObject *self, LPCWSTR ancestor) { return WBEM_S_FALSE; }
+
+/* Report that this fixed view does not expose a method definition. */
 static HRESULT STDMETHODCALLTYPE view_get_method(IWbemClassObject *self, LPCWSTR name, long flags,
                                                  IWbemClassObject **in, IWbemClassObject **out)
 {
     return WBEM_E_NOT_SUPPORTED;
 }
+
+/* Report that adding a method to this fixed view is unsupported. */
 static HRESULT STDMETHODCALLTYPE view_put_method(IWbemClassObject *self, LPCWSTR name, long flags, IWbemClassObject *in,
                                                  IWbemClassObject *out)
 {
     return WBEM_E_NOT_SUPPORTED;
 }
+
+/* Report that deleting a method from this fixed view is unsupported. */
 static HRESULT STDMETHODCALLTYPE view_delete_method(IWbemClassObject *self, LPCWSTR name)
 {
     return WBEM_E_NOT_SUPPORTED;
 }
+
+/* Report that this fixed view does not enumerate methods. */
 static HRESULT STDMETHODCALLTYPE view_begin_method_enumeration(IWbemClassObject *self, long flags)
 {
     return WBEM_E_NOT_SUPPORTED;
 }
+
+/* Report unsupported method enumeration on the fixed view. */
 static HRESULT STDMETHODCALLTYPE view_next_method(IWbemClassObject *self, long flags, BSTR *name, IWbemClassObject **in,
                                                   IWbemClassObject **out)
 {
     return WBEM_E_NOT_SUPPORTED;
 }
+
+/* Return the fixed view's unsupported method-enumeration result. */
 static HRESULT STDMETHODCALLTYPE view_end_method_enumeration(IWbemClassObject *self) { return WBEM_E_NOT_SUPPORTED; }
+
+/* Report that this fixed view does not expose method qualifier sets. */
 static HRESULT STDMETHODCALLTYPE view_get_method_qualifier_set(IWbemClassObject *self, LPCWSTR method,
                                                                IWbemQualifierSet **set)
 {
     return WBEM_E_NOT_SUPPORTED;
 }
+
+/* Report that this fixed view does not expose method ancestry. */
 static HRESULT STDMETHODCALLTYPE view_get_method_origin(IWbemClassObject *self, LPCWSTR method, BSTR *klass)
 {
     return WBEM_E_NOT_SUPPORTED;
@@ -643,10 +698,13 @@ typedef struct wbem_call_result {
     HRESULT status;
 } wbem_call_result_t;
 
+/* Take one reference to the completed local call result. */
 static ULONG STDMETHODCALLTYPE result_add_ref(IWbemCallResult *self)
 {
     return (ULONG)InterlockedIncrement(&((wbem_call_result_t *)self)->refs);
 }
+
+/* Release the stored object and result on the final reference. */
 static ULONG STDMETHODCALLTYPE result_release(IWbemCallResult *self)
 {
     wbem_call_result_t *result = (wbem_call_result_t *)self;
@@ -660,6 +718,8 @@ static ULONG STDMETHODCALLTYPE result_release(IWbemCallResult *self)
     }
     return refs;
 }
+
+/* Return the completed result identity for its supported interfaces. */
 static HRESULT STDMETHODCALLTYPE result_query_interface(IWbemCallResult *self, REFIID iid, void **out)
 {
     if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IWbemCallResult)) {
@@ -670,6 +730,8 @@ static HRESULT STDMETHODCALLTYPE result_query_interface(IWbemCallResult *self, R
     *out = NULL;
     return E_NOINTERFACE;
 }
+
+/* Return the stored status and give the caller a reference to the stored object. */
 static HRESULT STDMETHODCALLTYPE result_get_object(IWbemCallResult *self, long timeout, IWbemClassObject **object)
 {
     wbem_call_result_t *result = (wbem_call_result_t *)self;
@@ -678,16 +740,22 @@ static HRESULT STDMETHODCALLTYPE result_get_object(IWbemCallResult *self, long t
         result->object->lpVtbl->AddRef(result->object);
     return result->status;
 }
+
+/* Clear the output and report that this result carries an object. */
 static HRESULT STDMETHODCALLTYPE result_get_string(IWbemCallResult *self, long timeout, BSTR *text)
 {
     *text = NULL;
     return WBEM_E_INVALID_OPERATION;
 }
+
+/* Clear the output and report that this result carries no services interface. */
 static HRESULT STDMETHODCALLTYPE result_get_services(IWbemCallResult *self, long timeout, IWbemServices **services)
 {
     *services = NULL;
     return WBEM_E_INVALID_OPERATION;
 }
+
+/* Return the final status that the completed result already holds. */
 static HRESULT STDMETHODCALLTYPE result_get_status(IWbemCallResult *self, long timeout, long *status)
 {
     *status = ((wbem_call_result_t *)self)->status;

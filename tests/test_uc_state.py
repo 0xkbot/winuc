@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from ctypes import wintypes
 from pathlib import Path
@@ -268,6 +269,54 @@ class TestUcState(unittest.TestCase):
             uc.emu_start(base, base + 7, count=1)
             self.assertEqual(seen, [base, base + 3])
             self.assertEqual(uc.reg_read_batch((PC, acc)), (base + 6, 25))
+
+    def assert_hook_redecodes_after_write(self, write):
+        base = 0x30000000
+        original = bytes.fromhex("b8 07 00 00 00 90 90")
+        replacement = bytes.fromhex("83 c0 03 90 90")
+        first_sizes = []
+        second_sizes = []
+
+        def replace_instruction(uc, address, size, _data):
+            first_sizes.append(size)
+            if len(first_sizes) == 1:
+                write(uc, address, replacement)
+
+        def observe_instruction(_uc, _address, size, _data):
+            second_sizes.append(size)
+
+        with closing(Uc(UC_ARCH_X86, MODE)) as uc:
+            uc.mem_map(base, PAGE)
+            uc.mem_write(base, original)
+            uc.reg_write(x86.UC_X86_REG_EAX, 11)
+            uc.hook_add(UC_HOOK_CODE, replace_instruction, begin=base, end=base)
+            uc.hook_add(UC_HOOK_CODE, observe_instruction, begin=base, end=base)
+            uc.emu_start(base, base + len(original), timeout=4_000_000, count=1)
+            self.assertEqual(first_sizes, [5, 3])
+            self.assertEqual(second_sizes, [3])
+            self.assertEqual(uc.reg_read_batch((PC, x86.UC_X86_REG_EAX)), (base + 3, 14))
+
+    def test_hook_redecodes_after_cache_change(self):
+        for flush in (False, True):
+            with self.subTest(flush=flush):
+                def write(uc, address, content):
+                    uc.mem_write(address, content)
+                    if flush:
+                        uc.ctl_flush_tb()
+
+                self.assert_hook_redecodes_after_write(write)
+
+    def test_hook_redecodes_after_write_from_another_uc(self):
+        def write_from_worker(address, content):
+            with closing(Uc(UC_ARCH_X86, MODE)) as other:
+                other.reg_read(PC)
+                other.mem_write(address, content)
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            def write(_uc, address, content):
+                worker.submit(write_from_worker, address, content).result(timeout=4)
+
+            self.assert_hook_redecodes_after_write(write)
 
     @unittest.skipUnless(MODE == UC_MODE_32, "PE32 在同一 PC 改变译码模式")
     def test_hook_change_decode_mode(self):

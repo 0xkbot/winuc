@@ -8,10 +8,12 @@
 #include "sigdb_exports.h"
 
 NTSYSAPI NTSTATUS NTAPI RtlCopyContext(PCONTEXT destination, ULONG flags, PCONTEXT source);
-typedef NTSTATUS (NTAPI *nt_context_t)(HANDLE, CONTEXT *);
-static api_export_define_t kernel32_exports[4], kernelbase_exports[4], ntdll_exports[5];
-enum { THREAD_INDEX_SUSPEND, THREAD_INDEX_RESUME, THREAD_INDEX_GET, THREAD_INDEX_SET };
-enum { THREAD_NT_SUSPEND, THREAD_NT_RESUME, THREAD_NT_GET, THREAD_NT_SET, THREAD_ADD_VEH };
+enum { THREAD_INDEX_SUSPEND, THREAD_INDEX_RESUME, THREAD_INDEX_GET, THREAD_INDEX_SET, THREAD_INDEX_COUNT };
+enum { THREAD_ADD_VEH, THREAD_NTDLL_ORDINARY_COUNT };
+static api_export_define_t kernel32_exports[THREAD_INDEX_COUNT], kernelbase_exports[THREAD_INDEX_COUNT];
+static api_export_define_t ntdll_exports[THREAD_NTDLL_ORDINARY_COUNT];
+
+API_NT_HANDLERS(THREAD_NT_HANDLERS);
 
 #if !defined(_WIN64)
 static NTSTATUS guest_context_flags(const CONTEXT *context, DWORD *flags)
@@ -104,6 +106,8 @@ static NTSTATUS thread_context(uc_engine *uc, CONTEXT *guest, bool output)
     }
     return status;
 }
+
+/* Install the logical GUEST context while Windows still holds the target suspended. */
 static void thread_suspend_guest(HANDLE thread)
 {
     runtime_thread_record_t *record = runtime_thread_find(thread);
@@ -113,147 +117,153 @@ static void thread_suspend_guest(HANDLE thread)
         context_switch(record, &cpu);
     }
 }
+
+/* Restore the paired HOST context before the real resume can schedule the target. */
+static void thread_resume_host(HANDLE thread)
+{
+    runtime_thread_record_t *record = runtime_thread_find(thread);
+    if (record && record->runtime_thread_uc) context_switch(record, NULL);
+}
+
+/* After a successful context call, apply the requested groups to or from the target Uc. */
+static NTSTATUS thread_managed_context(HANDLE thread, CONTEXT *context, bool output)
+{
+    runtime_thread_record_t *record = runtime_thread_find(thread);
+    if (!record || !record->runtime_thread_uc) return 0;
+    return thread_context(record->runtime_thread_uc, context, output);
+}
+
+/* Preserve the Win32 result unless the managed context copy itself fails. */
+static BOOL thread_win32_context_result(BOOL result, HANDLE thread, CONTEXT *context, bool output)
+{
+    if (!result) return result;
+    NTSTATUS status = thread_managed_context(thread, context, output);
+    if (status < 0) {
+        SetLastError(RtlNtStatusToDosError(status));
+        return FALSE;
+    }
+    return result;
+}
+
+/* kernel32: Install the logical GUEST context after the real suspension succeeds. */
 static DWORD WINAPI hook_kernel32_suspend_thread(HANDLE thread)
 {
     DWORD result = ((DWORD (WINAPI *)(HANDLE))kernel32_exports[THREAD_INDEX_SUSPEND].function->target)(thread);
     if (result != (DWORD)-1) thread_suspend_guest(thread);
     return result;
 }
+
+/* kernel32: Restore a paired HOST context before the original resume. */
 static DWORD WINAPI hook_kernel32_resume_thread(HANDLE thread)
 {
-    runtime_thread_record_t *record = runtime_thread_find(thread);
-    if (record && record->runtime_thread_uc) context_switch(record, NULL);
+    thread_resume_host(thread);
     DWORD result = ((DWORD (WINAPI *)(HANDLE))kernel32_exports[THREAD_INDEX_RESUME].function->target)(thread);
     return result;
 }
+
+/* kernel32: Use the real Win32 result before delivering the target Uc context. */
 static BOOL WINAPI hook_kernel32_get_thread_context(HANDLE thread, CONTEXT *context)
 {
     BOOL result = ((BOOL (WINAPI *)(HANDLE, CONTEXT *))kernel32_exports[THREAD_INDEX_GET].function->target)(thread, context);
-    if (!result) return result;
-    runtime_thread_record_t *record = runtime_thread_find(thread);
-    if (!record || !record->runtime_thread_uc) return result;
-    NTSTATUS status = thread_context(record->runtime_thread_uc, (CONTEXT *)context, true);
-    if (status < 0) { SetLastError(RtlNtStatusToDosError(status)); return FALSE; }
-    return result;
+    return thread_win32_context_result(result, thread, context, true);
 }
+
+/* kernel32: Use the real Win32 result before applying the context to the target Uc. */
 static BOOL WINAPI hook_kernel32_set_thread_context(HANDLE thread, const CONTEXT *context)
 {
     BOOL result = ((BOOL (WINAPI *)(HANDLE, const CONTEXT *))kernel32_exports[THREAD_INDEX_SET].function->target)(thread, context);
-    if (!result) return result;
-    runtime_thread_record_t *record = runtime_thread_find(thread);
-    if (!record || !record->runtime_thread_uc) return result;
-    NTSTATUS status = thread_context(record->runtime_thread_uc, (CONTEXT *)context, false);
-    if (status < 0) { SetLastError(RtlNtStatusToDosError(status)); return FALSE; }
-    return result;
+    return thread_win32_context_result(result, thread, (CONTEXT *)context, false);
 }
+
+/* kernelbase: Install the logical GUEST context after the real suspension succeeds. */
 static DWORD WINAPI hook_kernelbase_suspend_thread(HANDLE thread)
 {
     DWORD result = ((DWORD (WINAPI *)(HANDLE))kernelbase_exports[THREAD_INDEX_SUSPEND].function->target)(thread);
     if (result != (DWORD)-1) thread_suspend_guest(thread);
     return result;
 }
+
+/* kernelbase: Restore a paired HOST context before the original resume. */
 static DWORD WINAPI hook_kernelbase_resume_thread(HANDLE thread)
 {
-    runtime_thread_record_t *record = runtime_thread_find(thread);
-    if (record && record->runtime_thread_uc) context_switch(record, NULL);
+    thread_resume_host(thread);
     DWORD result = ((DWORD (WINAPI *)(HANDLE))kernelbase_exports[THREAD_INDEX_RESUME].function->target)(thread);
     return result;
 }
+
+/* kernelbase: Use the real Win32 result before delivering the target Uc context. */
 static BOOL WINAPI hook_kernelbase_get_thread_context(HANDLE thread, CONTEXT *context)
 {
     BOOL result = ((BOOL (WINAPI *)(HANDLE, CONTEXT *))kernelbase_exports[THREAD_INDEX_GET].function->target)(thread, context);
-    if (!result) return result;
-    runtime_thread_record_t *record = runtime_thread_find(thread);
-    if (!record || !record->runtime_thread_uc) return result;
-    NTSTATUS status = thread_context(record->runtime_thread_uc, (CONTEXT *)context, true);
-    if (status < 0) { SetLastError(RtlNtStatusToDosError(status)); return FALSE; }
-    return result;
+    return thread_win32_context_result(result, thread, context, true);
 }
+
+/* kernelbase: Use the real Win32 result before applying the context to the target Uc. */
 static BOOL WINAPI hook_kernelbase_set_thread_context(HANDLE thread, const CONTEXT *context)
 {
     BOOL result = ((BOOL (WINAPI *)(HANDLE, const CONTEXT *))kernelbase_exports[THREAD_INDEX_SET].function->target)(thread, context);
-    if (!result) return result;
-    runtime_thread_record_t *record = runtime_thread_find(thread);
-    if (!record || !record->runtime_thread_uc) return result;
-    NTSTATUS status = thread_context(record->runtime_thread_uc, (CONTEXT *)context, false);
-    if (status < 0) { SetLastError(RtlNtStatusToDosError(status)); return FALSE; }
-    return result;
+    return thread_win32_context_result(result, thread, (CONTEXT *)context, false);
 }
+
+/* ntdll: Install the target GUEST state only after the real NT suspension. */
 static NTSTATUS NTAPI hook_ntdll_nt_suspend_thread(HANDLE thread, PULONG previous_count)
 {
-    NTSTATUS result = ((NTSTATUS (NTAPI *)(HANDLE, PULONG))ntdll_exports[THREAD_NT_SUSPEND].function->target)(thread, previous_count);
+    NTSTATUS result = hook_ntdll_nt_suspend_thread_original()(thread, previous_count);
     if (result >= 0) thread_suspend_guest(thread);
     return result;
 }
+
+/* ntdll: Restore the target HOST state before the real NT resume. */
 static NTSTATUS NTAPI hook_ntdll_nt_resume_thread(HANDLE thread, PULONG previous_count)
 {
-    runtime_thread_record_t *record = runtime_thread_find(thread);
-    if (record && record->runtime_thread_uc) context_switch(record, NULL);
-    NTSTATUS result = ((NTSTATUS (NTAPI *)(HANDLE, PULONG))ntdll_exports[THREAD_NT_RESUME].function->target)(thread, previous_count);
+    thread_resume_host(thread);
+    NTSTATUS result = hook_ntdll_nt_resume_thread_original()(thread, previous_count);
     return result;
 }
+
+/* ntdll: Complete the real NT query before overlaying the target Uc's requested groups. */
 static NTSTATUS NTAPI hook_ntdll_nt_get_context_thread(HANDLE thread, PCONTEXT context)
 {
-    NTSTATUS result = ((nt_context_t)ntdll_exports[THREAD_NT_GET].function->target)(thread, context);
+    NTSTATUS result = hook_ntdll_nt_get_context_thread_original()(thread, context);
     if (result < 0) return result;
-    runtime_thread_record_t *record = runtime_thread_find(thread);
-    if (!record || !record->runtime_thread_uc) return result;
-    NTSTATUS status = thread_context(record->runtime_thread_uc, context, true);
+    NTSTATUS status = thread_managed_context(thread, context, true);
     return status < 0 ? status : result;
 }
+
+/* ntdll: Complete the real NT request before committing requested groups to the target Uc. */
 static NTSTATUS NTAPI hook_ntdll_nt_set_context_thread(HANDLE thread, PCONTEXT context)
 {
-    NTSTATUS result = ((nt_context_t)ntdll_exports[THREAD_NT_SET].function->target)(thread, context);
+    NTSTATUS result = hook_ntdll_nt_set_context_thread_original()(thread, context);
     if (result < 0) return result;
-    runtime_thread_record_t *record = runtime_thread_find(thread);
-    if (!record || !record->runtime_thread_uc) return result;
-    NTSTATUS status = thread_context(record->runtime_thread_uc, context, false);
+    NTSTATUS status = thread_managed_context(thread, context, false);
     return status < 0 ? status : result;
 }
+
+/* ntdll: Keep the backend VEH at the front after Windows accepts a first-position handler. */
 static PVOID NTAPI hook_ntdll_rtl_add_veh(ULONG first, PVECTORED_EXCEPTION_HANDLER handler)
 {
-    PVOID result = ((PVOID (NTAPI *)(ULONG, PVECTORED_EXCEPTION_HANDLER))ntdll_exports[THREAD_ADD_VEH].function->target)(first, handler);
+    PVOID result = ((__typeof__(&RtlAddVectoredExceptionHandler))ntdll_exports[THREAD_ADD_VEH].function->target)(first, handler);
     if (result && first) runtime_veh_rehead();
     return result;
 }
-static api_export_define_t kernel32_exports[] = {
-    API_EXPORT(SuspendThread, hook_kernel32_suspend_thread),
-    API_EXPORT(ResumeThread, hook_kernel32_resume_thread),
-    API_EXPORT(GetThreadContext, hook_kernel32_get_thread_context),
-    API_EXPORT(SetThreadContext, hook_kernel32_set_thread_context),
+static api_export_define_t kernel32_exports[THREAD_INDEX_COUNT] = {
+    [THREAD_INDEX_SUSPEND] = API_EXPORT(SuspendThread, hook_kernel32_suspend_thread),
+    [THREAD_INDEX_RESUME] = API_EXPORT(ResumeThread, hook_kernel32_resume_thread),
+    [THREAD_INDEX_GET] = API_EXPORT(GetThreadContext, hook_kernel32_get_thread_context),
+    [THREAD_INDEX_SET] = API_EXPORT(SetThreadContext, hook_kernel32_set_thread_context),
 };
 API_EXPORT_MODULE(L"kernel32.dll", kernel32_exports);
-static api_export_define_t kernelbase_exports[] = {
-    API_EXPORT(SuspendThread, hook_kernelbase_suspend_thread),
-    API_EXPORT(ResumeThread, hook_kernelbase_resume_thread),
-    API_EXPORT(GetThreadContext, hook_kernelbase_get_thread_context),
-    API_EXPORT(SetThreadContext, hook_kernelbase_set_thread_context),
+static api_export_define_t kernelbase_exports[THREAD_INDEX_COUNT] = {
+    [THREAD_INDEX_SUSPEND] = API_EXPORT(SuspendThread, hook_kernelbase_suspend_thread),
+    [THREAD_INDEX_RESUME] = API_EXPORT(ResumeThread, hook_kernelbase_resume_thread),
+    [THREAD_INDEX_GET] = API_EXPORT(GetThreadContext, hook_kernelbase_get_thread_context),
+    [THREAD_INDEX_SET] = API_EXPORT(SetThreadContext, hook_kernelbase_set_thread_context),
 };
 API_EXPORT_MODULE(L"kernelbase.dll", kernelbase_exports);
-static api_export_define_t ntdll_exports[] = {
-    API_EXPORT(NtSuspendThread, hook_ntdll_nt_suspend_thread),
-    API_EXPORT(NtResumeThread, hook_ntdll_nt_resume_thread),
-    API_EXPORT(NtGetContextThread, hook_ntdll_nt_get_context_thread),
-    API_EXPORT(NtSetContextThread, hook_ntdll_nt_set_context_thread),
-    API_EXPORT(RtlAddVectoredExceptionHandler, hook_ntdll_rtl_add_veh),
+static api_export_define_t ntdll_exports[THREAD_NTDLL_ORDINARY_COUNT] = {
+    [THREAD_ADD_VEH] = API_EXPORT(RtlAddVectoredExceptionHandler, hook_ntdll_rtl_add_veh),
 };
 API_EXPORT_MODULE(L"ntdll.dll", ntdll_exports);
-HANDLER_INSTRUCTION_ENTRY(thread_nt_suspend_thread_instruction,
-    hook_ntdll_nt_suspend_thread, (HANDLE thread, PULONG previous_count), 2, 0)
-HANDLER_INSTRUCTION_ENTRY(thread_nt_resume_thread_instruction,
-    hook_ntdll_nt_resume_thread, (HANDLE thread, PULONG previous_count), 2, 0)
-HANDLER_INSTRUCTION_ENTRY(thread_nt_get_context_thread_instruction,
-    hook_ntdll_nt_get_context_thread, (HANDLE thread, PCONTEXT context), 2, 0)
-HANDLER_INSTRUCTION_ENTRY(thread_nt_set_context_thread_instruction,
-    hook_ntdll_nt_set_context_thread, (HANDLE thread, PCONTEXT context), 2, 0)
-
-static api_export_define_t ntdll_syscalls[] = {
-    API_SYSCALL(NtSuspendThread, thread_nt_suspend_thread_instruction),
-    API_SYSCALL(NtResumeThread, thread_nt_resume_thread_instruction),
-    API_SYSCALL(NtGetContextThread, thread_nt_get_context_thread_instruction),
-    API_SYSCALL(NtSetContextThread, thread_nt_set_context_thread_instruction),
-};
-API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);
 
 #if !defined(_WIN64)
 void wow64_thread_suspend(HANDLE thread);
@@ -269,8 +279,7 @@ void wow64_thread_suspend(HANDLE thread)
 
 void wow64_thread_resume(HANDLE thread)
 {
-    runtime_thread_record_t *record = runtime_thread_find(thread);
-    if (record && record->runtime_thread_uc) context_switch(record, NULL);
+    thread_resume_host(thread);
 }
 
 void *wow64_thread_uc(HANDLE thread)

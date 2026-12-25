@@ -4,70 +4,75 @@
 #include <wchar.h>
 #include <wctype.h>
 
+#define WBEM_SERVICE_METHODS(X) \
+    X(WBEM_GET_OBJECT, GetObject, wbem_hook_get_object) \
+    X(WBEM_GET_OBJECT_ASYNC, GetObjectAsync, wbem_hook_get_object_async) \
+    X(WBEM_EXEC_QUERY, ExecQuery, wbem_hook_exec_query) \
+    X(WBEM_CREATE_INSTANCE_ENUM, CreateInstanceEnum, wbem_hook_create_instance_enum) \
+    X(WBEM_EXEC_QUERY_ASYNC, ExecQueryAsync, wbem_hook_exec_query_async) \
+    X(WBEM_CREATE_INSTANCE_ENUM_ASYNC, CreateInstanceEnumAsync, wbem_hook_create_instance_enum_async) \
+    X(WBEM_CANCEL_ASYNC_CALL, CancelAsyncCall, 0)
+
+#define WBEM_OBJECT_METHODS(X, vtbl) \
+    X(WBEM_OBJECT_QUERY_INTERFACE, vtbl, IUnknown, QueryInterface) \
+    X(WBEM_OBJECT_ADD_REF, vtbl, IUnknown, AddRef) \
+    X(WBEM_OBJECT_RELEASE, vtbl, IUnknown, Release) \
+    X(WBEM_OBJECT_GET_QUALIFIER_SET, vtbl, IWbemClassObject, GetQualifierSet) \
+    X(WBEM_OBJECT_GET, vtbl, IWbemClassObject, Get) \
+    X(WBEM_OBJECT_PUT, vtbl, IWbemClassObject, Put) \
+    X(WBEM_OBJECT_DELETE, vtbl, IWbemClassObject, Delete) \
+    X(WBEM_OBJECT_GET_NAMES, vtbl, IWbemClassObject, GetNames) \
+    X(WBEM_OBJECT_BEGIN_ENUMERATION, vtbl, IWbemClassObject, BeginEnumeration) \
+    X(WBEM_OBJECT_NEXT, vtbl, IWbemClassObject, Next) \
+    X(WBEM_OBJECT_END_ENUMERATION, vtbl, IWbemClassObject, EndEnumeration) \
+    X(WBEM_OBJECT_GET_PROPERTY_QUALIFIER_SET, vtbl, IWbemClassObject, GetPropertyQualifierSet) \
+    X(WBEM_OBJECT_CLONE, vtbl, IWbemClassObject, Clone) \
+    X(WBEM_OBJECT_GET_OBJECT_TEXT, vtbl, IWbemClassObject, GetObjectText) \
+    X(WBEM_OBJECT_SPAWN_DERIVED_CLASS, vtbl, IWbemClassObject, SpawnDerivedClass) \
+    X(WBEM_OBJECT_SPAWN_INSTANCE, vtbl, IWbemClassObject, SpawnInstance) \
+    X(WBEM_OBJECT_COMPARE_TO, vtbl, IWbemClassObject, CompareTo) \
+    X(WBEM_OBJECT_GET_PROPERTY_ORIGIN, vtbl, IWbemClassObject, GetPropertyOrigin) \
+    X(WBEM_OBJECT_INHERITS_FROM, vtbl, IWbemClassObject, InheritsFrom) \
+    X(WBEM_OBJECT_GET_METHOD, vtbl, IWbemClassObject, GetMethod) \
+    X(WBEM_OBJECT_PUT_METHOD, vtbl, IWbemClassObject, PutMethod) \
+    X(WBEM_OBJECT_DELETE_METHOD, vtbl, IWbemClassObject, DeleteMethod) \
+    X(WBEM_OBJECT_BEGIN_METHOD_ENUMERATION, vtbl, IWbemClassObject, BeginMethodEnumeration) \
+    X(WBEM_OBJECT_NEXT_METHOD, vtbl, IWbemClassObject, NextMethod) \
+    X(WBEM_OBJECT_END_METHOD_ENUMERATION, vtbl, IWbemClassObject, EndMethodEnumeration) \
+    X(WBEM_OBJECT_GET_METHOD_QUALIFIER_SET, vtbl, IWbemClassObject, GetMethodQualifierSet) \
+    X(WBEM_OBJECT_GET_METHOD_ORIGIN, vtbl, IWbemClassObject, GetMethodOrigin)
+
+#define WBEM_ENUM_METHODS(X, vtbl) \
+    X(WBEM_ENUM_METHOD_QUERY_INTERFACE, vtbl, IUnknown, QueryInterface) \
+    X(WBEM_ENUM_METHOD_ADD_REF, vtbl, IUnknown, AddRef) \
+    X(WBEM_ENUM_METHOD_RELEASE, vtbl, IUnknown, Release) \
+    X(WBEM_ENUM_METHOD_RESET, vtbl, IEnumWbemClassObject, Reset) \
+    X(WBEM_ENUM_METHOD_NEXT, vtbl, IEnumWbemClassObject, Next) \
+    X(WBEM_ENUM_METHOD_NEXT_ASYNC, vtbl, IEnumWbemClassObject, NextAsync) \
+    X(WBEM_ENUM_METHOD_CLONE, vtbl, IEnumWbemClassObject, Clone) \
+    X(WBEM_ENUM_METHOD_SKIP, vtbl, IEnumWbemClassObject, Skip)
+
+#define WBEM_CALL_RESULT_METHODS(X, vtbl) \
+    X(WBEM_CALL_RESULT_METHOD_QUERY_INTERFACE, vtbl, IUnknown, QueryInterface) \
+    X(WBEM_CALL_RESULT_METHOD_ADD_REF, vtbl, IUnknown, AddRef) \
+    X(WBEM_CALL_RESULT_METHOD_RELEASE, vtbl, IUnknown, Release) \
+    X(WBEM_CALL_RESULT_METHOD_GET_RESULT_OBJECT, vtbl, IWbemCallResult, GetResultObject) \
+    X(WBEM_CALL_RESULT_METHOD_GET_RESULT_STRING, vtbl, IWbemCallResult, GetResultString) \
+    X(WBEM_CALL_RESULT_METHOD_GET_RESULT_SERVICES, vtbl, IWbemCallResult, GetResultServices) \
+    X(WBEM_CALL_RESULT_METHOD_GET_CALL_STATUS, vtbl, IWbemCallResult, GetCallStatus)
+
+#define WBEM_LOCAL_METHODS(X) \
+    WBEM_OBJECT_METHODS(X, wbem_view_vtbl) \
+    WBEM_ENUM_METHODS(X, wbem_enum_vtbl) \
+    WBEM_CALL_RESULT_METHODS(X, wbem_call_result_vtbl)
+
+#define WBEM_METHOD_INDEX(id, ...) id,
 enum {
-    WBEM_OBJECT_QUERY_INTERFACE,
-    WBEM_OBJECT_ADD_REF,
-    WBEM_OBJECT_RELEASE,
-    WBEM_OBJECT_GET_QUALIFIER_SET,
-    WBEM_OBJECT_GET,
-    WBEM_OBJECT_PUT,
-    WBEM_OBJECT_DELETE,
-    WBEM_OBJECT_GET_NAMES,
-    WBEM_OBJECT_BEGIN_ENUMERATION,
-    WBEM_OBJECT_NEXT,
-    WBEM_OBJECT_END_ENUMERATION,
-    WBEM_OBJECT_GET_PROPERTY_QUALIFIER_SET,
-    WBEM_OBJECT_CLONE,
-    WBEM_OBJECT_GET_OBJECT_TEXT,
-    WBEM_OBJECT_SPAWN_DERIVED_CLASS,
-    WBEM_OBJECT_SPAWN_INSTANCE,
-    WBEM_OBJECT_COMPARE_TO,
-    WBEM_OBJECT_GET_PROPERTY_ORIGIN,
-    WBEM_OBJECT_INHERITS_FROM,
-    WBEM_OBJECT_GET_METHOD,
-    WBEM_OBJECT_PUT_METHOD,
-    WBEM_OBJECT_DELETE_METHOD,
-    WBEM_OBJECT_BEGIN_METHOD_ENUMERATION,
-    WBEM_OBJECT_NEXT_METHOD,
-    WBEM_OBJECT_END_METHOD_ENUMERATION,
-    WBEM_OBJECT_GET_METHOD_QUALIFIER_SET,
-    WBEM_OBJECT_GET_METHOD_ORIGIN,
-    WBEM_OBJECT_METHOD_COUNT,
+    WBEM_SERVICE_METHODS(WBEM_METHOD_INDEX)
+    WBEM_LOCAL_METHODS(WBEM_METHOD_INDEX)
+    WBEM_METHOD_COUNT,
 };
-enum {
-    WBEM_ENUM_METHOD_QUERY_INTERFACE,
-    WBEM_ENUM_METHOD_ADD_REF,
-    WBEM_ENUM_METHOD_RELEASE,
-    WBEM_ENUM_METHOD_RESET,
-    WBEM_ENUM_METHOD_NEXT,
-    WBEM_ENUM_METHOD_NEXT_ASYNC,
-    WBEM_ENUM_METHOD_CLONE,
-    WBEM_ENUM_METHOD_SKIP,
-    WBEM_ENUM_METHOD_COUNT,
-};
-enum {
-    WBEM_CALL_RESULT_METHOD_QUERY_INTERFACE,
-    WBEM_CALL_RESULT_METHOD_ADD_REF,
-    WBEM_CALL_RESULT_METHOD_RELEASE,
-    WBEM_CALL_RESULT_METHOD_GET_RESULT_OBJECT,
-    WBEM_CALL_RESULT_METHOD_GET_RESULT_STRING,
-    WBEM_CALL_RESULT_METHOD_GET_RESULT_SERVICES,
-    WBEM_CALL_RESULT_METHOD_GET_CALL_STATUS,
-    WBEM_CALL_RESULT_METHOD_COUNT,
-};
-enum {
-    WBEM_GET_OBJECT,
-    WBEM_GET_OBJECT_ASYNC,
-    WBEM_EXEC_QUERY,
-    WBEM_CREATE_INSTANCE_ENUM,
-    WBEM_EXEC_QUERY_ASYNC,
-    WBEM_CREATE_INSTANCE_ENUM_ASYNC,
-    WBEM_CANCEL_ASYNC_CALL,
-    WBEM_NATIVE_METHOD_COUNT,
-    WBEM_ENUM_METHOD_FIRST = WBEM_NATIVE_METHOD_COUNT + WBEM_OBJECT_METHOD_COUNT,
-    WBEM_CALL_RESULT_METHOD_FIRST = WBEM_ENUM_METHOD_FIRST + WBEM_ENUM_METHOD_COUNT,
-    WBEM_METHOD_COUNT = WBEM_CALL_RESULT_METHOD_FIRST + WBEM_CALL_RESULT_METHOD_COUNT,
-};
+#undef WBEM_METHOD_INDEX
 
 /* Method locations belong to api; initialization retains no COM object. */
 static api_export_t wbem_methods[WBEM_METHOD_COUNT];
@@ -124,6 +129,7 @@ static HRESULT path_identity(const wchar_t *p, const wchar_t *end, wchar_t *iden
     return WBEM_S_NO_ERROR;
 }
 
+/* Select a fixed WMI class or instance from the object path and acquire one result reference. */
 static bool image_object(BSTR path, IWbemClassObject **object, HRESULT *result)
 {
     const wchar_t *end = path + SysStringLen(path);
@@ -186,19 +192,10 @@ static bool image_object(BSTR path, IWbemClassObject **object, HRESULT *result)
     return true;
 }
 
-static HRESULT STDMETHODCALLTYPE wbem_hook_get_object(IWbemServices *self, const BSTR path, long flags,
-                                               IWbemContext *context, IWbemClassObject **object,
-                                               IWbemCallResult **call_result)
+/* Transfer or release the generated reference on both GetObject completion paths. */
+static HRESULT wbem_complete_get_object(IWbemClassObject *generated, HRESULT result, long flags,
+    IWbemClassObject **object, IWbemCallResult **call_result)
 {
-    if (path == NULL || SysStringLen(path) == 0)
-        return ((__typeof__(self->lpVtbl->GetObject))wbem_methods[WBEM_GET_OBJECT].target)(self, path, flags, context, object, call_result);
-
-    IWbemClassObject *generated = NULL;
-    HRESULT result = WBEM_S_NO_ERROR;
-    bool handled = image_object(path, &generated, &result);
-
-    if (!handled)
-        return ((__typeof__(self->lpVtbl->GetObject))wbem_methods[WBEM_GET_OBJECT].target)(self, path, flags, context, object, call_result);
     if (object != NULL)
         *object = NULL;
     if (call_result != NULL)
@@ -217,6 +214,24 @@ static HRESULT STDMETHODCALLTYPE wbem_hook_get_object(IWbemServices *self, const
     return result;
 }
 
+/* Select a fixed class or instance and complete it using the caller's GetObject flags. */
+static HRESULT STDMETHODCALLTYPE wbem_hook_get_object(IWbemServices *self, const BSTR path, long flags,
+                                               IWbemContext *context, IWbemClassObject **object,
+                                               IWbemCallResult **call_result)
+{
+    if (path == NULL || SysStringLen(path) == 0)
+        return ((__typeof__(self->lpVtbl->GetObject))wbem_methods[WBEM_GET_OBJECT].target)(self, path, flags, context, object, call_result);
+
+    IWbemClassObject *generated = NULL;
+    HRESULT result = WBEM_S_NO_ERROR;
+    bool handled = image_object(path, &generated, &result);
+
+    if (!handled)
+        return ((__typeof__(self->lpVtbl->GetObject))wbem_methods[WBEM_GET_OBJECT].target)(self, path, flags, context, object, call_result);
+    return wbem_complete_get_object(generated, result, flags, object, call_result);
+}
+
+/* Deliver a covered object or error to the original sink in the current call. */
 static HRESULT STDMETHODCALLTYPE wbem_hook_get_object_async(IWbemServices *self, const BSTR path, long flags,
                                                      IWbemContext *context, IWbemObjectSink *sink)
 {
@@ -239,6 +254,7 @@ static bool wql_language(BSTR language)
     return result;
 }
 
+/* Return a local enumerator for covered WQL and send other queries to the real service. */
 static HRESULT STDMETHODCALLTYPE wbem_hook_exec_query(IWbemServices *self, const BSTR language, const BSTR query, long flags,
                                                IWbemContext *context, IEnumWbemClassObject **result)
 {
@@ -255,6 +271,7 @@ static HRESULT STDMETHODCALLTYPE wbem_hook_exec_query(IWbemServices *self, const
     return WBEM_S_NO_ERROR;
 }
 
+/* Create a local enumerator for a fixed class or use the real service. */
 static HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum(IWbemServices *self, const BSTR filter, long flags,
                                                          IWbemContext *context, IEnumWbemClassObject **result)
 {
@@ -272,6 +289,7 @@ static HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum(IWbemServices *s
     return WBEM_S_NO_ERROR;
 }
 
+/* Deliver covered WQL results to the original sink in the current call. */
 static HRESULT STDMETHODCALLTYPE wbem_hook_exec_query_async(IWbemServices *self, const BSTR language, const BSTR query,
                                                      long flags, IWbemContext *context, IWbemObjectSink *sink)
 {
@@ -289,6 +307,7 @@ static HRESULT STDMETHODCALLTYPE wbem_hook_exec_query_async(IWbemServices *self,
     return result;
 }
 
+/* Deliver fixed-class instances to the original sink in the current call. */
 static HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum_async(IWbemServices *self, const BSTR filter, long flags,
                                                                IWbemContext *context, IWbemObjectSink *sink)
 {
@@ -308,88 +327,23 @@ static HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum_async(IWbemServi
 }
 
 
-#define WBEM_OBJECT_METHODS(X) \
-    X(QUERY_INTERFACE, QueryInterface, "IUnknown::QueryInterface") \
-    X(ADD_REF, AddRef, "IUnknown::AddRef") \
-    X(RELEASE, Release, "IUnknown::Release") \
-    X(GET_QUALIFIER_SET, GetQualifierSet, "IWbemClassObject::GetQualifierSet") \
-    X(GET, Get, "IWbemClassObject::Get") \
-    X(PUT, Put, "IWbemClassObject::Put") \
-    X(DELETE, Delete, "IWbemClassObject::Delete") \
-    X(GET_NAMES, GetNames, "IWbemClassObject::GetNames") \
-    X(BEGIN_ENUMERATION, BeginEnumeration, "IWbemClassObject::BeginEnumeration") \
-    X(NEXT, Next, "IWbemClassObject::Next") \
-    X(END_ENUMERATION, EndEnumeration, "IWbemClassObject::EndEnumeration") \
-    X(GET_PROPERTY_QUALIFIER_SET, GetPropertyQualifierSet, "IWbemClassObject::GetPropertyQualifierSet") \
-    X(CLONE, Clone, "IWbemClassObject::Clone") \
-    X(GET_OBJECT_TEXT, GetObjectText, "IWbemClassObject::GetObjectText") \
-    X(SPAWN_DERIVED_CLASS, SpawnDerivedClass, "IWbemClassObject::SpawnDerivedClass") \
-    X(SPAWN_INSTANCE, SpawnInstance, "IWbemClassObject::SpawnInstance") \
-    X(COMPARE_TO, CompareTo, "IWbemClassObject::CompareTo") \
-    X(GET_PROPERTY_ORIGIN, GetPropertyOrigin, "IWbemClassObject::GetPropertyOrigin") \
-    X(INHERITS_FROM, InheritsFrom, "IWbemClassObject::InheritsFrom") \
-    X(GET_METHOD, GetMethod, "IWbemClassObject::GetMethod") \
-    X(PUT_METHOD, PutMethod, "IWbemClassObject::PutMethod") \
-    X(DELETE_METHOD, DeleteMethod, "IWbemClassObject::DeleteMethod") \
-    X(BEGIN_METHOD_ENUMERATION, BeginMethodEnumeration, "IWbemClassObject::BeginMethodEnumeration") \
-    X(NEXT_METHOD, NextMethod, "IWbemClassObject::NextMethod") \
-    X(END_METHOD_ENUMERATION, EndMethodEnumeration, "IWbemClassObject::EndMethodEnumeration") \
-    X(GET_METHOD_QUALIFIER_SET, GetMethodQualifierSet, "IWbemClassObject::GetMethodQualifierSet") \
-    X(GET_METHOD_ORIGIN, GetMethodOrigin, "IWbemClassObject::GetMethodOrigin")
-
-#define WBEM_ENUM_METHODS(X) \
-    X(QUERY_INTERFACE, QueryInterface, "IUnknown::QueryInterface") \
-    X(ADD_REF, AddRef, "IUnknown::AddRef") \
-    X(RELEASE, Release, "IUnknown::Release") \
-    X(RESET, Reset, "IEnumWbemClassObject::Reset") \
-    X(NEXT, Next, "IEnumWbemClassObject::Next") \
-    X(NEXT_ASYNC, NextAsync, "IEnumWbemClassObject::NextAsync") \
-    X(CLONE, Clone, "IEnumWbemClassObject::Clone") \
-    X(SKIP, Skip, "IEnumWbemClassObject::Skip")
-
-#define WBEM_CALL_RESULT_METHODS(X) \
-    X(QUERY_INTERFACE, QueryInterface, "IUnknown::QueryInterface") \
-    X(ADD_REF, AddRef, "IUnknown::AddRef") \
-    X(RELEASE, Release, "IUnknown::Release") \
-    X(GET_RESULT_OBJECT, GetResultObject, "IWbemCallResult::GetResultObject") \
-    X(GET_RESULT_STRING, GetResultString, "IWbemCallResult::GetResultString") \
-    X(GET_RESULT_SERVICES, GetResultServices, "IWbemCallResult::GetResultServices") \
-    X(GET_CALL_STATUS, GetCallStatus, "IWbemCallResult::GetCallStatus")
-
-/* 初始化从真实 Services vtable 取得固定方法代码地址。 */
-#define WBEM_SERVICE_METHODS(X) \
-    X(GET_OBJECT, GetObject, "IWbemServices::GetObject", wbem_hook_get_object) \
-    X(GET_OBJECT_ASYNC, GetObjectAsync, "IWbemServices::GetObjectAsync", wbem_hook_get_object_async) \
-    X(EXEC_QUERY, ExecQuery, "IWbemServices::ExecQuery", wbem_hook_exec_query) \
-    X(CREATE_INSTANCE_ENUM, CreateInstanceEnum, "IWbemServices::CreateInstanceEnum", wbem_hook_create_instance_enum) \
-    X(EXEC_QUERY_ASYNC, ExecQueryAsync, "IWbemServices::ExecQueryAsync", wbem_hook_exec_query_async) \
-    X(CREATE_INSTANCE_ENUM_ASYNC, CreateInstanceEnumAsync, "IWbemServices::CreateInstanceEnumAsync", wbem_hook_create_instance_enum_async) \
-    X(CANCEL_ASYNC_CALL, CancelAsyncCall, "IWbemServices::CancelAsyncCall", 0)
-
-
 void wbem_init(void)
 {
-#define SERVICE_SETUP(id, member, label, entry) \
-    wbem_methods[WBEM_##id].name = label; \
-    wbem_methods[WBEM_##id].hook = (uintptr_t)entry; \
-    wbem_methods[WBEM_##id].signature = sigdb_find(label);
-    WBEM_SERVICE_METHODS(SERVICE_SETUP)
-#undef SERVICE_SETUP
-#define OBJECT_SETUP(id, member, label) \
-    wbem_methods[WBEM_NATIVE_METHOD_COUNT + WBEM_OBJECT_##id] = (api_export_t){ \
-      .name = label, .target = (uintptr_t)wbem_view_vtbl.member, .signature = sigdb_find(label)};
-    WBEM_OBJECT_METHODS(OBJECT_SETUP)
-#undef OBJECT_SETUP
-#define ENUM_SETUP(id, member, label) \
-    wbem_methods[WBEM_ENUM_METHOD_FIRST + WBEM_ENUM_METHOD_##id] = (api_export_t){ \
-      .name = label, .target = (uintptr_t)wbem_enum_vtbl.member, .signature = sigdb_find(label)};
-    WBEM_ENUM_METHODS(ENUM_SETUP)
-#undef ENUM_SETUP
-#define RESULT_SETUP(id, member, label) \
-    wbem_methods[WBEM_CALL_RESULT_METHOD_FIRST + WBEM_CALL_RESULT_METHOD_##id] = (api_export_t){ \
-      .name = label, .target = (uintptr_t)wbem_call_result_vtbl.member, .signature = sigdb_find(label)};
-    WBEM_CALL_RESULT_METHODS(RESULT_SETUP)
-#undef RESULT_SETUP
+#define WBEM_SERVICE_SETUP(id, member, entry) \
+    wbem_methods[id].name = "IWbemServices::" #member; \
+    wbem_methods[id].hook = (uintptr_t)entry; \
+    wbem_methods[id].signature = sigdb_find("IWbemServices::" #member);
+    WBEM_SERVICE_METHODS(WBEM_SERVICE_SETUP)
+#undef WBEM_SERVICE_SETUP
+
+#define WBEM_LOCAL_SETUP(id, vtbl, iface, member) \
+    wbem_methods[id] = (api_export_t){ \
+        .name = #iface "::" #member, .target = (uintptr_t)(vtbl).member, \
+        .signature = sigdb_find(#iface "::" #member) \
+    };
+    WBEM_LOCAL_METHODS(WBEM_LOCAL_SETUP)
+#undef WBEM_LOCAL_SETUP
+
     HRESULT initialized = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE)
         common_failure_fatal("operation=CoInitializeEx status=0x%08x", (unsigned)initialized);
@@ -407,10 +361,10 @@ void wbem_init(void)
         status = locator->lpVtbl->ConnectServer(locator, space, NULL, NULL, NULL, 0, NULL, NULL, &services);
         if (FAILED(status))
             common_failure_fatal("operation=IWbemLocator::ConnectServer status=0x%08x", (unsigned)status);
-#define SERVICE_ADDRESS(id, member, label, hook) \
-        wbem_methods[WBEM_##id].target = (uintptr_t)services->lpVtbl->member;
-        WBEM_SERVICE_METHODS(SERVICE_ADDRESS)
-#undef SERVICE_ADDRESS
+#define WBEM_SERVICE_ADDRESS(id, member, entry) \
+        wbem_methods[id].target = (uintptr_t)services->lpVtbl->member;
+        WBEM_SERVICE_METHODS(WBEM_SERVICE_ADDRESS)
+#undef WBEM_SERVICE_ADDRESS
         api_methods_record(wbem_methods, WBEM_METHOD_COUNT);
     } __finally {
         if (services != NULL) services->lpVtbl->Release(services);

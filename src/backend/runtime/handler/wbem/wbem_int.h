@@ -69,6 +69,7 @@ const wbem_class_t *wbem_class_find(LPCWSTR name, uint64_t length);
 const wbem_property_t *wbem_property_find(const wbem_class_t *klass, LPCWSTR name);
 ULONG wbem_profile_instances(const wbem_class_t *klass);
 bool wbem_profile_value(const wbem_class_t *klass, ULONG index, LPCWSTR name, VARIANT *value, CIMTYPE *type);
+/* Borrow backend-owned names and the value for the duration of this log call. */
 void wbem_profile_log(const char *entry, LPCWSTR klass, LPCWSTR name, const VARIANT *value);
 wbem_query_t *wbem_query_create_wql(BSTR text);
 wbem_query_t *wbem_query_create_class(const wbem_class_t *klass);

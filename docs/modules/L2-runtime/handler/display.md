@@ -19,7 +19,16 @@ static BOOL WINAPI hook_user32_enum_display_devices_w(LPCWSTR device, DWORD inde
 static BOOL WINAPI hook_user32_enum_display_devices_a(LPCSTR device, DWORD index, PDISPLAY_DEVICEA output, DWORD flags);
 ```
 
-静态登记遵循 [API_EXPORT 与 API_EXPORT_MODULE](../api.md#函数项与静态登记接口)。
+登记和原目标读取使用同一个具名槽。 [静态登记接口](../api.md#函数项与静态登记接口)
+
+```c
+enum {
+    DISPLAY_ENUM_DEVICES_W,
+    DISPLAY_ENUM_DEVICES_A,
+    DISPLAY_USER32_EXPORT_COUNT,
+};
+static api_export_define_t user32_exports[DISPLAY_USER32_EXPORT_COUNT];
+```
 
 ## 3 执行流程
 

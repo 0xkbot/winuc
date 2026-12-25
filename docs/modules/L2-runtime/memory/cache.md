@@ -34,12 +34,11 @@ typedef struct runtime_cache_event {
     uint64_t readers; /* 实际领取事件的 Uc 数，含所属 HOST 正在消费的引用。 */
     bool all; /* 全清事件置 true：覆盖共享 section 的执行别名，或范围超过页数上限升级；普通范围不合并不相交修改，只失效相交 TB。 */
 } runtime_cache_event_t;
-/* 缓存登记节点，位于静态 TLS 内嵌的 runtime_thread_record_t.cache；HOST/GUEST 发布者共享访问，
- * 全部字段由同一 cache 叶锁保护。Uc 取自所属记录的 runtime_thread_uc（按记录布局反查），不另存副本。 */
+/* 缓存登记节点位于静态 TLS 内嵌的 runtime_thread_record_t.cache。发布者与所属 HOST 在 cache 叶锁内移交请求；
+ * HOST 可先读 pending 的空值，无需取得叶锁。Uc 由所属记录的 runtime_thread_uc 提供。 */
 typedef struct runtime_cache_registration {
     struct runtime_cache_registration * next;
-    runtime_cache_event_t * pending;
-    bool flush_all;
+    _Atomic(runtime_cache_event_t *) pending; /* NULL、事件链首项或本 Uc 全清标记。 */
 } runtime_cache_registration_t;
 
 /* memory.h：uc 必须属于本承载线程；无请求不变更缓存。 */
@@ -61,8 +60,9 @@ flowchart TD
     CHANGE["HOST/GUEST 实际写入或内存变更"] --> ALLOC["cache_publish：锁外分配事件"]
     ALLOC --> PUB["cache 叶锁内发布<br/>各节点领取范围事件或折叠为本 Uc 全清<br/>向其它执行中 Uc 请求内层退出"]
     PUB --> RETURN["锁内摘下无引用事件前缀<br/>释放叶锁后回收存储并返回"]
-    EDGE["所属 Uc HOST：hook 返回 / 原生交接 / 执行边界"] --> SYNC["runtime_cache_sync<br/>锁内取走并清空节点的请求"]
-    SYNC -->|无请求| DONE
+    EDGE["所属 Uc HOST：hook 返回 / 原生交接 / 执行边界"] --> PENDING{"原子读取 pending"}
+    PENDING -->|空| DONE
+    PENDING -->|有请求| SYNC["runtime_cache_sync<br/>锁内取走并清空节点的请求"]
     SYNC -->|局部全清| FLUSH["锁外全清本 Uc 的 TB / TLB 一次"]
     SYNC -->|事件链| APPLY["锁外按事件逐项失效 TB<br/>然后全清本 Uc TLB 一次"]
     APPLY --> DROP["重新取得 cache 锁，撤销消费引用"]
@@ -106,15 +106,15 @@ flowchart LR
     WINDOWS["Windows<br/>系统页面与内存字节"] -.->|实际变更触发失效| EVENTS
     UC["各 Uc<br/>自有 TB / TLB"]
     RECORD["线程记录的 cache 字段<br/>登记节点存储"] -->|cache 叶锁内借用串链| INDEX["cache_registrations"]
-    INDEX -->|pending 引用| EVENTS["cache.c 持有事件链<br/>范围发布后只读，引用数受 cache 锁保护"]
-    INDEX -->|flush_all| UC
+    INDEX -->|pending 为事件链首项| EVENTS["cache.c 持有事件链<br/>范围发布后只读，引用数受 cache 锁保护"]
+    INDEX -->|pending 为本 Uc 全清标记| UC
     EVENTS -->|所属 HOST 消费| UC
     EVENTS -->|最后引用消费、折叠或注销| FREE["锁内摘链，锁外释放"]
 ```
 
-发布使某个登记节点达到 `CACHE_PENDING_LIMIT` 时，发布者在同一叶锁内撤销该节点的待消费引用，清空 `pending` 并置位 `flush_all`。该 Uc 直到所属 HOST 取走标记前的变更均由这一次全清覆盖。其他节点继续领取本次变更的原事件。显式全清或跨度过大的范围仍由共享事件的 `all` 字段交付。
+发布者在叶锁内交付待消费请求，再向其它执行中的 Uc 请求退出。登记节点达到 `CACHE_PENDING_LIMIT` 时，发布者撤销该节点的待消费引用，把 `pending` 从事件链首项直接更新为本 Uc 全清标记。归属 HOST 取走标记前的变更均由这一次全清覆盖。其它节点继续领取本次变更的原事件。显式全清或跨度过大的范围仍由共享事件的 `all` 字段交付。
 
-所属 HOST 在锁内取走当前局部全清标记或待消费事件范围，随后在锁外失效缓存。局部全清无事件引用需要归还。事件范围的引用保持到实际消费结束。取走请求后发生的新变更由发布者写入该节点的下一次待消费状态。
+所属 HOST 对 `pending` 作 acquire 读取。读到空时结束本次同步，有请求时在叶锁内取走本 Uc 的全清标记或事件链首尾，再在锁外失效缓存。取走的事件引用保持到实际消费结束。取走后发生的新变更进入该节点下一次待消费状态。空读取之后的其它线程发布仍请求执行退出；同线程脚本写入在返回前同步。
 
 `struct runtime_cache_event`、`struct runtime_cache_registration` 的类型定义见[缓存事件与登记内部声明](#缓存事件与登记内部声明)。唯一事件链和登记节点由 `cache.c` 管理。PE32 的 AMD64 NT handler 在实际系统调用完成后，通过固定入口向 PE32 缓存所有者交付完整失效范围或全清请求。该所有者使用现有登记节点发布事件，所属 HOST 在执行边界消费。 [内存 handler](../handler/memory_hook.md#指令缓存同步)
 
@@ -125,7 +125,7 @@ static runtime_cache_registration_t * cache_registrations;
 
 ### 实例缓存登记接口
 
-调用方无项目锁、非 VEH；cache 锁保护登记、待消费状态和引用数，所属 HOST 在锁外失效 TB/TLB。登记节点经 `common_thread_tls()->record` 定位，见[线程记录](../thread.md#线程身份索引)。
+调用方无项目锁、非 VEH。cache 叶锁保护登记链、待消费请求的移交及事件引用，所属 HOST 在锁外读取 `pending` 是否为空并实施 TB/TLB 失效。登记节点经 `common_thread_tls()->record` 定位，见[线程记录](../thread.md#线程身份索引)。
 
 ```mermaid
 flowchart LR
@@ -184,7 +184,7 @@ static void invalidate_exit_blocks(uc_engine *uc);
 | 执行位置 / 动作 | 顺序与禁止事项 |
 |---|---|
 | 下一块查找或翻译前 | 先消费 until、已用尽的 count；本块指令上限受剩余 count 限制 |
-| 直链入口 | 同样先消费停止与剩余预算 |
+| 直链入口 | 由 `win_tb_entry` 一次消费停止、剩余预算和异步退出；有 BLOCK 回调时，其返回是新的退出请求消费点 |
 | 已停止 | 不探测下一指令页面，不触发其 guard 或访存异常 |
 | CODE / BLOCK / 提交前 MEM 中修改 | 写入、改权、显式清缓存走同一变更路径 |
 | hook 返回 | 消费实际失效；必要时退出旧 JIT 重取指，不再次查询页面或比较字节 |
@@ -193,16 +193,19 @@ static void invalidate_exit_blocks(uc_engine *uc);
 
 相同保护且代码未变不触发反复重译。实际停止、原生转移及故障先于内部重试消费；内部重试不返回脚本，不重建公开执行层、不重置 count／timeout，也不暂停和恢复样本线程。普通 Uc 保留既有 inline 优化。
 
-**当前指令退出边界**：在 callback 调用栈中，通过 UC 既有的 TB 定位信息与 `tb_flush_count` 判断当前 TB 是否仍然有效；整体 flush 后不再从已撤销的索引查询当前 TB，直接退出旧执行并重取指。内部重试不重复消耗尚未完成指令的 count，BLOCK 前尚未计数与 CODE／提交前 MEM 已计数的时点分别处理；已完成结果写回的指令和已提交的原子操作不回退。
+**当前指令退出边界**：x86 接管的 CODE 和 BLOCK 回调由生成点借用当前 TB，MEM 回调从实际 JIT 返回地址定位。回调返回先消费缓存变更及已请求的停止，再以回调前的 `tb_flush_count` 确认 TB 存储仍有效。整体 flush 后直接退出旧执行并重取指，局部失效由当前 TB 的 `CF_INVALID` 表达。每个回调都经过这一边界，后续回调取得实际重译后的指令长度。内部重试按 BLOCK 尚未计数、CODE／提交前 MEM 已计数的时点处理；已完成结果写回的指令和已提交的原子操作不回退。
 
 指令前 hook 写入 PC、装载代码段或恢复改变取指位置与译码条件的 CPU 快照时，复用 `quit_request` 退出当前块。快照恢复依据 Unicorn 的线性 PC、CS 基址和翻译标志确定是否需要重新取指。该请求与块失效同时发生时，未执行的指令只退回一次计数。后续从已安装的 PC 和段缓存继续，`skip_sync_pc_on_exit` 仅覆盖这一次退出，内部继续前结束其有效期。复用既有计数器、退出标记和 timer，不新增全局计数、控制模型或 hook 收尾协议。TB 缓冲区耗尽时仍通过原 UC 执行请求的既有退出分支返回 runtime 内部循环，再继续执行，不把它当作公开调用完成。
 
 ```c
 /* hook 调用点读取 uc_struct.tb_flush_count，判断当前 TB 是否经过整体 flush。 */
 /* flush_count 为 callback 前代次；counted 为本条未完成指令已经过 count hook。 */
-/* 所属 HOST hook 返回边界；uc/jit_return 为当前执行输入，无项目锁；必要时退出旧 JIT 重取指。 */
+/* 所属 HOST 的 MEM hook 返回；jit_return 定位调用者的 TB。无项目锁。 */
 void uc_win_hook_return(uc_engine * uc, uintptr_t jit_return,
                         unsigned flush_count, bool counted);
+/* 所属 HOST 的 CODE/BLOCK hook 返回；tb 由生成点借用，flush_count 匹配时才读取。无项目锁。 */
+void uc_win_hook_return_tb(uc_engine * uc, struct TranslationBlock * tb,
+                           unsigned flush_count, bool counted);
 ```
 
 执行准备保留真实访存与停机语义：Unicorn 集成补丁保证写 hook 请求停止后不继续 store、实际访问失败立即退出；执行入口与访存使用同一份后端接口。

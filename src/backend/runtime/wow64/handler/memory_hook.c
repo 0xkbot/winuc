@@ -7,7 +7,7 @@
 #include "sigdb_exports.h"
 #include <string.h>
 
-static api_export_define_t memory_exports[11];
+API_NT_HANDLERS(MEMORY_NT_HANDLERS);
 
 static NTSTATUS (NTAPI *nt_compare_objects)(HANDLE, HANDLE);
 static NTSTATUS (NTAPI *nt_query_process)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
@@ -29,6 +29,7 @@ void wow64_native_memory_handler_init(void)
     format_wide = wow64_ntdll_export("_snwprintf");
 }
 
+/* Select the local metadata branch by the actual process object. */
 static bool memory_is_current_process(HANDLE process)
 {
     return nt_compare_objects(process, WOW64_CURRENT_PROCESS) == 0;
@@ -63,6 +64,7 @@ typedef MEMORY_BASIC_INFORMATION memory_commit_info_t;
 #define MEMORY_COMMIT_TRACE wow64_native_trace
 #include "backend/runtime/memory/memory_commit.h"
 
+/* Read the range from the actual AMD64 process mapping. */
 static NTSTATUS memory_allocation_range(gaddr_t address, gaddr_t *base, uint64_t *size)
 {
     MEMORY_BASIC_INFORMATION info = {0};
@@ -79,6 +81,7 @@ static NTSTATUS memory_allocation_range(gaddr_t address, gaddr_t *base, uint64_t
     }
 }
 
+/* Remove metadata for the captured range after the native unmap returns successfully. */
 static void memory_unmap_commit(gaddr_t base, uint64_t size, NTSTATUS range_status)
 {
     if (!NT_SUCCESS(range_status))
@@ -87,6 +90,7 @@ static void memory_unmap_commit(gaddr_t base, uint64_t size, NTSTATUS range_stat
     wow64_x86_cache_invalidate(base, size);
 }
 
+/* Publish the native allocation and log the execute-protection rewrite when applied. */
 static void memory_allocation_commit(gaddr_t base, uint64_t size, DWORD type, DWORD protection)
 {
     if (memory_commit_native_allocation(base, size, type, protection))
@@ -94,6 +98,7 @@ static void memory_allocation_commit(gaddr_t base, uint64_t size, DWORD type, DW
             (unsigned)memory_nx_protection(protection));
 }
 
+/* Use the full AMD64 address range to choose whole-cache or range invalidation. */
 static void memory_flush_request(gaddr_t address, uint64_t size)
 {
     if (!address) {
@@ -136,6 +141,7 @@ static NTSTATUS memory_archive_open(const wchar_t *path, HANDLE *file, ACCESS_MA
     return status;
 }
 
+/* Archive the requested source bytes after the remote write returns. */
 static void memory_archive_write(HANDLE process, gaddr_t address, const void *buffer,
     uint64_t size, bool success)
 {
@@ -197,42 +203,42 @@ static void memory_archive_write(HANDLE process, gaddr_t address, const void *bu
     }
 }
 
+/* ntdll: Use the base and size returned by ntdll to publish a successful local allocation. */
 static NTSTATUS NTAPI hook_ntdll_nt_allocate_virtual_memory(HANDLE process, PVOID *address,
     ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect)
 {
-    __typeof__(&NtAllocateVirtualMemory) original = (void *)memory_exports[0].function->target;
-    NTSTATUS result = original(process, address, zero_bits, size, type, protect);
+    NTSTATUS result = hook_ntdll_nt_allocate_virtual_memory_original()(process, address, zero_bits, size, type, protect);
     if (NT_SUCCESS(result) && memory_is_current_process(process))
         memory_allocation_commit((uintptr_t)*address, *size, type, protect);
     return result;
 }
 
+/* ntdll: Publish the range returned by ntdll while preserving extended allocation parameters. */
 static NTSTATUS NTAPI hook_ntdll_nt_allocate_virtual_memory_ex(HANDLE process, PVOID *address,
     PSIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count)
 {
-    __typeof__(&NtAllocateVirtualMemoryEx) original = (void *)memory_exports[1].function->target;
-    NTSTATUS result = original(process, address, size, type, protect, parameters, count);
+    NTSTATUS result = hook_ntdll_nt_allocate_virtual_memory_ex_original()(process, address, size, type, protect, parameters, count);
     if (NT_SUCCESS(result) && memory_is_current_process(process))
         memory_allocation_commit((uintptr_t)*address, *size, type, protect);
     return result;
 }
 
+/* ntdll: Use the actual NT range and reconcile previous protection after local success. */
 static NTSTATUS NTAPI hook_ntdll_nt_protect_virtual_memory(HANDLE process, PVOID *address,
     PSIZE_T size, ULONG protect, PULONG previous)
 {
-    __typeof__(&NtProtectVirtualMemory) original = (void *)memory_exports[2].function->target;
-    NTSTATUS result = original(process, address, size, protect, previous);
+    NTSTATUS result = hook_ntdll_nt_protect_virtual_memory_original()(process, address, size, protect, previous);
     if (NT_SUCCESS(result) && memory_is_current_process(process))
         memory_commit_native_protection_result("NtProtectVirtualMemory", (uintptr_t)*address, *size,
             protect, previous);
     return result;
 }
 
+/* ntdll: Publish release or decommit for the local range reported by a successful NT free. */
 static NTSTATUS NTAPI hook_ntdll_nt_free_virtual_memory(HANDLE process, PVOID *address,
     PSIZE_T size, ULONG type)
 {
-    __typeof__(&NtFreeVirtualMemory) original = (void *)memory_exports[3].function->target;
-    NTSTATUS result = original(process, address, size, type);
+    NTSTATUS result = hook_ntdll_nt_free_virtual_memory_original()(process, address, size, type);
     if (NT_SUCCESS(result) && memory_is_current_process(process)) {
         if (type & MEM_RELEASE) wow64_x86_memory_release((uintptr_t)*address, *size);
         else wow64_x86_cache_invalidate((uintptr_t)*address, *size);
@@ -240,135 +246,82 @@ static NTSTATUS NTAPI hook_ntdll_nt_free_virtual_memory(HANDLE process, PVOID *a
     return result;
 }
 
+/* ntdll: Use the actual NT flush result before invalidating the current process cache. */
 static NTSTATUS NTAPI hook_ntdll_nt_flush_instruction_cache(HANDLE process, PVOID address,
     SIZE_T size)
 {
-    __typeof__(&NtFlushInstructionCache) original = (void *)memory_exports[4].function->target;
-    NTSTATUS result = original(process, address, size);
+    NTSTATUS result = hook_ntdll_nt_flush_instruction_cache_original()(process, address, size);
     if (NT_SUCCESS(result) && memory_is_current_process(process))
         memory_flush_request((uintptr_t)address, size);
     return result;
 }
 
+/* ntdll: Apply the guest protection view to successful local MemoryBasicInformation queries. */
 static NTSTATUS NTAPI hook_ntdll_nt_query_virtual_memory(HANDLE process, PVOID address,
     MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length, PSIZE_T returned)
 {
-    __typeof__(&NtQueryVirtualMemory) original = (void *)memory_exports[5].function->target;
-    NTSTATUS result = original(process, address, info_class, info, length, returned);
+    NTSTATUS result = hook_ntdll_nt_query_virtual_memory_original()(process, address, info_class, info, length, returned);
     if (NT_SUCCESS(result) && info_class == MemoryBasicInformation && memory_is_current_process(process))
         memory_query_view(info);
     return result;
 }
 
+/* ntdll: Publish the base and view size returned by ntdll for a successful local mapping. */
 static NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section(HANDLE section, HANDLE process, PVOID *address,
     ULONG_PTR zero_bits, SIZE_T commit_size, PLARGE_INTEGER offset, PSIZE_T view_size,
     ULONG inherit, ULONG type, ULONG protect)
 {
-    __typeof__(&NtMapViewOfSection) original = (void *)memory_exports[6].function->target;
-    NTSTATUS result = original(section, process, address, zero_bits, commit_size, offset,
+    NTSTATUS result = hook_ntdll_nt_map_view_of_section_original()(section, process, address, zero_bits, commit_size, offset,
         view_size, inherit, type, protect);
     if (NT_SUCCESS(result) && memory_is_current_process(process))
         memory_commit_native_mapping((uintptr_t)*address, *view_size);
     return result;
 }
 
+/* ntdll: Publish the actual local mapping after the extended NT request succeeds. */
 static NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section_ex(HANDLE section, HANDLE process,
     PVOID *address, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG type, ULONG protect,
     MEM_EXTENDED_PARAMETER *parameters, ULONG count)
 {
-    __typeof__(&NtMapViewOfSectionEx) original = (void *)memory_exports[7].function->target;
-    NTSTATUS result = original(section, process, address, offset, view_size, type, protect,
+    NTSTATUS result = hook_ntdll_nt_map_view_of_section_ex_original()(section, process, address, offset, view_size, type, protect,
         parameters, count);
     if (NT_SUCCESS(result) && memory_is_current_process(process))
         memory_commit_native_mapping((uintptr_t)*address, *view_size);
     return result;
 }
 
+/* ntdll: Remove the captured local view and invalidate its translations on success. */
 static NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section(HANDLE process, PVOID address)
 {
     gaddr_t base = 0;
     uint64_t size = 0;
     bool self = memory_is_current_process(process);
     NTSTATUS range_status = self ? memory_allocation_range((uintptr_t)address, &base, &size) : 0;
-    __typeof__(&NtUnmapViewOfSection) original = (void *)memory_exports[8].function->target;
-    NTSTATUS result = original(process, address);
+    NTSTATUS result = hook_ntdll_nt_unmap_view_of_section_original()(process, address);
     if (NT_SUCCESS(result) && self) memory_unmap_commit(base, size, range_status);
     return result;
 }
 
+/* ntdll: Forward the unmap flags and remove the captured local view on success. */
 static NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section_ex(HANDLE process, PVOID address, ULONG flags)
 {
     gaddr_t base = 0;
     uint64_t size = 0;
     bool self = memory_is_current_process(process);
     NTSTATUS range_status = self ? memory_allocation_range((uintptr_t)address, &base, &size) : 0;
-    __typeof__(&NtUnmapViewOfSectionEx) original = (void *)memory_exports[9].function->target;
-    NTSTATUS result = original(process, address, flags);
+    NTSTATUS result = hook_ntdll_nt_unmap_view_of_section_ex_original()(process, address, flags);
     if (NT_SUCCESS(result) && self) memory_unmap_commit(base, size, range_status);
     return result;
 }
 
+/* ntdll: Keep the original NT result and complete the local or remote write branch. */
 static NTSTATUS NTAPI hook_ntdll_nt_write_virtual_memory(HANDLE process, PVOID address, PVOID buffer,
     SIZE_T size, PSIZE_T written)
 {
-    __typeof__(&NtWriteVirtualMemory) original = (void *)memory_exports[10].function->target;
-    NTSTATUS result = original(process, address, buffer, size, written);
+    NTSTATUS result = hook_ntdll_nt_write_virtual_memory_original()(process, address, buffer, size, written);
     if (memory_is_current_process(process))
         wow64_x86_cache_invalidate((uintptr_t)address, size);
     else if (size > 0x100)
         memory_archive_write(process, (uintptr_t)address, buffer, size, NT_SUCCESS(result));
     return result;
 }
-
-static api_export_define_t memory_exports[11] = {
-    API_EXPORT(NtAllocateVirtualMemory, hook_ntdll_nt_allocate_virtual_memory),
-    API_EXPORT(NtAllocateVirtualMemoryEx, hook_ntdll_nt_allocate_virtual_memory_ex),
-    API_EXPORT(NtProtectVirtualMemory, hook_ntdll_nt_protect_virtual_memory),
-    API_EXPORT(NtFreeVirtualMemory, hook_ntdll_nt_free_virtual_memory),
-    API_EXPORT(NtFlushInstructionCache, hook_ntdll_nt_flush_instruction_cache),
-    API_EXPORT(NtQueryVirtualMemory, hook_ntdll_nt_query_virtual_memory),
-    API_EXPORT(NtMapViewOfSection, hook_ntdll_nt_map_view_of_section),
-    API_EXPORT(NtMapViewOfSectionEx, hook_ntdll_nt_map_view_of_section_ex),
-    API_EXPORT(NtUnmapViewOfSection, hook_ntdll_nt_unmap_view_of_section),
-    API_EXPORT(NtUnmapViewOfSectionEx, hook_ntdll_nt_unmap_view_of_section_ex),
-    API_EXPORT(NtWriteVirtualMemory, hook_ntdll_nt_write_virtual_memory),
-};
-API_EXPORT_MODULE(L"ntdll.dll", memory_exports);
-
-HANDLER_INSTRUCTION_ENTRY(memory_nt_allocate_virtual_memory_instruction,
-    hook_ntdll_nt_allocate_virtual_memory, (HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect), 6, 2)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_allocate_virtual_memory_ex_instruction,
-    hook_ntdll_nt_allocate_virtual_memory_ex, (HANDLE process, PVOID *address, PSIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count), 7, 3)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_protect_virtual_memory_instruction,
-    hook_ntdll_nt_protect_virtual_memory, (HANDLE process, PVOID *address, PSIZE_T size, ULONG protect, PULONG previous), 5, 1)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_free_virtual_memory_instruction,
-    hook_ntdll_nt_free_virtual_memory, (HANDLE process, PVOID *address, PSIZE_T size, ULONG type), 4, 0)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_flush_instruction_cache_instruction,
-    hook_ntdll_nt_flush_instruction_cache, (HANDLE process, PVOID address, SIZE_T size), 3, 0)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_query_virtual_memory_instruction,
-    hook_ntdll_nt_query_virtual_memory, (HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length, PSIZE_T returned), 6, 2)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_map_view_of_section_instruction,
-    hook_ntdll_nt_map_view_of_section, (HANDLE section, HANDLE process, PVOID *address, ULONG_PTR zero_bits, SIZE_T commit_size, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG inherit, ULONG type, ULONG protect), 10, 6)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_map_view_of_section_ex_instruction,
-    hook_ntdll_nt_map_view_of_section_ex, (HANDLE section, HANDLE process, PVOID *address, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count), 9, 5)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_unmap_view_of_section_instruction,
-    hook_ntdll_nt_unmap_view_of_section, (HANDLE process, PVOID address), 2, 0)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_unmap_view_of_section_ex_instruction,
-    hook_ntdll_nt_unmap_view_of_section_ex, (HANDLE process, PVOID address, ULONG flags), 3, 0)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_write_virtual_memory_instruction,
-    hook_ntdll_nt_write_virtual_memory, (HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written), 5, 1)
-
-static api_export_define_t memory_syscalls[] = {
-    API_SYSCALL(NtAllocateVirtualMemory, memory_nt_allocate_virtual_memory_instruction),
-    API_SYSCALL(NtAllocateVirtualMemoryEx, memory_nt_allocate_virtual_memory_ex_instruction),
-    API_SYSCALL(NtProtectVirtualMemory, memory_nt_protect_virtual_memory_instruction),
-    API_SYSCALL(NtFreeVirtualMemory, memory_nt_free_virtual_memory_instruction),
-    API_SYSCALL(NtFlushInstructionCache, memory_nt_flush_instruction_cache_instruction),
-    API_SYSCALL(NtQueryVirtualMemory, memory_nt_query_virtual_memory_instruction),
-    API_SYSCALL(NtMapViewOfSection, memory_nt_map_view_of_section_instruction),
-    API_SYSCALL(NtMapViewOfSectionEx, memory_nt_map_view_of_section_ex_instruction),
-    API_SYSCALL(NtUnmapViewOfSection, memory_nt_unmap_view_of_section_instruction),
-    API_SYSCALL(NtUnmapViewOfSectionEx, memory_nt_unmap_view_of_section_ex_instruction),
-    API_SYSCALL(NtWriteVirtualMemory, memory_nt_write_virtual_memory_instruction),
-};
-API_SYSCALL_MODULE(L"ntdll.dll", memory_syscalls);

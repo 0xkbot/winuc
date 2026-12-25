@@ -32,7 +32,32 @@ static HRESULT WINAPI hook_comctl32_task_dialog(HWND owner, HINSTANCE instance, 
 static HRESULT WINAPI hook_comctl32_task_dialog_indirect(const TASKDIALOGCONFIG *config, int *button, int *radio, BOOL *verification);
 ```
 
-静态登记使用 [API_EXPORT 与 API_EXPORT_MODULE](../api.md#函数项与静态登记接口)。
+各 handler 从所属 DLL 表的具名槽取得原函数项。登记使用指定初始化，原调用和确认日志使用同一函数项。 [静态登记接口](../api.md#函数项与静态登记接口)
+
+```c
+enum {
+    UI_MESSAGE_BOX_A,
+    UI_MESSAGE_BOX_EX_A,
+    UI_MESSAGE_BOX_TIMEOUT_A,
+    UI_MESSAGE_BOX_INDIRECT_A,
+    UI_DIALOG_BOX_PARAM_A,
+    UI_DIALOG_BOX_INDIRECT_PARAM_A,
+    UI_MESSAGE_BOX_W,
+    UI_MESSAGE_BOX_EX_W,
+    UI_MESSAGE_BOX_TIMEOUT_W,
+    UI_MESSAGE_BOX_INDIRECT_W,
+    UI_DIALOG_BOX_PARAM_W,
+    UI_DIALOG_BOX_INDIRECT_PARAM_W,
+    UI_USER32_EXPORT_COUNT,
+};
+enum {
+    UI_TASK_DIALOG,
+    UI_TASK_DIALOG_INDIRECT,
+    UI_COMCTL32_EXPORT_COUNT,
+};
+static api_export_define_t user32_exports[UI_USER32_EXPORT_COUNT];
+static api_export_define_t comctl32_exports[UI_COMCTL32_EXPORT_COUNT];
+```
 
 SDK 未公开的 Timeout 导出在 `ui.c` 按实际系统原型声明，只有导出解析实际命中时绑定：
 
@@ -43,39 +68,43 @@ int WINAPI MessageBoxTimeoutW(HWND owner, LPCWSTR text, LPCWSTR caption,
     UINT type, WORD language, DWORD timeout);
 ```
 
-### UI 调用帧布局
+### UI 回调数据
 
 ```c
-/* 局部帧使用承载 ABI 的原生回调、窗口与回调数据类型。 */
-typedef struct ui_dialog_frame {
-    struct ui_dialog_frame * previous;
-    const api_export_t * function; /* 确认日志的导出函数项。 */
+/* 进程内按原 DLGPROC 和静态导出名称复用；已发布的数据和入口保持有效。 */
+typedef struct ui_dialog_entry {
+    struct ui_dialog_entry * next;
     DLGPROC original_proc;
-    HWND window; /* Windows 回调提供，用于定位嵌套帧。 */
-} ui_dialog_frame_t;
+    const char * name;
+    DLGPROC callback;
+} ui_dialog_entry_t;
+/* TaskDialogIndirect 的回调通过系统交付的 data 借用真实调用帧。 */
 typedef struct ui_task_frame {
     const api_export_t * function;
     PFTASKDIALOGCALLBACK original_proc;
     LONG_PTR original_data; /* 原 lpCallbackData，转交原回调，后端不解释。 */
     const TASKDIALOGCONFIG * config; /* 按钮选择读取原配置。 */
 } ui_task_frame_t;
-static __declspec(thread) ui_dialog_frame_t * dialog_current;
 ```
 
 ### UI 回调与确认的内部声明
 
 ```c
-/* ui.c 文件私有声明。
- * message_button 的 false 表示策略未选择；dialog_button 查询真实窗口，可进入系统消息处理。
+/* message_button 的 false 表示策略未选择；dialog_button 查询真实窗口，可进入系统消息处理。
  * task_common_button/task_config_button 返回选定 ID 或无选择值。 */
 static bool message_button(UINT type, int *button);
 static bool dialog_button(HWND window, int *button, HWND *control);
 static int task_common_button(UINT buttons);
 static int task_config_button(const TASKDIALOGCONFIG *config);
 /* 两个 TaskDialog 入口共用公共按钮顺序，间接入口在 CLOSE 与 CANCEL 之间处理自定义按钮。 */
-static void post_confirmation(const api_export_t *function, HWND window, UINT message,
+static void post_confirmation(const char *name, HWND window, UINT message,
                                WPARAM command, LPARAM control, int button);
-static INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM command, LPARAM parameter);
+static DLGPROC dialog_callback(DLGPROC procedure, const char *name);
+/* 原对话框回调返回后，选择按钮并向真实窗口投递确认。 */
+static void dialog_confirm_init(const ui_dialog_entry_t *entry, HWND window);
+/* x64 由 ui_x64.asm 交付绑定数据；x86 由生成入口直接交付。 */
+INT_PTR WINAPI ui_dialog_dispatch(const ui_dialog_entry_t *entry, HWND window, UINT message,
+                                  WPARAM command, LPARAM parameter);
 static HRESULT CALLBACK task_proc(HWND window, UINT notification, WPARAM command, LPARAM parameter,
                                   LONG_PTR data);
 ```
@@ -131,12 +160,11 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    CALL[当前 DialogBox 真实调用] -->|持有| FRAME[局部 ui_dialog_frame_t]
-    TLS[TLS dialog_current] -.定位当前帧.-> FRAME
-    FRAME -.previous 借用.-> OLD[同线程外层帧]
-    CALL --> WIN[Windows 创建窗口并运行模态循环]
-    WIN --> PROC[dialog_proc 定位本次窗口的帧]
-    FRAME -.原 DLGPROC.-> HAS{有原回调？}
+    CALL[当前 DialogBox 真实调用] -->|按原 DLGPROC 和静态导出名称取得| ENTRY[UI 持有的稳定回调入口]
+    CALL -->|交付同原型 DLGPROC| WIN[Windows 创建窗口并运行模态循环]
+    WIN -->|按 DWLP_DLGPROC 调用| ENTRY
+    ENTRY -->|按本位数 ABI 交付绑定数据和原参数| PROC[ui_dialog_dispatch]
+    ENTRY -.原 DLGPROC.-> HAS{有原回调？}
     PROC --> HAS
     HAS -->|是| CALLBACK[按原消息与参数调用，取得消息结果]
     HAS -->|否| FALSE[消息结果 = FALSE]
@@ -150,12 +178,14 @@ flowchart TD
     NO --> MSGRETURN
     MSGRETURN --> WIN
     WIN -->|应用 EndDialog / 实际返回| DONE[实际 DialogBox 结果]
-    WIN -->|异常展开| FINALLY[finally 恢复 dialog_current = previous]
-    DONE --> FINALLY
-    FINALLY --> END[本次调用帧结束]
+    WIN -->|异常| UNWIND[Windows 搜索与展开]
 ```
 
 模板、父窗口和 dwInitParam 保持原值。投递使用实际按钮 ID 和控件 HWND；DLGPROC 的消息处理结果与 DialogBox 的返回结果分别遵循 [DialogBoxParam](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-dialogboxparamw) 和 [EndDialog](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enddialog)。
+
+Windows/Wine 可以在 `WM_INITDIALOG` 前进入 DLGPROC，包括模板字体对应的 `WM_SETFONT`，以及同线程内层模态对话框禁用外层所有者时发出的消息。每次回调从系统选定的入口取得原 DLGPROC，直接使用本次消息的 HWND 和参数。原回调若触发受管 NX，仍沿同一 Uc 继续。样本未提供原回调时，包装入口向 Windows 返回 FALSE，初始化消息仍进入既有按钮策略。
+
+四个 DialogBox handler 共用 UI 的进程内入口表。表持有原 DLGPROC 数值、静态导出名称与生成入口地址。叶锁保护查找、代码槽取得和绑定发布。查找未命中时在锁外分配候选表项，重新持锁后复用并发发布的绑定或创建本次绑定。未发布的候选表项在锁外释放。可读写执行代码页按固定大小分槽，同步新槽的指令缓存后发布其地址。代码页分配或指令缓存同步失败时取得原 Win32 错误，释放叶锁后调用 [common 致命诊断](../../L1-common/trace.md#致命终止)。原 API 和 DLGPROC 回调在锁外执行。固定 Wine 会按地址和 A/W 类型复用窗口过程登记，已发布的绑定和代码页由进程持有至 Windows 回收。
 
 ### TaskDialogIndirect 调用
 

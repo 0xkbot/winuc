@@ -4,7 +4,7 @@
 
 ## 1 用途
 
-本模块提供系统信息、内存容量、处理器数量、拓扑、特性及 CPU 集合的通用入口；固定画像范围的结果由[唯一硬件画像](hardware/hardware.md#固定画像直接应答)直接应答，表外查询交 Windows。共享实现在 `src/backend/runtime/handler/system.c`，公共声明位于 `src/backend/runtime/runtime.h`，由本文件实际同原型 handler 直接处理，原目标取自所属普通调用静态定义项的 function->target。
+本模块提供系统信息、内存容量、处理器数量、拓扑、特性及 CPU 集合的通用入口。固定画像范围的结果由[唯一硬件画像](hardware/hardware.md#固定画像直接应答)直接应答，表外查询交 Windows。承载 ABI 的 Win32 入口和普通 NTDLL 入口由 `system.c` 登记并从所属 DLL 的具名普通项取得原目标。承载 ABI 和 PE32 内的 AMD64 实现从 `system_policy.h` 取得同一份 NT 入口和登记声明。
 
 `system_init` 在 guest 执行前的 HOST 调用中取得地址空间事实；系统查询 handler 在 GUEST 读取它与固定画像，按本次 ABI 直接生成输出。
 
@@ -35,6 +35,8 @@ static BOOL WINAPI hook_kernelbase_is_processor_feature_present(DWORD feature);
 /* 表内基本信息、调试信息和拓扑由画像生成，按length协商输出；表外信息类调用原目标。 */
 static NTSTATUS NTAPI hook_ntdll_nt_query_system_information(SYSTEM_INFORMATION_CLASS info_class, PVOID info, ULONG length, PULONG returned);
 static NTSTATUS NTAPI hook_ntdll_nt_query_system_information_ex(SYSTEM_INFORMATION_CLASS info_class, PVOID input, ULONG input_length, PVOID info, ULONG length, PULONG returned);
+static inline __typeof__(&NtQuerySystemInformation) hook_ntdll_nt_query_system_information_original(void);
+static inline __typeof__(&NtQuerySystemInformationEx) hook_ntdll_nt_query_system_information_ex_original(void);
 static DWORD WINAPI hook_kernel32_get_active_processor_count(WORD group);
 static DWORD WINAPI hook_kernelbase_get_active_processor_count(WORD group);
 static DWORD WINAPI hook_kernel32_get_maximum_processor_count(WORD group);
@@ -63,46 +65,102 @@ static ULONG NTAPI hook_ntdll_etw_event_register(LPCGUID provider, PENABLECALLBA
 static ULONG NTAPI hook_ntdll_etw_event_unregister(REGHANDLE handle);
 ```
 
+### 普通 DLL 登记的具名索引
+
+同一 DLL 的表项通过对应的枚举指定。保留原调用的入口从该 DLL 的具名表项取得实际地址。
+
+```c
+enum {
+    KERNEL32_SYSTEM_INFO,
+    KERNEL32_NATIVE_SYSTEM_INFO,
+    KERNEL32_GLOBAL_MEMORY_STATUS_EX,
+    KERNEL32_GLOBAL_MEMORY_STATUS,
+    KERNEL32_PHYSICALLY_INSTALLED_SYSTEM_MEMORY,
+    KERNEL32_LOGICAL_PROCESSOR_INFORMATION,
+    KERNEL32_PROCESSOR_FEATURE_PRESENT,
+    KERNEL32_ACTIVE_PROCESSOR_COUNT,
+    KERNEL32_ACTIVE_PROCESSOR_GROUP_COUNT,
+    KERNEL32_MAXIMUM_PROCESSOR_COUNT,
+    KERNEL32_MAXIMUM_PROCESSOR_GROUP_COUNT,
+    KERNEL32_SYSTEM_CPU_SET_INFORMATION,
+    KERNEL32_SYSTEM_EXPORT_COUNT,
+};
+
+enum {
+    KERNELBASE_SYSTEM_INFO,
+    KERNELBASE_NATIVE_SYSTEM_INFO,
+    KERNELBASE_GLOBAL_MEMORY_STATUS_EX,
+    KERNELBASE_GLOBAL_MEMORY_STATUS,
+    KERNELBASE_PHYSICALLY_INSTALLED_SYSTEM_MEMORY,
+    KERNELBASE_LOGICAL_PROCESSOR_INFORMATION,
+    KERNELBASE_LOGICAL_PROCESSOR_INFORMATION_EX,
+    KERNELBASE_PROCESSOR_FEATURE_PRESENT,
+    KERNELBASE_ACTIVE_PROCESSOR_COUNT,
+    KERNELBASE_ACTIVE_PROCESSOR_GROUP_COUNT,
+    KERNELBASE_MAXIMUM_PROCESSOR_COUNT,
+    KERNELBASE_MAXIMUM_PROCESSOR_GROUP_COUNT,
+    KERNELBASE_SYSTEM_CPU_SET_INFORMATION,
+    KERNELBASE_SYSTEM_EXPORT_COUNT,
+};
+
+enum {
+    SYSTEM_PFX_INITIALIZE,
+    SYSTEM_ETW_EVENT_REGISTER,
+    SYSTEM_ETW_EVENT_UNREGISTER,
+    SYSTEM_NTDLL_EXPORT_COUNT,
+};
+```
+
 ### 系统调用的本地 ABI 入口
 
 下列入口由[编译期入口模板](api_exports.md#handler-指令-abi-入口模板)展开，只由本次原指令的 GUEST 现场进入，不供普通 C 调用；形参类型与其实际调用的同原型主体一致。原参数从实际指令 ABI 读取，登记引用该入口，业务仍由上列唯一 handler 完成。共同帧与展开契约见[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。
 
 ```c
-static __attribute__((used, naked)) NTSTATUS NTAPI system_nt_query_system_information_instruction(SYSTEM_INFORMATION_CLASS info_class, PVOID info, ULONG length, PULONG returned);
-static __attribute__((used, naked)) NTSTATUS NTAPI system_nt_query_system_information_ex_instruction(SYSTEM_INFORMATION_CLASS info_class, PVOID input, ULONG input_length, PVOID info, ULONG length, PULONG returned);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_query_system_information_instruction(
+    SYSTEM_INFORMATION_CLASS info_class, PVOID info, ULONG length, PULONG returned);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_query_system_information_ex_instruction(
+    SYSTEM_INFORMATION_CLASS info_class, PVOID input, ULONG input_length, PVOID info, ULONG length,
+    PULONG returned);
 ```
 
-本文件的实际模板登记明确给出主体、形参及两个 ABI 的固定机器槽布局：
+两个实现单元包含 `system_policy.h` 并展开下列登记。两行分别给出当前服务的 x86 机器字数和 AMD64 栈参数槽数。
 
 ```c
-HANDLER_INSTRUCTION_ENTRY(system_nt_query_system_information_instruction,
-    hook_ntdll_nt_query_system_information, (SYSTEM_INFORMATION_CLASS info_class, PVOID info, ULONG length, PULONG returned), 4, 0)
-HANDLER_INSTRUCTION_ENTRY(system_nt_query_system_information_ex_instruction,
-    hook_ntdll_nt_query_system_information_ex, (SYSTEM_INFORMATION_CLASS info_class, PVOID input, ULONG input_length, PVOID info, ULONG length, PULONG returned), 6, 2)
+#define SYSTEM_NT_HANDLERS(X) \
+    X(QUERY_SYSTEM_INFORMATION, NtQuerySystemInformation, hook_ntdll_nt_query_system_information, \
+        (SYSTEM_INFORMATION_CLASS info_class, PVOID info, ULONG length, PULONG returned), 4, 0) \
+    X(QUERY_SYSTEM_INFORMATION_EX, NtQuerySystemInformationEx, hook_ntdll_nt_query_system_information_ex, \
+        (SYSTEM_INFORMATION_CLASS info_class, PVOID input, ULONG input_length, PVOID info, \
+         ULONG length, PULONG returned), 6, 2)
+API_NT_HANDLERS(SYSTEM_NT_HANDLERS);
 ```
 
-上述普通入口与同名 NT 服务监控由 `system.c` 登记；共同规则见[静态登记宏](api_exports.md#静态登记宏)及[handler 调用链](handler.md#功能链路图)。
+登记同时生成普通入口的原目标访问函数。共同规则见[静态登记宏](api_exports.md#静态登记宏)及[handler 调用链](handler.md#功能链路图)。
 
 ### 系统初始化接口
 
 ```c
 /* guest 前由初始化线程在 HOST 调用一次，无项目锁、非 VEH。
- * 读取真实地址空间边界和架构事实，唯一写 system_platform，之后进程期只读。
+ * 读取真实地址空间边界和架构事实，随后进程期只读。
  * 仅保存查询实际消费的元数据，实际系统查询失败沿 common。 */
 void system_init(void);
 ```
 
 ### 系统地址空间元数据
 
-类型定义位置：`src/backend/runtime/handler/system.c`（`struct system_platform`）。
+承载 ABI 的应用地址边界由 `system_init` 从 `GetSystemInfo` 取得，原生数值宽度随本构建。系统画像和 API 日志共用这组边界。架构字段仍由 `system.c` 私有持有。
 
 ```c
+/* system.h；上下界均包含在应用地址范围内。 */
+typedef struct system_application_bounds {
+    uintptr_t minimum, maximum;
+} system_application_bounds_t;
+extern system_application_bounds_t system_application_bounds;
+
+/* system.c */
 typedef struct system_platform {
-    /* system_init 从 GetSystemInfo 写入承载视图，受监控查询只消费这一组边界。 */
-    gaddr_t minimum_address, maximum_address;
     WORD architecture, native_architecture; /* 分别来自GetSystemInfo、GetNativeSystemInfo。 */
 } system_platform_t;
-/* system_init 初始化；只有承载 ABI 的 handler 消费。 */
 static system_platform_t system_platform;
 ```
 
@@ -110,7 +168,7 @@ static system_platform_t system_platform;
 
 以下是项目为目标 Windows/Wine Native 查询补充的外部 ABI 声明，供 SystemBasicInformation（0）和 SystemKernelDebuggerInformation（0x23）输出使用。公开 SDK 的 SYSTEM_BASIC_INFORMATION 只暴露保留字段和处理器数量，不能据此读取或写入这里需要的地址边界、页数及粒度；本项目没有引入 WDK 依赖。信息类入口依据 [NtQuerySystemInformation](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation)，适用平台限于[项目平台范围](../../../architecture.md#平台范围)，不声明为跨版本稳定的公开 SDK 类型。
 
-这些记录由 `system_policy.h` 定义，使用实际 NT 调用 ABI 的 `ULONG_PTR`、`KAFFINITY` 与对齐。承载 ABI 的 `system_platform` 保存 `GetSystemInfo` 取得的真实地址边界。PE32 的 AMD64 `SystemBasicInformation` 每次调用本进程的 x64 ntdll，用本帧的 AMD64 临时输出取得地址边界。该调用失败时返回原状态，成功后以这两个边界进入与承载 ABI 同源的输出实现。
+基本信息布局由 `system.h` 定义，调试信息布局归 `system_policy.h`。使用实际 NT 调用 ABI 的 `ULONG_PTR`、`KAFFINITY` 与对齐。PE32 的 AMD64 `SystemBasicInformation` handler 每次调用本进程的 x64 ntdll，用本帧的 AMD64 临时输出取得地址边界。该调用失败时返回原状态，成功后以这两个边界进入与承载 ABI 同源的输出实现。AMD64 日志在自己的 [HOST 初始化](../api.md#返回时统一打印)中也按同一布局取得地址边界。
 
 ```c
 /* Windows Native外部ABI；信息类0。不是内部元数据。 */
@@ -139,6 +197,11 @@ typedef struct system_kernel_debugger_information {
 static BOOL topo_win32(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, void *buffer,
                        PDWORD length);
 static DWORD memory_load(uint64_t total, uint64_t available);
+/* 原查询成功后写画像输出；同原型入口共用。 */
+static void system_memory_status_ex(LPMEMORYSTATUSEX status);
+static void system_memory_status(LPMEMORYSTATUS status);
+/* 按组取得画像的处理器数，组号表外时调用入口实际绑定的原函数。 */
+static DWORD system_processor_count(__typeof__(&GetActiveProcessorCount) original, WORD group);
 /* system_policy.h：NT 拓扑填写 returned，随后按当前 ABI 输出。 */
 static NTSTATUS system_nt_topology(bool extended, LOGICAL_PROCESSOR_RELATIONSHIP relation,
     PVOID info, ULONG length, PULONG returned);
@@ -162,6 +225,8 @@ enum {
 ```mermaid
 flowchart TD
     INIT["HOST：system_init<br/>GetSystemInfo / GetNativeSystemInfo"] -.-> PLATFORM["只读 system_platform"]
+    INIT -.-> BOUNDS["只读 system_application_bounds"]
+    BOUNDS -.-> LOG["承载 ABI 的 HOST API 返回日志"]
     NT["GUEST：hook_ntdll_nt_query_system_information<br/>hook_ntdll_nt_query_system_information_ex"] --> CLASS{"本模块覆盖的信息类？"}
     CLASS -->|否| ORIGINAL["原 Windows 查询 → 返回真实结果"]
     CLASS -->|基本信息 / 调试信息| LOCAL["读取 platform 与 g_hardware_profile<br/>构造本 ABI 局部输出"]
@@ -169,6 +234,7 @@ flowchart TD
     WIN32["system_get_info / hook_kernel32_global_memory_status_ex<br/>hook_kernelbase_get_logical_processor_information_ex<br/>及同族入口"] --> LOCAL
     WIN32 --> TOPO
     PLATFORM -.-> LOCAL
+    BOUNDS -.-> LOCAL
     LOCAL --> OUTPUT["按本接口缓冲、长度与错误约定输出<br/>返回原调用方"]
     TOPO --> OUTPUT
     FEATURE["hook_kernel32_is_processor_feature_present"] --> CPUID["hardware_processor_feature<br/>所需 CPUID 在本次 GUEST 帧普通查询"]
@@ -184,11 +250,8 @@ flowchart TD
 `system.h` 由实际入口与签名生成共同使用，提供补充的系统原型。`system_policy.h` 维护两个 ABI 的基本信息、内核调试信息、NT 拓扑输出及状态。各 ABI 的实际入口取得各自的地址边界与原目标。CPU Set 使用硬件拓扑同一套核心和逻辑处理器编号，由 SDK 的 `SYSTEM_CPU_SET_INFORMATION` 交付，每个 DLL 入口共用该输出。
 
 ```c
-/* wow64/handler/system.c，输出使用本次实际的 AMD64 SDK 布局。 */
-static NTSTATUS NTAPI policy_query_system(SYSTEM_INFORMATION_CLASS info_class, PVOID info,
-    ULONG length, PULONG returned);
-static NTSTATUS NTAPI policy_query_system_ex(SYSTEM_INFORMATION_CLASS info_class, PVOID input,
-    ULONG input_length, PVOID info, ULONG length, PULONG returned);
+/* 两个 system.c 各自实现，使用本次 ABI 的地址空间边界。 */
+static NTSTATUS system_query_basic_information(PVOID info, ULONG length, PULONG returned);
 
 /* wow64/handler/policy.h，原生 AMD64 拓扑输出。 */
 uint64_t wow64_native_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, BYTE *out);
@@ -200,7 +263,7 @@ uint64_t wow64_native_processor_mask(void);
 
 ## 4 状态、所有权与期限
 
-`system_platform_t` 由 `system_init` 在 guest 执行前取得真实地址边界，之后进程期只读；硬件字段来自唯一画像。外部输出的 ULONG_PTR / KAFFINITY 与对齐按当前 ABI，调试器固定事实归[进程反调试策略](process.md#反调试)。
+`system_init` 在 guest 执行前取得承载 ABI 的地址边界和系统架构，之后进程期只读。硬件字段来自唯一画像。外部输出的 ULONG_PTR / KAFFINITY 与对齐按当前 ABI，调试器固定事实归[进程反调试策略](process.md#反调试)。
 
 ```mermaid
 flowchart LR

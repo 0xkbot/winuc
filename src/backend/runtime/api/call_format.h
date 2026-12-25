@@ -2,9 +2,22 @@
 #define WINUC_CALL_FORMAT_H
 
 #include "backend/common/text_format.h"
+#include <limits.h>
 
-/* Shared signature interpretation. Each call implementation supplies ABI reads and HOST allocation. */
+/* Each implementation supplies ABI reads, HOST allocation and the native memory query. */
 #define CALL_FORMAT_POINTER_DEPTH 2
+
+typedef struct format_memory_range {
+    gaddr_t base;
+    uint64_t size;
+    bool readable;
+} format_memory_range_t;
+
+typedef struct format_memory {
+    format_memory_range_t ranges[4];
+    unsigned recent;
+    unsigned next;
+} format_memory_t;
 
 typedef struct text {
     char * data;
@@ -112,7 +125,43 @@ static void put_text(text_t * o, gaddr_t address, uint64_t unit, uint64_t count)
     put(o, "\"", 1);
 }
 
-static void put_string(text_t * o, gaddr_t address, uint64_t unit, uint64_t limit)
+static uint64_t format_readable_span(format_memory_t * memory, gaddr_t address)
+{
+    for (unsigned i = 0; i < ARRAYSIZE(memory->ranges); ++i) {
+        unsigned index = (memory->recent + i) % ARRAYSIZE(memory->ranges);
+        const format_memory_range_t * range = &memory->ranges[index];
+        if (address >= range->base && address - range->base < range->size) {
+            memory->recent = index;
+            return range->readable ? range->size - (address - range->base) : 0;
+        }
+    }
+
+    MEMORY_BASIC_INFORMATION info = {0};
+    if (!format_query_memory(address, &info)) return 0;
+
+    memory->recent = memory->next++ % ARRAYSIZE(memory->ranges);
+    format_memory_range_t * range = &memory->ranges[memory->recent];
+    *range = (format_memory_range_t){
+        .base = (uintptr_t)info.BaseAddress,
+        .size = info.RegionSize,
+        .readable = info.State == MEM_COMMIT && memory_protection_readable(info.Protect),
+    };
+    return range->readable ? range->size - (address - range->base) : 0;
+}
+
+static bool format_range_readable(format_memory_t * memory, gaddr_t address, uint64_t size)
+{
+    while (size) {
+        uint64_t span = format_readable_span(memory, address);
+        if (span >= size) return true;
+        if (!span) return false;
+        address += span;
+        size -= span;
+    }
+    return true;
+}
+
+static uint64_t string_length(gaddr_t address, uint64_t unit, uint64_t limit)
 {
     uint64_t count = 0;
     while (count < limit) {
@@ -121,7 +170,40 @@ static void put_string(text_t * o, gaddr_t address, uint64_t unit, uint64_t limi
         if (value == 0) break;
         ++count;
     }
-    put_text(o, address, unit, count);
+    return count;
+}
+
+static void put_log_text(text_t * text, format_memory_t * memory, gaddr_t address,
+    uint64_t unit, uint64_t count)
+{
+    if (count > (unit == 1 ? INT_MAX : UINT64_MAX / 2) ||
+        !format_range_readable(memory, address, count * unit))
+        put_hex(text, address, 0);
+    else put_text(text, address, unit, count);
+}
+
+static void put_log_string(text_t * text, format_memory_t * memory, gaddr_t address, uint64_t unit)
+{
+    gaddr_t cursor = address;
+    for (;;) {
+        uint64_t span = format_readable_span(memory, cursor);
+        if (!span) break;
+        uint64_t units = span / unit;
+        if (!units) {
+            /* A UTF-16 code unit may straddle two readable regions. */
+            if (!format_range_readable(memory, cursor, unit)) break;
+            units = 1;
+        }
+        uint64_t length = string_length(cursor, unit, units);
+        cursor += length * unit;
+        if (length < units) {
+            uint64_t count = (cursor - address) / unit;
+            if (unit == 1 && count > INT_MAX) break;
+            put_text(text, address, unit, count);
+            return;
+        }
+    }
+    put_hex(text, address, 0);
 }
 
 static void place_read(value_place_t place, uint64_t offset, void * out, uint64_t size)
@@ -159,9 +241,17 @@ static void put_function(text_t * text, gaddr_t address)
     }
 }
 
-static void format_value(text_t *, value_place_t, const api_value_type_t *, unsigned);
+static void format_value(text_t *, format_memory_t *, value_place_t, const api_value_type_t *, unsigned);
 
-static void format_record(text_t * text, value_place_t place,
+static void format_guest_value(text_t * text, format_memory_t * memory, gaddr_t address,
+    const api_value_type_t * type, unsigned depth)
+{
+    if (format_range_readable(memory, address, type->size))
+        format_value(text, memory, (value_place_t){VALUE_PLACE_GUEST, NULL, address}, type, depth);
+    else put_hex(text, address, 0);
+}
+
+static void format_record(text_t * text, format_memory_t * memory, value_place_t place,
     const api_value_type_t * type, unsigned depth)
 {
     put(text, "{", 1);
@@ -179,7 +269,7 @@ static void format_record(text_t * text, value_place_t place,
         value_place_t member = place_offset(place, field->bit_offset / 8);
         if (!field->name && field->type->kind == API_VALUE_RECORD) {
             text_t nested = {0};
-            format_record(&nested, member, field->type, depth);
+            format_record(&nested, memory, member, field->type, depth);
             if (nested.length > 2) {
                 if (separated) put(text, ", ", 2);
                 put(text, nested.data + 1, nested.length - 2);
@@ -199,7 +289,7 @@ static void format_record(text_t * text, value_place_t place,
             place_read(member, 0, &pointer, sizeof(pointer));
             if (!put_pointer_sentinel(text, pointer)) {
                 uint64_t unit = type->kind == API_VALUE_UNICODE_STRING ? 2 : 1;
-                put_text(text, pointer, unit, text_length / unit);
+                put_log_text(text, memory, pointer, unit, text_length / unit);
             }
         } else if (field->bit_offset % 8 || field->bit_size != field->type->size * 8) {
             uint64_t value = 0;
@@ -212,12 +302,12 @@ static void format_record(text_t * text, value_place_t place,
             if (field->type->kind == API_VALUE_SIGNED)
                 put_signed(text, sign_extend(value, field->bit_size));
             else put_hex(text, value, 0);
-        } else format_value(text, member, field->type, depth);
+        } else format_value(text, memory, member, field->type, depth);
     }
     put(text, "}", 1);
 }
 
-static void format_value(text_t * text, value_place_t place,
+static void format_value(text_t * text, format_memory_t * memory, value_place_t place,
     const api_value_type_t * type, unsigned depth)
 {
     uint64_t value = 0;
@@ -245,7 +335,7 @@ static void format_value(text_t * text, value_place_t place,
         if (put_pointer_sentinel(text, value)) break;
         if (depth >= CALL_FORMAT_POINTER_DEPTH || !type->element || !type->element->size)
             put_hex(text, value, 0);
-        else format_value(text, (value_place_t){VALUE_PLACE_GUEST, NULL, value}, type->element, depth + 1);
+        else format_guest_value(text, memory, value, type->element, depth + 1);
         break;
     case API_VALUE_FUNCTION_POINTER:
         place_read(place, 0, &value, type->size); put_function(text, value); break;
@@ -254,24 +344,26 @@ static void format_value(text_t * text, value_place_t place,
         place_read(place, 0, &value, type->size);
         if (put_pointer_sentinel(text, value)) break;
         if (value < 0x10000) { put(text, "#", 1); put_signed(text, (int64_t)value); }
-        else put_string(text, value, type->kind == API_VALUE_UTF16 ? 2 : 1, UINT64_MAX);
+        else put_log_string(text, memory, value, type->kind == API_VALUE_UTF16 ? 2 : 1);
         break;
     case API_VALUE_RECORD:
     case API_VALUE_ANSI_STRING:
     case API_VALUE_UNICODE_STRING:
-        format_record(text, place, type, depth); break;
+        format_record(text, memory, place, type, depth); break;
     case API_VALUE_ARRAY:
         if (type->element->kind == API_VALUE_ANSI || type->element->kind == API_VALUE_UTF16) {
             uint64_t size = type->count * type->element->size;
             uint8_t * bytes = common_alloc(size);
             place_read(place, 0, bytes, size);
-            put_string(text, (gaddr_t)(uintptr_t)bytes, type->element->size, type->count);
+            gaddr_t address = (uintptr_t)bytes;
+            uint64_t unit = type->element->size;
+            put_text(text, address, unit, string_length(address, unit, type->count));
             common_free(bytes);
         } else {
             put(text, "[", 1);
             for (uint64_t i = 0; i < type->count; ++i) {
                 if (i) put(text, ", ", 2);
-                format_value(text, place_offset(place, i * type->element->size), type->element, depth);
+                format_value(text, memory, place_offset(place, i * type->element->size), type->element, depth);
             }
             put(text, "]", 1);
         }
@@ -319,7 +411,7 @@ static char * call_capture_data(const char * name, const abi_source_t * source,
     return data;
 }
 
-static void format_argument(text_t * line, const uint8_t * arguments,
+static void format_argument(text_t * line, format_memory_t * memory, const uint8_t * arguments,
     const api_signature_t * signature, unsigned index)
 {
     uint64_t offset = 0;
@@ -336,22 +428,24 @@ static void format_argument(text_t * line, const uint8_t * arguments,
         uint64_t unit = type->kind == API_VALUE_UTF16 ? 2 : 1;
         if (parameter->text_extent < 0) count /= unit;
         if (address >= 0x10000) {
-            if (!put_pointer_sentinel(line, address)) put_text(line, address, unit, count);
+            if (!put_pointer_sentinel(line, address)) put_log_text(line, memory, address, unit, count);
             return;
         }
     }
-    format_value(line, (value_place_t){VALUE_PLACE_FRAME, arguments ? arguments + offset : NULL, 0}, type, 0);
+    format_value(line, memory, (value_place_t){VALUE_PLACE_FRAME, arguments ? arguments + offset : NULL, 0},
+        type, 0);
 }
 
 static text_t format_call(const api_signature_t * signature,
     const uint8_t * arguments, gaddr_t result_address, const abi_source_t * source)
 {
     text_t line = {0};
+    format_memory_t memory = {0};
     put(&line, signature->name, strlen(signature->name));
     put(&line, "(", 1);
     for (unsigned i = 0; i < signature->count; ++i) {
         if (i) put(&line, ", ", 2);
-        format_argument(&line, arguments, signature, i);
+        format_argument(&line, &memory, arguments, signature, i);
     }
     put(&line, ")", 1);
     const api_value_spec_t * result = &signature->ret;
@@ -359,11 +453,11 @@ static text_t format_call(const api_signature_t * signature,
         put(&line, " 返回=", sizeof(" 返回=") - 1);
         if (result->location->mode == API_ABI_INDIRECT) {
             if (!put_pointer_sentinel(&line, result_address))
-                format_value(&line, (value_place_t){VALUE_PLACE_GUEST, NULL, result_address}, result->type, 0);
+                format_guest_value(&line, &memory, result_address, result->type, 0);
         } else {
             uint8_t * bytes = common_alloc(result->type->size);
             value_fetch(source, result->location, result->type->size, bytes);
-            format_value(&line, (value_place_t){VALUE_PLACE_FRAME, bytes, 0}, result->type, 0);
+            format_value(&line, &memory, (value_place_t){VALUE_PLACE_FRAME, bytes, 0}, result->type, 0);
             common_free(bytes);
         }
     }

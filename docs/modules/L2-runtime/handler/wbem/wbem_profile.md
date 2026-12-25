@@ -161,7 +161,8 @@ ULONG wbem_profile_instances(const wbem_class_t * klass);
  * 生成 BSTR 的实际资源失败在发现处记录并终止；无 provider 等待或样本执行。 */
 bool wbem_profile_value(const wbem_class_t * klass, ULONG instance_index,
     LPCWSTR name, VARIANT * value, CIMTYPE * type);
-/* 只格式化本次值。名称使用 trace 的 UTF-16 输出，BSTR 使用 call 的计数文本格式化。 */
+/* 只格式化本次值。类名和属性名借用后端文本，trace 负责 UTF-16 输出转换。
+ * BSTR 使用 call 的计数文本格式化。 */
 void wbem_profile_log(const char * entry, LPCWSTR klass, LPCWSTR name, const VARIANT * value);
 ```
 

@@ -1,6 +1,7 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
 #include "../runtime.h"
+#include "../handler/system.h"
 #if !defined(_WIN64)
 #include "backend/runtime/wow64/api/api.h"
 #endif
@@ -91,6 +92,13 @@ static wchar_t * ansi_to_wide(const char * text, uint64_t count, uint64_t * leng
     MultiByteToWideChar(CP_ACP, 0, text, (int)count, wide, characters);
     *length = (uint64_t)characters;
     return wide;
+}
+
+static bool format_query_memory(gaddr_t address, MEMORY_BASIC_INFORMATION * info)
+{
+    if (address < system_application_bounds.minimum || address > system_application_bounds.maximum)
+        return false;
+    return VirtualQuery((const void *)(uintptr_t)address, info, sizeof(*info)) != 0;
 }
 
 #include "call_format.h"

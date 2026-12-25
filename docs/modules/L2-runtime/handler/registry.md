@@ -4,7 +4,7 @@
 
 ## 1 用途
 
-本模块负责注册表路径定位、A/W 编码、Win32/NT 输出布局与原 API 分派；命中固定画像目录后的应答范围见[固定画像直接应答](hardware/hardware.md#固定画像直接应答)。共享实现在 `src/backend/runtime/handler/registry.c`，声明位于 `src/backend/runtime/runtime.h`，由本文件实际同原型 handler 直接处理，原目标取自所属普通调用静态定义项的 function->target。
+本模块负责注册表路径定位、A/W 编码、Win32/NT 输出布局与原 API 分派；命中固定画像目录后的应答范围见[固定画像直接应答](hardware/hardware.md#固定画像直接应答)。Win32 入口位于 `registry.c`，两种 ABI 共用的 NT 入口位于 `registry_policy.h`。原调用从所属普通定义取得本 ABI 的实际地址。
 
 句柄对应的真实路径由系统查询，目录与字段内容由 hardware 提供；本模块只在既定目录内直接输出，表外调用继续交原 API。
 
@@ -15,7 +15,16 @@
 ### 同原型 API 入口与登记
 
 ```c
-/* registry.c 文件私有入口。 */
+/* registry.c 的普通导出项及文件私有入口。 */
+enum {
+    REGISTRY_QUERY_VALUE_EX_W,
+    REGISTRY_GET_VALUE_W,
+    REGISTRY_ENUM_VALUE_W,
+    REGISTRY_QUERY_VALUE_EX_A,
+    REGISTRY_GET_VALUE_A,
+    REGISTRY_ENUM_VALUE_A,
+    REGISTRY_EXPORT_COUNT,
+};
 static LSTATUS WINAPI hook_advapi32_reg_query_value_ex_w(HKEY key, LPCWSTR name, LPDWORD reserved,
     LPDWORD type, LPBYTE output, LPDWORD length);
 static LSTATUS WINAPI hook_kernelbase_reg_query_value_ex_w(HKEY key, LPCWSTR name, LPDWORD reserved,
@@ -47,20 +56,23 @@ static NTSTATUS NTAPI hook_ntdll_nt_query_value_key(HANDLE key, PUNICODE_STRING 
 
 ### 系统调用的本地 ABI 入口
 
-下列入口由[编译期入口模板](api_exports.md#handler-指令-abi-入口模板)展开，只由本次原指令的 GUEST 现场进入，不供普通 C 调用；形参类型与其实际调用的同原型主体一致。原参数从实际指令 ABI 读取，登记引用该入口，业务仍由上列唯一 handler 完成。共同帧与展开契约见[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。
+两种 ABI 的实现单元共同使用以下声明。普通 DLL 表按导出名称使用具名项，原调用读取对应 DLL 的绑定地址。原目标访问函数从普通登记读取本 ABI 的函数指针，指令入口消费实际指令的 GUEST 现场并调用同一 handler。调用帧与返回约定见[指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。
 
 ```c
-static __attribute__((used, naked)) NTSTATUS NTAPI registry_nt_query_value_key_instruction(HANDLE key, PUNICODE_STRING name, ULONG info_class, PVOID output, ULONG length, PULONG returned);
+/* registry_policy.h 的共享登记。 */
+#define REGISTRY_NT_HANDLERS(X) \
+    X(QUERY_VALUE_KEY, NtQueryValueKey, hook_ntdll_nt_query_value_key, \
+      (HANDLE key, PUNICODE_STRING name, ULONG info_class, PVOID output, \
+       ULONG length, PULONG returned), 6, 2)
+
+API_NT_HANDLERS(REGISTRY_NT_HANDLERS);
+
+/* 编译期登记生成的本地原目标访问函数和指令入口。 */
+static inline __typeof__(&NtQueryValueKey) hook_ntdll_nt_query_value_key_original(void);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_query_value_key_instruction(
+    HANDLE key, PUNICODE_STRING name, ULONG info_class,
+    PVOID output, ULONG length, PULONG returned);
 ```
-
-本文件的实际模板登记明确给出主体、形参及两个 ABI 的固定机器槽布局：
-
-```c
-HANDLER_INSTRUCTION_ENTRY(registry_nt_query_value_key_instruction,
-    hook_ntdll_nt_query_value_key, (HANDLE key, PUNICODE_STRING name, ULONG info_class, PVOID output, ULONG length, PULONG returned), 6, 2)
-```
-
-上述普通入口与同名 NT 服务监控由 `registry.c` 登记；共同规则见[静态登记宏](api_exports.md#静态登记宏)及[handler 调用链](handler.md#功能链路图)。
 
 ### 注册表输出的内部声明
 
@@ -78,6 +90,9 @@ Advapi32 与 KernelBase 的同原型入口共享各自 A/W 查询、取值和枚
  * 系统路径查询或指定视图打开使用真实对象，可能执行系统操作，不跨返回保存 HKEY。 */
 static wchar_t *key_path(HKEY key, const wchar_t *subkey);
 static const hardware_registry_directory_t *registry_directory(HKEY key, const wchar_t *subkey);
+/* 本次 ANSI 命名查询，命中后把 value 转为调用方的 ACP 格式。 */
+static bool registry_find_ansi_value(const hardware_registry_directory_t *directory,
+    LPCSTR name, hardware_value_t *value);
 /* 输出函数同步借用 value 和原输出槽，按容量/类型请求返回本章 LSTATUS；
  * type 选择和 uses_original 只决定本次分支，不建立状态或接管缓冲。 */
 static LSTATUS registry_output(hardware_value_t *value, LPDWORD type, PVOID output,
@@ -88,6 +103,9 @@ static LSTATUS get_value_type(DWORD flags, const hardware_value_t *value);
 static LSTATUS get_value_output(const hardware_value_t *value, bool matched,
                                 DWORD flags, LPDWORD type, PVOID output, LPDWORD length);
 static const hardware_registry_directory_t *registry_nt_directory(HANDLE key);
+/* registry_policy.h：按 NT 信息类写出已选值及所需字节数。 */
+static NTSTATUS registry_write_nt_value(PUNICODE_STRING name, USHORT name_bytes, ULONG info_class,
+    const hardware_value_t *value, PVOID output, ULONG length, PULONG returned);
 ```
 
 ## 3 执行流程
@@ -128,8 +146,6 @@ typedef struct policy_key_name {
     wchar_t name[];
 } policy_key_name_t;
 static const hardware_registry_directory_t *registry_nt_directory(HANDLE key);
-static NTSTATUS NTAPI policy_query_value(HANDLE key, PUNICODE_STRING name, ULONG info_class,
-    PVOID output, ULONG length, PULONG returned);
 
 /* wow64/handler/policy.h，PE32 的 AMD64 GUEST 帧。目录借用为进程期。 */
 const hardware_registry_directory_t *wow64_x86_registry_find(const wchar_t *path);
@@ -139,7 +155,7 @@ bool wow64_x86_registry_value(const hardware_registry_directory_t *directory,
 
 目录定位与命名值生成的完整声明集中在 [hardware 输出接口](hardware/hardware.md#输出接口)。PE32 的 AMD64 handler 直接调用 x64 ntdll 的 `NtQueryKey`，用 PE32 私有堆取得键路径暂存，按固定原型交给目录所有者。键名按实际长度复制到同一堆的另一个本次缓冲。目录定位和值生成均由 PE32 的 `hardware_query.c` 执行，其字段表内的名称和数据使用 PE32 原生指针。AMD64 handler 将目录引用交回 PE32 所有者，读取交付的数值与字节，再以原生指针写入实际输出。两处暂存用原分配接口归还。
 
-计数字符串按 UNICODE_STRING.Length 复制并补终止 NUL。承载和原生入口使用 `registry_policy.h` 中的 `registry_nt_query_value`，由各自真实 ABI 的路径查询取得同一目录，使用本次调用可消费的临时缓冲与实际系统入口。命名值的查找、ULONG 输出头、对齐、长度、部分交付及状态集中在该实现，输出指针以本次 ABI 写入且只借用到返回。表外请求继续传原参数给各自绑定的 Windows 入口。syscall 参数适配在实际 ABI 调用点完成，代码地址由所属静态 handler 定义项给出。
+计数字符串按 UNICODE_STRING.Length 复制并补终止 NUL。承载和原生入口共用 `registry_policy.h` 中的 `hook_ntdll_nt_query_value_key`，由各自真实 ABI 的路径查询取得同一目录，使用本次调用可消费的临时缓冲与实际系统入口。命名值的查找、ULONG 输出头、对齐、长度、部分交付及状态集中在该实现，输出指针以本次 ABI 写入且只借用到返回。表外请求继续传原参数给各自绑定的 Windows 入口。syscall 参数适配在实际 ABI 调用点完成，代码地址由所属静态 handler 定义项给出。
 
 KEY_NAME_INFORMATION.Name 与 UNICODE_STRING.Length 的计数语义见 [KEY_NAME_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_key_name_information) 和 [UNICODE_STRING](https://learn.microsoft.com/en-us/windows/win32/api/ntdef/ns-ntdef-_unicode_string)。
 

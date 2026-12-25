@@ -87,30 +87,47 @@ AMD64 处理单元使用相同的登记宏，以 AMD64 布局生成 `api_export_
 
 ## 静态登记宏
 
-实际同原型 handler 及静态监控定义归各 API 的实现文件，完整声明分别见 [memory](memory_hook.md#实际同原型-api-入口)、[thread](thread.md#实际同原型-api-入口)、[process](process.md#实际同原型-api-入口)、[crypto](crypto.md#实际同原型-api-入口)、[ui](ui.md#实际同原型-api-入口)及各画像/时间实现文档。普通模式用 `API_EXPORT_MODULE` 交付由 `API_EXPORT` 或 `API_EXPORT_UNSIGNED` 定义的候选，syscall 模式用 `API_SYSCALL_MODULE` / `API_SYSCALL`。名称来自导出标识符，具名签名按实际 ABI 引用。完整结构与宏声明见 [api](../api.md#函数项与静态登记接口)。
+实际同原型 handler 和登记定义归所属 API 主题。普通导出以 `API_EXPORT_MODULE` 交付 `API_EXPORT` 或 `API_EXPORT_UNSIGNED` 候选。需要调用原目标时，handler 使用所属 DLL 表的具名项读取 `function->target`。不同的实际地址分别登记各自的原目标，可以共用处理逻辑。名称来自导出标识符，具名签名按实际 ABI 引用。完整结构与宏声明见 [api](../api.md#函数项与静态登记接口)。
 
 ```c
-static api_export_define_t kernel32_exports[] = {
-    API_EXPORT(VirtualAlloc, hook_kernel32_virtual_alloc),
+enum { KERNEL32_VIRTUAL_ALLOC, KERNEL32_EXPORT_COUNT };
+static api_export_define_t kernel32_exports[KERNEL32_EXPORT_COUNT] = {
+    [KERNEL32_VIRTUAL_ALLOC] = API_EXPORT(VirtualAlloc, hook_kernel32_virtual_alloc),
 };
 API_EXPORT_MODULE(L"kernel32.dll", kernel32_exports);
+```
 
-static api_export_define_t ntdll_exports[] = {
-    API_EXPORT(NtSuspendThread, hook_ntdll_nt_suspend_thread),
-};
-API_EXPORT_MODULE(L"ntdll.dll", ntdll_exports);
+### 同时干预普通 NT 调用和直接 syscall
 
+同一主题的承载 ABI 和 PE32 内的 AMD64 处理单元展开同一份声明。每项给出具名编号、导出和签名名、同原型主体、完整形参表，以及 x86 机器字数和 AMD64 栈参数槽数。`API_NT_HANDLERS` 在每个实现单元生成本 ABI 的普通定义、从该定义读取原目标的原函数访问接口、指令 ABI 入口和 syscall 定义。实际 ABI 所需的专用处理仍在所属主题完成。 [共同宏定义](../api.md#函数项与静态登记接口)
+
+```c
+#define REGISTRY_NT_HANDLERS(X) \
+    X(QUERY_VALUE_KEY, NtQueryValueKey, hook_ntdll_nt_query_value_key, \
+      (HANDLE key, PUNICODE_STRING name, ULONG info_class, PVOID output, \
+       ULONG length, PULONG returned), 6, 2)
+
+API_NT_HANDLERS(REGISTRY_NT_HANDLERS);
+```
+
+`API_EXPORT` 与 `API_SYSCALL` 交付各自入口和签名。普通调用按地址命中主体，直接 syscall 按实际 ABI 的服务号命中指令入口，再进入同一 ABI 的主体。系统调用的参数适配归[指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。只登记 syscall 签名时使用 `API_SYSCALL_MODULE` 和零 hook。
+
+```c
 static api_export_define_t ntdll_syscalls[] = {
     API_SYSCALL(NtReadFile, 0),
 };
 API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);
 ```
 
-`NtSuspendThread` 的普通入口和服务号入口均由同一个线程 handler 承担干预；系统调用的必要参数适配归[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。`NtReadFile` 示例只登记签名，原系统调用交 Windows 执行，统一 call 记录在实际返回时由 `call_return` 打印参数与结果。hook 或 signature 非空只表达本模式的监控覆盖，普通导出的自动签名关联不扩大 syscall 覆盖。无 handler 时执行原调用；签名为空只影响参数格式化，不取消已有 handler 的既定干预；索引未命中也不阻止执行。未覆盖服务保持原服务号、寄存器、SP 及参数区交 Windows，不建立监控日志，不以缺少原型或签名拒绝执行。
+`NtReadFile` 示例由 Windows 执行原系统调用，实际返回时由 `call_return` 打印参数与结果。hook 或 signature 非空表达本模式的监控覆盖。未覆盖的 syscall 保持原服务号、寄存器、SP 及参数区交 Windows，签名仅供日志格式化。
 
-每份普通与 syscall 业务登记按其实际 ABI 编译。承载 ABI 登记覆盖 PE32 的 x86 和 PE32+ 的 AMD64。PE32 另有[原生 AMD64 NT 登记](#pe32-的-amd64-nt-登记)。普通调用与 syscall 共用调用准备及 `call_state_t` / `call_pending_t` 日志状态。现场交接归 [context](../context.md)。
+每份普通与 syscall 业务登记按其实际 ABI 编译。承载 ABI 登记覆盖 PE32 的 x86 和 PE32+ 的 AMD64。PE32 另有[原生 AMD64 NT 登记](#pe32-的-amd64-nt-登记)。普通调用与 syscall 共用调用准备、`call_state_t` 和 `call_pending_t`。现场交接归 [context](../context.md)。
 
 PE32 业务静态登记按承载 ABI 使用本映像的原生指针和地址槽，名称、handler、签名及表指针均为32位，沿 PE32 链接与装载重定位保存。具体布局见[函数项与静态登记接口](../api.md#函数项与静态登记接口)。
+
+### COM 方法
+
+所属主题用方法清单描述接口、方法成员、日志名称和 handler。`api_init` 按实际 COM 接口取得方法地址，主题使用同一清单填写方法项并调用 `api_methods_record`。WMI 和 DXGI 的实际对象取得、方法索引和引用归还见[方法绑定](../api.md#方法绑定与地址查询)。
 
 ## 失败边界
 

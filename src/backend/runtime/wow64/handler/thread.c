@@ -5,12 +5,9 @@
 #include "backend/runtime/handler/thread_context_amd64.h"
 #include "sigdb_exports.h"
 
-typedef NTSTATUS (NTAPI *nt_suspend_resume_t)(HANDLE, PULONG);
-typedef NTSTATUS (NTAPI *nt_context_t)(HANDLE, PCONTEXT);
+API_NT_HANDLERS(THREAD_NT_HANDLERS);
 
-enum { THREAD_NT_SUSPEND, THREAD_NT_RESUME, THREAD_NT_GET, THREAD_NT_SET };
-static api_export_define_t ntdll_exports[4];
-
+/* Transfer only the requested context groups across the actual ABI buffer boundary. */
 static NTSTATUS thread_context(void *uc, CONTEXT *guest, bool output)
 {
     DWORD flags = 0;
@@ -53,25 +50,25 @@ static NTSTATUS thread_context(void *uc, CONTEXT *guest, bool output)
     return status;
 }
 
+/* ntdll: Install the target GUEST state only after the real NT suspension. */
 static NTSTATUS NTAPI hook_ntdll_nt_suspend_thread(HANDLE thread, PULONG previous_count)
 {
-    nt_suspend_resume_t original = (nt_suspend_resume_t)ntdll_exports[THREAD_NT_SUSPEND].function->target;
-    NTSTATUS result = original(thread, previous_count);
+    NTSTATUS result = hook_ntdll_nt_suspend_thread_original()(thread, previous_count);
     if (result >= 0) wow64_x86_thread_suspend(thread);
     return result;
 }
 
+/* ntdll: Restore the target HOST state before the real NT resume. */
 static NTSTATUS NTAPI hook_ntdll_nt_resume_thread(HANDLE thread, PULONG previous_count)
 {
     wow64_x86_thread_resume(thread);
-    nt_suspend_resume_t original = (nt_suspend_resume_t)ntdll_exports[THREAD_NT_RESUME].function->target;
-    return original(thread, previous_count);
+    return hook_ntdll_nt_resume_thread_original()(thread, previous_count);
 }
 
+/* ntdll: Complete the real NT query before overlaying the target Uc's requested groups. */
 static NTSTATUS NTAPI hook_ntdll_nt_get_context_thread(HANDLE thread, PCONTEXT context)
 {
-    nt_context_t original = (nt_context_t)ntdll_exports[THREAD_NT_GET].function->target;
-    NTSTATUS result = original(thread, context);
+    NTSTATUS result = hook_ntdll_nt_get_context_thread_original()(thread, context);
     if (result < 0) return result;
     void *uc = wow64_x86_thread_uc(thread);
     if (!uc) return result;
@@ -79,38 +76,13 @@ static NTSTATUS NTAPI hook_ntdll_nt_get_context_thread(HANDLE thread, PCONTEXT c
     return status < 0 ? status : result;
 }
 
+/* ntdll: Complete the real NT request before committing requested groups to the target Uc. */
 static NTSTATUS NTAPI hook_ntdll_nt_set_context_thread(HANDLE thread, PCONTEXT context)
 {
-    nt_context_t original = (nt_context_t)ntdll_exports[THREAD_NT_SET].function->target;
-    NTSTATUS result = original(thread, context);
+    NTSTATUS result = hook_ntdll_nt_set_context_thread_original()(thread, context);
     if (result < 0) return result;
     void *uc = wow64_x86_thread_uc(thread);
     if (!uc) return result;
     NTSTATUS status = thread_context(uc, context, false);
     return status < 0 ? status : result;
 }
-
-static api_export_define_t ntdll_exports[] = {
-    API_EXPORT(NtSuspendThread, hook_ntdll_nt_suspend_thread),
-    API_EXPORT(NtResumeThread, hook_ntdll_nt_resume_thread),
-    API_EXPORT(NtGetContextThread, hook_ntdll_nt_get_context_thread),
-    API_EXPORT(NtSetContextThread, hook_ntdll_nt_set_context_thread),
-};
-API_EXPORT_MODULE(L"ntdll.dll", ntdll_exports);
-
-HANDLER_INSTRUCTION_ENTRY(wow64_nt_suspend_thread_instruction,
-    hook_ntdll_nt_suspend_thread, (HANDLE thread, PULONG previous_count), 2, 0)
-HANDLER_INSTRUCTION_ENTRY(wow64_nt_resume_thread_instruction,
-    hook_ntdll_nt_resume_thread, (HANDLE thread, PULONG previous_count), 2, 0)
-HANDLER_INSTRUCTION_ENTRY(wow64_nt_get_context_thread_instruction,
-    hook_ntdll_nt_get_context_thread, (HANDLE thread, PCONTEXT context), 2, 0)
-HANDLER_INSTRUCTION_ENTRY(wow64_nt_set_context_thread_instruction,
-    hook_ntdll_nt_set_context_thread, (HANDLE thread, PCONTEXT context), 2, 0)
-
-static api_export_define_t ntdll_syscalls[] = {
-    API_SYSCALL(NtSuspendThread, wow64_nt_suspend_thread_instruction),
-    API_SYSCALL(NtResumeThread, wow64_nt_resume_thread_instruction),
-    API_SYSCALL(NtGetContextThread, wow64_nt_get_context_thread_instruction),
-    API_SYSCALL(NtSetContextThread, wow64_nt_set_context_thread_instruction),
-};
-API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);

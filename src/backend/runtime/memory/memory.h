@@ -71,6 +71,13 @@ typedef struct region_info {
     bool host_x;                    // 样本改过的普通模块映像页：改权完成时登记，后续改权保留宿主 X。
 } region_info_t;
 
+static inline bool memory_protection_readable(DWORD protection)
+{
+    return !(protection & (PAGE_GUARD | PAGE_NOACCESS)) &&
+        (protection & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
+}
+
 static inline region_execute_t memory_region_execute(DWORD protection)
 {
     DWORD base = protection & 0xffu;
@@ -217,12 +224,11 @@ typedef struct runtime_cache_event {
     uint64_t readers; /* 领取事件的 Uc 数，含 HOST 正在消费的引用。cache 锁内增减，归零后锁外释放。 */
     bool all; /* 全清事件置 true：覆盖共享 section 的执行别名，或范围超过页数上限升级；普通范围不合并不相交修改，只失效相交 TB。 */
 } runtime_cache_event_t;
-/* 缓存登记节点，位于静态 TLS 内嵌的 runtime_thread_record_t.cache；HOST/GUEST 发布者共享访问，
- * 全部字段由同一 cache 叶锁保护。Uc 取自所属记录的 runtime_thread_uc（按记录布局反查），不另存副本。 */
+/* 缓存登记节点位于静态 TLS 内嵌的 runtime_thread_record_t.cache。发布者与所属 HOST 在 cache 叶锁内移交请求；
+ * HOST 可先读 pending 的空值，无需取得叶锁。Uc 由所属记录的 runtime_thread_uc 提供。 */
 typedef struct runtime_cache_registration {
     struct runtime_cache_registration * next; /* attach/detach 维护进程登记链，仅借用各线程记录。 */
-    runtime_cache_event_t * pending; /* 发布者写首个待消费事件，所属 HOST 推进；detach 撤销引用。 */
-    bool flush_all; /* 本 Uc 积压折叠后由 HOST 取走；置位期间 pending 为 NULL。 */
+    _Atomic(runtime_cache_event_t *) pending; /* NULL、事件链首项或本 Uc 全清标记。 */
 } runtime_cache_registration_t;
 
 /* Only the owning HOST touches TB/TLB; metadata is shared under leaf locks. */

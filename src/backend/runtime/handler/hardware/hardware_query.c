@@ -99,6 +99,7 @@ static void gpu_instance_id(wchar_t id[128])
     wcscat(id, L"\\0000");
 }
 
+/* Encode a single profile field for both the registry and SetupAPI consumers. */
 static void registry_field_value(const registry_field_t *field, hardware_value_t *value)
 {
     wchar_t text[256] = {0};
@@ -125,15 +126,10 @@ static void registry_field_value(const registry_field_t *field, hardware_value_t
     case REGISTRY_DISK_ID: hardware_disk_id(text); value_string(value, field->type, text); break;
     }
 }
-const hardware_registry_directory_t *hardware_registry_find(const wchar_t *path)
+
+/* Match display-driver and device keys in an active or numbered system control set. */
+static const hardware_registry_directory_t *hardware_registry_control_set(const wchar_t *suffix)
 {
-    const wchar_t *machine = path_after(path, L"\\REGISTRY\\MACHINE\\");
-    if (machine) path = machine;
-    const wchar_t *suffix = path_after(path, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\");
-    if (suffix && single_component(suffix)) return &hardware_directories[HARDWARE_DIRECTORY_CPU];
-    if (!_wcsicmp(path, L"HARDWARE\\DESCRIPTION\\System\\BIOS")) return &hardware_directories[HARDWARE_DIRECTORY_BIOS];
-    suffix = path_after(path, L"SYSTEM\\");
-    if (!suffix) return NULL;
     const wchar_t *control = path_after(suffix, L"CurrentControlSet\\");
     if (!control && !_wcsnicmp(suffix, L"ControlSet", 10) && wcslen(suffix) >= 14
         && suffix[10] >= L'0' && suffix[10] <= L'9' && suffix[11] >= L'0' && suffix[11] <= L'9'
@@ -150,7 +146,21 @@ const hardware_registry_directory_t *hardware_registry_find(const wchar_t *path)
     }
     return NULL;
 }
+
+/* Select the fixed directory by actual key path. An unknown path uses the original API. */
+const hardware_registry_directory_t *hardware_registry_find(const wchar_t *path)
+{
+    const wchar_t *machine = path_after(path, L"\\REGISTRY\\MACHINE\\");
+    if (machine) path = machine;
+    const wchar_t *suffix = path_after(path, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\");
+    if (suffix && single_component(suffix)) return &hardware_directories[HARDWARE_DIRECTORY_CPU];
+    if (!_wcsicmp(path, L"HARDWARE\\DESCRIPTION\\System\\BIOS")) return &hardware_directories[HARDWARE_DIRECTORY_BIOS];
+    suffix = path_after(path, L"SYSTEM\\");
+    return suffix ? hardware_registry_control_set(suffix) : NULL;
+}
 uint64_t hardware_registry_count(const hardware_registry_directory_t *directory) { return directory->count; }
+
+/* Resolve one named registry field and encode it using its declared registry type. */
 bool hardware_registry_value(const hardware_registry_directory_t *directory, const wchar_t *name, hardware_value_t *value)
 {
     for (uint64_t i = 0; i < directory->count; ++i) {
@@ -159,12 +169,16 @@ bool hardware_registry_value(const hardware_registry_directory_t *directory, con
     }
     return false;
 }
+
+/* Supply the indexed field and its name to the registry enumeration branches. */
 void hardware_registry_at(const hardware_registry_directory_t *directory, uint64_t index,
     const wchar_t **name, hardware_value_t *value)
 {
     const registry_field_t *field = &directory->fields[index];
     *name = field->name; registry_field_value(field, value);
 }
+
+/* Resolve a SetupAPI property through the same profile fields as the registry. */
 bool hardware_device_value(const GUID *class_id, DWORD property, hardware_value_t *value)
 {
     bool gpu = IsEqualGUID(class_id, &display_class), disk = IsEqualGUID(class_id, &disk_class);

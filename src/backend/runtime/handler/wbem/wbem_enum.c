@@ -9,10 +9,13 @@ typedef struct wbem_enum {
     bool forward_only;
 } wbem_enum_t;
 
+/* Take one reference to the local result enumerator. */
 static ULONG STDMETHODCALLTYPE enum_add_ref(IEnumWbemClassObject *self)
 {
     return (ULONG)InterlockedIncrement(&((wbem_enum_t *)self)->refs);
 }
+
+/* Release the query and enumerator when the last reference is dropped. */
 static ULONG STDMETHODCALLTYPE enum_release(IEnumWbemClassObject *self)
 {
     wbem_enum_t *enumerator = ((wbem_enum_t *)self);
@@ -23,6 +26,8 @@ static ULONG STDMETHODCALLTYPE enum_release(IEnumWbemClassObject *self)
     }
     return refs;
 }
+
+/* Return the enumerator identity for its supported interfaces and take a reference. */
 static HRESULT STDMETHODCALLTYPE enum_query_interface(IEnumWbemClassObject *self, REFIID iid, void **out)
 {
     if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IEnumWbemClassObject)) {
@@ -60,6 +65,8 @@ static bool next_index(wbem_query_t *query, ULONG *cursor, SRWLOCK *lock, ULONG 
             return true;
     }
 }
+
+/* Rewind the local cursor for a rewindable enumerator. */
 static HRESULT STDMETHODCALLTYPE enum_reset(IEnumWbemClassObject *self)
 {
     wbem_enum_t *enumerator = ((wbem_enum_t *)self);
@@ -70,6 +77,8 @@ static HRESULT STDMETHODCALLTYPE enum_reset(IEnumWbemClassObject *self)
 
     return WBEM_S_NO_ERROR;
 }
+
+/* Advance the shared cursor and transfer the matched object references to the caller. */
 static HRESULT STDMETHODCALLTYPE enum_next(IEnumWbemClassObject *self, long timeout, ULONG count,
                                            IWbemClassObject **objects, ULONG *returned)
 {
@@ -80,6 +89,8 @@ static HRESULT STDMETHODCALLTYPE enum_next(IEnumWbemClassObject *self, long time
     *returned = produced;
     return produced == count ? WBEM_S_NO_ERROR : WBEM_S_FALSE;
 }
+
+/* Advance over matching results without constructing object views. */
 static HRESULT STDMETHODCALLTYPE enum_skip(IEnumWbemClassObject *self, long timeout, ULONG count)
 {
     wbem_enum_t *enumerator = (wbem_enum_t *)self;
@@ -88,6 +99,8 @@ static HRESULT STDMETHODCALLTYPE enum_skip(IEnumWbemClassObject *self, long time
         skipped++;
     return skipped == count ? WBEM_S_NO_ERROR : WBEM_S_FALSE;
 }
+
+/* Copy the position for a rewindable enumerator and share the query. */
 static HRESULT STDMETHODCALLTYPE enum_clone(IEnumWbemClassObject *self, IEnumWbemClassObject **copy)
 {
     wbem_enum_t *enumerator = ((wbem_enum_t *)self);
@@ -141,6 +154,7 @@ static HRESULT deliver(IWbemObjectSink *sink, IWbemClassObject *object, HRESULT 
     return FAILED(result) ? result : WBEM_S_NO_ERROR;
 }
 
+/* Keep the enumerator alive while sending items and completion to the original sink. */
 static HRESULT STDMETHODCALLTYPE enum_next_async(IEnumWbemClassObject *self, ULONG count, IWbemObjectSink *sink)
 {
     wbem_enum_t *enumerator = ((wbem_enum_t *)self);

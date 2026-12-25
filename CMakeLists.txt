@@ -191,6 +191,9 @@ set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/thre
   /clang:-Xclang=-fexceptions /clang:-Xclang=-fasync-exceptions)
 set(UC_WIN_LOADER_ASM ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/loader/loader_${UC_WIN_ARCH}.asm)
 list(APPEND UC_WIN_RUNTIME_SOURCES ${UC_WIN_CONTEXT_ASM} ${UC_WIN_LOADER_ASM})
+if(UC_WIN_ARCH STREQUAL "x64")
+  list(APPEND UC_WIN_RUNTIME_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/ui_x64.asm)
+endif()
 if(UC_WIN_ARCH STREQUAL "x86")
   set_source_files_properties(${UC_WIN_CONTEXT_ASM} ${UC_WIN_LOADER_ASM}
     DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn PROPERTIES COMPILE_OPTIONS "/safeseh")
@@ -205,50 +208,33 @@ if(CMAKE_ASM_MASM_COMPILER MATCHES "llvm-ml")
 endif()
 if(UC_WIN_ARCH STREQUAL "x86")
   set(UC_WIN_WOW64_PACK ${CMAKE_CURRENT_SOURCE_DIR}/scripts/pack-wow64-object.py)
-  set(UC_WIN_WOW64_HEADERS
-    ${UC_WIN_WOW64_DIR}/runtime.h ${UC_WIN_WOW64_DIR}/native.h ${UC_WIN_WOW64_DIR}/memory/region.h
-    ${UC_WIN_WOW64_DIR}/exception.h ${UC_WIN_WOW64_DIR}/api/api.h
-    ${UC_WIN_WOW64_DIR}/handler/policy.h
-    ${UC_WIN_WOW64_DIR}/../runtime.h
-    ${UC_WIN_WOW64_DIR}/../memory/memory.h ${UC_WIN_WOW64_DIR}/../memory/region_table.h
-    ${UC_WIN_WOW64_DIR}/../memory/memory_commit.h
-    ${UC_WIN_WOW64_DIR}/../context/context.h ${UC_WIN_WOW64_DIR}/../context/context_teb.h
-    ${UC_WIN_WOW64_DIR}/../context/context_amd64.h
-    ${UC_WIN_WOW64_DIR}/../api/api.h ${UC_WIN_WOW64_DIR}/../api/call_format.h
-    ${UC_WIN_WOW64_DIR}/../api/syscall_entry.h ${UC_WIN_WOW64_DIR}/../handler/hardware/hardware.h
-    ${UC_WIN_WOW64_DIR}/../handler/memory_api.h ${UC_WIN_WOW64_DIR}/../handler/memory_query_view.h
-    ${UC_WIN_WOW64_DIR}/../handler/thread_api.h ${UC_WIN_WOW64_DIR}/../handler/thread_context_amd64.h
-    ${UC_WIN_WOW64_DIR}/../handler/registry.h ${UC_WIN_WOW64_DIR}/../handler/registry_policy.h
-    ${UC_WIN_WOW64_DIR}/../handler/system.h ${UC_WIN_WOW64_DIR}/../handler/system_policy.h
-    ${UC_WIN_WOW64_DIR}/../handler/time.h ${UC_WIN_WOW64_DIR}/../handler/time_policy.h
-    ${UC_WIN_WOW64_DIR}/../handler/volume.h ${UC_WIN_WOW64_DIR}/../handler/volume_policy.h
-    ${UC_WIN_WOW64_DIR}/../handler/process_policy.h ${UC_WIN_WOW64_DIR}/../handler/device_policy.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/common.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/pe_exports.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/trace_format.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/text_format.h)
+  file(GLOB_RECURSE UC_WIN_WOW64_HANDLER_SOURCES RELATIVE "${UC_WIN_WOW64_DIR}" CONFIGURE_DEPENDS
+    "${UC_WIN_WOW64_DIR}/handler/*.c")
   foreach(source ntdll.c common.c memory/memory.c memory/region.c context/context.c context/context_veh.c
-      exception.c api/api.c handler/memory_hook.c handler/thread.c handler/process.c handler/registry.c
-      handler/time.c handler/system.c handler/device.c handler/volume.c
+      exception.c api/api.c ${UC_WIN_WOW64_HANDLER_SOURCES}
       ../time.c ../handler/hardware/hardware_topology.c ../handler/hardware/hardware_device.c sigdb.c)
     string(REGEX REPLACE "^\\.\\./" "" object_name "${source}")
     set(native_source ${UC_WIN_WOW64_DIR}/${source})
     set(signature_header)
     if(source STREQUAL "sigdb.c")
       set(native_source ${UC_WIN_WOW64_OUT}/${source})
-    elseif(source MATCHES "^(api|handler)/")
+    elseif(source MATCHES "^handler/")
       set(signature_header ${UC_WIN_WOW64_OUT}/sigdb_exports.h)
     endif()
     set(native_object ${UC_WIN_WOW64_OUT}/${object_name}.amd64.obj)
     set(carried_object ${UC_WIN_WOW64_OUT}/${object_name}.obj)
+    # 依赖由 clang-cl 记录，目标是 PE32 链接器消费的承载对象。
+    set(depfile ${carried_object}.d)
     get_filename_component(object_dir "${native_object}" DIRECTORY)
     add_custom_command(OUTPUT ${carried_object}
       BYPRODUCTS ${native_object}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${object_dir}
       COMMAND ${CMAKE_C_COMPILER} ${UC_WIN_WOW64_NATIVE_C_FLAGS} --target=x86_64-pc-windows-msvc
-              /Fo${native_object} /c ${native_source}
+              /Fo${native_object} /clang:-MMD /clang:-MF /clang:${depfile} /clang:-MQ /clang:${carried_object}
+              /c ${native_source}
       COMMAND ${Python3_EXECUTABLE} ${UC_WIN_WOW64_PACK} ${native_object} ${carried_object}
-      DEPENDS ${native_source} ${signature_header} ${UC_WIN_WOW64_HEADERS} ${UC_WIN_WOW64_PACK}
+      DEPENDS ${native_source} ${signature_header} ${UC_WIN_WOW64_PACK}
+      DEPFILE ${depfile}
       VERBATIM)
     list(APPEND UC_WIN_WOW64_OBJECTS ${carried_object})
   endforeach()

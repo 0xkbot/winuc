@@ -1,8 +1,8 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
 #include "../runtime.h"
-#include "registry_policy.h"
 #include "sigdb_exports.h"
+#include "registry_policy.h"
 #include <wchar.h>
 #include <limits.h>
 static wchar_t *key_path(HKEY key, const wchar_t *subkey)
@@ -29,6 +29,8 @@ static wchar_t *key_path(HKEY key, const wchar_t *subkey)
     if (subkey && *subkey) { wcscat(path, L"\\"); wcscat(path, subkey); }
     return path;
 }
+
+/* Resolve the key path and borrow the corresponding fixed directory. */
 static const hardware_registry_directory_t *registry_directory(HKEY key, const wchar_t *subkey)
 {
     wchar_t *path = key_path(key, subkey);
@@ -36,7 +38,11 @@ static const hardware_registry_directory_t *registry_directory(HKEY key, const w
     const hardware_registry_directory_t *directory = hardware_registry_find(path);
     common_free(path); return directory;
 }
+
+/* Resolve the actual NT key to the directory used by the profile query. */
 static const hardware_registry_directory_t *registry_nt_directory(HANDLE key) { return registry_directory(key, NULL); }
+
+/* Open the requested registry view when explicit view flags select one. */
 static const hardware_registry_directory_t *get_value_directory(HKEY key, LPCWSTR subkey, DWORD flags)
 {
     DWORD view = flags & (RRF_SUBKEY_WOW6464KEY | RRF_SUBKEY_WOW6432KEY);
@@ -49,6 +55,8 @@ static const hardware_registry_directory_t *get_value_directory(HKEY key, LPCWST
     if (closed) common_failure_fatal("RegCloseKey status=0x%lx", closed);
     return directory;
 }
+
+/* Deliver a fixed value through the shared Win32 size and data outputs. */
 static LSTATUS registry_output(hardware_value_t *value, LPDWORD type, PVOID output, LPDWORD length, LSTATUS result)
 {
     DWORD capacity = length ? *length : 0;
@@ -61,6 +69,8 @@ static LSTATUS registry_output(hardware_value_t *value, LPDWORD type, PVOID outp
     trace_log("注册表画像生成：type=%lu，bytes=%lu", value->type, value->length);
     return result;
 }
+
+/* Keep requests outside the fixed RegGetValue policy on the original API. */
 static bool get_value_uses_original(DWORD flags, PVOID output, LPDWORD length)
 {
     DWORD types = flags & RRF_RT_ANY;
@@ -69,6 +79,8 @@ static bool get_value_uses_original(DWORD flags, PVOID output, LPDWORD length)
         || ((flags & RRF_SUBKEY_WOW6464KEY) && (flags & RRF_SUBKEY_WOW6432KEY))
         || (output && !length);
 }
+
+/* Apply the requested RegGetValue type mask to the chosen fixed value. */
 static LSTATUS get_value_type(DWORD flags, const hardware_value_t *value)
 {
     DWORD mask = flags & RRF_RT_ANY;
@@ -78,6 +90,8 @@ static LSTATUS get_value_type(DWORD flags, const hardware_value_t *value)
     DWORD bit = value->type <= REG_DWORD ? 1u << value->type : value->type == REG_MULTI_SZ ? RRF_RT_REG_MULTI_SZ : value->type == REG_QWORD ? RRF_RT_REG_QWORD : 0;
     return mask & bit ? ERROR_SUCCESS : ERROR_UNSUPPORTED_TYPE;
 }
+
+/* Apply RegGetValue type restrictions, buffer sizing, and requested failure clearing. */
 static LSTATUS get_value_output(const hardware_value_t *value, bool matched, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
 {
     DWORD capacity = length ? *length : 0;
@@ -94,10 +108,34 @@ static LSTATUS get_value_output(const hardware_value_t *value, bool matched, DWO
     if (result && output && (flags & RRF_ZEROONFAILURE)) memset(output, 0, capacity);
     return result;
 }
-static api_export_define_t advapi32_exports[6];
-static api_export_define_t kernelbase_exports[6];
-static api_export_define_t ntdll_exports[1];
 
+enum {
+    REGISTRY_QUERY_VALUE_EX_W,
+    REGISTRY_GET_VALUE_W,
+    REGISTRY_ENUM_VALUE_W,
+    REGISTRY_QUERY_VALUE_EX_A,
+    REGISTRY_GET_VALUE_A,
+    REGISTRY_ENUM_VALUE_A,
+    REGISTRY_EXPORT_COUNT,
+};
+
+static api_export_define_t advapi32_exports[REGISTRY_EXPORT_COUNT];
+static api_export_define_t kernelbase_exports[REGISTRY_EXPORT_COUNT];
+
+/* Resolve an ANSI value name in the selected directory and convert its result for the caller. */
+static bool registry_find_ansi_value(const hardware_registry_directory_t *directory,
+    LPCSTR name, hardware_value_t *value)
+{
+    int count = name ? MultiByteToWideChar(CP_ACP, 0, name, -1, NULL, 0) : 1;
+    wchar_t *wide_name = common_alloc((uint64_t)count * sizeof(wchar_t));
+    if (name) MultiByteToWideChar(CP_ACP, 0, name, -1, wide_name, count);
+    bool matched = hardware_registry_value(directory, wide_name, value);
+    common_free(wide_name);
+    if (matched) hardware_value_ansi(value);
+    return matched;
+}
+
+/* Resolve the selected key and finish a fixed named UTF-16 query. */
 static LSTATUS registry_query_value_ex_w(__typeof__(&RegQueryValueExW) original, HKEY key, LPCWSTR name, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
     const hardware_registry_directory_t *directory = registry_directory(key, NULL);
@@ -109,6 +147,7 @@ static LSTATUS registry_query_value_ex_w(__typeof__(&RegQueryValueExW) original,
     return registry_output(&value, type, output, length, ERROR_SUCCESS);
 }
 
+/* Select the actual key view before applying RegGetValue rules. */
 static LSTATUS registry_get_value_w(__typeof__(&RegGetValueW) original, HKEY key, LPCWSTR subkey, LPCWSTR name, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
 {
     if (get_value_uses_original(flags, output, length)) return original(key, subkey, name, flags, type, output, length);
@@ -121,6 +160,7 @@ static LSTATUS registry_get_value_w(__typeof__(&RegGetValueW) original, HKEY key
     return get_value_output(&value, matched, flags, type, output, length);
 }
 
+/* Deliver the directory slot and apply both UTF-16 name and data capacities. */
 static LSTATUS registry_enum_value_w(__typeof__(&RegEnumValueW) original, HKEY key, DWORD index, LPWSTR name, LPDWORD name_length, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
     const hardware_registry_directory_t *directory = registry_directory(key, NULL);
@@ -136,21 +176,17 @@ static LSTATUS registry_enum_value_w(__typeof__(&RegEnumValueW) original, HKEY k
     return capacity <= chars ? ERROR_MORE_DATA : result;
 }
 
+/* Resolve the selected key before the ANSI lookup and output. */
 static LSTATUS registry_query_value_ex_a(__typeof__(&RegQueryValueExA) original, HKEY key, LPCSTR name, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
     const hardware_registry_directory_t *directory = registry_directory(key, NULL);
     if (!directory) return original(key, name, reserved, type, output, length);
-    int count = name ? MultiByteToWideChar(CP_ACP, 0, name, -1, NULL, 0) : 1;
-    wchar_t *wide_name = common_alloc((uint64_t)count * sizeof(wchar_t));
-    if (name) MultiByteToWideChar(CP_ACP, 0, name, -1, wide_name, count);
     hardware_value_t value = {0};
-    bool matched = hardware_registry_value(directory, wide_name, &value);
-    common_free(wide_name);
-    if (!matched) return ERROR_FILE_NOT_FOUND;
-    hardware_value_ansi(&value);
+    if (!registry_find_ansi_value(directory, name, &value)) return ERROR_FILE_NOT_FOUND;
     return registry_output(&value, type, output, length, ERROR_SUCCESS);
 }
 
+/* Resolve the ACP subkey view before applying ANSI value and RegGetValue rules. */
 static LSTATUS registry_get_value_a(__typeof__(&RegGetValueA) original, HKEY key, LPCSTR subkey, LPCSTR name, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
 {
     if (get_value_uses_original(flags, output, length)) return original(key, subkey, name, flags, type, output, length);
@@ -160,16 +196,12 @@ static LSTATUS registry_get_value_a(__typeof__(&RegGetValueA) original, HKEY key
     const hardware_registry_directory_t *directory = get_value_directory(key, wide_subkey, flags);
     common_free(wide_subkey);
     if (!directory) return original(key, subkey, name, flags, type, output, length);
-    int count = name ? MultiByteToWideChar(CP_ACP, 0, name, -1, NULL, 0) : 1;
-    wchar_t *wide_name = common_alloc((uint64_t)count * sizeof(wchar_t));
-    if (name) MultiByteToWideChar(CP_ACP, 0, name, -1, wide_name, count);
     hardware_value_t value = {0};
-    bool matched = hardware_registry_value(directory, wide_name, &value);
-    common_free(wide_name);
-    if (matched) hardware_value_ansi(&value);
+    bool matched = registry_find_ansi_value(directory, name, &value);
     return get_value_output(&value, matched, flags, type, output, length);
 }
 
+/* Deliver the directory slot and apply both ANSI name and data capacities. */
 static LSTATUS registry_enum_value_a(__typeof__(&RegEnumValueA) original, HKEY key, DWORD index, LPSTR name, LPDWORD name_length, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
     const hardware_registry_directory_t *directory = registry_directory(key, NULL);
@@ -187,111 +219,106 @@ static LSTATUS registry_enum_value_a(__typeof__(&RegEnumValueA) original, HKEY k
     return capacity <= chars ? ERROR_MORE_DATA : result;
 }
 
+/* advapi32: Use the fixed directory for named UTF-16 queries and otherwise call the original export. */
 static LSTATUS WINAPI hook_advapi32_reg_query_value_ex_w(HKEY key, LPCWSTR name, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
-    return registry_query_value_ex_w((__typeof__(&RegQueryValueExW))advapi32_exports[0].function->target,
+    return registry_query_value_ex_w((__typeof__(&RegQueryValueExW))advapi32_exports[REGISTRY_QUERY_VALUE_EX_W].function->target,
         key, name, reserved, type, output, length);
 }
 
+/* kernelbase: Use the fixed directory for named UTF-16 queries and otherwise call the original export. */
 static LSTATUS WINAPI hook_kernelbase_reg_query_value_ex_w(HKEY key, LPCWSTR name, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
-    return registry_query_value_ex_w((__typeof__(&RegQueryValueExW))kernelbase_exports[0].function->target,
+    return registry_query_value_ex_w((__typeof__(&RegQueryValueExW))kernelbase_exports[REGISTRY_QUERY_VALUE_EX_W].function->target,
         key, name, reserved, type, output, length);
 }
 
+/* advapi32: Route a UTF-16 subkey and value through the selected registry view and RegGetValue output rules. */
 static LSTATUS WINAPI hook_advapi32_reg_get_value_w(HKEY key, LPCWSTR subkey, LPCWSTR name, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
 {
-    return registry_get_value_w((__typeof__(&RegGetValueW))advapi32_exports[1].function->target,
+    return registry_get_value_w((__typeof__(&RegGetValueW))advapi32_exports[REGISTRY_GET_VALUE_W].function->target,
         key, subkey, name, flags, type, output, length);
 }
 
+/* kernelbase: Route a UTF-16 subkey and value through the selected registry view and RegGetValue output rules. */
 static LSTATUS WINAPI hook_kernelbase_reg_get_value_w(HKEY key, LPCWSTR subkey, LPCWSTR name, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
 {
-    return registry_get_value_w((__typeof__(&RegGetValueW))kernelbase_exports[1].function->target,
+    return registry_get_value_w((__typeof__(&RegGetValueW))kernelbase_exports[REGISTRY_GET_VALUE_W].function->target,
         key, subkey, name, flags, type, output, length);
 }
 
+/* advapi32: Enumerate the selected directory in profile order with a UTF-16 name and value. */
 static LSTATUS WINAPI hook_advapi32_reg_enum_value_w(HKEY key, DWORD index, LPWSTR name, LPDWORD name_length, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
-    return registry_enum_value_w((__typeof__(&RegEnumValueW))advapi32_exports[2].function->target,
+    return registry_enum_value_w((__typeof__(&RegEnumValueW))advapi32_exports[REGISTRY_ENUM_VALUE_W].function->target,
         key, index, name, name_length, reserved, type, output, length);
 }
 
+/* kernelbase: Enumerate the selected directory in profile order with a UTF-16 name and value. */
 static LSTATUS WINAPI hook_kernelbase_reg_enum_value_w(HKEY key, DWORD index, LPWSTR name, LPDWORD name_length, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
-    return registry_enum_value_w((__typeof__(&RegEnumValueW))kernelbase_exports[2].function->target,
+    return registry_enum_value_w((__typeof__(&RegEnumValueW))kernelbase_exports[REGISTRY_ENUM_VALUE_W].function->target,
         key, index, name, name_length, reserved, type, output, length);
 }
 
+/* advapi32: Use the fixed directory for named ANSI queries and otherwise call the original export. */
 static LSTATUS WINAPI hook_advapi32_reg_query_value_ex_a(HKEY key, LPCSTR name, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
-    return registry_query_value_ex_a((__typeof__(&RegQueryValueExA))advapi32_exports[3].function->target,
+    return registry_query_value_ex_a((__typeof__(&RegQueryValueExA))advapi32_exports[REGISTRY_QUERY_VALUE_EX_A].function->target,
         key, name, reserved, type, output, length);
 }
 
+/* kernelbase: Use the fixed directory for named ANSI queries and otherwise call the original export. */
 static LSTATUS WINAPI hook_kernelbase_reg_query_value_ex_a(HKEY key, LPCSTR name, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
-    return registry_query_value_ex_a((__typeof__(&RegQueryValueExA))kernelbase_exports[3].function->target,
+    return registry_query_value_ex_a((__typeof__(&RegQueryValueExA))kernelbase_exports[REGISTRY_QUERY_VALUE_EX_A].function->target,
         key, name, reserved, type, output, length);
 }
 
+/* advapi32: Route an ANSI subkey and value through the selected registry view and RegGetValue output rules. */
 static LSTATUS WINAPI hook_advapi32_reg_get_value_a(HKEY key, LPCSTR subkey, LPCSTR name, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
 {
-    return registry_get_value_a((__typeof__(&RegGetValueA))advapi32_exports[4].function->target,
+    return registry_get_value_a((__typeof__(&RegGetValueA))advapi32_exports[REGISTRY_GET_VALUE_A].function->target,
         key, subkey, name, flags, type, output, length);
 }
 
+/* kernelbase: Route an ANSI subkey and value through the selected registry view and RegGetValue output rules. */
 static LSTATUS WINAPI hook_kernelbase_reg_get_value_a(HKEY key, LPCSTR subkey, LPCSTR name, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
 {
-    return registry_get_value_a((__typeof__(&RegGetValueA))kernelbase_exports[4].function->target,
+    return registry_get_value_a((__typeof__(&RegGetValueA))kernelbase_exports[REGISTRY_GET_VALUE_A].function->target,
         key, subkey, name, flags, type, output, length);
 }
 
+/* advapi32: Enumerate the selected directory in profile order with an ANSI name and value. */
 static LSTATUS WINAPI hook_advapi32_reg_enum_value_a(HKEY key, DWORD index, LPSTR name, LPDWORD name_length, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
-    return registry_enum_value_a((__typeof__(&RegEnumValueA))advapi32_exports[5].function->target,
+    return registry_enum_value_a((__typeof__(&RegEnumValueA))advapi32_exports[REGISTRY_ENUM_VALUE_A].function->target,
         key, index, name, name_length, reserved, type, output, length);
 }
 
+/* kernelbase: Enumerate the selected directory in profile order with an ANSI name and value. */
 static LSTATUS WINAPI hook_kernelbase_reg_enum_value_a(HKEY key, DWORD index, LPSTR name, LPDWORD name_length, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
-    return registry_enum_value_a((__typeof__(&RegEnumValueA))kernelbase_exports[5].function->target,
+    return registry_enum_value_a((__typeof__(&RegEnumValueA))kernelbase_exports[REGISTRY_ENUM_VALUE_A].function->target,
         key, index, name, name_length, reserved, type, output, length);
 }
 
-static NTSTATUS WINAPI hook_ntdll_nt_query_value_key(HANDLE key, PUNICODE_STRING name, ULONG info_class, PVOID output, ULONG length, PULONG returned)
-{
-    return registry_nt_query_value((__typeof__(&NtQueryValueKey))ntdll_exports[0].function->target,
-        key, name, info_class, output, length, returned);
-}
-
-HANDLER_INSTRUCTION_ENTRY(registry_nt_query_value_key_instruction,
-    hook_ntdll_nt_query_value_key, (HANDLE key, PUNICODE_STRING name, ULONG info_class, PVOID output, ULONG length, PULONG returned), 6, 2)
-
-static api_export_define_t ntdll_syscalls[] = { API_SYSCALL(NtQueryValueKey, registry_nt_query_value_key_instruction) };
-API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);
-
-static api_export_define_t advapi32_exports[6] = {
-    API_EXPORT(RegQueryValueExW, hook_advapi32_reg_query_value_ex_w),
-    API_EXPORT(RegGetValueW, hook_advapi32_reg_get_value_w),
-    API_EXPORT(RegEnumValueW, hook_advapi32_reg_enum_value_w),
-    API_EXPORT(RegQueryValueExA, hook_advapi32_reg_query_value_ex_a),
-    API_EXPORT(RegGetValueA, hook_advapi32_reg_get_value_a),
-    API_EXPORT(RegEnumValueA, hook_advapi32_reg_enum_value_a),
+static api_export_define_t advapi32_exports[REGISTRY_EXPORT_COUNT] = {
+    [REGISTRY_QUERY_VALUE_EX_W] = API_EXPORT(RegQueryValueExW, hook_advapi32_reg_query_value_ex_w),
+    [REGISTRY_GET_VALUE_W] = API_EXPORT(RegGetValueW, hook_advapi32_reg_get_value_w),
+    [REGISTRY_ENUM_VALUE_W] = API_EXPORT(RegEnumValueW, hook_advapi32_reg_enum_value_w),
+    [REGISTRY_QUERY_VALUE_EX_A] = API_EXPORT(RegQueryValueExA, hook_advapi32_reg_query_value_ex_a),
+    [REGISTRY_GET_VALUE_A] = API_EXPORT(RegGetValueA, hook_advapi32_reg_get_value_a),
+    [REGISTRY_ENUM_VALUE_A] = API_EXPORT(RegEnumValueA, hook_advapi32_reg_enum_value_a),
 };
 API_EXPORT_MODULE(L"advapi32.dll", advapi32_exports);
 
-static api_export_define_t kernelbase_exports[6] = {
-    API_EXPORT(RegQueryValueExW, hook_kernelbase_reg_query_value_ex_w),
-    API_EXPORT(RegGetValueW, hook_kernelbase_reg_get_value_w),
-    API_EXPORT(RegEnumValueW, hook_kernelbase_reg_enum_value_w),
-    API_EXPORT(RegQueryValueExA, hook_kernelbase_reg_query_value_ex_a),
-    API_EXPORT(RegGetValueA, hook_kernelbase_reg_get_value_a),
-    API_EXPORT(RegEnumValueA, hook_kernelbase_reg_enum_value_a),
+static api_export_define_t kernelbase_exports[REGISTRY_EXPORT_COUNT] = {
+    [REGISTRY_QUERY_VALUE_EX_W] = API_EXPORT(RegQueryValueExW, hook_kernelbase_reg_query_value_ex_w),
+    [REGISTRY_GET_VALUE_W] = API_EXPORT(RegGetValueW, hook_kernelbase_reg_get_value_w),
+    [REGISTRY_ENUM_VALUE_W] = API_EXPORT(RegEnumValueW, hook_kernelbase_reg_enum_value_w),
+    [REGISTRY_QUERY_VALUE_EX_A] = API_EXPORT(RegQueryValueExA, hook_kernelbase_reg_query_value_ex_a),
+    [REGISTRY_GET_VALUE_A] = API_EXPORT(RegGetValueA, hook_kernelbase_reg_get_value_a),
+    [REGISTRY_ENUM_VALUE_A] = API_EXPORT(RegEnumValueA, hook_kernelbase_reg_enum_value_a),
 };
 API_EXPORT_MODULE(L"kernelbase.dll", kernelbase_exports);
-
-static api_export_define_t ntdll_exports[1] = {
-    API_EXPORT(NtQueryValueKey, hook_ntdll_nt_query_value_key),
-};
-API_EXPORT_MODULE(L"ntdll.dll", ntdll_exports);
