@@ -28,7 +28,12 @@ static BOOL topo_win32(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, void *b
 }
 static api_export_define_t kernel32_exports[12];
 static api_export_define_t kernelbase_exports[13];
-static api_export_define_t ntdll_exports[3];
+static api_export_define_t ntdll_exports[5];
+
+enum { ETW_REGISTRATION_LIMIT = 1024 };
+static SRWLOCK etw_registration_lock = SRWLOCK_INIT;
+static REGHANDLE etw_registrations[ETW_REGISTRATION_LIMIT];
+static REGHANDLE etw_registration_sequence;
 
 static void system_win32_info(LPSYSTEM_INFO info, WORD architecture, const char *name)
 {
@@ -221,6 +226,64 @@ static VOID NTAPI hook_ntdll_pfx_initialize(prefix_table_t *table)
     table->next_prefix_tree = (struct prefix_table_entry *)table;
 }
 
+static ULONG NTAPI hook_ntdll_etw_event_register(LPCGUID provider, PENABLECALLBACK callback,
+    PVOID context, PREGHANDLE handle)
+{
+    if (!g_platform_wine)
+        return ((__typeof__(&EtwEventRegister))ntdll_exports[3].function->target)(
+            provider, callback, context, handle);
+
+    if (!callback && context)
+        return ERROR_INVALID_PARAMETER;
+    if (!provider || !handle) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return ERROR_INVALID_PARAMETER;
+    }
+
+    *handle = 0;
+    REGHANDLE registration = 0;
+    AcquireSRWLockExclusive(&etw_registration_lock);
+    for (size_t slot = 0; slot < ETW_REGISTRATION_LIMIT; ++slot) {
+        if (etw_registrations[slot] == 0) {
+            registration = ++etw_registration_sequence;
+            etw_registrations[slot] = registration;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&etw_registration_lock);
+
+    if (registration == 0) {
+        SetLastError(ERROR_OUTOFMEMORY);
+        return ERROR_OUTOFMEMORY;
+    }
+    *handle = registration;
+    return ERROR_SUCCESS;
+}
+
+static ULONG NTAPI hook_ntdll_etw_event_unregister(REGHANDLE handle)
+{
+    if (!g_platform_wine)
+        return ((__typeof__(&EtwEventUnregister))ntdll_exports[4].function->target)(handle);
+
+    bool removed = false;
+    if (handle != 0) {
+        AcquireSRWLockExclusive(&etw_registration_lock);
+        for (size_t slot = 0; slot < ETW_REGISTRATION_LIMIT; ++slot) {
+            if (etw_registrations[slot] == handle) {
+                etw_registrations[slot] = 0;
+                removed = true;
+                break;
+            }
+        }
+        ReleaseSRWLockExclusive(&etw_registration_lock);
+    }
+    if (!removed) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return ERROR_INVALID_HANDLE;
+    }
+    return ERROR_SUCCESS;
+}
+
 HANDLER_INSTRUCTION_ENTRY(system_nt_query_system_information_instruction,
     hook_ntdll_nt_query_system_information, (SYSTEM_INFORMATION_CLASS info_class, PVOID info, ULONG length, PULONG returned), 4, 0)
 HANDLER_INSTRUCTION_ENTRY(system_nt_query_system_information_ex_instruction,
@@ -264,9 +327,15 @@ static api_export_define_t kernelbase_exports[13] = {
 };
 API_EXPORT_MODULE(L"kernelbase.dll", kernelbase_exports);
 
-static api_export_define_t ntdll_exports[3] = {
+static api_export_define_t ntdll_exports[5] = {
     API_EXPORT(NtQuerySystemInformation, hook_ntdll_nt_query_system_information),
     API_EXPORT(NtQuerySystemInformationEx, hook_ntdll_nt_query_system_information_ex),
     API_EXPORT(PfxInitialize, hook_ntdll_pfx_initialize),
+    {"EtwEventRegister",
+        (uintptr_t)_Generic(hook_ntdll_etw_event_register, __typeof__(&EtwEventRegister): hook_ntdll_etw_event_register),
+        &API_SIGNATURE(EventRegister), NULL},
+    {"EtwEventUnregister",
+        (uintptr_t)_Generic(hook_ntdll_etw_event_unregister, __typeof__(&EtwEventUnregister): hook_ntdll_etw_event_unregister),
+        &API_SIGNATURE(EventUnregister), NULL},
 };
 API_EXPORT_MODULE(L"ntdll.dll", ntdll_exports);

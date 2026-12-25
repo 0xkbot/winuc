@@ -12,11 +12,11 @@ image 负责样本映像的实际装载和主模块身份恢复，由 [init 的 
 /* loader_init 在当前线程的 HOST 中调用，调用方不持后端锁，且不能位于 VEH 中。
  * owner 为该线程唯一 Uc，base 是首选地址请求。
  * 成功时 info 写入实际装载结果，并按实际路径写 owner->win_image_kind（PE EXE / PE DLL / RAW）；
- * 实际 IO 或装载失败返回 UC_ERR_MAP。
+ * 实际 IO 或装载失败返回 UC_ERR_MAP；监控依赖执行失败沿原 uc_err 返回。
  * 文件 IO 和依赖初始化可以阻塞，Windows 回调沿本次真实装载帧执行。
  */
 uc_err loader_image_init(uc_engine * owner, const wchar_t * path,
-    uint64_t base, uc_win_info * info);
+    uint64_t base, uc_win_info * info, bool monitor_imports);
 /* loader_close 关闭 owner 时在 HOST 中调用。
  * 调用方不持后端锁，不能位于 VEH 中；本函数不等待样本线程。
  * 仅恢复该 Uc 曾改写的主模块身份；未改写身份的 Uc 没有恢复动作。
@@ -160,7 +160,7 @@ PEB 恢复字段完整声明归 [init](init.md#装载与启动字段归属)。sl
 
 ## 函数控制流交接图
 
-装载入口在 HOST 执行；构造不调用目标入口或初始 TLS callback。普通依赖经 `LoadLibraryA`、TLS 载体经 `LoadLibraryW` 装载，其初始化由实际 Windows 装载调用完成，不能与后续 RUN 的主动初始化混为一步。
+装载入口在 HOST 执行。构造中的导入绑定经 `LoadLibraryA` 装载依赖，系统负责执行初始化。选择监控模块时，绑定和失败后返还其依赖引用都沿已有 GUEST 调用帧执行。该调用结束于绑定实际返回，无 RUN 的工作线程等待。装载通知仅接管匹配的依赖；TLS 载体仍经 HOST 的 `LoadLibraryW` 装载。目标入口和目标自身的初始 TLS 回调由后续执行调用。
 
 ```mermaid
 flowchart TD
@@ -188,7 +188,7 @@ flowchart TD
 
 ## 内部声明与局部常量
 
-装载私有函数在 HOST 构造帧执行，可因 IO 或依赖初始化阻塞；调用方不能持后端锁或位于 VEH 中。TLS 桥由 Windows 的真实通知帧调用。
+构造帧在 HOST 执行，可因 IO 或依赖初始化阻塞。监控依赖的绑定和引用返还由同一 Uc 的 GUEST 调用帧执行。调用方不能持后端锁或位于 VEH 中。TLS 桥由 Windows 的真实通知帧调用。
 
 内部映像地址使用 gaddr_t，重定位差值、长度和记录数使用固定 64 位值，路径、缓冲和数组使用承载 ABI 的普通指针。PE 头及目录地址在实际装载帧按标准字段取得，PEB 身份字段在取得和归还责任处定位。`image_bind` 以 deps/count 交付已取得引用，供[装载资源关系](#装载资源关系)中的清理使用。系统 PE 头和目录仍按实际映像 ABI 解释，普通内部指针不改变 SDK 结构布局；只有调用 Windows 时才转换成外部原型需要的 HMODULE、地址和长度。`image_tls_bridge` 的形参保持真实 Windows TLS 回调原型。
 
@@ -210,7 +210,7 @@ static bool reloc_apply(gaddr_t base, const IMAGE_NT_HEADERS * file_nt, uint64_t
 static bool image_relocate(gaddr_t base);
 /* 同步 LoadLibraryA/GetProcAddress，可执行依赖初始化并阻塞；无后端锁、非 VEH。
  * deps/count 交付已取得的引用及数量。 */
-static bool image_bind(gaddr_t base, gaddr_t * deps, uint64_t * count);
+static uc_err image_bind(uintptr_t base, gaddr_t * deps, uint64_t * count);
 /* 按承载 ABI 读取活动 PE 的 TLS directory，结果借用映像。 */
 static const IMAGE_TLS_DIRECTORY * image_tls_directory(const BYTE * image, const IMAGE_NT_HEADERS * nt);
 static uintptr_t image_tls_callbacks(const IMAGE_TLS_DIRECTORY * tls);

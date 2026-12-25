@@ -103,18 +103,18 @@ static bool image_relocate(gaddr_t base)
     return relocated;
 }
 
-static bool image_bind(gaddr_t base, gaddr_t * deps, uint64_t * count)
+static uc_err image_bind(uintptr_t base, gaddr_t * deps, uint64_t * count)
 {
     BYTE * image = (BYTE *)(uintptr_t)base;
     const IMAGE_NT_HEADERS * nt = (const IMAGE_NT_HEADERS *)(image + ((IMAGE_DOS_HEADER *)image)->e_lfanew);
     DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
-    if (!rva) return true;
+    if (!rva) return UC_ERR_OK;
     const IMAGE_IMPORT_DESCRIPTOR * descriptor = (const IMAGE_IMPORT_DESCRIPTOR *)(image + rva);
     for (; descriptor->Name; ++descriptor) {
         HMODULE dependency = LoadLibraryA((const char *)image + descriptor->Name);
         if (!dependency) {
             common_failure_record("runtime_failure operation=LoadLibraryA(import) error=%u", (unsigned)GetLastError());
-            return false;
+            return UC_ERR_MAP;
         }
         deps[(*count)++] = (uintptr_t)dependency;
         const IMAGE_THUNK_DATA * source = (const IMAGE_THUNK_DATA *)(image
@@ -127,13 +127,19 @@ static bool image_bind(gaddr_t base, gaddr_t * deps, uint64_t * count)
             FARPROC function = GetProcAddress(dependency, name);
             if (!function) {
                 common_failure_record("runtime_failure operation=GetProcAddress(import) error=%u", (unsigned)GetLastError());
-                return false;
+                return UC_ERR_MAP;
             }
             uintptr_t value = (uintptr_t)function;
             image_write(&target->u1.Function, &value, sizeof(value));
         }
     }
-    return true;
+    return UC_ERR_OK;
+}
+
+static uintptr_t image_release_dependencies(gaddr_t *deps, size_t count)
+{
+    while (count) FreeLibrary((HMODULE)(uintptr_t)deps[--count]);
+    return 0;
 }
 
 static const IMAGE_TLS_DIRECTORY * image_tls_directory(const BYTE * image, const IMAGE_NT_HEADERS * nt)
@@ -400,7 +406,7 @@ static gaddr_t load_preferred(const wchar_t * path, HMODULE original, gaddr_t ba
     return result;
 }
 
-static uc_err image_pe_init(const wchar_t * path, uint64_t base)
+static uc_err image_pe_init(uc_engine *owner, const wchar_t * path, uint64_t base, bool monitor_imports)
 {
     bool relocated = false, published = false;
     gaddr_t module = 0;
@@ -448,7 +454,20 @@ static uc_err image_pe_init(const wchar_t * path, uint64_t base)
             while (descriptors[capacity].Name) ++capacity;
         }
         deps = common_alloc(capacity * sizeof(*deps));
-        if (!image_bind(module, deps, &count) || !image_tls_register(nt, tls)) __leave;
+        uc_err bind_error = UC_ERR_OK;
+        if (monitor_imports && capacity) {
+            const uint64_t arguments[] = {module, (uintptr_t)deps, (uintptr_t)&count};
+            uintptr_t result = 0;
+            bind_error = loader_call_guest(owner, (uintptr_t)image_bind, arguments, 3, &result);
+            if (bind_error == UC_ERR_OK) bind_error = (uc_err)result;
+        } else {
+            bind_error = image_bind((uintptr_t)module, deps, &count);
+        }
+        if (bind_error != UC_ERR_OK) {
+            error = bind_error;
+            __leave;
+        }
+        if (!image_tls_register(nt, tls)) __leave;
         size_t length = wcslen(path) + 1;
         wchar_t * original = common_alloc((uint64_t)length * sizeof(wchar_t));
         memcpy(original, path, length * sizeof(wchar_t));
@@ -465,7 +484,13 @@ static uc_err image_pe_init(const wchar_t * path, uint64_t base)
         error = UC_ERR_OK;
     } __finally {
         if (!published) {
-            while (count) FreeLibrary((HMODULE)(uintptr_t)deps[--count]);
+            if (monitor_imports && count) {
+                const uint64_t arguments[] = {(uintptr_t)deps, count};
+                uintptr_t released = 0;
+                loader_call_guest(owner, (uintptr_t)image_release_dependencies, arguments, 2, &released);
+            } else {
+                image_release_dependencies(deps, (size_t)count);
+            }
             if (mapping) memory_mapping_discard(mapping);
             if (module) FreeLibrary((HMODULE)(uintptr_t)module);
         }
@@ -538,7 +563,8 @@ static uc_err image_raw_init(uc_engine * owner, HANDLE file, uint64_t base, uc_w
     return UC_ERR_OK;
 }
 
-uc_err loader_image_init(uc_engine * owner, const wchar_t * path, uint64_t base, uc_win_info * info)
+uc_err loader_image_init(uc_engine * owner, const wchar_t * path, uint64_t base, uc_win_info * info,
+    bool monitor_imports)
 {
     wchar_t * full_path = NULL;
     HANDLE file = INVALID_HANDLE_VALUE;
@@ -578,7 +604,7 @@ uc_err loader_image_init(uc_engine * owner, const wchar_t * path, uint64_t base,
             __leave;
         }
         if (read == sizeof(magic) && magic == IMAGE_DOS_SIGNATURE) {
-            error = image_pe_init(full_path, base);
+            error = image_pe_init(owner, full_path, base, monitor_imports);
             if (error == UC_ERR_OK) image_pe_attach(owner, info);
         } else {
             error = image_raw_init(owner, file, base, info);

@@ -25,14 +25,16 @@ static BOOL CALLBACK loader_backend_init(PINIT_ONCE once, PVOID parameter, PVOID
     return TRUE;
 }
 
-uc_err loader_init(uc_engine * uc, const wchar_t * path, uint64_t base, uc_win_info * info)
+uc_err loader_init(uc_engine * uc, const wchar_t * path, uint64_t base, uc_win_info * info,
+    const wchar_t *const *modules, size_t module_count)
 {
     InitOnceExecuteOnce(&loader_once, loader_backend_init, NULL, NULL);
     uc_err error = runtime_init(uc);
     if (error != UC_ERR_OK) return error;
+    api_monitor_modules(modules, module_count);
     uc_win_info loaded = {0};
     if (path) {
-        error = loader_image_init(uc, path, base, &loaded);
+        error = loader_image_init(uc, path, base, &loaded, module_count != 0);
         if (error != UC_ERR_OK) return error;
     }
     uc->win_image_base = loaded.image_base;
@@ -153,16 +155,10 @@ static void loader_guest_start(uc_engine * uc, uintptr_t target,
     __builtin_unreachable();
 }
 
-uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
-    size_t count, bool init, uint64_t until, uint64_t timeout, int * completed)
+static uc_err loader_execute(uc_engine *uc, uintptr_t target, const uint64_t *arguments,
+    size_t count, bool init, uint64_t until, uint64_t timeout)
 {
-    *completed = 0;
-    uc->win_run_target_ns = 0;
     uc_err error = UC_ERR_OK;
-    uintptr_t target = (uintptr_t)(entry ? uc->win_image_base + entry : uc->win_entry);
-    bool pe = uc->win_image_kind == UC_WIN_IMAGE_PE_EXE || uc->win_image_kind == UC_WIN_IMAGE_PE_DLL;
-    if (!entry && init && uc->win_image_kind == UC_WIN_IMAGE_PE_DLL) target = 0;
-    if (!target && !(init && pe)) goto wait_threads;
     /* 原寄存器入口建立 Unicorn 的延迟 CPU，随后才可直接访问其现场。 */
 #if defined(_WIN64)
     uint64_t pc = 0;
@@ -214,12 +210,35 @@ uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
         uc->win_run = false;
         uc->use_exits = use_exits;
     }
-    if (error != UC_ERR_OK || uc->stop_request) return error;
+    return error;
+}
 
-wait_threads:
+uc_err loader_call_guest(uc_engine *uc, uintptr_t target, const uint64_t *arguments,
+    size_t count, uintptr_t *result)
+{
+    uc_err error = loader_execute(uc, target, arguments, count, false, 0, 0);
+    if (error != UC_ERR_OK) return error;
+    runtime_cpu_state_t cpu = {0};
+    uc_win_cpu_state_get(uc, &cpu);
+    *result = (uintptr_t)cpu.gpr[0];
+    return UC_ERR_OK;
+}
+
+uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
+    size_t count, bool init, uint64_t until, uint64_t timeout, int * completed)
+{
+    *completed = 0;
+    uc->win_run_target_ns = 0;
+    uintptr_t target = (uintptr_t)(entry ? uc->win_image_base + entry : uc->win_entry);
+    bool pe = uc->win_image_kind == UC_WIN_IMAGE_PE_EXE || uc->win_image_kind == UC_WIN_IMAGE_PE_DLL;
+    if (!entry && init && uc->win_image_kind == UC_WIN_IMAGE_PE_DLL) target = 0;
+    if (target || (init && pe)) {
+        uc_err error = loader_execute(uc, target, arguments, count, init, until, timeout);
+        if (error != UC_ERR_OK || uc->stop_request) return error;
+    }
     uc->timed_out = !runtime_thread_wait(timeout, uc->win_run_target_ns);
     *completed = !uc->timed_out;
-    return error;
+    return UC_ERR_OK;
 }
 
 void loader_close(uc_engine * uc)

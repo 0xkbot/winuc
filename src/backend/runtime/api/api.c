@@ -1,5 +1,6 @@
 #include "api.h"
 #include "backend/common/pe_exports.h"
+#include "../runtime.h"
 #include "../handler/wbem/wbem.h"
 #include "../handler/dxgi.h"
 #include <psapi.h>
@@ -32,6 +33,8 @@ NTSYSAPI NTSTATUS NTAPI LdrRegisterDllNotification(ULONG flags,
 NTSYSAPI NTSTATUS NTAPI LdrLockLoaderLock(ULONG flags, ULONG *disposition, ULONG_PTR *cookie);
 NTSYSAPI NTSTATUS NTAPI LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie);
 
+static __typeof__(&LdrLockLoaderLock) loader_lock = NULL;
+static __typeof__(&LdrUnlockLoaderLock) loader_unlock = NULL;
 
 __declspec(allocate("ucapi$a")) __attribute__((used))
 static const api_export_module_t * const api_exports_begin = NULL;
@@ -55,12 +58,17 @@ typedef struct api_module {
     api_forwarder_t *forwarders;
     uint64_t forwarder_count;
     char * names;
+    bool monitored; /* 装载通知发布 region 后设置，由同一映射的卸载通知消费。 */
 } api_module_t;
 typedef struct api_method_location {
     wchar_t * module;
     DWORD rva;
     api_export_t * function;
 } api_method_location_t;
+typedef struct api_monitor_entry {
+    struct api_monitor_entry *next;
+    wchar_t name_or_path[];
+} api_monitor_entry_t;
 
 static api_module_t ** api_modules = NULL;
 static uint64_t api_module_count = 0, api_module_capacity = 0;
@@ -69,6 +77,43 @@ static uint64_t api_method_location_count = 0;
 static api_export_t * syscall_exports = NULL;
 static uint64_t syscall_export_count = 0;
 static SRWLOCK api_lock = SRWLOCK_INIT;
+/* 由控制入口替换，由同步装载通知借用，均在 Windows loader lock 内。 */
+static api_monitor_entry_t *monitor_entries = NULL;
+
+static ULONG_PTR module_list_lock(void)
+{
+    ULONG_PTR cookie = 0;
+    NTSTATUS status = loader_lock(0, NULL, &cookie);
+    if (status < 0) common_failure_fatal("runtime_failure operation=LdrLockLoaderLock status=0x%08x", (unsigned)status);
+    return cookie;
+}
+
+static void module_list_unlock(ULONG_PTR cookie)
+{
+    NTSTATUS status = loader_unlock(0, cookie);
+    if (status < 0) common_failure_fatal("runtime_failure operation=LdrUnlockLoaderLock status=0x%08x", (unsigned)status);
+}
+
+void api_monitor_modules(const wchar_t *const *modules, size_t count)
+{
+    api_monitor_entry_t *selected = NULL;
+    for (size_t i = 0; i < count; ++i) {
+        size_t bytes = (wcslen(modules[i]) + 1) * sizeof(wchar_t);
+        api_monitor_entry_t *entry = common_alloc(sizeof(*entry) + bytes);
+        memcpy(entry->name_or_path, modules[i], bytes);
+        entry->next = selected;
+        selected = entry;
+    }
+    ULONG_PTR cookie = module_list_lock();
+    api_monitor_entry_t *previous = monitor_entries;
+    monitor_entries = selected;
+    module_list_unlock(cookie);
+    while (previous) {
+        api_monitor_entry_t *next = previous->next;
+        common_free(previous);
+        previous = next;
+    }
+}
 
 static uint64_t module_position(gaddr_t base)
 {
@@ -384,7 +429,7 @@ static void syscall_register_exports(const api_export_t * exports, uint64_t coun
     common_free(selected);
 }
 
-static void api_register_module(gaddr_t base, uint64_t size, const UNICODE_STRING *name,
+static api_module_t *api_register_module(gaddr_t base, uint64_t size, const UNICODE_STRING *name,
     bool initializing)
 {
     const BYTE *image = (const void *)(uintptr_t)base;
@@ -474,6 +519,7 @@ static void api_register_module(gaddr_t base, uint64_t size, const UNICODE_STRIN
     if (old) common_free(old);
     if (!initializing && module_name_equal(L"ntdll.dll", name))
         syscall_register_exports(module->exports, module->export_count);
+    return module;
 }
 
 static void module_unload(gaddr_t base)
@@ -497,6 +543,10 @@ static void module_unload(gaddr_t base)
         syscall_exports = NULL; syscall_export_count = 0;
     }
     ReleaseSRWLockExclusive(&api_lock);
+    if (module->monitored) {
+        region_remove(base, module->size);
+        runtime_cache_invalidate(base, module->size);
+    }
     if (removed_syscalls) common_free(removed_syscalls);
     if (module->exports) common_free(module->exports);
     if (module->names) common_free(module->names);
@@ -505,12 +555,41 @@ static void module_unload(gaddr_t base)
     common_free(module);
 }
 
+static bool module_monitor_match(const LDR_DLL_LOADED_NOTIFICATION_DATA *loaded)
+{
+    if (!monitor_entries) return false;
+    runtime_host_tls_t *tls = common_thread_tls();
+    if (!tls) return false;
+    const context_thread_env_t *env = &tls->context;
+    bool guest = env->host_context->ContextFlags != 0;
+#if !defined(_WIN64)
+    guest = guest || context_wow64_cpu(env) != NULL;
+#endif
+    if (!guest) return false;
+
+    for (const api_monitor_entry_t *entry = monitor_entries; entry; entry = entry->next) {
+        const UNICODE_STRING *name = wcspbrk(entry->name_or_path, L"\\/") ?
+            loaded->FullDllName : loaded->BaseDllName;
+        int length = name->Length / sizeof(wchar_t);
+        if (CompareStringOrdinal(entry->name_or_path, -1, name->Buffer, length, TRUE) == CSTR_EQUAL)
+            return true;
+    }
+    return false;
+}
+
 static VOID CALLBACK api_dll_notification(ULONG reason, PCLDR_DLL_NOTIFICATION_DATA data, PVOID context)
 {
-    if (reason == LDR_DLL_NOTIFICATION_REASON_LOADED)
-        api_register_module((uintptr_t)data->Loaded.DllBase, data->Loaded.SizeOfImage,
+    if (reason == LDR_DLL_NOTIFICATION_REASON_LOADED) {
+        api_module_t *module = api_register_module((uintptr_t)data->Loaded.DllBase, data->Loaded.SizeOfImage,
             data->Loaded.BaseDllName, false);
-    else if (reason == LDR_DLL_NOTIFICATION_REASON_UNLOADED) module_unload((uintptr_t)data->Unloaded.DllBase);
+        if (module_monitor_match(&data->Loaded)) {
+            memory_mapping_t *mapping = memory_mapping_prepare(module->base, module->size);
+            memory_mapping_publish(mapping);
+            module->monitored = true;
+        }
+    } else if (reason == LDR_DLL_NOTIFICATION_REASON_UNLOADED) {
+        module_unload((uintptr_t)data->Unloaded.DllBase);
+    }
 }
 
 static void module_initial(gaddr_t base, const UNICODE_STRING * name)
@@ -522,13 +601,13 @@ static void module_initial(gaddr_t base, const UNICODE_STRING * name)
 void api_init(void)
 {
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    __typeof__(&LdrLockLoaderLock) lock =
+    loader_lock =
         (__typeof__(&LdrLockLoaderLock))(uintptr_t)GetProcAddress(ntdll, "LdrLockLoaderLock");
-    if (!lock)
+    if (!loader_lock)
         common_failure_fatal("runtime_failure operation=GetProcAddress(LdrLockLoaderLock) error=%u", (unsigned)GetLastError());
-    __typeof__(&LdrUnlockLoaderLock) unlock =
+    loader_unlock =
         (__typeof__(&LdrUnlockLoaderLock))(uintptr_t)GetProcAddress(ntdll, "LdrUnlockLoaderLock");
-    if (!unlock)
+    if (!loader_unlock)
         common_failure_fatal("runtime_failure operation=GetProcAddress(LdrUnlockLoaderLock) error=%u", (unsigned)GetLastError());
     __typeof__(&LdrRegisterDllNotification) register_notification =
         (__typeof__(&LdrRegisterDllNotification))(uintptr_t)GetProcAddress(ntdll, "LdrRegisterDllNotification");
@@ -536,11 +615,9 @@ void api_init(void)
         common_failure_fatal("runtime_failure operation=GetProcAddress(LdrRegisterDllNotification) error=%u",
             (unsigned)GetLastError());
 
-    ULONG_PTR loader_cookie = 0;
-    NTSTATUS status = lock(0, NULL, &loader_cookie);
-    if (status < 0) common_failure_fatal("runtime_failure operation=LdrLockLoaderLock status=0x%08x", (unsigned)status);
+    ULONG_PTR loader_cookie = module_list_lock();
     PVOID notification_cookie = NULL;
-    status = register_notification(0, api_dll_notification, NULL, &notification_cookie);
+    NTSTATUS status = register_notification(0, api_dll_notification, NULL, &notification_cookie);
     if (status < 0) common_failure_fatal("runtime_failure operation=LdrRegisterDllNotification status=0x%08x", (unsigned)status);
     const PEB_LDR_DATA * loader = NtCurrentTeb()->ProcessEnvironmentBlock->Ldr;
     const LIST_ENTRY * head = &loader->InMemoryOrderModuleList;
@@ -562,8 +639,7 @@ void api_init(void)
     ReleaseSRWLockExclusive(&api_lock);
     syscall_register_exports(ntdll_module->exports, ntdll_module->export_count);
 
-    status = unlock(0, loader_cookie);
-    if (status < 0) common_failure_fatal("runtime_failure operation=LdrUnlockLoaderLock status=0x%08x", (unsigned)status);
+    module_list_unlock(loader_cookie);
     wbem_init();
     dxgi_init();
 }

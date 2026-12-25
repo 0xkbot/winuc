@@ -49,6 +49,20 @@ static VOID WINAPI hook_kernel32_global_memory_status(LPMEMORYSTATUS status);
 static VOID WINAPI hook_kernelbase_global_memory_status(LPMEMORYSTATUS status);
 ```
 
+### ETW 注册和注销
+
+`ntdll!EtwEventRegister` 与 `ntdll!EtwEventUnregister` 由承载 ABI 的普通地址登记交付。固定 Wine 中 `advapi32` 和 `kernelbase` 的 `EventRegister`、`EventUnregister` 转发至这两个地址。参数、结果和日志复用 SDK 的 `EventRegister`、`EventUnregister` 原型和签名。原生 Windows 路径以原参数调用实际 ntdll 导出。
+
+固定 Wine 的注册和注销 handler 维护同一进程的 ETW 注册名额。每次成功注册占用一个名额并向调用方写入独立、非零的 `REGHANDLE`，相同 GUID 的重复注册分别占用名额。注册满 1,024 项时向有效输出槽写零，设置 GUEST 的 LastError 并返回 `ERROR_OUTOFMEMORY`。注销活跃句柄释放其名额并返回 `ERROR_SUCCESS`。注销零值或未知句柄时设置 GUEST 的 LastError 并返回 `ERROR_INVALID_HANDLE`。覆盖范围为注册容量、句柄身份与注销，事件会话、启用回调和事件投递沿系统现有路径。 [EventRegister](https://learn.microsoft.com/en-us/windows/win32/api/evntprov/nf-evntprov-eventregister) · [EventUnregister](https://learn.microsoft.com/en-us/windows/win32/api/evntprov/nf-evntprov-eventunregister)
+
+注册以有效的 GUID 指针和调用方可写的输出槽为参数契约。无回调但提供回调上下文时返回 `ERROR_INVALID_PARAMETER`。GUID 指针或输出槽为空时返回 `ERROR_INVALID_PARAMETER` 并设置 GUEST 的 LastError。参数拒绝均发生于名额取得前。
+
+```c
+static ULONG NTAPI hook_ntdll_etw_event_register(LPCGUID provider, PENABLECALLBACK callback,
+    PVOID context, PREGHANDLE handle);
+static ULONG NTAPI hook_ntdll_etw_event_unregister(REGHANDLE handle);
+```
+
 ### 系统调用的本地 ABI 入口
 
 下列入口由[编译期入口模板](api_exports.md#handler-指令-abi-入口模板)展开，只由本次原指令的 GUEST 现场进入，不供普通 C 调用；形参类型与其实际调用的同原型主体一致。原参数从实际指令 ABI 读取，登记引用该入口，业务仍由上列唯一 handler 完成。共同帧与展开契约见[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。
@@ -187,6 +201,17 @@ uint64_t wow64_native_processor_mask(void);
 ## 4 状态、所有权与期限
 
 `system_platform_t` 由 `system_init` 在 guest 执行前取得真实地址边界，之后进程期只读；硬件字段来自唯一画像。外部输出的 ULONG_PTR / KAFFINITY 与对齐按当前 ABI，调试器固定事实归[进程反调试策略](process.md#反调试)。
+
+```mermaid
+flowchart LR
+    REGISTER["注册 handler"] -->|占用空槽并分配句柄| TABLE["system 进程期活跃句柄表"]
+    TABLE -->|交付句柄| OUTPUT["调用方输出槽"]
+    OUTPUT -->|调用方传回句柄| UNREGISTER["注销 handler"]
+    UNREGISTER -->|匹配并释放槽位| TABLE
+    TABLE -->|模块存储随进程结束| END["进程退出"]
+```
+
+静态句柄表的非零项表示仍在使用的注册。注册和注销线程在同一个叶锁下读写该表及分配序列，调用方输出在锁外读写。释放槽位后再次使用时分配新句柄，Uc 关闭及线程退出均不回收进程内的活跃注册。
 
 ## 5 失败边界
 

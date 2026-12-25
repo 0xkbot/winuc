@@ -274,6 +274,14 @@ bash scripts/build-wine.sh src/third_party/wine build/wine-context
 
 新 WoW64 使用固定 Wine 自带的系统转换、现场处理和异常桥。WinUc 的 [context](modules/L2-runtime/context.md#线程上下文切换) 负责 HOST/GUEST 交接。
 
+### Wine 原生 DLL 部署清单
+
+部署方从 Windows 的系统目录取得下表所列 DLL，放入部署目录，并在初始化 win64 prefix 后复制到目标位置。
+
+| DLL | Windows 来源 | 部署目录相对路径 | Wine prefix 相对路径 |
+|---|---|---|---|
+| x64 `pid.dll` | `C:\Windows\System32\pid.dll` | `native-dlls/x64/pid.dll` | `drive_c/windows/system32/pid.dll` |
+
 ### 启动 Windows Python
 
 将[Windows 部署目录](#部署文件与-windows-启动)放到 Linux 的 `build/runtime`。已经装好 wheel 的 Windows Python 可以直接运行；需要在 Wine 中安装时，使用带 pip 的 Windows Python。Wine prefix 是保存该隔离 Windows 环境配置及文件的目录，由 `WINEPREFIX` 指定。以下命令从仓库根目录开始，创建并使用本项目的专用 prefix：
@@ -286,6 +294,7 @@ export WINEPREFIX="$repo_root/build/wine-prefix"
 export WINEARCH=win64
 
 "$wine_root/bin/wineboot" -u
+install -m 0644 "$runtime_root/native-dlls/x64/pid.dll" "$WINEPREFIX/drive_c/windows/system32/pid.dll"
 cd "$runtime_root"
 "$wine_root/bin/wine" "$runtime_root/python-x64/python.exe" \
     "$repo_root/scripts/make-python-host.py" "$runtime_root/python-x64/python.exe"
@@ -457,6 +466,12 @@ Windows 接管下，API 调用名称、参数、结果、干预行为和后端�
 镜像采用 Ubuntu 24.04 `linux/amd64`，安装当前固定 Wine 版本的 Linux 运行依赖，并按 [Wine 指南](#wine-构建与运行)放入修补版 Wine。同时放入 x64 和 x86 两套完整的 Windows Python 目录，在各自目录安装对应 wheel 并生成[专用宿主](#winuc-python-宿主)。两种位数共用镜像和 win64 prefix。任务选择对应位数的 `python-host.exe`，x86 使用新 WoW64。构建镜像时以运行账户初始化干净 prefix。
 
 干净 prefix 保留默认 Wine Mono 初始化，并通过真实 msiexec 静默安装两种架构的配套 Gecko MSI，使任务直接使用镜像中已安装的 HTML 引擎。安装失败使本次镜像构建失败，沿构建进程的退出状态和输出返回。
+
+镜像构建在初始化干净 prefix 后，按 [Wine 原生 DLL 部署清单](#wine-原生-dll-部署清单)复制部署输入。将部署目录作为构建上下文时，x64 `pid.dll` 使用以下指令进入镜像预置的 prefix，供任务新建卷时继承。
+
+```dockerfile
+COPY --chown=1000:1000 native-dlls/x64/pid.dll /work/prefix/drive_c/windows/system32/pid.dll
+```
 
 Wine 编译产物按固定源码和项目补丁复用。仅更新 WinUc 时替换对应 wheel 和运行文件。Wine 源码或补丁变化时，按 [Wine 构建与运行](#wine-构建与运行) 重新取得源码并构建运行目录。宿主只保留 Wine 指南指定的正式修补运行目录；Docker 构建时将它复制到本次临时构建上下文，构建结束删除该副本，不在部署目录长期保存第二份 Wine。正式镜像从干净 prefix 构建，不继承安装第三方应用的试验前缀。
 

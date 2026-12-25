@@ -10,10 +10,10 @@ typedef struct script_reservation {
     uc_engine * owner;     /* map/allocate记录取得分配的Uc；close按它定位并释放，记录须在Uc销毁前清理。 */
     struct script_reservation * next; /* memory 在 `reservation_lock` 内维护的链；close/release 摘除，节点由 memory 锁外释放。 */
 } script_reservation_t;
-/* loader构造帧持有整链：成功publish后释放；失败discard恢复本次原保护再释放。 */
+/* 构造或装载通知帧持有整链，publish 后释放；构造失败可由 discard 恢复原保护。 */
 struct memory_mapping {
     gaddr_t base; /* prepare 记录本次改权区段首址；publish/discard 消费。 */
-    uint64_t size; /* 真实系统区段长度，记录只属于本次映像构造。 */
+    uint64_t size; /* 本次映像的真实系统区段长度。 */
     DWORD protection; /* prepare 读取原保护；publish 提取 X，discard 恢复保护。 */
     memory_mapping_t * next; /* memory 串联构造记录；loader 持链，publish/discard 消费并释放整链。 */
 };

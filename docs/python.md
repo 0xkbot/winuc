@@ -20,10 +20,11 @@ Windows 接管下，每个真实线程只有一个存活的 Uc；在所属线程
 
 ```python
 class Uc:
-    def __init__(self, arch, mode, cpu=None, *, path=None, base=0): ...
+    def __init__(self, arch, mode, cpu=None, *, path=None, base=0,
+                 monitor_modules=None): ...
 ```
 
-实际调用例如 `Uc(UC_ARCH_X86, UC_MODE_64, path="sample.dll")`。签名中 `*` 后的 `path`、`base` 只能使用关键字传入。
+实际调用例如 `Uc(UC_ARCH_X86, UC_MODE_64, path="sample.dll")`。`path`、`base` 和 `monitor_modules` 只能使用关键字传入。
 
 | 参数 | 含义 |
 |---|---|
@@ -32,12 +33,29 @@ class Uc:
 | `cpu` | 可选的 Unicorn CPU 型号；省略时使用默认型号，也可在首次 CPU 操作前用 `ctl_set_cpu_model` 设置 |
 | `path` | 字符串或 PathLike，可指向 EXE、DLL 或非 PE 原始二进制；相对路径由 Windows 按构造时的当前目录解析为完整路径，PE 的模块路径查询返回该原文件完整路径。省略时只准备实例和栈，由脚本分配并写入代码 |
 | `base` | `0` 由 Windows 选址，非零为 PE/raw 首选地址请求。实际地址读取 `uc.win_info.image_base`。Windows 先装载原 PE，首选副本未能采用时沿用系统已装载的原映像。raw 首选地址不能取得时交 Windows 选址，PE32 raw 使用本构建可执行的低地址范围 |
+| `monitor_modules` | Windows 接管下可传一个 DLL 名、路径或混用两者的序列。`"plugin.dll"` 匹配任意目录的同名模块。带目录的字符串和 PathLike 作为路径，按构造时的当前目录解析。名称和完整路径均忽略大小写。`None` 和空序列表示不选择附加模块 |
 
 PE32 的 `Uc` 从 x86 开始。默认 GDT 提供真实的 x86 和 AMD64 用户代码段，同一 Uc 可在两种模式下仿真。通过 GDTR 指定外部表时，调用方须在使用期间保留其内存，表地址可以位于 4 GiB 以上。写入 CS 或仿真远转移按目标描述符改变译码，停止、继续和快照恢复均保留当前模式。AMD64 指令与数据可使用 4 GiB 以上的受管内存。已配对的 PE32 线程在普通原生调用期间可从 x86 或 AMD64 的受管 NX 交回同一 Uc，普通 AMD64 NT 调用在实际返回时写入线程日志。仿真故障按故障模式投递 Windows，PE32 的未处理通知沿 x86 回调。见[逻辑执行模式](modules/L2-runtime/execute.md#同一-uc-的逻辑执行模式)、[异常处理范围](modules/L2-runtime/exception.md#异常处理范围)和[仿真示例](../tests/test_uc_state.py)。
 
-构造只装载文件、准备环境，不调用目标映像的入口、初始 TLS callback 或 DllMain；普通依赖 DLL 的装载初始化由 Windows 处理，见[装载职责](modules/L3-loader/image.md#执行职责边界)。文件以 MZ 开头时交 PE 装载路径，其余按原始字节装载；PE 装载失败不会退回 raw。初始化输出见下节 win_info。
+构造装载文件和准备环境。目标映像本身的入口、初始 TLS callback 和 DllMain 由后续执行接口调用。依赖 DLL 的装载初始化由 Windows 处理，选中的依赖可在构造期间进入仿真。文件以 MZ 开头时交 PE 装载路径，其余按原始字节装载；PE 装载失败不会退回 raw。见[装载职责](modules/L3-loader/image.md#执行职责边界)。
 
 在同一进程关闭 Uc 后重新构造同一 PE，复用已装载的映像、实际基址和现行页面权限。新 Uc 取得自己的启动栈及本次 EXE 主模块身份恢复责任。
+
+### 监控加载的 DLL
+
+```python
+uc = Uc(UC_ARCH_X86, UC_MODE_64, path=r"C:\sample\app.exe",
+        monitor_modules=["plugin.dll", r"C:\sample\helper.dll"])
+uc.run()
+```
+
+要限定当前目录中的文件，可以传入 `r".\plugin.dll"` 或 `Path("plugin.dll")`。
+
+后端先注册装载通知并发布名单，再装载 `path`。选中的 DLL 在静态导入解析或后续 GUEST 装载中实际装载时，通知在 Windows 调用其 TLS 回调和 DllMain 前登记映射并撤掉真实页面的执行权限。初始化继续由 Windows 按实际帧调用，进入受管代码时由当前线程的 Uc 仿真。名单生效时已驻留的模块沿原映射继续执行。配置名单后，静态导入初始化可能在构造返回前首次使用 CPU，CPU 型号可由构造参数 `cpu` 指定。
+
+DLL 一旦登记，其映射在当前承载进程内保持受管直至 Windows 实际卸载。脚本调用已受管的 DLL 时，使用 Uc 的执行入口。该 DLL 卸载后，同一完整路径的重新装载依照当时的名单处理。见 [系统装载通知](modules/L2-runtime/api.md#系统装载通知)。
+
+带静态 TLS 的主 EXE 持有[固定样本寻址表](modules/L2-runtime/thread.md#静态-tls-寻址视图)。这种情况下，受管 DLL 的仿真代码读取 TEB 的 TLS 根时也沿用该视图，其中只有主 EXE 的 TLS 槽可用。
 
 ## win_info
 

@@ -174,6 +174,8 @@ bool api_match(gaddr_t target, api_export_t *result);
 bool api_match_syscall(uint32_t number, api_export_t *result);
 /* HOST 初始化、guest 执行前、无项目锁、非 VEH。实际系统或资源失败沿 common。 */
 void api_init(void);
+/* 接管构造的当前 HOST 调用，无项目锁、非 VEH；仅本次借用 count 条 DLL 名或完整路径。 */
+void api_monitor_modules(const wchar_t *const *modules, size_t count);
 typedef enum runtime_syscall_gate {
     RUNTIME_GATE_SYSCALL, /* AMD64 SYSCALL 指令退出。 */
     RUNTIME_GATE_SYSENTER, /* x86 SYSENTER 指令退出，原参数区按 EDX 解释。 */

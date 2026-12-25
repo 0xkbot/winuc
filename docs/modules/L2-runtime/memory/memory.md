@@ -36,9 +36,9 @@ memory 统一定义真实分配和 reservation 归属、NX 与影子执行权限
 typedef struct memory_mapping memory_mapping_t;
 /* 本线程、无项目锁、非 VEH；系统查询/撤 X 实际失败沿 common 致命边界。 */
 memory_mapping_t * memory_mapping_prepare(gaddr_t base, uint64_t size);
-/* 本次构造线程 HOST、无项目锁、非 VEH；消费 mapping 整链。 */
+/* 本次构造 HOST 或 GUEST 装载通知帧，无项目锁、非 VEH；消费 mapping 整链。 */
 void memory_mapping_publish(memory_mapping_t * mapping);
-/* 同 publish 调用约束；消费 mapping 整链，保护恢复失败沿 common。 */
+/* 本次构造 HOST，无项目锁、非 VEH；消费 mapping 整链，保护恢复失败沿 common。 */
 void memory_mapping_discard(memory_mapping_t * mapping);
 
 /* Windows 已成功建立本进程视图；按系统区段撤 X、登记并发布一次实际视图范围失效。 */
@@ -165,14 +165,15 @@ flowchart TD
 
 分配结果是后续访问和解除映射的地址来源，loader 的 raw 文件 IO 失败同样由 `memory_script_close` 清理。PE32 的 AMD64 `NtFreeVirtualMemory` 实际释放成功后，经固定原型将系统返回的完整区间交给原 PE32 `memory_release`。该调用一次完成脚本归属摘除、region 移除及缓存失效。释放实际失败沿后端内部失败边界处理。 [接管内存接口](uc_memory.md#接管内存接口) [VirtualAlloc](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc) [VirtualFree](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualfree)
 
-### 映像构造准备
+### 映像撤 X 与发布
 
-准备记录服务 loader 的一次映像构造。实际保护是本次撤 X 前的值；discard 恢复 X 时使用 `PAGE_TARGETS_NO_UPDATE` 保留 CFG，内容字节保持不变。
+准备记录保存本次映像撤 X 前的实际保护。loader 构造过程持有准备记录，成功后发布，失败时 discard 使用 `PAGE_TARGETS_NO_UPDATE` 恢复 X 并保留 CFG。内容字节保持不变。GUEST 装载通知对已匹配的 DLL 在同一通知帧内准备并立即发布，卸载后撤销 region 和缓存。
 
 ```mermaid
 flowchart LR
-    PREP["memory_mapping_prepare<br/>锁外按系统区段保存范围与原保护、撤 X<br/>此时不发布 region"] --> HOLD["loader 构造帧持有整链"]
+    PREP["memory_mapping_prepare<br/>在项目锁外按系统区段保存原保护并撤 X"] --> HOLD["loader 构造帧持有整链"]
     HOLD -->|构造成功| PUB["memory_mapping_publish<br/>从原保护取得 X、发布 region<br/>消费并释放整链"]
+    PREP -->|GUEST 装载匹配的 DLL| PUB
     HOLD -->|失败 / 展开| DEPS["loader 先释放已取得依赖"]
     DEPS --> DISCARD["memory_mapping_discard<br/>恢复本次原保护，消费并释放整链"]
     DISCARD --> IMAGE["loader 归还自身映像引用<br/>Windows 维护外部引用"]

@@ -30,6 +30,9 @@ typedef struct uc_win_info {
 /* uc_open 后、首次 CPU 操作前、本线程、无锁/非 VEH。
  * 参数依次为 const wchar_t *、uint64_t、uc_win_info *。 */
 uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_INIT, 3), path, base, &info);
+/* 可追加 const wchar_t *const * 和 size_t。
+ * 借用 count 条 DLL 名或完整 Win32 路径，装载目标前复制。 */
+uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_INIT, 5), path, base, &info, modules, count);
 /* 本线程、无锁/非 VEH；参数依次为 uint64_t、const uint64_t *、size_t、int、
  * uint64_t、uint64_t、int *；args 借用 count 个 uint64_t 参数槽。 */
 uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_RUN, 7),
@@ -60,29 +63,31 @@ uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_ALLOC, 3), &base, size, perms);
 
 ## 接管构造
 
-path、base 和 info 沿 [C 控制接口](#c-控制接口)解释。构造保持 CPU lazy 初始化，首次 CPU 操作前仍可选型号。
+绑定保留 `monitor_modules` 中的裸 DLL 名，将路径按 Windows 当前目录转为绝对路径，再与目标映像一并提交 INIT。进程初始化先注册通知，随后发布名单并装载目标。名单覆盖静态导入和后续真实的 GUEST 装载。预设 CPU 型号在 INIT 前提交；静态导入需要 GUEST 调用时使用同一 Uc 建立 CPU。名单和通知映射的所有权见 [系统装载通知](../L2-runtime/api.md#系统装载通知)。
 
 ```mermaid
 flowchart TD
-    INIT[UC_CTL_WIN_INIT] --> ONCE[InitOnceExecuteOnce：进程期初始化]
+    INIT[UC_CTL_WIN_INIT] --> ONCE[InitOnceExecuteOnce：进程期初始化与通知注册]
     ONCE --> RESOURCE[runtime_init：实例与线程资源]
-    RESOURCE --> PATH{path 是否为空}
+    RESOURCE --> MONITOR[复制 DLL 监控名单]
+    MONITOR --> PATH{path 是否为空}
     PATH -->|是| DONE[只准备实例]
     PATH -->|否| LOAD[loader_image_init]
     LOAD -->|成功| INFO[交付 info，返回同一 Uc]
     RESOURCE -->|失败：UC_ERR_NOMEM| ERROR[构造不交付 Python 对象<br/>已取得实例沿公开关闭路径回收]
-    LOAD -->|失败：UC_ERR_MAP| ERROR
+    LOAD -->|装载或依赖执行失败| ERROR
 ```
 
 ```c
 /* uc_open 后、首次 CPU 操作前，在当前线程 HOST 中调用；不持项目锁，不在 VEH 中。
  * path == NULL 只准备实例，否则按文件内容选择 PE/raw；base 为 0 由 Windows 选址，
  * 非零只请求首选地址，info.image_base 始终给出实际地址。
- * 构造不调用样本入口、初始 TLS callback 或 DllMain；普通依赖初始化交 Windows，
- * 可等待真实装载及初始化调用。成功才填写 info，CPU 保持 lazy 初始化，首次操作前可选型号。
+ * modules 借用 module_count 个 DLL 名或完整路径，装载目标前复制。
+ * 目标自身的初始入口由后续执行接口调用。依赖初始化交 Windows，可以等待实际返回。
+ * 设置 CPU 型号须在首次 CPU 操作之前。成功才填写 info。
  * 进程期初始化致命失败沿 common 终止，不经 INIT 返回。 */
 uc_err loader_init(uc_engine * uc, const wchar_t * path,
-    uint64_t base, uc_win_info * info);
+    uint64_t base, uc_win_info * info, const wchar_t *const *modules, size_t module_count);
 ```
 
 ## 后端生命周期

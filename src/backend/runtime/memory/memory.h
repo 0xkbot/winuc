@@ -100,7 +100,7 @@ static inline DWORD memory_guest_protection(DWORD protection, region_execute_t e
 typedef struct memory_mapping memory_mapping_t;
 /* 本线程、无项目锁、非 VEH；系统查询/撤 X 实际失败沿 common 致命边界。 */
 memory_mapping_t * memory_mapping_prepare(gaddr_t base, uint64_t size);
-/* 本次构造线程 HOST、无项目锁/非 VEH；借原保护发布 region 并消费整链所有权，之后调用方不再访问 mapping。 */
+/* 本次构造 HOST 或 GUEST 装载通知帧，无项目锁、非 VEH；借原保护发布 region 并消费整链。 */
 void memory_mapping_publish(memory_mapping_t * mapping); /* 消费所有权 */
 /* 本次构造线程 HOST、无项目锁/非 VEH；恢复本次原保护并消费整链，实际恢复失败沿 common，不恢复内容字节。 */
 void memory_mapping_discard(memory_mapping_t * mapping); /* 消费所有权 */

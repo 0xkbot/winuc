@@ -35,7 +35,7 @@ index cc0e110..44f7dc0 100644
              (UcIntel.REG_RANGE_MSR, UcRegMSR),
              (UcIntel.REG_RANGE_MMR, UcRegMMR),
 diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
-index 6f50eab..569e72c 100644
+index 6f50eab..c96039a 100644
 --- a/bindings/python/unicorn/unicorn_py3/unicorn.py
 +++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
 @@ -7,6 +7,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Generic, Iterable, Iterat
@@ -49,7 +49,7 @@ index 6f50eab..569e72c 100644
  import weakref
  import warnings
  from unicorn import unicorn_const as uc
-@@ -625,27 +629,16 @@ def ucsubclass(cls):
+@@ -625,27 +629,17 @@ def ucsubclass(cls):
      return cls
  
  
@@ -79,16 +79,18 @@ index 6f50eab..569e72c 100644
 -        if not Uc.__is_compliant():
 -            raise UcError(uc.UC_ERR_VERSION)
 -
-+    def __new__(cls, arch: int, mode: int, cpu: Optional[int] = None, *, path=None, base=0):
++    def __new__(cls, arch: int, mode: int, cpu: Optional[int] = None, *,
++                path=None, base=0, monitor_modules=None):
          import importlib
  
          def __uc_subclass(pkgname: str, clsname: str):
-@@ -681,13 +674,15 @@ class Uc(RegStateManager):
+@@ -681,13 +675,17 @@ class Uc(RegStateManager):
          # return the appropriate unicorn subclass type
          return super(Uc, cls).__new__(subclass)
  
 -    def __init__(self, arch: int, mode: int, cpu: Optional[int] = None) -> None:
-+    def __init__(self, arch: int, mode: int, cpu: Optional[int] = None, *, path=None, base=0) -> None:
++    def __init__(self, arch: int, mode: int, cpu: Optional[int] = None, *,
++                 path=None, base=0, monitor_modules=None) -> None:
          """Initialize a Unicorn engine instance.
  
          Args:
@@ -97,10 +99,11 @@ index 6f50eab..569e72c 100644
              cpu: emulated cpu model (see UC_CPU_* constants) [optional]
 +            path: optional EXE/DLL path on Windows, including Windows Python under Wine
 +            base: preferred image address; Windows returns the actual address
++            monitor_modules: optional DLL name, path, or sequence of names and paths
          """
  
          self._arch = arch
-@@ -701,9 +696,6 @@ class Uc(RegStateManager):
+@@ -701,9 +699,6 @@ class Uc(RegStateManager):
              self._uch = None
              raise UcError(status)
  
@@ -110,24 +113,36 @@ index 6f50eab..569e72c 100644
          # we have to keep a reference to the callbacks so they do not get gc-ed
          # see: https://docs.python.org/3/library/ctypes.html#callback-functions
          self._callbacks: Dict[int, ctypes._FuncPointer] = {}
-@@ -714,6 +706,65 @@ class Uc(RegStateManager):
+@@ -714,6 +709,77 @@ class Uc(RegStateManager):
          # create a finalizer object that will appropriately free up resources when
          # this instance undergoes garbage collection.
          self.__finalizer = weakref.finalize(self, Uc.release_handle, self._uch)
 +        try:
++            if cpu is not None:
++                self.ctl_set_cpu_model(cpu)
 +            if sys.platform == 'win32' and arch == uc.UC_ARCH_X86:
++                if monitor_modules is None:
++                    monitor_modules = ()
++                elif isinstance(monitor_modules, (str, os.PathLike)):
++                    monitor_modules = (monitor_modules,)
++                names_or_paths = []
++                for module in monitor_modules:
++                    name_or_path = os.fspath(module)
++                    if isinstance(module, os.PathLike) or os.path.dirname(name_or_path):
++                        name_or_path = os.path.abspath(name_or_path)
++                    names_or_paths.append(name_or_path)
++                modules = (ctypes.c_wchar_p * len(names_or_paths))(*names_or_paths)
 +                info = _uc_win_info()
 +                self.ctl(uc.UC_CTL_WIN_INIT, uc.UC_CTL_IO_READ_WRITE,
 +                         ctypes.c_wchar_p(None if path is None else os.fspath(path)),
-+                         ctypes.c_uint64(base), ctypes.byref(info))
++                         ctypes.c_uint64(base), ctypes.byref(info),
++                         modules, ctypes.c_size_t(len(modules)))
 +                callbacks = ()
 +                if info.tls_callbacks:
 +                    pointers = ctypes.cast(info.tls_callbacks, ctypes.POINTER(ctypes.c_void_p))
 +                    callbacks = tuple(takewhile(bool, pointers))
 +                self.win_info = SimpleNamespace(image_base=info.image_base, entry=info.entry,
 +                                                tls_callbacks=callbacks)
-+            if cpu is not None:
-+                self.ctl_set_cpu_model(cpu)
 +        except BaseException:
 +            self.close()
 +            raise
@@ -176,7 +191,7 @@ index 6f50eab..569e72c 100644
  
      @staticmethod
      def release_handle(uch: uc_engine) -> None:
-@@ -751,7 +802,7 @@ class Uc(RegStateManager):
+@@ -751,7 +817,7 @@ class Uc(RegStateManager):
          Args:
              begin   : emulation starting address
              until   : emulation ending address
@@ -185,7 +200,7 @@ index 6f50eab..569e72c 100644
              count   : limit emulation to a certain amount of instructions
  
          Raises:
-@@ -833,9 +884,18 @@ class Uc(RegStateManager):
+@@ -833,9 +899,18 @@ class Uc(RegStateManager):
          if status != uc.UC_ERR_OK:
              raise UcError(status)
  
@@ -205,7 +220,7 @@ index 6f50eab..569e72c 100644
          Args:
              address : range base address
              size    : range size (in bytes)
-@@ -845,6 +905,9 @@ class Uc(RegStateManager):
+@@ -845,6 +920,9 @@ class Uc(RegStateManager):
          Raises: `UcError` in case memory could not be mapped
          """
  
@@ -215,7 +230,7 @@ index 6f50eab..569e72c 100644
          assert (perms & ~uc.UC_PROT_ALL) == 0, 'unexpected perms bitmask'
  
          status = uclib.uc_mem_map_ptr(self._uch, address, size, perms, ptr)
-@@ -898,11 +961,14 @@ class Uc(RegStateManager):
+@@ -898,11 +976,14 @@ class Uc(RegStateManager):
              raise UcError(status)
  
      def mmio_map(self, address: int, size: int,
@@ -232,7 +247,7 @@ index 6f50eab..569e72c 100644
          Args:
              address  : range base address
              size     : range size (in bytes)
-@@ -914,6 +980,9 @@ class Uc(RegStateManager):
+@@ -914,6 +995,9 @@ class Uc(RegStateManager):
              write_ud : optional context object to pass on to the write callback
          """
  
@@ -242,7 +257,7 @@ index 6f50eab..569e72c 100644
          @uccallback(self, MMIO_READ_CFUNC)
          def __mmio_map_read_cb(uc: Uc, offset: int, size: int, key: int) -> int:
              assert read_cb is not None
-@@ -1493,6 +1562,13 @@ class UcContext(RegStateManager):
+@@ -1493,6 +1577,13 @@ class UcContext(RegStateManager):
          self._arch = arch
          self._mode = mode
  
@@ -256,7 +271,7 @@ index 6f50eab..569e72c 100644
      @property
      def context(self):
          """Underlying context data.
-@@ -1555,7 +1631,16 @@ class UcContext(RegStateManager):
+@@ -1555,7 +1646,16 @@ class UcContext(RegStateManager):
      def __setstate__(self, state: Tuple[bytes, int, int, int]) -> None:
          context, size, arch, mode = state
  
@@ -386,14 +401,15 @@ index 0be8bcf..b6afdba 100644
  #endif
  /* vim: set ts=4 noet:  */
 diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
-index b4ffc6b..3363847 100644
+index b4ffc6b..1681dd4 100644
 --- a/include/unicorn/unicorn.h
 +++ b/include/unicorn/unicorn.h
-@@ -605,6 +605,15 @@ typedef enum uc_control_type {
+@@ -605,6 +605,16 @@ typedef enum uc_control_type {
      // controle if context_save/restore should work with snapshots
      // Write: @args = (int)
      UC_CTL_CONTEXT_MODE,
 +    // Windows attach: read/write (const wchar_t *path, uint64_t base, uc_win_info *info).
++    // May append (const wchar_t *const *modules, size_t module_count).
 +    UC_CTL_WIN_INIT,
 +    // Initialize and call: read/write (uint64_t entry_rva, const uint64_t *args,
 +    // size_t count, int init, uint64_t until, uint64_t timeout, int *completed).
@@ -405,7 +421,7 @@ index b4ffc6b..3363847 100644
  } uc_control_type;
  
  /*
-@@ -1251,7 +1260,8 @@ uc_err uc_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count);
+@@ -1251,7 +1261,8 @@ uc_err uc_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count);
   Allocate a region that can be used with uc_context_{save,restore} to perform
   quick save/rollback of the CPU context, which includes registers and some
   internal metadata. Contexts may not be shared across engine instances with
@@ -415,7 +431,7 @@ index b4ffc6b..3363847 100644
  
   @uc: handle returned by uc_open()
   @context: pointer to a uc_context*. This will be updated with the pointer to
-@@ -1284,7 +1294,10 @@ uc_err uc_free(void *mem);
+@@ -1284,7 +1295,10 @@ uc_err uc_free(void *mem);
   internal CPU state.
  
   @uc: handle returned by uc_open()
@@ -427,7 +443,7 @@ index b4ffc6b..3363847 100644
  
   @return UC_ERR_OK on success, or other value on failure (refer to uc_err enum
     for detailed error).
-@@ -1295,7 +1308,7 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context);
+@@ -1295,7 +1309,7 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context);
  /*
   Write value to a register of a context.
  
@@ -436,7 +452,7 @@ index b4ffc6b..3363847 100644
   @regid:  register ID that is to be modified.
   @value:  pointer to the value that will be written to register @regid
  
-@@ -1307,7 +1320,7 @@ uc_err uc_context_reg_write(uc_context *ctx, int regid, const void *value);
+@@ -1307,7 +1321,7 @@ uc_err uc_context_reg_write(uc_context *ctx, int regid, const void *value);
  /*
   Read register value from a context.
  
@@ -445,7 +461,7 @@ index b4ffc6b..3363847 100644
   @regid:  register ID that is to be retrieved.
   @value:  pointer to a variable storing the register value.
  
-@@ -1319,7 +1332,7 @@ uc_err uc_context_reg_read(uc_context *ctx, int regid, void *value);
+@@ -1319,7 +1333,7 @@ uc_err uc_context_reg_read(uc_context *ctx, int regid, void *value);
  /*
   Write value to a register of a context.
  
@@ -454,7 +470,7 @@ index b4ffc6b..3363847 100644
   @regid:  register ID that is to be modified.
   @value:  pointer to the value that will be written to register @regid
   @size:   size of value being written; on return, size of value written
-@@ -1334,7 +1347,7 @@ uc_err uc_context_reg_write2(uc_context *ctx, int regid, const void *value,
+@@ -1334,7 +1348,7 @@ uc_err uc_context_reg_write2(uc_context *ctx, int regid, const void *value,
  /*
   Read register value from a context.
  
@@ -463,7 +479,7 @@ index b4ffc6b..3363847 100644
   @regid:  register ID that is to be retrieved.
   @value:  pointer to a variable storing the register value.
   @size:   size of value buffer; on return, size of value read
-@@ -1349,7 +1362,7 @@ uc_err uc_context_reg_read2(uc_context *ctx, int regid, void *value,
+@@ -1349,7 +1363,7 @@ uc_err uc_context_reg_read2(uc_context *ctx, int regid, void *value,
  /*
   Write multiple register values to registers of a context.
  
@@ -472,7 +488,7 @@ index b4ffc6b..3363847 100644
   @regs:  array of register IDs to store
   @value: pointer to array of register values
   @count: length of both *regs and *vals
-@@ -1364,7 +1377,7 @@ uc_err uc_context_reg_write_batch(uc_context *ctx, int const *regs,
+@@ -1364,7 +1378,7 @@ uc_err uc_context_reg_write_batch(uc_context *ctx, int const *regs,
  /*
   Read multiple register values from a context.
  
@@ -481,7 +497,7 @@ index b4ffc6b..3363847 100644
   @regs:  array of register IDs to retrieve
   @value: pointer to array of values to hold registers
   @count: length of both *regs and *vals
-@@ -1379,7 +1392,7 @@ uc_err uc_context_reg_read_batch(uc_context *ctx, int const *regs, void **vals,
+@@ -1379,7 +1393,7 @@ uc_err uc_context_reg_read_batch(uc_context *ctx, int const *regs, void **vals,
  /*
   Write multiple register values to registers of a context.
  
@@ -490,7 +506,7 @@ index b4ffc6b..3363847 100644
   @regs:  array of register IDs to store
   @value: array of pointers to register values
   @sizes: array of sizes of each value; on return, sizes of each stored register
-@@ -1397,7 +1410,7 @@ uc_err uc_context_reg_write_batch2(uc_context *ctx, int const *regs,
+@@ -1397,7 +1411,7 @@ uc_err uc_context_reg_write_batch2(uc_context *ctx, int const *regs,
  /*
   Read multiple register values from a context.
  
@@ -499,7 +515,7 @@ index b4ffc6b..3363847 100644
   @regs:  array of register IDs to retrieve
   @value: pointer to array of values to hold registers
   @sizes: array of sizes of each value; on return, sizes of each retrieved
-@@ -1418,8 +1431,8 @@ uc_err uc_context_reg_read_batch2(uc_context *ctx, int const *regs,
+@@ -1418,8 +1432,8 @@ uc_err uc_context_reg_read_batch2(uc_context *ctx, int const *regs,
   state saved by uc_context_save().
  
   @uc: handle returned by uc_open()
@@ -510,7 +526,7 @@ index b4ffc6b..3363847 100644
  
   @return UC_ERR_OK on success, or other value on failure (refer to uc_err enum
     for detailed error).
-@@ -1430,6 +1443,9 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context);
+@@ -1430,6 +1444,9 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context);
  /*
    Return the size needed to store the cpu context. Can be used to allocate a
    buffer to contain the cpu context and directly call uc_context_save.
@@ -520,11 +536,11 @@ index b4ffc6b..3363847 100644
  
    @uc: handle returned by uc_open()
  
-@@ -1449,6 +1465,14 @@ size_t uc_context_size(uc_engine *uc);
+@@ -1449,6 +1466,14 @@ size_t uc_context_size(uc_engine *uc);
  UNICORN_EXPORT
  uc_err uc_context_free(uc_context *context);
  
-+/* Windows 初始化输出；由原 uc_ctl 的 UC_CTL_WIN_INIT 填写。PE 或原始二进制装载不执行样本。
++/* Windows 初始化输出；由原 uc_ctl 的 UC_CTL_WIN_INIT 填写。目标映像入口由后续执行调用。
 + * INIT 在 uc_open 后、首次 CPU 操作前调用，失败仍由调用方 uc_close。
 + * entry 为实际 VA；RUN 的显式入口为 RVA，默认使用 PE 入口或原始二进制基址。
 + * completed 区分完整结束和停止，DLL 启动入口改写由后端自动续行。 */
@@ -5695,7 +5711,7 @@ index 6e6b6ab..68ff651 100644
 \ No newline at end of file
 +END
 diff --git a/uc.c b/uc.c
-index 75b89a0..d0f5215 100644
+index 75b89a0..480bd61 100644
 --- a/uc.c
 +++ b/uc.c
 @@ -13,8 +13,16 @@
@@ -6193,7 +6209,7 @@ index 75b89a0..d0f5215 100644
  }
  
  typedef struct _uc_ctl_exit_request {
-@@ -2632,6 +2784,31 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+@@ -2632,6 +2784,37 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
      va_start(args, control);
  
      switch (type) {
@@ -6201,7 +6217,13 @@ index 75b89a0..d0f5215 100644
 +        const wchar_t *path = va_arg(args, const wchar_t *);
 +        uint64_t base = va_arg(args, uint64_t);
 +        uc_win_info *info = va_arg(args, uc_win_info *);
-+        err = loader_init(uc, path, base, info);
++        const wchar_t *const *modules = NULL;
++        size_t module_count = 0;
++        if (control == UC_CTL_READ_WRITE(UC_CTL_WIN_INIT, 5)) {
++            modules = va_arg(args, const wchar_t *const *);
++            module_count = va_arg(args, size_t);
++        }
++        err = loader_init(uc, path, base, info, modules, module_count);
 +        break;
 +    }
 +    case UC_CTL_WIN_RUN: {
@@ -6225,7 +6247,7 @@ index 75b89a0..d0f5215 100644
      case UC_CTL_UC_MODE: {
          if (rw == UC_CTL_IO_READ) {
              int *pmode = va_arg(args, int *);
-@@ -2911,6 +3088,11 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+@@ -2911,6 +3094,11 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
  
          if (rw == UC_CTL_IO_WRITE) {
              uc->tb_flush(uc);

@@ -222,11 +222,27 @@ Windows 通知数据直接使用系统 `LDR_DLL_NOTIFICATION_DATA`；装载与�
 
 本通知维护模块、导出及方法索引；实际 ntdll 的服务号索引随同一登记、移除流程更新。系统 TLS 原表及模块块的初始化、扩容和回收由 Windows/Wine 维护，不在通知中复制或补表；仿真固定样本表归 [thread](thread.md#静态-tls-寻址视图)。
 
-`api_init` 从已加载的 ntdll 取得 `LdrLockLoaderLock`、`LdrUnlockLoaderLock` 和 `LdrRegisterDllNotification`。系统通知回调存活至进程退出。装载通知提供 `DllBase`、`SizeOfImage` 和 `BaseDllName`。卸载时摘除普通模块、撤销无法从现存模块形成的转发关联，并清零该模块的方法 target。承载 ABI ntdll 实际移除同时撤销其服务号索引。 [Windows 通知契约](https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrdllnotification)
+`api_init` 从已加载的 ntdll 取得 `LdrLockLoaderLock`、`LdrUnlockLoaderLock` 和 `LdrRegisterDllNotification`。系统通知回调存活至进程退出。装载通知提供 `DllBase`、`SizeOfImage`、`BaseDllName` 和 `FullDllName`。卸载时摘除普通模块、撤销无法从现存模块形成的转发关联，并清零该模块的方法 target。承载 ABI ntdll 实际移除同时撤销其服务号索引。 [Windows 通知契约](https://learn.microsoft.com/en-us/windows/win32/devnotes/ldrdllnotification)
+
+### 脚本选择的 DLL
+
+构造在装载目标前将 DLL 名与完整路径交给 api 复制为进程期名单，由 Windows loader lock 串行化名单替换与实际装载通知。通知用 DLL 名比较 `BaseDllName`，用完整路径比较 `FullDllName`。两项均使用系统提供的 UTF-16 长度进行忽略大小写的序数比较，任意一条匹配即选中。该名单用于存在 HOST 续行的 GUEST 装载，包括[构造时绑定静态导入](../L3-loader/image.md#执行职责边界)。PE32 同时考虑当前 WoW64 交接中的 CPU 借用。已经映射的模块仍使用其当前执行归属。
+
+固定 Wine 在调用 `MODULE_InitDLL` 前发送同步装载通知。通知先完成普通模块登记，再对匹配模块沿 [memory](memory/memory.md#映像撤-x-与发布) 的已映射映像流程撤掉真实 X，发布原有执行分类，并失效已变更地址的缓存。Windows 随后沿实际装载帧执行 TLS 回调和 DllMain，受管入口通过现有 NX 交回本线程的 Uc。实际卸载通知撤销该映射发布的 region 和缓存，Windows 回收映射。卸载依据模块节点记载的本次发布结果，适用于 DllMain 初始化失败引起的卸载和后续更换名单的情况。 [固定 Wine 装载源码](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/ntdll/loader.c)
+
+```mermaid
+flowchart LR
+    PY["构造传入 DLL 名或完整路径"] -->|api 复制并在系统装载锁内替换| PATH["进程期名单"]
+    PATH -->|同步装载通知借用| MATCH["GUEST 装载匹配"]
+    MATCH --> MAP["撤掉真实 X 并发布原执行分类"]
+    MAP -->|本次发布随模块节点存放| UNLOAD["同步卸载通知撤销 region 和缓存"]
+```
+
+### 通知的索引和失败边界
 
 导出和转发字符串在查询锁外读取、分配、复制。共同索引叶锁管理后端的模块、函数项、方法及服务号数据。查询在共享锁内交付函数项值，装卸在独占锁内更新关系；锁内可按已复制的名称查找生成签名图。Windows 操作、系统映像读取、自有存储取得和释放在项目叶锁外执行。普通调用的名称沿实际模块有效期借用，签名图存活至进程结束。日志对名称和实参的拷贝发生在实际调用准备中。样本维持真实模块使用和卸载的同步。
 
-初始系统装载锁的取得、释放及通知登记实际失败在发现处经 common 后端诊断日志记录后终止；终止由 Windows 回收进程资源，不交付初始化成功结果。装卸通知不打印 API 参数日志；索引不参与普通 Windows 参数和装载合法性判断。
+初始装载锁及名单发布所需装载锁的取得、释放，以及通知登记的实际失败，在发现处经 common 后端诊断日志记录后终止。Windows 回收进程资源。装卸通知不打印 API 参数日志，索引不参与普通 Windows 参数和装载合法性判断。
 
 ### 系统装卸通知原型
 
@@ -302,6 +318,9 @@ flowchart LR
 `api_register_module`、`module_unload`、承载 ABI 注册节边界和普通绑定构造都归 `api.c` 私有。模块登记只在初始化枚举或真实装载通知中发生；方法位置由 WMI / DXGI 的初始化交付。公开于内部头文件的接口如下。
 
 ```c
+/* 接管构造的当前 HOST 调用；无项目锁、非 VEH。
+ * 本次仅借用 count 条 DLL 名或完整路径，api 复制后替换进程期名单。 */
+void api_monitor_modules(const wchar_t *const *modules, size_t count);
 /* 释放临时 COM 引用前调用；HOST、非 VEH、进入时无项目锁。
  * methods 是 handler 的进程期静态模板；api 借用已取得方法的元素，
  * 自己持有复制的模块名和代码 RVA。位置完整后在索引叶锁下发布。 */
@@ -310,7 +329,7 @@ void api_methods_record(api_export_t *methods, uint64_t count);
 
 ## 系统调用索引与登记
 
-NT 函数可以按真实地址调用。对实际入口提供可解析服务号的函数，api 还使用同一 `api_export_t` 布局建立按服务号查找的监控项。函数名只用于装载时关联，执行时分别比较真实地址和实际 ABI 下的服务号。静态登记、函数项及模块登记的布局不增加字段。
+NT 函数可以按真实地址调用。对实际入口提供可解析服务号的函数，api 还使用同一 `api_export_t` 布局建立按服务号查找的监控项。函数名只用于装载时关联，执行时分别比较真实地址和实际 ABI 下的服务号。两种查找使用共同的静态登记、函数项及模块登记布局。
 
 各实现文件分别用 `API_EXPORT_MODULE` 和 `API_SYSCALL_MODULE` 放置普通及 syscall 监控定义，两类表都使用 `api_export_module_t` / `api_export_define_t`。`hook` 分别关联普通同原型入口或同一 handler 的实际指令 ABI 入口，公共 call 只选择已有入口和观察日志；handler 自行在自身正常 ABI 调用帧中处理参数和返回。`signature` 静态引用同 ABI 的具名日志签名。hook 为空时由 Windows 执行原系统调用；签名为空时只省略参数格式化，已绑定 handler 的模拟、重定向和结果改写照常执行。两字段均为空的定义不建立监控项；未列入 syscall 表的普通导出即使自动匹配到签名，也不因此纳入 syscall 监控。没有监控项的服务仍保留原服务号、寄存器、SP 和原参数区交 Windows 执行，不需要先找到 NT 导出函数或完整 C 原型。
 
