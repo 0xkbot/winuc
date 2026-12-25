@@ -10,6 +10,8 @@
 
 普通 API 与直接系统调用进入同一个系统查询 handler，所属 ABI 代码地址由所属静态 handler 定义项给出。
 
+`ntdll!PfxInitialize` 由承载 ABI 的普通地址登记交付。在 Windows 上，handler 将原参数交给系统导出。在固定 Wine 上，handler 按与目标相同的 `void NTAPI` 原型写入调用方提供的 ANSI 前缀表，并沿原调用帧返回。Windows x86 和 x64 `ntdll.dll`（`10.0.22621.6060`、`10.0.26100.9974`）将 `NodeTypeCode` 设为 `0x0200`、`NameLength` 设为零、`NextPrefixTree` 指回表头，结构对齐填充保留原字节。参数日志沿普通调用的实际返回边界输出。[Windows NT Prefix Table Specification](https://computernewb.com/~lily/files/Documents/NTDesignWorkbook/prefix.pdf#page=4)
+
 ## 2 类型与接口
 
 完整实际原型见[同原型 API 入口与登记](#同原型-api-入口与登记)，各入口直接完成下述输出及原调用流程。

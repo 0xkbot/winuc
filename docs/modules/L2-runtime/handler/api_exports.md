@@ -62,6 +62,7 @@ GetModuleHandle 系列和资源查询沿 Windows 原流程消费主模块身份�
 | NtQueryInformationProcess（process 反调试） | ntdll | — |
 | NtQuerySystemInformation（system 反调试与画像） | ntdll | RtlGetNativeSystemInformation；同址别名按实际地址匹配，画像范围见 [hardware](hardware/hardware.md#画像入口) |
 | NtQuerySystemInformationEx（system 画像拓扑） | ntdll | — |
+| PfxInitialize（system ANSI 前缀表初始化） | ntdll | — |
 | GetSystemInfo、GetNativeSystemInfo、GlobalMemoryStatus / Ex、GetPhysicallyInstalledSystemMemory、GetLogicalProcessorInformation、GetDiskFreeSpaceExW、GetDiskFreeSpaceExA、GetDiskFreeSpaceW、GetDiskFreeSpaceA、IsProcessorFeaturePresent（system / volume 画像） | kernel32、kernelbase | — |
 | GetActiveProcessorCount、GetMaximumProcessorCount、GetActiveProcessorGroupCount、GetMaximumProcessorGroupCount、GetSystemCpuSetInformation（system）；GetProcessAffinityMask（process） | kernel32、kernelbase | — |
 | GetLogicalProcessorInformationEx（system 画像拓扑） | kernelbase | kernel32 同名入口 |

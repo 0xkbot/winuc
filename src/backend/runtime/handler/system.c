@@ -28,7 +28,7 @@ static BOOL topo_win32(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, void *b
 }
 static api_export_define_t kernel32_exports[12];
 static api_export_define_t kernelbase_exports[13];
-static api_export_define_t ntdll_exports[2];
+static api_export_define_t ntdll_exports[3];
 
 static void system_win32_info(LPSYSTEM_INFO info, WORD architecture, const char *name)
 {
@@ -209,6 +209,18 @@ static NTSTATUS WINAPI hook_ntdll_nt_query_system_information_ex(SYSTEM_INFORMAT
         info_class, input, input_length, info, length, returned);
 }
 
+static VOID NTAPI hook_ntdll_pfx_initialize(prefix_table_t *table)
+{
+    if (!g_platform_wine) {
+        ((__typeof__(&PfxInitialize))ntdll_exports[2].function->target)(table);
+        return;
+    }
+
+    table->node_type_code = 0x0200;
+    table->name_length = 0;
+    table->next_prefix_tree = (struct prefix_table_entry *)table;
+}
+
 HANDLER_INSTRUCTION_ENTRY(system_nt_query_system_information_instruction,
     hook_ntdll_nt_query_system_information, (SYSTEM_INFORMATION_CLASS info_class, PVOID info, ULONG length, PULONG returned), 4, 0)
 HANDLER_INSTRUCTION_ENTRY(system_nt_query_system_information_ex_instruction,
@@ -252,8 +264,9 @@ static api_export_define_t kernelbase_exports[13] = {
 };
 API_EXPORT_MODULE(L"kernelbase.dll", kernelbase_exports);
 
-static api_export_define_t ntdll_exports[2] = {
+static api_export_define_t ntdll_exports[3] = {
     API_EXPORT(NtQuerySystemInformation, hook_ntdll_nt_query_system_information),
     API_EXPORT(NtQuerySystemInformationEx, hook_ntdll_nt_query_system_information_ex),
+    API_EXPORT(PfxInitialize, hook_ntdll_pfx_initialize),
 };
 API_EXPORT_MODULE(L"ntdll.dll", ntdll_exports);

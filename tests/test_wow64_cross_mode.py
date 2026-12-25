@@ -84,6 +84,86 @@ class TestWow64CrossMode(unittest.TestCase):
         finally:
             kernel32.VirtualFree(native, 0, 0x8000)
 
+    def test_guest_apc_preserves_ordinary_host_work_stack(self):
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.VirtualAlloc.restype = ctypes.c_void_p
+        kernel32.VirtualAlloc.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong)
+        kernel32.VirtualProtect.argtypes = (
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong))
+        kernel32.VirtualFree.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong)
+        kernel32.FlushInstructionCache.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+        query_counter = ctypes.windll.ntdll.NtQueryPerformanceCounter
+        query_counter.argtypes = (ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64))
+        query_counter.restype = ctypes.c_long
+
+        page, low, high = 0x1000, 0x30000000, 0x241000000
+        native = kernel32.VirtualAlloc(None, page, 0x3000, 0x04)
+        self.assertTrue(native)
+        try:
+            read64, read_return = native + 0x20, native + 0x40
+            apc32, apc64 = native + 0x60, native + 0x80
+            apc_return64, apc_return32 = native + 0xa0, native + 0xc0
+            ctypes.memmove(native, bytes.fromhex("8b442404ea") + struct.pack("<IH", read64, 0x33), 11)
+            read_code = (bytes.fromhex("89e44c89306a23b8") + struct.pack("<I", read_return)
+                         + bytes.fromhex("5048cb"))
+            ctypes.memmove(read64, read_code, len(read_code))
+            ctypes.memmove(read_return, b"\xc2\x04\x00", 3)
+            read_work_stack = ctypes.WINFUNCTYPE(None, ctypes.POINTER(ctypes.c_uint64))(native)
+
+            ctypes.memmove(apc32, b"\xea" + struct.pack("<IH", apc64, 0x33), 7)
+            # Keep the live GUEST work stack in R10 and clobber R14 before AMD64 NX.
+            apc_code = bytes.fromhex("4d89f24d31f648b8") + struct.pack("<Q", high) + b"\xff\xe0"
+            ctypes.memmove(apc64, apc_code, len(apc_code))
+            return_code = b"\x6a\x23\xb8" + struct.pack("<I", apc_return32) + b"\x50\x48\xcb"
+            ctypes.memmove(apc_return64, return_code, len(return_code))
+            ctypes.memmove(apc_return32, b"\xc2\x04\x00", 3)
+            self.assertTrue(kernel32.VirtualProtect(native, page, 0x20, ctypes.byref(ctypes.c_ulong())))
+            self.assertTrue(kernel32.FlushInstructionCache(ctypes.c_void_p(-1), native, page))
+
+            callback, gdt = low + 0x100, low + 0x200
+            queue = ctypes.cast(kernel32.QueueUserAPC, ctypes.c_void_p).value
+            sleep = ctypes.cast(kernel32.SleepEx, ctypes.c_void_p).value
+            queue_call = (bytes.fromhex("6a006afe68") + struct.pack("<I", callback)
+                          + b"\xb8" + struct.pack("<I", queue) + b"\xff\xd0")
+            sleep_call = (bytes.fromhex("6a0168") + struct.pack("<I", 1000)
+                          + b"\xb8" + struct.pack("<I", sleep) + b"\xff\xd0")
+            resume = low + len(queue_call) + len(sleep_call)
+            original = ctypes.c_uint64()
+            read_work_stack(ctypes.byref(original))
+            reached = []
+
+            def observe(uc, pc, _size, _data):
+                if pc in (callback, high, resume):
+                    reached.append(pc)
+                if pc == high:
+                    recovered = ctypes.c_uint64()
+                    read_work_stack(ctypes.byref(recovered))
+                    self.assertEqual(recovered.value, original.value)
+                    self.assertNotEqual(uc.reg_read(x86.UC_X86_REG_R10), recovered.value)
+                    self.assertEqual(query_counter(ctypes.byref(ctypes.c_int64()), None), 0)
+
+            with closing(Uc(UC_ARCH_X86, UC_MODE_32)) as uc:
+                uc.mem_map(low, page)
+                uc.mem_map(high, page)
+                descriptors = bytearray(7 * 8)
+                struct.pack_into("<Q", descriptors, 0x23 & ~7, 0x00CFFB000000FFFF)
+                struct.pack_into("<Q", descriptors, 0x33 & ~7, 0x00AFFB000000FFFF)
+                uc.mem_write(gdt, bytes(descriptors))
+                uc.reg_write(x86.UC_X86_REG_GDTR, (0, gdt, len(descriptors) - 1, 0))
+                uc.reg_write(x86.UC_X86_REG_CS, 0x23)
+                uc.mem_write(low, queue_call + sleep_call + b"\x90")
+                uc.mem_write(callback, b"\xb8" + struct.pack("<I", apc32) + b"\xff\xe0")
+                uc.mem_write(high, bytes.fromhex("4d89d649bb") + struct.pack("<Q", apc_return64)
+                             + bytes.fromhex("41ffe3"))
+                initial_sp = uc.reg_read(x86.UC_X86_REG_ESP)
+                uc.hook_add(UC_HOOK_CODE, observe)
+                uc.emu_start(low, resume + 1)
+                self.assertEqual(reached, [callback, high, resume])
+                self.assertEqual(uc.reg_read(x86.UC_X86_REG_EAX), 0xc0)
+                self.assertEqual(uc.reg_read(x86.UC_X86_REG_ESP), initial_sp)
+        finally:
+            kernel32.VirtualFree(native, 0, 0x8000)
+
 
 if __name__ == "__main__":
     unittest.main()

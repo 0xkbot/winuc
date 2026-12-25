@@ -105,7 +105,7 @@ amd64_landing memory_write, 8, 4, 8
 amd64_landing memory_copy, 8, 4, 8, 4, 4
 amd64_landing atomic_cmpxchg, 8, 4, 4, 4, 4
 amd64_landing context_run_amd64, 4, 4, 4, , , , , 4, wow64_return_context_run_amd64
-amd64_landing context_start_x86, 4, 4, 4, 4, , , , 5
+amd64_landing context_start_x86, 4, 4, 4, 4
 amd64_landing context_prepare_x86_resume, 8, 4, 4
 amd64_landing context_cpu, 8
 amd64_landing exception_deliver_amd64, 4, 4, 4, 4, 4, , , 6, wow64_return_exception_deliver_amd64

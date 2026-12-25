@@ -215,17 +215,17 @@ PE32 的 `runtime_execute` 选择原生 GUEST 目标后，以目标 CS 的实际
 |---|---|---|
 | x86 | x86 | 原捕获的 x86 续行 |
 | AMD64 | AMD64 | 原捕获的 AMD64 续行 |
-| x86 | AMD64 | 从原 x86 帧和本次 AMD64 SDK 底本计算的临时现场，交回后沿原 x86 帧继续 |
+| x86 | AMD64 | 从原 x86 快照和仍存活的原生 WoW64 工作帧构造临时现场，交回后沿原 x86 帧继续 |
 | AMD64 | x86 | 从实际 AMD64 续行和固定入站 ABI 帧的 x86 保存值计算的临时现场，经原 x86 ABI 返回 |
 
-x86 切出前，同一 HOST 调用链的实际 AMD64 保存点提供 SDK 底本。固定 ABI 入口在调用 AMD64 C 代码前保存 WoW64 工作帧所需的 `R13`、`R14`、`R15`。AMD64 GUEST 可以在恢复其调用帧的非易失寄存器前触发 NX。x86 HOST 续行后的 Windows 系统调用仍使用原 WoW64 工作值。AMD64 切出前的 x86 帧保存原返回位置和实际 ABI 保留值。两种方向都在 VEH 返回后构造临时目标，先按实际 NX 来源位数安装 HOST，再沿所属 HOST 调用帧继续。有效 CPU 组、栈及原续行位置通过对应的 SDK 布局解释。见 [原生工作帧](../../windows/wow64.md#一次-x86-系统服务的完整往返)。
+x86 切出只捕获原 x86 HOST 续行，现有固定 ABI 入口登记该次交接并交换 TEB64 错误值，随后由 x86 `NtContinue` 安装 GUEST。AMD64 NX 交回时，landing 使用原 x86 续行和普通 WoW64 的原生工作栈构造临时 AMD64 SDK 现场。Windows 按本进程加载的 `BTCpuSimulate` 入口定位执行体及其原生栈分配。循环在 CPU 模块内调用执行体时，直接使用该调用的返回地址。CPU 入口尾跳进入执行体时，按 `wow64.dll` 循环中实际绑定到该入口的间接调用识别返回地址。从 CPU 保存区向其所在原生栈区域的起点查找，最靠近栈顶的对应返回地址属于外层普通执行，GUEST 的 APC 和系统回调可在更深处进入同一执行体。固定 Wine 的普通工作栈由 TEB64 的 CPU 保存区及固定构建的栈布局定位。GUEST 的 APC 和回调链仍由系统沿实际调用和返回维护。AMD64 HOST 切出由实际 AMD64 调用点捕获。见 [原生工作帧](../../windows/wow64.md#一次-x86-系统服务的完整往返)。
 
 #### 跨位数 CONTEXT 转换
 
 ```c
-/* wow64/context/context.c，AMD64。两份来源现场和目标存储均由本次交回借用。 */
+/* wow64/context/context.c，AMD64。借用本次 x86 续行，写调用方持有的临时安装记录。 */
 static void wow64_native_context_x86_to_amd64(const WOW64_CONTEXT *source32,
-    const CONTEXT *saved64, gaddr_t landing, CONTEXT *target64);
+    CONTEXT *target64);
 /* wow64/runtime.h，PE32。交回时交换 TEB64 环境保存值，结束本次原生交接的借用。
  * 返回 frame32 或本次填充的 target32，供紧接着的 x86 NtContinue 使用。 */
 const CONTEXT *wow64_context_prepare_x86_resume(gaddr_t environment,
@@ -237,10 +237,10 @@ const WOW64_CONTEXT *wow64_native_context_prepare_x86_resume(gaddr_t environment
 
 | NX 来源 | 等效 HOST 现场的输入与写入 |
 |---|---|
-| AMD64，原续行为 x86 | `target64` 以 `saved64` 为底本，沿用实际段值及 `R13`、`R14`、`R15`。`Rip` 取 `wow64_host_landing_x86`，`Rsp` 和 `Rcx` 取原 `Esp`，`Rdx` 取原 `Eip`。`Rax`、`Rbx`、`Rbp`、`Rsi`、`Rdi` 和 `EFlags` 取原 x86 对应值。有效浮点组按 x86 扩展区覆盖相应的 FXSAVE 内容和 MXCSR。恢复到 AMD64 HOST 落点后沿原 x86 帧继续。 |
+| AMD64，原续行为 x86 | `target64` 使用当前 AMD64 代码段和栈段、原生线程的 WoW64 工作寄存器。`Rip` 取 `wow64_host_landing_x86`，`Rsp` 取原 `Esp`，`Rdx` 取原 `Eip`。`Rax`、`Rbx`、`Rbp`、`Rsi`、`Rdi` 和 `EFlags` 取原 x86 对应值。有效浮点组取原 x86 扩展区的 FXSAVE 内容和 MXCSR。恢复到 AMD64 HOST 落点后沿原 x86 帧继续。 |
 | x86，原续行为 AMD64 | `target32` 以仍存活的固定入站帧 `frame32` 为底本，该帧提供原 x86 续行的 `Eip`、`Esp` 和保存值。实际浮点组有效时，保留 x86 MXCSR 的低六位状态，以 AMD64 HOST 现场补入控制位。 |
 
-临时缓冲由本次交回帧按目标 SDK 的容量和对齐取得，有效组和 XSTATE 沿[系统布局与复制](#系统布局与复制)处理。x86 落点经固定 AMD64 调用取得原或等效现场，同次调用保存适用的 GUEST TEB64 字段、恢复 HOST 错误值并结束借用。承载单元在同一个 `context_switch(thread, NULL)` 保存并安装 TEB32 环境，再用 x86 `NtContinue` 安装返回的现场。原生执行和故障投递的固定 ABI 返回 `void`。
+临时安装记录归本次交回帧。x86 落点经固定 AMD64 调用取得原或等效现场，同次调用保存适用的 GUEST TEB64 字段、恢复 HOST 错误值并结束借用。承载单元在同一个 `context_switch(thread, NULL)` 保存并安装 TEB32 环境，再用 x86 `NtContinue` 安装返回的现场。纯 x86 交回沿系统本次转换工作帧续行。原生执行和故障投递的固定 ABI 返回 `void`。
 
 ```mermaid
 flowchart LR

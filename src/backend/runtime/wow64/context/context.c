@@ -1,6 +1,7 @@
 #include "backend/runtime/wow64/native.h"
 #include "backend/runtime/context/context_amd64.h"
 #include "backend/runtime/context/context_teb.h"
+#include "backend/common/pe_exports.h"
 
 typedef struct wow64_context_ex wow64_context_ex_t;
 
@@ -28,6 +29,9 @@ static DWORD guest_flags;
 static DWORD64 guest_xstate;
 static ULONG guest_length;
 static uint32_t tls_slot_offset, tls_nx_cpu_offset, tls_nx_flags_offset;
+static const BYTE *windows_cpu_simulate;
+static const BYTE *windows_simulation_code;
+static DWORD windows_simulation_size;
 WORD wow64_native_cs;
 
 extern unsigned long _tls_index;
@@ -186,6 +190,37 @@ void wow64_context_capture_nx(CONTEXT *source, const BYTE *block)
     source->Rsp = (source->Rsp & ~UINT64_C(15)) - 0x28;
 }
 
+static const BYTE *system_module(PWSTR module_name, USHORT name_bytes)
+{
+    NTSTATUS (NTAPI *get_dll_handle)(PWSTR, PULONG, PUNICODE_STRING, PHANDLE) =
+        wow64_ntdll_export("LdrGetDllHandle");
+    UNICODE_STRING name = {name_bytes - sizeof(WCHAR), name_bytes, module_name};
+    HANDLE module = NULL;
+    NTSTATUS status = get_dll_handle(NULL, NULL, &name, &module);
+    if (status < 0) wow64_native_failure_status("LdrGetDllHandle(WoW64)", status);
+    return module;
+}
+
+static void bind_windows_cpu(void)
+{
+    WCHAR cpu_name[] = L"wow64cpu.dll";
+    pe_exports_t exports = pe_exports_open(system_module(cpu_name, sizeof(cpu_name)));
+    windows_cpu_simulate = pe_export_find_direct(&exports, "BTCpuSimulate");
+    if (!windows_cpu_simulate)
+        wow64_native_failure_status("wow64cpu!BTCpuSimulate", (NTSTATUS)0xc0000139u);
+
+    /* When the export tail-jumps into the execution body, the live return
+     * address belongs to the caller's loop in wow64.dll. */
+    if (windows_cpu_simulate[0] == 0xe9) {
+        WCHAR wow_name[] = L"wow64.dll";
+        const BYTE *module = system_module(wow_name, sizeof(wow_name));
+        const IMAGE_DOS_HEADER *dos = (const void *)module;
+        const IMAGE_NT_HEADERS64 *nt = (const void *)(module + dos->e_lfanew);
+        windows_simulation_code = module + nt->OptionalHeader.BaseOfCode;
+        windows_simulation_size = nt->OptionalHeader.SizeOfCode;
+    }
+}
+
 void wow64_native_context_initialize(uint32_t slot_offset, uint32_t nx_cpu_offset,
     uint32_t nx_flags_offset, uint64_t xstate, runtime_cpu_segment_t *amd64_code)
 {
@@ -199,6 +234,8 @@ void wow64_native_context_initialize(uint32_t slot_offset, uint32_t nx_cpu_offse
     guest_xstate = xstate;
     guest_flags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS | CONTEXT_FLOATING_POINT;
     if (xstate & XSTATE_MASK_AVX) guest_flags |= CONTEXT_XSTATE;
+    pe_exports_t ntdll = pe_exports_open(wow64_ntdll_image());
+    if (!pe_export_find_direct(&ntdll, "wine_get_version")) bind_windows_cpu();
     continue_thread = wow64_ntdll_export("NtContinue");
     wow64_rtl_raise_status = wow64_ntdll_export("RtlRaiseStatus");
     get_thread_context = wow64_ntdll_export("NtGetContextThread");
@@ -359,17 +396,12 @@ void wow64_native_context_run_amd64(runtime_cpu_state_t *cpu, context_teb_views_
 }
 
 void wow64_native_context_start_x86(runtime_cpu_state_t *cpu, context_teb_views_t *views,
-    gaddr_t *environment, const WOW64_CONTEXT *host, const uint64_t *work)
+    gaddr_t *environment, const WOW64_CONTEXT *host)
 {
     BYTE *teb64 = teb64_address();
     wow64_thread_context_t *env = context_get(views, environment, teb64);
     env->cpu = cpu;
     env->x86_host = host;
-    CONTEXT *host64 = env->host_context;
-    wow64_context_capture(host64);
-    host64->R13 = work[0];
-    host64->R14 = work[1];
-    host64->R15 = work[2];
     transfer_teb64(env, true, teb64, false, false);
 }
 
@@ -410,19 +442,157 @@ runtime_cpu_state_t *wow64_native_context_cpu(gaddr_t environment)
     return env->cpu;
 }
 
-static void wow64_native_context_x86_to_amd64(const WOW64_CONTEXT *source32,
-    const CONTEXT *saved64, gaddr_t landing, CONTEXT *target64)
+static const BYTE *relative_target(const BYTE *displacement)
 {
-    DWORD flags = saved64->ContextFlags;
-    if ((flags & CONTEXT_XSTATE) == CONTEXT_XSTATE) {
-        NTSTATUS status = wow64_rtl_copy_context(target64, flags, (CONTEXT *)saved64);
-        if (status < 0) wow64_native_failure_status("RtlCopyContext(AMD64 HOST)", status);
-    } else {
-        *target64 = *saved64;
+    int32_t offset = 0;
+    memcpy(&offset, displacement, sizeof(offset));
+    return displacement + sizeof(offset) + offset;
+}
+
+static bool instruction_matches(const BYTE *code, const BYTE *encoding, size_t length)
+{
+    for (size_t i = 0; i < length; ++i) {
+        if (code[i] != encoding[i]) return false;
     }
-    target64->Rip = landing;
+    return true;
+}
+
+/* The CPU entry and execution loop use pushes and SUB RSP to establish their
+ * frames. The first instruction after those stack operations starts the body. */
+static const BYTE *windows_cpu_body(const BYTE *entry, DWORD *frame_size)
+{
+    while (true) {
+        if ((entry[0] & 0xf8) == 0x50) {
+            ++entry;
+            *frame_size += 8;
+        } else if (entry[0] == 0x41 && (entry[1] & 0xf8) == 0x50) {
+            entry += 2;
+            *frame_size += 8;
+        } else if (entry[0] == 0x48 && entry[1] == 0x83 && entry[2] == 0xec) {
+            *frame_size += entry[3];
+            entry += 4;
+        } else if (entry[0] == 0x48 && entry[1] == 0x81 && entry[2] == 0xec) {
+            DWORD bytes = 0;
+            memcpy(&bytes, entry + 3, sizeof(bytes));
+            *frame_size += bytes;
+            entry += 7;
+        } else {
+            return entry;
+        }
+    }
+}
+
+/* The native loop jumps back after calling BTCpuSimulate. Follow that edge
+ * to the actual system pointer consumed by the indirect call. */
+static bool windows_simulation_return(uint64_t pc)
+{
+    if (pc - (uintptr_t)windows_simulation_code >= windows_simulation_size) return false;
+    const BYTE *address = (const void *)(uintptr_t)pc;
+    if (address[0] != 0xeb) return false;
+    const BYTE *jump = address + (address[1] == 0 ? 2 : 0);
+    const BYTE *loop = jump + 2 + (int8_t)jump[1];
+    const BYTE *displacement = NULL;
+    if (loop + 6 == address && loop[0] == 0xff && loop[1] == 0x15) {
+        displacement = loop + 2;
+    } else if (loop + 13 == address && loop[0] == 0x48 && loop[1] == 0x8b && loop[2] == 0x05
+        && loop[7] == 0xff && loop[8] == 0x15) {
+        displacement = loop + 3;
+    } else if (loop + 18 == address && loop[0] == 0x48 && loop[1] == 0x8b && loop[2] == 0x1d
+        && address[-2] == 0xff && address[-1] == 0xd3) {
+        displacement = loop + 3;
+    } else {
+        return false;
+    }
+    const BYTE *callee = NULL;
+    memcpy(&callee, relative_target(displacement), sizeof(callee));
+    return callee == windows_cpu_simulate;
+}
+
+static void windows_host_work(CONTEXT *target, const BYTE *teb64, uint64_t cpu_area)
+{
+    const BYTE *entry = windows_cpu_simulate;
+    uint64_t return_pc = 0;
+    DWORD bytes = 0;
+    if (windows_simulation_code) {
+        entry = relative_target(entry + 1);
+    } else {
+        const BYTE *call = windows_cpu_body(entry, &bytes);
+        if (call[0] == 0xe9) call = relative_target(call + 1);
+        if (call[0] != 0xe8)
+            wow64_native_failure("runtime_failure operation=locate BTCpuSimulate call address=0x%llx",
+                (uint64_t)(uintptr_t)call);
+        return_pc = (uintptr_t)(call + 5);
+        entry = relative_target(call + 1);
+        bytes = 0;
+    }
+    const BYTE *body = windows_cpu_body(entry, &bytes);
+    /* RunSimulatedCode binds R12 to TEB64, R15 to the dispatch table, and R13
+     * to the CPU save area plus the displacement consumed by its service entry. */
+    static const BYTE work_loads[] = {
+        0x65, 0x4c, 0x8b, 0x24, 0x25, 0x30, 0, 0, 0,
+        0x4c, 0x8d, 0x3d,
+    };
+    static const BYTE cpu_area_load[] = {0x4d, 0x8b, 0xac, 0x24, 0x88, 0x14, 0, 0};
+    const BYTE *dispatch = body + sizeof(work_loads);
+    const BYTE *load_cpu = dispatch + sizeof(int32_t);
+    const BYTE *add_cpu = load_cpu + sizeof(cpu_area_load);
+    const bool add_short = add_cpu[1] == 0x83;
+    if (!instruction_matches(body, work_loads, sizeof(work_loads)) ||
+        !instruction_matches(load_cpu, cpu_area_load, sizeof(cpu_area_load)) ||
+        add_cpu[0] != 0x49 || (!add_short && add_cpu[1] != 0x81) || add_cpu[2] != 0xc5)
+        wow64_native_failure("runtime_failure operation=decode WoW64 work register sources address=0x%llx",
+            (uint64_t)(uintptr_t)body);
+    int32_t cpu_offset = (int8_t)add_cpu[3];
+    if (!add_short) memcpy(&cpu_offset, add_cpu + 3, sizeof(cpu_offset));
+
+    /* The CPU save area anchors the system stack even when TEB64 describes
+     * the backend's own stack for a thread that first entered through AMD64. */
+    const uint64_t *slot = (const void *)(uintptr_t)cpu_area;
+    /* The first simulation loop on the native stack belongs to ordinary
+     * execution. APC and callback simulations enter deeper on the same stack. */
+    for (;;) {
+        /* A query starts at the requested page even within a larger stack
+         * reservation. Query the next lower page after scanning each range. */
+        MEMORY_BASIC_INFORMATION stack = {0};
+        NTSTATUS status = wow64_nt_query_vm(WOW64_CURRENT_PROCESS, (void *)(slot - 1),
+            0, &stack, sizeof(stack), NULL);
+        if (status < 0) wow64_native_failure_status("NtQueryVirtualMemory(WoW64 stack)", status);
+        if (stack.State != MEM_COMMIT || (stack.Protect & PAGE_GUARD)) break;
+        const uint64_t *limit = stack.BaseAddress;
+        while (slot > limit) {
+            --slot;
+            if (return_pc ? *slot == return_pc : windows_simulation_return(*slot)) {
+                target->R12 = (uintptr_t)teb64;
+                target->R13 = cpu_area + cpu_offset;
+                target->R14 = (uintptr_t)slot - bytes;
+                target->R15 = (uintptr_t)relative_target(dispatch);
+                return;
+            }
+        }
+        if (limit == stack.AllocationBase) break;
+    }
+    wow64_native_failure("runtime_failure operation=locate outer WoW64 work frame cpu_entry=0x%llx",
+        (uint64_t)(uintptr_t)windows_cpu_simulate);
+}
+
+static void wow64_native_context_x86_to_amd64(const WOW64_CONTEXT *source32, CONTEXT *target64)
+{
+    const BYTE *teb64 = teb64_address();
+    uint64_t cpu_area = 0;
+    memcpy(&cpu_area, teb64 + 0x1488, sizeof(cpu_area)); /* TEB64.TlsSlots[1] */
+    if (windows_cpu_simulate) {
+        windows_host_work(target64, teb64, cpu_area);
+    } else {
+        /* The fixed Wine build nests ordinary BTCpuSimulate below its CPU save area. */
+        target64->R12 = (uintptr_t)teb64;
+        target64->R13 = cpu_area + 4;
+        target64->R14 = cpu_area - 0x730;
+    }
+    target64->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
+    target64->SegCs = wow64_native_cs;
+    __asm__ volatile("mov %%ss, %0" : "=r"(target64->SegSs));
+    target64->Rip = (uintptr_t)wow64_host_landing_x86;
     target64->Rsp = source32->Esp;
-    target64->Rcx = source32->Esp;
     target64->Rdx = source32->Eip;
     target64->Rax = source32->Eax;
     target64->Rbx = source32->Ebx;
@@ -430,11 +600,8 @@ static void wow64_native_context_x86_to_amd64(const WOW64_CONTEXT *source32,
     target64->Rsi = source32->Esi;
     target64->Rdi = source32->Edi;
     target64->EFlags = source32->EFlags;
-    if ((flags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT &&
-        (source32->ContextFlags & WOW64_CONTEXT_EXTENDED_REGISTERS) == WOW64_CONTEXT_EXTENDED_REGISTERS) {
-        memcpy(&target64->FltSave, source32->ExtendedRegisters, 160 + 8 * 16);
-        memcpy(&target64->MxCsr, source32->ExtendedRegisters + 24, sizeof(target64->MxCsr));
-    }
+    memcpy(&target64->FltSave, source32->ExtendedRegisters, 160 + 8 * 16);
+    memcpy(&target64->MxCsr, source32->ExtendedRegisters + 24, sizeof(target64->MxCsr));
 }
 
 static __declspec(noreturn) void wow64_native_context_landing(wow64_thread_context_t *env)
@@ -443,15 +610,12 @@ static __declspec(noreturn) void wow64_native_context_landing(wow64_thread_conte
     *(uintptr_t *)_AddressOfReturnAddress() = 0;
     CONTEXT *host = env->host_context;
     if (env->x86_host) {
-        void *storage = __builtin_alloca(guest_length);
-        CONTEXT *target = wow64_context_initialize_storage(storage, host->ContextFlags);
-        wow64_native_context_x86_to_amd64(env->x86_host, host,
-            (uintptr_t)wow64_host_landing_x86, target);
+        CONTEXT target = {0};
+        wow64_native_context_x86_to_amd64(env->x86_host, &target);
         env->x86_host = NULL;
-        env->work = NULL;
         env->cpu = NULL;
-        host->ContextFlags = 0;
-        host = target;
+        wow64_context_switch(env, NULL, NULL, NULL, &target);
+        __builtin_unreachable();
     }
     wow64_context_switch(env, NULL, NULL, NULL, host);
     __builtin_unreachable();
