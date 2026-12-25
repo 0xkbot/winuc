@@ -1,0 +1,17 @@
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -692,8 +692,11 @@ NTSTATUS WINAPI wow64_NtContinueEx( UINT *args )
+     pBTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, context );
+ 
+     while (frame && frame->wow_context != context) frame = frame->prev_frame;
+-    NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST] = frame ? frame->prev_frame : NULL;
+-    if (frame) NtContinueEx( frame->context, cont_args );
++    if (frame)
++    {
++        NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST] = frame->prev_frame;
++        NtContinueEx( frame->context, cont_args );
++    }
+ 
+     if ((UINT_PTR)cont_args > 0xff)
+         alertable = cont_args->ContinueFlags & KCONTINUE_FLAG_TEST_ALERT;

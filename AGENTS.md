@@ -58,7 +58,7 @@ WinUc 在同一进程中衔接 Unicorn 仿真与真实 Windows 执行。每个�
 
 样本专用分析策略由外部 Python 项目决定，后端提供执行与已确认的共同能力。内置采集限于[跨进程写入归档](docs/modules/L2-runtime/handler/memory_hook.md#跨进程写入归档)；其余脱壳、OEP、导入恢复、dump 和产物处理归仓库外代码。Python 不实现 handler，不增加 RPC 或会话。
 
-停止继续和真实 Windows callback 要延续同一逻辑 CPU，所以每个真实线程只有一个存活的 Uc，执行开始、停止和返回不发布或撤销其引用。唯一 Uc 槽在 HOST 后端静态 TLS 的内嵌 `record` 中；全局身份链在配对期间借用该记录，供跨线程 Get/Set 和 Suspend/Resume 定位。HOST/GUEST 与真实线程一一配对；Uc 关闭只清 Uc 槽及缓存登记，解除配对时摘链并关闭身份句柄，记录随静态 TLS 回收。
+停止继续和真实 Windows callback 要延续同一逻辑 CPU，所以每个真实线程只有一个存活的 Uc，执行开始、停止和返回不发布或撤销其引用。唯一 Uc 槽在 HOST 后端静态 TLS 的内嵌 `record` 中；全局身份链在配对期间借用该记录，供跨线程 Get/Set 和 Suspend/Resume 定位以及 RUN 正常完成后等待受管工作线程。RUN 的目标执行和等待共用原超时预算，范围和时序见[运行结束时等待工作线程](docs/modules/L2-runtime/thread.md#运行结束时等待工作线程)。HOST/GUEST 与真实线程一一配对；Uc 关闭只清 Uc 槽及缓存登记，解除配对时摘链并关闭身份句柄，记录随静态 TLS 回收。
 
 两端需要访问同一份后端线程元数据，而非各存一份。该数据以 HOST 后端模块静态 TLS 为权威，GUEST 借用定位，不另用 FLS 保存；资源直接归 Uc 或所属模块 TLS，不设统一实例中转。布局、接口和期限见[后端 TLS 定位](docs/modules/L2-runtime/thread.md#后端-tls-定位)及[实例状态](docs/modules/L2-runtime/execute.md#实例状态)。
 

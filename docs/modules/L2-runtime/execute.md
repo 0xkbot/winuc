@@ -286,6 +286,14 @@ flowchart TD
 
 `unicorn-code-hook-size.patch` 在生成 CODE 回调时取得长度参数对应的 TCG 操作，由译码出口直接回填。接管实例在非法或未知编码处报告已消费的字节数。译码因指令超过 15 字节而结束时，长度为 `0`。
 
+### 寄存器倒数循环
+
+接管实例的 x86 TCG 按当前 GUEST 的代码段和译码出的操作宽度识别 32 位及 64 位寄存器倒数。支持从块首开始的 `LEA reg,[reg-1] → TEST reg,reg → JNZ 块首`，以及头块仅含 `DEC reg → JMP`、目标块仅含 `JNZ 头块` 的双块循环。参与识别的指令须按实际译码只执行相应的寄存器、标志和分支操作。双块的查找和失效沿[翻译块缓存](memory/cache.md#倒数循环的双块匹配)。
+
+原 TB 入口和退出请求检查通过后，在首条原指令前将大于 `1` 的同宽计数推进至 `1`。接下来的原指令完成最后一轮、设置实际标志并决定跳转，`DEC` 保留原 CF。入口为 `0` 时原指令执行回绕，本轮之后按回边入口的实际计数处理。32 位写寄存器沿原译码的高半部语义。
+
+覆盖循环内指令或块入口的执行 hook、活动 `count`、循环内的 `until` 或多出口、断点和单步继续逐条执行。跳出循环的落点经原入口处理。`timeout` 使用原真实计时器，异步退出沿原 TB 边界消费，停留位置取实际已执行到的指令边界。RDTSCP 忙等、内存轮询和 Windows 等待沿各自执行路径。
+
 ### 指令能力
 
 接管实例上 `RDTSC` / `RDTSCP` 的计数取 [time_tsc](time.md#时间视图公共声明)（`RDTSCP` 的 ECX 沿 Unicorn 原值）。`unicorn-win-vex.patch` 在接管实例的 VEX 译码入口保留 BMI1 / BMI2 编码，其余 VEX 编码走非法指令路径。hook 未处理且属于本后端异常处理范围时，按[事件处理](#事件处理)投递 `STATUS_ILLEGAL_INSTRUCTION`；CPUID 特性交集见 [hardware 的处理器能力](handler/hardware/hardware.md#处理器能力与-cpuid)，原生 API 内部的 AVX 由真实 CPU 执行。

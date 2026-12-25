@@ -103,7 +103,7 @@ GetThreadContext 需要 THREAD_GET_CONTEXT，SetThreadContext 需要 THREAD_SET_
 
 ```c
 /* 全局线程记录的唯一身份链与叶锁，归 runtime/thread.c。
- * 身份叶锁内只定位/维护记录及 Uc 槽，不访问 guest 内容或分配释放资源。 */
+ * 身份叶锁内定位/维护记录及 Uc 槽，并可为 RUN 等待复制已登记的线程句柄。 */
 static runtime_thread_record_t * thread_record_head;
 static SRWLOCK thread_index_lock = SRWLOCK_INIT;
 
@@ -235,9 +235,24 @@ flowchart TD
 
 已配对线程退出时，无论 Uc 槽是否有值，都在结束实例消费者后调用 [`call_close(&tls->call)`](api.md#调用记录释放)。该接口只回收调用记录。线程日志句柄由 `runtime_thread_detach` 关闭，之后才由 context [解除配对](context.md#配对环境建立与回收)。
 
-身份叶锁只保护记录链、身份字段和 Uc 槽；缓存字段使用 cache 叶锁。锁内不运行 Uc、不切域、不访问 guest 或调用分配 API，各类资源操作在锁外完成。跨线程查询仅借用记录，不延长目标寿命；样本负责 Get/Set、Suspend/Resume 及目标生命周期同步，具体时序见[线程控制](handler/thread.md#线程控制)。
+身份叶锁只保护记录链、身份字段和 Uc 槽；缓存字段使用 cache 叶锁。锁内不运行 Uc、不切域、不访问 guest、不等待线程退出。RUN 等待持锁复制链上受保护的身份句柄，随后在锁外等待和关闭副本。线程控制查询仅借用记录，不延长目标寿命；样本负责 Get/Set、Suspend/Resume 及目标生命周期同步，具体时序见[线程控制](handler/thread.md#线程控制)。
 
 配对、HOST 存储及线程资源取得的实际失败沿[失败边界](#失败边界)处理；样本句柄请求错误仍由原 Windows API 返回。系统终止和通知范围见 [DllMain](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain)。
+
+### 运行结束时等待工作线程
+
+RUN 正常完成后，当前 HOST 从身份链选择其它仍登记内部 Uc 的线程。内部 Uc 由首次受管 NX 建立，其实例没有由公开构造分配的 GUEST 栈。判断使用已有 Uc 槽及栈的所有权，线程来历以受管接入为准。脚本启动且按同一路径接入的线程也在范围内。尚未执行受管代码的挂起线程和全程原生执行的线程没有该登记。
+
+```mermaid
+flowchart LR
+    RUN["loader_run 正常完成"] --> FIND["身份锁内定位其它内部 Uc<br/>复制本次等待的身份句柄"]
+    FIND -->|链上没有候选| DONE["等待完成"]
+    FIND -->|取得句柄| WAIT["锁外等待 Windows 线程对象并关闭副本"]
+    WAIT -->|线程发出信号| FIND
+    WAIT -->|预算用尽| TIMEOUT["RUN 返回超时"]
+```
+
+Windows 线程对象发出信号后继续查找，等待期间已登记的新线程也参与。各次等待共用 RUN 的剩余预算，预算耗尽时直接观察候选线程对象的信号。复制和等待的实际失败沿 common 致命边界。线程沿系统流程调度和退出，线程退出前的 Uc 清理及摘链由原 detach 路径完成。等待者只持有临时可等待句柄。依据 [WaitForSingleObject](https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject) 与 [线程退出信号](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-exitthread)。
 
 ### 静态 TLS 寻址视图
 

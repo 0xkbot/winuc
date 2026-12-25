@@ -1,6 +1,7 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
 #include "runtime.h"
+#include "qemu/timer.h"
 #include <wchar.h>
 
 __declspec(thread) runtime_host_tls_t runtime_host_tls_block;
@@ -53,6 +54,58 @@ runtime_thread_record_t * runtime_thread_find(HANDLE handle)
         }
     ReleaseSRWLockShared(&thread_index_lock);
     return found;
+}
+
+static HANDLE thread_wait_handle(const runtime_thread_record_t * self)
+{
+    HANDLE process = GetCurrentProcess();
+    HANDLE thread = NULL;
+    DWORD duplicate_error = ERROR_SUCCESS;
+    AcquireSRWLockShared(&thread_index_lock);
+    for (runtime_thread_record_t * record = thread_record_head; record; record = record->next) {
+        uc_engine * uc = record->runtime_thread_uc;
+        if (record != self && uc && !uc->win_stack_allocation_base) {
+            if (!DuplicateHandle(process, record->identity_handle, process, &thread, SYNCHRONIZE, FALSE, 0))
+                duplicate_error = GetLastError();
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&thread_index_lock);
+    if (duplicate_error != ERROR_SUCCESS)
+        common_failure_fatal("runtime_failure operation=DuplicateHandle(thread wait) error=%u", (unsigned)duplicate_error);
+    return thread;
+}
+
+static DWORD thread_wait(HANDLE thread, bool limited, uint64_t budget_us, uint64_t start_ns)
+{
+    if (!limited) return WaitForSingleObject(thread, INFINITE);
+    for (;;) {
+        uint64_t elapsed_us = ((uint64_t)get_clock() - start_ns) / 1000;
+        uint64_t remaining_us = elapsed_us < budget_us ? budget_us - elapsed_us : 0;
+        uint64_t milliseconds = remaining_us / 1000 + (remaining_us % 1000 != 0);
+        if (milliseconds < INFINITE) return WaitForSingleObject(thread, (DWORD)milliseconds);
+        DWORD result = WaitForSingleObject(thread, INFINITE - 1);
+        if (result != WAIT_TIMEOUT) return result;
+    }
+}
+
+bool runtime_thread_wait(uint64_t timeout_us, uint64_t target_ns)
+{
+    runtime_host_tls_t * tls = common_thread_tls();
+    uint64_t target_us = target_ns / 1000;
+    uint64_t budget_us = target_us < timeout_us ? timeout_us - target_us : 0;
+    uint64_t start_ns = (uint64_t)get_clock();
+    for (;;) {
+        HANDLE thread = thread_wait_handle(&tls->record);
+        if (!thread) return true;
+        DWORD result = thread_wait(thread, timeout_us != 0, budget_us, start_ns);
+        DWORD wait_error = result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+        if (!CloseHandle(thread))
+            common_failure_fatal("runtime_failure operation=CloseHandle(thread wait) error=%u", (unsigned)GetLastError());
+        if (result == WAIT_FAILED)
+            common_failure_fatal("runtime_failure operation=WaitForSingleObject(thread) error=%u", (unsigned)wait_error);
+        if (result == WAIT_TIMEOUT) return false;
+    }
 }
 
 void runtime_thread_open(void)

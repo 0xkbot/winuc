@@ -45,6 +45,10 @@ static bool trace_write_chunk(HANDLE file, const char *bytes, DWORD size, DWORD 
     return WriteFile(file, bytes, size, written, NULL) != FALSE;
 }
 
+#ifdef _WIN64
+/* A guest handler can supply a misaligned stack. Align this frame before its calls. */
+__attribute__((force_align_arg_pointer, noinline))
+#endif
 void trace_vlog(const char * format, va_list args)
 {
     DWORD tid = GetCurrentThreadId();

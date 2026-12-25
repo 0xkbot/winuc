@@ -353,7 +353,7 @@ PE32 后端初始化时调用一次 `SetProcessDEPPolicy(PROCESS_DEP_ENABLE | PR
 
 后端不为此建立初始化预检或主动拒绝路径，也不关闭影子栈或绕过系统判定；该承载前提由运行环境满足，不代表启用影子栈的进程获得接管支持。实际交接若产生原生异常，交 Windows 处理；内部现场安装系统调用若实际返回失败，沿已有安装失败边界处理，不保证返回 Python。系统策略字段见 [PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-process_mitigation_user_shadow_stack_policy)。guest 的 mitigation 请求仍交给 Windows，见[进程](handler/process.md#进程与反调试)。
 
-WoW64 x86 承载宿主不以 NX 兼容方式启动。`scripts/make-x86-host.ps1` 在同一 Python 目录生成清除 `IMAGE_DLLCHARACTERISTICS_NX_COMPAT` 的 `python-host.exe`，其余文件沿用原包。后端不检查宿主 PE 头与执行标志；DEP/NX 及 SEH 分派前提由宿主满足。处理器地址与异常链的合法性由真实 Windows 分派器判断，后端不 hook 或修改系统判定。
+WoW64 x86 使用清除 `IMAGE_DLLCHARACTERISTICS_NX_COMPAT` 的 [WinUc Python 宿主](../../guide.md#winuc-python-宿主)。DEP/NX 及 SEH 分派前提由宿主满足。处理器地址与异常链的合法性由真实 Windows 分派器判断。
 
 项目固定 Wine 以新 WoW64 承载 PE32，Windows 兼容异常分派由 Wine 完成。Windows 的 0x30 执行标志要求不作为 Wine 的数值前提；后端不读取或补造这些标志来拒绝样本，DEP/NX 实际失效按现有内部失败边界处理。
 

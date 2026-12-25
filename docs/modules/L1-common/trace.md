@@ -23,6 +23,8 @@ void trace_vlog(const char * format, va_list args);
 void wow64_native_trace(const char * format, ...);
 ```
 
+PE32+ 的 `trace_vlog` 在函数序言对齐自身的 AMD64 栈帧，再读取 tid/QPC、格式化和写入。`va_list` 继续引用调用方交付的原有参数槽。日志返回时恢复入口栈位置，handler 沿原 GUEST 调用帧继续。对齐由 clang-cl 生成，允许普通干预日志处理样本以偏移 8 字节的栈进入 handler 的调用。
+
 ### 通道与目录声明
 
 ```c

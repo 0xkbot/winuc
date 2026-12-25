@@ -7,7 +7,8 @@
  * 资源取得/装载失败由原 uc_close 回收已取得实例。 */
 uc_err loader_init(uc_engine * uc, const wchar_t * path, uint64_t base, uc_win_info * info);
 /* 同线程 HOST；初始化及目标沿同一 GUEST 帧，停止保留现场及栈。
- * arguments 只借用本次入场；completed 表示实际完成，非函数返回值。 */
+ * arguments 只借用本次入场；timeout 为目标与正常完成后等待共用的微秒预算，零不限时。
+ * completed 表示目标或初始化及线程等待均已完成。 */
 uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
     size_t count, bool init, uint64_t until, uint64_t timeout, int * completed);
 /* HOST、无项目锁、非 VEH；恢复本 Uc 的主模块身份后释放实例自有资源。

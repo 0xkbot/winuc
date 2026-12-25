@@ -19,6 +19,9 @@ class TestWow64CrossMode(unittest.TestCase):
         kernel32.VirtualFree.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong)
         kernel32.GetCurrentProcess.restype = ctypes.c_void_p
         kernel32.FlushInstructionCache.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+        query_counter = ctypes.windll.ntdll.NtQueryPerformanceCounter
+        query_counter.argtypes = (ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64))
+        query_counter.restype = ctypes.c_long
 
         page, low, high = 0x1000, 0x30000000, 0x241000000
         compat, amd64 = 0x23, 0x33
@@ -29,9 +32,10 @@ class TestWow64CrossMode(unittest.TestCase):
             native64, native_return64, native_return32 = native + 0x20, native + 0x60, native + 0x90
             wide_result, low_result, r9 = 0x1234567801020304, 0xabcdefff, 0x1020304050607080
 
-            # Native x86 transfers into AMD64. The AMD64 GUEST hits the managed high page.
+            # The AMD64 GUEST hits NX while R14 holds a GUEST value.
             ctypes.memmove(native, b"\xea" + struct.pack("<IH", native64, amd64), 7)
-            code = (b"\x48\xb8" + struct.pack("<Q", wide_result) + b"\x49\xb9" + struct.pack("<Q", r9)
+            code = (bytes.fromhex("4d 89 f2 4d 31 f6")  # mov r10, r14; xor r14, r14
+                    + b"\x48\xb8" + struct.pack("<Q", wide_result) + b"\x49\xb9" + struct.pack("<Q", r9)
                     + b"\x49\xbb" + struct.pack("<Q", high) + b"\x41\xff\xe3")
             ctypes.memmove(native64, code, len(code))
 
@@ -55,7 +59,8 @@ class TestWow64CrossMode(unittest.TestCase):
                 uc.reg_write(x86.UC_X86_REG_GDTR, (0, gdt, len(descriptors) - 1, 0))
                 uc.reg_write(x86.UC_X86_REG_CS, compat)
                 uc.mem_write(low, b"\xb8" + struct.pack("<I", native) + b"\xff\xe0")
-                uc.mem_write(high, b"\x49\xbb" + struct.pack("<Q", native_return64) + b"\x41\xff\xe3")
+                uc.mem_write(high, b"\x4d\x89\xd6"  # mov r14, r10
+                             + b"\x49\xbb" + struct.pack("<Q", native_return64) + b"\x41\xff\xe3")
                 uc.mem_write(landing32, b"\x90\x90")
 
                 registers = (x86.UC_X86_REG_CS, x86.UC_X86_REG_RSP, x86.UC_X86_REG_RAX, x86.UC_X86_REG_R9)
@@ -63,6 +68,9 @@ class TestWow64CrossMode(unittest.TestCase):
                 observed = []
 
                 def observe(engine, address, _size, _data):
+                    if address == high:
+                        # The x86 HOST must enter WoW64 using its original work stack.
+                        self.assertEqual(query_counter(ctypes.byref(ctypes.c_int64()), None), 0)
                     if address in (high, landing32):
                         self.assertIs(engine, uc)
                         observed.append((address, engine.reg_read_batch(registers)))

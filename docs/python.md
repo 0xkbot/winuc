@@ -6,7 +6,7 @@
 
 ## 平台与对象
 
-从 `unicorn` 导入 `Uc`、`UcError` 和 `UC_*`，从 `unicorn.x86_const` 导入寄存器标识。Windows Python（包括通过 Wine 启动的 Windows Python）构造 `UC_ARCH_X86` 实例时自动启用 Windows 接管，x86 与 x64 均使用同一个 `Uc` 类。其它宿主及架构使用原 Unicorn 实现。
+从 `unicorn` 导入 `Uc`、`UcError` 和 `UC_*`，从 `unicorn.x86_const` 导入寄存器标识。Windows Python（包括通过 Wine 启动的 Windows Python）构造 `UC_ARCH_X86` 实例时自动启用 Windows 接管，x86 与 x64 均使用同一个 `Uc` 类。WinUc 默认通过[专用 Python 宿主](guide.md#winuc-python-宿主)使用系统交付的管理员令牌。其它宿主及架构使用原 Unicorn 实现。
 
 Windows 接管下，每个真实线程只有一个存活的 Uc；在所属线程构造、执行、继续和关闭，真实 Windows callback 复用该线程的 Uc。停止或执行返回保留线程 TLS 中的 Uc 引用，不把对象迁移到另一线程。Windows wheel 包含对应位数的 DLL；非 Windows 使用该平台原始 UC 库。
 
@@ -73,13 +73,13 @@ def run(self, entry=None, args=None, *, init=True, until=None, timeout=None) -> 
 | `args` | 整数或指针参数的序列。`None` 使用入口默认参数：DLL PE 入口为模块、`DLL_PROCESS_ATTACH` 和后端准备的本次临时 CONTEXT，EXE PE 入口为 PEB，raw 和其它目标无参数；`()` 明确表示不传参数 |
 | `init` | 默认 `True`，先执行全部初始 TLS，DLL 再调用 PE 入口完成初始化；省略 `entry` 时 DLL 入口不重复调用。显式 `False` 跳过前置初始化。每次 `True` 都会重新初始化，raw 没有前置动作 |
 | `until` | 目标执行到该 VA、尚未执行该位置指令时停止；`None` 或 `0` 不限地址 |
-| `timeout` | 目标执行的真实时间上限，单位为微秒；`None` 或 `0` 不限时。前置初始化及 DLL 启动入口改写后的自动续行不受这份地址、时间限制 |
+| `timeout` | 目标执行与正常完成后的工作线程等待共用的真实时间预算，单位为微秒；`None` 或 `0` 不限时。前置初始化和 DLL 启动入口改写后的自动续行不消耗预算；仅初始化时，等待可使用全部预算 |
 
 每次 `run` 按后端构建的 ABI 建立新启动调用，并为该启动调用选择本构建的代码段。PE32 使用 x86 cdecl/stdcall 栈布局，64 位按值整数须拆为两个栈字，目标地址须能由 x86 调用寻址。PE32+ 使用 Windows x64 的参数寄存器和栈布局。字符串、缓冲区和结构体由脚本持有并传地址，直到目标调用结束。当前逻辑模式下的继续执行、浮点、向量或特殊调用约定用 `emu_start` 操作当前现场。
 
-没有默认入口且未指定非零 `entry` 时，`run` 只执行所请求的前置初始化；没有前置动作时直接完成。
+没有默认入口且未指定非零 `entry` 时，`run` 执行所请求的前置初始化，再进入工作线程等待。
 
-`run` 在目标正常返回或无目标的调用正常完成时返回 `True`，达到地址、超时或主动停止时返回 `False`。布尔结果表示本次调用是否完成。目标的实际返回值通过 `reg_read` 或 `mem_read` 读取。由后端自动准备参数的 DLL PE 入口返回 FALSE 时抛出 `UcError(UC_ERR_MAP)`。以 `init=False` 且传入显式 `args` 调用同一入口时，函数按普通目标执行，返回零也可正常完成。其他真实线程继续由 Windows 调度，线程同步由样本和脚本安排。
+`run` 在目标或初始化正常完成后，等待当前进程已接入仿真的工作线程退出。范围包括持有内部 Uc 的其它线程，以受管 NX 接入为准。Python 启动的线程若以同一方式接入，也在范围内。等待结束返回 `True`。达到地址、主动停止或执行超时时直接返回 `False`，继续在途调用可用 `emu_start`。工作线程等待超时也返回 `False`，此时目标已返回，可读取其实际返回值，仍在运行的线程继续由 Windows 调度。脚本应保留这些线程仍在使用的资源。目标的实际返回值通过 `reg_read` 或 `mem_read` 读取。由后端自动准备参数的 DLL PE 入口返回 FALSE 时抛出 `UcError(UC_ERR_MAP)`。以 `init=False` 且传入显式 `args` 调用同一入口时，函数按普通目标执行，返回零也可正常完成。线程等待的实际范围和句柄期限见[运行结束时等待工作线程](modules/L2-runtime/thread.md#运行结束时等待工作线程)。
 
 调用已知 DLL 函数的例子如下。`target_rva` 和函数原型需要由分析者提供；此处约定它接收一个缓冲区指针和长度：
 
@@ -135,7 +135,7 @@ uc.emu_start(uc.reg_read(UC_X86_REG_RIP), until_va)
 
 `until` 在仿真到达该地址时停止，`count` 只统计该实例的仿真指令。`timeout` 从本次公开 emu_start 调用开始计时，原生 API 执行期间也计时；Windows 调用阻塞时，停止请求保留至控制返回后端后处理，不强行中断原 API。
 
-`emu_stop`、地址退出、指令数和超时只控制当前 Uc 的执行。公开 `emu_start` 或 `run` 返回后，其它真实线程仍按 Windows 调度运行；继续当前 Uc 不改变其它线程的挂起状态。样本显式调用 SuspendThread/ResumeThread 时，挂起计数、调度和实际结果仍按 Windows 原契约执行，目标上下文的交接顺序见 [thread handler](modules/L2-runtime/handler/thread.md#线程职责)；线程和共享数据的同步由样本及脚本负责，Get/SetContext 的调用时机和具体使用也属于样本；目标在原生 Windows 调用中时同样如此。内部线程 Uc 没有用户 hook，公开实例的 hooks、until 和 count 只覆盖该实例的仿真执行。
+`emu_start` 的执行限制和 `emu_stop` 只控制当前 Uc 的执行。公开调用返回后仍存活的线程按 Windows 调度运行；继续当前 Uc 不改变其它线程的挂起状态。样本显式调用 SuspendThread/ResumeThread 时，挂起计数、调度和实际结果仍按 Windows 原契约执行，目标上下文的交接顺序见 [thread handler](modules/L2-runtime/handler/thread.md#线程职责)；线程和共享数据的同步由样本及脚本负责，Get/SetContext 的调用时机和具体使用也属于样本；目标在原生 Windows 调用中时同样如此。内部线程 Uc 没有用户 hook，公开实例的 hooks、until 和 count 只覆盖该实例的仿真执行。
 
 ## 内存、寄存器与 CPU context
 
@@ -315,14 +315,14 @@ u = Uc(UC_ARCH_X86, mode, path=sys.argv[1])
 print("completed:", u.run(init=True))
 # u.run(init=False)            # 跳过前置初始化，目标仍为 PE 入口
 # u.run(entry=target_rva, args=(pointer, 123), init=False,
-#       until=stop_address, timeout=5_000_000)  # 目标最多运行 5 秒
+#       until=stop_address, timeout=5_000_000)  # 目标和线程等待共用 5 秒
 u.close()
 ```
 
 在部署目录中运行：
 
 ```powershell
-.\python-x64\python.exe app/dll_init.py app/sample.dll
+.\python-x64\python-host.exe app/dll_init.py app/sample.dll
 ```
 
 Wine 环境用项目 Wine 启动同一 Windows Python，完整命令见[安装与运行](guide.md#wine-构建与运行)。

@@ -69,10 +69,10 @@ WinUc 的后端是 Windows DLL，运行时使用与目标同位数的 **Windows 
 
 | 平台 | Python 与目标 | WinUc 模式 |
 |---|---|---|
-| Windows 10、Windows 11 x64 / 固定 Wine x64 | x64 Windows Python + x64 样本 | `UC_MODE_64` |
+| Windows 10、Windows 11 x64 / 固定 Wine x64 | x64 Windows `python-host.exe` + x64 样本 | `UC_MODE_64` |
 | Windows WoW64 / Wine 新 WoW64 | x86 Windows `python-host.exe` + x86 样本 | `UC_MODE_32` |
 
-x86 样本需要在 WoW64 环境中运行，并使用仓库脚本生成的 `python-host.exe`，操作见 [x86 Python 宿主](docs/guide.md#x86-python-宿主)。Wine 使用项目固定提交构建的修补版 12.0-rc2，具体提交、补丁和部署命令见 [Wine 部署](docs/guide.md#wine-构建与运行)。
+x64 和 x86 任务均使用对应位数的 [WinUc Python 宿主](docs/guide.md#winuc-python-宿主)，由系统在进程启动时处理管理员权限。x86 样本在 WoW64 中运行。Wine 使用项目固定提交构建的修补版 12.0-rc2，具体提交、补丁和部署命令见 [Wine 部署](docs/guide.md#wine-构建与运行)。
 
 取得本项目构建的 x64 wheel 后，用 x64 Windows Python 安装。以下 PowerShell 示例约定 Python 在 `C:\Python-x64`，当前目录中已有对应 wheel：
 
@@ -139,7 +139,7 @@ uc.run()                         # 默认：先执行初始 TLS 和 DLL 初始�
 # uc.run(entry=target_rva, init=False)  # 已初始化后，直接调用 image_base + target_rva
 ```
 
-同样的调用支持 DLL。构造只装载映像并准备环境；`run()` 默认执行初始 TLS 和 DLL 初始化，默认 DLL 入口不重复调用。`run()` 自动提供 DLL 启动 CONTEXT，并在入口成功返回后处理启动入口改写。正常完成返回 `True`，达到地址、超时或通过 `emu_stop` 停止时返回 `False`。执行错误会抛出 `UcError`，Python hook 中的异常也会重新抛回脚本。EXE 调用 ExitProcess 会直接结束承载 Python 进程。
+同样的调用支持 DLL。构造只装载映像并准备环境；`run()` 默认执行初始 TLS 和 DLL 初始化，默认 DLL 入口不重复调用。`run()` 自动提供 DLL 启动 CONTEXT，并在入口成功返回后处理启动入口改写。目标或初始化正常完成后，`run()` 等待已接入仿真的工作线程，目标执行与等待共用 `timeout`。等待完成返回 `True`，达到停止地址、超时或通过 `emu_stop` 停止时返回 `False`。执行错误会抛出 `UcError`，Python hook 中的异常也会重新抛回脚本。EXE 调用 ExitProcess 会直接结束承载 Python 进程。
 
 任意目标函数可用 `run(entry=rva, args=...)` 调用；需要特殊调用约定时，由脚本准备寄存器和栈，以 `uc.win_info.image_base + rva` 定位后使用 `emu_start` 执行。初始化、DLL 启动参数、暂停继续及错误行为完整定义在 [run 接口](docs/python.md#run)。
 

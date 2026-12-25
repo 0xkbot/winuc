@@ -143,6 +143,10 @@ void runtime_thread_entry(void);
 void runtime_thread_register(uc_engine * uc);
 void runtime_thread_unregister(void);
 runtime_thread_record_t * runtime_thread_find(HANDLE handle);
+/* Current HOST after RUN completes. Both timing values are durations.
+ * timeout_us is the shared budget (zero means unlimited) and target_ns is already spent.
+ * Returns false on expiry while a worker is still active. May block without a project lock. */
+bool runtime_thread_wait(uint64_t timeout_us, uint64_t target_ns);
 /* HOST 内层已停，非 VEH、无项目锁。out 容纳 id 指定的整个寄存器。 */
 void runtime_reg_read(uc_engine * uc, int id, void * out);
 void runtime_exception_init(void);

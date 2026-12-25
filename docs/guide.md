@@ -14,10 +14,10 @@ Unicorn 固定为 **2.1.4**。构建得到的后端是 Windows DLL，在 Windows
 
 | 目标 | Python 宿主 | 后端产物 | 初始化模式 |
 |---|---|---|---|
-| Windows / Wine x64 | x64 Windows Python | x64 `unicorn.dll` | `UC_MODE_64` |
+| Windows / Wine x64 | x64 Windows `python-host.exe` | x64 `unicorn.dll` | `UC_MODE_64` |
 | Windows WoW64 / Wine 新 WoW64 x86 | x86 Windows `python-host.exe` | x86 `unicorn.dll` | `UC_MODE_32` |
 
-x86 Python 宿主按 [Windows 安装指南](#x86-python-宿主)生成。宿主在 DEP、异常分派和 CET 方面的要求见[平台约束](modules/L2-runtime/exception.md#平台约束)。Wine 环境使用项目固定提交构建的修补版 12.0-rc2，具体提交及补丁见 [Wine 构建与部署](#wine-构建与运行)。x64 和新 WoW64 x86 任务使用同一套 Wine 安装目录；其中的 Unix 组件为 x64，Windows 组件同时包含两种位数。
+两种位数的 WinUc 任务均通过[专用 Python 宿主](#winuc-python-宿主)以管理员权限启动。宿主在 DEP、异常分派和 CET 方面的要求见[平台约束](modules/L2-runtime/exception.md#平台约束)。Wine 环境使用项目固定提交构建的修补版 12.0-rc2，具体提交及补丁见 [Wine 构建与部署](#wine-构建与运行)。x64 和新 WoW64 x86 任务使用同一套 Wine 安装目录；其中的 Unix 组件为 x64，Windows 组件同时包含两种位数。
 
 运行机需要所构建 DLL 使用的 Visual C++ Runtime 和 UCRT，按目标位数部署。版本要求见 [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170)。
 
@@ -165,16 +165,18 @@ C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`
 
 以下步骤使用独立部署目录，在同一个 PowerShell 会话中执行。
 
-### x86 Python 宿主
+<a id="x86-python-宿主"></a>
 
-在 Windows 上，从仓库根目录对完整的 32 位 Python 安装目录运行：
+### WinUc Python 宿主
+
+从仓库根目录为两套 Windows Python 生成 `python-host.exe`。生成器复制同目录的 `python.exe`，将副本嵌入清单的执行级别设为 `requireAdministrator`，并为 x86 副本清除 `IMAGE_DLLCHARACTERISTICS_NX_COMPAT`。x86 标志的依据见[平台约束](modules/L2-runtime/exception.md#平台约束)。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/make-x86-host.ps1 `
-    -PythonDir 'C:\Python-x86'
+& 'C:\Python-x64\python.exe' scripts/make-python-host.py 'C:\Python-x64\python.exe'
+& 'C:\Python-x86\python.exe' scripts/make-python-host.py 'C:\Python-x86\python.exe'
 ```
 
-脚本在同目录生成 `python-host.exe`，清除该副本的 `IMAGE_DLLCHARACTERISTICS_NX_COMPAT`；其余 Python 文件继续使用原目录内容。Windows WoW64 和 Wine 新 WoW64 的 x86 启动命令均使用这个宿主。机制依据见[平台约束](modules/L2-runtime/exception.md#平台约束)。
+Windows 依据系统 UAC 策略处理提升，下面的执行命令在管理员 PowerShell 会话中运行。固定 Wine 在宿主进程启动时根据清单安装已提升的 Windows 令牌，在 Python 开始执行脚本前完成。WinUc 和样本共用该进程的真实令牌。[Windows 应用清单](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests#trustinfo)
 
 ### 部署文件与 Windows 启动
 
@@ -185,7 +187,7 @@ runtime/
 ├── wheels/
 │   ├── unicorn-2.1.4+winuc.2-py3-none-win_amd64.whl
 │   └── unicorn-2.1.4+winuc.2-py3-none-win32.whl
-├── python-x64/python.exe
+├── python-x64/python-host.exe
 ├── python-x86/python-host.exe
 └── app/
     ├── basic.py
@@ -207,13 +209,13 @@ Windows x64 安装并运行：
 ```powershell
 & "$runtimeRoot\python-x64\python.exe" -m pip install `
     .\wheels\unicorn-2.1.4+winuc.2-py3-none-win_amd64.whl
-& "$runtimeRoot\python-x64\python.exe" app/basic.py
+& "$runtimeRoot\python-x64\python-host.exe" app/basic.py
 ```
 
 Windows WoW64 x86 安装并运行：
 
 ```powershell
-& "$runtimeRoot\python-x86\python-host.exe" -m pip install `
+& "$runtimeRoot\python-x86\python.exe" -m pip install `
     .\wheels\unicorn-2.1.4+winuc.2-py3-none-win32.whl
 & "$runtimeRoot\python-x86\python-host.exe" app/basic.py
 ```
@@ -266,6 +268,7 @@ bash scripts/build-wine.sh src/third_party/wine build/wine-context
 | 补丁 | 当前固定源码中的职责 |
 |---|---|
 | `wine-amd64-exception-flags.patch` | [AMD64 软件异常分派](modules/L2-runtime/exception.md#wine-amd64-软件异常分派)时清除分派器的 TF、DF、AC，保留故障现场 |
+| `wine-wow64-apc-continue.patch` | [WoW64 APC 续行](windows/wow64.md#apc系统回调与嵌套执行)时按匹配的 x86 `CONTEXT` 更新 APC 链 |
 | `wine-registry-output.patch` | [注册表失败输出](modules/L2-runtime/handler/registry.md#输出与编码) |
 | `wine-peb-affinity.patch` | [Wine 亲和性兼容](modules/L2-runtime/handler/process.md#wine-亲和性兼容) |
 
@@ -284,15 +287,19 @@ export WINEARCH=win64
 
 "$wine_root/bin/wineboot" -u
 cd "$runtime_root"
+"$wine_root/bin/wine" "$runtime_root/python-x64/python.exe" \
+    "$repo_root/scripts/make-python-host.py" "$runtime_root/python-x64/python.exe"
 "$wine_root/bin/wine" "$runtime_root/python-x64/python.exe" -m pip install \
     wheels/unicorn-2.1.4+winuc.2-py3-none-win_amd64.whl
-"$wine_root/bin/wine" "$runtime_root/python-x64/python.exe" app/basic.py
+"$wine_root/bin/wine" "$runtime_root/python-x64/python-host.exe" app/basic.py
 ```
 
 同一 prefix 下安装并运行新 WoW64 x86：
 
 ```sh
-"$wine_root/bin/wine" "$runtime_root/python-x86/python-host.exe" -m pip install \
+"$wine_root/bin/wine" "$runtime_root/python-x86/python.exe" \
+    "$repo_root/scripts/make-python-host.py" "$runtime_root/python-x86/python.exe"
+"$wine_root/bin/wine" "$runtime_root/python-x86/python.exe" -m pip install \
     wheels/unicorn-2.1.4+winuc.2-py3-none-win32.whl
 "$wine_root/bin/wine" "$runtime_root/python-x86/python-host.exe" app/basic.py
 ```
@@ -326,14 +333,14 @@ PE32 还在独立子进程内触发 AMD64 HOST 复制的真实访问违例，观
 
 ```powershell
 & "$runtimeRoot\python-x86\python-host.exe" tests/test_uc_state.py
-& "$runtimeRoot\python-x64\python.exe" tests/test_uc_state.py
+& "$runtimeRoot\python-x64\python-host.exe" tests/test_uc_state.py
 ```
 
 Wine 沿用[启动 Windows Python](#启动-windows-python)中的环境变量和专用 prefix。
 
 ```sh
 "$wine_root/bin/wine" "$runtime_root/python-x86/python-host.exe" tests/test_uc_state.py
-"$wine_root/bin/wine" "$runtime_root/python-x64/python.exe" tests/test_uc_state.py
+"$wine_root/bin/wine" "$runtime_root/python-x64/python-host.exe" tests/test_uc_state.py
 ```
 
 ### WoW64 功能回归
@@ -343,12 +350,12 @@ Windows WoW64 与固定 Wine 分别运行以下 PE32 场景，预期结果沿用
 | 场景 | 预期外部结果 |
 |---|---|
 | x86 HOST 从同一 Uc 调用 AMD64 算术例程 | 真实返回帧在受管页触发 NX，往返均经 AMD64 HOST 落点，沿原 x86 HOST 帧继续。同一 Uc 获得交回的 AMD64 寄存器及栈位置。 [CPU 状态用例](../tests/test_uc_state.py) |
-| GUEST 在原生执行中切换 x86/AMD64 后触发 NX | 交回进入与 NX 来源同位数的 HOST 落点，沿原 HOST 帧继续，同一 Uc 合入来源有效组。 [跨模式用例](../tests/test_wow64_cross_mode.py) |
+| GUEST 在原生执行中切换 x86/AMD64 后触发 NX | 交回进入与 NX 来源同位数的 HOST 落点，沿原 HOST 帧继续，同一 Uc 合入来源有效组。AMD64 GUEST 改写 `R14` 后交回时，x86 HOST 仍可沿原 WoW64 工作帧执行系统调用。 [跨模式用例](../tests/test_wow64_cross_mode.py) |
 | 首次 AMD64 受管 NX | PE32 模块 TLS 已发布的线程从原 RIP 开始仿真。Uc 已关闭时复用线程配对，系统交付的有效 AVX 高半部可随 Uc 再次切出。 [线程接入用例](../tests/test_wow64_thread_start.py) |
 | TEB 字段保存与安装 | AMD64 GUEST 读写自身栈边界和错误值，交回后 HOST 恢复自己的栈边界和错误值。 [TEB 环境用例](../tests/test_wow64_teb_state.py) |
 | AMD64 NT 入口控制正在仿真 AMD64 GUEST 的 PE32 线程 | Suspend 后用 GetContext 读取 Uc 的 GUEST 现场，通过 SetContext 修改后 Resume，观察同一 Uc 消费修改。 [线程控制用例](../tests/test_wow64_thread_control.py) |
 | AMD64 仿真故障和系统回调 | 系统沿真实异常及回调链执行，受管入口交回同一 Uc。 [原生故障用例](../tests/test_wow64_native_fault.py) |
-| PE32 x86 可警报等待收到 x86 APC | 系统沿原 x86 分派帧执行受管回调，由同一 Uc 仿真，等待结果由实际平台交付。 [APC 用例](../tests/test_wow64_apc.py) · [Windows 与固定 Wine 的 APC 恢复路径](windows/wow64.md#apc系统回调与嵌套执行) |
+| PE32 x86 可警报等待收到 x86 APC | 系统沿原 x86 分派帧执行受管回调，由同一 Uc 仿真。回调返回后，原 `SleepEx` 续行交付 `WAIT_IO_COMPLETION`。 [APC 用例](../tests/test_wow64_apc.py) · [Windows 与固定 Wine 的 APC 恢复路径](windows/wow64.md#apc系统回调与嵌套执行) |
 | x64 ntdll 普通调用和直接 syscall | 各入口按自身 ABI 消费参数，未纳入监控的有效服务继续执行，数值相同的服务号按来源 ABI 解释。 [NT 调用用例](../tests/test_wow64_nt_observation.py) |
 | 撤 X 页上的 x86 直接系统调用无 handler | 从 x86 可执行入口使用原参数和调用帧。平台实际正常返回时沿原控制流继续，进入受管代码后由同一 Uc 仿真。 [原生入口与续行契约](modules/L2-runtime/api.md#撤-x-指令的原生入口) |
 | 撤 X 页上的 AMD64 `SYSCALL` 无 handler | Windows 及启用 syscall user dispatch 的固定 Wine 使用原服务号、寄存器和调用帧。正常回到 `next_pc` 时 RCX 为同一地址，栈及实际结果保留。进入受管代码后由同一 Uc 仿真。 [NT 调用用例](../tests/test_wow64_nt_observation.py) |
@@ -447,7 +454,7 @@ Windows 接管下，API 调用名称、参数、结果、干预行为和后端�
 
 本节定义可选 Docker 部署环境的配置和任务生命周期，供部署方实现镜像及任务编排使用。仓库提供 Wine 构建和 Windows Python / wheel 安装入口，不直接提供本节所述镜像或容器编排程序。
 
-镜像采用 Ubuntu 24.04 `linux/amd64`，安装当前固定 Wine 版本的 Linux 运行依赖，并按 [Wine 指南](#wine-构建与运行)放入修补版 Wine。同时放入 x64 和 x86 两套完整的 Windows Python 目录，在各自目录安装对应 wheel；x86 目录使用 `python-host.exe` 启动。两种位数共用镜像和 win64 prefix；任务启动时选择对应解释器，x86 使用新 WoW64。构建镜像时以运行账户初始化干净 prefix，不装入样本。
+镜像采用 Ubuntu 24.04 `linux/amd64`，安装当前固定 Wine 版本的 Linux 运行依赖，并按 [Wine 指南](#wine-构建与运行)放入修补版 Wine。同时放入 x64 和 x86 两套完整的 Windows Python 目录，在各自目录安装对应 wheel 并生成[专用宿主](#winuc-python-宿主)。两种位数共用镜像和 win64 prefix。任务选择对应位数的 `python-host.exe`，x86 使用新 WoW64。构建镜像时以运行账户初始化干净 prefix。
 
 干净 prefix 保留默认 Wine Mono 初始化，并通过真实 msiexec 静默安装两种架构的配套 Gecko MSI，使任务直接使用镜像中已安装的 HTML 引擎。安装失败使本次镜像构建失败，沿构建进程的退出状态和输出返回。
 
@@ -497,7 +504,7 @@ Wine 编译产物按固定源码和项目补丁复用。仅更新 WinUc 时替�
 
 ### 任务生命周期
 
-部署方创建本任务的卷和容器，在 `/work/run` 中调用 `/opt/wine/bin/wine`，由选定的 Windows Python 执行 `/input` 中的分析脚本。样本执行顺序及产物处理仍由外部 Python 脚本安排。
+部署方创建本任务的卷和容器，在 `/work/run` 中调用 `/opt/wine/bin/wine`，由选定的 `python-host.exe` 以已提升的 Windows 令牌执行 `/input` 中的分析脚本。Wine 在容器内以 `1000:1000` 运行。样本执行顺序及产物处理由外部 Python 脚本安排。
 
 Python 返回后，入口保存其退出状态，按 [Wine 进程结束命令](#启动-windows-python)结束本 prefix 的 Wine 进程，随后以保存的状态退出。任务默认超时为 180 秒（3 分钟），部署方可按单次任务覆盖。任务时限和人工取消由容器外的调用方执行 `docker stop`；使用有限的停止等待时间，等待结束后由 Docker 强制结束容器。
 

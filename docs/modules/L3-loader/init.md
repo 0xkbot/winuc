@@ -49,8 +49,9 @@ uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_ALLOC, 3), &base, size, perms);
 
 | 实际结果 | C 输出 | Python 行为 |
 |---|---|---|
-| 正常完成 | completed=1 | True；函数返回值从 CPU/内存读取 |
-| 地址、超时或 emu_stop | completed=0；保留 CPU 与在途帧 | False；以当前 PC 调用 emu_start 继续 |
+| 目标或初始化正常完成，工作线程等待完成 | completed=1 | True；函数返回值从 CPU/内存读取 |
+| 地址、目标执行超时或 emu_stop | completed=0；保留 CPU 与在途帧 | False；以当前 PC 调用 emu_start 继续 |
+| 工作线程等待超时 | completed=0；保留已返回的 CPU 现场，设置 UC_QUERY_TIMEOUT 对应状态 | False；可直接读取目标结果，仍存活的线程继续由系统调度 |
 | 由后端自动准备参数的 DLL PE 入口返回 FALSE | `UC_ERR_MAP` | UcError |
 | 样本执行异常 | hook 未消费则投递 Windows/Wine；到达系统未处理异常回调并交回本次 HOST 续行时为 UC_ERR_EXCEPTION | UcError；系统实际终止时不转换为返回 |
 | 调用控制或接口自身失败 | 原 uc_err | UcError；不等同于样本异常 |
@@ -154,9 +155,9 @@ NTSTATUS wow64_native_init(uint32_t context_offset, uint32_t nx_cpu_offset, uint
  * entry == 0 使用默认目标，否则是相对实际 image_base 的 RVA。
  * arguments == NULL 使用默认参数；否则传入 count 个 uint64_t 槽，count == 0 明确不传参。
  * init 为 true 时每次均执行初始 TLS 与 DLL 初始化（Python 默认 true）；false 跳过前置初始化。
- * 没有默认入口且 entry == 0 时只执行所请求的初始化，无动作则直接完成。
- * until 是 VA，timeout 是微秒，0 不限对应维度；二者只约束请求目标。
- * RUN 期间停用原分析 exits，公开返回后恢复；completed 只表示正常完成，不是函数返回值。
+ * 没有默认入口且 entry == 0 时执行所请求的初始化，再等待工作线程。
+ * until 是请求目标的 VA；timeout 是目标与正常完成后等待共用的微秒预算，0 不限对应维度。
+ * RUN 期间停用原分析 exits，执行核心返回后恢复；completed 表示目标或初始化及等待均已完成。
  * 停止、异常和 Python hook 异常按 C 控制接口的结果处理。 */
 uc_err loader_run(uc_engine * uc, uint64_t entry,
     const uint64_t * arguments, size_t count, bool init,
@@ -172,7 +173,7 @@ uc_err loader_run(uc_engine * uc, uint64_t entry,
 | context 默认启动入口 / 参数 | 本次 GUEST 启动调用的正常续行 / 当前 PEB；x86 写 EAX/EBX，x64 写 RCX/RDX |
 | 执行边界 | 不创建线程、不调用 RtlUserThreadStart、不安装整份 HOST CONTEXT |
 | 显式 args / 手动 emu_start | 不推断第三参数为 CONTEXT；init=True 的前置 DLL 入口仍自动准备 |
-| until / timeout / hook | 前两项只约束目标；前置初始化和自动入口不受其限制，hook 仍可停止 |
+| until / timeout / hook | until 只约束目标，timeout 由目标和返回前等待共用；前置初始化和自动入口不消耗预算，hook 仍可停止 |
 
 ### 线性启动控制流交接图
 
@@ -195,7 +196,7 @@ flowchart TD
 | DLL，entry 省略 | 仅执行 init 请求的 DLL 初始化及其可选自动入口，避免重复调用 |
 | 显式非零 entry | 相对实际 image_base 的 RVA；DLL 已用于前置初始化时仍另作目标调用 |
 | raw | 默认基址，无前置初始化 |
-| 无映像 | 必须显式提供目标；无目标时只完成请求的初始化，无动作则直接完成 |
+| 无映像 | 显式 entry 提供目标；无目标时由 HOST 直接进入工作线程等待 |
 
 callback 的 HOST/GUEST 往返见 [runtime 执行图](../L2-runtime/execute.md#函数控制流交接图)；分析停止及继续见 [runtime 执行边界](../L2-runtime/execute.md#执行边界)。
 
@@ -297,7 +298,9 @@ struct {
 
 启动完成时，实际正常返回的目标现场已由 `loader_call` 合入同一 Uc。该次启动随后设置已有 `uc_struct.emulation_done`，runtime 在同次交回 HOST 后、导入 NX 输入前退出执行循环。原 UC 收尾保持计时线程 join。公开 RUN 通过实际停止请求与返回错误区分完成。 `use_exits` 在本次 HOST RUN 帧保存并在返回或展开时恢复。目标调用前才安装 until 并启动计时线程。请求目标为自动准备参数的 DLL 入口时，在该入口实际返回后先结束限制，再消费其改写的自动入口。自动入口在 RUN 的 until/timeout 限制结束后执行。显式 args 交付给普通目标时，该目标的整数结果仅作为返回现场，DLL 初始化的 BOOL 语义仍归自动准备参数的调用。停止后新的 emu_start 使用自身控制参数，旧 GUEST 启动帧继续实际调用。
 
-`loader_run` 在进入执行核心前将 `win_run` 置 true，并在已有的 `__finally` 中清除，同时恢复 `use_exits`；它只表示当前公开控制的来源，不表示 GUEST 启动帧是否仍在途。`uc_win_run_target` 仅在该控制期间更新本次 `exits` 槽；后续 `emu_start` 中即使旧启动帧才到达目标或返回目标，也不改变该次执行限制。计时线程的存活直接使用原 Windows `qemu_thread_data`：本项目只有原 UC 计时器创建 QemuThread，创建时写入，join 时清除，不另存 started 标志。目标实际返回时暂置 `emulation_done`，停止并 join 已启动的计时线程，再清除此位继续自动入口或启动收尾；公开返回则在设置 `emulation_done` 后 join 尚存的计时线程，包含在目标调用前才启动、未由 `uc_emu_start_internal` 的 timeout 参数表达的 RUN 计时器。
+`loader_run` 在进入执行核心前将 `win_run` 置 true，并在已有的 `__finally` 中清除，同时恢复 `use_exits`；它只表示当前公开控制的来源，不表示 GUEST 启动帧是否仍在途。`uc_win_run_target` 仅在该控制期间更新本次 `exits` 槽；后续 `emu_start` 中即使旧启动帧才到达目标或返回目标，也不改变该次执行限制。计时线程的存活直接使用原 Windows `qemu_thread_data`。RUN 计时线程和实际目标耗时使用目标入场时的同一单调时钟起点。目标实际返回时采集结束时间，暂置 `emulation_done`，停止并 join 已启动的计时线程，再清除此位继续自动入口或启动收尾。公开停止时由原 UC 收尾 join 尚存的计时线程。
+
+执行核心正常完成、计时线程已结束且 HOST 已恢复执行控制后，`loader_run` 将原微秒预算与目标耗时交给 [runtime 等待工作线程](../L2-runtime/thread.md#运行结束时等待工作线程)。仅初始化或无启动动作时，目标耗时为零。等候中的所有线程共用剩余预算。到期仍有未退出的受管工作线程时，设置原 `timed_out` 并按超时结果返回，保留已完成的目标返回现场。地址停止、目标执行超时、主动停止和错误沿原执行返回路径。
 
 `runtime_image_module` 与 `runtime_image_path` 是 runtime 与 loader 共享的唯一映像事实：由 loader 在 PE 成功装载后唯一写入，process 策略与 loader 的后续调用直接借用同一存储。
 
@@ -332,4 +335,7 @@ uintptr_t win_image_identity_original;
 /* loader_run 写入，uc_win_run_target 同线程读取；
  * 只在本次公开 RUN 调用期间为 true，返回或展开时清除，不随 GUEST 帧跨暂停保留。 */
 bool win_run;
+/* RUN 私有计时值，单位为纳秒。目标计时开始时存单调时钟起点，
+ * 实际返回并 join 后存已用时间；未调用目标时为零。 */
+uint64_t win_run_target_ns;
 ```

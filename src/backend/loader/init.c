@@ -157,17 +157,19 @@ uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
     size_t count, bool init, uint64_t until, uint64_t timeout, int * completed)
 {
     *completed = 0;
+    uc->win_run_target_ns = 0;
+    uc_err error = UC_ERR_OK;
     uintptr_t target = (uintptr_t)(entry ? uc->win_image_base + entry : uc->win_entry);
     bool pe = uc->win_image_kind == UC_WIN_IMAGE_PE_EXE || uc->win_image_kind == UC_WIN_IMAGE_PE_DLL;
     if (!entry && init && uc->win_image_kind == UC_WIN_IMAGE_PE_DLL) target = 0;
-    if (!target && !(init && pe)) { *completed = 1; return UC_ERR_OK; }
+    if (!target && !(init && pe)) goto wait_threads;
     /* 原寄存器入口建立 Unicorn 的延迟 CPU，随后才可直接访问其现场。 */
 #if defined(_WIN64)
     uint64_t pc = 0;
-    uc_err error = uc_reg_read(uc, UC_X86_REG_RIP, &pc);
+    error = uc_reg_read(uc, UC_X86_REG_RIP, &pc);
 #else
     uint32_t pc = 0;
-    uc_err error = uc_reg_read(uc, UC_X86_REG_EIP, &pc);
+    error = uc_reg_read(uc, UC_X86_REG_EIP, &pc);
 #endif
     if (error != UC_ERR_OK) return error;
     runtime_host_tls_t * tls = common_thread_tls();
@@ -208,11 +210,15 @@ uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
     uc->win_run = true;
     __try {
         error = uc_emu_start_internal(uc, cpu.pc, 0, 0, 0);
-        *completed = error == UC_ERR_OK && !uc->stop_request;
     } __finally {
         uc->win_run = false;
         uc->use_exits = use_exits;
     }
+    if (error != UC_ERR_OK || uc->stop_request) return error;
+
+wait_threads:
+    uc->timed_out = !runtime_thread_wait(timeout, uc->win_run_target_ns);
+    *completed = !uc->timed_out;
     return error;
 }
 

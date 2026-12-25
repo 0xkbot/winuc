@@ -14,8 +14,11 @@ flowchart TD
     INFO --> RUN["init：loader_run / UC_CTL_WIN_RUN"]
     RUN --> FRAME[同一个真实 GUEST 启动帧：初始 TLS → DllMain → 改写后的自动入口 → 请求目标]
     FRAME --> EXEC[runtime：执行、Windows 原调用及 callback]
-    EXEC --> RESULT[正常完成或公开停止；停止保留当前 CPU 与在途帧]
-    RESULT -->|emu_start 继续| EXEC
+    EXEC -->|正常完成| WAIT["HOST 等待受管工作线程<br/>使用 RUN 剩余时间预算"]
+    EXEC -->|公开停止| STOP["保留当前 CPU 与在途帧"]
+    STOP -->|emu_start 继续| EXEC
+    WAIT --> RESULT[RUN 返回完成或等待超时]
+    STOP --> RESULT
     RESULT -->|调用方关闭实例| CLOSE[init：loader_close]
     CLOSE --> DETACH[image：loader_image_detach 恢复该 Uc 改写的主模块身份]
     DETACH --> RELEASE[runtime_close：释放实例自有资源]

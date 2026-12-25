@@ -169,7 +169,7 @@ sequenceDiagram
     Note over L,U: 线程配对环境和固定样本表保留至各自线程回收边界
 ```
 
-构造和开始执行分别由脚本控制；依赖 DLL 的初始化归 Windows 装载流程。`run` 的入口选择、RVA / VA 和 DLL 仅初始化行为见 [Python 接口](python.md#run)，启动调用栈见 [RUN 线性启动](modules/L3-loader/init.md#run-线性启动与-dll-context)。普通进程退出沿 Windows 原流程，不保证返回 Python。
+构造和开始执行分别由脚本控制；依赖 DLL 的初始化归 Windows 装载流程。`run` 的入口选择、RVA / VA 和 DLL 仅初始化行为见 [Python 接口](python.md#run)，启动调用栈见 [RUN 线性启动](modules/L3-loader/init.md#run-线性启动与-dll-context)。RUN 正常完成后由 HOST 使用共享的剩余时间预算[等待受管工作线程](modules/L2-runtime/thread.md#运行结束时等待工作线程)。普通进程退出沿 Windows 原流程，不保证返回 Python。
 
 ## 函数控制流交接图
 
@@ -204,7 +204,10 @@ flowchart TD
     SYSTEM -->|标准系统未处理入口回调| UNHANDLED["同一次 context_switch：GUEST → HOST<br/>正常返回 UC_ERR_EXCEPTION 通知 Python<br/>保留 pending 与在途 GUEST 帧"]
     UNHANDLED --> OUT
     SYSTEM -->|系统实际终止| TERMINATE["保持 Windows 原终止行为<br/>不保证返回 Python"]
-    LOOP -->|本次执行停止或完成| OUT["保留 TLS Uc，结束本次 HOST 帧<br/>原 UC 收尾及计时线程 join → Python"]
+    LOOP -->|本次执行停止或完成| OUT["保留 TLS Uc，结束本次 HOST 执行帧<br/>原 UC 收尾及计时线程 join"]
+    OUT -->|RUN 正常完成| WAIT["loader_run 等待受管工作线程"]
+    OUT -->|其它公开返回| RESULT[返回 Python]
+    WAIT --> RESULT
     CHANGE["实际写入 / 内存变更 / 缓存刷新"] --> CACHE["runtime_cache_invalidate / runtime_cache_flush<br/>→ 所属 HOST runtime_cache_sync"]
     CACHE --> LOOP
     WINDOWS["Windows 新线程首次受管 NX"] --> ROOT["context_first_landing：VEH 外 runtime_thread_open<br/>准备独立 HOST 栈及首次现场<br/>context_switch 恢复本位数 HOST → 取得唯一 Uc"]
