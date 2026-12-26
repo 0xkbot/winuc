@@ -4,6 +4,11 @@ enum {
 };
 
 #if defined(_WIN64)
+/** @brief 在 AMD64 原生入口槽内编码原指令及返回后所需的 RCX 恢复。
+ * @param pc 实际系统调用指令的地址。
+ * @param next_pc 该指令在原地址的下一条指令地址。
+ * @param entry 可写的槽内代码区，槽尾由调用方准备。
+ */
 static void syscall_entry_write_amd64(gaddr_t pc, gaddr_t next_pc, uint8_t * entry)
 {
     size_t size = (size_t)(next_pc - pc);
@@ -34,20 +39,27 @@ typedef struct syscall_entry_page {
 /* The carrier owns the process pool. Published pages live until exit. */
 static syscall_entry_page_t * syscall_entry_pages;
 
+/** @brief 回收未成功发布到进程级入口池的页。
+ * @param page 定义页内槽及其虚拟内存分配的记录，由此调用消费。
+ */
 static void syscall_entry_page_release(syscall_entry_page_t * page)
 {
     if (!VirtualFree(page->slots, 0, MEM_RELEASE))
-        common_failure_fatal("runtime_failure operation=VirtualFree(syscall entry) error=%u",
+        trace_failure_fatal("runtime_failure operation=VirtualFree(syscall entry) error=%u",
             (unsigned)GetLastError());
     common_free(page);
 }
 
+/** @brief 取得可执行入口页并准备每个槽的固定尾代码。
+ * @param page_count 分配的实际页面数。
+ * @return 带有已占用首槽的尚未发布页，由调用方发布或回收。
+ */
 static syscall_entry_page_t * syscall_entry_page_create(size_t page_count)
 {
-    size_t size = page_count * g_page_size;
+    size_t size = page_count * common_page_size;
     syscall_entry_slot_t * slots = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
     if (!slots)
-        common_failure_fatal("runtime_failure operation=VirtualAlloc(syscall entry) error=%u",
+        trace_failure_fatal("runtime_failure operation=VirtualAlloc(syscall entry) error=%u",
             (unsigned)GetLastError());
 
     /* mov byte ptr [rip+disp32], 0; jmp rcx. Both preserve flags. */
@@ -59,7 +71,7 @@ static syscall_entry_page_t * syscall_entry_page_create(size_t page_count)
     for (size_t slot = 0; slot < slot_count; ++slot)
         memcpy(slots[slot].tail, tail, sizeof(tail));
     if (!FlushInstructionCache(GetCurrentProcess(), slots, size))
-        common_failure_fatal("runtime_failure operation=FlushInstructionCache(syscall tails) error=%u",
+        trace_failure_fatal("runtime_failure operation=FlushInstructionCache(syscall tails) error=%u",
             (unsigned)GetLastError());
 
     syscall_entry_page_t * page = common_alloc(sizeof(*page));
@@ -72,6 +84,9 @@ static syscall_entry_page_t * syscall_entry_page_create(size_t page_count)
     return page;
 }
 
+/** @brief 从可用池中领取原生入口槽，必要时发布新页。
+ * @return 已占用的槽，供本次调用写入可执行入口。
+ */
 static syscall_entry_slot_t * syscall_entry_reserve(void)
 {
     while (true) {
@@ -97,6 +112,12 @@ static syscall_entry_slot_t * syscall_entry_reserve(void)
     }
 }
 
+/** @brief 生成同实际指令 ABI 的原生执行入口并刷新指令缓存。
+ * @param pc 原系统调用指令地址。
+ * @param next_pc 原指令下一条的地址。
+ * @param amd64 原指令是否处于 AMD64 模式，供 PE32 承载选择写入路径。
+ * @return 本次生成的可执行代码地址。
+ */
 static gaddr_t syscall_entry_emit(gaddr_t pc, gaddr_t next_pc, bool amd64)
 {
     syscall_entry_slot_t * slot = syscall_entry_reserve();
@@ -105,7 +126,7 @@ static gaddr_t syscall_entry_emit(gaddr_t pc, gaddr_t next_pc, bool amd64)
     syscall_entry_write_amd64(pc, next_pc, code);
 #else
     if (amd64) {
-        wow64_api_syscall_write(pc, next_pc, code);
+        wow64_call_amd64_api_syscall_write(pc, next_pc, code);
     } else {
         size_t size = (size_t)(next_pc - pc);
         memcpy(code, (const void *)(uintptr_t)pc, size);
@@ -115,7 +136,7 @@ static gaddr_t syscall_entry_emit(gaddr_t pc, gaddr_t next_pc, bool amd64)
     }
 #endif
     if (!FlushInstructionCache(GetCurrentProcess(), code, sizeof(slot->code)))
-        common_failure_fatal("runtime_failure operation=FlushInstructionCache(syscall entry) error=%u",
+        trace_failure_fatal("runtime_failure operation=FlushInstructionCache(syscall entry) error=%u",
             (unsigned)GetLastError());
     return (gaddr_t)(uintptr_t)code;
 }

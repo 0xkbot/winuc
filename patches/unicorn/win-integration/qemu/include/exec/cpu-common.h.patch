@@ -1,0 +1,23 @@
+diff --git a/qemu/include/exec/cpu-common.h b/qemu/include/exec/cpu-common.h
+index 28ba0e0..b31e86f 100644
+--- a/qemu/include/exec/cpu-common.h
++++ b/qemu/include/exec/cpu-common.h
+@@ -25,9 +25,18 @@ enum device_endian {
+ #endif
+ 
+ /* address in the RAM (different from a physical address) */
++#if defined(_WIN32)
++/* WinUc uses real guest addresses as managed translation-page keys, including
++ * the native half of WoW64 in a PE32 HOST. RAM offsets remain integers; host
++ * pointers and TLB addends keep their own uintptr_t representation. */
++typedef uint64_t ram_addr_t;
++#  define RAM_ADDR_MAX UINT64_MAX
++#  define RAM_ADDR_FMT "%" PRIx64
++#else
+ typedef uintptr_t ram_addr_t;
+ #  define RAM_ADDR_MAX UINTPTR_MAX
+ #  define RAM_ADDR_FMT "%" PRIxPTR
++#endif
+ 
+ /* memory API */
+ 

@@ -12,10 +12,13 @@ runtime 将执行、线程环境、上下文切换、异常、真实内存、reg
 
 | 源码声明位置 | 所属功能与消费者 |
 |---|---|
-| `runtime.h` | 统一交付 [execute](execute.md) 的执行与 Unicorn 集成声明、[thread](thread.md) 的真实线程记录、唯一 TLS 组合布局及跨模块执行协作声明 |
-| `context/context.h` | [context](context.md) 的 CPU 格式、环境、切换与原生调用点声明 |
-| `memory/memory.h` | [memory](memory/memory.md) 的内存与 region 接口；[cache](memory/cache.md) 的登记布局及 HOST 消费接口、实际访存辅助调用 |
-| `api/api.h` | [api](api.md) 的函数项、登记宏、查询及通用格式化入口；签名图与 call 的服务号解析、实际 ABI、统一调用记录、准备和返回观察 |
+| `execute.h` | [执行入口、Unicorn 接入和本轮退出输入](execute.md) |
+| `thread.h` | [真实线程记录、唯一 TLS 组合布局和线程资源](thread.md) |
+| `exception.h` / `time.h` | [异常事实、转换与投递](exception.md)和[共享时间视图](time.md) |
+| Unicorn 补丁的 `uc_priv.h` | Unicorn 内部接口，包括 [内层退出请求](execute.md#uc-执行核心内部声明) |
+| `context/state.h` / `context/environment.h` / `context/context.h` | [CPU 与系统现场格式、配对环境、切换和 NX 落点](context.md) |
+| `memory/` 下的 `memory.h`、`region.h`、`cache.h`、`access.h`、`atomic.h`、`uc_memory.h` | [分配、受管范围、缓存、实际访存、原子操作及 UC 内存接口](memory/memory.md) |
+| `api/api.h` / `api/registration.h` / `api/signature.h` / `api/call.h` | [导出及服务号索引、静态登记、签名图、调用准备与返回观察](api.md) |
 | `handler/hardware/hardware.h` | [hardware](handler/hardware/hardware.md) 的唯一画像与跨入口数据生成接口；目录内部类型归 hardware_query.c |
 | `handler/wbem/wbem.h` / `handler/wbem/wbem_int.h` | [wbem](handler/wbem/wbem.md) 的初始化、方法槽索引，以及 WMI 模块内共享的 schema、计划与对象协作 |
 | `handler/dxgi.h` | [dxgi](handler/dxgi.md) 的初始化、方法槽索引与同原型 GetDesc 接口 |
@@ -24,7 +27,9 @@ region 的表根、读者计数和叶锁由 region.c 文件私有持有；时间
 
 ### WoW64 源码与资源入口
 
-PE32 的 WoW64 专用单元位于 `src/backend/runtime/wow64/`。`runtime.h` 交付 PE32 固定入口，`native.h` 交付 AMD64 单元按本机 ABI 调用的声明。硬件画像的 `hardware_topology.c` 和 `hardware_device.c` 按各自 SDK 布局编译，供两种 ABI 消费同一份画像。 [硬件画像](handler/hardware/hardware.md) · [AMD64 对象承载](../../guide.md#amd64-对象承载)
+跨模块接口以职责模块开头。分配与真实地址字节读写使用 `memory_`，仿真访问使用 `memory_access_`，UC 适配使用 `uc_memory_`。自有 handler 使用 `hook_<模块>_<方法>`。编译期选择使用大写宏，结构体字段结合所属类型表达含义。Unicorn 公开类型、Python 继承接口、Windows SDK 与链接器符号沿用各自契约。
+
+PE32 的 WoW64 专用单元位于 `src/backend/runtime/wow64/`。PE32 固定入口与 AMD64 本机声明按 context、memory、exception、API、ntdll 绑定及基础资源的职责交付。硬件画像的 `hardware_topology.c` 和 `hardware_device.c` 按各自 SDK 布局编译，供两种 ABI 消费同一份画像。 [硬件画像](handler/hardware/hardware.md) · [AMD64 对象承载](../../guide.md#amd64-对象承载)
 
 | `wow64/` 文件 | 所属主题 |
 |---|---|
@@ -42,34 +47,34 @@ PE32 的 WoW64 专用单元位于 `src/backend/runtime/wow64/`。`runtime.h` 交
 AMD64 原生对象用已绑定的 x64 ntdll 分配和释放。低表版本及交给 PE32 日志消费者的缓冲由 PE32 所有者取得和回收。原生 ntdll 的映像及其直接导出由系统装载器持有。 [表版本所有权](memory/region.md#wow64-产品的表归属) · [日志缓冲的归还](api.md#pe32-的-amd64-nt-观察)
 
 ```c
-/* wow64/native.h，AMD64。本机对象经 x64 ntdll 取得及归还，释放原分配基址。 */
-void *wow64_native_alloc(uint64_t size);
-void wow64_native_free(void *allocation);
+/* wow64/common.h，AMD64。本机对象经 x64 ntdll 取得及归还，释放原分配基址。 */
+void *wow64_amd64_alloc(uint64_t size);
+void wow64_amd64_free(void *allocation);
 /* 当前 ABI 帧固定调用 PE32 私有堆。PE32 消费者也可按其既有堆接口归还。 */
-void *wow64_x86_alloc(uint64_t size);
-void wow64_x86_free(void *allocation);
-/* 已绑定的 x64 ntdll 映像及直接导出借用至进程退出。 */
-void *wow64_ntdll_export(const char *name);
-const BYTE *wow64_ntdll_image(void);
+void *wow64_call_x86_alloc(uint64_t size);
+void wow64_call_x86_free(void *allocation);
+/* wow64/ntdll.h。已绑定的 x64 ntdll 映像及直接导出借用至进程退出。 */
+void *wow64_amd64_ntdll_export(const char *name);
+const BYTE *wow64_amd64_ntdll_image(void);
 /* AMD64 展开转发入口借用 x64 ntdll 的 __C_specific_handler。 */
-extern void *wow64_c_specific_handler;
+extern void *wow64_amd64_c_specific_handler;
 ```
 
 ## 主线位置与协作图
 
 ```mermaid
 flowchart TD
-    LOAD["loader：image_pe_init / image_raw_init<br/>装载映像，准备实例与执行输入"] --> EXEC["execute：runtime_init / run / uc_emu_start<br/>uc_emu_start_internal → runtime_execute"]
-    THREAD["thread：runtime_thread_open / runtime_thread_register<br/>唯一 Uc、身份索引、独立栈与 TLS 视图"] --> EXEC
+    LOAD["loader：image_pe_init / image_raw_init<br/>装载映像，准备实例与执行输入"] --> EXEC["execute：run / uc_emu_start<br/>uc_emu_start_internal → runtime_execute"]
+    THREAD["thread：runtime_thread_register / runtime_thread_init_guest<br/>唯一 Uc、CPU 初态、独立栈与 TLS 视图"] --> EXEC
     EXEC --> CPU["Unicorn：uc->vm_start 执行当前 Uc CPU"]
-    CPU --> ACCESS["memory：uc_memory / runtime_memory_query<br/>页面与访问语义"]
+    CPU --> ACCESS["memory：uc_memory / memory_access_query<br/>页面与访问语义"]
     ACCESS --> READ["region：按值取得执行归属；消费真实 Windows 页状态"]
     READ --> CPU
     CHANGES["loader / 内存 handler / 脚本：真实系统内存操作完成"] --> MEMORY["memory：region 归属、NX 与权限完成"]
     MEMORY --> REGION["region：发布实际范围变化"]
     MEMORY --> CACHE["完成点：runtime_cache_invalidate / runtime_cache_flush<br/>→ 所属 HOST runtime_cache_sync"]
     CACHE --> CPU
-    CPU -->|进入原生目标| ADDRESS["call_prepare_native：按实际 ABI 和真实地址定位函数项"]
+    CPU -->|进入原生目标| ADDRESS["call_prepare_ordinary：按实际 ABI 和真实地址定位函数项"]
     CPU -->|系统调用指令| SERVICE["call_prepare_syscall：按实际 ABI 和服务号定位函数项"]
     ADDRESS --> CALL["同一调用准备与 handler<br/>共用 call_state_t / call_pending_t 日志记录"]
     SERVICE --> CALL
@@ -88,7 +93,7 @@ flowchart TD
     STOP -->|继续：emu_start| EXEC
     STOP -->|公开关闭| CLOSE["loader_close：恢复本实例主模块身份<br/>runtime_close 释放实例资源后由原 UC 销毁"]
     ERROR --> STOP
-    WINDOWS["Windows 新线程首次受管 NX"] --> ROOT["context_first_landing：VEH 外 runtime_thread_open<br/>取得唯一 Uc 并 runtime_thread_register"]
+    WINDOWS["Windows 新线程首次受管 NX"] --> ROOT["VEH 外 runtime_thread_open(ORIGIN_GUEST)<br/>切到 HOST 后取得或登记唯一 Uc，再导入现场"]
     ROOT --> EXEC
 ```
 

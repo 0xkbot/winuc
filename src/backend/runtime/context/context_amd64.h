@@ -1,8 +1,14 @@
 #ifndef WINUC_CONTEXT_AMD64_H
 #define WINUC_CONTEXT_AMD64_H
-#include "context.h"
 #include <string.h>
+#include "backend/runtime/context/state.h"
 
+/**
+ * @brief 读取 AMD64 段选择子的属性及界限，并使用本次实际线性基址。
+ * @param[out] segment 接收段选择子、基址、界限和属性。
+ * @param selector 系统现场的段选择子。
+ * @param base 调用者已确定的实际线性基址。
+ */
 static inline void context_amd64_segment_read(runtime_cpu_segment_t *segment, WORD selector, gaddr_t base)
 {
     unsigned attributes = 0, limit = 0;
@@ -13,6 +19,14 @@ static inline void context_amd64_segment_read(runtime_cpu_segment_t *segment, WO
     *segment = (runtime_cpu_segment_t){base, limit, attributes, selector};
 }
 
+/**
+ * @brief 将 AMD64 系统现场的有效控制、整数、段和浮点组并入 GUEST CPU。
+ * @param[in,out] cpu 接收实际有效组，保持其余逻辑寄存器。
+ * @param source 系统交付的 AMD64 CONTEXT。
+ * @param flags 本次实际有效组。
+ * @param fs_base 当前实际 FS 线性基址。
+ * @param gs_base 当前实际 GS 线性基址。
+ */
 static inline void context_amd64_read(runtime_cpu_state_t *cpu, const CONTEXT *source,
     DWORD flags, gaddr_t fs_base, gaddr_t gs_base)
 {
@@ -39,6 +53,11 @@ static inline void context_amd64_read(runtime_cpu_state_t *cpu, const CONTEXT *s
     }
 }
 
+/**
+ * @brief 将 GUEST CPU 的控制、整数、段和浮点组写入 AMD64 系统现场。
+ * @param cpu 借用的 GUEST 数值现场。
+ * @param[in,out] target 目标 CONTEXT，由 ContextFlags 指定写入组。
+ */
 static inline void context_amd64_write(const runtime_cpu_state_t *cpu, CONTEXT *target)
 {
     DWORD flags = target->ContextFlags;

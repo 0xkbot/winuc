@@ -1,0 +1,67 @@
+diff --git a/qemu/fpu/softfloat.c b/qemu/fpu/softfloat.c
+index 0e7938d..651f284 100644
+--- a/qemu/fpu/softfloat.c
++++ b/qemu/fpu/softfloat.c
+@@ -665,6 +665,13 @@ static inline float64 float64_pack_raw(FloatParts p)
+ #include "softfloat-specialize.inc.c"
+ 
+ /* Canonicalize EXP and FRAC, setting CLS.  */
++/**
++ * @brief 规范化拆解后的浮点指数和尾数，判定数值类别，并按浮点环境报告次正规输入。
++ * @param part 刚从位模式拆解出的浮点数各部分。
++ * @param parm 实际格式的阶码偏置、阶码上限和尾数位宽等常量。
++ * @param [in,out] status 当前浮点模式和异常标志，决定次正规输入清零或单独报告。
++ * @return 完成分类和数值规范化的浮点部分。
++ */
+ static FloatParts sf_canonicalize(FloatParts part, const FloatFmt *parm,
+                                   float_status *status)
+ {
+@@ -684,6 +691,9 @@ static FloatParts sf_canonicalize(FloatParts part, const FloatFmt *parm,
+             part.cls = float_class_zero;
+             part.frac = 0;
+         } else {
++            if (status->report_denormal_operand) {
++                float_raise(float_flag_input_denormal, status);
++            }
+             int shift = clz64(part.frac) - 1;
+             part.cls = float_class_normal;
+             part.exp = parm->frac_shift - parm->exp_bias - shift + 1;
+@@ -3387,22 +3397,34 @@ float16 float16_squash_input_denormal(float16 a, float_status *status)
+     return a;
+ }
+ 
++/**
++ * @brief 按浮点环境标志处理单精度次正规输入。
++ * @param a 待处理的 IEEE 单精度位模式。
++ * @param status 提供次正规输入报告和清零模式，也接收浮点异常标志。
++ * @return 启用输入清零且输入为次正规数时返回同符号零，否则保留输入。
++ */
+ float32 float32_squash_input_denormal(float32 a, float_status *status)
+ {
+-    if (status->flush_inputs_to_zero) {
++    if (status->flush_inputs_to_zero || status->report_denormal_operand) {
+         FloatParts p = float32_unpack_raw(a);
+-        if (parts_squash_denormal(p, status)) {
++        if (parts_squash_denormal(p, status) && status->flush_inputs_to_zero) {
+             return float32_set_sign(float32_zero, p.sign);
+         }
+     }
+     return a;
+ }
+ 
++/**
++ * @brief 按浮点环境标志处理双精度次正规输入。
++ * @param a 待处理的 IEEE 双精度位模式。
++ * @param status 提供次正规输入报告和清零模式，也接收浮点异常标志。
++ * @return 启用输入清零且输入为次正规数时返回同符号零，否则保留输入。
++ */
+ float64 float64_squash_input_denormal(float64 a, float_status *status)
+ {
+-    if (status->flush_inputs_to_zero) {
++    if (status->flush_inputs_to_zero || status->report_denormal_operand) {
+         FloatParts p = float64_unpack_raw(a);
+-        if (parts_squash_denormal(p, status)) {
++        if (parts_squash_denormal(p, status) && status->flush_inputs_to_zero) {
+             return float64_set_sign(float64_zero, p.sign);
+         }
+     }

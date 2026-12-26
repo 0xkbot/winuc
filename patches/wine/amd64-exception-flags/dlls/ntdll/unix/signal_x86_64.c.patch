@@ -1,0 +1,28 @@
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index c50ad63..5c05806 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -1551,6 +1551,14 @@ void call_raise_user_exception_dispatcher( struct thread_data *data )
+ /***********************************************************************
+  *           call_user_exception_dispatcher
+  */
++/**
++ * @brief 在 AMD64 用户栈保存故障记录和现场，准备进入 KiUserExceptionDispatcher。
++ * 只在实际分派入口的 EFlags 中清除 TF、DF 和 AC，供用户处理器消费的故障现场保留这些标志。
++ * @param data 当前真实线程的 Wine 运行数据，用于定位系统调用现场。
++ * @param rec 本次复制到异常栈的 Windows 异常记录。
++ * @param context 故障时的用户态 CONTEXT，提供原栈指针和需要交付的寄存器组。
++ * @return 安装线程 CONTEXT 的 NTSTATUS。
++ */
+ NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_RECORD *rec, CONTEXT *context )
+ {
+     struct syscall_frame *frame = get_syscall_frame( data );
+@@ -1578,6 +1586,8 @@ NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_REC
+     frame->rbp = stack->context.Rbp;
+     frame->rsp = (ULONG64)stack;
+     frame->rip = (ULONG64)pKiUserExceptionDispatcher;
++    /* Match hardware dispatch without changing the saved user context. */
++    frame->eflags &= ~(0x100 | 0x400 | 0x40000);
+     frame->restore_flags |= CONTEXT_CONTROL;
+     return status;
+ }

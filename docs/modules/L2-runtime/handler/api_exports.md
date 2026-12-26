@@ -14,7 +14,7 @@
 
 下表是编译期静态登记清单。每个候选在对应 DLL 的静态 handler 表中有一项普通定义。模块装载时按名称匹配实际导出。转发解析成功后，目标已有直接 hook 时使用目标的绑定，否则实际目标可继承转发记录的 hook 与签名；同址别名共用最终绑定。Zw* 与 Nt* 同址时经实际地址命中同一导出函数项。解析范围见[导出解析](../../L1-common/pe.md#导出解析)和[地址查询](../api.md#方法绑定与地址查询)。
 
-有具名签名的普通入口用 `API_EXPORT` 引用本原型生成的签名。SystemFunction033 用 `API_EXPORT_UNSIGNED` 登记入口，实际返回后只打印 API 名称。旧 msvcrt 的字面 `time` 别名直接填写同一 `api_export_define_t` 布局，名称仍为 `time`，入口及签名复用本构建真实的 `_time32` / `_time64` 项；完整声明和宽度依据见 [CRT 时间入口](time.md#接口与调用约束)。
+有具名签名的普通入口用 `API_EXPORT` 引用本原型生成的签名。SystemFunction033 用 `API_EXPORT_NO_SIGNATURE` 登记入口，实际返回后只打印 API 名称。旧 msvcrt 的字面 `time` 别名直接填写同一 `api_export_define_t` 布局，名称仍为 `time`，入口及签名复用本构建真实的 `_time32` / `_time64` 项；完整声明和宽度依据见 [CRT 时间入口](time.md#接口与调用约束)。
 
 线程创建 API 和 CRT 创建入口不建立仅为预登记服务的 HOOK。它们的实际调用、句柄、调度和生命周期交 Windows/CRT；名称、参数和返回值仍沿普通导出识别及通用日志路径处理。线程只有实际接入执行或首次 NX 时才取得后端资源。
 
@@ -83,11 +83,11 @@ UI 与 crypto 行按实际装载模块导出登记；Timeout 原型与行为边�
 
 PE32 的 AMD64 NT 干预使用上表已登记的 `Nt*` handler 清单与本进程 x64 ntdll 实际导出的交集。内存、线程、进程、系统信息、注册表、时间、设备和卷的原函数均按 AMD64 SDK 原型调用，沿用各主题的策略和成功消费边界。其它具名 `Nt*`、`Zw*` 导出继续进入普通地址观察。AMD64 `SYSCALL` 使用同一 ABI 的显式服务号登记，普通导出的自动签名关联只用于地址观察。
 
-AMD64 处理单元使用相同的登记宏，以 AMD64 布局生成 `api_export_module_t` 和 `api_export_define_t`。`wow64_native_api_initialize` 从实际 x64 ntdll 导出建立普通和 syscall 索引，并回填普通定义的 `function`。同一个 NT 的普通入口与指令入口进入同一 AMD64 handler 主体，原地址从普通定义取得。PE32 所有者访问和调用准备分别见 [handler 主线角色](handler.md#主线角色)和[调用准备](../api.md#调用准备与日志)。
+AMD64 处理单元使用相同的登记宏，以 AMD64 布局生成 `api_export_module_t` 和 `api_export_define_t`。`wow64_amd64_api_init` 从实际 x64 ntdll 导出建立普通和 syscall 索引，并回填普通定义的 `function`。同一个 NT 的普通入口与指令入口进入同一 AMD64 handler 主体，原地址从普通定义取得。PE32 所有者访问和调用准备分别见 [handler 主线角色](handler.md#主线角色)和[调用准备](../api.md#调用准备与日志)。
 
 ## 静态登记宏
 
-实际同原型 handler 和登记定义归所属 API 主题。普通导出以 `API_EXPORT_MODULE` 交付 `API_EXPORT` 或 `API_EXPORT_UNSIGNED` 候选。需要调用原目标时，handler 使用所属 DLL 表的具名项读取 `function->target`。不同的实际地址分别登记各自的原目标，可以共用处理逻辑。名称来自导出标识符，具名签名按实际 ABI 引用。完整结构与宏声明见 [api](../api.md#函数项与静态登记接口)。
+实际同原型 handler 和登记定义归所属 API 主题。普通导出以 `API_EXPORT_MODULE` 交付 `API_EXPORT` 或 `API_EXPORT_NO_SIGNATURE` 候选。需要调用原目标时，handler 使用所属 DLL 表的具名项读取 `function->target`。不同的实际地址分别登记各自的原目标，可以共用处理逻辑。名称来自导出标识符，具名签名按实际 ABI 引用。完整结构与宏声明见 [api](../api.md#函数项与静态登记接口)。
 
 ```c
 enum { KERNEL32_VIRTUAL_ALLOC, KERNEL32_EXPORT_COUNT };
@@ -197,7 +197,7 @@ x86 展开按 `runtime_host_tls_t`、`runtime_thread_record_t` 与 `uc_engine` �
             ".set .Lhandler_arg%=, .Lhandler_arg%= + 1\n.endr\n" \
             "call %c[target]\nmovl -8(%%ebp), %%ecx\nmovl %%ebp, %%esp\npopl %%ebp\npushl %%ecx\npopfl\nretl\n" \
             : : [tls] "i"(common_thread_tls), [target] "i"(body), \
-                [uc] "i"(offsetof(runtime_host_tls_t, record.runtime_thread_uc)), \
+                [uc] "i"(offsetof(runtime_host_tls_t, record.uc)), \
                 [next] "i"(offsetof(uc_engine, win_exit.syscall.next_pc)), \
                 [gate] "i"(offsetof(uc_engine, win_exit.syscall.gate)), \
                 [sysenter] "i"(RUNTIME_GATE_SYSENTER)); \

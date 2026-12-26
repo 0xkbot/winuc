@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # 完整构建同一固定源码的 Unix / server / x86 / x64 运行文件；旧版 obj/install 由调用方移除。
+# 参数 $1：已应用项目补丁的 Wine 源码目录，默认 src/third_party/wine。
+# 参数 $2：保存 obj、install 及安装目录下的配套组件的工作目录，默认 build/wine-context。
+# 环境变量 JOBS：传给 make 的并行任务数，默认 4。
 set -e
 project_root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 wine_source=${1:-"$project_root/src/third_party/wine"}

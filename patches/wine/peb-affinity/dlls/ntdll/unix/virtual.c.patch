@@ -1,0 +1,26 @@
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index b86bef7..17ec169 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3557,6 +3557,12 @@ UINT_PTR get_host_page_size(void)
+ /***********************************************************************
+  *           virtual_get_system_info
+  */
++/**
++ * @brief 填写基本系统信息的页数、分配粒度、用户地址界限及处理器信息。
++ * 处理器数与亲和位域都取 Wine 发布的 cpu_count。
++ * @param[out] info 接收 SYSTEM_BASIC_INFORMATION。
++ * @param wow64 为 true 时采用 WoW64 的用户地址上限。
++ */
+ void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 )
+ {
+ #if defined(HAVE_SYSINFO) \
+@@ -3583,7 +3589,7 @@ void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 )
+     info->MmNumberOfPhysicalPages = info->MmHighestPhysicalPage - info->MmLowestPhysicalPage;
+     info->AllocationGranularity   = granularity_mask + 1;
+     info->LowestUserAddress       = (void *)0x10000;
+-    info->ActiveProcessorsAffinityMask = get_system_affinity_mask();
++    info->ActiveProcessorsAffinityMask = get_system_affinity_mask( cpu_count );
+     info->NumberOfProcessors      = cpu_count;
+     if (wow64) info->HighestUserAddress = (char *)get_wow_user_space_limit() - 1;
+     else info->HighestUserAddress = (char *)user_space_limit - 1;

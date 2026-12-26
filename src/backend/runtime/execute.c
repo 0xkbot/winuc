@@ -1,63 +1,20 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
-#include "runtime.h"
+#include "backend/common/common.h"
+#include "backend/runtime/api/call.h"
+#include "backend/runtime/context/context.h"
+#include "backend/runtime/context/state.h"
+#include "backend/runtime/exception.h"
+#include "backend/runtime/execute.h"
+#include "backend/runtime/memory/cache.h"
+#include "backend/runtime/memory/memory.h"
+#include "backend/runtime/memory/region.h"
+#include "backend/runtime/thread.h"
 
-uc_err runtime_init(uc_engine * uc)
-{
-    if (!common_host_tls_slot) context_env_open(CONTEXT_ENV_ORIGIN_HOST);
-    INITIAL_TEB stack = {0};
-    NTSTATUS status = RtlCreateUserStack(0, 0, 0, g_page_size, g_allocation_granularity, &stack);
-    if (status < 0) {
-        common_failure_record("runtime_failure operation=RtlCreateUserStack status=0x%08x", (unsigned)status);
-        return UC_ERR_NOMEM;
-    }
-    runtime_host_tls_t * tls = common_thread_tls();
-    uc->win_stack_allocation_base = (uintptr_t)stack.StackAllocationBase;
-    tls->context.views.guest.stack_base = (uintptr_t)stack.StackBase;
-    tls->context.views.guest.stack_limit = (uintptr_t)stack.StackLimit;
-    tls->context.views.guest.deallocation_stack = (uintptr_t)stack.StackAllocationBase;
-    uc->win = true;
-    runtime_thread_register(uc);
-    runtime_thread_open();
-    return UC_ERR_OK;
-}
-
-void runtime_cpu_init(uc_engine * uc)
-{
-    uc_win_cpu_attach(uc);
-    runtime_host_tls_t * tls = common_thread_tls();
-    runtime_cpu_state_t cpu = {0};
-    uc_win_cpu_state_get(uc, &cpu);
-    cpu.gpr[4] = tls->context.views.guest.stack_base - 0x100;
-    uc_win_cpu_state_set(uc, &cpu);
-    runtime_cache_attach();
-}
-
-void runtime_reg_read(uc_engine * uc, int id, void * out)
-{
-    uc_err error = uc_reg_read(uc, id, out);
-    if (error != UC_ERR_OK)
-        common_failure_fatal("runtime_failure operation=uc_reg_read register=%d error=%u", id, (unsigned)error);
-}
-
-void runtime_exit_request(uc_engine * uc)
-{
-    uc->exit_request = true;
-    cpu_exit(uc->cpu);
-}
-void runtime_cpu_exception(uc_engine * uc, const runtime_exception_facts_t * facts)
-{
-    uc->win_exit.cpu_fault = *facts;
-    uc->win_exit.kind = RUNTIME_EXIT_CPU_FAULT;
-    runtime_exit_request(uc);
-}
-void runtime_memory_fault(uc_engine * uc, const EXCEPTION_RECORD64 * record)
-{
-    uc->win_exit.memory_fault = *record;
-    uc->win_exit.kind = RUNTIME_EXIT_MEMORY_FAULT;
-    runtime_exit_request(uc);
-}
-
+/**
+ * @brief 执行 Unicorn 内层、原生调用和故障投递往返，直至本轮实际退出。
+ * @param uc 本线程唯一的 WinUc 实例，持有本轮逻辑 CPU 和退出输入。
+ */
 void runtime_execute(uc_engine * uc)
 {
     runtime_host_tls_t * tls = common_thread_tls();
@@ -80,7 +37,7 @@ void runtime_execute(uc_engine * uc)
             region_info_t region = {0};
             if (region_lookup(uc->get_pc(uc), &region)) continue;
             uc_win_cpu_state_get(uc, &cpu);
-            call_prepare_native(&tls->call, uc, &cpu);
+            call_prepare_ordinary(&tls->call, uc, &cpu);
             break;
         }
         case RUNTIME_EXIT_SYSCALL:
@@ -88,8 +45,8 @@ void runtime_execute(uc_engine * uc)
             call_prepare_syscall(&tls->call, uc, &cpu);
             break;
         case RUNTIME_EXIT_CPU_FAULT:
-            first = runtime_exception_convert(uc, &input->cpu_fault, &record);
             uc_win_cpu_state_get(uc, &cpu);
+            first = runtime_exception_convert(uc, &input->cpu_fault, &cpu, &record);
             fault = &record;
             break;
         case RUNTIME_EXIT_MEMORY_FAULT:
@@ -110,7 +67,8 @@ void runtime_execute(uc_engine * uc)
 #if !defined(_WIN64)
         uc_win_cpu_state_set(uc, &cpu);
 #else
-        context_guest_import_nx(uc, &tls->context);
+        uc_win_cpu_state_get(uc, &cpu);
+        context_guest_import_nx(uc, &tls->context, &cpu);
 #endif
         if (input->kind == RUNTIME_EXIT_UNHANDLED) {
             runtime_exception_log_unhandled(&input->memory_fault);
@@ -118,14 +76,14 @@ void runtime_execute(uc_engine * uc)
             uc->invalid_error = UC_ERR_EXCEPTION;
             break;
         }
-#if !defined(_WIN64)
-        call_return(&tls->call, uc, &cpu);
-#else
-        call_return(&tls->call, uc, NULL);
-#endif
+        call_return(&tls->call, &cpu);
     }
 }
 
+/**
+ * @brief 撤销实例登记并回收待返回日志、脚本分配及自有的 GUEST 栈。
+ * @param uc 本次结束 Windows 接管的 Uc，随后由调用者销毁。
+ */
 void runtime_close(uc_engine * uc)
 {
     runtime_host_tls_t * tls = common_thread_tls();

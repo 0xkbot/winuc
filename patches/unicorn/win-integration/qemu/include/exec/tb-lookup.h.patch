@@ -1,0 +1,54 @@
+diff --git a/qemu/include/exec/tb-lookup.h b/qemu/include/exec/tb-lookup.h
+index 685217d..fd88604 100644
+--- a/qemu/include/exec/tb-lookup.h
++++ b/qemu/include/exec/tb-lookup.h
+@@ -16,7 +16,35 @@
+ #include "exec/exec-all.h"
+ #include "exec/tb-hash.h"
+ 
++/**
++ * @brief 判断跳转缓存候选能否用于当前 PC、分段、追踪和翻译标志。
++ * @param cpu 提供当前 vCPU 跟踪状态。
++ * @param tb 缓存中的候选 TB，可空。
++ * @param pc 待查的 GUEST 线性 PC。
++ * @param cs_base 当前代码段基址。
++ * @param flags 当前 CPU 执行模式等翻译标志。
++ * @param cf_mask 经 CPU cluster 调整后的期望编译标志。
++ * @return 候选存在、标志匹配且未失效时为 true。
++ */
++static inline bool tb_jmp_cache_match(CPUState *cpu, const TranslationBlock *tb,
++                                      target_ulong pc, target_ulong cs_base,
++                                      uint32_t flags, uint32_t cf_mask)
++{
++    return tb && tb->pc == pc && tb->cs_base == cs_base && tb->flags == flags &&
++           tb->trace_vcpu_dstate == *cpu->trace_dstate &&
++           (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cf_mask;
++}
++
+ /* Might cause an exception, so have a longjmp destination ready */
++/**
++ * @brief 从当前逻辑 CPU 取得取指状态并查询可继续执行的翻译块。
++ * @param cpu 提供当前逻辑 CPU 与跳转缓存。
++ * @param [out] pc 本次查找的 GUEST 线性 PC。
++ * @param [out] cs_base 本次查找使用的代码段基址。
++ * @param [out] flags 本次查找使用的 CPU 翻译标志。
++ * @param cf_mask 候选块必须匹配的编译标志。
++ * @return 当前 CPU 的匹配 TB；缓存未命中且索引无匹配时返回 NULL。
++ */
+ static inline TranslationBlock *
+ tb_lookup__cpu_state(CPUState *cpu, target_ulong *pc, target_ulong *cs_base,
+                      uint32_t *flags, uint32_t cf_mask)
+@@ -32,12 +60,7 @@ tb_lookup__cpu_state(CPUState *cpu, target_ulong *pc, target_ulong *cs_base,
+     cf_mask &= ~CF_CLUSTER_MASK;
+     cf_mask |= ((uint32_t)cpu->cluster_index) << CF_CLUSTER_SHIFT;
+ 
+-    if (likely(tb &&
+-               tb->pc == *pc &&
+-               tb->cs_base == *cs_base &&
+-               tb->flags == *flags &&
+-               tb->trace_vcpu_dstate == *cpu->trace_dstate &&
+-               (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cf_mask)) {
++    if (likely(tb_jmp_cache_match(cpu, tb, *pc, *cs_base, *flags, cf_mask))) {
+         return tb;
+     }
+     tb = tb_htable_lookup(cpu, *pc, *cs_base, *flags, cf_mask);

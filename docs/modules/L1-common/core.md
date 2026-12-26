@@ -4,7 +4,7 @@
 
 ## 用途
 
-core 是 L1 common 的系统底座，向 loader 与 runtime 提供后端私有堆（`common_alloc` / `common_free`）、页面与分配粒度、平台事实（`g_platform_wine`）、HOST 后端模块 TLS 的基础定位，以及用户态 Windows SDK 未完整提供的系统补充声明。HOST/GUEST 的普通系统操作均直接调用实际 ABI 的 Windows API，core 不建立私有 NT 入口表或系统调用存根。
+core 是 L1 common 的系统底座，向 loader 与 runtime 提供后端私有堆（`common_alloc` / `common_free`）、页面与分配粒度、平台事实（`common_platform_wine`）、HOST 后端模块 TLS 的基础定位，以及用户态 Windows SDK 未完整提供的系统补充声明。HOST/GUEST 的普通系统操作均直接调用实际 ABI 的 Windows API，core 不建立私有 NT 入口表或系统调用存根。
 
 进程期初始化由 [loader 唯一 InitOnce](../L3-loader/init.md#后端生命周期) 编排，顺序见[函数控制流图](#函数控制流交接图)。真实计数由调用点使用 QueryPerformanceCounter；PE 导出读取归 [pe](pe.md#导出解析)，日志与后端诊断归 [trace](trace.md#职责与输出)。
 
@@ -36,8 +36,8 @@ NTSYSAPI VOID NTAPI RtlFreeUserStack(PVOID allocation_base);
 ```c
 typedef uint64_t gaddr_t; /* GUEST 地址数值，不是后端对象指针。 */
 /* common_init 从 GetSystemInfo 取得；memory、栈和范围算法分别按页面与 reservation 粒度处理。 */
-extern DWORD g_page_size;
-extern DWORD g_allocation_granularity;
+extern DWORD common_page_size;
+extern DWORD common_allocation_granularity;
 ```
 
 ### 初始化接口
@@ -56,7 +56,7 @@ void common_platform_init(void);
 ```c
 /* common_platform_init 唯一写入；guest 执行前发布，进程期只读。
  * x86 syscall 入口解析与系统加密平台适配只读借用。 */
-extern bool g_platform_wine;
+extern bool common_platform_wine;
 ```
 
 ### 私有资源接口
@@ -85,7 +85,7 @@ extern __declspec(thread) void *common_host_tls_slot;
 /* 本真实线程 HOST/GUEST 均可调用，入口按实际 ABI 编译。
  * 按后端承载 PE 对应的系统 TLS 布局，从真实 TEB 当前原表定位本模块的同一槽，
  * 返回槽内 HOST 后端元数据地址，不读取仿真样本表。
- * 块首为 uint64_t thread_log_file，trace 按该类型读取；完整组合布局归 runtime.h。
+ * 块首为 uint64_t thread_log_file，trace 按该类型读取；完整组合布局归 runtime/thread.h。
  * 无锁、非阻塞；借用至配对环境回收，保持当前上下文。 */
 void * common_thread_tls(void);
 ```
@@ -108,7 +108,7 @@ CONTEXT 布局状态、初始化与存储接口由 context 唯一持有，common
 
 ### Windows/Wine 平台事实
 
-`core.c` 唯一持有 `g_platform_wine`。loader 的 `InitOnce` 回调在 `common_platform_init` 中查询承载 ABI 的 ntdll 是否导出 `wine_get_version`，WoW64 使用 x86 ntdll。此后 x86 syscall 入口解析借用该值选择编号解析路径，系统加密平台适配借用该值选择真实入口。该状态有效至进程结束。
+`core.c` 唯一持有 `common_platform_wine`。loader 的 `InitOnce` 回调在 `common_platform_init` 中查询承载 ABI 的 ntdll 是否导出 `wine_get_version`，WoW64 使用 x86 ntdll。此后 x86 syscall 入口解析借用该值选择编号解析路径，系统加密平台适配借用该值选择真实入口。该状态有效至进程结束。
 
 普通接口、对象指针和 Windows 参数均使用本构建 ABI，32 位与64位后端分别访问自身进程的对象。
 

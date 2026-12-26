@@ -11,6 +11,7 @@ from unicorn import x86_const as x86
 
 @unittest.skipUnless(struct.calcsize("P") == 4, "requires the PE32 WoW64 backend")
 class TestWow64TebState(unittest.TestCase):
+    # 覆盖 AMD64 原生往返时 GUEST 与 HOST 各自的 TEB 字段。
     def test_guest_fields_follow_native_round_trip(self):
         page = 0x1000
         kernel32 = ctypes.windll.kernel32
@@ -62,6 +63,8 @@ class TestWow64TebState(unittest.TestCase):
                 restore = entry + len(edit_stack)
                 real_during_edit = []
 
+                # 在指定指令地址读取真实 HOST TEB64 的 StackBase。
+                # engine 用于读内存，address 用于识别观察点，_size 和 _data 为未使用的指令字节数及用户数据。
                 def observe_host_stack(engine, address, _size, _data):
                     if address == restore:
                         real_during_edit.append(int.from_bytes(engine.mem_read(teb64 + 8, 8), "little"))

@@ -55,6 +55,9 @@ kernel32.UpdateResourceW.argtypes = (
 kernel32.EndUpdateResourceW.argtypes = (wintypes.HANDLE, wintypes.BOOL)
 
 
+# 功能：读取各语言的进程清单并将执行级别设为 requireAdministrator。
+# 参数 source：作为模板的 Windows Python 可执行文件路径。
+# 返回：从 Windows 资源语言 ID 到 UTF-8 清单字节的映射。
 def elevated_manifests(source):
     module = kernel32.LoadLibraryExW(
         str(source), None, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE
@@ -63,6 +66,10 @@ def elevated_manifests(source):
         raise ctypes.WinError(ctypes.get_last_error())
     languages = []
 
+    # 功能：收集当前进程清单的一个语言 ID，通知 Windows 继续枚举。
+    # 参数 _module、_type、_name：Windows 传入的模块句柄、资源类型和资源 ID，本回调不使用。
+    # 参数 language：当前进程清单的资源语言 ID。
+    # 参数 _data：枚举调用传入的应用数据，本回调不使用。
     @language_callback
     def collect_language(_module, _type, _name, language, _data):
         languages.append(language)
@@ -89,6 +96,9 @@ def elevated_manifests(source):
         kernel32.FreeLibrary(module)
 
 
+# 功能：按资源语言更新目标文件的进程清单并提交资源修改。
+# 参数 executable：写入清单的宿主可执行文件路径。
+# 参数 manifests：从资源语言 ID 到待写入清单字节的映射。
 def write_manifests(executable, manifests):
     update = kernel32.BeginUpdateResourceW(str(executable), False)
     if not update:
@@ -104,6 +114,10 @@ def write_manifests(executable, manifests):
         raise ctypes.WinError(ctypes.get_last_error())
 
 
+# 功能：按 PE32 基址重定位表调整地址引用，并写入宿主的首选基址。
+# 参数 image：就地修改的 PE32 文件字节缓冲区。
+# 参数 optional_header、section_table：可选头和节表在文件中的字节偏移。
+# 参数 section_count：节表包含的节数。
 def rebase_x86_image(image, optional_header, section_table, section_count):
     base_offset = optional_header + PE32_IMAGE_BASE_OFFSET
     old_base, = struct.unpack_from("<I", image, base_offset)
@@ -120,6 +134,9 @@ def rebase_x86_image(image, optional_header, section_table, section_count):
         for index in range(section_count)
     ]
 
+    # 功能：将映射到节原始数据的 RVA 转换成文件偏移。
+    # 参数 rva：相对映像基址的地址，以字节为单位。
+    # 返回：该地址对应的文件字节偏移。
     def file_offset(rva):
         for section_rva, raw_size, raw_offset in sections:
             if section_rva <= rva < section_rva + raw_size:
@@ -147,6 +164,8 @@ def rebase_x86_image(image, optional_header, section_table, section_count):
     struct.pack_into("<I", image, base_offset, X86_HOST_IMAGE_BASE)
 
 
+# 功能：为 x86 宿主设置首选基址并清除 NX_COMPAT 标志。
+# 参数 executable：待处理的 Windows Python 宿主可执行文件路径。
 def configure_x86_image(executable):
     image = bytearray(executable.read_bytes())
     pe_offset, = struct.unpack_from("<I", image, 0x3C)
@@ -165,6 +184,9 @@ def configure_x86_image(executable):
     executable.write_bytes(image)
 
 
+# 功能：复制 Windows Python，写入提升清单，再按目标位数完成宿主配置。
+# 命令行参数 python：作为模板的 Windows Python 可执行文件路径。
+# 命令行参数 --output：宿主输出路径，默认在模板同目录写入 python-host.exe。
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("python", type=Path)

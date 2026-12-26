@@ -19,10 +19,10 @@
  * 调用时不持有项目锁，也不在 VEH 中执行；self 仅标识原调用对象，不 AddRef/Release。
  * output 为调用方提供的对应 DESC 布局，本次写完；不保留输出或取得 Adapter 所有权。
  * 固定描述生成不等待真实设备查询；输出访问异常交 Windows，日志设施按既定可用契约使用。 */
-static HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc(IDXGIAdapter *self, DXGI_ADAPTER_DESC *output);
-static HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc1(IDXGIAdapter1 *self, DXGI_ADAPTER_DESC1 *output);
-static HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc2(IDXGIAdapter2 *self, DXGI_ADAPTER_DESC2 *output);
-static HRESULT STDMETHODCALLTYPE dxgi_hook_get_desc3(IDXGIAdapter4 *self, DXGI_ADAPTER_DESC3 *output);
+static HRESULT STDMETHODCALLTYPE hook_dxgi_get_desc(IDXGIAdapter *self, DXGI_ADAPTER_DESC *output);
+static HRESULT STDMETHODCALLTYPE hook_dxgi_get_desc1(IDXGIAdapter1 *self, DXGI_ADAPTER_DESC1 *output);
+static HRESULT STDMETHODCALLTYPE hook_dxgi_get_desc2(IDXGIAdapter2 *self, DXGI_ADAPTER_DESC2 *output);
+static HRESULT STDMETHODCALLTYPE hook_dxgi_get_desc3(IDXGIAdapter4 *self, DXGI_ADAPTER_DESC3 *output);
 ```
 
 DXGI 的专用显存、专用系统内存和共享系统内存分别为 gpu_memory_bytes、0 和 memory_bytes÷2；x86 的 SIZE_T 字段超过可表示范围时饱和为 SIZE_MAX。Flags 为 0，图形与计算抢占粒度为 DMA buffer boundary。字段类型依据 [DXGI_ADAPTER_DESC2](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/ns-dxgi1_2-dxgi_adapter_desc2)，固定 LUID 见[数据来源](hardware/hardware.md#应答入口与数据来源)。
@@ -56,8 +56,8 @@ flowchart TD
     INIT["HOST：api_init → dxgi_init"] --> FACTORY["CreateDXGIFactory1 → EnumAdapters<br/>QueryInterface：Adapter1 / Adapter2 / Adapter4"]
     FACTORY --> BIND["记录真实 GetDesc 方法地址<br/>api_init 记录模块名与 RVA 并填写方法函数项 target"]
     BIND --> RELEASE["Release 本次临时 adapter / factory"]
-    CALL["GUEST：真实 COM 方法地址<br/>api_match / call_prepare 重定向"] --> HOOK["dxgi_hook_get_desc / dxgi_hook_get_desc1<br/>dxgi_hook_get_desc2 / dxgi_hook_get_desc3"]
-    HOOK --> DESC["desc_fields：读取 g_hardware_profile<br/>写对应 DXGI 描述布局"]
+    CALL["GUEST：真实 COM 方法地址<br/>api_match_address / call_prepare 重定向"] --> HOOK["hook_dxgi_get_desc / hook_dxgi_get_desc1<br/>hook_dxgi_get_desc2 / hook_dxgi_get_desc3"]
+    HOOK --> DESC["desc_fields：读取 hardware_profile<br/>写对应 DXGI 描述布局"]
     DESC --> RETURN["返回 S_OK<br/>沿真实 COM 调用 ABI 返回"]
     BIND -.-> CALL
 ```
@@ -70,10 +70,10 @@ flowchart TD
 
 ```c
 #define DXGI_METHODS(X) \
-    X(DXGI_GET_DESC, adapter, IDXGIAdapter, GetDesc, dxgi_hook_get_desc) \
-    X(DXGI_GET_DESC1, adapter1, IDXGIAdapter1, GetDesc1, dxgi_hook_get_desc1) \
-    X(DXGI_GET_DESC2, adapter2, IDXGIAdapter2, GetDesc2, dxgi_hook_get_desc2) \
-    X(DXGI_GET_DESC3, adapter4, IDXGIAdapter4, GetDesc3, dxgi_hook_get_desc3)
+    X(DXGI_GET_DESC, adapter, IDXGIAdapter, GetDesc, hook_dxgi_get_desc) \
+    X(DXGI_GET_DESC1, adapter1, IDXGIAdapter1, GetDesc1, hook_dxgi_get_desc1) \
+    X(DXGI_GET_DESC2, adapter2, IDXGIAdapter2, GetDesc2, hook_dxgi_get_desc2) \
+    X(DXGI_GET_DESC3, adapter4, IDXGIAdapter4, GetDesc3, hook_dxgi_get_desc3)
 
 #define DXGI_METHOD_INDEX(id, adapter, iface, member, hook_entry) id,
 enum {

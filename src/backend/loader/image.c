@@ -1,26 +1,47 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
-#include "loader.h"
+#include "image.h"
 #include <wchar.h>
+#include "backend/common/common.h"
+#include "backend/common/trace.h"
+#include "backend/runtime/handler/process.h"
+#include "backend/runtime/memory/access.h"
+#include "backend/runtime/memory/memory.h"
+#include "backend/runtime/thread.h"
 
 gaddr_t runtime_image_module = 0;
 const wchar_t * runtime_image_path = NULL;
 
+/**
+ * @brief 临时授予映像内存写权限，写入后沿当前帧恢复原保护。
+ * @param target 要更新的映像地址。
+ * @param value 本次复制借用的数据区。
+ * @param size 写入长度，单位为字节。
+ */
 static void image_write(void * target, const void * value, uint64_t size)
 {
     DWORD old = 0;
     if (!VirtualProtect(target, (SIZE_T)size, PAGE_READWRITE, &old))
-        common_failure_fatal("runtime_failure operation=VirtualProtect(image write) error=%u", (unsigned)GetLastError());
+        trace_failure_fatal("runtime_failure operation=VirtualProtect(image write) error=%u", (unsigned)GetLastError());
     __try {
         memcpy(target, value, (size_t)size);
     } __finally {
         DWORD ignored = 0;
         DWORD restore = old | ((old & 0xf0) ? PAGE_TARGETS_NO_UPDATE : 0);
         if (!VirtualProtect(target, (SIZE_T)size, restore, &ignored))
-            common_failure_fatal("runtime_failure operation=VirtualProtect(image restore) error=%u", (unsigned)GetLastError());
+            trace_failure_fatal("runtime_failure operation=VirtualProtect(image restore) error=%u", (unsigned)GetLastError());
     }
 }
 
+/**
+ * @brief 将重定位涉及的 RVA 转为已映射映像或文件视图中的地址。
+ * @param base 映像或文件视图的实际基址。
+ * @param file_nt 文件模式下供 RVA 换算使用的 PE 头，NULL 表示按已映射映像取址。
+ * @param file_size 文件视图的总字节数，映像模式不使用。
+ * @param rva 需要定位的映像相对地址。
+ * @param size 该项需占用的字节数。
+ * @return 借用到映像或视图解除映射的地址，文件视图不能覆盖请求区间时返回 NULL。
+ */
 static BYTE * reloc_at(gaddr_t base, const IMAGE_NT_HEADERS * file_nt, uint64_t file_size,
     uint64_t rva, size_t size)
 {
@@ -45,6 +66,15 @@ static BYTE * reloc_at(gaddr_t base, const IMAGE_NT_HEADERS * file_nt, uint64_t 
         ? bytes + offset : NULL;
 }
 
+/**
+ * @brief 应用基址重定位目录里的 HIGHLOW 和 DIR64 条目。
+ * @param base 待改写的映像或文件视图基址。
+ * @param file_nt 供 RVA 换算使用的 PE 文件头，NULL 表示操作已映射映像。
+ * @param file_size 文件视图的总字节数，映像模式不使用。
+ * @param dir 提供基址重定位表 RVA 和大小的目录项。
+ * @param delta 待加到各条目原值上的基址差。
+ * @return 重定位目录处理完成时为 true，文件视图无法处理对应记录或区间时为 false。
+ */
 static bool reloc_apply(gaddr_t base, const IMAGE_NT_HEADERS * file_nt, uint64_t file_size,
     const IMAGE_DATA_DIRECTORY * dir, uint64_t delta)
 {
@@ -87,6 +117,11 @@ static bool reloc_apply(gaddr_t base, const IMAGE_NT_HEADERS * file_nt, uint64_t
     return true;
 }
 
+/**
+ * @brief 补充实际装载的 EXE 所需的重定位，并把实际基址写入 PE 头。
+ * @param base Windows 交付的映像实际基址。
+ * @return 本次是否为 EXE 应用了非零基址差。
+ */
 static bool image_relocate(gaddr_t base)
 {
     BYTE * image = (BYTE *)(uintptr_t)base;
@@ -103,6 +138,14 @@ static bool image_relocate(gaddr_t base)
     return relocated;
 }
 
+/**
+ * @brief 通过 Windows 装载实际依赖并将导入地址写入样本 IAT。
+ * @details 依赖初始化可阻塞或回调，无后端锁、非 VEH。
+ * @param base 要绑定导入的样本实际基址。
+ * @param[out] deps 接收成功取得的模块引用，容量覆盖导入描述符数。
+ * @param[in,out] count 已记录的引用数，每次取得模块即推进，失败时仍供调用方归还引用。
+ * @return 全部绑定完成时为 UC_ERR_OK，装载模块或取符号失败时为 UC_ERR_MAP。
+ */
 static uc_err image_bind(uintptr_t base, gaddr_t * deps, uint64_t * count)
 {
     BYTE * image = (BYTE *)(uintptr_t)base;
@@ -113,7 +156,7 @@ static uc_err image_bind(uintptr_t base, gaddr_t * deps, uint64_t * count)
     for (; descriptor->Name; ++descriptor) {
         HMODULE dependency = LoadLibraryA((const char *)image + descriptor->Name);
         if (!dependency) {
-            common_failure_record("runtime_failure operation=LoadLibraryA(import) error=%u", (unsigned)GetLastError());
+            trace_failure_record("runtime_failure operation=LoadLibraryA(import) error=%u", (unsigned)GetLastError());
             return UC_ERR_MAP;
         }
         deps[(*count)++] = (uintptr_t)dependency;
@@ -126,7 +169,7 @@ static uc_err image_bind(uintptr_t base, gaddr_t * deps, uint64_t * count)
                 : (const char *)((const IMAGE_IMPORT_BY_NAME *)(image + source->u1.AddressOfData))->Name;
             FARPROC function = GetProcAddress(dependency, name);
             if (!function) {
-                common_failure_record("runtime_failure operation=GetProcAddress(import) error=%u", (unsigned)GetLastError());
+                trace_failure_record("runtime_failure operation=GetProcAddress(import) error=%u", (unsigned)GetLastError());
                 return UC_ERR_MAP;
             }
             uintptr_t value = (uintptr_t)function;
@@ -136,23 +179,46 @@ static uc_err image_bind(uintptr_t base, gaddr_t * deps, uint64_t * count)
     return UC_ERR_OK;
 }
 
+/**
+ * @brief 在装载收尾时按取得顺序的反向归还依赖引用。
+ * @param deps 装载过程中已取得的模块引用数组。
+ * @param count 本次归还的模块引用个数。
+ * @return 固定为零，作为 GUEST 调用实际 ABI 的整数结果。
+ */
 static uintptr_t image_release_dependencies(gaddr_t *deps, size_t count)
 {
     while (count) FreeLibrary((HMODULE)(uintptr_t)deps[--count]);
     return 0;
 }
 
+/**
+ * @brief 按本构建的 PE 布局定位活动映像的静态 TLS 目录。
+ * @param image 已映射 PE 的实际基址。
+ * @param nt 同一映像的 NT 头。
+ * @return 借用到映像卸载的目录地址，未声明 TLS 目录时为 NULL。
+ */
 static const IMAGE_TLS_DIRECTORY * image_tls_directory(const BYTE * image, const IMAGE_NT_HEADERS * nt)
 {
     DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
     return rva ? (const IMAGE_TLS_DIRECTORY *)(image + rva) : NULL;
 }
 
+/**
+ * @brief 取出静态 TLS 目录记录的回调数组地址。
+ * @param tls 借用的静态 TLS 目录，允许为 NULL。
+ * @return 回调数组 VA，映像没有目录或回调数组时为零。
+ */
 static uintptr_t image_tls_callbacks(const IMAGE_TLS_DIRECTORY * tls)
 {
     return tls ? (uintptr_t)tls->AddressOfCallBacks : 0;
 }
 
+/**
+ * @brief 读取样本当前 TLS 目录中的回调数组并按顺序交付通知。
+ * @param base 样本实际映像基址，作为模块参数传给各回调。
+ * @param reason TLS 回调所接收的 Windows 通知原因。
+ * @param reserved 随本次通知原样传给回调的保留参数。
+ */
 void loader_image_tls_notify(uintptr_t base, DWORD reason, PVOID reserved)
 {
     const BYTE * image = (const BYTE *)base;
@@ -162,12 +228,25 @@ void loader_image_tls_notify(uintptr_t base, DWORD reason, PVOID reserved)
         for (size_t i = 0; callbacks[i]; ++i) callbacks[i]((PVOID)base, reason, reserved);
 }
 
+/**
+ * @brief 在 Windows 的 TLS 载体通知帧中转交后续通知，初始 PROCESS_ATTACH 由 RUN 交付。
+ * @param module Windows 交付的载体模块地址，转交时使用样本基址。
+ * @param reason 系统通知原因。
+ * @param reserved 原样转交样本回调的系统保留参数。
+ */
 static void NTAPI image_tls_bridge(PVOID module, DWORD reason, PVOID reserved)
 {
     if (reason != DLL_PROCESS_ATTACH)
         loader_image_tls_notify((uintptr_t)runtime_image_module, reason, reserved);
 }
 
+/**
+ * @brief 同步装载本 ABI 的 TLS 载体，让 Windows 维护样本模板对应的索引和线程块。
+ * @details HOST 装载帧调用，无后端锁、非 VEH，文件 IO 和载体装载可阻塞。
+ * @param sample 提供样本机器类型与可选头格式的 NT 头。
+ * @param sample_tls 样本静态 TLS 目录及其中的模板和索引地址，NULL 表示无需登记。
+ * @return 无需登记或载体装载成功时为 true，IO 或装载失败时为 false。
+ */
 static bool image_tls_register(const IMAGE_NT_HEADERS * sample, const IMAGE_TLS_DIRECTORY * sample_tls)
 {
     if (!sample_tls) return true;
@@ -244,7 +323,7 @@ static bool image_tls_register(const IMAGE_NT_HEADERS * sample, const IMAGE_TLS_
 #endif
     DWORD capacity = GetTempPathW(0, NULL);
     if (!capacity) {
-        common_failure_record("runtime_failure operation=GetTempPathW(TLS) error=%u", (unsigned)GetLastError());
+        trace_failure_record("runtime_failure operation=GetTempPathW(TLS) error=%u", (unsigned)GetLastError());
         return false;
     }
     capacity += 64;
@@ -254,28 +333,28 @@ static bool image_tls_register(const IMAGE_NT_HEADERS * sample, const IMAGE_TLS_
     __try {
         DWORD length = GetTempPathW(capacity, path);
         if (!length) {
-            common_failure_record("runtime_failure operation=GetTempPathW(TLS) error=%u", (unsigned)GetLastError());
+            trace_failure_record("runtime_failure operation=GetTempPathW(TLS) error=%u", (unsigned)GetLastError());
             __leave;
         }
         _snwprintf(path + length, capacity - length, L"uc-tls-%lu.dll", GetCurrentProcessId());
         output = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (output == INVALID_HANDLE_VALUE) {
-            common_failure_record("runtime_failure operation=CreateFileW(TLS) error=%u", (unsigned)GetLastError());
+            trace_failure_record("runtime_failure operation=CreateFileW(TLS) error=%u", (unsigned)GetLastError());
             __leave;
         }
         DWORD written = 0;
         if (!WriteFile(output, file, sizeof(file), &written, NULL)) {
-            common_failure_record("runtime_failure operation=WriteFile(TLS) error=%u", (unsigned)GetLastError());
+            trace_failure_record("runtime_failure operation=WriteFile(TLS) error=%u", (unsigned)GetLastError());
             __leave;
         }
         if (written != sizeof(file)) {
-            common_failure_record("runtime_failure operation=WriteFile(TLS) bytes=%u", (unsigned)written);
+            trace_failure_record("runtime_failure operation=WriteFile(TLS) bytes=%u", (unsigned)written);
             __leave;
         }
         CloseHandle(output);
         output = INVALID_HANDLE_VALUE;
         if (!LoadLibraryW(path)) {
-            common_failure_record("runtime_failure operation=LoadLibraryW(TLS) error=%u", (unsigned)GetLastError());
+            trace_failure_record("runtime_failure operation=LoadLibraryW(TLS) error=%u", (unsigned)GetLastError());
             __leave;
         }
         result = true;
@@ -286,6 +365,14 @@ static bool image_tls_register(const IMAGE_NT_HEADERS * sample, const IMAGE_TLS_
     return result;
 }
 
+/**
+ * @brief 按请求的首选地址转换模块文件的副本，并让 Windows 装载副本。
+ * @param path 样本路径，其文件名用于命名副本。
+ * @param original 借用的原映像，用于定位实际源文件和 PE 布局。
+ * @param base 请求的首选 VA。
+ * @param[out] relocated 成功时记录文件副本是否应用了非零基址差。
+ * @return 副本的实际映像地址，失败返回零，原映像仍由调用方持有。
+ */
 static gaddr_t load_preferred(const wchar_t * path, HMODULE original, gaddr_t base, bool * relocated)
 {
 #if !defined(_WIN64)
@@ -302,7 +389,7 @@ static gaddr_t load_preferred(const wchar_t * path, HMODULE original, gaddr_t ba
             source = common_alloc((uint64_t)capacity * sizeof(wchar_t));
             DWORD length = GetModuleFileNameW(original, source, capacity);
             if (!length) {
-                common_failure_record("runtime_failure operation=GetModuleFileNameW(preferred source) error=%u", (unsigned)GetLastError());
+                trace_failure_record("runtime_failure operation=GetModuleFileNameW(preferred source) error=%u", (unsigned)GetLastError());
                 __leave;
             }
             if (length < capacity) break;
@@ -313,22 +400,22 @@ static gaddr_t load_preferred(const wchar_t * path, HMODULE original, gaddr_t ba
         file = CreateFileW(source, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
             NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (file == INVALID_HANDLE_VALUE) {
-            common_failure_record("runtime_failure operation=CreateFileW(preferred source) error=%u", (unsigned)GetLastError());
+            trace_failure_record("runtime_failure operation=CreateFileW(preferred source) error=%u", (unsigned)GetLastError());
             __leave;
         }
         LARGE_INTEGER size = {0};
         if (!GetFileSizeEx(file, &size)) {
-            common_failure_record("runtime_failure operation=GetFileSizeEx(preferred) error=%u", (unsigned)GetLastError());
+            trace_failure_record("runtime_failure operation=GetFileSizeEx(preferred) error=%u", (unsigned)GetLastError());
             __leave;
         }
         mapping = CreateFileMappingW(file, NULL, PAGE_WRITECOPY, 0, 0, NULL);
         if (!mapping) {
-            common_failure_record("runtime_failure operation=CreateFileMappingW(preferred) error=%u", (unsigned)GetLastError());
+            trace_failure_record("runtime_failure operation=CreateFileMappingW(preferred) error=%u", (unsigned)GetLastError());
             __leave;
         }
         bytes = MapViewOfFile(mapping, FILE_MAP_COPY, 0, 0, 0);
         if (!bytes) {
-            common_failure_record("runtime_failure operation=MapViewOfFile(preferred) error=%u", (unsigned)GetLastError());
+            trace_failure_record("runtime_failure operation=MapViewOfFile(preferred) error=%u", (unsigned)GetLastError());
             __leave;
         }
         const BYTE * image = (const BYTE *)original;
@@ -338,7 +425,7 @@ static gaddr_t load_preferred(const wchar_t * path, HMODULE original, gaddr_t ba
         uint64_t delta = base - nt->OptionalHeader.ImageBase;
         if (delta && !reloc_apply((uintptr_t)bytes, layout, (uint64_t)size.QuadPart,
             &layout->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC], delta)) {
-            common_failure_record("runtime_failure operation=reloc_apply(preferred) base=0x%llx",
+            trace_failure_record("runtime_failure operation=reloc_apply(preferred) base=0x%llx",
                 (unsigned long long)base);
             __leave;
         }
@@ -346,7 +433,7 @@ static gaddr_t load_preferred(const wchar_t * path, HMODULE original, gaddr_t ba
         nt->OptionalHeader.DllCharacteristics &= ~(IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE | IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY);
         capacity = GetTempPathW(0, NULL);
         if (!capacity) {
-            common_failure_record("runtime_failure operation=GetTempPathW(preferred) error=%u", (unsigned)GetLastError());
+            trace_failure_record("runtime_failure operation=GetTempPathW(preferred) error=%u", (unsigned)GetLastError());
             __leave;
         }
         const wchar_t * filename = wcsrchr(path, L'\\');
@@ -355,14 +442,14 @@ static gaddr_t load_preferred(const wchar_t * path, HMODULE original, gaddr_t ba
         temporary = common_alloc((uint64_t)capacity * sizeof(wchar_t));
         DWORD length = GetTempPathW(capacity, temporary);
         if (!length) {
-            common_failure_record("runtime_failure operation=GetTempPathW(preferred) error=%u", (unsigned)GetLastError());
+            trace_failure_record("runtime_failure operation=GetTempPathW(preferred) error=%u", (unsigned)GetLastError());
             __leave;
         }
         _snwprintf(temporary + length, capacity - length, L"uc-%lu", GetCurrentProcessId());
         if (!CreateDirectoryW(temporary, NULL)) {
             DWORD error = GetLastError();
             if (error != ERROR_ALREADY_EXISTS) {
-                common_failure_record("runtime_failure operation=CreateDirectoryW(preferred) error=%u", (unsigned)error);
+                trace_failure_record("runtime_failure operation=CreateDirectoryW(preferred) error=%u", (unsigned)error);
                 __leave;
             }
         }
@@ -370,18 +457,18 @@ static gaddr_t load_preferred(const wchar_t * path, HMODULE original, gaddr_t ba
         _snwprintf(temporary + length, capacity - length, L"\\%ls", filename);
         output = CreateFileW(temporary, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (output == INVALID_HANDLE_VALUE) {
-            common_failure_record("runtime_failure operation=CreateFileW(preferred) error=%u", (unsigned)GetLastError());
+            trace_failure_record("runtime_failure operation=CreateFileW(preferred) error=%u", (unsigned)GetLastError());
             __leave;
         }
         for (uint64_t offset = 0; offset < (uint64_t)size.QuadPart;) {
             DWORD length_out = (DWORD)(((uint64_t)size.QuadPart - offset > UINT32_MAX) ? UINT32_MAX : (uint64_t)size.QuadPart - offset);
             DWORD written = 0;
             if (!WriteFile(output, bytes + (size_t)offset, length_out, &written, NULL)) {
-                common_failure_record("runtime_failure operation=WriteFile(preferred) error=%u", (unsigned)GetLastError());
+                trace_failure_record("runtime_failure operation=WriteFile(preferred) error=%u", (unsigned)GetLastError());
                 __leave;
             }
             if (!written) {
-                common_failure_record("runtime_failure operation=WriteFile(preferred) bytes=0");
+                trace_failure_record("runtime_failure operation=WriteFile(preferred) bytes=0");
                 __leave;
             }
             offset += written;
@@ -390,7 +477,7 @@ static gaddr_t load_preferred(const wchar_t * path, HMODULE original, gaddr_t ba
         output = INVALID_HANDLE_VALUE;
         HMODULE module = LoadLibraryExW(temporary, NULL, DONT_RESOLVE_DLL_REFERENCES);
         if (!module) {
-            common_failure_record("runtime_failure operation=LoadLibraryExW(preferred) error=%u", (unsigned)GetLastError());
+            trace_failure_record("runtime_failure operation=LoadLibraryExW(preferred) error=%u", (unsigned)GetLastError());
             __leave;
         }
         result = (uintptr_t)module;
@@ -406,6 +493,14 @@ static gaddr_t load_preferred(const wchar_t * path, HMODULE original, gaddr_t ba
     return result;
 }
 
+/**
+ * @brief 同步装载或复用 PE 映像，新映像在导入绑定和 TLS 登记完成后发布。
+ * @param owner 用于执行受监控导入绑定与依赖收尾的实例。
+ * @param path 样本文件的绝对路径。
+ * @param base 首选装载 VA，零沿系统装载结果。
+ * @param monitor_imports 是否在实际 GUEST 调用帧中观察依赖操作。
+ * @return UC_ERR_OK 或装载、绑定返回的 uc_err。
+ */
 static uc_err image_pe_init(uc_engine *owner, const wchar_t * path, uint64_t base, bool monitor_imports)
 {
     bool relocated = false, published = false;
@@ -417,7 +512,7 @@ static uc_err image_pe_init(uc_engine *owner, const wchar_t * path, uint64_t bas
     __try {
         module = (uintptr_t)LoadLibraryExW(path, NULL, DONT_RESOLVE_DLL_REFERENCES);
         if (!module) {
-            common_failure_record("runtime_failure operation=LoadLibraryExW(image) error=%u", (unsigned)GetLastError());
+            trace_failure_record("runtime_failure operation=LoadLibraryExW(image) error=%u", (unsigned)GetLastError());
             __leave;
         }
         if (base && base != module && module != runtime_image_module) {
@@ -499,6 +594,11 @@ static uc_err image_pe_init(uc_engine *owner, const wchar_t * path, uint64_t bas
     return error;
 }
 
+/**
+ * @brief 将已发布 PE 的装载结果交付本实例，主 EXE 同时取得 PEB 身份恢复责任。
+ * @param owner 接受映像类型及主模块身份状态的实例。
+ * @param[out] info 接收映像实际基址、入口 VA 和 TLS 回调数组地址。
+ */
 static void image_pe_attach(uc_engine * owner, uc_win_info * info)
 {
     gaddr_t module = runtime_image_module;
@@ -523,21 +623,29 @@ static void image_pe_attach(uc_engine * owner, uc_win_info * info)
     }
 }
 
+/**
+ * @brief 在实例自有的受管内存中装载原始二进制并以实际基址作为入口。
+ * @param owner 取得目标内存分配的实例。
+ * @param file 外层 HOST 装载帧保持打开的输入文件，读取前将文件位置移回开头。
+ * @param base 首选装载 VA，零沿默认分配。
+ * @param[out] info 成功时接收实际基址、入口和空 TLS 回调地址。
+ * @return UC_ERR_OK 或内存分配返回的 uc_err，文件 IO 失败返回 UC_ERR_MAP。
+ */
 static uc_err image_raw_init(uc_engine * owner, HANDLE file, uint64_t base, uc_win_info * info)
 {
     LARGE_INTEGER size = {0}, zero = {0};
     if (!GetFileSizeEx(file, &size)) {
-        common_failure_record("runtime_failure operation=GetFileSizeEx(raw) error=%u", (unsigned)GetLastError());
+        trace_failure_record("runtime_failure operation=GetFileSizeEx(raw) error=%u", (unsigned)GetLastError());
         return UC_ERR_MAP;
     }
     if (!SetFilePointerEx(file, zero, NULL, FILE_BEGIN)) {
-        common_failure_record("runtime_failure operation=SetFilePointerEx(raw) error=%u", (unsigned)GetLastError());
+        trace_failure_record("runtime_failure operation=SetFilePointerEx(raw) error=%u", (unsigned)GetLastError());
         return UC_ERR_MAP;
     }
     uint64_t length = (uint64_t)size.QuadPart;
 #if !defined(_WIN64)
-    uint64_t reserved = (length + g_allocation_granularity - 1)
-        & ~(uint64_t)(g_allocation_granularity - 1);
+    uint64_t reserved = (length + common_allocation_granularity - 1)
+        & ~(uint64_t)(common_allocation_granularity - 1);
     if (memory_range_exceeds_pe32(base, reserved)) base = 0;
 #endif
     uc_err error = memory_script_allocate(owner, &base, length, UC_PROT_ALL);
@@ -547,14 +655,14 @@ static uc_err image_raw_init(uc_engine * owner, HANDLE file, uint64_t base, uc_w
         DWORD requested = (DWORD)(length - offset > sizeof(buffer) ? sizeof(buffer) : length - offset);
         DWORD read = 0;
         if (!ReadFile(file, buffer, requested, &read, NULL)) {
-            common_failure_record("runtime_failure operation=ReadFile(raw) error=%u", (unsigned)GetLastError());
+            trace_failure_record("runtime_failure operation=ReadFile(raw) error=%u", (unsigned)GetLastError());
             return UC_ERR_MAP;
         }
         if (!read) {
-            common_failure_record("runtime_failure operation=ReadFile(raw) error=%u", ERROR_HANDLE_EOF);
+            trace_failure_record("runtime_failure operation=ReadFile(raw) error=%u", ERROR_HANDLE_EOF);
             return UC_ERR_MAP;
         }
-        runtime_memory_write(base + offset, buffer, read);
+        memory_write(base + offset, buffer, read);
         offset += read;
     }
     info->image_base = base;
@@ -563,6 +671,15 @@ static uc_err image_raw_init(uc_engine * owner, HANDLE file, uint64_t base, uc_w
     return UC_ERR_OK;
 }
 
+/**
+ * @brief 解析实际文件路径，复用已发布的 PE，或按文件开头的 MZ 标记选择装载路径。
+ * @param owner 接受映像装载结果并取得实例资源的 Uc。
+ * @param path 调用方提供的宽字符样本路径。
+ * @param base 首选装载 VA，零沿默认分配。
+ * @param[out] info 装载成功后接收实际基址、入口及 TLS 回调数组地址。
+ * @param monitor_imports 是否在 GUEST 调用帧中观察导入依赖的取得与归还。
+ * @return UC_ERR_OK 或文件、装载及实例分配路径返回的 uc_err。
+ */
 uc_err loader_image_init(uc_engine * owner, const wchar_t * path, uint64_t base, uc_win_info * info,
     bool monitor_imports)
 {
@@ -572,14 +689,14 @@ uc_err loader_image_init(uc_engine * owner, const wchar_t * path, uint64_t base,
     __try {
         DWORD capacity = GetFullPathNameW(path, 0, NULL, NULL);
         if (!capacity) {
-            common_failure_record("runtime_failure operation=GetFullPathNameW error=%u", (unsigned)GetLastError());
+            trace_failure_record("runtime_failure operation=GetFullPathNameW error=%u", (unsigned)GetLastError());
             __leave;
         }
         while (true) {
             full_path = common_alloc((uint64_t)capacity * sizeof(wchar_t));
             DWORD length = GetFullPathNameW(path, capacity, full_path, NULL);
             if (!length) {
-                common_failure_record("runtime_failure operation=GetFullPathNameW error=%u", (unsigned)GetLastError());
+                trace_failure_record("runtime_failure operation=GetFullPathNameW error=%u", (unsigned)GetLastError());
                 __leave;
             }
             if (length < capacity) break;
@@ -594,13 +711,13 @@ uc_err loader_image_init(uc_engine * owner, const wchar_t * path, uint64_t base,
         }
         file = CreateFileW(full_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (file == INVALID_HANDLE_VALUE) {
-            common_failure_record("runtime_failure operation=CreateFileW(image) error=%u", (unsigned)GetLastError());
+            trace_failure_record("runtime_failure operation=CreateFileW(image) error=%u", (unsigned)GetLastError());
             __leave;
         }
         WORD magic = 0;
         DWORD read = 0;
         if (!ReadFile(file, &magic, sizeof(magic), &read, NULL)) {
-            common_failure_record("runtime_failure operation=ReadFile(MZ) error=%u", (unsigned)GetLastError());
+            trace_failure_record("runtime_failure operation=ReadFile(MZ) error=%u", (unsigned)GetLastError());
             __leave;
         }
         if (read == sizeof(magic) && magic == IMAGE_DOS_SIGNATURE) {
@@ -617,6 +734,10 @@ uc_err loader_image_init(uc_engine * owner, const wchar_t * path, uint64_t base,
     return error;
 }
 
+/**
+ * @brief 将主模块的原地址写回 PEB 并清除本 Uc 的恢复责任。
+ * @param owner 持有原 PEB 主模块地址和对应槽位的 Uc，空槽表示未取得该项责任。
+ */
 void loader_image_detach(uc_engine * owner)
 {
     if (owner->win_image_identity_slot) {

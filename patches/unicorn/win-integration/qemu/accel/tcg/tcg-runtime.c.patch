@@ -1,0 +1,77 @@
+diff --git a/qemu/accel/tcg/tcg-runtime.c b/qemu/accel/tcg/tcg-runtime.c
+index 777287a..82b77f5 100644
+--- a/qemu/accel/tcg/tcg-runtime.c
++++ b/qemu/accel/tcg/tcg-runtime.c
+@@ -32,6 +32,32 @@
+ 
+ #include <uc_priv.h>
+ 
++/* Direct links retain the current execution limits and asynchronous exit. */
++/**
++ * @brief 在接管翻译块入口消费执行边界，直接链接的块仍遵守停止和指令计数限制。
++ * @param opaque 生成块代码时绑定的接管 Uc。
++ * @param block 生成入口所属的翻译块。
++ */
++void HELPER(win_tb_entry)(void *opaque, void *block)
++{
++    uc_engine *uc = opaque;
++    TranslationBlock *tb = block;
++    CPUState *cpu = uc->cpu;
++    CPUClass *cc = CPU_GET_CLASS(cpu);
++    if (uc_addr_is_exit(uc, tb->pc) ||
++        (uc->count_hook && uc->emu_count && uc->emu_counter >= uc->emu_count)) {
++        cc->set_pc(cpu, tb->pc);
++        uc_emu_stop(uc);
++        cpu_loop_exit(cpu);
++    }
++    if (cpu_loop_exit_requested(cpu) ||
++        (uc->count_hook && uc->emu_count &&
++         tb->icount > uc->emu_count - uc->emu_counter)) {
++        cc->set_pc(cpu, tb->pc);
++        cpu_loop_exit(cpu);
++    }
++}
++
+ /* 32-bit helpers */
+ 
+ int32_t HELPER(div_i32)(int32_t arg1, int32_t arg2)
+@@ -145,6 +171,11 @@ uint64_t HELPER(ctpop_i64)(uint64_t arg)
+     return ctpop64(arg);
+ }
+ 
++/**
++ * @brief 按当前逻辑 CPU 的取指状态查询可直接链接的翻译块及 HOST 入口。
++ * @param env 当前 GUEST 逻辑 CPU 的架构状态。
++ * @return 命中块的生成代码地址，未命中时返回生成代码的公共退出入口。
++ */
+ void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+ {
+     CPUState *cpu = env_cpu(env);
+@@ -153,7 +184,7 @@ void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+     uint32_t flags;
+     struct uc_struct *uc = (struct uc_struct *)cpu->uc;
+ 
+-    tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, curr_cflags());
++    tb = tb_lookup__cpu_state(cpu, &pc, &cs_base, &flags, curr_cflags(cpu->uc->win));
+     if (tb == NULL) {
+         return uc->tcg_ctx->code_gen_epilogue;
+     }
+@@ -165,6 +196,11 @@ void HELPER(exit_atomic)(CPUArchState *env)
+     cpu_loop_exit_atomic(env_cpu(env), GETPC());
+ }
+ 
++/**
++ * @brief 在生成代码的有效退出点消费 TCG 退出请求，按指令位置恢复状态或沿已安装的 PC 退出。
++ * @param p 生成点交给 helper 的 Unicorn 实例。
++ * @param in_delay_slot 指示当前位置是否处于延迟槽，置位时保留退出请求。
++ */
+ void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
+     uc_engine *uc = p;
+ 
+@@ -185,4 +221,4 @@ void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
+             cpu_loop_exit_restore(uc->cpu, GETPC());
+         }
+     }
+-}
+\ No newline at end of file
++}

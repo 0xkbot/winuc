@@ -1,12 +1,12 @@
 # 内存 API 与写入归档
 
-本页定义 `src/backend/runtime/handler/memory_hook.c` 的内存 API 干预、流程和完整声明。内存协作接口归 `memory/memory.h`，API 登记接口归 `api/api.h`，同原型入口和本帧辅助类型由本文件私有持有；所属共同边界见 [handler 共同边界](handler.md)。
+本页定义 `src/backend/runtime/handler/memory_hook.c` 的内存 API 干预、流程和完整声明。内存协作接口归 `memory/memory.h`，API 登记接口归 `api/registration.h`，同原型入口和本帧辅助类型由本文件私有持有；所属共同边界见 [handler 共同边界](handler.md)。
 
 ## 用途与登记接口
 
 内存 handler 消费 Windows 的实际操作结果，向 runtime 的 region、脚本 reservation 与缓存模块提交效果；调用和资源时序见[控制流图](#内存函数控制流交接图)。loader 构造和公开 UC 接口仍在各自调用方的上下文中执行。原目标与静态登记遵循[共同边界](handler.md)，由实际 ABI 所属定义项的 `function->target` 取得。
 
-具体导出与 handler 的对应关系见[导出名称记录](#导出名称记录)。导出入口为跳转桩时，仍以该入口地址绑定。Zw* 与 Nt* 为 ntdll 同址别名，经 [api_match](../api.md#注册与填表) 命中同一导出函数项；[syscall 监控](../api.md#同原型-hook-完成一次调用)按实际服务号查询，必要参数适配归实际 ABI 调用点，并进入同一 handler；不以函数地址匹配服务号。
+具体导出与 handler 的对应关系见[导出名称记录](#导出名称记录)。导出入口为跳转桩时，仍以该入口地址绑定。Zw* 与 Nt* 为 ntdll 同址别名，经 [api_match_address](../api.md#注册与填表) 命中同一导出函数项；[syscall 监控](../api.md#同原型-hook-完成一次调用)按实际服务号查询，必要参数适配归实际 ABI 调用点，并进入同一 handler；不以函数地址匹配服务号。
 
 `memory_hook.c` 按产品的承载 ABI 编译。PE32 的 AMD64 原生 ntdll 在 `wow64/handler/memory_hook.c` 登记本篇的十一项 NT 入口。两处入口按实际原型解释参数、输出和 `SIZE_T`，内部地址与范围保持 `gaddr_t` 和 `uint64_t`。syscall 在实际 ABI 调用点消费原参数并进入该 ABI 的同一 handler。同一受监控 API 的分配、NX、输出、日志及归档在该 handler 的实际 GUEST 调用帧完成。
 
@@ -27,7 +27,7 @@ PE32 的 AMD64 handler 用本进程原生 ntdll 的实际 NT 原型调用系统�
 
 ```c
 /* wow64/handler/memory_hook.c。AMD64 HOST 初始化，在绑定本进程原生 ntdll 后调用。 */
-void wow64_native_memory_handler_init(void);
+void wow64_amd64_memory_handler_init(void);
 ```
 
 ## 实际同原型 API 入口

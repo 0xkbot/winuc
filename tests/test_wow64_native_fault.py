@@ -20,6 +20,8 @@ DIVIDE_BY_ZERO = bytes.fromhex("31 c9 31 d2 b8 01 00 00 00 48 f7 f1")
 DIVIDE_BY_ZERO_X86 = bytes.fromhex("31 c9 31 d2 b8 01 00 00 00 f7 f1")
 
 
+# 在隔离 Python 进程中加载当前模块并执行探针。
+# expression 为在 probes 命名空间执行的代码；返回包含退出状态和输出的进程结果。
 def run_probe(expression):
     probe = ("import runpy, sys\n"
              f"sys.path[:] = {sys.path!r}\n"
@@ -28,6 +30,8 @@ def run_probe(expression):
     return subprocess.run([sys.executable, "-B", "-c", probe], capture_output=True)
 
 
+# 为 PE32 受管测试安装代码段和远跳入口，返回 AMD64 入口地址。
+# uc 为待建立映射及代码段的实例。
 def install_sample_entry(uc):
     entry64, gdt = BASE + 0x20, BASE + 0x100
     compat, amd64 = 0x23, 0x33
@@ -42,6 +46,8 @@ def install_sample_entry(uc):
     return entry64
 
 
+# 从 AMD64 GUEST 高地址触发一项未处理的测试故障。
+# fetch_fault 为真时触发不可执行页取指故障，为假时执行除零指令。
 def run_fault(fetch_fault):
     ctypes.windll.kernel32.SetErrorMode(0x0002)  # SEM_NOGPFAULTERRORBOX
     with closing(Uc(UC_ARCH_X86, UC_MODE_32)) as uc:
@@ -55,6 +61,8 @@ def run_fault(fetch_fault):
         uc.emu_start(BASE, HIGH + PAGE)
 
 
+# 生成记录 AMD64 除零现场并写入除数后重试的处理器指令。
+# output 为写入异常地址及 RIP 的 GUEST 地址。
 def divide_fault_handler(output):
     # AMD64 EXCEPTION_POINTERS: copy ExceptionRecord->ExceptionAddress and ContextRecord->Rip.
     handle = (bytes.fromhex("48 8b 51 08 49 b8") + struct.pack("<Q", output)
@@ -65,6 +73,8 @@ def divide_fault_handler(output):
             + handle + bytes.fromhex("31 c0 c3"))
 
 
+# 生成记录实际 guard 页访问地址及命中次数的处理器指令。
+# output 为两个结果字段的 GUEST 起始地址。
 def guard_fault_handler(output):
     # Observe the actual guard address, then let Windows resume the access.
     handle = (bytes.fromhex("48 8b 42 28 49 b8") + struct.pack("<Q", output)
@@ -73,6 +83,8 @@ def guard_fault_handler(output):
             + handle + bytes.fromhex("31 c0 c3"))
 
 
+# 生成记录 x86 除零现场并写入除数后重试的处理器指令。
+# output 为写入异常地址及 EIP 的 GUEST 地址。
 def divide_fault_handler_x86(output):
     # Copy ExceptionRecord->ExceptionAddress and ContextRecord->Eip into output.
     handle = (bytes.fromhex("8b 40 04 8b 51 0c 89 15") + struct.pack("<I", output)
@@ -83,6 +95,8 @@ def divide_fault_handler_x86(output):
             + handle + bytes.fromhex("31 c0 c2 04 00"))
 
 
+# 生成记录访问违例字段并跳过测试访存指令的处理器代码。
+# output 为结果缓冲的 GUEST 地址，amd64 选择 AMD64 或 x86 的系统现场格式。
 def access_fault_handler(output, amd64):
     if amd64:
         # Save ExceptionAddress, Rip, Rsp and the two AV parameters.
@@ -107,6 +121,8 @@ def access_fault_handler(output, amd64):
             + handle + bytes.fromhex("31 c0 c2 04 00"))
 
 
+# 运行本构建 ABI 的异常投递及处理场景。
+# fast_fail 选择快速失败场景，access_fault 选择访问违例，其余路径使用除零。
 def exercise_same_abi_handler(fast_fail=False, access_fault=False):
     amd64 = ctypes.sizeof(ctypes.c_void_p) == 8
     kernel32 = ctypes.windll.kernel32
@@ -170,14 +186,17 @@ def exercise_same_abi_handler(fast_fail=False, access_fault=False):
 
 @unittest.skipUnless(sys.platform == "win32", "requires the Windows backend")
 class TestNativeFault(unittest.TestCase):
+    # 覆盖同位数访问违例交付原指令和 GUEST 现场。
     def test_same_abi_access_violation_preserves_guest_context(self):
         result = run_probe("probes['exercise_same_abi_handler'](access_fault=True)")
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
 
+    # 覆盖同位数处理器观察故障并修改现场后续行。
     def test_same_abi_handler_observes_fault_and_resumes(self):
         result = run_probe("probes['exercise_same_abi_handler']()")
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
 
+    # 覆盖快速失败跳过首轮处理器的系统分派。
     def test_same_abi_fast_fail_skips_first_chance_handlers(self):
         result = run_probe("probes['exercise_same_abi_handler'](fast_fail=True)")
         self.assertEqual(result.returncode, 0xc0000409, result.stderr.decode(errors="replace"))
@@ -185,22 +204,29 @@ class TestNativeFault(unittest.TestCase):
 
 @unittest.skipUnless(struct.calcsize("P") == 4, "requires the PE32 WoW64 backend")
 class TestWow64NativeFault(unittest.TestCase):
+    # 在子进程触发测试事件并断言退出状态。
+    # expression 为待执行的探针代码，expected 为预期的 32 位退出状态。
     def assert_probe_status(self, expression, expected):
         result = run_probe(expression)
         self.assertEqual(result.returncode, expected, result.stderr.decode(errors="replace"))
 
+    # 覆盖 AMD64 GUEST 除零故障沿系统分派终止。
     def test_divide_by_zero(self):
         self.assert_probe_status("probes['run_fault'](False)", 0xc0000094)
 
+    # 覆盖 AMD64 GUEST 从不可执行页取指时的系统异常状态。
     def test_non_executable_page(self):
         self.assert_probe_status("probes['run_fault'](True)", 0xc0000005)
 
+    # 覆盖 AMD64 原生处理器读取完整故障现场后 Uc 在原处续行。
     def test_native_handler_observes_full_fault_and_uc_resumes(self):
         self.assert_probe_status("probes['TestWow64NativeFault']().exercise_native_handler()", 0)
 
+    # 覆盖 AMD64 高地址 guard 页读、写和 CAS 保留完整故障地址。
     def test_guarded_amd64_load_store_and_cas_keep_full_addresses(self):
         self.assert_probe_status("probes['TestWow64NativeFault']().exercise_guarded_accesses()", 0)
 
+    # 运行高地址 guard 页测试，观察每次访问的位置及执行结果。
     def exercise_guarded_accesses(self):
         helpers = runpy.run_path(str(Path(__file__).with_name("test_wow64_nt_observation.py")))
         native_ntdll_address = helpers["native_ntdll_address"]
@@ -229,11 +255,15 @@ class TestWow64NativeFault(unittest.TestCase):
                 uc.mem_write(HIGH, struct.pack("<Q", old))
                 uc.mem_write(HIGH + 2 * PAGE, struct.pack("<Q", old))
 
+                # 写入测试指令并运行到序列末尾。
+                # code 为指令字节，start 为仿真开始地址。
                 def execute(code, start=entry64):
                     uc.mem_write(entry64, code)
                     uc.emu_start(start, entry64 + len(code))
                     return uc.reg_read(x86.UC_X86_REG_RAX)
 
+                # 写入并调用测试所需的 Windows 函数。
+                # name 为导出名，arguments 为调用实参，start 为仿真开始地址。
                 def call(name, arguments, start=entry64):
                     registers = (b"\x48\xb9", b"\x48\xba", b"\x49\xb8", b"\x49\xb9")
                     code = b"\x48\x83\xec\x30"  # AMD64 shadow space plus a fifth argument.
@@ -271,6 +301,7 @@ class TestWow64NativeFault(unittest.TestCase):
         finally:
             kernel32.VirtualFree(native, 0, 0x8000)
 
+    # 运行跨 ABI 的 AMD64 原生异常处理和同一 Uc 续行场景。
     def exercise_native_handler(self):
         helpers = runpy.run_path(str(Path(__file__).with_name("test_wow64_nt_observation.py")))
         native_ntdll_address = helpers["native_ntdll_address"]
@@ -305,6 +336,8 @@ class TestWow64NativeFault(unittest.TestCase):
             after_divide = HIGH + len(DIVIDE_BY_ZERO)
             continued = []
 
+            # 记录原故障位置再入仿真时的现场。
+            # engine 和 address 为当前实例及指令地址，_size 和 _data 是未使用的指令长度和用户数据。
             def observe_resume(engine, address, _size, _data):
                 if address == after_divide:
                     self.assertIs(engine, uc)

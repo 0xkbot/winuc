@@ -1,10 +1,10 @@
 # trace：日志与后端诊断
 
-承载 ABI 入口在 `src/backend/common/trace.c`，PE32 的原生 AMD64 入口在 `src/backend/runtime/wow64/common.c`。两者使用 `src/backend/common/trace_format.h` 的同一套行格式化和同步写入流程，各自在当前 ABI 发起实际 IO。承载 ABI 入口声明归 `src/backend/common/common.h`。
+承载 ABI 入口在 `src/backend/common/trace.c`，PE32 的原生 AMD64 入口在 `src/backend/runtime/wow64/common.c`。两者使用 `src/backend/common/trace_format.h` 的同一套行格式化和同步写入流程，各自在当前 ABI 发起实际 IO。承载 ABI 入口声明归 `src/backend/common/trace.h`。
 
 ## 职责与输出
 
-trace 提供本线程普通日志的同步写入（`trace_log` / `trace_vlog`）以及后端实际失败的记录与终止（`common_failure_record` / `common_failure_fatal`）。承载 ABI 的调用日志始终开启。API 参数和返回值由 runtime 在实际返回匹配后交付，干预及事件由各模块按自己的完成点交付；common 不查询 Uc、签名、pending 或读取 guest 内容。使用方法见[阅读日志](../../guide.md#日志与跨进程写入归档)。
+trace 提供本线程普通日志的同步写入（`trace_log` / `trace_vlog`）以及后端实际失败的记录与终止（`trace_failure_record` / `trace_failure_fatal`）。承载 ABI 的调用日志始终开启。API 参数和返回值由 runtime 在实际返回匹配后交付，干预及事件由各模块按自己的完成点交付；common 不查询 Uc、签名、pending 或读取 guest 内容。使用方法见[阅读日志](../../guide.md#日志与跨进程写入归档)。
 
 <a id="通道与目录接口"></a>
 
@@ -20,7 +20,7 @@ void trace_log(const char * format, ...);
 /* 与 trace_log 共用调用约束。 */
 void trace_vlog(const char * format, va_list args);
 /* PE32 的 AMD64 WoW64 调用点，使用同一线程文件和相同的 UTF-8 格式。 */
-void wow64_native_trace(const char * format, ...);
+void wow64_amd64_trace(const char * format, ...);
 ```
 
 PE32+ 的 `trace_vlog` 在函数序言对齐自身的 AMD64 栈帧，再读取 tid/QPC、格式化和写入。`va_list` 继续引用调用方交付的原有参数槽。日志返回时恢复入口栈位置，handler 沿原 GUEST 调用帧继续。对齐由 clang-cl 生成，允许普通干预日志处理样本以偏移 8 字节的栈进入 handler 的调用。
@@ -29,7 +29,7 @@ PE32+ 的 `trace_vlog` 在函数序言对齐自身的 AMD64 栈帧，再读取 t
 
 ```c
 /* 初始化 cwd 下 trace 目录的绝对路径；guest 改变 cwd 不改变输出位置。 */
-extern const wchar_t * g_trace_dir;
+extern const wchar_t * trace_directory;
 /* guest 前初始化线程在 HOST 调用一次，无项目锁、非 VEH；目录和文件 IO 可阻塞。
  * 按追加语义打开诊断文件后，从私有堆保存持久目录。 */
 void trace_init(void);
@@ -41,13 +41,13 @@ void trace_init(void);
 /* 在后端实际失败的发现处调用，可用于 VEH、汇编交接和线程日志建立前。
  * 无项目锁；format 为后端静态格式串，参数只用已有标量或静态文本。
  * 按当前 ABI 同步写诊断文件，可阻塞；不使用堆或 CRT，不读取 guest。 */
-void common_failure_record(const char * format, ...);
+void trace_failure_record(const char * format, ...);
 /* 与 record 共用调用约束；进程退出状态固定为 STATUS_UNSUCCESSFUL（0xC0000001），
  * 被记录的原错误值只用于诊断。 */
-__declspec(noreturn) void common_failure_fatal(const char * format, ...);
+__declspec(noreturn) void trace_failure_fatal(const char * format, ...);
 /* PE32 的 AMD64 WoW64 调用点，原生诊断入口绑定后借用已预开的诊断文件。 */
-__declspec(noreturn) void wow64_native_failure(const char * format, ...);
-__declspec(noreturn) void wow64_native_failure_status(const char * operation, NTSTATUS status);
+__declspec(noreturn) void wow64_amd64_failure(const char * format, ...);
+__declspec(noreturn) void wow64_amd64_failure_status(const char * operation, NTSTATUS status);
 ```
 
 ### 共源写入内部声明
@@ -69,11 +69,11 @@ flowchart TD
     OPEN --> THREAD[runtime_thread_open：打开线程日志文件]
     OPEN --> DIAG[诊断通道可用：含线程日志建立前及 VEH]
     THREAD --> LOG[trace_log / trace_vlog]
-    THREAD --> AMD64[wow64_native_trace：PE32 的 AMD64 handler]
+    THREAD --> AMD64[wow64_amd64_trace：PE32 的 AMD64 handler]
     LOG --> PREFIX[读取一次真实 tid/QPC]
     AMD64 --> PREFIX
     PREFIX --> FORMAT[trace_write_line<br/>两遍计长与填写，追加换行]
-    DIAG --> FAIL[common_failure_record / common_failure_fatal / wow64_native_failure]
+    DIAG --> FAIL[trace_failure_record / trace_failure_fatal / wow64_amd64_failure]
     FAIL -->|无前缀| FORMAT
     FORMAT --> WRITE[承载 ABI 的 WriteFile 同步写入]
     FORMAT --> WRITE64[WoW64 AMD64 handler 的 NtWriteFile 同步写入]
@@ -108,7 +108,7 @@ API 的[调用结果行](../L2-runtime/api.md#调用结果记录)由 runtime 在
 
 ```mermaid
 flowchart TD
-    INIT[trace_init] --> DIR[g_trace_dir：初始化 cwd 下的绝对目录]
+    INIT[trace_init] --> DIR[trace_directory：初始化 cwd 下的绝对目录]
     INIT --> FAULT[trace_fault_file：进程期诊断文件]
     DIR -->|借用目录| THREAD[runtime_thread_open]
     THREAD --> HANDLE[HOST 后端 TLS 块首<br/>uint64_t thread_log_file]
@@ -130,18 +130,18 @@ extern uint64_t trace_fault_file;
 
 ### 致命终止
 
-WoW64 的诊断入口使用当前 ABI 写入并终止。PE32 已预开 `runtime-fault.log` 后，在原 AMD64 初始化调用中定位本进程的 AMD64 ntdll，并先绑定 `__chkstk`、`NtWriteFile` 和 `NtTerminateProcess`。定位失败返回 `STATUS_DLL_NOT_FOUND`，绑定失败返回 `STATUS_ENTRYPOINT_NOT_FOUND`，两者均携带操作名，由原 x86 HOST 调用点记录并终止。入口绑定后，`wow64_native_failure` 通过 AMD64 `NtWriteFile` 写同一文件，再通过 AMD64 `NtTerminateProcess` 以 `STATUS_UNSUCCESSFUL` 终止。
+WoW64 的诊断入口使用当前 ABI 写入并终止。PE32 已预开 `runtime-fault.log` 后，在原 AMD64 初始化调用中定位本进程的 AMD64 ntdll，并先绑定 `__chkstk`、`NtWriteFile` 和 `NtTerminateProcess`。定位失败返回 `STATUS_DLL_NOT_FOUND`，绑定失败返回 `STATUS_ENTRYPOINT_NOT_FOUND`，两者均携带操作名，由原 x86 HOST 调用点记录并终止。入口绑定后，`wow64_amd64_failure` 通过 AMD64 `NtWriteFile` 写同一文件，再通过 AMD64 `NtTerminateProcess` 以 `STATUS_UNSUCCESSFUL` 终止。
 
 ```mermaid
 flowchart TD
     INITFAIL[诊断建立前：私有堆创建或诊断文件打开所需操作失败] --> DIRECT[直接 TerminateProcess<br/>STATUS_UNSUCCESSFUL]
     FAIL[承载 ABI：归诊断处理的后端失败] --> BOUNDARY{原接口能否返回}
-    BOUNDARY -->|能| RECORD[common_failure_record：写 runtime-fault.log]
+    BOUNDARY -->|能| RECORD[trace_failure_record：写 runtime-fault.log]
     RECORD --> RETURN[调用方按原接口清理、返回错误]
-    BOUNDARY -->|不能| FATAL[common_failure_fatal：写 runtime-fault.log]
+    BOUNDARY -->|不能| FATAL[trace_failure_fatal：写 runtime-fault.log]
     FATAL --> DIRECT
     BINDFAIL64[AMD64 诊断入口绑定失败] -->|返回初始化调用方| FATAL
-    FAIL64[PE32 的 AMD64 诊断入口已绑定：归诊断处理的致命失败] --> FATAL64[wow64_native_failure：写 runtime-fault.log]
+    FAIL64[PE32 的 AMD64 诊断入口已绑定：归诊断处理的致命失败] --> FATAL64[wow64_amd64_failure：写 runtime-fault.log]
     FATAL64 --> DIRECT64[AMD64 NtTerminateProcess<br/>STATUS_UNSUCCESSFUL]
     RAISE64[PE32 的 AMD64：正式 NtRaiseException 实际返回<br/>或候选 NX 页查询失败] --> STATUS64[RtlRaiseStatus 提交原 NTSTATUS]
     GUEST[guest 指令异常或普通 API 错误] --> WINDOWS[按原 Windows / UC 语义处理]
@@ -150,7 +150,7 @@ flowchart TD
 诊断消费操作名、状态及必要的地址、长度或现场标量。NTSTATUS 使用原值低 32 位，Win32 扩展错误使用失败处取得的 `GetLastError`。接口只有失败标记时，诊断可使用该操作定义的状态。私有堆分配失败记作 `STATUS_NO_MEMORY`，PE32 的 AMD64 展开表注册失败记作 `STATUS_UNSUCCESSFUL`。下面是创建 GUEST 栈失败的实际输出格式。
 
 ```c
-common_failure_record("runtime_failure operation=RtlCreateUserStack status=0x%08x",
+trace_failure_record("runtime_failure operation=RtlCreateUserStack status=0x%08x",
     (unsigned)status);
 ```
 

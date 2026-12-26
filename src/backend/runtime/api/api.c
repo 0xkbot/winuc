@@ -1,11 +1,21 @@
 #include "api.h"
 #include "backend/common/pe_exports.h"
-#include "../runtime.h"
 #include "../handler/wbem/wbem.h"
 #include "../handler/dxgi.h"
 #include <psapi.h>
 #include <stdlib.h>
 #include <wchar.h>
+#include "backend/common/common.h"
+#include "backend/common/trace.h"
+#include "backend/runtime/api/registration.h"
+#include "backend/runtime/api/signature.h"
+#include "backend/runtime/api/syscall_number.h"
+#include "backend/runtime/context/context.h"
+#include "backend/runtime/context/environment.h"
+#include "backend/runtime/memory/cache.h"
+#include "backend/runtime/memory/memory.h"
+#include "backend/runtime/memory/region.h"
+#include "backend/runtime/thread.h"
 
 /* Actual Windows loader ABI, borrowed only during the synchronous notification. */
 typedef struct _LDR_DLL_LOADED_NOTIFICATION_DATA {
@@ -29,9 +39,27 @@ typedef VOID (CALLBACK * PLDR_DLL_NOTIFICATION_FUNCTION)(ULONG,
     PCLDR_DLL_NOTIFICATION_DATA, PVOID);
 #define LDR_DLL_NOTIFICATION_REASON_LOADED 1
 #define LDR_DLL_NOTIFICATION_REASON_UNLOADED 2
+/** @brief 声明 ntdll 的同步 DLL 装卸通知登记入口。
+ * @param flags 保留，调用传零。
+ * @param callback Windows 装卸模块时调用的函数。
+ * @param context 随通知交付给 callback 的调用方上下文。
+ * @param cookie 接收系统登记标识。
+ * @return Windows NTSTATUS。
+ */
 NTSYSAPI NTSTATUS NTAPI LdrRegisterDllNotification(ULONG flags,
     PLDR_DLL_NOTIFICATION_FUNCTION callback, PVOID context, PVOID * cookie);
+/** @brief 声明 ntdll 的模块装载锁获取入口。
+ * @param flags 系统锁获取模式，本模块使用零。
+ * @param disposition 可选的系统获取结果，本模块传 NULL。
+ * @param cookie 接收交给解锁调用的系统标识。
+ * @return Windows NTSTATUS。
+ */
 NTSYSAPI NTSTATUS NTAPI LdrLockLoaderLock(ULONG flags, ULONG *disposition, ULONG_PTR *cookie);
+/** @brief 声明 ntdll 的模块装载锁释放入口。
+ * @param flags 系统解锁标志，本模块使用零。
+ * @param cookie 系统加锁时交付的标识。
+ * @return Windows NTSTATUS。
+ */
 NTSYSAPI NTSTATUS NTAPI LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie);
 
 static __typeof__(&LdrLockLoaderLock) loader_lock = NULL;
@@ -83,20 +111,30 @@ static SRWLOCK api_lock = SRWLOCK_INIT;
 /* 由控制入口替换，由同步装载通知借用，均在 Windows loader lock 内。 */
 static api_monitor_entry_t *monitor_entries = NULL;
 
+/** @brief 为模块遍历或监控选择替换取得 Windows loader lock。
+ * @return 必须交给 module_list_unlock 的系统标识。
+ */
 static ULONG_PTR module_list_lock(void)
 {
     ULONG_PTR cookie = 0;
     NTSTATUS status = loader_lock(0, NULL, &cookie);
-    if (status < 0) common_failure_fatal("runtime_failure operation=LdrLockLoaderLock status=0x%08x", (unsigned)status);
+    if (status < 0) trace_failure_fatal("runtime_failure operation=LdrLockLoaderLock status=0x%08x", (unsigned)status);
     return cookie;
 }
 
+/** @brief 归还本次取得的 Windows loader lock。
+ * @param cookie module_list_lock 返回的系统标识。
+ */
 static void module_list_unlock(ULONG_PTR cookie)
 {
     NTSTATUS status = loader_unlock(0, cookie);
-    if (status < 0) common_failure_fatal("runtime_failure operation=LdrUnlockLoaderLock status=0x%08x", (unsigned)status);
+    if (status < 0) trace_failure_fatal("runtime_failure operation=LdrUnlockLoaderLock status=0x%08x", (unsigned)status);
 }
 
+/** @brief 复制脚本的 DLL 监控选择，并在 Windows 装载锁内替换当前列表。
+ * @param modules NUL 结尾的 DLL 短名或路径数组。
+ * @param count 本次列表的条数，零用于清空。
+ */
 void api_monitor_modules(const wchar_t *const *modules, size_t count)
 {
     api_monitor_entry_t *selected = NULL;
@@ -118,6 +156,10 @@ void api_monitor_modules(const wchar_t *const *modules, size_t count)
     }
 }
 
+/** @brief 在持有 API 索引锁时查找模块基址的有序插入位置。
+ * @param base 待定位的基址或地址。
+ * @return 首个基址不小于 base 的模块下标，可等于模块数。
+ */
 static uint64_t module_position(gaddr_t base)
 {
     uint64_t first = 0, last = api_module_count;
@@ -129,6 +171,10 @@ static uint64_t module_position(gaddr_t base)
     return first;
 }
 
+/** @brief 在 API 索引锁保护下查询地址所属的已登记模块。
+ * @param address 目标实际地址。
+ * @return 仅在锁内使用的模块记录，未覆盖地址为 NULL。
+ */
 static api_module_t * module_find(gaddr_t address)
 {
     uint64_t position = module_position(address);
@@ -138,6 +184,11 @@ static api_module_t * module_find(gaddr_t address)
     return address - module->base < module->size ? module : NULL;
 }
 
+/** @brief 为 qsort 按 RVA 和原导出登记顺序排列直接导出引用。
+ * @param left 指向第一个导出指针槽。
+ * @param right 指向第二个导出指针槽。
+ * @return 排序关系为负、零或正。
+ */
 static int direct_export_order(const void * left, const void * right)
 {
     const api_export_t * a = *(api_export_t * const *)left;
@@ -146,11 +197,20 @@ static int direct_export_order(const void * left, const void * right)
     return (a > b) - (a < b);
 }
 
+/** @brief 为同址导出选择计算以 handler、签名和名称为顺序的优先级。
+ * @param function 同址组内待比较的记录。
+ * @return 越大越优先的权重。
+ */
 static unsigned export_weight(const api_export_t * function)
 {
     return (function->hook ? 4u : 0u) + (function->signature ? 2u : 0u) + (function->name ? 1u : 0u);
 }
 
+/** @brief 从同一 RVA 的直接导出组选择观察入口并推进扫描位置。
+ * @param module 持有有序直接导出索引的模块。
+ * @param next 输入本组首项下标，输出下一组首项或表尾。
+ * @return 借用的优先导出项。
+ */
 static api_export_t * export_select_group(const api_module_t * module, uint64_t * next)
 {
     api_export_t * selected = module->direct_exports[(*next)++];
@@ -168,6 +228,11 @@ static api_export_t * export_select_group(const api_module_t * module, uint64_t 
     return selected;
 }
 
+/** @brief 按真实目标地址查询模块内的直接导出。
+ * @param module API 索引锁内借用的目标模块。
+ * @param target 待匹配的真实入口地址。
+ * @return 同址组优先记录，未命中为 NULL。
+ */
 static api_export_t * export_find(api_module_t * module, gaddr_t target)
 {
     gaddr_t rva = target - module->base;
@@ -181,6 +246,10 @@ static api_export_t * export_find(api_module_t * module, gaddr_t target)
     return export_select_group(module, &first);
 }
 
+/** @brief 在本承载 ABI 的生成表中按符号名二分查找。
+ * @param name NUL 结尾的导出名称或 COM 方法键。
+ * @return 命中的只读签名，无匹配时为 NULL。
+ */
 const api_signature_t * sigdb_find(const char * name)
 {
 #if defined(_WIN64)
@@ -201,11 +270,20 @@ const api_signature_t * sigdb_find(const char * name)
     return NULL;
 }
 
+/** @brief 按模块名称匹配约定折叠 ASCII 大写字母。
+ * @param value 待折叠的宽字符。
+ * @return ASCII 小写形式或原字符。
+ */
 static wchar_t module_lower(wchar_t value)
 {
     return value >= L'A' && value <= L'Z' ? (wchar_t)(value + L'a' - L'A') : value;
 }
 
+/** @brief 比较静态 DLL 名与系统提供的计数名称。
+ * @param name NUL 结尾的 UTF-16 模块名。
+ * @param base_name Windows 提供的模块短名，使用其字节长度。
+ * @return 忽略 ASCII 大小写后完全相同时为 true。
+ */
 static bool module_name_equal(const wchar_t * name, const UNICODE_STRING * base_name)
 {
     uint64_t length = base_name->Length / sizeof(wchar_t);
@@ -215,6 +293,12 @@ static bool module_name_equal(const wchar_t * name, const UNICODE_STRING * base_
     return name[length] == 0;
 }
 
+/** @brief 按转发记录中的模块名识别相应的 DLL。
+ * @param name 已登记的 NUL 结尾 UTF-16 模块名。
+ * @param ascii 转发目标的 ASCII 模块名。
+ * @param length ASCII 模块名的字节数。
+ * @return 忽略 ASCII 大小写后相同，或登记名仅多出 .dll 后缀时为 true。
+ */
 static bool module_ascii_equal(const wchar_t * name, const char * ascii, size_t length)
 {
     for (size_t i = 0; i < length; ++i) {
@@ -225,6 +309,10 @@ static bool module_ascii_equal(const wchar_t * name, const char * ascii, size_t 
         && module_lower(name[length + 3]) == L'l' && name[length + 4] == 0);
 }
 
+/** @brief 从系统已装载映像定位承载 ABI 的 NT 头。
+ * @param base 实际映像基址。
+ * @return 借用映像映射中的 NT 头，仅在映像存活时有效。
+ */
 static IMAGE_NT_HEADERS * module_headers(gaddr_t base)
 {
     const BYTE * image = (const BYTE *)(uintptr_t)base;
@@ -232,6 +320,9 @@ static IMAGE_NT_HEADERS * module_headers(gaddr_t base)
     return (IMAGE_NT_HEADERS *)(image + dos->e_lfanew);
 }
 
+/** @brief 让同址直接导出共享共同的 handler 和日志签名。
+ * @param module 索引独占锁内更新的模块导出记录。
+ */
 static void module_aliases(api_module_t * module)
 {
     uint64_t next = 0;
@@ -246,6 +337,11 @@ static void module_aliases(api_module_t * module)
     }
 }
 
+/** @brief 在指定模块的已复制导出记录中按确切名称查找。
+ * @param module 持有待查导出的模块。
+ * @param name NUL 结尾的导出名称。
+ * @return 命中记录的借用指针，找不到返回 NULL。
+ */
 static api_export_t *export_named(const api_module_t *module, const char *name)
 {
     for (uint64_t i = 0; i < module->export_count; ++i) {
@@ -255,6 +351,9 @@ static api_export_t *export_named(const api_module_t *module, const char *name)
     return NULL;
 }
 
+/** @brief 从当前模块的生成签名与静态登记重建普通绑定。
+ * @param module 在 API 索引独占锁内改写的模块记录。
+ */
 static void module_bind(api_module_t * module)
 {
     UNICODE_STRING name = {(USHORT)(wcslen(module->name) * 2), 0, module->name};
@@ -280,6 +379,10 @@ static void module_bind(api_module_t * module)
     module_aliases(module);
 }
 
+/** @brief 在模块装载时以当前基址恢复同名 COM 方法的实际地址。
+ * @param module 新装载的模块记录。
+ * @param name 本次同步通知提供的模块短名。
+ */
 static void module_methods(api_module_t * module, const UNICODE_STRING * name)
 {
     for (uint64_t i = 0; i < api_method_location_count; ++i) {
@@ -289,12 +392,16 @@ static void module_methods(api_module_t * module, const UNICODE_STRING * name)
     }
 }
 
+/** @brief 把已取得的 COM 入口换算为模块名称和相对地址。
+ * @param location 接收复制的模块名及 RVA 的位置记录。
+ * @param target 方法的当前真实地址。
+ */
 static void method_location(api_method_location_t * location, gaddr_t target)
 {
     HMODULE module = NULL;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         (const wchar_t *)(uintptr_t)target, &module))
-        common_failure_fatal("runtime_failure operation=GetModuleHandleExW(method) error=%u", (unsigned)GetLastError());
+        trace_failure_fatal("runtime_failure operation=GetModuleHandleExW(method) error=%u", (unsigned)GetLastError());
     DWORD capacity = 256;
     while (true) {
         wchar_t * name = common_alloc((uint64_t)capacity * sizeof(wchar_t));
@@ -302,7 +409,7 @@ static void method_location(api_method_location_t * location, gaddr_t target)
         if (!length) {
             DWORD error = GetLastError();
             common_free(name);
-            common_failure_fatal("runtime_failure operation=K32GetModuleBaseNameW error=%u", (unsigned)error);
+            trace_failure_fatal("runtime_failure operation=K32GetModuleBaseNameW error=%u", (unsigned)error);
         }
         if (length < capacity - 1) {
             location->module = name;
@@ -314,6 +421,10 @@ static void method_location(api_method_location_t * location, gaddr_t target)
     }
 }
 
+/** @brief 从临时 COM 对象已解析的目标地址发布模块归属和 RVA。
+ * @param methods handler 持有、在进程期有效的方法记录数组。
+ * @param count 待处理的数组条数。
+ */
 void api_methods_record(api_export_t *methods, uint64_t count)
 {
     /* api_init is the sole producer of new positions. Loader notifications may
@@ -337,6 +448,10 @@ void api_methods_record(api_export_t *methods, uint64_t count)
     if (old) common_free(old);
 }
 
+/** @brief 在已登记的模块与导出中解析当前转发目标。
+ * @param forwarder 持有目标模块名及名称或序号字符串的索引项。
+ * @return 当前已能解析的实际目标地址，尚未解析时为零。
+ */
 static gaddr_t forwarder_target(const api_forwarder_t *forwarder)
 {
     const char *symbol = forwarder->symbol;
@@ -362,6 +477,7 @@ static gaddr_t forwarder_target(const api_forwarder_t *forwarder)
 /* Read only copied EAT metadata under the same leaf lock as publication.
  * Rebuild from the attached modules so an unloaded source cannot leave its
  * handler on a still loaded destination. */
+/** @brief 依据仍驻留模块重建转发、同址共享和普通定义的原函数引用。 */
 static void module_bindings(void)
 {
     for (uint64_t i = 0; i < api_module_count; ++i) module_bind(api_modules[i]);
@@ -428,6 +544,10 @@ static void module_bindings(void)
     }
 }
 
+/** @brief 从承载 ABI 的 ntdll 已加载入口构造并发布已覆盖的服务号索引。
+ * @param exports 本次只读借用的普通导出记录。
+ * @param count 导出记录的条数。
+ */
 static void syscall_register_exports(const api_export_t * exports, uint64_t count)
 {
     uint64_t definitions = 0;
@@ -464,6 +584,13 @@ static void syscall_register_exports(const api_export_t * exports, uint64_t coun
     common_free(selected);
 }
 
+/** @brief 从真实映像复制 EAT 元数据并发布模块索引。
+ * @param base Windows 已加载映像的基址。
+ * @param size 系统记录的映像字节数。
+ * @param name 本次借用并复制的 UTF-16 模块短名。
+ * @param initializing 为 true 时把绑定工作留给初始枚举完成步骤。
+ * @return 由 API 索引持有的模块记录，在对应卸载时释放。
+ */
 static api_module_t *api_register_module(gaddr_t base, uint64_t size, const UNICODE_STRING *name,
     bool initializing)
 {
@@ -568,6 +695,9 @@ static api_module_t *api_register_module(gaddr_t base, uint64_t size, const UNIC
     return module;
 }
 
+/** @brief 按真实卸载通知撤销模块及其导出、方法和服务号引用。
+ * @param base Windows 已卸载模块的原基址。
+ */
 static void module_unload(gaddr_t base)
 {
     AcquireSRWLockExclusive(&api_lock);
@@ -602,6 +732,10 @@ static void module_unload(gaddr_t base)
     common_free(module);
 }
 
+/** @brief 判断同步加载事件是否属于脚本选择监控的 GUEST DLL。
+ * @param loaded 仅在本次 Windows 装载通知中借用的数据。
+ * @return 当前 GUEST 加载与配置中的名称或完整路径匹配时为 true。
+ */
 static bool module_monitor_match(const LDR_DLL_LOADED_NOTIFICATION_DATA *loaded)
 {
     if (!monitor_entries) return false;
@@ -624,6 +758,11 @@ static bool module_monitor_match(const LDR_DLL_LOADED_NOTIFICATION_DATA *loaded)
     return false;
 }
 
+/** @brief 在 Windows 同步装卸回调中更新索引及已选模块的受管范围。
+ * @param reason 系统交付的装载或卸载原因。
+ * @param data 由 reason 决定使用 Loaded 或 Unloaded 的通知载荷。
+ * @param context 登记时交给 Windows 的上下文，本实现以 NULL 登记。
+ */
 static VOID CALLBACK api_dll_notification(ULONG reason, PCLDR_DLL_NOTIFICATION_DATA data, PVOID context)
 {
     if (reason == LDR_DLL_NOTIFICATION_REASON_LOADED) {
@@ -639,33 +778,38 @@ static VOID CALLBACK api_dll_notification(ULONG reason, PCLDR_DLL_NOTIFICATION_D
     }
 }
 
+/** @brief 在初始 loader lock 枚举中登记一个已有映像。
+ * @param base 系统模块链提供的映像基址。
+ * @param name 从系统路径借用的模块短名。
+ */
 static void module_initial(gaddr_t base, const UNICODE_STRING * name)
 {
     const IMAGE_NT_HEADERS * headers = module_headers(base);
     api_register_module(base, headers->OptionalHeader.SizeOfImage, name, true);
 }
 
+/** @brief 绑定本 ABI 的 ntdll 装载接口，登记当前模块及后续通知并初始化 COM 方法。 */
 void api_init(void)
 {
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     loader_lock =
         (__typeof__(&LdrLockLoaderLock))(uintptr_t)GetProcAddress(ntdll, "LdrLockLoaderLock");
     if (!loader_lock)
-        common_failure_fatal("runtime_failure operation=GetProcAddress(LdrLockLoaderLock) error=%u", (unsigned)GetLastError());
+        trace_failure_fatal("runtime_failure operation=GetProcAddress(LdrLockLoaderLock) error=%u", (unsigned)GetLastError());
     loader_unlock =
         (__typeof__(&LdrUnlockLoaderLock))(uintptr_t)GetProcAddress(ntdll, "LdrUnlockLoaderLock");
     if (!loader_unlock)
-        common_failure_fatal("runtime_failure operation=GetProcAddress(LdrUnlockLoaderLock) error=%u", (unsigned)GetLastError());
+        trace_failure_fatal("runtime_failure operation=GetProcAddress(LdrUnlockLoaderLock) error=%u", (unsigned)GetLastError());
     __typeof__(&LdrRegisterDllNotification) register_notification =
         (__typeof__(&LdrRegisterDllNotification))(uintptr_t)GetProcAddress(ntdll, "LdrRegisterDllNotification");
     if (!register_notification)
-        common_failure_fatal("runtime_failure operation=GetProcAddress(LdrRegisterDllNotification) error=%u",
+        trace_failure_fatal("runtime_failure operation=GetProcAddress(LdrRegisterDllNotification) error=%u",
             (unsigned)GetLastError());
 
     ULONG_PTR loader_cookie = module_list_lock();
     PVOID notification_cookie = NULL;
     NTSTATUS status = register_notification(0, api_dll_notification, NULL, &notification_cookie);
-    if (status < 0) common_failure_fatal("runtime_failure operation=LdrRegisterDllNotification status=0x%08x", (unsigned)status);
+    if (status < 0) trace_failure_fatal("runtime_failure operation=LdrRegisterDllNotification status=0x%08x", (unsigned)status);
     const PEB_LDR_DATA * loader = NtCurrentTeb()->ProcessEnvironmentBlock->Ldr;
     const LIST_ENTRY * head = &loader->InMemoryOrderModuleList;
     for (const LIST_ENTRY * link = head->Flink; link != head; link = link->Flink) {
@@ -691,7 +835,12 @@ void api_init(void)
     dxgi_init();
 }
 
-bool api_match(gaddr_t target, api_export_t *result)
+/** @brief 查询实际地址，优先选择同址的已登记 COM 方法。
+ * @param target 原调用的真实入口地址。
+ * @param result 命中时接收对应函数项副本。
+ * @return 有地址匹配时为 true。
+ */
+bool api_match_address(gaddr_t target, api_export_t *result)
 {
     AcquireSRWLockShared(&api_lock);
     api_module_t * module = module_find(target);
@@ -709,6 +858,11 @@ bool api_match(gaddr_t target, api_export_t *result)
     return matched;
 }
 
+/** @brief 在本 ABI 的服务号索引中查询非空槽。
+ * @param number 系统调用时的完整 EAX 值。
+ * @param result 命中时接收监控项副本。
+ * @return 索引中已登记该服务号时为 true。
+ */
 bool api_match_syscall(uint32_t number, api_export_t *result)
 {
     AcquireSRWLockShared(&api_lock);

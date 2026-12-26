@@ -1,13 +1,20 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
-#include "../runtime.h"
 #include "backend/runtime/handler/hardware/hardware.h"
 #include <wchar.h>
 #include <psapi.h>
 #include "sigdb_exports.h"
 #include "process_policy.h"
+#include "backend/common/common.h"
+#include "backend/common/trace.h"
+#include "backend/runtime/api/registration.h"
+#include "backend/runtime/handler/process.h"
 
-/* Consume the current PEB identity; the loader owns its replacement and lifetime. */
+/**
+ * @brief 按 loader 登记的样本模块识别查询目标，为缺省模块读取当前 PEB 的主映像身份。
+ * @param module 模块基址，0 使用由 loader 维护的 PEB 主映像身份。
+ * @return 目标是已登记样本模块时为真。
+ */
 static bool sample_module(gaddr_t module)
 {
     if (!module) {
@@ -23,7 +30,16 @@ static bool sample_module(gaddr_t module)
     return runtime_image_module != 0 && module == runtime_image_module;
 }
 
-/* Format the selected module path with the ordinary or Ex truncation result. */
+/**
+ * @brief 复制路径并终止字符串，按普通接口或 Ex 接口的契约返回截断结果。
+ * @param[out] out 路径缓冲区。
+ * @param unit 每个字符单元的字节数。
+ * @param text 源路径文本。
+ * @param len 源路径的字符单元数，不含终止符。
+ * @param size 输出缓冲区的字符单元容量。
+ * @param ex 为真时使用 Ex 接口的截断返回约定。
+ * @return 完整时为路径长度，截断时按接口返回容量或实际复制的字符单元数，零容量返回 0。
+ */
 static DWORD put_name(void *out, uint64_t unit, const void *text, uint64_t len, DWORD size, bool ex)
 {
     if (!size) {
@@ -43,27 +59,41 @@ static DWORD put_name(void *out, uint64_t unit, const void *text, uint64_t len, 
     return (DWORD)len;
 }
 
-/* Write the runtime path in UTF-16 directly from its current storage. */
+/**
+ * @brief 将 loader 保存的样本原路径写成 UTF-16 文本。
+ * @param[out] name 接收按 UTF-16 编码的路径。
+ * @param size 输出容量，以UTF-16 代码单元计。
+ * @param ex 为真时使用 Ex 接口的截断返回约定。
+ * @return 按接口契约计算的长度，以UTF-16 代码单元计。
+ */
 static DWORD put_name_w(LPWSTR name, DWORD size, bool ex)
 {
     return put_name(name, sizeof(wchar_t), runtime_image_path, wcslen(runtime_image_path), size, ex);
 }
 
-/* Convert the path for the ANSI caller and free the temporary text in this frame. */
+/**
+ * @brief 将 loader 保存的样本原路径写成 系统 ANSI 代码页 文本，字符转换的临时存储在本次调用内释放。
+ * @param[out] name 接收按 系统 ANSI 代码页 编码的路径。
+ * @param size 输出容量，以字节计。
+ * @param ex 为真时使用 Ex 接口的截断返回约定。
+ * @return 按接口契约计算的长度，以字节计。
+ */
 static DWORD put_name_a(LPSTR name, DWORD size, bool ex)
 {
     int length = WideCharToMultiByte(CP_ACP, 0, runtime_image_path, -1, NULL, 0, NULL, NULL);
     if (!length)
-        common_failure_fatal("runtime_failure operation=WideCharToMultiByte(path length) error=%u",
+        trace_failure_fatal("runtime_failure operation=WideCharToMultiByte(path length) error=%u",
                              (unsigned)GetLastError());
     char *text = common_alloc((uint64_t)length);
     if (!WideCharToMultiByte(CP_ACP, 0, runtime_image_path, -1, text, length, NULL, NULL))
-        common_failure_fatal("runtime_failure operation=WideCharToMultiByte(path) error=%u",
+        trace_failure_fatal("runtime_failure operation=WideCharToMultiByte(path) error=%u",
                              (unsigned)GetLastError());
     DWORD result = put_name(name, 1, text, (uint64_t)length - 1, size, ex);
     common_free(text);
     return result;
 }
+
+/** @brief 在样本执行前的 HOST 初始化阶段写入既定的 PEB 调试初值，供样本原生读取。 */
 void process_init(void)
 {
     BYTE *peb = (BYTE *)NtCurrentTeb()->ProcessEnvironmentBlock;
@@ -145,7 +175,13 @@ static api_export_define_t psapi_exports[] = {
 };
 API_EXPORT_MODULE(L"psapi.dll", psapi_exports);
 
-/* kernel32: Return the original sample path in ANSI for the selected module. */
+/**
+ * @brief kernel32 入口，为样本模块提供按 系统 ANSI 代码页 编码的原路径，其余模块使用原调用。
+ * @param module 被查询的模块句柄，NULL 表示主模块。
+ * @param[out] name 接收按 系统 ANSI 代码页 编码的路径。
+ * @param size 输出容量，以字节计。
+ * @return 原调用或重写路径的长度结果，以字节计。
+ */
 static DWORD WINAPI hook_kernel32_get_module_file_name_a(HMODULE module, LPSTR name, DWORD size)
 {
     if (sample_module((uintptr_t)module)) {
@@ -157,7 +193,14 @@ static DWORD WINAPI hook_kernel32_get_module_file_name_a(HMODULE module, LPSTR n
     return original(module, name, size);
 }
 
-/* kernel32: Replace the ANSI path only for the sample module of the current process. */
+/**
+ * @brief kernel32 入口，仅为当前进程内的样本模块提供按 系统 ANSI 代码页 编码的原路径。
+ * @param process 要查询的进程句柄。
+ * @param module 被查询的模块句柄，NULL 表示主模块。
+ * @param[out] name 接收按 系统 ANSI 代码页 编码的路径。
+ * @param size 输出容量，以字节计。
+ * @return 原 API 或替换后写入的路径长度，以字节计。
+ */
 static DWORD WINAPI hook_kernel32_k32_get_module_file_name_ex_a(HANDLE process, HMODULE module, LPSTR name,
                                                                 DWORD size)
 {
@@ -170,7 +213,13 @@ static DWORD WINAPI hook_kernel32_k32_get_module_file_name_ex_a(HANDLE process, 
     return original(process, module, name, size);
 }
 
-/* kernel32: Return the original sample path in UTF-16 for the selected module. */
+/**
+ * @brief kernel32 入口，为样本模块提供按 UTF-16 编码的原路径，其余模块使用原调用。
+ * @param module 被查询的模块句柄，NULL 表示主模块。
+ * @param[out] name 接收按 UTF-16 编码的路径。
+ * @param size 输出容量，以UTF-16 代码单元计。
+ * @return 原调用或重写路径的长度结果，以UTF-16 代码单元计。
+ */
 static DWORD WINAPI hook_kernel32_get_module_file_name_w(HMODULE module, LPWSTR name, DWORD size)
 {
     if (sample_module((uintptr_t)module)) {
@@ -182,7 +231,14 @@ static DWORD WINAPI hook_kernel32_get_module_file_name_w(HMODULE module, LPWSTR 
     return original(module, name, size);
 }
 
-/* kernel32: Replace the UTF-16 path only for the sample module of the current process. */
+/**
+ * @brief kernel32 入口，仅为当前进程内的样本模块提供按 UTF-16 编码的原路径。
+ * @param process 要查询的进程句柄。
+ * @param module 被查询的模块句柄，NULL 表示主模块。
+ * @param[out] name 接收按 UTF-16 编码的路径。
+ * @param size 输出容量，以UTF-16 代码单元计。
+ * @return 原 API 或替换后写入的路径长度，以UTF-16 代码单元计。
+ */
 static DWORD WINAPI hook_kernel32_k32_get_module_file_name_ex_w(HANDLE process, HMODULE module, LPWSTR name,
                                                                 DWORD size)
 {
@@ -195,7 +251,13 @@ static DWORD WINAPI hook_kernel32_k32_get_module_file_name_ex_w(HANDLE process, 
     return original(process, module, name, size);
 }
 
-/* kernelbase: Return the original sample path in ANSI for the selected module. */
+/**
+ * @brief kernelbase 入口，为样本模块提供按 系统 ANSI 代码页 编码的原路径，其余模块使用原调用。
+ * @param module 被查询的模块句柄，NULL 表示主模块。
+ * @param[out] name 接收按 系统 ANSI 代码页 编码的路径。
+ * @param size 输出容量，以字节计。
+ * @return 原调用或重写路径的长度结果，以字节计。
+ */
 static DWORD WINAPI hook_kernelbase_get_module_file_name_a(HMODULE module, LPSTR name, DWORD size)
 {
     if (sample_module((uintptr_t)module)) {
@@ -207,7 +269,14 @@ static DWORD WINAPI hook_kernelbase_get_module_file_name_a(HMODULE module, LPSTR
     return original(module, name, size);
 }
 
-/* kernelbase: Replace the ANSI path only for the sample module of the current process. */
+/**
+ * @brief kernelbase 入口，仅为当前进程内的样本模块提供按 系统 ANSI 代码页 编码的原路径。
+ * @param process 要查询的进程句柄。
+ * @param module 被查询的模块句柄，NULL 表示主模块。
+ * @param[out] name 接收按 系统 ANSI 代码页 编码的路径。
+ * @param size 输出容量，以字节计。
+ * @return 原 API 或替换后写入的路径长度，以字节计。
+ */
 static DWORD WINAPI hook_kernelbase_k32_get_module_file_name_ex_a(HANDLE process, HMODULE module, LPSTR name,
                                                                   DWORD size)
 {
@@ -220,7 +289,13 @@ static DWORD WINAPI hook_kernelbase_k32_get_module_file_name_ex_a(HANDLE process
     return original(process, module, name, size);
 }
 
-/* kernelbase: Return the original sample path in UTF-16 for the selected module. */
+/**
+ * @brief kernelbase 入口，为样本模块提供按 UTF-16 编码的原路径，其余模块使用原调用。
+ * @param module 被查询的模块句柄，NULL 表示主模块。
+ * @param[out] name 接收按 UTF-16 编码的路径。
+ * @param size 输出容量，以UTF-16 代码单元计。
+ * @return 原调用或重写路径的长度结果，以UTF-16 代码单元计。
+ */
 static DWORD WINAPI hook_kernelbase_get_module_file_name_w(HMODULE module, LPWSTR name, DWORD size)
 {
     if (sample_module((uintptr_t)module)) {
@@ -232,7 +307,14 @@ static DWORD WINAPI hook_kernelbase_get_module_file_name_w(HMODULE module, LPWST
     return original(module, name, size);
 }
 
-/* kernelbase: Replace the UTF-16 path only for the sample module of the current process. */
+/**
+ * @brief kernelbase 入口，仅为当前进程内的样本模块提供按 UTF-16 编码的原路径。
+ * @param process 要查询的进程句柄。
+ * @param module 被查询的模块句柄，NULL 表示主模块。
+ * @param[out] name 接收按 UTF-16 编码的路径。
+ * @param size 输出容量，以UTF-16 代码单元计。
+ * @return 原 API 或替换后写入的路径长度，以UTF-16 代码单元计。
+ */
 static DWORD WINAPI hook_kernelbase_k32_get_module_file_name_ex_w(HANDLE process, HMODULE module, LPWSTR name,
                                                                   DWORD size)
 {
@@ -245,7 +327,14 @@ static DWORD WINAPI hook_kernelbase_k32_get_module_file_name_ex_w(HANDLE process
     return original(process, module, name, size);
 }
 
-/* psapi: Replace the ANSI path only for the sample module of the current process. */
+/**
+ * @brief psapi 入口，仅为当前进程内的样本模块提供按 系统 ANSI 代码页 编码的原路径。
+ * @param process 要查询的进程句柄。
+ * @param module 被查询的模块句柄，NULL 表示主模块。
+ * @param[out] name 接收按 系统 ANSI 代码页 编码的路径。
+ * @param size 输出容量，以字节计。
+ * @return 原 API 或替换后写入的路径长度，以字节计。
+ */
 static DWORD WINAPI hook_psapi_get_module_file_name_ex_a(HANDLE process, HMODULE module, LPSTR name,
                                                          DWORD size)
 {
@@ -258,7 +347,14 @@ static DWORD WINAPI hook_psapi_get_module_file_name_ex_a(HANDLE process, HMODULE
     return original(process, module, name, size);
 }
 
-/* psapi: Replace the UTF-16 path only for the sample module of the current process. */
+/**
+ * @brief psapi 入口，仅为当前进程内的样本模块提供按 UTF-16 编码的原路径。
+ * @param process 要查询的进程句柄。
+ * @param module 被查询的模块句柄，NULL 表示主模块。
+ * @param[out] name 接收按 UTF-16 编码的路径。
+ * @param size 输出容量，以UTF-16 代码单元计。
+ * @return 原 API 或替换后写入的路径长度，以UTF-16 代码单元计。
+ */
 static DWORD WINAPI hook_psapi_get_module_file_name_ex_w(HANDLE process, HMODULE module, LPWSTR name,
                                                          DWORD size)
 {
@@ -271,14 +367,22 @@ static DWORD WINAPI hook_psapi_get_module_file_name_ex_w(HANDLE process, HMODULE
     return original(process, module, name, size);
 }
 
-/* kernel32: Report the configured debugger state for the current process. */
+/**
+ * @brief kernel32 入口，报告当前进程的配置调试状态。
+ * @return FALSE，表示没有调试器。
+ */
 static BOOL WINAPI hook_kernel32_is_debugger_present(void)
 {
     trace_log("IsDebuggerPresent 反调试改写");
     return FALSE;
 }
 
-/* kernel32: Apply the configured debugger state to self queries and delegate other handles. */
+/**
+ * @brief kernel32 入口，对本进程报告配置调试状态，其他进程交原 API 查询。
+ * @param process 要查询的进程句柄。
+ * @param[out] present 接收调试器是否存在。
+ * @return 本进程返回 TRUE，其他进程返回原 API 结果。
+ */
 static BOOL WINAPI hook_kernel32_check_remote_debugger_present(HANDLE process, PBOOL present)
 {
     if (NtCompareObjects(process, GetCurrentProcess()) == 0) {
@@ -291,7 +395,13 @@ static BOOL WINAPI hook_kernel32_check_remote_debugger_present(HANDLE process, P
     return original(process, present);
 }
 
-/* kernel32: Keep the original BOOL and process mask, and apply the profile to the self system mask. */
+/**
+ * @brief kernel32 入口，调用真实 API，并在目标为当前进程时用处理器画像填充系统掩码。
+ * @param process 要查询的进程句柄。
+ * @param[out] process_mask 接收原 API 返回的进程亲和性掩码。
+ * @param[out] system_mask 接收系统亲和性掩码，本进程使用画像。
+ * @return 原 API 的 BOOL 结果。
+ */
 static BOOL WINAPI hook_kernel32_get_process_affinity_mask(HANDLE process, PDWORD_PTR process_mask,
                                                            PDWORD_PTR system_mask)
 {
@@ -305,14 +415,22 @@ static BOOL WINAPI hook_kernel32_get_process_affinity_mask(HANDLE process, PDWOR
     return result;
 }
 
-/* kernelbase: Report the configured debugger state for the current process. */
+/**
+ * @brief kernelbase 入口，报告当前进程的配置调试状态。
+ * @return FALSE，表示没有调试器。
+ */
 static BOOL WINAPI hook_kernelbase_is_debugger_present(void)
 {
     trace_log("IsDebuggerPresent 反调试改写");
     return FALSE;
 }
 
-/* kernelbase: Apply the configured debugger state to self queries and delegate other handles. */
+/**
+ * @brief kernelbase 入口，对本进程报告配置调试状态，其他进程交原 API 查询。
+ * @param process 要查询的进程句柄。
+ * @param[out] present 接收调试器是否存在。
+ * @return 本进程返回 TRUE，其他进程返回原 API 结果。
+ */
 static BOOL WINAPI hook_kernelbase_check_remote_debugger_present(HANDLE process, PBOOL present)
 {
     if (NtCompareObjects(process, GetCurrentProcess()) == 0) {
@@ -325,7 +443,13 @@ static BOOL WINAPI hook_kernelbase_check_remote_debugger_present(HANDLE process,
     return original(process, present);
 }
 
-/* kernelbase: Keep the original BOOL and process mask, and apply the profile to the self system mask. */
+/**
+ * @brief kernelbase 入口，调用真实 API，并在目标为当前进程时用处理器画像填充系统掩码。
+ * @param process 要查询的进程句柄。
+ * @param[out] process_mask 接收原 API 返回的进程亲和性掩码。
+ * @param[out] system_mask 接收系统亲和性掩码，本进程使用画像。
+ * @return 原 API 的 BOOL 结果。
+ */
 static BOOL WINAPI hook_kernelbase_get_process_affinity_mask(HANDLE process, PDWORD_PTR process_mask,
                                                              PDWORD_PTR system_mask)
 {

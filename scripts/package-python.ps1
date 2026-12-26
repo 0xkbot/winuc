@@ -1,4 +1,8 @@
 ﻿# Build the Windows backend, then package its matching Python binding and DLL.
+# 参数 Arch：选择后端的目标架构和 wheel 平台（x86 或 x64）。
+# 参数 Python：运行 Python 打包脚本的解释器路径或命令名。
+# 参数 LLVMDir：转交后端构建使用的 LLVM 安装目录。
+# 参数 VCVars：转交后端构建使用的 vcvarsall.bat 路径。
 param(
     [Parameter(Mandatory = $true)][string]$Arch,
     [string]$Python = 'python',

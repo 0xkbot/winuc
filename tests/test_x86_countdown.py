@@ -21,6 +21,8 @@ FLAGS = x86.UC_X86_REG_EFLAGS
 
 
 class Countdown:
+    # 把倒数循环布置到指定 Uc 中，并确定 PC 和累加器读写宽度。
+    # uc 为测试实例，wide 选择 64 位操作数，split 决定是否把循环放到两个页。
     def __init__(self, uc, wide, split):
         self.uc = uc
         self.pc = x86.UC_X86_REG_RIP if wide or MODE == UC_MODE_64 else x86.UC_X86_REG_EIP
@@ -41,6 +43,8 @@ class Countdown:
             uc.mem_write(BASE, body + b"\x75" + struct.pack("<b", BASE - self.end))
         self.next = BASE + len(self.first)
 
+    # 从给定状态运行循环，返回停止时的 PC、累加器和标志。
+    # initial 为初始计数，flags 为额外标志位，until 为可选停止地址，limits 转交 emu_start。
     def run(self, initial, flags=0, until=None, **limits):
         self.uc.reg_write_batch(((self.reg, initial), (FLAGS, 0x202 | flags)))
         self.uc.emu_start(BASE, self.end if until is None else until, **limits)
@@ -48,6 +52,7 @@ class Countdown:
 
 
 class TestCountdown(unittest.TestCase):
+    # 覆盖计数限制、停止地址和循环结束时的标志。
     def test_exit_flags_count_and_until(self):
         for wide in WIDTHS:
             for split in (False, True):
@@ -67,6 +72,7 @@ class TestCountdown(unittest.TestCase):
                     uc.ctl_set_exits([loop.next, loop.end])
                     self.assertEqual(loop.run(100)[:2], (loop.next, 99))
 
+    # 覆盖受限 BLOCK 和 CODE 钩子观察每次循环迭代。
     def test_bounded_hooks_observe_each_iteration(self):
         for hook_type in (UC_HOOK_CODE, UC_HOOK_BLOCK):
             for split in (False, True):
@@ -75,6 +81,8 @@ class TestCountdown(unittest.TestCase):
                     observed = []
                     address = TAIL if split else (loop.next if hook_type == UC_HOOK_CODE else BASE)
 
+                    # 读取每次命中的计数值，第二次命中时请求停止。
+                    # engine 为当前实例，pc、size 和 data 为未使用的地址、字节数和用户数据。
                     def observe(engine, pc, size, data):
                         observed.append(engine.reg_read(loop.reg))
                         if len(observed) == 2:
@@ -84,6 +92,7 @@ class TestCountdown(unittest.TestCase):
                     self.assertEqual(loop.run(100)[:2], (address, 98 if address != BASE else 99))
                     self.assertEqual(observed, [99, 98] if address != BASE else [100, 99])
 
+    # 覆盖陷阱标志在第一条指令后触发单步退出。
     def test_trap_flag_stops_after_first_instruction(self):
         for split in (False, True):
             with self.subTest(split=split), closing(Uc(UC_ARCH_X86, MODE)) as uc:
@@ -91,6 +100,8 @@ class TestCountdown(unittest.TestCase):
                 self.assertEqual(loop.run(100)[:2], (loop.end, 0))
                 vectors = []
 
+                # 记录中断向量并在当前续行位置请求停止。
+                # engine 为当前实例，vector 为中断向量，data 为未使用的用户数据。
                 def trap(engine, vector, data):
                     vectors.append(vector)
                     engine.emu_stop()
@@ -99,6 +110,7 @@ class TestCountdown(unittest.TestCase):
                 self.assertEqual(loop.run(100, TF)[:2], (loop.next, 99))
                 self.assertEqual(vectors, [1])
 
+    # 覆盖修改任一参与循环的页面后已缓存循环重新译码。
     def test_each_page_can_change_a_warm_loop(self):
         for wide in WIDTHS:
             for rewrite_head in (False, True):
@@ -114,6 +126,7 @@ class TestCountdown(unittest.TestCase):
                         self.assertEqual(loop.run(3, CF, timeout=1_000_000),
                                          (loop.end, 2, 0x203))
 
+    # 覆盖倒数循环结束后原生 API 真实返回。
     def test_native_api_returns_after_countdown(self):
         alloc = ctypes.cast(ctypes.windll.kernel32.VirtualAlloc, ctypes.c_void_p).value
         with closing(Uc(UC_ARCH_X86, MODE)) as uc:
@@ -135,6 +148,7 @@ class TestCountdown(unittest.TestCase):
             self.assertNotEqual(address, 0)
             self.assertEqual(uc.mem_read(address, 16), bytes(16))
 
+    # 覆盖在同一地址以 x86 与 AMD64 模式运行循环。
     @unittest.skipUnless(MODE == UC_MODE_32, "同一 PE32 Uc 的代码段切换")
     def test_modes_at_the_same_address(self):
         with closing(Uc(UC_ARCH_X86, MODE)) as uc:
@@ -157,6 +171,7 @@ class TestCountdown(unittest.TestCase):
             self.assertEqual(uc.reg_read_batch((x86.UC_X86_REG_RIP, x86.UC_X86_REG_RAX)),
                              (BASE + 9, 0))
 
+    # 覆盖大计数循环在真实超时预算内完成。
     @unittest.skipUnless(os.environ.get("WINUC_EXPECT_COUNTDOWN"), "需要启用倒数合并的构建")
     def test_large_count_finishes_with_real_timeout(self):
         for wide in WIDTHS:

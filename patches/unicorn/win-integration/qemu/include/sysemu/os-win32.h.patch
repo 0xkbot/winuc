@@ -1,0 +1,74 @@
+diff --git a/qemu/include/sysemu/os-win32.h b/qemu/include/sysemu/os-win32.h
+index d77d0fb..7578e09 100644
+--- a/qemu/include/sysemu/os-win32.h
++++ b/qemu/include/sysemu/os-win32.h
+@@ -31,33 +31,52 @@
+ #include <winnt.h> // For vectorized handler
+ #include <ws2tcpip.h>
+ 
+-#if defined(_WIN64)
++/* QEMU uses sigsetjmp()/siglongjmp() as the portable way to specify
++ * "longjmp and don't touch the signal masks". Since we know that the
++ * savemask parameter will always be zero we can safely define these
++ * in terms of setjmp/longjmp on Win32.
++ */
++#define sigjmp_buf jmp_buf
++
++#if defined(_WIN64) && defined(_MSC_VER)   // MSVC / clang-cl x64
++/* The CRT longjmp (vcruntime140, ntdll, msvcrt, ucrtbase) fast-fails on a
++ * jump buffer with Frame == 0 when CFG is enforced in the process, and with
++ * Frame != 0 it unwinds through generated code that has no unwind info.
++ * uc_setjmp / uc_longjmp (qemu/util/setjmp-wrapper-win32.asm) save and restore
++ * the non-volatile state without the CRT and without unwinding; the global
++ * setjmp / longjmp are left untouched. */
++/**
++ * @brief 在 Windows AMD64 的当前 QEMU 执行帧保存局部跳转续行。
++ * @param [out] env 由调用者持有的跳转缓冲区，存活到目标调用帧结束。
++ * @return 首次返回 0，经 uc_longjmp 恢复后返回其非零值。
++ */
++#if defined(__clang__)
++__attribute__((returns_twice))
++#endif
++int uc_setjmp(jmp_buf env);
++/**
++ * @brief 恢复仍存活的 QEMU 执行帧中保存的非易失状态与续行。
++ * @param env 由 uc_setjmp 写入的本线程跳转缓冲区。
++ * @param val 交给 uc_setjmp 续行的非零返回值，传 0 时续行得到 1。
++ */
++__declspec(noreturn) void uc_longjmp(jmp_buf env, int val);
++#define sigsetjmp(env, savemask) uc_setjmp(env)
++#define siglongjmp(env, val) uc_longjmp(env, val)
++
++#else
++
++#if defined(_WIN64)   // MingW
+ /* On w64, setjmp is implemented by _setjmp which needs a second parameter.
+  * If this parameter is NULL, longjump does no stack unwinding.
+  * That is what we need for QEMU. Passing the value of register rsp (default)
+  * lets longjmp try a stack unwinding which will crash with generated code. */
+-#if defined(_MSC_VER)   // MSVC
+-// See qemu/include/utils/setjmp-wrapper-win32.asm for details.
+-extern int _setjmp_wrapper(jmp_buf);
+-#undef setjmp
+-#define setjmp(env) _setjmp_wrapper(env)
+-
+-#else // MingW
+-
+ #undef setjmp
+ #define setjmp(env) _setjmp(env, NULL)
+ #endif
+ 
+-#endif
+-
+-/* QEMU uses sigsetjmp()/siglongjmp() as the portable way to specify
+- * "longjmp and don't touch the signal masks". Since we know that the
+- * savemask parameter will always be zero we can safely define these
+- * in terms of setjmp/longjmp on Win32.
+- */
+-#define sigjmp_buf jmp_buf
+ #define sigsetjmp(env, savemask) setjmp(env)
+ #define siglongjmp(env, val) longjmp(env, val)
++#endif
+ 
+ int getpagesize(void);
+ 

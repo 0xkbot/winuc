@@ -136,6 +136,8 @@ static NTSTATUS guest_context_copy(CONTEXT * guest, CONTEXT * local,
 
 两条 AMD64 路径使用 `handler/thread_context_amd64.h` 处理样本 CONTEXT 的请求组。浮点组复制成功后显式搬运顶层 `MxCsr`，让导出和合入使用同一实际值。Get 只用 Uc 覆盖六项虚拟调试寄存器，保留原调用交付的分支记录等系统字段。Set 保留目标 Uc 的 FS 和 GS 基址。自定义操作成功时交付原调用结果。外部 CONTEXT 的读取和写入仍在本次 handler 的 SEH 边界内。
 
+Suspend 安装调试组，以及 Get/Set 消费请求的调试组时，Unicorn 内部接口直接读写逻辑 CPU 的 DR0、DR1、DR2、DR3、DR6、DR7。调用点按实际系统 CONTEXT 选择 x86 低 32 位或 AMD64 完整值。六项数值在当前帧借用，宽度由此次交接决定。
+
 AMD64 Get 在原调用成功后建立只含基础组的本次临时现场。`RtlCopyContext` 只复制这些组。样本 CONTEXT 若已由系统交付有效 AVX，使用本 ABI 的 ntdll 接口定位该组件，直接写入 Uc 的 YMM 高半部。样本 CONTEXT 的 XSTATE 布局、有效掩码、压缩掩码和其他扩展组件仍为原 Get 结果。系统返回的有效掩码表示输出状态，输入请求可能已在调用中被覆盖。对于系统未交付有效 AVX 的结果，保留其初始化状态。参考 [GetXStateFeaturesMask](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getxstatefeaturesmask)。
 
 ```c
@@ -177,14 +179,14 @@ Get/Set 先把原线程句柄和原 AMD64 CONTEXT 交给本进程的原生 ntdll
 /* wow64/handler/thread.c，原生 AMD64 NT 入口展开本篇共享声明。 */
 static NTSTATUS thread_context(void *uc, CONTEXT *guest, bool output);
 
-/* wow64/native.h，固定 ABI 调用借用当前 GUEST 帧及目标 Uc。
+/* wow64/handler/thread.h，固定 ABI 调用借用当前 GUEST 帧及目标 Uc。
  * uc 是 PE32 所有者的借用指针，仅由该所有者解引用。
  * debug 指向六项 DR0/1/2/3/6/7；空指针表示本次不消费调试组。 */
-void wow64_x86_thread_suspend(HANDLE thread);
-void wow64_x86_thread_resume(HANDLE thread);
-void *wow64_x86_thread_uc(HANDLE thread);
-void wow64_x86_thread_cpu_get(void *uc, runtime_cpu_state_t *cpu, uint64_t *debug);
-void wow64_x86_thread_cpu_set(void *uc, const runtime_cpu_state_t *cpu, const uint64_t *debug);
+void wow64_call_x86_thread_suspend(HANDLE thread);
+void wow64_call_x86_thread_resume(HANDLE thread);
+void *wow64_call_x86_thread_uc(HANDLE thread);
+void wow64_call_x86_thread_cpu_get(void *uc, runtime_cpu_state_t *cpu, uint64_t *debug);
+void wow64_call_x86_thread_cpu_set(void *uc, const runtime_cpu_state_t *cpu, const uint64_t *debug);
 ```
 
 ## 执行流程
@@ -312,7 +314,7 @@ CreateThread、CreateRemoteThread[Ex]、NtCreateThreadEx 和 CRT 线程创建函
 
 样本负责原接口要求的句柄权限和同步，身份匹配不替代或预查权限。样本输入句柄无效、权限不足等实际请求错误继续由原 Windows Get/Set 接口消费，不作为后端自有资源失败处理；后端取得或关闭自有身份句柄的实际失败归 runtime/common，不增加目标挂起、权限查询或错误生命周期保护。
 
-VEH 链首维护中内部 Add/Remove 的实际失败在锁外经 common_failure_fatal 记录并终止，见[VEH 链首维护](#veh-链首维护)。
+VEH 链首维护中内部 Add/Remove 的实际失败在锁外经 trace_failure_fatal 记录并终止，见[VEH 链首维护](#veh-链首维护)。
 
 Suspend 原调用失败时直接返回原结果，不改写目标上下文；Resume 在恢复目标 HOST 上下文后调用原入口，按原接口返回实际结果及错误，handler 不另设暂停恢复状态或失败收尾协议。为完成受管现场转换而使用的目标自有身份句柄和系统布局不是样本权限探测；其实际内部失败沿 runtime/common 的既有致命边界处理，不伪装成原 Suspend/Resume 成功或新增样本错误码。
 

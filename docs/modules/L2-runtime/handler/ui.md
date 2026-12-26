@@ -6,7 +6,7 @@
 
 UI handler 默认自动确认标准提示框；真实原型入口由 api 登记，参数格式化继续归 dispatch/trace。Python 与执行接口不增加 UI 参数。MessageBoxA/W、MessageBoxExA/W、MessageBoxIndirectA/W、实际导出的 MessageBoxTimeoutA/W 生成按钮结果；DialogBoxParamA/W、DialogBoxIndirectParamA/W 保留真实窗口、消息循环和原 DLGPROC；TaskDialog 生成标准按钮输出，TaskDialogIndirect 保留真实通知和输出。DialogBox 等 SDK 宏经对应实际导出覆盖。文件、凭据及其它输入内容不由 UI handler 生成。
 
-实现在 `src/backend/runtime/handler/ui.c`，登记接口归 `api/api.h`；执行环境和登记规则见[handler 共同边界](handler.md)。模态调用可能阻塞或回调受管 guest，现场交接沿同一 Uc 的 NX 路径。
+实现在 `src/backend/runtime/handler/ui.c`，登记接口归 `api/registration.h`；执行环境和登记规则见[handler 共同边界](handler.md)。模态调用可能阻塞或回调受管 guest，现场交接沿同一 Uc 的 NX 路径。
 
 MessageBoxTimeout 只为实际存在的导出登记静态 handler 定义，不为缺失导出建立入口。MessageBox 的系统按钮与返回约定见 [MessageBoxW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-messageboxw)，TaskDialog 的按钮与输出见 [TaskDialog](https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-taskdialog)。
 

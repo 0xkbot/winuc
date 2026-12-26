@@ -1,0 +1,30 @@
+diff --git a/bindings/python/unicorn/unicorn_py3/arch/intel.py b/bindings/python/unicorn/unicorn_py3/arch/intel.py
+index cc0e110..c841ea4 100644
+--- a/bindings/python/unicorn/unicorn_py3/arch/intel.py
++++ b/bindings/python/unicorn/unicorn_py3/arch/intel.py
+@@ -5,6 +5,7 @@
+ from typing import Any, Callable, Tuple, Type
+ 
+ import ctypes
++import sys
+ 
+ # traditional unicorn imports
+ from unicorn import x86_const as const
+@@ -129,11 +130,17 @@ class UcIntel(Uc):
+ 
+         return getattr(self, '_Uc__do_hook_add')(htype, fptr, begin, end, insn)
+ 
++    # 按 x86 寄存器编号 reg_id 选择传输类型，普通寄存器使用 cls 的默认类型。
++    # Windows 下 ST 使用整数缓冲表示，FP 仍使用结构化类型。
+     @classmethod
+     def _select_reg_class(cls, reg_id: int) -> Type:
+         """Select the appropriate class for the specified architectural register.
+         """
+ 
++        if sys.platform == 'win32' and const.UC_X86_REG_ST0 <= reg_id <= const.UC_X86_REG_ST7:
++            # ST transfers the low 10 bytes of an integer. FP uses the tuple below.
++            return UcReg128
++
+         reg_class = (
+             (UcIntel.REG_RANGE_MSR, UcRegMSR),
+             (UcIntel.REG_RANGE_MMR, UcRegMMR),

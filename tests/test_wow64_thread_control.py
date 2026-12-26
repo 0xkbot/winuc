@@ -14,26 +14,36 @@ from pathlib import Path
 from unicorn import Uc, UC_ARCH_X86, UC_MODE_32
 
 
+# 生成加载 64 位立即数的 AMD64 指令。
+# opcode 为十六进制操作码，value 为立即数。
 def movabs(opcode, value):
     return bytes.fromhex(opcode) + struct.pack("<Q", value)
 
 
+# 生成切到 AMD64 代码段的立即数远跳。
+# address 为可由该 32 位偏移编码表示的目标地址。
 def enter_amd64(address):
     return b"\xea" + struct.pack("<IH", address, 0x33)
 
 
+# 生成从 AMD64 远跳至 x86 兼容代码段的指令及操作数。
+# address 为兼容模式续行地址。
 def return_to_x86(address):
     return bytes.fromhex("48 ff 2d 00 00 00 00") + struct.pack("<QH", address, 0x23)
 
 
 @unittest.skipUnless(struct.calcsize("P") == 4, "requires Windows PE32 on AMD64")
 class TestWow64ThreadControl(unittest.TestCase):
+    # 覆盖普通 AMD64 NT 调用对受管线程的控制。
     def test_ordinary_nt_thread_control(self):
         self.run_thread_control(direct=False)
 
+    # 覆盖 AMD64 直接系统调用对受管线程的控制。
     def test_instruction_nt_thread_control(self):
         self.run_thread_control(direct=True)
 
+    # 在独立 Python 进程中运行线程控制用例，并消费退出状态。
+    # direct 选择普通 NT 调用或直接系统调用。
     def run_thread_control(self, direct):
         probe = ("import runpy, sys\n"
                  f"sys.path[:] = {sys.path!r}\n"
@@ -43,6 +53,8 @@ class TestWow64ThreadControl(unittest.TestCase):
                                 capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
 
+    # 运行挂起、读取和修改逻辑 GUEST 现场后恢复线程的用例。
+    # direct 选择调用者发起操作时采用的 AMD64 入口。
     def exercise_thread_control(self, direct):
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateThread.argtypes = (
@@ -69,6 +81,8 @@ class TestWow64ThreadControl(unittest.TestCase):
         old_mxcsr, new_mxcsr = 0x1f80, 0x3f80
 
         with closing(Uc(UC_ARCH_X86, UC_MODE_32)) as uc:
+            # 在受管 GUEST 依次执行对指定线程的 NT 调用。
+            # pc 为开始地址，handle 为目标线程句柄，calls 为待调用目标及实参列表。
             def run_calls(pc, handle, calls):
                 entry, finish = pc + 0x20, pc + 0xf0
                 uc.mem_write(pc, bytes.fromhex("64 c7 05 34 00 00 00") + struct.pack("<I", guest_error)
@@ -97,9 +111,13 @@ class TestWow64ThreadControl(unittest.TestCase):
                 self.assertEqual(statuses, (0,) * len(calls))
                 return struct.unpack("<II", uc.mem_read(saved_errors, 8))
 
+            # 读取目标线程用于同步或报告结果的 64 位值。
+            # address 为共享内存地址。
             def read_word(address):
                 return struct.unpack("<Q", uc.mem_read(address, 8))[0]
 
+            # 初始化工作区并用固定入口创建测试线程，返回线程句柄。
+            # address 为 GUEST 工作区基址，经 Windows 作为线程实参传入。
             def start_worker(address):
                 uc.mem_write(address + 36, struct.pack("<I", old_mxcsr))
                 worker = kernel32.CreateThread(None, 0, base, address, 0, None)
@@ -107,6 +125,8 @@ class TestWow64ThreadControl(unittest.TestCase):
                     raise ctypes.WinError(ctypes.get_last_error())
                 return worker
 
+            # 等待工作线程将共享内存中的同步值写成就绪值。
+            # address 为同步值地址。
             def wait_for_worker(address):
                 deadline = time.monotonic() + 5
                 while not read_word(address) and time.monotonic() < deadline:

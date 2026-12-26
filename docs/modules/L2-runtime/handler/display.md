@@ -42,7 +42,7 @@ flowchart TD
     DEVICE -->|是| ORIGINAL["原 EnumDisplayDevicesW / A<br/>返回真实子设备枚举结果"]
     DEVICE -->|否| INDEX{"index 是否为 0？"}
     INDEX -->|否| END["FALSE：固定顶层枚举结束"]
-    INDEX -->|是| BUILD["本次 DISPLAY_DEVICE 局部输出<br/>g_hardware_profile.gpu；hardware_gpu_id<br/>A 入口按 ACP 转换"]
+    INDEX -->|是| BUILD["本次 DISPLAY_DEVICE 局部输出<br/>hardware_profile.gpu；hardware_gpu_id<br/>A 入口按 ACP 转换"]
     BUILD --> OUTPUT["按调用方 cb 复制输出<br/>返回 TRUE"]
 ```
 

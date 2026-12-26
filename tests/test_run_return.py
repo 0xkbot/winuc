@@ -21,6 +21,8 @@ WORKER = CODE + 0x100
 WAIT_TIMEOUT = 0x102
 
 
+# 生成按测试进程 ABI 调用 Windows 函数的指令序列。
+# function 为 ctypes 函数对象，args 为按调用顺序提供的整数或指针值。
 def call_windows(function, *args):
     address = ctypes.cast(function, ctypes.c_void_p).value
     if MODE == UC_MODE_64:
@@ -33,6 +35,8 @@ def call_windows(function, *args):
 
 
 class TestRunReturn(unittest.TestCase):
+    # 启动受管工作线程并等待它就绪，离开作用域时唤醒和清理。
+    # uc 用于映射工作入口；交付 kernel32、线程句柄和唤醒事件。
     @contextmanager
     def managed_worker(self, uc):
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -72,6 +76,7 @@ class TestRunReturn(unittest.TestCase):
             if ready:
                 kernel32.CloseHandle(ready)
 
+    # 覆盖没有目标入口时 run 等待存活的受管工作线程。
     def test_run_without_target_waits_for_managed_worker(self):
         with closing(Uc(UC_ARCH_X86, MODE)) as uc, self.managed_worker(uc) as (kernel32, thread, release):
             wake = threading.Timer(0.2, kernel32.SetEvent, (release,))
@@ -83,7 +88,10 @@ class TestRunReturn(unittest.TestCase):
                 wake.cancel()
                 wake.join()
 
+    # 覆盖目标执行和工作线程等待共用同一超时预算。
     def test_worker_wait_uses_remaining_target_timeout(self):
+        # 通过指令钩子消耗目标执行的时间预算。
+        # uc、address、size 和 data 是钩子传入的实例、指令地址、字节数和用户数据，本例均不读取。
         def spend_target_time(uc, address, size, data):
             time.sleep(0.8)
 
@@ -101,7 +109,10 @@ class TestRunReturn(unittest.TestCase):
                 wake.cancel()
                 wake.join()
 
+    # 覆盖目标主动停止后 run 返回，工作线程仍在等待。
     def test_run_stop_returns_with_managed_worker_active(self):
+        # 在命中指令前结束本次目标执行。
+        # uc 为当前 Uc；address、size 和 data 是未使用的指令地址、字节数和用户数据。
         def stop(uc, address, size, data):
             uc.emu_stop()
 
@@ -113,6 +124,7 @@ class TestRunReturn(unittest.TestCase):
             self.assertEqual(uc.reg_read(PC), CODE)
             self.assertEqual(kernel32.WaitForSingleObject(thread, 0), WAIT_TIMEOUT)
 
+    # 覆盖仿真目标正常返回时的寄存器及标志。
     def test_emulated_target_returns_registers_and_flags(self):
         with closing(Uc(UC_ARCH_X86, MODE)) as uc:
             uc.mem_map(CODE, 0x1000)
@@ -124,6 +136,7 @@ class TestRunReturn(unittest.TestCase):
             self.assertEqual(uc.reg_read(x86.UC_X86_REG_XMM0), (1 << 128) - 1)
             self.assertEqual(uc.reg_read(x86.UC_X86_REG_EFLAGS) & 1, 1)
 
+    # 覆盖原生目标正常返回到 loader 的续行。
     def test_native_target_returns_to_loader(self):
         get_pid = ctypes.windll.kernel32.GetCurrentProcessId
         target = ctypes.cast(get_pid, ctypes.c_void_p).value
@@ -132,6 +145,7 @@ class TestRunReturn(unittest.TestCase):
             self.assertTrue(uc.run(entry=target, init=False))
             self.assertEqual(uc.reg_read(x86.UC_X86_REG_EAX), get_pid())
 
+    # 覆盖原生目标期间耗尽超时后仍沿真实调用返回。
     def test_timeout_during_native_target_preserves_its_actual_return(self):
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateEventW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
@@ -148,6 +162,7 @@ class TestRunReturn(unittest.TestCase):
         finally:
             kernel32.CloseHandle(event)
 
+    # 覆盖从 GUEST 栈上的实际偏移读取 VirtualAlloc 调用参数并输出日志。
     @unittest.skipUnless(MODE == UC_MODE_64, "AMD64 native stack alignment")
     def test_virtual_alloc_logs_with_guest_stack_offset(self):
         kernel32 = ctypes.windll.kernel32
@@ -174,6 +189,7 @@ class TestRunReturn(unittest.TestCase):
                     self.assertIn(f"VirtualAlloc(NULL, 0xf478, 0x1000, 0x40) 返回={result:#x}", lines)
                     uc.mem_unmap(result, 0x10000)
 
+    # 覆盖尾跳到原生目标后沿原返回地址回到 loader。
     def test_tail_jump_to_native_target_returns_to_loader(self):
         get_pid = ctypes.windll.kernel32.GetCurrentProcessId
         target = ctypes.cast(get_pid, ctypes.c_void_p).value
@@ -187,7 +203,10 @@ class TestRunReturn(unittest.TestCase):
             self.assertTrue(uc.run(entry=CODE, init=False))
             self.assertEqual(uc.reg_read(x86.UC_X86_REG_EAX), get_pid())
 
+    # 覆盖 run 停止后手动继续并交付原目标的返回现场。
     def test_stopped_run_can_deliver_its_return_when_resumed(self):
+        # 暂停当前目标以便测试手动继续。
+        # uc 为当前 Uc；address、size 和 data 是未使用的指令地址、字节数和用户数据。
         def stop(uc, address, size, data):
             uc.emu_stop()
 

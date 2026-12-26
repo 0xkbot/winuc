@@ -1,0 +1,93 @@
+diff --git a/qemu/tcg/tcg-op.c b/qemu/tcg/tcg-op.c
+index d0223ea..ae788b7 100644
+--- a/qemu/tcg/tcg-op.c
++++ b/qemu/tcg/tcg-op.c
+@@ -3112,12 +3112,21 @@ typedef void (*gen_atomic_cx_i64)(TCGContext *tcg_ctx, TCGv_i64, TCGv_env, TCGv,
+                                   TCGv_i64, TCGv_i64, TCGv_i32);
+ typedef void (*gen_atomic_op_i32)(TCGContext *tcg_ctx, TCGv_i32, TCGv_env, TCGv,
+                                   TCGv_i32, TCGv_i32);
++/** @brief 生成整数原子运算的 helper 调用。依次接收 TCG 上下文、结果槽、CPU 环境、GUEST 地址、源值及访存描述符。 */
+ typedef void (*gen_atomic_op_i64)(TCGContext *tcg_ctx, TCGv_i64, TCGv_env, TCGv,
+                                   TCGv_i64, TCGv_i32);
+ 
+-#ifdef CONFIG_ATOMIC64
++#if defined(CONFIG_ATOMIC64) || defined(CONFIG_WIN32)
++/**
++ * @brief 为具备通用或 Windows 后端原子路径的构建生成 64 位 helper 表项。
++ * @param X 待纳入生成表的一个 64 位原子 helper 初始化项。
++ */
+ # define WITH_ATOMIC64(X) X,
+ #else
++/**
++ * @brief 在无 64 位原子 helper 支持的构建跳过对应表项。
++ * @param X 当前构建不生成的 64 位原子 helper 初始化项。
++ */
+ # define WITH_ATOMIC64(X)
+ #endif
+ 
+@@ -3171,6 +3180,16 @@ void tcg_gen_atomic_cmpxchg_i32(TCGContext *tcg_ctx, TCGv_i32 retv, TCGv addr, T
+     }
+ }
+ 
++/**
++ * @brief 生成返回比较前值的比较交换操作，按翻译块模式选择实际原子 helper 或串行访存。
++ * @param tcg_ctx 本翻译块的 TCG 生成上下文。
++ * @param retv 接收交换前内存值的 64 位 TCG 结果槽。
++ * @param addr GUEST 内存操作数的地址值。
++ * @param cmpv 用于比较的期望值。
++ * @param newv 比较相等时写入的替换值。
++ * @param idx 访问使用的 MMU 索引。
++ * @param memop 描述访存大小、字节序、对齐及结果扩展的属性。
++ */
+ void tcg_gen_atomic_cmpxchg_i64(TCGContext *tcg_ctx, TCGv_i64 retv, TCGv addr, TCGv_i64 cmpv,
+                                 TCGv_i64 newv, TCGArg idx, MemOp memop)
+ {
+@@ -3194,7 +3213,7 @@ void tcg_gen_atomic_cmpxchg_i64(TCGContext *tcg_ctx, TCGv_i64 retv, TCGv addr, T
+         }
+         tcg_temp_free_i64(tcg_ctx, t1);
+     } else if ((memop & MO_SIZE) == MO_64) {
+-#ifdef CONFIG_ATOMIC64
++#if defined(CONFIG_ATOMIC64) || defined(CONFIG_WIN32)
+         gen_atomic_cx_i64 gen;
+ 
+         gen = table_cmpxchg[memop & (MO_SIZE | MO_BSWAP)];
+@@ -3290,13 +3309,23 @@ static void do_nonatomic_op_i64(TCGContext *tcg_ctx, TCGv_i64 ret, TCGv addr, TC
+     tcg_temp_free_i64(tcg_ctx, t2);
+ }
+ 
++/**
++ * @brief 按位宽和字节序选择并生成原子读改写 helper，将较窄结果扩展到 64 位。
++ * @param tcg_ctx 本翻译块的 TCG 生成上下文。
++ * @param ret 接收该操作所指定的新值或旧值的 64 位 TCG 结果槽。
++ * @param addr GUEST 内存操作数地址。
++ * @param val 操作使用的输入值。
++ * @param idx 访问使用的 MMU 索引。
++ * @param memop 访存位宽、字节序、对齐和结果扩展属性。
++ * @param table 当前运算按访存位宽和字节序索引的 helper 生成器表。
++ */
+ static void do_atomic_op_i64(TCGContext *tcg_ctx, TCGv_i64 ret, TCGv addr, TCGv_i64 val,
+                              TCGArg idx, MemOp memop, void * const table[])
+ {
+     memop = tcg_canonicalize_memop(memop, 1, 0);
+ 
+     if ((memop & MO_SIZE) == MO_64) {
+-#ifdef CONFIG_ATOMIC64
++#if defined(CONFIG_ATOMIC64) || defined(CONFIG_WIN32)
+         gen_atomic_op_i64 gen;
+ 
+         gen = table[memop & (MO_SIZE | MO_BSWAP)];
+@@ -3330,6 +3359,14 @@ static void do_atomic_op_i64(TCGContext *tcg_ctx, TCGv_i64 ret, TCGv addr, TCGv_
+     }
+ }
+ 
++/**
++ * @brief 生成 32 和 64 位 TCG 原子操作入口与 helper 选择表。
++ * @details 生成入口向 tcg_ctx 写入操作，addr 和 val 提供 GUEST 地址及源值，
++ * idx 和 memop 选择 MMU 与访存属性，ret 接收操作定义的结果。
++ * @param NAME 生成入口和 helper 所用的操作名。
++ * @param OP 串行块中生成普通逻辑或算术运算所用的名称。
++ * @param NEW 串行块返回新值时为 1，返回读改写前的旧值时为 0。
++ */
+ #define GEN_ATOMIC_HELPER(NAME, OP, NEW)                                \
+ static void * const table_##NAME[16] = {                                \
+     [MO_8] = gen_helper_atomic_##NAME##b,                               \

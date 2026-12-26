@@ -10,7 +10,7 @@
 
 ## 2 类型与接口
 
-完整实际原型见[同原型 API 入口与登记](#同原型-api-入口与登记)，各入口直接完成下述输出及原调用流程；共享画像值与 ANSI 转换归 `runtime.h`，registry 只消费本次结果并处理输出。
+完整实际原型见[同原型 API 入口与登记](#同原型-api-入口与登记)，各入口直接完成下述输出及原调用流程；共享画像值由 hardware 交付，各 ABI 的转换与输出使用本模块的实现，registry 只消费本次结果并处理输出。
 
 ### 同原型 API 入口与登记
 
@@ -148,8 +148,8 @@ typedef struct policy_key_name {
 static const hardware_registry_directory_t *registry_nt_directory(HANDLE key);
 
 /* wow64/handler/policy.h，PE32 的 AMD64 GUEST 帧。目录借用为进程期。 */
-const hardware_registry_directory_t *wow64_x86_registry_find(const wchar_t *path);
-bool wow64_x86_registry_value(const hardware_registry_directory_t *directory,
+const hardware_registry_directory_t *wow64_call_x86_registry_find(const wchar_t *path);
+bool wow64_call_x86_registry_value(const hardware_registry_directory_t *directory,
     const wchar_t *name, hardware_value_t *value);
 ```
 

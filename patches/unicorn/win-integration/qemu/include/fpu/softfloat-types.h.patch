@@ -1,0 +1,13 @@
+diff --git a/qemu/include/fpu/softfloat-types.h b/qemu/include/fpu/softfloat-types.h
+index 565dced..d005969 100644
+--- a/qemu/include/fpu/softfloat-types.h
++++ b/qemu/include/fpu/softfloat-types.h
+@@ -174,6 +174,8 @@ typedef struct float_status {
+     flag flush_to_zero;
+     /* should denormalised inputs go to zero and set the input_denormal flag? */
+     flag flush_inputs_to_zero;
++    /* Report denormal operands even when inputs are preserved. */
++    flag report_denormal_operand;
+     flag default_nan_mode;
+     /* not always used -- see snan_bit_is_one() in softfloat-specialize.h */
+     flag snan_bit_is_one;

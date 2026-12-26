@@ -49,12 +49,12 @@ static bool wql_language(BSTR language);
 
 ```c
 #define WBEM_SERVICE_METHODS(X) \
-    X(WBEM_GET_OBJECT, GetObject, wbem_hook_get_object) \
-    X(WBEM_GET_OBJECT_ASYNC, GetObjectAsync, wbem_hook_get_object_async) \
-    X(WBEM_EXEC_QUERY, ExecQuery, wbem_hook_exec_query) \
-    X(WBEM_CREATE_INSTANCE_ENUM, CreateInstanceEnum, wbem_hook_create_instance_enum) \
-    X(WBEM_EXEC_QUERY_ASYNC, ExecQueryAsync, wbem_hook_exec_query_async) \
-    X(WBEM_CREATE_INSTANCE_ENUM_ASYNC, CreateInstanceEnumAsync, wbem_hook_create_instance_enum_async) \
+    X(WBEM_GET_OBJECT, GetObject, hook_wbem_get_object) \
+    X(WBEM_GET_OBJECT_ASYNC, GetObjectAsync, hook_wbem_get_object_async) \
+    X(WBEM_EXEC_QUERY, ExecQuery, hook_wbem_exec_query) \
+    X(WBEM_CREATE_INSTANCE_ENUM, CreateInstanceEnum, hook_wbem_create_instance_enum) \
+    X(WBEM_EXEC_QUERY_ASYNC, ExecQueryAsync, hook_wbem_exec_query_async) \
+    X(WBEM_CREATE_INSTANCE_ENUM_ASYNC, CreateInstanceEnumAsync, hook_wbem_create_instance_enum_async) \
     X(WBEM_CANCEL_ASYNC_CALL, CancelAsyncCall, 0)
 
 #define WBEM_OBJECT_METHODS(X, vtbl) \
@@ -139,17 +139,17 @@ WMI / DXGI 在 `api_init` 中主动创建真实对象并读取所需 vtable 槽�
  * 本次本地画像引用在真实 finally 归还，无返回后后台请求；明确 PROTOTYPE 请求在构造前
  * 交对应原服务方法，保留全部原参数、输出与系统时序。表外请求同样交原方法，保留系统阻塞和异常；
  * 本地资源失败与已选固定类的解析失败沿本节 common 边界，不伪造 HRESULT 成功。 */
-static HRESULT STDMETHODCALLTYPE wbem_hook_get_object(IWbemServices *self, const BSTR path, long flags,
+static HRESULT STDMETHODCALLTYPE hook_wbem_get_object(IWbemServices *self, const BSTR path, long flags,
     IWbemContext *context, IWbemClassObject **object, IWbemCallResult **call_result);
-static HRESULT STDMETHODCALLTYPE wbem_hook_get_object_async(IWbemServices *self, const BSTR path, long flags,
+static HRESULT STDMETHODCALLTYPE hook_wbem_get_object_async(IWbemServices *self, const BSTR path, long flags,
     IWbemContext *context, IWbemObjectSink *sink);
-static HRESULT STDMETHODCALLTYPE wbem_hook_exec_query(IWbemServices *self, const BSTR language, const BSTR query, long flags,
+static HRESULT STDMETHODCALLTYPE hook_wbem_exec_query(IWbemServices *self, const BSTR language, const BSTR query, long flags,
                                                IWbemContext *context, IEnumWbemClassObject **result);
-static HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum(IWbemServices *self, const BSTR filter, long flags,
+static HRESULT STDMETHODCALLTYPE hook_wbem_create_instance_enum(IWbemServices *self, const BSTR filter, long flags,
                                                          IWbemContext *context, IEnumWbemClassObject **result);
-static HRESULT STDMETHODCALLTYPE wbem_hook_exec_query_async(IWbemServices *self, const BSTR language, const BSTR query,
+static HRESULT STDMETHODCALLTYPE hook_wbem_exec_query_async(IWbemServices *self, const BSTR language, const BSTR query,
                                                      long flags, IWbemContext *context, IWbemObjectSink *sink);
-static HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum_async(IWbemServices *self, const BSTR filter, long flags,
+static HRESULT STDMETHODCALLTYPE hook_wbem_create_instance_enum_async(IWbemServices *self, const BSTR filter, long flags,
                                                                IWbemContext *context, IWbemObjectSink *sink);
 
 ```
@@ -197,7 +197,7 @@ flowchart TD
     CLASS --> KNOWN{固定类？}
     KNOWN -->|否 / 未知查询语言| ORIGINAL
     KNOWN -->|是| PLAN[构造投影与条件；处理器类捕获 ProcessorId]
-    PLAN -->|画像语义无法执行| FATAL[common_failure_fatal]
+    PLAN -->|画像语义无法执行| FATAL[trace_failure_fatal]
     GET[GetObject / Async] --> PATH[image_object：路径、对象种类与实例 index]
     PATH -->|表外 / 空路径| ORIGINAL
     PATH -->|命中| PLAN
@@ -296,9 +296,9 @@ sequenceDiagram
 ## 失败边界
 
 - 表外类、未知查询语言、WBEM_FLAG_PROTOTYPE 请求与普通资源操作交原 IWbemServices 方法，保留原 flags、参数、输出与系统时序；本地画像类中未定义属性按 schema 缺席处理，不向 provider 查询，`Get` 对未定义或未投影字段返回 WBEM_E_NOT_FOUND。
-- 已选定固定类但 WQL 无法按契约生成，或画像表达式语义无法执行时，经 `common_failure_fatal` 终止，不回退到真实 provider。表内资源分配失败沿 common 边界，不伪造 HRESULT 成功。
+- 已选定固定类但 WQL 无法按契约生成，或画像表达式语义无法执行时，经 `trace_failure_fatal` 终止，不回退到真实 provider。表内资源分配失败沿 common 边界，不伪造 HRESULT 成功。
 - 表内未知实例或不匹配的显式 namespace 返回 WBEM_E_NOT_FOUND；不支持的表内路径语法返回 WBEM_E_INVALID_OBJECT_PATH。GetObjectAsync 在这些情况下不调用 Indicate，直接以对应终态报告。
 - 本地调用结果的 GetResultServices / GetResultString 置空输出并返回 WBEM_E_INVALID_OPERATION；未支持的限定符、方法、派生等操作返回 WBEM_E_NOT_SUPPORTED；`InheritsFrom` 返回 WBEM_S_FALSE；`CompareTo` 等不向 provider 转发。
 - QI 仅支持 IUnknown 与所属 COM 接口，失败返回 E_NOINTERFACE；forward-only 枚举器对 Reset/Clone 返回 WBEM_E_INVALID_OPERATION，不改游标或创建对象。
 - Next 取得 count 项返回 WBEM_S_NO_ERROR，序列耗尽且数量不足返回 WBEM_S_FALSE；Next/Skip 不等待 timeout。Async 交付中 Indicate 失败即停止后续交付，并以该 HRESULT 调用 SetStatus；SetStatus 失败作为发起方法结果。回调自身失败沿既有直接回调规则处理。
-- 初始化时 CoCreateInstance、ConnectServer 等实际失败在发现处经 `common_failure_fatal` 记录原 HRESULT 并终止；引用归还与 COM 初始化配对见上图。
+- 初始化时 CoCreateInstance、ConnectServer 等实际失败在发现处经 `trace_failure_fatal` 记录原 HRESULT 并终止；引用归还与 COM 初始化配对见上图。

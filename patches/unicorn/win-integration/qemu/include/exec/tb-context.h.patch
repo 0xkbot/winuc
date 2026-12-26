@@ -1,0 +1,13 @@
+diff --git a/qemu/include/exec/tb-context.h b/qemu/include/exec/tb-context.h
+index 834747d..81d2e24 100644
+--- a/qemu/include/exec/tb-context.h
++++ b/qemu/include/exec/tb-context.h
+@@ -33,7 +33,7 @@ struct TBContext {
+     struct qht htable;
+ 
+     /* statistics */
+-    unsigned tb_flush_count;
++
+ };
+ 
+ #endif

@@ -1,13 +1,17 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
-#include "../runtime.h"
 #include "system_policy.h"
 #include <wchar.h>
 #include <limits.h>
+#include "backend/common/common.h"
+#include "backend/common/trace.h"
+#include "backend/runtime/api/registration.h"
+#include "backend/runtime/handler/system.h"
 typedef struct system_platform { WORD architecture, native_architecture; } system_platform_t;
 static system_platform_t system_platform;
 system_application_bounds_t system_application_bounds;
 
+/** @brief 在 GUEST 执行前读取本进程应用地址边界及承载和原生处理器架构，供系统信息 handler 后续使用。 */
 void system_init(void)
 {
     SYSTEM_INFO info = {0}, native = {0};
@@ -17,9 +21,22 @@ void system_init(void)
     system_platform.architecture = info.wProcessorArchitecture;
     system_platform.native_architecture = native.wProcessorArchitecture;
 }
+/**
+ * @brief 以整数百分比计算物理内存已用比例。
+ * @param total 物理内存总字节数。
+ * @param available 可用物理内存字节数。
+ * @return 截断小数后的已用百分比。
+ */
 static DWORD memory_load(uint64_t total, uint64_t available) { return (DWORD)((total - available) * 100 / total); }
 
-/* Write the fixed topology or return its required Win32 byte count. */
+/**
+ * @brief 交付本 ABI 的处理器拓扑，或公布 Win32 查询所需的字节数。
+ * @param ex 选择扩展拓扑布局。
+ * @param relation 扩展查询的关系过滤条件。
+ * @param buffer 拓扑记录的输出缓冲区。
+ * @param length 输入缓冲区字节容量，输出完整记录所需字节数。
+ * @return 写入成功返回 TRUE，容量不足返回 FALSE 并设置线程错误值。
+ */
 static BOOL topo_win32(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, void *buffer, PDWORD length)
 {
     DWORD required = (DWORD)hardware_topology_write(ex, relation, NULL), capacity = *length;
@@ -79,56 +96,77 @@ static SRWLOCK etw_registration_lock = SRWLOCK_INIT;
 static REGHANDLE etw_registrations[ETW_REGISTRATION_LIMIT];
 static REGHANDLE etw_registration_sequence;
 
-/* Combine the selected architecture and native address limits with the processor profile. */
+/**
+ * @brief 组合实际应用地址边界、选定架构和处理器画像。
+ * @param info 接收 SYSTEM_INFO。
+ * @param architecture 用于本次查询的处理器架构。
+ * @param name 用于日志的 API 名称。
+ */
 static void system_win32_info(LPSYSTEM_INFO info, WORD architecture, const char *name)
 {
     SYSTEM_INFO local = {0};
     local.wProcessorArchitecture = architecture;
-    local.dwPageSize = g_page_size;
+    local.dwPageSize = common_page_size;
     local.lpMinimumApplicationAddress = (PVOID)system_application_bounds.minimum;
     local.lpMaximumApplicationAddress = (PVOID)system_application_bounds.maximum;
     local.dwActiveProcessorMask = (DWORD_PTR)hardware_processor_mask();
     local.dwNumberOfProcessors = hardware_logical_processors();
     local.dwProcessorType = architecture == PROCESSOR_ARCHITECTURE_AMD64
         ? PROCESSOR_AMD_X8664 : PROCESSOR_INTEL_PENTIUM;
-    local.dwAllocationGranularity = g_allocation_granularity;
+    local.dwAllocationGranularity = common_allocation_granularity;
     local.wProcessorLevel = (WORD)hardware_signature_family();
-    local.wProcessorRevision = (WORD)((hardware_signature_model() << 8) | (g_hardware_profile.cpu_signature & 15));
+    local.wProcessorRevision = (WORD)((hardware_signature_model() << 8) | (hardware_profile.cpu_signature & 15));
     *info = local;
     trace_log("%s 画像生成：processors=%lu", name, local.dwNumberOfProcessors);
 }
 
-/* Combine the process architecture and actual address boundaries with the fixed CPU profile. */
+/**
+ * @brief 交付本进程架构、实际应用地址边界与固定 CPU 画像。
+ * @param info 接收 SYSTEM_INFO。
+ */
 static VOID WINAPI system_get_info(LPSYSTEM_INFO info)
 {
     system_win32_info(info, system_platform.architecture, "GetSystemInfo");
 }
 
-/* Use the native architecture with the process address boundaries and fixed CPU profile. */
+/**
+ * @brief 交付原生处理器架构、本进程应用地址边界与固定 CPU 画像。
+ * @param info 接收 SYSTEM_INFO。
+ */
 static VOID WINAPI system_get_native_info(LPSYSTEM_INFO info)
 {
     system_win32_info(info, system_platform.native_architecture, "GetNativeSystemInfo");
 }
 
-/* Replace the three physical memory fields after a successful extended query. */
+/**
+ * @brief 将成功返回的扩展内存状态中的物理内存字段更新为画像值。
+ * @param status 原调用已填充的内存负载和容量结构。
+ */
 static void system_memory_status_ex(LPMEMORYSTATUSEX status)
 {
-    status->dwMemoryLoad = memory_load(g_hardware_profile.memory_bytes, g_hardware_profile.available_memory_bytes);
-    status->ullTotalPhys = g_hardware_profile.memory_bytes;
-    status->ullAvailPhys = g_hardware_profile.available_memory_bytes;
+    status->dwMemoryLoad = memory_load(hardware_profile.memory_bytes, hardware_profile.available_memory_bytes);
+    status->ullTotalPhys = hardware_profile.memory_bytes;
+    status->ullAvailPhys = hardware_profile.available_memory_bytes;
     trace_log("GlobalMemoryStatusEx 画像生成：physical=%llu", status->ullTotalPhys);
 }
 
-/* Fill the legacy SIZE_T fields after Windows returns, including PE32 saturation. */
+/**
+ * @brief 将原调用返回的旧式内存状态中的物理内存字段更新为画像值，容量截在本位数 SIZE_T 上限。
+ * @param status 原调用已填充的内存状态结构。
+ */
 static void system_memory_status(LPMEMORYSTATUS status)
 {
-    status->dwMemoryLoad = memory_load(g_hardware_profile.memory_bytes, g_hardware_profile.available_memory_bytes);
-    status->dwTotalPhys = g_hardware_profile.memory_bytes > SIZE_MAX ? SIZE_MAX : (SIZE_T)g_hardware_profile.memory_bytes;
-    status->dwAvailPhys = g_hardware_profile.available_memory_bytes > SIZE_MAX ? SIZE_MAX : (SIZE_T)g_hardware_profile.available_memory_bytes;
+    status->dwMemoryLoad = memory_load(hardware_profile.memory_bytes, hardware_profile.available_memory_bytes);
+    status->dwTotalPhys = hardware_profile.memory_bytes > SIZE_MAX ? SIZE_MAX : (SIZE_T)hardware_profile.memory_bytes;
+    status->dwAvailPhys = hardware_profile.available_memory_bytes > SIZE_MAX ? SIZE_MAX : (SIZE_T)hardware_profile.available_memory_bytes;
     trace_log("GlobalMemoryStatus 画像生成：physical=%llu", (uint64_t)status->dwTotalPhys);
 }
 
-/* kernel32: Use the original BOOL to decide whether to replace the extended physical memory fields. */
+/**
+ * @brief 在 kernel32 扩展内存查询成功后替换物理内存字段。
+ * @param status 原 API 的内存状态参数，成功时其物理内存字段写入画像。
+ * @return 真实查询返回的 BOOL。
+ */
 static BOOL WINAPI hook_kernel32_global_memory_status_ex(LPMEMORYSTATUSEX status)
 {
     BOOL result = ((__typeof__(&GlobalMemoryStatusEx))
@@ -137,7 +175,10 @@ static BOOL WINAPI hook_kernel32_global_memory_status_ex(LPMEMORYSTATUSEX status
     return result;
 }
 
-/* kernel32: Generate the legacy physical memory fields after the original call returns. */
+/**
+ * @brief 在 kernel32 旧式内存查询返回后填写画像物理内存字段。
+ * @param status 原 API 的内存状态输出。
+ */
 static VOID WINAPI hook_kernel32_global_memory_status(LPMEMORYSTATUS status)
 {
     ((__typeof__(&GlobalMemoryStatus))
@@ -145,28 +186,46 @@ static VOID WINAPI hook_kernel32_global_memory_status(LPMEMORYSTATUS status)
     system_memory_status(status);
 }
 
-/* kernel32: Return the configured physical memory in kilobytes. */
+/**
+ * @brief 为 kernel32 查询交付画像物理内存容量。
+ * @param kilobytes 接收物理内存总量，单位为 KiB。
+ * @return 写入后返回 TRUE。
+ */
 static BOOL WINAPI hook_kernel32_get_physically_installed_system_memory(PULONGLONG kilobytes)
 {
-    *kilobytes = g_hardware_profile.memory_bytes / 1024;
+    *kilobytes = hardware_profile.memory_bytes / 1024;
     trace_log("GetPhysicallyInstalledSystemMemory 画像生成：KB=%llu", *kilobytes);
     return TRUE;
 }
 
-/* kernel32: Write the fixed topology using legacy record sizes. */
+/**
+ * @brief 为 kernel32 查询交付固定的旧式处理器拓扑记录。
+ * @param buffer 旧式拓扑记录的输出缓冲区。
+ * @param length 输入缓冲区字节容量，输出完整记录所需字节数。
+ * @return 写入成功返回 TRUE，容量不足返回 FALSE 并设置线程错误值。
+ */
 static BOOL WINAPI hook_kernel32_get_logical_processor_information(PSYSTEM_LOGICAL_PROCESSOR_INFORMATION buffer, PDWORD length)
 {
     return topo_win32(false, RelationAll, buffer, length);
 }
 
-/* kernel32: Answer feature presence from the CPU profile used by the runtime. */
+/**
+ * @brief 以 kernel32 入口查询当前画像可见的处理器特性。
+ * @param feature Windows PF_* 特性编号。
+ * @return 特性可用时返回 TRUE。
+ */
 static BOOL WINAPI hook_kernel32_is_processor_feature_present(DWORD feature)
 {
     BOOL result = hardware_processor_feature(feature);
     trace_log("IsProcessorFeaturePresent 画像生成：feature=%lu，present=%d", feature, result);
     return result;
 }
-/* Group zero and the all-groups request both use the single-group profile. */
+/**
+ * @brief 为组零和所有处理器组请求交付单组画像数量。
+ * @param original 其他组编号对应的真实查询入口。
+ * @param group 处理器组编号或 ALL_PROCESSOR_GROUPS。
+ * @return 画像逻辑处理器数或真实查询结果。
+ */
 static DWORD system_processor_count(__typeof__(&GetActiveProcessorCount) original, WORD group)
 {
     if (group != 0 && group != ALL_PROCESSOR_GROUPS)
@@ -175,35 +234,57 @@ static DWORD system_processor_count(__typeof__(&GetActiveProcessorCount) origina
     return hardware_logical_processors();
 }
 
-/* kernel32: Use the fixed active count for group zero or all groups. */
+/**
+ * @brief 为 kernel32 查询交付画像活动逻辑处理器数。
+ * @param group 处理器组编号或 ALL_PROCESSOR_GROUPS。
+ * @return 组零或所有组返回画像逻辑处理器数，其他组返回原函数结果。
+ */
 static DWORD WINAPI hook_kernel32_get_active_processor_count(WORD group)
 {
     return system_processor_count((__typeof__(&GetActiveProcessorCount))
         kernel32_exports[KERNEL32_ACTIVE_PROCESSOR_COUNT].function->target, group);
 }
 
-/* kernel32: Return the active group count of the single-group profile. */
+/**
+ * @brief 为 kernel32 查询交付画像活动处理器组数。
+ * @return 单组画像固定返回 1。
+ */
 static WORD WINAPI hook_kernel32_get_active_processor_group_count(void)
 {
     trace_log("处理器组画像生成：count=1");
     return 1;
 }
 
-/* kernel32: Use the fixed maximum count for group zero or all groups. */
+/**
+ * @brief 为 kernel32 查询交付画像最大逻辑处理器数。
+ * @param group 处理器组编号或 ALL_PROCESSOR_GROUPS。
+ * @return 组零或所有组返回画像逻辑处理器数，其他组返回原函数结果。
+ */
 static DWORD WINAPI hook_kernel32_get_maximum_processor_count(WORD group)
 {
     return system_processor_count((__typeof__(&GetMaximumProcessorCount))
         kernel32_exports[KERNEL32_MAXIMUM_PROCESSOR_COUNT].function->target, group);
 }
 
-/* kernel32: Return the maximum group count of the single-group profile. */
+/**
+ * @brief 为 kernel32 查询交付画像最大处理器组数。
+ * @return 单组画像固定返回 1。
+ */
 static WORD WINAPI hook_kernel32_get_maximum_processor_group_count(void)
 {
     trace_log("处理器组画像生成：count=1");
     return 1;
 }
 
-/* Return the required byte count and deliver the fixed CPU sets when the buffer fits. */
+/**
+ * @brief 发布固定 CPU Set 所需字节数，并在容量足够时生成记录。
+ * @param information CPU Set 记录缓冲区。
+ * @param length 缓冲区容量，单位为字节。
+ * @param returned 接收完整输出所需字节数。
+ * @param process 调用者指定的进程句柄，固定画像与该句柄无关。
+ * @param flags 原 API 保留的查询标志。
+ * @return 写入成功返回 TRUE，容量不足返回 FALSE 并设置线程错误值。
+ */
 static BOOL WINAPI system_cpu_set_information(SYSTEM_CPU_SET_INFORMATION *information,
     ULONG length, PULONG returned, HANDLE process, ULONG flags)
 {
@@ -218,7 +299,11 @@ static BOOL WINAPI system_cpu_set_information(SYSTEM_CPU_SET_INFORMATION *inform
     return TRUE;
 }
 
-/* kernelbase: Use the original BOOL to decide whether to replace the extended physical memory fields. */
+/**
+ * @brief 在 kernelbase 扩展内存查询成功后替换物理内存字段。
+ * @param status 原 API 的内存状态参数，成功时其物理内存字段写入画像。
+ * @return 真实查询返回的 BOOL。
+ */
 static BOOL WINAPI hook_kernelbase_global_memory_status_ex(LPMEMORYSTATUSEX status)
 {
     BOOL result = ((__typeof__(&GlobalMemoryStatusEx))
@@ -227,7 +312,10 @@ static BOOL WINAPI hook_kernelbase_global_memory_status_ex(LPMEMORYSTATUSEX stat
     return result;
 }
 
-/* kernelbase: Generate the legacy physical memory fields after the original call returns. */
+/**
+ * @brief 在 kernelbase 旧式内存查询返回后填写画像物理内存字段。
+ * @param status 原 API 的内存状态输出。
+ */
 static VOID WINAPI hook_kernelbase_global_memory_status(LPMEMORYSTATUS status)
 {
     ((__typeof__(&GlobalMemoryStatus))
@@ -235,21 +323,36 @@ static VOID WINAPI hook_kernelbase_global_memory_status(LPMEMORYSTATUS status)
     system_memory_status(status);
 }
 
-/* kernelbase: Return the configured physical memory in kilobytes. */
+/**
+ * @brief 为 kernelbase 查询交付画像物理内存容量。
+ * @param kilobytes 接收物理内存总量，单位为 KiB。
+ * @return 写入后返回 TRUE。
+ */
 static BOOL WINAPI hook_kernelbase_get_physically_installed_system_memory(PULONGLONG kilobytes)
 {
-    *kilobytes = g_hardware_profile.memory_bytes / 1024;
+    *kilobytes = hardware_profile.memory_bytes / 1024;
     trace_log("GetPhysicallyInstalledSystemMemory 画像生成：KB=%llu", *kilobytes);
     return TRUE;
 }
 
-/* kernelbase: Write the fixed topology using legacy record sizes. */
+/**
+ * @brief 为 kernelbase 查询交付固定的旧式处理器拓扑记录。
+ * @param buffer 旧式拓扑记录的输出缓冲区。
+ * @param length 输入缓冲区字节容量，输出完整记录所需字节数。
+ * @return 写入成功返回 TRUE，容量不足返回 FALSE 并设置线程错误值。
+ */
 static BOOL WINAPI hook_kernelbase_get_logical_processor_information(PSYSTEM_LOGICAL_PROCESSOR_INFORMATION buffer, PDWORD length)
 {
     return topo_win32(false, RelationAll, buffer, length);
 }
 
-/* kernelbase: Generate known topology relations and pass other relations to Windows. */
+/**
+ * @brief 生成已覆盖的扩展拓扑关系，其余关系交给 kernelbase。
+ * @param relation 待查询的逻辑处理器关系。
+ * @param buffer 扩展拓扑记录的输出缓冲区。
+ * @param length 输入缓冲区字节容量，输出完整记录所需字节数。
+ * @return 写入成功返回 TRUE，容量不足返回 FALSE，未覆盖关系返回原函数结果。
+ */
 static BOOL WINAPI hook_kernelbase_get_logical_processor_information_ex(LOGICAL_PROCESSOR_RELATIONSHIP relation, PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX buffer, PDWORD length)
 {
     if (!hardware_relation_known(relation))
@@ -259,7 +362,11 @@ static BOOL WINAPI hook_kernelbase_get_logical_processor_information_ex(LOGICAL_
     return topo_win32(true, relation, buffer, length);
 }
 
-/* kernelbase: Answer feature presence from the CPU profile used by the runtime. */
+/**
+ * @brief 以 kernelbase 入口查询当前画像可见的处理器特性。
+ * @param feature Windows PF_* 特性编号。
+ * @return 特性可用时返回 TRUE。
+ */
 static BOOL WINAPI hook_kernelbase_is_processor_feature_present(DWORD feature)
 {
     BOOL result = hardware_processor_feature(feature);
@@ -267,45 +374,68 @@ static BOOL WINAPI hook_kernelbase_is_processor_feature_present(DWORD feature)
     return result;
 }
 
-/* kernelbase: Use the fixed active count for group zero or all groups. */
+/**
+ * @brief 为 kernelbase 查询交付画像活动逻辑处理器数。
+ * @param group 处理器组编号或 ALL_PROCESSOR_GROUPS。
+ * @return 组零或所有组返回画像逻辑处理器数，其他组返回原函数结果。
+ */
 static DWORD WINAPI hook_kernelbase_get_active_processor_count(WORD group)
 {
     return system_processor_count((__typeof__(&GetActiveProcessorCount))
         kernelbase_exports[KERNELBASE_ACTIVE_PROCESSOR_COUNT].function->target, group);
 }
 
-/* kernelbase: Return the active group count of the single-group profile. */
+/**
+ * @brief 为 kernelbase 查询交付画像活动处理器组数。
+ * @return 单组画像固定返回 1。
+ */
 static WORD WINAPI hook_kernelbase_get_active_processor_group_count(void)
 {
     trace_log("处理器组画像生成：count=1");
     return 1;
 }
 
-/* kernelbase: Use the fixed maximum count for group zero or all groups. */
+/**
+ * @brief 为 kernelbase 查询交付画像最大逻辑处理器数。
+ * @param group 处理器组编号或 ALL_PROCESSOR_GROUPS。
+ * @return 组零或所有组返回画像逻辑处理器数，其他组返回原函数结果。
+ */
 static DWORD WINAPI hook_kernelbase_get_maximum_processor_count(WORD group)
 {
     return system_processor_count((__typeof__(&GetMaximumProcessorCount))
         kernelbase_exports[KERNELBASE_MAXIMUM_PROCESSOR_COUNT].function->target, group);
 }
 
-/* kernelbase: Return the maximum group count of the single-group profile. */
+/**
+ * @brief 为 kernelbase 查询交付画像最大处理器组数。
+ * @return 单组画像固定返回 1。
+ */
 static WORD WINAPI hook_kernelbase_get_maximum_processor_group_count(void)
 {
     trace_log("处理器组画像生成：count=1");
     return 1;
 }
 
-/* Supply real application address limits to the fixed basic information branch. */
+/**
+ * @brief 以本进程的实际应用地址边界生成 NT 基本系统信息。
+ * @param info NT 基本信息缓冲区。
+ * @param length 缓冲区容量，单位为字节。
+ * @param returned 可选，接收完整结构所需字节数。
+ * @return 成功返回 STATUS_SUCCESS，容量不足返回 STATUS_INFO_LENGTH_MISMATCH。
+ */
 static NTSTATUS system_query_basic_information(PVOID info, ULONG length, PULONG returned)
 {
     return system_write_basic(system_application_bounds.minimum, system_application_bounds.maximum,
         info, length, returned);
 }
 
-/* ntdll: Initialize the Wine prefix table layout and delegate to ntdll on Windows. */
+/**
+ * @brief 在 Wine 上初始化前缀表头，在 Windows 上执行原 ntdll 调用。
+ * @param table 待初始化的前缀表头。
+ */
 static VOID NTAPI hook_ntdll_pfx_initialize(prefix_table_t *table)
 {
-    if (!g_platform_wine) {
+    if (!common_platform_wine) {
         ((__typeof__(&PfxInitialize))ntdll_exports[SYSTEM_PFX_INITIALIZE].function->target)(table);
         return;
     }
@@ -315,11 +445,18 @@ static VOID NTAPI hook_ntdll_pfx_initialize(prefix_table_t *table)
     table->next_prefix_tree = (struct prefix_table_entry *)table;
 }
 
-/* ntdll: Allocate a Wine registration handle and use the original ETW registration on Windows. */
+/**
+ * @brief 在 Wine 上分配注册句柄，在 Windows 上执行原 ETW 注册。
+ * @param provider ETW 提供者 GUID。
+ * @param callback 可选的启用回调，传给真实注册。
+ * @param context 回调的调用者数据，Wine 分支要求非空数据同时提供回调。
+ * @param handle 接收注册句柄。
+ * @return 成功返回 ERROR_SUCCESS，失败返回对应 Win32 错误码。
+ */
 static ULONG NTAPI hook_ntdll_etw_event_register(LPCGUID provider, PENABLECALLBACK callback,
     PVOID context, PREGHANDLE handle)
 {
-    if (!g_platform_wine)
+    if (!common_platform_wine)
         return ((__typeof__(&EtwEventRegister))ntdll_exports[SYSTEM_ETW_EVENT_REGISTER].function->target)(
             provider, callback, context, handle);
 
@@ -350,10 +487,14 @@ static ULONG NTAPI hook_ntdll_etw_event_register(LPCGUID provider, PENABLECALLBA
     return ERROR_SUCCESS;
 }
 
-/* ntdll: Release a Wine registration slot and use the original ETW release on Windows. */
+/**
+ * @brief 在 Wine 上释放对应注册槽，在 Windows 上执行原 ETW 注销。
+ * @param handle 待注销的注册句柄。
+ * @return 成功返回 ERROR_SUCCESS，失败返回对应 Win32 错误码。
+ */
 static ULONG NTAPI hook_ntdll_etw_event_unregister(REGHANDLE handle)
 {
-    if (!g_platform_wine)
+    if (!common_platform_wine)
         return ((__typeof__(&EtwEventUnregister))ntdll_exports[SYSTEM_ETW_EVENT_UNREGISTER].function->target)(handle);
 
     bool removed = false;

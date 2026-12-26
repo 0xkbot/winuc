@@ -1,0 +1,196 @@
+diff --git a/qemu/target/i386/misc_helper.c b/qemu/target/i386/misc_helper.c
+index ccc12c8..853bf11 100644
+--- a/qemu/target/i386/misc_helper.c
++++ b/qemu/target/i386/misc_helper.c
+@@ -23,10 +23,89 @@
+ #include "exec/exec-all.h"
+ #include "exec/cpu_ldst.h"
+ #include "exec/ioport.h"
++#include "exec/tb-lookup.h"
+ 
+ #include "uc_priv.h"
++#include "backend/runtime/time.h"
++#include "backend/runtime/handler/hardware/hardware.h"
+ #include "tcg/tcg-apple-jit.h"
+ 
++#ifdef TARGET_X86_64
++/**
++ * @brief 判断翻译块覆盖的地址是否会被退出点、断点或块及指令 hook 观察。
++ * @param cpu 当前 Uc 的 CPU，提供断点及执行设置。
++ * @param tb 待判定翻译块，指令偏移按其倒计时识别结果读取。
++ * @return 本块覆盖至少一个观察点时为真。
++ */
++static bool win_countdown_observed(CPUState *cpu, const TranslationBlock *tb)
++{
++    uc_engine *uc = cpu->uc;
++
++    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_BLOCK, tb->pc)) {
++        return true;
++    }
++    for (unsigned i = 0; i < tb->icount; i++) {
++        target_ulong pc = tb->pc + (i ? tb->win_countdown.insn_offsets[i - 1] : 0);
++        if (uc_addr_is_exit(uc, pc) || HOOK_EXISTS_BOUNDED(uc, UC_HOOK_CODE, pc) ||
++            cpu_breakpoint_test(cpu, pc, BP_ANY)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/**
++ * @brief 在倒计时循环可合并时设置最后一次迭代的计数，让原指令形成最终标志。
++ * @param env 当前 Uc 的 x86 GUEST 逻辑 CPU。
++ * @param block 保存已识别循环头及目标元数据的翻译块。
++ */
++void helper_win_countdown(CPUX86State *env, void *block)
++{
++    const TranslationBlock *head = block;
++    const win_countdown_t *loop = &head->win_countdown;
++    CPUState *cpu = env_cpu(env);
++    uc_engine *uc = cpu->uc;
++    target_ulong count = env->regs[loop->reg];
++
++    if (!loop->wide) {
++        count = (uint32_t)count;
++    }
++    if (count <= 1 || uc->emu_count || cpu->singlestep_enabled ||
++        win_countdown_observed(cpu, head)) {
++        return;
++    }
++    if (loop->kind == WIN_COUNTDOWN_DEC_JMP) {
++        unsigned hash = tb_jmp_cache_hash_func(uc, loop->target);
++        const TranslationBlock *tail = cpu->tb_jmp_cache[hash];
++
++        if (!tb_jmp_cache_match(cpu, tail, loop->target, head->cs_base,
++                                head->flags, tb_cflags(head) & CF_HASH_MASK) ||
++            tail->win_countdown.kind != WIN_COUNTDOWN_JNZ ||
++            tail->win_countdown.target != head->pc ||
++            win_countdown_observed(cpu, tail)) {
++            return;
++        }
++    }
++
++    /* DEC preserves the incoming carry. The original last iteration computes
++     * the remaining condition codes before the next observable boundary. */
++    env->regs[loop->reg] = 1;
++}
++#endif
++
++/* Aligned SIMD memory operands fault before memory access. */
++/**
++ * @brief 对要求 16 字节对齐的 SIMD 操作数在实际访存前投递 #GP。
++ * @param env 当前 Uc 的 x86 GUEST 逻辑 CPU。
++ * @param address 待访存的 GUEST 线性地址。
++ */
++void helper_win_sse_align(CPUX86State *env, target_ulong address)
++{
++    if (address & 15) {
++        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
++    }
++}
++
+ void helper_outb(CPUX86State *env, uint32_t port, uint32_t data)
+ {
+ // #ifdef UNICORN_ARCH_POSTFIX
+@@ -103,6 +182,10 @@ void helper_into(CPUX86State *env, int next_eip_addend)
+     }
+ }
+ 
++/**
++ * @brief 在指令 hook 放行后计算 CPUID，接管实例以 CPU 型号值为基础应用统一画像。
++ * @param env 从 EAX 和 ECX 提供叶号、子叶号并在 EAX、EBX、ECX、EDX 接收结果的 GUEST CPU。
++ */
+ void helper_cpuid(CPUX86State *env)
+ {
+     uint32_t eax, ebx, ecx, edx;
+@@ -139,6 +222,15 @@ void helper_cpuid(CPUX86State *env)
+     if (!skip_cpuid) {
+         cpu_x86_cpuid(env, (uint32_t)env->regs[R_EAX], (uint32_t)env->regs[R_ECX],
+                     &eax, &ebx, &ecx, &edx);
++        if (uc->win) {
++            /* 接管实例：以当前型号的模拟值为输入合成（docs/handlers/hardware.md#cpuid）。 */
++            unsigned regs[4] = {eax, ebx, ecx, edx};
++            hardware_cpuid((uint32_t)env->regs[R_EAX], (uint32_t)env->regs[R_ECX], regs);
++            eax = regs[0];
++            ebx = regs[1];
++            ecx = regs[2];
++            edx = regs[3];
++        }
+         env->regs[R_EAX] = eax;
+         env->regs[R_EBX] = ebx;
+         env->regs[R_ECX] = ecx;
+@@ -211,6 +303,10 @@ void helper_invlpg(CPUX86State *env, target_ulong addr)
+     tlb_flush_page(CPU(cpu), addr);
+ }
+ 
++/**
++ * @brief 执行 RDTSC 的权限与 hook 流程，接管实例从统一时间视图取计数。
++ * @param env 提供虚拟权限和计数状态、在 EDX:EAX 接收结果的 GUEST CPU。
++ */
+ void helper_rdtsc(CPUX86State *env)
+ {
+     uint64_t val;
+@@ -220,7 +316,8 @@ void helper_rdtsc(CPUX86State *env)
+     bool synced = false;
+ 
+     if ((env->cr[4] & CR4_TSD_MASK) && ((env->hflags & HF_CPL_MASK) != 0)) {
+-        raise_exception_ra(env, EXCP0D_GPF, GETPC());
++        raise_exception_err_ra_cause(env, EXCP0D_GPF, 0, GETPC(),
++            RUNTIME_EXCEPTION_PRIVILEGED, 0);
+     }
+     cpu_svm_check_intercept_param(env, SVM_EXIT_RDTSC, 0, GETPC());
+ 
+@@ -249,12 +346,16 @@ void helper_rdtsc(CPUX86State *env)
+     }
+ 
+     if (!skip_rdtsc) {
+-        val = cpu_get_tsc(env) + env->tsc_offset;
++        val = uc->win ? runtime_time_tsc() : cpu_get_tsc(env) + env->tsc_offset; /* 接管实例：时间视图 */
+         env->regs[R_EAX] = (uint32_t)(val);
+         env->regs[R_EDX] = (uint32_t)(val >> 32);
+     }
+ }
+ 
++/**
++ * @brief 执行 RDTSCP 的权限与 hook 流程，交付计数和实际 TSC_AUX。
++ * @param env 提供虚拟权限和 TSC_AUX，并在 EDX:EAX 接收计数、在 ECX 接收辅助值的 GUEST CPU。
++ */
+ void helper_rdtscp(CPUX86State *env)
+ {
+     uint64_t val;
+@@ -264,7 +365,8 @@ void helper_rdtscp(CPUX86State *env)
+     bool synced = false;
+ 
+     if ((env->cr[4] & CR4_TSD_MASK) && ((env->hflags & HF_CPL_MASK) != 0)) {
+-        raise_exception_ra(env, EXCP0D_GPF, GETPC());
++        raise_exception_err_ra_cause(env, EXCP0D_GPF, 0, GETPC(),
++            RUNTIME_EXCEPTION_PRIVILEGED, 0);
+     }
+     cpu_svm_check_intercept_param(env, SVM_EXIT_RDTSC, 0, GETPC());
+ 
+@@ -293,7 +395,7 @@ void helper_rdtscp(CPUX86State *env)
+     }
+ 
+     if (!skip_rdtscp) {
+-        val = cpu_get_tsc(env) + env->tsc_offset;
++        val = uc->win ? runtime_time_tsc() : cpu_get_tsc(env) + env->tsc_offset; /* 接管实例：时间视图 */
+         env->regs[R_EAX] = (uint32_t)(val);
+         env->regs[R_EDX] = (uint32_t)(val >> 32);
+ 
+@@ -301,10 +403,15 @@ void helper_rdtscp(CPUX86State *env)
+     }
+ }
+ 
++/**
++ * @brief 执行 RDPMC 的权限和拦截处理，拒绝时记录可供 Windows 转换的特权原因。
++ * @param env 提供虚拟 CPL、CR4 和指令现场的 GUEST CPU。
++ */
+ void helper_rdpmc(CPUX86State *env)
+ {
+     if ((env->cr[4] & CR4_PCE_MASK) && ((env->hflags & HF_CPL_MASK) != 0)) {
+-        raise_exception_ra(env, EXCP0D_GPF, GETPC());
++        raise_exception_err_ra_cause(env, EXCP0D_GPF, 0, GETPC(),
++            RUNTIME_EXCEPTION_PRIVILEGED, 0);
+     }
+     cpu_svm_check_intercept_param(env, SVM_EXIT_RDPMC, 0, GETPC());
+ 

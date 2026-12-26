@@ -1,0 +1,31 @@
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 81b5471..916dcca 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -101,10 +101,15 @@ static inline BOOL is_arm64ec(void)
+             main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64);
+ }
+ 
+-static inline ULONG_PTR get_system_affinity_mask(void)
++/**
++ * @brief 按调用点提供的处理器数量生成系统亲和性掩码。
++ * @param num_cpus 进程和线程路径取 PEB 的数量，系统信息路径取 Wine 的 cpu_count。
++ * @return 低位对应可用处理器的 ULONG_PTR 掩码，超过该类型位数的处理器不占用额外位。
++ */
++static inline ULONG_PTR get_system_affinity_mask( ULONG num_cpus )
+ {
+-    if (cpu_count >= sizeof(ULONG_PTR) * 8) return ~(ULONG_PTR)0;
+-    return ((ULONG_PTR)1 << cpu_count) - 1;
++    if (num_cpus >= sizeof(ULONG_PTR) * 8) return ~(ULONG_PTR)0;
++    return ((ULONG_PTR)1 << num_cpus) - 1;
+ }
+ 
+ 
+@@ -307,7 +312,6 @@ extern NTSTATUS system_time_precise( void *args );
+ extern void *anon_mmap_fixed( void *start, size_t size, int prot, int flags );
+ extern void *anon_mmap_alloc( size_t size, int prot );
+ extern void virtual_init(void);
+-extern ULONG_PTR get_system_affinity_mask(void);
+ extern UINT_PTR get_host_page_size(void);
+ extern void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 );
+ extern NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size,

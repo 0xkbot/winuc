@@ -145,6 +145,9 @@ file(GLOB UC_WIN_SIGDB_GROUPS CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb/*.cpp)
 set(UC_WIN_LIBCLANG "${CMAKE_CURRENT_SOURCE_DIR}/build/llvm/bin/libclang.dll" CACHE FILEPATH "签名生成器使用的 libclang")
 
+# 声明生成签名图及其导出清单的构建规则。
+# target 为生成目标名，arch 为签名图的 ABI，output 为生成的 C 源文件路径。
+# ARGN 转交签名生成脚本，例如用 -Wow64NT 只生成 AMD64 NT 签名。
 function(uc_win_add_sigdb target arch output)
   get_filename_component(output_dir "${output}" DIRECTORY)
   set(exports "${output_dir}/sigdb_exports.h")
@@ -158,7 +161,7 @@ function(uc_win_add_sigdb target arch output)
             ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/memory_api.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/thread_api.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/registry.h
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/system.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/system_api.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/time.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/ui_api.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/volume.h

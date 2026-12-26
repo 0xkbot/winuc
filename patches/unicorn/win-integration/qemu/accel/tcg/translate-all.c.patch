@@ -1,0 +1,280 @@
+diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
+index 0214d6b..747429f 100644
+--- a/qemu/accel/tcg/translate-all.c
++++ b/qemu/accel/tcg/translate-all.c
+@@ -29,12 +29,15 @@
+ 
+ #include "exec/cputlb.h"
+ #include "exec/tb-hash.h"
++#include "exec/tb-lookup.h"
+ #include "translate-all.h"
+ #include "qemu/bitmap.h"
+ #include "qemu/timer.h"
+ #include "sysemu/cpus.h"
+ #include "sysemu/tcg.h"
+ #include "uc_priv.h"
++#include "backend/runtime/execute.h"
++#include "backend/runtime/memory/cache.h"
+ 
+ static bool tb_exec_is_locked(struct uc_struct*);
+ static void tb_exec_change(struct uc_struct*, bool locked);
+@@ -142,7 +145,9 @@ struct page_collection {
+ 
+ /* In system mode we want L1_MAP to be based on ram offsets,
+    while in user mode we want it to be based on virtual addresses.  */
+-#if HOST_LONG_BITS < TARGET_PHYS_ADDR_SPACE_BITS
++#if defined(_WIN32)
++# define L1_MAP_ADDR_SPACE_BITS  TARGET_PHYS_ADDR_SPACE_BITS
++#elif HOST_LONG_BITS < TARGET_PHYS_ADDR_SPACE_BITS
+ # define L1_MAP_ADDR_SPACE_BITS  HOST_LONG_BITS
+ #else
+ # define L1_MAP_ADDR_SPACE_BITS  TARGET_PHYS_ADDR_SPACE_BITS
+@@ -864,7 +869,12 @@ static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
+ }
+ #elif defined(_WIN32)
+ /* Windows 后端：代码缓冲区整体提交，不注册按需提交的 VEH。我方 VEH 只认领已确认的我方异常
+- * （docs/design/runtime.md#nx-交接），且 VEH 内不分配运行资源；按需提交会在任意线程的异常分派中提交内存。 */
++ * （docs/runtime.md#nx-交接），且 VEH 内不分配运行资源；按需提交会在任意线程的异常分派中提交内存。 */
++/**
++ * @brief 一次提交 Windows 上的可执行 TCG 代码缓冲区。
++ * @param uc 其 TCG 上下文提供所需缓冲区大小。
++ * @return 可执行缓冲区起点；实际分配失败时为 NULL。
++ */
+ static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
+ {
+     TCGContext *tcg_ctx = uc->tcg_ctx;
+@@ -987,10 +997,26 @@ static void uc_tb_flush(struct uc_struct *uc) {
+     tb_exec_lock(uc);
+ }
+ 
+-static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start_addr, size_t len) 
++/**
++ * @brief 失效指定范围的翻译，接管实例用完整 GUEST 地址处理高地址页。
++ * @param uc 需更新 TB 和 TLB 的实例。
++ * @param start_addr 失效范围起点；接管实例使用真实 GUEST 线性地址。
++ * @param len 范围字节数；接管路径的超大或溢出跨度使用整体清刷。
++ */
++static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start_addr, uint64_t len) 
+ {
+     tb_page_addr_t start, end;
+ 
++    if (uc->win) {
++        if (len / TARGET_PAGE_SIZE > CACHE_RANGE_PAGE_LIMIT || len > UINT64_MAX - start_addr) {
++            uc->tb_flush(uc);
++            uc->tcg_flush_tlb(uc);
++        } else {
++            tb_invalidate_phys_range(uc, start_addr, start_addr + len);
++        }
++        return;
++    }
++
+     uc->nested_level++;
+     if (sigsetjmp(uc->jmp_bufs[uc->nested_level - 1], 0) != 0) {
+         // We a get cpu fault in get_page_addr_code, ignore it.
+@@ -1020,6 +1046,13 @@ static void uc_invalidate_tb(struct uc_struct *uc, uint64_t start_addr, size_t l
+     tb_invalidate_phys_range(uc, start, end);
+ }
+ 
++/**
++ * @brief 查找或生成指定地址的翻译块，接管实例在查找前消费待处理的代码失效。
++ * @param uc 持有当前指令译码状态和翻译缓存的实例。
++ * @param addr 待查或待译的 GUEST 线性 PC，沿用当前逻辑 CPU 的代码段与译码状态。
++ * @param [out] out_tb 可空，成功时写入公开翻译块描述。
++ * @return UC_ERR_OK 表示已有或已生成翻译，生成未取得内存时返回 UC_ERR_NOMEM。
++ */
+ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb) 
+ {
+     TranslationBlock *tb;
+@@ -1030,8 +1063,11 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
+     uint32_t hash;
+     uint32_t cflags = cpu->cflags_next_tb;
+ 
++    if (uc->win) {
++        runtime_cache_sync(uc);
++    }
+     if (cflags == -1) {
+-        cflags = curr_cflags();
++        cflags = curr_cflags(cpu->uc->win);
+     }
+ 
+     cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
+@@ -1053,17 +1089,15 @@ static uc_err uc_gen_tb(struct uc_struct *uc, uint64_t addr, uc_tb *out_tb)
+                    (tb_cflags(tb) & (CF_HASH_MASK | CF_INVALID)) == cflags))) {
+ 
+         tb = tb_htable_lookup(cpu, pc, cs_base, flags, cflags);
+-        cpu->tb_jmp_cache[hash] = tb;
+-
+-        if (tb == NULL) {
+-            mmap_lock();
+-            tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
+-            mmap_unlock();
+-            /* We add the TB in the virtual pc hash table for the fast lookup */
+-            cpu->tb_jmp_cache[hash] = tb;
+-        }
+     }
+ 
++    if (tb == NULL) {
++        mmap_lock();
++        tb = tb_gen_code(cpu, pc, cs_base, flags, cflags);
++        mmap_unlock();
++    }
++    cpu->tb_jmp_cache[hash] = tb;
++
+     // If we still couldn't generate a TB, it must be out of memory.
+     if (tb == NULL) {
+         return UC_ERR_NOMEM;
+@@ -1217,13 +1251,18 @@ static gboolean tb_host_size_iter(gpointer key, gpointer value, gpointer data)
+ #endif
+ 
+ /* flush all the translation blocks */
++/**
++ * @brief 按已取得的清刷代次清除翻译块索引和生成代码区，并发布新的整体清刷代次。
++ * @param cpu 持有所属 Uc、跳转缓存和翻译块生成上下文的逻辑 CPU。
++ * @param tb_flush_count 发起请求时保存的整体清刷代次，通过 host_int 成员传递。
++ */
+ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
+ {
+     mmap_lock();
+     /* If it is already been done on request of another CPU,
+      * just retry.
+      */
+-    if (cpu->uc->tcg_ctx->tb_ctx.tb_flush_count != tb_flush_count.host_int) {
++    if (cpu->uc->tb_flush_count != tb_flush_count.host_int) {
+         goto done;
+     }
+ 
+@@ -1250,15 +1289,19 @@ static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
+     tcg_region_reset_all(cpu->uc->tcg_ctx);
+     /* XXX: flush processor icache at this point if cache flush is
+        expensive */
+-    cpu->uc->tcg_ctx->tb_ctx.tb_flush_count = cpu->uc->tcg_ctx->tb_ctx.tb_flush_count + 1;
++    cpu->uc->tb_flush_count = cpu->uc->tb_flush_count + 1;
+ 
+ done:
+     mmap_unlock();
+ }
+ 
++/**
++ * @brief 按当前 Uc 的整体清刷代次清除翻译缓存。
++ * @param cpu 持有所属 Uc 和翻译缓存的逻辑 CPU。
++ */
+ void tb_flush(CPUState *cpu)
+ {
+-    unsigned tb_flush_count = cpu->uc->tcg_ctx->tb_ctx.tb_flush_count;
++    unsigned tb_flush_count = cpu->uc->tb_flush_count;
+     do_tb_flush(cpu, RUN_ON_CPU_HOST_INT(tb_flush_count));
+ }
+ 
+@@ -1460,6 +1503,18 @@ static void build_page_bitmap(struct uc_struct *uc, PageDesc *p)
+     }
+ }
+ 
++/**
++ * @brief 查询接管实例的翻译页是否关联任意翻译块。
++ * @param uc 持有翻译页索引的接管实例。
++ * @param page 真实 GUEST 地址表示的页起点。
++ * @return 该页有对应的 PageDesc 且关联翻译块时为 true。
++ */
++bool uc_win_page_has_code(struct uc_struct *uc, uint64_t page)
++{
++    PageDesc *p = page_find(uc, page >> TARGET_PAGE_BITS);
++    return p && p->first_tb;
++}
++
+ /* add the tb in the target page and protect it if necessary
+  *
+  * Called with mmap_lock held for user-mode emulation.
+@@ -1739,6 +1794,15 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
+  * user-mode: call with mmap_lock held.
+  * !user-mode: call with all @pages locked.
+  */
++/**
++ * @brief 失效与同一代码页内地址区间相交的翻译块。精确 SMC 重试在退出当前块前退回未提交指令的计数。
++ * @param uc 持有当前逻辑 CPU 和翻译缓存的实例。
++ * @param pages 持锁的页集合；用户模式路径改用 mmap_lock。
++ * @param p 已锁定且非空的目标页描述。
++ * @param start 待失效地址区间的起点。
++ * @param end 同一页内待失效地址区间的尾后位置。
++ * @param retaddr 当前指令的 JIT 位置，0 表示无需定位当前块。
++ */
+ static void
+ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collection *pages,
+                                       PageDesc *p, tb_page_addr_t start,
+@@ -1819,7 +1883,12 @@ tb_invalidate_phys_page_range__locked(struct uc_struct *uc, struct page_collecti
+     if (current_tb_modified) {
+         page_collection_unlock(pages);
+         /* Force execution of one insn next time.  */
+-        cpu->cflags_next_tb = 1 | curr_cflags();
++        cpu->cflags_next_tb = 1 | curr_cflags(cpu->uc->win);
++        if (uc->win && uc->count_hook != 0) {
++            /* This write has not committed. Its single-instruction retry
++             * must consume the CODE count already charged to this attempt. */
++            uc->emu_counter--;
++        }
+         mmap_unlock();
+         cpu_loop_exit_noexc(cpu);
+     }
+@@ -1860,6 +1929,12 @@ void tb_invalidate_phys_page_range(struct uc_struct *uc, tb_page_addr_t start, t
+  *
+  * Called with mmap_lock held for user-mode emulation.
+  */
++/**
++ * @brief 逐页失效与指定地址区间相交的翻译块，接管实例以完整 GUEST 地址推进区间。
++ * @param uc 持有翻译页索引的实例，用户模式调用须持有 mmap_lock。
++ * @param start 地址区间起点，接管实例使用 GUEST 线性地址。
++ * @param end 地址区间的尾后位置，可位于其他页。
++ */
+ void tb_invalidate_phys_range(struct uc_struct *uc, ram_addr_t start, ram_addr_t end)
+ {
+     struct page_collection *pages;
+@@ -1868,17 +1943,20 @@ void tb_invalidate_phys_range(struct uc_struct *uc, ram_addr_t start, ram_addr_t
+     assert_memory_lock();
+ 
+     pages = page_collection_lock(uc, start, end);
+-    for (next = (start & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE;
+-         //start < end; Unicorn: Fix possible wrap around
+-         (intptr_t)(end - start) > 0;
+-         start = next, next += TARGET_PAGE_SIZE) {
++    next = (start & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE;
++    while (uc->win ? start < end : (intptr_t)(end - start) > 0) {
+         PageDesc *pd = page_find(uc, start >> TARGET_PAGE_BITS);
+-        tb_page_addr_t bound = MIN(next, end);
+-
+-        if (pd == NULL) {
+-            continue;
++        /* Advance by the covered part of this page. The last guest page has
++         * no representable following page; its actual bound is still end. */
++        tb_page_addr_t bound = uc->win
++            ? start + MIN(end - start, TARGET_PAGE_SIZE - (start & ~TARGET_PAGE_MASK))
++            : MIN(next, end);
++
++        if (pd != NULL) {
++            tb_invalidate_phys_page_range__locked(uc, pages, pd, start, bound, 0);
+         }
+-        tb_invalidate_phys_page_range__locked(uc, pages, pd, start, bound, 0);
++        start = uc->win ? bound : next;
++        next += TARGET_PAGE_SIZE;
+     }
+     page_collection_unlock(pages);
+ }
+@@ -1957,6 +2035,11 @@ void tb_check_watchpoint(CPUState *cpu, uintptr_t retaddr)
+  *
+  * Called by softmmu_template.h, with iothread mutex not held.
+  */
++/**
++ * @brief 恢复当前 I/O 指令的 CPU 现场并重译，使该指令在确定性执行路径中成为块末尾。
++ * @param cpu 当前逻辑 CPU，提供 TCG 上下文和待译编译标志。
++ * @param retaddr 定位当前翻译块和指令的 JIT 返回位置。
++ */
+ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
+ {
+     TCGContext *tcg_ctx = cpu->uc->tcg_ctx;
+@@ -1997,7 +2080,7 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
+ #endif
+ 
+     /* Generate a new TB executing the I/O insn.  */
+-    cpu->cflags_next_tb = curr_cflags() | CF_LAST_IO | n;
++    cpu->cflags_next_tb = curr_cflags(cpu->uc->win) | CF_LAST_IO | n;
+ 
+     if (tb_cflags(tb) & CF_NOCACHE) {
+         if (tb->orig_tb) {

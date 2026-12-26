@@ -1,7 +1,16 @@
 #ifndef WINUC_MEMORY_COMMIT_H
 #define WINUC_MEMORY_COMMIT_H
+#include "backend/runtime/memory/memory.h"
+#include "backend/runtime/memory/region.h"
 
 /* Each unit supplies its native page query and protection call. */
+/** @brief 以本编译单元的系统入口完成已成功分配的保留或提交。
+ * @param base 系统实际分配范围的起始地址。
+ * @param size 分配范围的字节数。
+ * @param type 区分 MEM_RESERVE、MEM_COMMIT 及同时发生的两者。
+ * @param protection 请求的 Windows 分配保护。
+ * @return 提交带 X 页面并撤去真实 X 时为 true。
+ */
 MEMORY_COMMIT_LINKAGE bool MEMORY_COMMIT_FN(allocation)(gaddr_t base, uint64_t size, DWORD type,
     DWORD protection)
 {
@@ -14,6 +23,12 @@ MEMORY_COMMIT_LINKAGE bool MEMORY_COMMIT_FN(allocation)(gaddr_t base, uint64_t s
     return removed;
 }
 
+/** @brief 将已成功改权的范围交付给 region，并按区段完成实际撤 X。
+ * @param base 实际改权范围的起始地址。
+ * @param size 实际改权的字节数。
+ * @param protection 请求且成功应用的 Windows 保护。
+ * @return 本次有区段被后端撤去 X 时为 true。
+ */
 MEMORY_COMMIT_LINKAGE bool MEMORY_COMMIT_FN(protection)(gaddr_t base, uint64_t size, DWORD protection)
 {
     region_execute_t x = memory_region_execute(protection);
@@ -43,6 +58,13 @@ MEMORY_COMMIT_LINKAGE bool MEMORY_COMMIT_FN(protection)(gaddr_t base, uint64_t s
     return removed;
 }
 
+/** @brief 完成公共改权干预，并按原 region 状态计算样本可见旧保护。
+ * @param name 干预日志使用的调用名称。
+ * @param base 实际改权范围的起始地址。
+ * @param size 实际改权的字节数。
+ * @param protection 请求且成功应用的 Windows 保护。
+ * @param previous 指向 Windows 交付的旧保护，必要时原位转换为样本可见值。
+ */
 MEMORY_COMMIT_LINKAGE void MEMORY_COMMIT_FN(protection_result)(const char * name, gaddr_t base,
     uint64_t size, DWORD protection, DWORD * previous)
 {
@@ -59,6 +81,10 @@ MEMORY_COMMIT_LINKAGE void MEMORY_COMMIT_FN(protection_result)(const char * name
             (unsigned)visible);
 }
 
+/** @brief 按页面保护逐段发布已成功的视图映射。
+ * @param base 实际视图起始地址。
+ * @param size 数据视图的字节数，映像视图使用 PE 声明的映像大小。
+ */
 MEMORY_COMMIT_LINKAGE void MEMORY_COMMIT_FN(mapping)(gaddr_t base, uint64_t size)
 {
     memory_commit_info_t info = {0};

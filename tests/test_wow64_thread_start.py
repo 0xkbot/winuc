@@ -16,18 +16,22 @@ from unicorn import Uc, UC_ARCH_X86, UC_MODE_32
 
 @unittest.skipUnless(struct.calcsize("P") == 4, "requires Windows PE32 on AMD64")
 class TestWow64ThreadStart(unittest.TestCase):
+    # 覆盖受管线程启动后可使用两种默认代码段。
     def test_managed_thread_uses_both_default_code_segments(self):
         result = self.run_thread_probe()
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
 
+    # 覆盖首次由 AMD64 NX 进入受管执行时使用原 Windows 线程帧。
     def test_first_managed_nx_from_amd64_uses_the_original_thread_frame(self):
         result = self.run_thread_probe(first_amd64=True)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
 
+    # 覆盖旧 Uc 关闭后 AMD64 NX 复用线程配对。
     def test_amd64_nx_reuses_the_pair_after_its_previous_uc_is_closed(self):
         result = self.run_thread_probe(first_amd64=True, paired=True)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
 
+    # 覆盖首次 AMD64 受管 NX 交付 AVX 状态。
     def test_first_managed_nx_from_amd64_preserves_avx(self):
         get_features = ctypes.windll.kernel32.GetEnabledXStateFeatures
         get_features.restype = ctypes.c_uint64
@@ -36,6 +40,7 @@ class TestWow64ThreadStart(unittest.TestCase):
         result = self.run_thread_probe(first_amd64=True, avx=True)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
 
+    # 覆盖 x86 工作线程原生异常到达线程未处理通知。
     def test_native_x86_fault_reaches_thread_notification(self):
         with tempfile.TemporaryDirectory() as directory:
             result = self.run_thread_probe(fault=True, cwd=directory)
@@ -46,6 +51,9 @@ class TestWow64ThreadStart(unittest.TestCase):
             log = (Path(directory) / "trace" / f"{log_name[1]}.log").read_text(encoding="utf-8")
             self.assertIn("未处理异常：ExceptionCode=0xe0001234", log)
 
+    # 在独立进程运行线程启动探针，返回含退出状态和输出的进程结果。
+    # fault 选择故障场景，cwd 为子进程工作目录，first_amd64 选择首次 AMD64 NX。
+    # paired 选择预先配对并关闭旧 Uc，avx 选择传递 AVX 状态。
     def run_thread_probe(self, fault=False, cwd=None, first_amd64=False, paired=False, avx=False):
         probe = ("import runpy, sys\n"
                  f"sys.path[:] = {sys.path!r}\n"
@@ -54,6 +62,8 @@ class TestWow64ThreadStart(unittest.TestCase):
         return subprocess.run([sys.executable, "-B", "-c", probe],
                               capture_output=True, timeout=20, cwd=cwd)
 
+    # 启动测试线程并观察首次接入及返回结果。
+    # fault 决定是否触发故障，first_amd64 决定首次 NX 的模式，paired 启用预先配对，avx 启用 AVX 现场测试。
     def exercise_thread_start(self, fault, first_amd64, paired, avx):
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.SetErrorMode(0x0002)  # SEM_NOGPFAULTERRORBOX
@@ -99,6 +109,7 @@ class TestWow64ThreadStart(unittest.TestCase):
                     pair_code = bytes.fromhex("65 8b 04 25 68 00 00 00")
                     uc.mem_write(entry, b"\xea" + struct.pack("<IH", pair_target, amd64_cs) + pair_code)
 
+                    # 在目标线程建立配对并关闭临时 Uc，保留线程级资源。
                     @ctypes.WINFUNCTYPE(None)
                     def pair_thread():
                         # A GUEST TEB64.LastErrorValue read creates the AMD64 environment.

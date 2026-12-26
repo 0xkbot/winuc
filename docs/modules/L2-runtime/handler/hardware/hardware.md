@@ -6,7 +6,7 @@
 
 ## 用途
 
-hardware 是 handler 内的唯一硬件画像来源：固定字段、缓存规格、处理器能力、拓扑、设备身份、硬件注册表目录与设备 IO 结果都由同一个 `g_hardware_profile` 生成。system、registry、device、volume、display、process、dxgi 的同原型 handler，以及 WMI 属性、CPUID 合成和共享页，都消费这份画像；各入口只在本次调用帧中读取它生成输出，不另存第二份硬件状态。
+hardware 是 handler 内的唯一硬件画像来源：固定字段、缓存规格、处理器能力、拓扑、设备身份、硬件注册表目录与设备 IO 结果都由同一个 `hardware_profile` 生成。system、registry、device、volume、display、process、dxgi 的同原型 handler，以及 WMI 属性、CPUID 合成和共享页，都消费这份画像；各入口只在本次调用帧中读取它生成输出，不另存第二份硬件状态。
 
 - 画像由 HOST 初始化线程在 guest 执行前建立；`hardware_init` 在该时点写入承载 PEB。样本 API/COM 查询入口在 GUEST 的原调用线程、样本环境和样本栈中运行；HOST 的 CPUID 仿真及共享页读取在当前后端路径消费同一画像。数据归属不改变调用端，各路径均不持项目锁或在 VEH 中执行画像查询。
 - 命中画像的查询由本次 handler 直接生成结果；表外查询、普通对象创建、真实资源操作和调用继续交 Windows。
@@ -82,7 +82,7 @@ typedef struct hardware_profile {
  * MEMORYSTATUS/EX 的动态字段保留真实查询结果，Ex 成功后才覆盖物理画像。
  * DXGI 的 AdapterLuid={LowPart=1, HighPart=0}，仅作画像标识，不用于选择真实资源。
  * GetProcessAffinityMask 的 process mask 保留真实结果，system mask 使用画像掩码，不以原查询成功为前提。 */
-const hardware_profile_t g_hardware_profile = {
+const hardware_profile_t hardware_profile = {
     .memory_bytes = 32ULL * 1024 * 1024 * 1024,
     .available_memory_bytes = 24ULL * 1024 * 1024 * 1024,
     .disk_bytes = 2000000000000ULL, .free_disk_bytes = 1000000000000ULL,
@@ -180,7 +180,7 @@ static const struct {
 } instructions[];
 ```
 
-这些私有计算不分配、加锁或等待；输入与输出仅本次借用。处理器原始能力与 Windows 可用性按既有来源求交，不由宿主设备身份或另一个查询服务替代。PEB.NumberOfProcessors 的实际写入仍由 [hardware_init](#初始化接口) 在 guest 执行前完成；共享页字段由 [time_shared_read](../../time.md#共享页与-tsc) 输出。
+这些私有计算不分配、加锁或等待；输入与输出仅本次借用。处理器原始能力与 Windows 可用性按既有来源求交，不由宿主设备身份或另一个查询服务替代。PEB.NumberOfProcessors 的实际写入仍由 [hardware_init](#初始化接口) 在 guest 执行前完成；共享页字段由 [runtime_time_shared_read](../../time.md#共享页与-tsc) 输出。
 
 ### 输出接口
 
@@ -254,7 +254,7 @@ static ULONG storage_property(ULONG property, BYTE *output);
 DeviceIoControl 与 NtDeviceIoControlFile 的实际 handler 调用同一设备生成器。PE32 的 AMD64 NT handler 调用同源编译的入口：
 
 ```c
-bool wow64_native_hardware_device_output(ULONG control, const void * input, ULONG input_length,
+bool wow64_amd64_hardware_device_output(ULONG control, const void * input, ULONG input_length,
     void * output, ULONG capacity, NTSTATUS * status, uint64_t * bytes);
 ```
 
@@ -293,7 +293,7 @@ static ULONG descriptor_string(BYTE * bytes, ULONG offset, const wchar_t * text)
 
 ```mermaid
 flowchart TD
-    INIT["HOST：hardware_init"] -.-> PROFILE["唯一 g_hardware_profile<br/>及初始化后的处理器配置"]
+    INIT["HOST：hardware_init"] -.-> PROFILE["唯一 hardware_profile<br/>及初始化后的处理器配置"]
     CPUQ["HOST：仿真 CPUID<br/>GUEST：API / WMI / 共享页查询"] --> CPUID["hardware_query_cpuid<br/>uc_win_cpuid：型号原始数据<br/>→ hardware_cpuid：应用一次画像"]
     PROFILE -.-> CPUID
     CALL["GUEST：原 API / COM 方法 → dispatch / 同原型入口 → 画像 handler"] --> HIT{"命中画像范围？"}
@@ -319,7 +319,7 @@ flowchart TD
 
 #### 应答入口与数据来源
 
-`g_hardware_profile` 是固定硬件数值和设备身份的唯一来源。handler 内的硬件目录、WMI 类和属性定义补充类型、单位、输出布局及固定实例路径。各入口读取这些定义生成最终结果，不复制宿主画像，也不增加第二份硬件状态或 provider。
+`hardware_profile` 是固定硬件数值和设备身份的唯一来源。handler 内的硬件目录、WMI 类和属性定义补充类型、单位、输出布局及固定实例路径。各入口读取这些定义生成最终结果，不复制宿主画像，也不增加第二份硬件状态或 provider。
 
 | 入口或事实 | 动作 |
 |---|---|
@@ -422,7 +422,7 @@ GUEST API、WMI 与 HOST 的共享页格式化都直接调用 `hardware_query_cp
 
 | 状态或结果 | 所有者与期限 |
 |---|---|
-| `g_hardware_profile` | `hardware.c` 持有的唯一进程期只读画像，guest 执行前建立；API、COM、指令、WMI、DXGI 与共享页只读借用，不复制或另存第二份 |
+| `hardware_profile` | `hardware.c` 持有的唯一进程期只读画像，guest 执行前建立；API、COM、指令、WMI、DXGI 与共享页只读借用，不复制或另存第二份 |
 | 承载 `PEB.NumberOfProcessors` | `hardware_init` 在 guest 执行前写入；后续查询不修改 |
 | 地址空间元数据 | 由 [system 的 `system_platform_t`](../system.md#系统信息与处理器查询) 持有，`system_init` 写入后只读；hardware 只提供固定画像及专项生成 |
 | `hardware_value_t` 与注册表目录 | `value` 存储与生成内容归调用方；目录由 `hardware_registry_find` 返回静态借用，调用方不释放目录或枚举名称，`name` 只在调用中借用 |

@@ -1,6 +1,11 @@
-; AMD64 HOST ABI continuation in an AMD64 SDK CONTEXT.
+; @brief 生成保存 AMD64 HOST ABI 续行的入口，供原 GUEST 交回时恢复。
+; @param entry 生成的入口符号。
+; @param RCX 输出 AMD64 CONTEXT 指针，保存本次调用返回后的 PC、SP 和 ABI 所需寄存器。
+; @return 捕获路径用 RAX 暂存 MXCSR。需要报告 NX 来源的入口从恢复现场的 RAX 取得标记。
 CONTEXT_CAPTURE_X64 MACRO entry:REQ
 PUBLIC entry
+; @brief 捕获调用者的 AMD64 HOST ABI 续行。
+; @param RCX 接收续行的系统 CONTEXT。
 entry PROC
     mov DWORD PTR [rcx+30h], 10000bh
     mov [rcx+90h], rbx

@@ -1,6 +1,6 @@
 # loader：装载、启动与整体生命周期
 
-loader 是最高层组合点，位于 L3 并依赖 L2 runtime 与 L1 common，与 runtime 内的 handler 直接协作，完成原 Uc 的 Windows 接管构造、映像装载、RUN 及整体关闭。它解释 path、首选基址、入口 RVA 和初始化请求；runtime 执行已经准备好的现场，不反向读取 loader 私有状态。声明归 `src/backend/loader/loader.h`，实现在 `src/backend/loader/init.c` 与 `src/backend/loader/image.c`。
+loader 是最高层组合点，位于 L3 并依赖 L2 runtime 与 L1 common，与 runtime 内的 handler 直接协作，完成原 Uc 的 Windows 接管构造、映像装载、RUN 及整体关闭。它解释 path、首选基址、入口 RVA 和初始化请求；runtime 执行已经准备好的现场，不反向读取 loader 私有状态。接管入口声明归 `src/backend/loader/loader.h`，映像装载协作声明归 `src/backend/loader/image.h`，实现在 `src/backend/loader/init.c` 与 `src/backend/loader/image.c`。
 
 ## 功能链路
 
@@ -8,7 +8,7 @@ loader 是最高层组合点，位于 L3 并依赖 L2 runtime 与 L1 common，�
 flowchart TD
     PY[Python 原 Uc 构造] --> INIT["init：UC_CTL_WIN_INIT → loader_init"]
     INIT --> ONCE[唯一 InitOnce：common → runtime 基础（region、context、exception、时间、画像）→ api 索引与 COM 方法]
-    ONCE --> RESOURCE[runtime_init：取得当前实例和线程资源]
+    ONCE --> RESOURCE["runtime_thread_register：取得当前实例和线程资源"]
     RESOURCE --> IMAGE[image：路径解析、复用已装载 PE 或按 MZ 分流装载、主模块身份]
     IMAGE --> INFO[成功交付实际基址、入口和初始 TLS 信息<br/>发布 runtime_image_module / runtime_image_path<br/>EXE 改写 PEB 身份并登记恢复；主 EXE 发布 TLS 寻址]
     INFO --> RUN["init：loader_run / UC_CTL_WIN_RUN"]
@@ -33,4 +33,4 @@ flowchart TD
 |---|---|---|
 | `init.c` | [init](init.md) | [C 控制接口](init.md#c-控制接口)、[接管构造](init.md#接管构造)、[后端生命周期](init.md#后端生命周期)、[RUN 线性启动与 DLL CONTEXT](init.md#run-线性启动与-dll-context)、[DLL 启动入口改写事件](init.md#dll-启动入口改写事件)、[主 EXE TLS 寻址发布](init.md#主-exe-tls-寻址发布)、[整体关闭](init.md#整体关闭)、[装载与启动字段归属](init.md#装载与启动字段归属) |
 | `image.c` | [image](image.md) | [接口](image.md#接口)、[装载](image.md#装载)、[静态 TLS 与真实线程通知](image.md#静态-tls-与真实线程通知)、[状态](image.md#状态)、[函数控制流交接图](image.md#函数控制流交接图)、[内部声明与局部常量](image.md#内部声明与局部常量)、[失败边界](image.md#失败边界) |
-| `loader_x86.asm` / `loader_x64.asm` | [init](init.md#启动帧与实际调用点) | `loader.h` 声明的 `loader_invoke`，在当前 GUEST 栈准备本构建 ABI 的实际函数调用及返回 |
+| `loader_x86.asm` / `loader_x64.asm` | [init](init.md#启动帧与实际调用点) | `init.c` 使用的汇编入口 `loader_invoke`，在当前 GUEST 栈准备本构建 ABI 的实际函数调用及返回 |

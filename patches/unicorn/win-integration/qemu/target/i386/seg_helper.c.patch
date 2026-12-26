@@ -1,0 +1,132 @@
+diff --git a/qemu/target/i386/seg_helper.c b/qemu/target/i386/seg_helper.c
+index 97447fe..6fd058e 100644
+--- a/qemu/target/i386/seg_helper.c
++++ b/qemu/target/i386/seg_helper.c
+@@ -26,6 +26,7 @@
+ #include "exec/cpu_ldst.h"
+ 
+ #include "uc_priv.h"
++#include "backend/runtime/execute.h"
+ #include <unicorn/unicorn.h>
+ 
+ //#define DEBUG_PCALL
+@@ -969,12 +970,18 @@ static void do_interrupt64(CPUX86State *env, int intno, int is_int,
+ #endif
+ 
+ #ifdef TARGET_X86_64
++/**
++ * @brief 先交付 SYSCALL 指令 hook，AMD64 接管代码无 hook 接手时保留指令现场并请求 runtime 执行。
++ * @param env 持有当前 EIP 和 syscall 实参寄存器的 GUEST CPU。
++ * @param next_eip_addend 当前指令至正常后继 EIP 的位移，单位为字节。
++ */
+ void helper_syscall(CPUX86State *env, int next_eip_addend)
+ {
+     // Unicorn: call registered syscall hooks
+     struct hook *hook;
+     uc_engine *uc = env->uc;
+     bool synced = false;
++    bool hooked = false;
+ 
+     HOOK_FOREACH_VAR_DECLARE;
+     HOOK_FOREACH(env->uc, hook, UC_HOOK_INSN) {
+@@ -983,6 +990,7 @@ void helper_syscall(CPUX86State *env, int next_eip_addend)
+         if (!HOOK_BOUND_CHECK(hook, env->eip))
+             continue;
+         if (hook->insn == UC_X86_INS_SYSCALL) {
++            hooked = true;
+             uintptr_t pc = GETPC();
+             if (!synced && !uc->skip_sync_pc_on_exit && pc) {
+                 cpu_restore_state(uc->cpu, pc, false);
+@@ -996,6 +1004,17 @@ void helper_syscall(CPUX86State *env, int next_eip_addend)
+             break;
+     }
+ 
++    if (uc->win && !hooked && (env->hflags & HF_CS64_MASK)) {
++        /* Keep the original instruction and its continuation for logging and the handler's own ABI. */
++        cpu_restore_state(uc->cpu, GETPC(), true);
++        uc->win_exit.kind = RUNTIME_EXIT_SYSCALL;
++        uc->win_exit.syscall.gate = RUNTIME_GATE_SYSCALL;
++        uc->win_exit.syscall.next_pc = env->eip + next_eip_addend;
++        uc_win_request_exit(uc);
++        cpu_exit(uc->cpu);
++        cpu_loop_exit(uc->cpu);
++    }
++
+     env->eip += next_eip_addend;
+ }
+ #endif
+@@ -2353,12 +2372,20 @@ void helper_lret_protected(CPUX86State *env, int shift, int addend)
+     helper_ret_protected(env, shift, 0, addend, GETPC());
+ }
+ 
++/**
++ * @brief 先交付 SYSENTER 指令 hook，PE32 构建中的 x86 接管代码无 hook 接手时保留指令现场并请求 runtime 执行。
++ * @param env 持有当前 EIP 和 syscall 实参寄存器的 GUEST CPU。
++ * @param next_eip_addend 当前指令至正常后继 EIP 的位移，单位为字节。
++ */
+ void helper_sysenter(CPUX86State *env, int next_eip_addend)
+ {
+     // Unicorn: call registered SYSENTER hooks
+     struct hook *hook;
+     uc_engine *uc = env->uc;
+     bool synced = false;
++#if !defined(_WIN64)
++    bool hooked = false;
++#endif
+ 
+     HOOK_FOREACH_VAR_DECLARE;
+     HOOK_FOREACH(env->uc, hook, UC_HOOK_INSN) {
+@@ -2367,6 +2394,9 @@ void helper_sysenter(CPUX86State *env, int next_eip_addend)
+         if (!HOOK_BOUND_CHECK(hook, env->eip))
+             continue;
+         if (hook->insn == UC_X86_INS_SYSENTER) {
++#if !defined(_WIN64)
++            hooked = true;
++#endif
+             uintptr_t pc = GETPC();
+             if (!synced && !uc->skip_sync_pc_on_exit && pc) {
+                 cpu_restore_state(uc->cpu, pc, false);
+@@ -2380,6 +2410,19 @@ void helper_sysenter(CPUX86State *env, int next_eip_addend)
+             break;
+     }
+ 
++#if !defined(_WIN64)
++    if (uc->win && !hooked && !(env->hflags & HF_CS64_MASK)) {
++        /* Keep the original instruction and its continuation for logging and the handler's own ABI. */
++        cpu_restore_state(uc->cpu, GETPC(), true);
++        uc->win_exit.kind = RUNTIME_EXIT_SYSCALL;
++        uc->win_exit.syscall.gate = RUNTIME_GATE_SYSENTER;
++        uc->win_exit.syscall.next_pc = env->eip + next_eip_addend;
++        uc_win_request_exit(uc);
++        cpu_exit(uc->cpu);
++        cpu_loop_exit(uc->cpu);
++    }
++#endif
++
+     env->eip += next_eip_addend;
+ }
+ 
+@@ -2606,6 +2649,13 @@ void cpu_x86_load_seg(CPUX86State *env, int seg_reg, int selector)
+ }
+ 
+ /* check if Port I/O is allowed in TSS */
++/**
++ * @brief 按当前 TSS I/O 位图判定端口访问，拒绝时在本条指令交付带特权原因的 #GP。
++ * @param env 提供 TR 缓存及当前指令状态的 GUEST CPU。
++ * @param addr 本次访问的起始 I/O 端口号。
++ * @param size 本次端口访问覆盖的字节数。
++ * @param retaddr 用于恢复故障指令现场的 TCG 返回地址。
++ */
+ static inline void check_io(CPUX86State *env, int addr, int size,
+                             uintptr_t retaddr)
+ {
+@@ -2629,7 +2679,8 @@ static inline void check_io(CPUX86State *env, int addr, int size,
+     /* all bits must be zero to allow the I/O */
+     if ((val & mask) != 0) {
+     fail:
+-        raise_exception_err_ra(env, EXCP0D_GPF, 0, retaddr);
++        raise_exception_err_ra_cause(env, EXCP0D_GPF, 0, retaddr,
++            RUNTIME_EXCEPTION_PRIVILEGED, 0);
+     }
+ }
+ 

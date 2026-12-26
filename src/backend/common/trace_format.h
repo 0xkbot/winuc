@@ -1,9 +1,17 @@
 #ifndef WINUC_TRACE_FORMAT_H
 #define WINUC_TRACE_FORMAT_H
 #include <malloc.h>
+#include <stdarg.h>
+#include <windows.h>
 #include "text_format.h"
 
-/* 当前 ABI 的 printf 参数；计长不执行 %n，填写时才消费其写入语义。 */
+/**
+ * @brief 按当前 ABI 的 printf 格式生成日志正文，宽字符按 UTF-8 输出。
+ * @param[out] bytes 正文缓冲区，NULL 时只计长且不执行 `%n` 写入。
+ * @param format UTF-8 格式串。
+ * @param args 供本轮格式化遍历的当前 ABI 变参列表。
+ * @return 正文长度，单位为字节，不含 NUL。
+ */
 static uint64_t trace_format_body(char * bytes, const char * format, va_list args)
 {
     uint64_t count = 0;
@@ -415,6 +423,13 @@ static uint64_t trace_format_body(char * bytes, const char * format, va_list arg
     return count;
 }
 
+/**
+ * @brief 生成带真实线程 ID 和 QPC 计数的日志前缀。
+ * @param[out] bytes 前缀缓冲区，NULL 时只计长。
+ * @param tid Windows 线程 ID。
+ * @param counter 原始 QPC 计数。
+ * @return 前缀长度，单位为字节，不含 NUL。
+ */
 static uint64_t trace_format_prefix(char * bytes, uint32_t tid, uint64_t counter)
 {
     const char first[] = "[tid=";
@@ -436,8 +451,26 @@ static uint64_t trace_format_prefix(char * bytes, uint32_t tid, uint64_t counter
     return size + 2;
 }
 
+/**
+ * @brief 按实际 ABI 同步写入一段日志字节的回调。
+ * @param file 目标文件句柄。
+ * @param bytes 本次写入借用的字节区。
+ * @param size 请求写入的字节数。
+ * @param[out] written 接收实际写入的字节数。
+ * @return 系统写入是否成功。
+ */
 typedef bool (*trace_write_chunk_t)(HANDLE file, const char *bytes, DWORD size, DWORD *written);
 
+/**
+ * @brief 组装完整日志行并同步写入，遇写入失败或零进度结束本次输出。
+ * @param file 目标日志文件句柄。
+ * @param with_prefix 是否包含线程 ID 和 QPC 前缀。
+ * @param tid 前缀记录的 Windows 线程 ID。
+ * @param counter 前缀记录的原始 QPC 计数。
+ * @param format 正文的 UTF-8 格式串。
+ * @param args 当前 ABI 的变参列表，计长与填写各遍历一份副本。
+ * @param write_chunk 写入目标文件的本 ABI 回调。
+ */
 static void trace_write_line(HANDLE file, bool with_prefix, uint32_t tid, uint64_t counter,
     const char *format, va_list args, trace_write_chunk_t write_chunk)
 {

@@ -1,0 +1,138 @@
+diff --git a/qemu/util/setjmp-wrapper-win32.asm b/qemu/util/setjmp-wrapper-win32.asm
+index 6e6b6ab..067904c 100644
+--- a/qemu/util/setjmp-wrapper-win32.asm
++++ b/qemu/util/setjmp-wrapper-win32.asm
+@@ -1,26 +1,113 @@
+-EXTERN _setjmp: proc
+-PUBLIC _setjmp_wrapper
++; x64 MSVC / clang-cl: uc_setjmp / uc_longjmp, used by sigsetjmp / siglongjmp
++; (qemu/include/sysemu/os-win32.h). They never go through the CRT.
++;
++; The CRT longjmp cannot be used: vcruntime140 (and ntdll, msvcrt, ucrtbase)
++; longjmp first validates the jump buffer and, when CFG is enforced in the
++; process, fast-fails (FAST_FAIL_INVALID_SET_OF_CONTEXT) on Frame == 0
++; (crt/src/vcruntime/jbcxrval.c). Frame != 0 makes it unwind through JIT frames
++; that carry no unwind info, which fails as well.
++; See the x64 jump buffer section of the Windows backend docs (docs/runtime.md).
++;
++; The buffer keeps the _JUMP_BUFFER layout (jmp_buf, 256 bytes) and the state
++; restored by the CRT non-unwinding path; the Frame slot holds the shadow stack
++; pointer (0 when no shadow stack is active). Both are leaf functions.
+ 
+-_TEXT SEGMENT
+-
+-_setjmp_wrapper PROC
++PUBLIC uc_setjmp
++PUBLIC uc_longjmp
+ 
+-; Why do we need this wrapper?
+-; Short answer: Windows default implementation of setjmp/longjmp is incompatible with generated code.
+-; A longer answer: https://blog.lazym.io/2020/09/21/Unicorn-Devblog-setjmp-longjmp-on-Windows/.
++_TEXT SEGMENT
+ 
+-; From qemu os-win32 comments:
+-; > On w64, setjmp is implemented by _setjmp which needs a second parameter.
+-; > If this parameter is NULL, longjump does no stack unwinding.
+-; > That is what we need for QEMU. Passing the value of register rsp (default)
+-; > lets longjmp try a stack unwinding which will crash with generated code.
+-; It's true indeed, but MSVC doesn't has a setjmp signature which receives two arguements.
+-; Therefore, we add a wrapper to keep the second argument zero.
+-xor rdx, rdx
+-jmp _setjmp
++; int uc_setjmp(jmp_buf env)
++; @brief 保存 AMD64 HOST 的调用方续行栈、非易失寄存器和浮点控制状态。
++; @param env RCX 指向调用方持有的 jmp_buf，保存后供 uc_longjmp 使用。
++; @return 初次执行时 EAX 为 0，之后从 uc_longjmp 续行时读取其交付值。
++uc_setjmp PROC
++    xor eax, eax
++    rdsspq rax                 ; NOP (rax stays 0) without an active shadow stack
++    mov [rcx+00h], rax
++    mov [rcx+08h], rbx
++    lea r8, [rsp+8]            ; caller rsp after return
++    mov [rcx+10h], r8
++    mov [rcx+18h], rbp
++    mov [rcx+20h], rsi
++    mov [rcx+28h], rdi
++    mov [rcx+30h], r12
++    mov [rcx+38h], r13
++    mov [rcx+40h], r14
++    mov [rcx+48h], r15
++    mov r8, [rsp]              ; return address
++    mov [rcx+50h], r8
++    stmxcsr dword ptr [rcx+58h]
++    fnstcw word ptr [rcx+5Ch]
++    movdqu xmmword ptr [rcx+60h], xmm6
++    movdqu xmmword ptr [rcx+70h], xmm7
++    movdqu xmmword ptr [rcx+80h], xmm8
++    movdqu xmmword ptr [rcx+90h], xmm9
++    movdqu xmmword ptr [rcx+0A0h], xmm10
++    movdqu xmmword ptr [rcx+0B0h], xmm11
++    movdqu xmmword ptr [rcx+0C0h], xmm12
++    movdqu xmmword ptr [rcx+0D0h], xmm13
++    movdqu xmmword ptr [rcx+0E0h], xmm14
++    movdqu xmmword ptr [rcx+0F0h], xmm15
++    xor eax, eax
++    ret
++uc_setjmp ENDP
+ 
+-_setjmp_wrapper ENDP
++; void uc_longjmp(jmp_buf env, int val)
++; @brief 恢复 uc_setjmp 保存的 AMD64 HOST 调用方续行。
++; @param env RCX 指向仍有效的 jmp_buf。
++; @param val EDX 为写回 EAX 的续行值，零转换为 1。
++; 直接续行至保存的返回地址。
++uc_longjmp PROC
++    mov eax, edx
++    test eax, eax
++    jnz @F
++    inc eax                    ; longjmp(env, 0) returns 1
++@@:
++    ; shadow stack: pop entries until SSP equals the saved one
++    xor r8, r8
++    rdsspq r8
++    test r8, r8
++    jz noss
++    mov r9, [rcx+00h]
++    sub r9, r8                 ; bytes to pop (the saved SSP is higher)
++    shr r9, 3
++sslp:
++    test r9, r9
++    jz noss
++    mov r10, 255               ; incsspq uses the low 8 bits of its operand
++    cmp r9, r10
++    cmovb r10, r9
++    incsspq r10
++    sub r9, r10
++    jmp sslp
++noss:
++    mov rbx, [rcx+08h]
++    mov rbp, [rcx+18h]
++    mov rsi, [rcx+20h]
++    mov rdi, [rcx+28h]
++    mov r12, [rcx+30h]
++    mov r13, [rcx+38h]
++    mov r14, [rcx+40h]
++    mov r15, [rcx+48h]
++    ldmxcsr dword ptr [rcx+58h]
++    fnclex
++    fldcw word ptr [rcx+5Ch]
++    movdqu xmm6, xmmword ptr [rcx+60h]
++    movdqu xmm7, xmmword ptr [rcx+70h]
++    movdqu xmm8, xmmword ptr [rcx+80h]
++    movdqu xmm9, xmmword ptr [rcx+90h]
++    movdqu xmm10, xmmword ptr [rcx+0A0h]
++    movdqu xmm11, xmmword ptr [rcx+0B0h]
++    movdqu xmm12, xmmword ptr [rcx+0C0h]
++    movdqu xmm13, xmmword ptr [rcx+0D0h]
++    movdqu xmm14, xmmword ptr [rcx+0E0h]
++    movdqu xmm15, xmmword ptr [rcx+0F0h]
++    mov rdx, [rcx+50h]
++    mov rsp, [rcx+10h]
++    jmp rdx
++uc_longjmp ENDP
+ 
+ _TEXT ENDS
+ 
+-END
+\ No newline at end of file
++END

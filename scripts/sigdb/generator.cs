@@ -12,63 +12,214 @@ public static class SigdbGenerator
     [StructLayout(LayoutKind.Sequential)] public struct CXString { public IntPtr data; public uint flags; }
     [StructLayout(LayoutKind.Sequential)] public struct CXSourceLocation { public IntPtr p0, p1; public uint data; }
     [StructLayout(LayoutKind.Sequential)] public struct CXSourceRange { public IntPtr p0, p1; public uint start, end; }
+    /// <summary>接收 libclang 在语法树中访问的子游标。</summary>
+    /// <param name="c">当前子游标。</param>
+    /// <param name="parent">当前游标的父游标。</param>
+    /// <param name="data">发起遍历时传入的应用数据。</param>
+    /// <returns>libclang 的停止、继续或递归动作值。</returns>
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] public delegate int ChildVisitor(CXCursor c, CXCursor parent, IntPtr data);
+    /// <summary>接收 libclang 在记录类型中访问的字段游标。</summary>
+    /// <param name="c">当前字段的游标。</param>
+    /// <param name="data">发起遍历时传入的应用数据。</param>
+    /// <returns>libclang 的字段遍历停止或继续动作值。</returns>
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] public delegate int FieldVisitor(CXCursor c, IntPtr data);
 
     const string L = "libclang.dll";
+
+    /// <summary>加载指定的本机 DLL，供生成器后续的 libclang 调用使用。</summary>
+    /// <param name="path">要加载的 DLL 路径。</param>
+    /// <returns>成功时为模块句柄，失败时为零。</returns>
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr LoadLibraryW(string path);
+    /// <summary>创建承载各 SDK 采集组翻译单元的 Clang 索引。</summary>
+    /// <param name="excludePch">是否从遍历中排除预编译头中的声明。</param>
+    /// <param name="diagnostics">是否由 libclang 显示解析诊断。</param>
+    /// <returns>需要在全部翻译单元释放后销毁的索引。</returns>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr clang_createIndex(int excludePch, int diagnostics);
+    /// <summary>按指定的语言、目标和头文件环境解析一个 SDK 采集组。</summary>
+    /// <param name="index">持有结果的 Clang 索引。</param>
+    /// <param name="file">采集组的 C 或 C++ 源文件路径。</param>
+    /// <param name="args">传给 Clang 的编译选项数组。</param>
+    /// <param name="count">编译选项数组中的元素数。</param>
+    /// <param name="unsaved">内存中的源码覆盖项数组，本生成器传零。</param>
+    /// <param name="unsavedCount">内存覆盖项的元素数。</param>
+    /// <param name="options">libclang 翻译单元选项位。</param>
+    /// <returns>需由调用方释放的翻译单元，无法创建翻译单元时为零。</returns>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr clang_parseTranslationUnit(IntPtr index, [MarshalAs(UnmanagedType.LPStr)] string file,
         [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.LPStr)] string[] args, int count, IntPtr unsaved, uint unsavedCount, uint options);
+    /// <summary>取得解析产生的诊断条数。</summary>
+    /// <param name="tu">已解析的翻译单元。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern uint clang_getNumDiagnostics(IntPtr tu);
+    /// <summary>取得一条诊断，供读取严重级别和格式化。</summary>
+    /// <param name="tu">已解析的翻译单元。</param>
+    /// <param name="i">诊断的零起始下标。</param>
+    /// <returns>需由调用方释放的诊断句柄。</returns>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr clang_getDiagnostic(IntPtr tu, uint i);
+    /// <summary>读取诊断严重级别，生成器用它识别解析错误。</summary>
+    /// <param name="d">当前诊断的句柄。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern int clang_getDiagnosticSeverity(IntPtr d);
+    /// <summary>按 libclang 的显示选项将诊断格式化为可输出文本。</summary>
+    /// <param name="d">待格式化的诊断句柄。</param>
+    /// <param name="options">控制源码位置等内容的格式标志。</param>
+    /// <returns>交给 Str 转换和释放的 CXString。</returns>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXString clang_formatDiagnostic(IntPtr d, uint options);
+    /// <summary>取得翻译单元的根游标，作为采集遍历的入口。</summary>
+    /// <param name="tu">根游标所属的翻译单元。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXCursor clang_getTranslationUnitCursor(IntPtr tu);
+    /// <summary>遍历语法树游标的子项，按回调的动作继续或递归。</summary>
+    /// <param name="c">遍历起点的父游标。</param>
+    /// <param name="v">逐子项执行的本机调用约定回调。</param>
+    /// <param name="data">透传给回调的应用数据。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern uint clang_visitChildren(CXCursor c, ChildVisitor v, IntPtr data);
+    /// <summary>读取语法树游标的类别。</summary>
+    /// <param name="c">待分类的游标。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern int clang_getCursorKind(CXCursor c);
+    /// <summary>取得声明的拼写名称。</summary>
+    /// <param name="c">待提取名称的声明游标。</param>
+    /// <returns>交给 Str 转换和释放的 CXString。</returns>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXString clang_getCursorSpelling(CXCursor c);
+    /// <summary>取得声明的统一符号标识，生成器将其用于区分同名类型。</summary>
+    /// <param name="c">待识别的类型声明游标。</param>
+    /// <returns>交给 Str 转换和释放的 CXString。</returns>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXString clang_getCursorUSR(CXCursor c);
+    /// <summary>取得链接器使用的符号名称，供区分裸 C 名称和 C++ 实体。</summary>
+    /// <param name="c">待采集的函数声明游标。</param>
+    /// <returns>交给 Str 转换和释放的 CXString。</returns>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXString clang_Cursor_getMangling(CXCursor c);
+    /// <summary>读取声明的链接属性，供采集器筛选外部函数。</summary>
+    /// <param name="c">待判断链接属性的声明游标。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern uint clang_getCursorLinkage(CXCursor c);
+    /// <summary>判断类型在生成器使用的 Clang 语言规则下是否为 POD。</summary>
+    /// <param name="t">待判定的聚合类型。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern uint clang_isPODType(CXType t);
+    /// <summary>释放一个 SDK 采集组的翻译单元及其解析数据。</summary>
+    /// <param name="tu">后续不再访问其游标和类型的翻译单元。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern void clang_disposeTranslationUnit(IntPtr tu);
+    /// <summary>释放采集组共用的 Clang 索引。</summary>
+    /// <param name="index">所辖翻译单元均已释放的索引句柄。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern void clang_disposeIndex(IntPtr index);
+    /// <summary>释放已消费的 Clang 诊断记录。</summary>
+    /// <param name="diagnostic">从翻译单元取得的单条诊断句柄。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern void clang_disposeDiagnostic(IntPtr diagnostic);
+    /// <summary>从声明游标读取该声明的类型。</summary>
+    /// <param name="c">函数、参数、字段或其他类型相关声明的游标。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXType clang_getCursorType(CXCursor c);
+    /// <summary>判断当前游标是否指向实体的定义。</summary>
+    /// <param name="c">待筛选的函数或其他声明游标。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern uint clang_isCursorDefinition(CXCursor c);
+    /// <summary>判断函数声明是否带内联语义。</summary>
+    /// <param name="c">待采集的函数声明游标。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern uint clang_Cursor_isFunctionInlined(CXCursor c);
+    /// <summary>取得游标标记的源码位置。</summary>
+    /// <param name="c">来源位置用于提取原声明或参数的游标。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXSourceLocation clang_getCursorLocation(CXCursor c);
+    /// <summary>将 Clang 位置分解为声明实际拼写所在的文件位置。</summary>
+    /// <param name="l">待分解的源码位置。</param>
+    /// <param name="file">接收拼写文件句柄。</param>
+    /// <param name="line">接收文件中的行号。</param>
+    /// <param name="column">接收行内列号。</param>
+    /// <param name="offset">接收距文件起点的字节偏移。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern void clang_getSpellingLocation(CXSourceLocation l, out IntPtr file, out uint line, out uint column, out uint offset);
+    /// <summary>将 Clang 位置分解为宏展开处的文件位置，供查找原参数片段。</summary>
+    /// <param name="l">待分解的参数或声明位置。</param>
+    /// <param name="file">接收展开文件句柄。</param>
+    /// <param name="line">接收文件中的行号。</param>
+    /// <param name="column">接收行内列号。</param>
+    /// <param name="offset">接收距文件起点的字节偏移。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern void clang_getExpansionLocation(CXSourceLocation l, out IntPtr file, out uint line, out uint column, out uint offset);
+    /// <summary>读取游标所在声明覆盖的源码范围。</summary>
+    /// <param name="c">待定位完整声明范围的游标。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXSourceRange clang_getCursorExtent(CXCursor c);
+    /// <summary>取得范围的排他结束位置。</summary>
+    /// <param name="r">用于划分相邻参数的源码范围。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXSourceLocation clang_getRangeEnd(CXSourceRange r);
+    /// <summary>取得已解析源码文件的路径。</summary>
+    /// <param name="file">翻译单元借出的文件句柄。</param>
+    /// <returns>交给 Str 转换和释放的 CXString。</returns>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXString clang_getFileName(IntPtr file);
+    /// <summary>取得 Clang 字符串的底层字符指针。</summary>
+    /// <param name="s">提供字符存储的 CXString。</param>
+    /// <returns>只在 CXString 释放前有效的借用指针。</returns>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr clang_getCString(CXString s);
+    /// <summary>释放 libclang 交付的字符串资源。</summary>
+    /// <param name="s">字符内容已消费的 CXString。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern void clang_disposeString(CXString s);
+    /// <summary>取得消除 typedef 等源码表示差异后的规范类型。</summary>
+    /// <param name="t">存在声明修饰的 Clang 类型。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXType clang_getCanonicalType(CXType t);
+    /// <summary>读取类型别名的名称，供识别宽字符、状态值和句柄。</summary>
+    /// <param name="t">待展开的 typedef 类型。</param>
+    /// <returns>交给 Str 转换和释放的 CXString。</returns>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXString clang_getTypedefName(CXType t);
+    /// <summary>取得 Clang 类型的可显示拼写。</summary>
+    /// <param name="t">用于比较类型身份或识别日志类型的类型。</param>
+    /// <returns>交给 Str 转换和释放的 CXString。</returns>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXString clang_getTypeSpelling(CXType t);
+    /// <summary>从带 struct 等类型关键字的 elaborated 类型中取出实际命名类型。</summary>
+    /// <param name="t">待去除 elaborated 修饰的类型。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXType clang_Type_getNamedType(CXType t);
+    /// <summary>从属性类型中取得其修饰的底层类型。</summary>
+    /// <param name="t">待去除 attributed 包装的类型。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXType clang_Type_getModifiedType(CXType t);
+    /// <summary>取得类型关联的声明游标。</summary>
+    /// <param name="t">待定位声明实体的 Clang 类型。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXCursor clang_getTypeDeclaration(CXType t);
+    /// <summary>取得 typedef 声明指向的底层类型。</summary>
+    /// <param name="c">typedef 声明游标。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXType clang_getTypedefDeclUnderlyingType(CXCursor c);
+    /// <summary>取得枚举在目标 ABI 下使用的整数类型。</summary>
+    /// <param name="c">枚举声明游标。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXType clang_getEnumDeclIntegerType(CXCursor c);
+    /// <summary>读取指针或引用所指向的声明类型。</summary>
+    /// <param name="t">指针或引用类型。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXType clang_getPointeeType(CXType t);
+    /// <summary>取得函数原型的返回类型。</summary>
+    /// <param name="t">待生成返回描述的函数原型类型。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXType clang_getResultType(CXType t);
+    /// <summary>取得原型中有类型声明的参数数量。</summary>
+    /// <param name="t">待生成签名的函数原型类型。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern int clang_getNumArgTypes(CXType t);
+    /// <summary>读取函数原型中指定参数的类型。</summary>
+    /// <param name="t">包含该参数的函数原型类型。</param>
+    /// <param name="i">参数的零起始索引。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXType clang_getArgType(CXType t, uint i);
+    /// <summary>判断函数原型是否有可变参数。</summary>
+    /// <param name="t">待确定能否生成布局的函数类型。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern uint clang_isFunctionTypeVariadic(CXType t);
+    /// <summary>取得函数类型的实际调用约定编号。</summary>
+    /// <param name="t">用于分配参数和返回位置的函数原型。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern int clang_getFunctionTypeCallingConv(CXType t);
+    /// <summary>取得数组的元素类型。</summary>
+    /// <param name="t">定长或不定长的数组类型。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXType clang_getArrayElementType(CXType t);
+    /// <summary>读取定长数组的元素数，用于描述或遍历布局。</summary>
+    /// <param name="t">具有固定长度的数组类型。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern long clang_getArraySize(CXType t);
+    /// <summary>取得向量的元素类型。</summary>
+    /// <param name="t">向量类型。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern CXType clang_getElementType(CXType t);
+    /// <summary>取得向量的元素数。</summary>
+    /// <param name="t">向量类型。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern long clang_getNumElements(CXType t);
+    /// <summary>读取类型在目标 ABI 下的字节数。</summary>
+    /// <param name="t">待计算大小的 Clang 类型。</param>
+    /// <returns>以字节为单位的大小，无法取得布局时为负值。</returns>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern long clang_Type_getSizeOf(CXType t);
+    /// <summary>按声明顺序遍历记录类型的实际字段。</summary>
+    /// <param name="t">字段所属的结构体或联合体类型。</param>
+    /// <param name="v">接收各字段游标的本机调用约定回调。</param>
+    /// <param name="data">透传给回调的应用数据。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern uint clang_Type_visitFields(CXType t, FieldVisitor v, IntPtr data);
+    /// <summary>取得字段相对所在记录起点的位偏移。</summary>
+    /// <param name="c">待定位的字段声明游标。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern long clang_Cursor_getOffsetOfField(CXCursor c);
+    /// <summary>判定记录成员是否为位域，以选择宽度来源。</summary>
+    /// <param name="c">字段声明游标。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern uint clang_Cursor_isBitField(CXCursor c);
+    /// <summary>判定记录声明是否表示 C 的匿名结构体或联合体。</summary>
+    /// <param name="c">从字段类型取得的记录声明游标。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern uint clang_Cursor_isAnonymousRecordDecl(CXCursor c);
+    /// <summary>取得位域声明给出的位宽。</summary>
+    /// <param name="c">位域声明游标。</param>
     [DllImport(L, CallingConvention = CallingConvention.Cdecl)] static extern int clang_getFieldDeclBitWidth(CXCursor c);
 
     // CXTypeKind / CXCursorKind / CXCallingConv 取值（clang-c/Index.h，ABI 稳定）。
@@ -91,6 +242,9 @@ public static class SigdbGenerator
     static long pointerSize;
     static string resourceDir, parseKey;
 
+    /// <summary>将 libclang 字符串复制到托管字符串并释放原字符串。</summary>
+    /// <param name="s">本次调用接手释放的 libclang 字符串。</param>
+    /// <returns>转换后的文本，无文本时为空串。</returns>
     static string Str(CXString s)
     {
         string r = Marshal.PtrToStringAnsi(clang_getCString(s));
@@ -98,6 +252,10 @@ public static class SigdbGenerator
         return r ?? "";
     }
 
+    /// <summary>按类型身份共享已有节点，或将新节点加入类型图。</summary>
+    /// <param name="key">当前类型图内使用的节点去重键。</param>
+    /// <param name="n">未命中已有键时要登记的节点。</param>
+    /// <returns>类型图内的节点下标。</returns>
     static int Add(string key, Node n)
     {
         int id;
@@ -109,9 +267,15 @@ public static class SigdbGenerator
         return id;
     }
 
+    /// <summary>按日志类别和宽度复用不含子节点的类型。</summary>
+    /// <param name="kind">输出给后端的 API_VALUE 类别常量。</param>
+    /// <param name="size">该类型在目标 ABI 下的字节数。</param>
+    /// <returns>类型图内的节点下标。</returns>
     static int Scalar(string kind, long size) { Node n = new Node(); n.kind = kind; n.size = size; return Add(kind + size, n); }
 
-    // C 模式下 wchar_t 是 unsigned short 的 typedef（规范类型为 UShort）：沿糖衣链按 typedef 名识别宽字符。
+    /// <summary>沿声明类型识别宽字符，保留 C 中展开为 unsigned short 的 wchar_t typedef 身份。</summary>
+    /// <param name="t">待判定的 Clang 类型，可保留原始 typedef 或类型修饰。</param>
+    /// <returns>类型表示 wchar_t 时为 true。</returns>
     static bool Wide(CXType t)
     {
         CXType cur = t;
@@ -130,7 +294,9 @@ public static class SigdbGenerator
         }
     }
 
-    // 去掉 typedef / elaborated / attributed 糖衣，途中按 typedef 名识别句柄与状态值。
+    /// <summary>从声明类型建立日志内容布局，保留有日志意义的句柄和状态值类别。</summary>
+    /// <param name="t">待分类的声明类型，含原始 typedef 和目标 ABI 布局。</param>
+    /// <returns>类型图内的节点下标。</returns>
     static int Classify(CXType t)
     {
         CXType cur = t;
@@ -202,6 +368,9 @@ public static class SigdbGenerator
             id = Add(key, n); // 先登记，自引用成员经节点下标成环
             if (kind == "API_VALUE_UNION" || kind == "API_VALUE_HOSTENT") return id;
             List<Field> local = new List<Field>();
+            // 功能：建立当前结构体字段的日志节点并记录在父结构中的位偏移与宽度。
+            // 参数 f：当前字段的 Clang 游标。
+            // 参数 data：本次未使用的遍历应用数据。
             FieldVisitor visitor = delegate(CXCursor f, IntPtr data) {
                 Field field = new Field();
                 // C11 匿名结构 / 联合成员没有成员名，运行时直接展开其子成员；libclang 为其拼写合成名，不能按空串判断。
@@ -245,15 +414,19 @@ public static class SigdbGenerator
         }
     }
 
-    // 按值聚合与向量不能按根类别从寄存器 / 栈槽取值；聚合返回带隐藏返回参数。
+    /// <summary>识别签名不能按标量位置描述的按值聚合或向量。</summary>
+    /// <param name="t">待判定的参数或返回类型。</param>
+    /// <returns>规范类型是结构体、联合体、定长数组或向量时为 true。</returns>
     static bool Aggregate(CXType t)
     {
         int k = clang_getCanonicalType(t).kind;
         return k == T_RECORD || k == T_VECTOR || k == T_CONSTARRAY;
     }
 
-    // The preprocessed type omits SAL. Only direct, unconditional annotations on
-    // a parameter clause control logging. Count references must name another parameter.
+    /// <summary>从原始源码读取参数前缀，供识别预处理时丢失的 SAL 标注。</summary>
+    /// <param name="start">前缀起点，取自声明起始位置或上一个参数的结束位置。</param>
+    /// <param name="end">当前参数位置，作为前缀的排他结束位置。</param>
+    /// <returns>同一文件内的前缀文本并去除注释，无可用范围时为空串。</returns>
     static string ParameterPrefix(CXSourceLocation start, CXSourceLocation end)
     {
         IntPtr firstFile, lastFile; uint line, column, first, last;
@@ -269,9 +442,15 @@ public static class SigdbGenerator
         return Regex.Replace(source.Substring((int)first, (int)(last - first)), @"/\*[\s\S]*?\*/|//[^\r\n]*", "");
     }
 
+    /// <summary>按直接、无条件的 SAL 标注记录输出指针和缓冲区长度。</summary>
+    /// <param name="declaration">提供参数游标及原始标注的声明。</param>
+    /// <param name="signature">就地更新的参数日志类型和长度参数索引，可引用同一声明的其他形参。</param>
     static void ParameterAnnotations(CXCursor declaration, Signature signature)
     {
         List<CXCursor> parameters = new List<CXCursor>();
+        // 功能：按声明顺序收集直接参数游标。
+        // 参数 child：当前子游标。
+        // 参数 parent、data：本次未使用的父游标和遍历应用数据。
         ChildVisitor visitor = delegate(CXCursor child, CXCursor parent, IntPtr data) {
             if (child.kind == CURSOR_PARAMETER)
                 parameters.Add(child);
@@ -333,6 +512,8 @@ public static class SigdbGenerator
         }
     }
 
+    /// <summary>在日志类型图中共享只展示地址的本 ABI 指针类型。</summary>
+    /// <returns>不透明指针类型的节点下标。</returns>
     static int OpaquePointer()
     {
         Node identity = new Node();
@@ -342,12 +523,19 @@ public static class SigdbGenerator
         return Add("opaque pointer", identity);
     }
 
+    /// <summary>按当前签名表的查询键范围决定是否纳入名称。</summary>
+    /// <param name="key">后端用于日志查找的完整名称键。</param>
+    /// <param name="wow64NT">是否按区分大小写的 Nt、Zw 前缀收录。</param>
+    /// <returns>当前生成范围包含该键时为 true。</returns>
     static bool IncludeName(string key, bool wow64NT)
     {
         return !wow64NT || key.StartsWith("Nt", StringComparison.Ordinal)
             || key.StartsWith("Zw", StringComparison.Ordinal);
     }
 
+    /// <summary>为可观察的外部函数声明生成签名，并按链接身份登记查询键和别名。</summary>
+    /// <param name="cursor">候选函数声明的游标。</param>
+    /// <param name="wow64NT">是否将主键和别名分别限定在 Nt、Zw 前缀内。</param>
     static void Function(CXCursor cursor, bool wow64NT)
     {
         if (clang_isCursorDefinition(cursor) != 0 || clang_Cursor_isFunctionInlined(cursor) != 0 || clang_getCursorLinkage(cursor) != 4)
@@ -382,6 +570,11 @@ public static class SigdbGenerator
             signatures.Add(mangled, signature);
     }
 
+    /// <summary>组合参数和返回的 ABI 位置与日志内容类型。</summary>
+    /// <param name="t">函数原型类型。</param>
+    /// <param name="objectMethod">是否按 COM 对象方法处理首个对象指针参数。</param>
+    /// <param name="declaration">用于读取参数原始标注的函数或 Vtbl 字段声明。</param>
+    /// <returns>可解码的签名，原型或 ABI 未覆盖时返回 null。</returns>
     static Signature BuildSignature(CXType t, bool objectMethod, CXCursor declaration)
     {
         while (t.kind == T_ATTRIBUTED)
@@ -409,12 +602,18 @@ public static class SigdbGenerator
         return s;
     }
 
+    /// <summary>从 COM 接口的 Vtbl 记录采集固定方法原型和查询键。</summary>
+    /// <param name="cursor">候选 Vtbl 结构声明的游标。</param>
+    /// <param name="wow64NT">是否按 Nt、Zw 前缀筛选完整方法查询键。</param>
     static void Interface(CXCursor cursor, bool wow64NT)
     {
         string record = Str(clang_getCursorSpelling(cursor));
         if (!record.EndsWith("Vtbl", StringComparison.Ordinal))
             return;
         string name = record.Substring(0, record.Length - 4);
+        // 功能：用接口名和字段名登记可收录的 COM 方法签名。
+        // 参数 field：当前 Vtbl 字段游标。
+        // 参数 data：本次未使用的遍历应用数据。
         FieldVisitor visitor = delegate(CXCursor field, IntPtr data) {
             CXType t = clang_getCursorType(field);
             while (t.kind == T_ATTRIBUTED)
@@ -444,9 +643,25 @@ public static class SigdbGenerator
     static List<AbiLocation> locations = new List<AbiLocation>();
     static Dictionary<string, int> locationKeys = new Dictionary<string, int>();
 
+    /// <summary>识别 ABI 位置分配中的浮点标量。</summary>
+    /// <param name="t">待判定的规范类型。</param>
+    /// <returns>类型是 float、double 或 long double 时为 true。</returns>
     static bool Floating(CXType t) { return t.kind == T_FLOAT || t.kind == T_DOUBLE || t.kind == T_LONGDOUBLE; }
+
+    /// <summary>识别 ABI 可直接传递的候选聚合宽度。</summary>
+    /// <param name="size">聚合对象的字节数。</param>
+    /// <returns>宽度为 1、2、4 或 8 字节时为 true。</returns>
     static bool RegisterSize(long size) { return size == 1 || size == 2 || size == 4 || size == 8; }
+
+    /// <summary>识别按记录类聚合布局处理的类型。</summary>
+    /// <param name="t">待判定的规范类型。</param>
+    /// <returns>类型是结构体、联合体或定长数组时为 true。</returns>
     static bool Record(CXType t) { return t.kind == T_RECORD || t.kind == T_CONSTARRAY; }
+
+    /// <summary>判断规范类型的 ABI 位置能否由当前签名生成器表达。</summary>
+    /// <param name="t">待判定的参数或结果类型。</param>
+    /// <param name="result">当前类型是否用作返回值，决定 void 和记录类型的接受条件。</param>
+    /// <returns>生成器支持该位置上的类型时为 true。</returns>
     static bool AbiType(CXType t, bool result)
     {
         if (t.kind == T_VOID)
@@ -461,10 +676,17 @@ public static class SigdbGenerator
              t.kind == T_POINTER || t.kind == T_LVALUEREF || t.kind == T_RVALUEREF);
     }
 
+    /// <summary>递归取出候选同质聚合的叶类型和偏移，登记不满足条件的成员供调用方判定。</summary>
+    /// <param name="t">当前聚合或叶成员的类型。</param>
+    /// <param name="offset">当前成员相对最外层聚合起点的字节偏移。</param>
+    /// <param name="result">按成员遍历顺序追加的叶信息列表。</param>
     static void HomogeneousFields(CXType t, long offset, List<Homogeneous> result)
     {
         t = clang_getCanonicalType(t);
         if (t.kind == T_RECORD && clang_getTypeDeclaration(t).kind != 3) {
+            // 功能：向下收集普通字段的叶类型，并将位域记为不符合条件的成员。
+            // 参数 field：当前字段游标。
+            // 参数 data：本次未使用的遍历应用数据。
             FieldVisitor visitor = delegate(CXCursor field, IntPtr data) {
                 if (clang_Cursor_isBitField(field) != 0) {
                     Homogeneous invalid = new Homogeneous(); invalid.type = t; result.Add(invalid);
@@ -488,6 +710,9 @@ public static class SigdbGenerator
         }
     }
 
+    /// <summary>为 vectorcall 的同质浮点或向量聚合提取可分别占用寄存器的成员。</summary>
+    /// <param name="t">候选聚合的规范类型。</param>
+    /// <returns>按值内偏移排序的成员列表，不满足同质条件时返回 null。</returns>
     static List<Homogeneous> HomogeneousAggregate(CXType t)
     {
         if (t.kind != T_RECORD || clang_isPODType(t) == 0)
@@ -507,15 +732,31 @@ public static class SigdbGenerator
         return clang_Type_getSizeOf(t) == leaves.Count * size && size <= 32 ? leaves : null;
     }
 
+    /// <summary>描述如何将实际 ABI 的一个片段装入参数或返回值。</summary>
+    /// <param name="space">片段来源类别，如通用寄存器、向量寄存器、x87 或栈。</param>
+    /// <param name="index">该类别中的寄存器或位置编号。</param>
+    /// <param name="source">片段在来源中的字节偏移，栈来源相对于参数区基址。</param>
+    /// <param name="value">片段在逻辑值中的目标字节偏移。</param>
+    /// <param name="size">片段的字节数。</param>
+    /// <returns>供后端生成 ABI 读取描述的片段。</returns>
     static AbiPiece Piece(string space, int index, long source, long value, long size)
     {
         AbiPiece p = new AbiPiece(); p.space = space; p.index = index;
         p.source = source; p.value = value; p.size = size; return p;
     }
+    /// <summary>用一个从值首字节开始的片段描述直接取值位置。</summary>
+    /// <param name="space">片段来源类别。</param>
+    /// <param name="index">来源类别中的位置编号。</param>
+    /// <param name="offset">片段在来源中的字节偏移。</param>
+    /// <param name="size">片段的字节数。</param>
+    /// <returns>含单个片段的直接位置描述。</returns>
     static AbiLocation Direct(string space, int index, long offset, long size)
     {
         AbiLocation l = new AbiLocation(); l.pieces.Add(Piece(space, index, offset, 0, size)); return l;
     }
+    /// <summary>按寻址方式与片段顺序共享 ABI 位置描述。</summary>
+    /// <param name="location">待登记的直接或间接位置。</param>
+    /// <returns>输出位置表中的下标。</returns>
     static int Location(AbiLocation location)
     {
         StringBuilder key = new StringBuilder(location.indirect ? "I" : "D");
@@ -526,6 +767,10 @@ public static class SigdbGenerator
         id = locations.Count; locations.Add(location); locationKeys.Add(key.ToString(), id); return id;
     }
 
+    /// <summary>按声明调用约定确定参数与返回值在目标寄存器和栈上的位置。</summary>
+    /// <param name="function">携带调用约定、参数及返回类型的 Clang 函数原型。</param>
+    /// <param name="signature">接收参数和结果位置表下标的签名。</param>
+    /// <returns>受支持的原型完成位置分配后为 true。</returns>
     static bool Plan(CXType function, Signature signature)
     {
         int cc = clang_getFunctionTypeCallingConv(function);
@@ -627,6 +872,15 @@ public static class SigdbGenerator
         return true;
     }
 
+    /// <summary>解析各 SDK 采集组，并生成目标 ABI 的日志签名源文件和声明头。</summary>
+    /// <param name="libclang">签名生成器加载的 libclang.dll 路径。</param>
+    /// <param name="groups">包含 C 和 C++ 采集组输入文件的目录。</param>
+    /// <param name="output">输出 C 源文件的路径，声明头写入同目录。</param>
+    /// <param name="target">传给 Clang 的目标 MSVC 三元组。</param>
+    /// <param name="pointer">目标 ABI 的指针字节数。</param>
+    /// <param name="includes">按构建环境顺序传给 Clang 的系统头文件目录。</param>
+    /// <param name="wow64NT">是否只收录查询键以 Nt 或 Zw 开头的项。</param>
+    /// <returns>写出结果后为 0，采集组有解析错误时为 1。</returns>
     public static int Run(string libclang, string groups, string output, string target, long pointer, string[] includes, bool wow64NT)
     {
         if (LoadLibraryW(libclang) == IntPtr.Zero)
@@ -663,6 +917,9 @@ public static class SigdbGenerator
             }
             if (errors != 0) { clang_disposeTranslationUnit(tu); clang_disposeIndex(index); return 1; }
             int before = signatures.Count;
+            // 功能：按采集组语言处理函数和 Vtbl 声明，递归进入命名空间和 extern C。
+            // 参数 c：当前声明游标。
+            // 参数 parent、data：本次未使用的父游标和遍历应用数据。
             ChildVisitor visitor = delegate(CXCursor c, CXCursor parent, IntPtr data) {
                 if (c.kind == CURSOR_FUNCTION) Function(c, wow64NT);
                 else if (!cpp && c.kind == CURSOR_STRUCT) Interface(c, wow64NT);
@@ -680,8 +937,14 @@ public static class SigdbGenerator
         return 0;
     }
 
+    /// <summary>为生成源文件中的类型表节点构造 C 地址表达式。</summary>
+    /// <param name="id">输出类型表中的节点下标。</param>
+    /// <returns>引用该静态节点的 C 表达式。</returns>
     static string Type(int id) { return "&sigdb_types[" + id + "]"; }
 
+    /// <summary>输出静态类型图、ABI 位置、名称索引及同目标声明头。</summary>
+    /// <param name="output">生成 C 文件的路径，也决定 sigdb_exports.h 所在目录。</param>
+    /// <param name="target">记录在生成源文件注释中的目标三元组。</param>
     static void Emit(string output, string target)
     {
         string prefix = pointerSize == 8 ? "sigdb_x64" : "sigdb_x86";
@@ -689,7 +952,7 @@ public static class SigdbGenerator
         names.Sort(string.CompareOrdinal);
         StringBuilder b = new StringBuilder();
         b.Append("/* 生成文件：scripts/gen-sigdb.ps1（" + target + "），仅供承载 ABI，不入库。契约见 docs/modules/L2-runtime/api.md#签名生成器。 */\n");
-        b.Append("#include \"backend/runtime/api/api.h\"\n\n");
+        b.Append("#include \"backend/runtime/api/signature.h\"\n\n");
         b.Append("static const api_value_field_t sigdb_fields[" + Math.Max(fields.Count, 1) + "];\n");
         b.Append("static const api_value_type_t sigdb_types[" + nodes.Count + "] = {\n");
         foreach (Node n in nodes)
@@ -732,6 +995,7 @@ public static class SigdbGenerator
         b.Append("};\n");
         StringBuilder declarations = new StringBuilder();
         declarations.Append("/* Generated with the same target as sigdb source. */\n#pragma once\n");
+        declarations.Append("#include \"backend/runtime/api/signature.h\"\n\n");
         List<string> symbols = new List<string>();
         for (int i = 0; i < names.Count; i++) {
             string symbol = Regex.IsMatch(names[i], @"^[A-Za-z_][A-Za-z0-9_]*$")

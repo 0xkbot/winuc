@@ -10,6 +10,8 @@ from unicorn import Uc, UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_32, UC_PROT_READ, UC_
 from unicorn import x86_const as x86
 
 
+# 从本进程加载的 AMD64 ntdll 导出表取得函数真实地址。
+# name 为待查导出名。
 def native_ntdll_address(name):
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.OpenProcess.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
@@ -24,6 +26,8 @@ def native_ntdll_address(name):
         kernel32.CloseHandle(process)
 
 
+# 在借用的进程句柄所指地址空间内定位 AMD64 ntdll 导出。
+# process 为目标进程句柄，name 为待查导出名。
 def _native_ntdll_address(process, name):
     ntdll = ctypes.windll.ntdll
     query = ntdll.NtWow64QueryInformationProcess64
@@ -31,6 +35,8 @@ def _native_ntdll_address(process, name):
     read = ntdll.NtWow64ReadVirtualMemory64
     read.argtypes = (ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p)
 
+    # 从进程的原生地址空间读取 PE32+ 模块数据。
+    # address 为完整地址，size 为读入字节数。
     def read_native(address, size):
         data = ctypes.create_string_buffer(size)
         status = read(process, address, data, size, None)
@@ -38,6 +44,8 @@ def _native_ntdll_address(process, name):
             raise OSError(f"NtWow64ReadVirtualMemory64 returned {status & 0xffffffff:#x}")
         return data.raw
 
+    # 读取原生地址空间中的小端无符号整数。
+    # address 为起始地址，size 为整数的字节宽度。
     def integer(address, size):
         return int.from_bytes(read_native(address, size), "little")
 
@@ -73,6 +81,7 @@ def _native_ntdll_address(process, name):
 
 @unittest.skipUnless(struct.calcsize("P") == 4, "requires Windows PE32 on AMD64")
 class TestWow64NTObservation(unittest.TestCase):
+    # 覆盖 x86 NT 普通调用返回时保持调用方的原栈。
     def test_x86_nt_call_returns_to_caller_with_original_stack(self):
         kernel32 = ctypes.windll.kernel32
         process_id = kernel32.GetCurrentProcessId()
@@ -91,6 +100,8 @@ class TestWow64NTObservation(unittest.TestCase):
             initial_sp = uc.reg_read(x86.UC_X86_REG_ESP)
             returned = []
 
+            # 在 x86 调用实际返回地址记录返回现场。
+            # engine 和 address 为当前实例及指令地址，_size 和 _data 为未使用的指令字节数及用户数据。
             def observe_return(engine, address, _size, _data):
                 if address == return_pc:
                     returned.append(engine.reg_read_batch((x86.UC_X86_REG_EAX, x86.UC_X86_REG_ESP)))
@@ -106,6 +117,7 @@ class TestWow64NTObservation(unittest.TestCase):
             self.assertIn(f"0x{information:x}", matching[0])
             self.assertTrue(matching[0].endswith(", 0x18) 返回=0x00000000"), matching[0])
 
+    # 覆盖 AMD64 无签名普通调用在实际返回时记录名称。
     def test_native_call_without_signature_logs_name_at_return(self):
         target = native_ntdll_address("NtYieldExecution")
         kernel32 = ctypes.windll.kernel32
@@ -124,18 +136,24 @@ class TestWow64NTObservation(unittest.TestCase):
             matching = [line.split("] ", 1)[1] for line in lines if "NtYieldExecution" in line]
             self.assertEqual(matching, ["NtYieldExecution"])
 
+    # 覆盖 AMD64 普通调用读写高地址实参并返回实际结果。
     def test_actual_nt_return_with_high_address_arguments(self):
         self.exercise_nt_process_call(direct=False)
 
+    # 覆盖受监控的 AMD64 直接系统调用使用指令 ABI。
     def test_monitored_native_syscall_uses_instruction_abi(self):
         self.exercise_nt_process_call(direct=True)
 
+    # 运行 AMD64 进程信息查询，观察高地址实参、结果及日志。
+    # direct 选择服务号入口或真实函数地址入口。
     def exercise_nt_process_call(self, direct):
         target = native_ntdll_address("NtQueryInformationProcess")
         low, high = 0x30000000, 0x241000000
         entry64, finished, gdt = low + 0x20, low + 0x100, low + 0x200
         compat, amd64 = 0x23, 0x33
 
+        # 拼接携带 64 位地址立即数的指令。
+        # opcode 为十六进制指令前缀，address 为立即数地址值。
         def immediate(opcode, address):
             return bytes.fromhex(opcode) + struct.pack("<Q", address)
 
@@ -178,6 +196,8 @@ class TestWow64NTObservation(unittest.TestCase):
             uc.mem_write(finished, b"\x90\x90")
             returned = []
 
+            # 在 AMD64 真实返回地址记录 RAX。
+            # engine 和 address 为当前实例及指令地址，_size 和 _data 为未使用的指令字节数及用户数据。
             def observe_return(engine, address, _size, _data):
                 if address == return_pc:
                     returned.append(engine.reg_read(x86.UC_X86_REG_RAX))
@@ -193,6 +213,7 @@ class TestWow64NTObservation(unittest.TestCase):
             self.assertIn(f"0x{high:x}", matching[0])
             self.assertTrue(matching[0].endswith(", 0x30) 返回=0x00000000"), matching[0])
 
+    # 覆盖未监控的 AMD64 直接系统调用返回原高地址续行。
     def test_unmonitored_native_syscall_resumes_at_original_high_address(self):
         # Compare the two fixed limits against the actual system API in this process.
         ulong = ctypes.c_ulong
@@ -229,6 +250,7 @@ class TestWow64NTObservation(unittest.TestCase):
             self.assertEqual((minimum, maximum), (expected[0].value, expected[1].value))
             self.assertGreater(current, 0)
 
+    # 覆盖原生系统查询以 AMD64 结构体布局写出拓扑记录。
     def test_native_system_query_writes_amd64_topology_records(self):
         target = native_ntdll_address("NtQuerySystemInformation")
         low, high = 0x30000000, 0x241000000
@@ -258,6 +280,7 @@ class TestWow64NTObservation(unittest.TestCase):
             self.assertEqual(core_masks, [3 << (2 * i) for i in range(8)]
                              + [1 << (16 + i) for i in range(8)])
 
+    # 覆盖 AMD64 原生时间查询和等待共用时间视图。
     def test_native_nt_time_calls_share_the_virtual_clock(self):
         query_time = native_ntdll_address("NtQuerySystemTime")
         delay = native_ntdll_address("NtDelayExecution")
@@ -268,6 +291,8 @@ class TestWow64NTObservation(unittest.TestCase):
         entry = low + 0x20
         delay_ticks = 10_000_000
 
+        # 生成通过 RAX 间接调用真实目标的 AMD64 指令。
+        # target 为目标函数的 64 位地址。
         def ordinary_call(target):
             return b"\x48\xb8" + struct.pack("<Q", target) + b"\xff\xd0"
 

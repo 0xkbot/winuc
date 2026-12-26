@@ -1,16 +1,18 @@
 #include "wbem_int.h"
+#include "backend/common/trace.h"
+#include "../../api/signature.h"
 #include "../../api/api.h"
 #include <stdio.h>
 #include <wchar.h>
 #include <wctype.h>
 
 #define WBEM_SERVICE_METHODS(X) \
-    X(WBEM_GET_OBJECT, GetObject, wbem_hook_get_object) \
-    X(WBEM_GET_OBJECT_ASYNC, GetObjectAsync, wbem_hook_get_object_async) \
-    X(WBEM_EXEC_QUERY, ExecQuery, wbem_hook_exec_query) \
-    X(WBEM_CREATE_INSTANCE_ENUM, CreateInstanceEnum, wbem_hook_create_instance_enum) \
-    X(WBEM_EXEC_QUERY_ASYNC, ExecQueryAsync, wbem_hook_exec_query_async) \
-    X(WBEM_CREATE_INSTANCE_ENUM_ASYNC, CreateInstanceEnumAsync, wbem_hook_create_instance_enum_async) \
+    X(WBEM_GET_OBJECT, GetObject, hook_wbem_get_object) \
+    X(WBEM_GET_OBJECT_ASYNC, GetObjectAsync, hook_wbem_get_object_async) \
+    X(WBEM_EXEC_QUERY, ExecQuery, hook_wbem_exec_query) \
+    X(WBEM_CREATE_INSTANCE_ENUM, CreateInstanceEnum, hook_wbem_create_instance_enum) \
+    X(WBEM_EXEC_QUERY_ASYNC, ExecQueryAsync, hook_wbem_exec_query_async) \
+    X(WBEM_CREATE_INSTANCE_ENUM_ASYNC, CreateInstanceEnumAsync, hook_wbem_create_instance_enum_async) \
     X(WBEM_CANCEL_ASYNC_CALL, CancelAsyncCall, 0)
 
 #define WBEM_OBJECT_METHODS(X, vtbl) \
@@ -77,11 +79,27 @@ enum {
 /* Method locations belong to api; initialization retains no COM object. */
 static api_export_t wbem_methods[WBEM_METHOD_COUNT];
 
+/**
+ * @brief 识别对象路径允许的分隔空白。
+ * @param c 待判断的 UTF-16 代码单元。
+ * @return 是空格、制表符、回车或换行时为 true。
+ */
 static bool path_space(wchar_t c) { return c == L' ' || c == L'\t' || c == L'\r' || c == L'\n'; }
+/**
+ * @brief 识别路径中可组成类名、键名及命名空间段的普通字符。
+ * @param c 待判断的 UTF-16 代码单元。
+ * @return 忽略大小写后属于 ASCII 字母、数字或下划线时为 true。
+ */
 static bool path_name(wchar_t c)
 {
     return (towlower(c) >= L'a' && towlower(c) <= L'z') || (c >= L'0' && c <= L'9') || c == L'_';
 }
+/**
+ * @brief 跳过对象路径片段的前导空白。
+ * @param p 片段起始位置。
+ * @param end 同一片段的尾后位置。
+ * @return 首个非空白字符的位置，或者 end。
+ */
 static const wchar_t *path_skip_space(const wchar_t *p, const wchar_t *end)
 {
     while (p != end && path_space(*p))
@@ -89,7 +107,13 @@ static const wchar_t *path_skip_space(const wchar_t *p, const wchar_t *end)
     return p;
 }
 
-/* Canonicalize the key syntax from the request and the fixed relpath alike. */
+/**
+ * @brief 将请求与固定实例路径的键部分规范化为同一种比较形式。
+ * @param p 类名之后的键语法起始位置。
+ * @param end 输入片段的尾后位置。
+ * @param [out] identity 至少容纳输入片段长度加一个 UTF-16 代码单元的缓冲区。
+ * @return 成功时返回 WBEM_S_NO_ERROR，语法无效时返回 WBEM_E_INVALID_OBJECT_PATH。
+ */
 static HRESULT path_identity(const wchar_t *p, const wchar_t *end, wchar_t *identity)
 {
     wchar_t *out = identity;
@@ -129,7 +153,13 @@ static HRESULT path_identity(const wchar_t *p, const wchar_t *end, wchar_t *iden
     return WBEM_S_NO_ERROR;
 }
 
-/* Select a fixed WMI class or instance from the object path and acquire one result reference. */
+/**
+ * @brief 按路径选择固定画像类或实例，并创建对应的本地 COM 对象。
+ * @param path 非空对象路径，使用 BSTR 长度确定扫描边界。
+ * @param [out] object 命中画像类时写入一个调用方持有的创建引用，或在本地操作失败时置空。
+ * @param [out] result 命中画像类时写入本地路径解析和对象查找的 HRESULT。
+ * @return 选中本地画像类时为 true；表外类返回 false 并交原服务处理。
+ */
 static bool image_object(BSTR path, IWbemClassObject **object, HRESULT *result)
 {
     const wchar_t *end = path + SysStringLen(path);
@@ -192,7 +222,15 @@ static bool image_object(BSTR path, IWbemClassObject **object, HRESULT *result)
     return true;
 }
 
-/* Transfer or release the generated reference on both GetObject completion paths. */
+/**
+ * @brief 将本地 GetObject 的终态与对象引用交给同步输出或已完成的调用结果。
+ * @param generated 交由本函数移交或释放的对象引用，失败时为空。
+ * @param result 本地 GetObject 的最终 HRESULT。
+ * @param flags WBEM_FLAG_RETURN_IMMEDIATELY 选择已完成的调用结果。
+ * @param [out] object 可选的同步对象输出，立即返回形式将其置空。
+ * @param [out] call_result 可选的调用结果输出，同步形式将其置空。
+ * @return 同步形式返回 result，立即返回形式返回 WBEM_S_NO_ERROR。
+ */
 static HRESULT wbem_complete_get_object(IWbemClassObject *generated, HRESULT result, long flags,
     IWbemClassObject **object, IWbemCallResult **call_result)
 {
@@ -214,8 +252,17 @@ static HRESULT wbem_complete_get_object(IWbemClassObject *generated, HRESULT res
     return result;
 }
 
-/* Select a fixed class or instance and complete it using the caller's GetObject flags. */
-static HRESULT STDMETHODCALLTYPE wbem_hook_get_object(IWbemServices *self, const BSTR path, long flags,
+/**
+ * @brief 按调用标志完成本地画像对象查找，未覆盖的路径交给原服务。
+ * @param self 原 IWbemServices 接口。
+ * @param path 类名或对象路径。
+ * @param flags 原调用标志，包含同步或立即返回的选择。
+ * @param context 原服务的可选调用上下文。
+ * @param [out] object 同步对象引用的可选输出。
+ * @param [out] call_result 立即返回形式的可选调用结果输出。
+ * @return 本地调用的完成状态，或者原方法的 HRESULT。
+ */
+static HRESULT STDMETHODCALLTYPE hook_wbem_get_object(IWbemServices *self, const BSTR path, long flags,
                                                IWbemContext *context, IWbemClassObject **object,
                                                IWbemCallResult **call_result)
 {
@@ -231,8 +278,16 @@ static HRESULT STDMETHODCALLTYPE wbem_hook_get_object(IWbemServices *self, const
     return wbem_complete_get_object(generated, result, flags, object, call_result);
 }
 
-/* Deliver a covered object or error to the original sink in the current call. */
-static HRESULT STDMETHODCALLTYPE wbem_hook_get_object_async(IWbemServices *self, const BSTR path, long flags,
+/**
+ * @brief 在当前调用中通过原 sink 交付本地画像对象或路径终态，未覆盖的路径交给原服务。
+ * @param self 原 IWbemServices 接口。
+ * @param path 类名或对象路径。
+ * @param flags 转交原方法的调用标志。
+ * @param context 转交原方法的可选调用上下文。
+ * @param sink 对象和终态的回调接收者。
+ * @return 本地回调交付结果，或者原方法的 HRESULT。
+ */
+static HRESULT STDMETHODCALLTYPE hook_wbem_get_object_async(IWbemServices *self, const BSTR path, long flags,
                                                      IWbemContext *context, IWbemObjectSink *sink)
 {
     if (path == NULL || SysStringLen(path) == 0)
@@ -247,6 +302,11 @@ static HRESULT STDMETHODCALLTYPE wbem_hook_get_object_async(IWbemServices *self,
     return wbem_object_deliver(sink, object, terminal);
 }
 
+/**
+ * @brief 按 BSTR 的实际长度辨认 WQL 查询语言。
+ * @param language 调用方提供的语言名。
+ * @return 完整语言名与 WQL 忽略大小写相等时为 true。
+ */
 static bool wql_language(BSTR language)
 {
     bool result = CompareStringOrdinal(language, (int)SysStringLen(language), L"WQL", 3, TRUE) == CSTR_EQUAL;
@@ -254,8 +314,17 @@ static bool wql_language(BSTR language)
     return result;
 }
 
-/* Return a local enumerator for covered WQL and send other queries to the real service. */
-static HRESULT STDMETHODCALLTYPE wbem_hook_exec_query(IWbemServices *self, const BSTR language, const BSTR query, long flags,
+/**
+ * @brief 为受覆盖的 WQL 查询创建本地枚举器，其余请求交给原服务。
+ * @param self 原 IWbemServices 接口。
+ * @param language 查询语言名，用于选择本地 WQL 路径。
+ * @param query 原始查询文本。
+ * @param flags 查询标志，其中 PROTOTYPE 交原方法，FORWARD_ONLY 作用于本地枚举器。
+ * @param context 原服务的可选调用上下文。
+ * @param [out] result 成功时交付调用方持有的枚举器引用。
+ * @return 本地创建成功时返回 WBEM_S_NO_ERROR，否则为原方法的 HRESULT。
+ */
+static HRESULT STDMETHODCALLTYPE hook_wbem_exec_query(IWbemServices *self, const BSTR language, const BSTR query, long flags,
                                                IWbemContext *context, IEnumWbemClassObject **result)
 {
     if ((flags & WBEM_FLAG_PROTOTYPE) || !wql_language(language))
@@ -271,8 +340,16 @@ static HRESULT STDMETHODCALLTYPE wbem_hook_exec_query(IWbemServices *self, const
     return WBEM_S_NO_ERROR;
 }
 
-/* Create a local enumerator for a fixed class or use the real service. */
-static HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum(IWbemServices *self, const BSTR filter, long flags,
+/**
+ * @brief 为固定画像类创建本地实例枚举器，其余请求交给原服务。
+ * @param self 原 IWbemServices 接口。
+ * @param filter 待枚举的类名。
+ * @param flags 枚举标志，其中 PROTOTYPE 交原方法，FORWARD_ONLY 作用于本地枚举器。
+ * @param context 原服务的可选调用上下文。
+ * @param [out] result 成功时交付调用方持有的枚举器引用。
+ * @return 本地创建成功时返回 WBEM_S_NO_ERROR，否则为原方法的 HRESULT。
+ */
+static HRESULT STDMETHODCALLTYPE hook_wbem_create_instance_enum(IWbemServices *self, const BSTR filter, long flags,
                                                          IWbemContext *context, IEnumWbemClassObject **result)
 {
     if (flags & WBEM_FLAG_PROTOTYPE)
@@ -289,8 +366,17 @@ static HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum(IWbemServices *s
     return WBEM_S_NO_ERROR;
 }
 
-/* Deliver covered WQL results to the original sink in the current call. */
-static HRESULT STDMETHODCALLTYPE wbem_hook_exec_query_async(IWbemServices *self, const BSTR language, const BSTR query,
+/**
+ * @brief 在当前调用中通过原 sink 交付受覆盖的 WQL 查询结果和终态，其余请求交给原服务。
+ * @param self 原 IWbemServices 接口。
+ * @param language 查询语言名，用于选择本地 WQL 路径。
+ * @param query 原始查询文本。
+ * @param flags 原查询标志，PROTOTYPE 请求交原方法。
+ * @param context 原服务的可选调用上下文。
+ * @param sink 查询结果与终态的回调接收者。
+ * @return 本地回调交付结果，或者原方法的 HRESULT。
+ */
+static HRESULT STDMETHODCALLTYPE hook_wbem_exec_query_async(IWbemServices *self, const BSTR language, const BSTR query,
                                                      long flags, IWbemContext *context, IWbemObjectSink *sink)
 {
     if ((flags & WBEM_FLAG_PROTOTYPE) || !wql_language(language))
@@ -307,8 +393,16 @@ static HRESULT STDMETHODCALLTYPE wbem_hook_exec_query_async(IWbemServices *self,
     return result;
 }
 
-/* Deliver fixed-class instances to the original sink in the current call. */
-static HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum_async(IWbemServices *self, const BSTR filter, long flags,
+/**
+ * @brief 在当前调用中通过原 sink 交付固定画像类的实例和终态，其余请求交给原服务。
+ * @param self 原 IWbemServices 接口。
+ * @param filter 待枚举的类名。
+ * @param flags 原枚举标志，PROTOTYPE 请求交原方法。
+ * @param context 原服务的可选调用上下文。
+ * @param sink 实例与终态的回调接收者。
+ * @return 本地回调交付结果，或者原方法的 HRESULT。
+ */
+static HRESULT STDMETHODCALLTYPE hook_wbem_create_instance_enum_async(IWbemServices *self, const BSTR filter, long flags,
                                                                IWbemContext *context, IWbemObjectSink *sink)
 {
     if (flags & WBEM_FLAG_PROTOTYPE)
@@ -327,6 +421,9 @@ static HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum_async(IWbemServi
 }
 
 
+/**
+ * @brief 取得真实 WMI 服务方法及本地 vtable 地址并登记，登记后释放初始化阶段取得的 COM 引用。
+ */
 void wbem_init(void)
 {
 #define WBEM_SERVICE_SETUP(id, member, entry) \
@@ -346,7 +443,7 @@ void wbem_init(void)
 
     HRESULT initialized = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE)
-        common_failure_fatal("operation=CoInitializeEx status=0x%08x", (unsigned)initialized);
+        trace_failure_fatal("operation=CoInitializeEx status=0x%08x", (unsigned)initialized);
     IWbemLocator *locator = NULL;
     IWbemServices *services = NULL;
     BSTR space = NULL;
@@ -354,13 +451,13 @@ void wbem_init(void)
         HRESULT status = CoCreateInstance(&CLSID_WbemLocator, NULL, CLSCTX_INPROC_SERVER,
                                          &IID_IWbemLocator, (void **)&locator);
         if (FAILED(status))
-            common_failure_fatal("operation=CoCreateInstance(IWbemLocator) status=0x%08x", (unsigned)status);
+            trace_failure_fatal("operation=CoCreateInstance(IWbemLocator) status=0x%08x", (unsigned)status);
         space = SysAllocString(L"ROOT\\CIMV2");
         if (space == NULL)
-            common_failure_fatal("operation=SysAllocString status=0x%08x", (unsigned)E_OUTOFMEMORY);
+            trace_failure_fatal("operation=SysAllocString status=0x%08x", (unsigned)E_OUTOFMEMORY);
         status = locator->lpVtbl->ConnectServer(locator, space, NULL, NULL, NULL, 0, NULL, NULL, &services);
         if (FAILED(status))
-            common_failure_fatal("operation=IWbemLocator::ConnectServer status=0x%08x", (unsigned)status);
+            trace_failure_fatal("operation=IWbemLocator::ConnectServer status=0x%08x", (unsigned)status);
 #define WBEM_SERVICE_ADDRESS(id, member, entry) \
         wbem_methods[id].target = (uintptr_t)services->lpVtbl->member;
         WBEM_SERVICE_METHODS(WBEM_SERVICE_ADDRESS)

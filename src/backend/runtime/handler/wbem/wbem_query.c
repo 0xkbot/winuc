@@ -1,11 +1,13 @@
 /* 固定画像 SELECT 的解析、投影和实例条件求值；发布前由发起线程解析一次。 */
 #define COBJMACROS
 #include "wbem_int.h"
+#include "backend/common/trace.h"
 #include <wbemcli.h>
 #include <wchar.h>
 #include <stdio.h>
 #include <wchar.h>
 #include <stdlib.h>
+#include "backend/common/common.h"
 
 typedef enum query_token {
     TOKEN_END,
@@ -65,7 +67,11 @@ typedef struct query_parser {
     query_token_t token;
 } query_parser_t;
 
-/* 从当前名称 token 提取去掉限定前缀的属性名；返回计划持有的私有堆字符串。 */
+/**
+ * @brief 提取当前名称 token 中最后一段属性名，去掉限定前缀。
+ * @param p 停留在名称 token 上的构造期解析器。
+ * @return 由计划接手的私有堆字符串。
+ */
 static wchar_t *identifier(const query_parser_t *p)
 {
     const wchar_t *name = p->begin;
@@ -78,19 +84,32 @@ static wchar_t *identifier(const query_parser_t *p)
     copy[length] = 0;
     return copy;
 }
-/* 判断当前 token 是否为指定 WQL 关键字，不推动词法游标。 */
+/**
+ * @brief 判定当前 token 是否为指定 WQL 关键字，保持解析位置。
+ * @param p 提供当前 token 的解析器。
+ * @param text 以 NUL 终止的关键字。
+ * @return 类型为名称且内容忽略大小写匹配时为 true。
+ */
 static bool word(const query_parser_t *p, const wchar_t *text)
 {
     uint64_t length = wcslen(text);
     return p->token == TOKEN_NAME && p->length == length &&
            _wcsnicmp(p->begin, text, length) == 0;
 }
-/* WQL identifier syntax. */
+/**
+ * @brief 识别 WQL 名称或限定名中可出现的字符。
+ * @param c 待判断的 UTF-16 代码单元。
+ * @return 允许的 ASCII 字母、数字、下划线或分隔点返回 true。
+ */
 static bool name_char(wchar_t c)
 {
     return c == L'_' || c == L'.' || (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9');
 }
-/* 定位完整数字 token 的结束位置，识别符号、进制、小数及指数部分。 */
+/**
+ * @brief 扫描数字 token 的符号、进制、小数和指数，定位其结束位置。
+ * @param s 从数字 token 起始处到 NUL 终止的查询文本。
+ * @return token 的尾后指针，数字语法不完整时为 NULL。
+ */
 static const wchar_t *number_end(const wchar_t *s)
 {
     const wchar_t *p = s;
@@ -128,7 +147,10 @@ static const wchar_t *number_end(const wchar_t *s)
     }
     return p;
 }
-/* 从查询原文读取下一个 token，更新解析器位置、类型和片段长度。 */
+/**
+ * @brief 读取下一个 token 并更新游标、类型、起点和长度。
+ * @param [in,out] p 查询构造期解析器，已进入失败状态时保持原位。
+ */
 static void next(query_parser_t *p)
 {
     if (p->failed)
@@ -251,14 +273,25 @@ static void next(query_parser_t *p)
     }
     p->cursor = s;
 }
-/* 分配条件树节点；父节点接手子树，计划持有最终根。 */
+/**
+ * @brief 创建条件节点并接手左右子树，最终由计划持有根。
+ * @param p 本次查询的解析器，本函数无须推进游标。
+ * @param kind 新节点的操作或值类型。
+ * @param left 移入的左子树，可空。
+ * @param right 移入的右子树，可空。
+ * @return 由父节点或计划接手的新节点。
+ */
 static query_node_t *node(query_parser_t *p, query_node_kind_t kind, query_node_t *left, query_node_t *right)
 {
     query_node_t *n = common_alloc(sizeof(*n));
     *n = (query_node_t){.kind = kind, .left = left, .right = right};
     return n;
 }
-/* 从当前 token 创建字符串、数值、布尔或 NULL 常量节点。 */
+/**
+ * @brief 复制当前字符串 token 并按 WQL 转义规则去除反斜杠前缀。
+ * @param p 提供当前字符串正文起点和长度的解析器。
+ * @return 由常量节点接手的私有堆字符串。
+ */
 static wchar_t *literal(const query_parser_t *p)
 {
     wchar_t *text = common_alloc((p->length + 1) * sizeof(*text));
@@ -272,7 +305,11 @@ static wchar_t *literal(const query_parser_t *p)
     return text;
 }
 static query_node_t *disjunction(query_parser_t *p);
-/* 解析属性或常量操作数，直接供固定实例条件求值。 */
+/**
+ * @brief 读取属性、字符串、数值、布尔值或 NULL 作为操作数。
+ * @param [in,out] p 从当前 token 开始消费操作数的解析器。
+ * @return 可接入条件树的节点，语法失败时返回 NULL。
+ */
 static query_node_t *operand(query_parser_t *p)
 {
     query_node_t *n = NULL;
@@ -297,7 +334,11 @@ static query_node_t *operand(query_parser_t *p)
     next(p);
     return n;
 }
-/* 解析括号、NOT、比较、LIKE 及 NULL 判定，生成单个谓词子树。 */
+/**
+ * @brief 解析一个谓词，包括括号、NOT、比较、LIKE 或 NULL 判定。
+ * @param [in,out] p 从谓词首个 token 起步的解析器。
+ * @return 可接入条件树的谓词子树，语法失败时返回 NULL。
+ */
 static query_node_t *predicate(query_parser_t *p)
 {
     if (word(p, L"NOT")) {
@@ -371,7 +412,11 @@ static query_node_t *predicate(query_parser_t *p)
     query_node_t *right = operand(p);
     return p->failed ? NULL : node(p, kind, left, right);
 }
-/* 按优先级组合 AND 谓词，生成合取子树。 */
+/**
+ * @brief 解析 AND 层，将相邻谓词组合为合取子树。
+ * @param [in,out] p 从首个谓词开始消费输入的解析器。
+ * @return 解析得到的子树，语法失败时返回 NULL。
+ */
 static query_node_t *conjunction(query_parser_t *p)
 {
     query_node_t *n = predicate(p);
@@ -384,7 +429,11 @@ static query_node_t *conjunction(query_parser_t *p)
     }
     return n;
 }
-/* 按优先级组合 OR 子树，生成完整条件表达式。 */
+/**
+ * @brief 解析 OR 层，将 AND 子树组合为完整条件表达式。
+ * @param [in,out] p 从首个子表达式开始消费输入的解析器。
+ * @return 解析得到的子树，语法失败时返回 NULL。
+ */
 static query_node_t *disjunction(query_parser_t *p)
 {
     query_node_t *n = conjunction(p);
@@ -397,8 +446,12 @@ static query_node_t *disjunction(query_parser_t *p)
     }
     return n;
 }
-/* 入口仅取得语法token中的FROM类头；字符串token不会成为类名来源。
- * 表外类直接交原服务；画像类随后在发起线程完成解析。 */
+/**
+ * @brief 从 SELECT 的真实名称 token 中定位 FROM 类名，选择固定画像类。
+ * @param text 借用的 NUL 终止查询文本。
+ * @param [out] after_class 读到类名时写入类名后续位置，借用原文本。
+ * @return 借用的固定类定义，无法定位固定画像类时为 NULL。
+ */
 static const wbem_class_t *parse_head(const wchar_t *text, const wchar_t **after_class)
 {
     query_parser_t p = {.cursor = text};
@@ -423,20 +476,26 @@ static const wbem_class_t *parse_head(const wchar_t *text, const wchar_t **after
     return NULL;
 }
 
-/* 发布前完整解析查询投影及 WHERE；完成后的条件树和投影只读共享。 */
+/**
+ * @brief 发布前为已选的固定画像类建立投影和 WHERE 条件树。
+ * @param [in,out] q 尚未发布且已选类的查询计划。
+ * @param text 借用的 NUL 终止查询原文。
+ * @param length BSTR 的 UTF-16 代码单元数。
+ * @param after_class 借用同一原文中的 FROM 类名尾后位置。
+ */
 static void parse(wbem_query_t *q, const wchar_t *text, uint64_t length, const wchar_t *after_class)
 {
     query_parser_t p = {.cursor = text, .query = q};
     next(&p);
     if (!word(&p, L"SELECT"))
-        common_failure_fatal("operation=WQL parse offset=%llu token=%u", (unsigned long long)(p.begin - text), (unsigned)p.token);
+        trace_failure_fatal("operation=WQL parse offset=%llu token=%u", (unsigned long long)(p.begin - text), (unsigned)p.token);
     next(&p);
     if (p.token == TOKEN_STAR) {
         next(&p);
     } else {
         while (true) {
             if (p.failed || p.token != TOKEN_NAME)
-                common_failure_fatal("operation=WQL parse offset=%llu token=%u", (unsigned long long)(p.begin - text), (unsigned)p.token);
+                trace_failure_fatal("operation=WQL parse offset=%llu token=%u", (unsigned long long)(p.begin - text), (unsigned)p.token);
             wchar_t **names = common_alloc((q->projection_count + 1) * sizeof(*names));
             memcpy(names, q->projection, q->projection_count * sizeof(*names));
             common_free(q->projection);
@@ -449,7 +508,7 @@ static void parse(wbem_query_t *q, const wchar_t *text, uint64_t length, const w
         }
     }
     if (!word(&p, L"FROM"))
-        common_failure_fatal("operation=WQL parse offset=%llu token=%u", (unsigned long long)(p.begin - text), (unsigned)p.token);
+        trace_failure_fatal("operation=WQL parse offset=%llu token=%u", (unsigned long long)(p.begin - text), (unsigned)p.token);
     p.cursor = after_class;
     next(&p);
     if (word(&p, L"WHERE")) {
@@ -457,9 +516,13 @@ static void parse(wbem_query_t *q, const wchar_t *text, uint64_t length, const w
         q->condition = disjunction(&p);
     }
     if (p.failed || p.token != TOKEN_END || p.cursor != text + length)
-        common_failure_fatal("operation=WQL parse offset=%llu token=%u", (unsigned long long)(p.begin - text), (unsigned)p.token);
+        trace_failure_fatal("operation=WQL parse offset=%llu token=%u", (unsigned long long)(p.begin - text), (unsigned)p.token);
 }
-/* 创建引用归 caller；类定义静态借用，构建期文本不进入计划。 */
+/**
+ * @brief 分配尚未发布的空查询计划，借用静态类定义。
+ * @param klass 已选定的固定画像类。
+ * @return 调用方持有初始引用的计划。
+ */
 static wbem_query_t *query_create(const wbem_class_t *klass)
 {
     wbem_query_t *q = common_alloc(sizeof(*q));
@@ -467,7 +530,10 @@ static wbem_query_t *query_create(const wbem_class_t *klass)
     q->klass = klass;
     return q;
 }
-/* 两条构建路径在发布前从原 caller 当前层捕获一次。 */
+/**
+ * @brief 发布前从发起线程的当前 Uc 捕获处理器类计划的 ProcessorId。
+ * @param [in,out] q 尚未发布的查询计划，处理器类计划接手捕获值。
+ */
 static void capture_processor_id(wbem_query_t *q)
 {
     if ((_wcsicmp(q->klass->name, L"Win32_Processor") == 0)) {
@@ -475,7 +541,11 @@ static void capture_processor_id(wbem_query_t *q)
         wbem_profile_value(q->klass, 0, L"ProcessorId", &q->processor_id, &type);
     }
 }
-/* 先沿原类头规则分派；仅画像类完整解析。原文仅在本次构造中借用。 */
+/**
+ * @brief 在发起线程按 WQL 构造固定类的投影和条件树，并为处理器类捕获 ProcessorId。
+ * @param text 构造期间借用的原始 BSTR 查询。
+ * @return 计划的初始引用；未识别出画像类时为 NULL。
+ */
 wbem_query_t *wbem_query_create_wql(BSTR text)
 {
 
@@ -492,7 +562,11 @@ wbem_query_t *wbem_query_create_wql(BSTR text)
 
     return q;
 }
-/* caller 已选择静态画像类；全属性、无条件计划不经过 WQL 文本。 */
+/**
+ * @brief 创建没有投影或筛选条件的固定类计划，并为处理器类捕获 ProcessorId。
+ * @param klass 构造及使用计划时借用的静态类定义。
+ * @return 计划的初始引用。
+ */
 wbem_query_t *wbem_query_create_class(const wbem_class_t *klass)
 {
 
@@ -501,9 +575,15 @@ wbem_query_t *wbem_query_create_class(const wbem_class_t *klass)
 
     return q;
 }
-/* 增加查询计划内部引用，供序列与结果视图共享只读解析结果。 */
-void wbem_query_add_ref(wbem_query_t *q) { InterlockedIncrement(&q->refs); }
-/* A node is owned by its parent; the plan owns the root. */
+/**
+ * @brief 为新的本地消费者原子增加计划引用。
+ * @param query 调用方已持有有效引用的已发布计划。
+ */
+void wbem_query_add_ref(wbem_query_t *query) { InterlockedIncrement(&query->refs); }
+/**
+ * @brief 后序释放条件树及节点持有的文本。
+ * @param n 交由本次调用释放的子树根，可空。
+ */
 static void node_release(query_node_t *n)
 {
     if (n == NULL) return;
@@ -512,21 +592,29 @@ static void node_release(query_node_t *n)
     common_free(n->text);
     common_free(n);
 }
-/* 最后一次引用释放投影、树与捕获的 ProcessorId。 */
-void wbem_query_release(wbem_query_t *q)
+/**
+ * @brief 归还计划引用，最后释放条件树、投影及已捕获的 ProcessorId。
+ * @param query 要归还有效引用的查询计划。
+ */
+void wbem_query_release(wbem_query_t *query)
 {
-    if (InterlockedDecrement(&q->refs) == 0) {
+    if (InterlockedDecrement(&query->refs) == 0) {
 
-        node_release(q->condition);
-        VariantClear(&q->processor_id);
-        for (uint64_t i = 0; i < q->projection_count; i++)
-            common_free(q->projection[i]);
-        common_free(q->projection);
-        common_free(q);
+        node_release(query->condition);
+        VariantClear(&query->processor_id);
+        for (uint64_t i = 0; i < query->projection_count; i++)
+            common_free(query->projection[i]);
+        common_free(query->projection);
+        common_free(query);
 
     }
 }
-/* 消费 LIKE 的一个字符集合或范围，并返回目标字符是否匹配。 */
+/**
+ * @brief 消费 LIKE 的一个字符集合或范围，并匹配给定字符。
+ * @param [in,out] pattern 指向左方括号之后；找到右方括号时推进到集合之后。
+ * @param value 要匹配的 UTF-16 代码单元。
+ * @return 按集合内容及取反标记判定的匹配结果。
+ */
 static bool like_set(const wchar_t **pattern, wchar_t value)
 {
     const wchar_t *p = *pattern;
@@ -549,7 +637,12 @@ static bool like_set(const wchar_t **pattern, wchar_t value)
     *pattern = p + 1;
     return found != negate;
 }
-/* 求值 WQL LIKE 通配符及字符集合，供固定实例过滤和画像原子计算共用。 */
+/**
+ * @brief 按 WQL LIKE 通配符、字符集合和忽略大小写的文字比较规则匹配完整字符串。
+ * @param value 借用的 NUL 终止待匹配文本。
+ * @param pattern 借用的 NUL 终止匹配模式。
+ * @return 整个字符串匹配时为 true。
+ */
 static bool like(const wchar_t *value, const wchar_t *pattern)
 {
     while (*pattern != 0) {
@@ -582,14 +675,26 @@ static bool like(const wchar_t *value, const wchar_t *pattern)
     return *value == 0;
 }
 static query_value_t evaluate(const query_node_t *n, wbem_query_t *q, ULONG instance_index);
-/* 将真、假或未知构造为内部三值逻辑值。 */
+/**
+ * @brief 将三值逻辑结果构造为条件树求值使用的内部值。
+ * @param value 负数表示未知，0 表示假，正数表示真。
+ * @return 布尔值或表示未知的内部 NULL。
+ */
 static query_value_t boolean_value(int value)
 {
     return (query_value_t){.kind = value < 0 ? VALUE_NULL : VALUE_BOOLEAN, .boolean = value > 0};
 }
-/* 从内部值取得真、假或 NULL 对应的未知逻辑结果。 */
+/**
+ * @brief 读取内部逻辑结果的真、假或未知状态。
+ * @param value 本次求值的内部布尔或 NULL 值。
+ * @return 真为 1，假为 0，未知为 -1。
+ */
 static int truth(query_value_t value) { return value.kind == VALUE_NULL ? -1 : value.boolean ? 1 : 0; }
-/* 固定画像只生成 VT_BOOL、VT_BSTR 和 VT_I4；字符串借用原 VARIANT，数值解释取静态 CIMTYPE。 */
+/**
+ * @brief 按画像的三种 VARIANT 表示及 CIM 类型解释属性值。
+ * @param [in,out] v 持有属性 VARIANT 的求值对象，字符串结果借用该 VARIANT。
+ * @param type 属性定义的 CIM 类型，决定整数的符号或十进制字符串解释。
+ */
 static void value_from_variant(query_value_t *v, CIMTYPE type)
 {
     if (V_VT(&v->owned) == VT_BOOL) {
@@ -608,7 +713,13 @@ static void value_from_variant(query_value_t *v, CIMTYPE type)
         v->number = type == CIM_UINT32 ? (long double)(ULONG)V_I4(&v->owned) : (long double)V_I4(&v->owned);
     }
 }
-/* 按固定实例索引读取画像属性并转换为求值类型，不创建 COM 结果对象。 */
+/**
+ * @brief 从固定实例提取条件节点引用的属性并转换为求值值。
+ * @param n 持有属性名的节点。
+ * @param q 借用的已发布查询计划。
+ * @param instance_index 候选实例的零基索引。
+ * @return 未定义属性为内部 NULL，已取得的属性 VARIANT 由求值路径清理。
+ */
 static query_value_t property_value(const query_node_t *n, wbem_query_t *q, ULONG instance_index)
 {
     query_value_t v = {0};
@@ -617,7 +728,12 @@ static query_value_t property_value(const query_node_t *n, wbem_query_t *q, ULON
         value_from_variant(&v, type);
     return v;
 }
-/* 比较固定属性或常量的两个求值结果。 */
+/**
+ * @brief 按两侧的求值类型比较固定属性或常量，字符串比较忽略大小写。
+ * @param a 左操作数，借用其中的字符串和值。
+ * @param b 右操作数，借用其中的字符串和值。
+ * @return 负、零或正分别表示左侧小于、等于或大于右侧。
+ */
 static int compare(query_value_t a, query_value_t b)
 {
     if (a.kind == VALUE_NUMBER && b.kind == VALUE_STRING)
@@ -635,10 +751,16 @@ static int compare(query_value_t a, query_value_t b)
     if (a.kind == VALUE_BOOLEAN && b.kind == VALUE_BOOLEAN)
         return (int)a.boolean - (int)b.boolean;
     if (a.kind != VALUE_NUMBER || b.kind != VALUE_NUMBER)
-        common_failure_fatal("operation=WQL compare left=%u right=%u", (unsigned)a.kind, (unsigned)b.kind);
+        trace_failure_fatal("operation=WQL compare left=%u right=%u", (unsigned)a.kind, (unsigned)b.kind);
     return a.number < b.number ? -1 : a.number > b.number ? 1 : 0;
 }
-/* 递归求值固定实例的 WHERE 条件，按 NULL 三值逻辑组合比较结果。 */
+/**
+ * @brief 递归求值条件树节点，按三值逻辑组合关系与比较。
+ * @param n 借用的条件节点或子树根。
+ * @param q 提供固定类和快照值的查询计划。
+ * @param instance_index 本次求值的候选实例零基索引。
+ * @return 内部求值结果；属性原子返回的 VARIANT 副本由直接调用方清理。
+ */
 static query_value_t evaluate(const query_node_t *n, wbem_query_t *q, ULONG instance_index)
 {
     switch (n->kind) {
@@ -696,7 +818,7 @@ static query_value_t evaluate(const query_node_t *n, wbem_query_t *q, ULONG inst
         if (a.kind != VALUE_NULL && b.kind != VALUE_NULL) {
             if (n->kind == NODE_LIKE) {
                 if (a.kind != VALUE_STRING || b.kind != VALUE_STRING)
-                    common_failure_fatal("operation=WQL LIKE left=%u right=%u", (unsigned)a.kind, (unsigned)b.kind);
+                    trace_failure_fatal("operation=WQL LIKE left=%u right=%u", (unsigned)a.kind, (unsigned)b.kind);
                 result = like(a.string, b.string);
             } else {
                 int order = compare(a, b);
@@ -720,39 +842,57 @@ static query_value_t evaluate(const query_node_t *n, wbem_query_t *q, ULONG inst
     VariantClear(&b.owned);
     return boolean_value(result);
 }
-/* 从共享画像生成属性值；ProcessorId 复制原调用线程捕获值，返回 VARIANT 由调用方清理。 */
-bool wbem_query_value(wbem_query_t *q, ULONG instance_index, LPCWSTR property, VARIANT *value, CIMTYPE *type)
+/**
+ * @brief 为条件求值或对象生成取得属性；处理器 ID 来自构造期快照。
+ * @param query 已发布的查询计划。
+ * @param instance_index 固定候选的零基索引。
+ * @param property 以 NUL 终止的属性名称。
+ * @param [out] value 命中时写入值，接收者负责 VariantClear。
+ * @param [out] type 命中时写入 schema 的 CIM 类型。
+ * @return 属性存在时为 true。
+ */
+bool wbem_query_value(wbem_query_t *query, ULONG instance_index, LPCWSTR property, VARIANT *value, CIMTYPE *type)
 {
 
     bool found = false;
-    if ((_wcsicmp(q->klass->name, L"Win32_Processor") == 0) && (_wcsicmp(property, L"ProcessorId") == 0)) {
+    if ((_wcsicmp(query->klass->name, L"Win32_Processor") == 0) && (_wcsicmp(property, L"ProcessorId") == 0)) {
         VariantInit(value);
-        HRESULT status = VariantCopy(value, &q->processor_id);
+        HRESULT status = VariantCopy(value, &query->processor_id);
         if (FAILED(status))
-            common_failure_fatal("operation=VariantCopy status=0x%08x", (unsigned)((uint32_t)status));
-        *type = wbem_property_find(q->klass, property)->type;
+            trace_failure_fatal("operation=VariantCopy status=0x%08x", (unsigned)((uint32_t)status));
+        *type = wbem_property_find(query->klass, property)->type;
         found = true;
     } else {
-        found = wbem_profile_value(q->klass, instance_index, property, value, type);
+        found = wbem_profile_value(query->klass, instance_index, property, value, type);
     }
 
     return found;
 }
-/* 对原始固定实例索引求值 WHERE；消费已完成计划，不分配 COM 对象。 */
-bool wbem_query_matches(wbem_query_t *q, ULONG instance_index)
+/**
+ * @brief 判断完整固定候选是否满足计划中的 WHERE 条件。
+ * @param query 已发布的查询计划。
+ * @param instance_index 要筛选的固定候选零基索引。
+ * @return 没有条件或条件结果为真时为 true。
+ */
+bool wbem_query_matches(wbem_query_t *query, ULONG instance_index)
 {
 
-    bool result = q->condition == NULL || truth(evaluate(q->condition, q, instance_index)) > 0;
+    bool result = query->condition == NULL || truth(evaluate(query->condition, query, instance_index)) > 0;
 
     return result;
 }
-/* 只读判断属性是否在投影内；系统属性可见，允许在结果对象叶锁内调用。 */
-bool wbem_query_selected(wbem_query_t *q, LPCWSTR property)
+/**
+ * @brief 检查字段是否受查询投影选中，系统属性始终可见。
+ * @param query 提供只读投影的查询计划，可在结果对象的叶锁内读取。
+ * @param property 以 NUL 终止的字段名称。
+ * @return 按该计划可见时为 true。
+ */
+bool wbem_query_selected(wbem_query_t *query, LPCWSTR property)
 {
 
-    bool selected = q->projection_count == 0 || (property[0] == L'_' && property[1] == L'_');
-    for (uint64_t i = 0; i < q->projection_count && !selected; i++)
-        selected = (_wcsicmp(property, q->projection[i]) == 0);
+    bool selected = query->projection_count == 0 || (property[0] == L'_' && property[1] == L'_');
+    for (uint64_t i = 0; i < query->projection_count && !selected; i++)
+        selected = (_wcsicmp(property, query->projection[i]) == 0);
 
     return selected;
 }

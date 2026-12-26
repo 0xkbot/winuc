@@ -54,7 +54,9 @@ PE32 构建另行将 [AMD64 对象和展开数据](#amd64-对象承载)链接进
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-unicorn.ps1
 ```
 
-该脚本克隆 Unicorn 源码后按顺序应用补丁。已有的 `src/third_party/unicorn` 由调用方管理，仓库更新的补丁不会自动应用到该目录。若要保留本地修改，可在另一份干净的项目工作目录中按上述流程获取源码，再按下文构建。
+该脚本克隆 Unicorn 2.1.4，再按 `eager-jit`、`win-integration`、`code-hook-size`、`win-vex` 的顺序应用 [Unicorn 补丁](../patches/unicorn)。每个阶段沿上游目录存放补丁，一个补丁对应一个上游源文件，例如 `patches/unicorn/win-integration/qemu/accel/tcg/cpu-exec.c.patch`。同一个上游文件可在后续阶段继续修改。
+
+已有的 `src/third_party/unicorn` 由调用方管理，仓库更新的补丁不会自动应用到该目录。若要保留本地修改，可在另一份干净的项目工作目录中按上述流程获取源码，再按下文构建。
 
 分别构建两种位数：
 
@@ -87,7 +89,7 @@ CMake 递归收集 `src/backend/runtime/wow64/handler/` 中的 C 实现。clang-
 | `.pdata` | `.w64pd$M`，由 x86 单元的 `.w64pd$A` 和 `.w64pd$Z` 提供边界 |
 | `.xdata` | `.w64xd` |
 
-承载脚本按 PE32 链接器使用的格式转换节、符号、COFF 重定位和展开引用。指向 PE32 映像的 AMD64 静态指针由 PE32 装载器重定位低 32 位，生成时的高 32 位保持为零。x86 汇编单元交付后端 TLS 块的节相对偏移及 AMD64 函数表边界。`wow64_native_init` 使用承载映像基址和函数表边界调用 x64 `RtlAddFunctionTable`，随后启用的原生入口按该函数表展开。AMD64 系统入口从已加载的 x64 ntdll 绑定。 [承载脚本](../scripts/pack-wow64-object.py) · [进程初始化](modules/L3-loader/init.md#初始化顺序)
+承载脚本按 PE32 链接器使用的格式转换节、符号、COFF 重定位和展开引用。指向 PE32 映像的 AMD64 静态指针由 PE32 装载器重定位低 32 位，生成时的高 32 位保持为零。x86 汇编单元交付后端 TLS 块的节相对偏移及 AMD64 函数表边界。`wow64_amd64_init` 使用承载映像基址和函数表边界调用 x64 `RtlAddFunctionTable`，随后启用的原生入口按该函数表展开。AMD64 系统入口从已加载的 x64 ntdll 绑定。 [承载脚本](../scripts/pack-wow64-object.py) · [进程初始化](modules/L3-loader/init.md#初始化顺序)
 
 #### 独立生成 AMD64 日志图
 
@@ -273,7 +275,7 @@ bash scripts/fetch-wine.sh
 bash scripts/build-wine.sh
 ```
 
-fetch 脚本并行下载官方 12.0-rc2 xz 源码包，应用 rc2 到该固定 master 提交的上游增量，再应用下表中的项目补丁。已有源码由调用方管理替换，`WINE_SOURCE_URL` 可指定同一 rc2 源码包的镜像 URL。下载目录由本次 fetch 调用取得并在退出时释放。默认提交只在明确升级时更新，不跟随浮动 master 自动变化。
+fetch 脚本并行下载官方 12.0-rc2 xz 源码包，应用 rc2 到该固定 master 提交的上游增量，再按下表顺序应用项目补丁。[Wine 补丁](../patches/wine)按阶段和上游源文件路径存放，例如 `patches/wine/peb-affinity/dlls/ntdll/unix/thread.c.patch`。已有源码由调用方管理替换，`WINE_SOURCE_URL` 可指定同一 rc2 源码包的镜像 URL。下载目录由本次 fetch 调用取得并在退出时释放。默认提交只在明确升级时更新，不跟随浮动 master 自动变化。
 
 build 脚本完整编译同一份源码的 Unix 运行组件、wineserver 和两种 PE 模块，再安装到 `build/wine-context/install`。当前 Linux x86-64 平台的可选运行功能通过显式 with 选项启用，包括 X11/Wayland、OpenGL/Vulkan/OpenCL、ALSA/PulseAudio/OSS、VA-API/FFmpeg/GStreamer、打印、摄像与扫描、USB、智能卡、网络认证和 Win16；构建机提供对应开发依赖，镜像提供对应运行库。测试目标独立于运行功能，继续按需回归。当前固定源码配套 Wine Mono 11.3.0 和 Wine Gecko 2.47.4；build 脚本按源码中的配套版本下载两种 Gecko 架构和 Mono 的官方安装包，保存在正式运行目录的 share/wine/mono、share/wine/gecko，供干净前缀离线初始化和实际加载使用。运行组件均来自本次固定源码构建，不混装其它版本的 ntdll、wow64 或 server。替换旧版本时，先结束使用该目录的 Wine 进程并移除旧 obj、install，再从新源码构建；构建与安装期间不从该输出目录启动 Wine。
 
@@ -283,12 +285,12 @@ build 脚本完整编译同一份源码的 Unix 运行组件、wineserver 和两
 bash scripts/build-wine.sh src/third_party/wine build/wine-context
 ```
 
-| 补丁 | 当前固定源码中的职责 |
+| 补丁阶段 | 当前固定源码中的职责 |
 |---|---|
-| `wine-amd64-exception-flags.patch` | [AMD64 软件异常分派](modules/L2-runtime/exception.md#wine-amd64-软件异常分派)时清除分派器的 TF、DF、AC，保留故障现场 |
-| `wine-wow64-apc-continue.patch` | [WoW64 APC 续行](windows/wow64.md#apc系统回调与嵌套执行)时按匹配的 x86 `CONTEXT` 更新 APC 链 |
-| `wine-registry-output.patch` | [注册表失败输出](modules/L2-runtime/handler/registry.md#输出与编码) |
-| `wine-peb-affinity.patch` | [Wine 亲和性兼容](modules/L2-runtime/handler/process.md#wine-亲和性兼容) |
+| [amd64-exception-flags](../patches/wine/amd64-exception-flags) | [AMD64 软件异常分派](modules/L2-runtime/exception.md#wine-amd64-软件异常分派)时清除分派器的 TF、DF、AC，保留故障现场 |
+| [wow64-apc-continue](../patches/wine/wow64-apc-continue) | [WoW64 APC 续行](windows/wow64.md#apc系统回调与嵌套执行)时按匹配的 x86 `CONTEXT` 更新 APC 链 |
+| [registry-output](../patches/wine/registry-output) | [注册表失败输出](modules/L2-runtime/handler/registry.md#输出与编码) |
+| [peb-affinity](../patches/wine/peb-affinity) | [Wine 亲和性兼容](modules/L2-runtime/handler/process.md#wine-亲和性兼容) |
 
 新 WoW64 使用固定 Wine 自带的系统转换、现场处理和异常桥。WinUc 的 [context](modules/L2-runtime/context.md#线程上下文切换) 负责 HOST/GUEST 交接。
 

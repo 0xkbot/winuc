@@ -5,6 +5,9 @@ import sys
 from pathlib import Path
 
 
+# 功能：转换 AMD64 COFF 的承载节、重定位项及外部符号，使 PE32 链接器可以链接该对象。
+# 参数 source：输入的 AMD64 COFF 对象路径，也是命令行第一个位置参数。
+# 参数 output：供 PE32 链接器使用的输出对象路径，也是命令行第二个位置参数。
 def pack(source, output):
     data = bytearray(source.read_bytes())
     section_count, _, symbols, symbol_count = struct.unpack_from("<HIII", data, 2)

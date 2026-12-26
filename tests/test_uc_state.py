@@ -23,6 +23,8 @@ PC = x86.UC_X86_REG_RIP if MODE == UC_MODE_64 else x86.UC_X86_REG_EIP
 PAGE = 0x1000
 
 
+# 安装虚拟 x86/AMD64 用户代码段并返回对应选择子。
+# uc 为待配置的实例，address 为已映射的 GDT 地址。
 def install_code_segments(uc, address):
     # 虚拟表的两个用户代码段分别设置 D 和 L。选择子仅引用这张表。
     table = struct.pack("<3Q", 0, 0x00CFFB000000FFFF, 0x00AFFB000000FFFF)
@@ -31,6 +33,7 @@ def install_code_segments(uc, address):
     return (1 << 3) | 3, (2 << 3) | 3
 
 
+# 在子进程中触发 AMD64 HOST 高地址复制的硬件访问故障。
 def amd64_high_copy_fault():
     from unicorn.unicorn_py3.unicorn import uclib
 
@@ -44,6 +47,7 @@ def amd64_high_copy_fault():
 
 
 class TestUcState(unittest.TestCase):
+    # 覆盖跨 region 的指令写入重试及后续访存钩子。
     def test_cross_region_store_retries_with_memory_hooks(self):
         base = 0x25000000
         boundary = base + PAGE
@@ -59,8 +63,10 @@ class TestUcState(unittest.TestCase):
             uc.reg_write(x86.UC_X86_REG_EDX if MODE == UC_MODE_32 else x86.UC_X86_REG_RDX,
                          destination)
             uc.reg_write(x86.UC_X86_REG_AX, 0x5A90)
+            # 写回调记录地址 address 和字节数 size。实例、access、value、data 按钩子 ABI 传入。
             uc.hook_add(UC_HOOK_MEM_WRITE,
                         lambda _, access, address, size, value, data: writes.append((address, size)))
+            # 读回调记录地址 address 和字节数 size。实例、access、value、data 不参与记录。
             uc.hook_add(UC_HOOK_MEM_READ,
                         lambda _, access, address, size, value, data: reads.append((address, size)))
             uc.emu_start(entry, boundary)
@@ -69,9 +75,12 @@ class TestUcState(unittest.TestCase):
             self.assertEqual(uc.reg_read(x86.UC_X86_REG_CL), 0x90)
             self.assertEqual(uc.mem_read(destination, 2), b"\x90\x5a")
 
+    # 覆盖正常、非法与过长指令的 CODE 钩子长度。
     def test_code_hook_length_on_decode_exits(self):
         base = 0x25000000
 
+        # 保存译码长度并在当前指令前停止。
+        # uc 为当前实例，size 为指令字节数，lengths 接收长度；address 为未使用的指令地址。
         def stop_at_code(uc, address, size, lengths):
             lengths.append(size)
             uc.emu_stop()
@@ -85,11 +94,14 @@ class TestUcState(unittest.TestCase):
                 uc.emu_start(base + offset, base + PAGE)
             self.assertEqual(lengths, [5, 2, 0])
 
+    # 覆盖不支持的 VEX 指令交付原非法指令钩子。
     def test_unsupported_vex_uses_invalid_instruction_hook(self):
         base = 0x25000000
         lengths = []
         invalid = []
 
+        # 记下非法指令 PC，停止并报告已消费该事件。
+        # uc 为当前实例，data 为未使用的钩子用户数据。
         def stop_at_invalid(uc, data):
             invalid.append(uc.reg_read(PC))
             uc.emu_stop()
@@ -99,12 +111,14 @@ class TestUcState(unittest.TestCase):
             uc.mem_map(base, PAGE)
             # vaddps xmm0, xmm0, xmm1
             uc.mem_write(base, bytes.fromhex("c5 f8 58 c1"))
+            # CODE 回调收集 size 指令字节数，实例、address 和 data 不参与记录。
             uc.hook_add(UC_HOOK_CODE, lambda _, address, size, data: lengths.append(size))
             uc.hook_add(UC_HOOK_INSN_INVALID, stop_at_invalid)
             uc.emu_start(base, base + 4)
             self.assertEqual(invalid, [base])
             self.assertEqual(lengths, [3])
 
+    # 覆盖在非法指令钩子里停止后再次执行原生调用。
     def test_invalid_instruction_stop_does_not_deliver_fault_on_next_native_call(self):
         base = 0x25000000
         resume = base + 0x10
@@ -117,6 +131,8 @@ class TestUcState(unittest.TestCase):
             code = b"\xb8" + struct.pack("<I", target) + b"\xff\xd0"
         stopped = []
 
+        # 记下非法指令 PC 后请求停止，返回未消费标记。
+        # uc 为当前实例，data 为未使用的钩子用户数据。
         def stop_at_invalid(uc, data):
             stopped.append(uc.reg_read(PC))
             uc.emu_stop()
@@ -136,6 +152,7 @@ class TestUcState(unittest.TestCase):
                              (resume + len(code), get_pid()))
             self.assertEqual(stopped, [base])
 
+    # 覆盖 AMD64 线程首次进入受管页时保留入口参数。
     @unittest.skipUnless(MODE == UC_MODE_64, "requires the native AMD64 backend")
     def test_first_native_nx_preserves_amd64_entry_arguments(self):
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -167,6 +184,7 @@ class TestUcState(unittest.TestCase):
             finally:
                 kernel32.CloseHandle(thread)
 
+    # 覆盖 run 目标经 loader 返回落点正常结束。
     def test_run_completes_through_loader_continuation(self):
         base = 0x30000000
         if MODE == UC_MODE_64:
@@ -179,6 +197,7 @@ class TestUcState(unittest.TestCase):
             self.assertTrue(uc.run(entry=base, args=(7, 11), init=False))
             self.assertEqual(uc.reg_read(x86.UC_X86_REG_EAX), 18)
 
+    # 覆盖样本初始浮点控制状态。
     def test_guest_float_state_at_startup(self):
         base = 0x30000000
         mxcsr = x86.UC_X86_REG_MXCSR
@@ -194,6 +213,7 @@ class TestUcState(unittest.TestCase):
             self.assertEqual(uc.reg_read(x86.UC_X86_REG_EAX), 0x7f800000)
             self.assertEqual(uc.reg_read(mxcsr), 0x1f84)
 
+    # 覆盖原始二进制的 run 参数按当前构建 ABI 传递。
     @unittest.skipUnless(MODE == UC_MODE_32, "PE32 新 RUN 从 AMD64 逻辑模式重新入场")
     def test_raw_run_uses_build_abi(self):
         code = bytes.fromhex("8b 44 24 04 03 44 24 08 c3")
@@ -209,6 +229,7 @@ class TestUcState(unittest.TestCase):
                 self.assertTrue(uc.run(args=(7, 11)))
                 self.assertEqual(uc.reg_read(x86.UC_X86_REG_EAX), 18)
 
+    # 覆盖固定映射以空地址请求时的结果。
     def test_fixed_map_rejects_null_address(self):
         from unicorn import UC_ERR_MAP
 
@@ -222,7 +243,10 @@ class TestUcState(unittest.TestCase):
             uc.mem_map(base, PAGE, writable)
             self.assertIn((base, base + PAGE - 1, writable), list(uc.mem_regions()))
 
+    # 覆盖 Windows 指针映射与 MMIO 接口返回可直接访问的真实内存。
     def test_pointer_and_mmio_methods_allocate_real_memory(self):
+        # 收到 MMIO 读写回调时立即令用例失败。
+        # args 为任一 MMIO 钩子原型传入的参数。
         def reject_callback(*args):
             self.fail("Windows MMIO mapping must use the allocated bytes")
 
@@ -244,11 +268,14 @@ class TestUcState(unittest.TestCase):
             self.assertEqual(perms[fallback], UC_PROT_READ)
             self.assertEqual(perms[mmio], writable)
 
+    # 覆盖 CODE 钩子恢复 PC 后重新译码，以及仅改操作数时继续当前指令。
     def test_hook_restore_pc_and_registers(self):
         base = 0x30000000
         acc = x86.UC_X86_REG_EAX
         seen = []
 
+        # 在第一次命中恢复目标快照，随后改写当前指令的操作数。
+        # uc 为当前实例，address 为已译码地址，snapshot 为目标快照，size 为未使用的指令字节数。
         def restore(uc, address, size, snapshot):
             seen.append(address)
             if address == base:
@@ -270,6 +297,8 @@ class TestUcState(unittest.TestCase):
             self.assertEqual(seen, [base, base + 3])
             self.assertEqual(uc.reg_read_batch((PC, acc)), (base + 6, 25))
 
+    # 断言 CODE 钩子改写当前指令后重新译码并执行替换指令。
+    # write 接收当前实例、目标地址和替换字节，可在同线程或工作线程执行写入。
     def assert_hook_redecodes_after_write(self, write):
         base = 0x30000000
         original = bytes.fromhex("b8 07 00 00 00 90 90")
@@ -277,11 +306,15 @@ class TestUcState(unittest.TestCase):
         first_sizes = []
         second_sizes = []
 
+        # 记录当前译码长度并在首次命中改写指令。
+        # uc 和 address 标识改写位置，size 为译码长度，_data 为未使用的钩子数据。
         def replace_instruction(uc, address, size, _data):
             first_sizes.append(size)
             if len(first_sizes) == 1:
                 write(uc, address, replacement)
 
+        # 记录同一位置重新译码后交付给后续钩子的长度。
+        # size 为指令字节数；_uc、_address 和 _data 为未使用的实例、指令地址和用户数据。
         def observe_instruction(_uc, _address, size, _data):
             second_sizes.append(size)
 
@@ -296,9 +329,12 @@ class TestUcState(unittest.TestCase):
             self.assertEqual(second_sizes, [3])
             self.assertEqual(uc.reg_read_batch((PC, x86.UC_X86_REG_EAX)), (base + 3, 14))
 
+    # 覆盖同一 Uc 改写代码时自动发布和显式清空翻译缓存的两种路径。
     def test_hook_redecodes_after_cache_change(self):
         for flush in (False, True):
             with self.subTest(flush=flush):
+                # 向原 Uc 写入指令，并按子用例决定是否显式清空翻译缓存。
+                # uc 为目标 Uc，address 为起始地址，content 为要写入的字节。
                 def write(uc, address, content):
                     uc.mem_write(address, content)
                     if flush:
@@ -306,23 +342,31 @@ class TestUcState(unittest.TestCase):
 
                 self.assert_hook_redecodes_after_write(write)
 
+    # 覆盖工作线程里的另一个 Uc 写入代码后，原 Uc 重新译码。
     def test_hook_redecodes_after_write_from_another_uc(self):
+        # 从工作线程上的临时 Uc 写入共享地址空间。
+        # address 为写入起点，content 为待写字节。
         def write_from_worker(address, content):
             with closing(Uc(UC_ARCH_X86, MODE)) as other:
                 other.reg_read(PC)
                 other.mem_write(address, content)
 
         with ThreadPoolExecutor(max_workers=1) as worker:
+            # 提交跨线程代码写入并等待该次写入返回。
+            # address 和 content 为写入位置与字节，_uc 为未使用的原 Uc。
             def write(_uc, address, content):
                 worker.submit(write_from_worker, address, content).result(timeout=4)
 
             self.assert_hook_redecodes_after_write(write)
 
+    # 覆盖 CODE 钩子改变 GUEST 模式后在同一 PC 重新译码。
     @unittest.skipUnless(MODE == UC_MODE_32, "PE32 在同一 PC 改变译码模式")
     def test_hook_change_decode_mode(self):
         base = 0x30000000
         cs, pc, acc = x86.UC_X86_REG_CS, x86.UC_X86_REG_RIP, x86.UC_X86_REG_RAX
 
+        # 记下译码位置和长度，并在首次命中时切到目标逻辑模式。
+        # uc 为当前实例，address 和 size 为指令地址与字节数，data 含记录列表、目标 CS 和可选快照。
         def change_mode(uc, address, size, data):
             seen, target, saved = data
             seen.append((address, size))
@@ -348,6 +392,7 @@ class TestUcState(unittest.TestCase):
                 self.assertEqual(seen, [(base, 1), (base, 4)])
                 self.assertEqual(uc.reg_read_batch((cs, pc, acc)), (long_code, base + 4, 1 << 32))
 
+    # 覆盖快照恢复后继续使用 XMM、YMM 和 x87 状态。
     def test_vector_and_x87_resume(self):
         base = 0x30000000
         xmm, ymm, st = x86.UC_X86_REG_XMM15, x86.UC_X86_REG_YMM15, x86.UC_X86_REG_ST0
@@ -374,6 +419,7 @@ class TestUcState(unittest.TestCase):
             uc.emu_start(uc.reg_read(x86.UC_X86_REG_RIP), base + 9)
             self.assertEqual(uc.reg_read_batch((xmm, ymm, st)), (2 * lanes, upper | (2 * lanes), two))
 
+    # 覆盖写入 CS 后按新模式译码以及切回原模式后的续行。
     @unittest.skipUnless(MODE == UC_MODE_32, "PE32 同一 Uc 的跨模式译码")
     def test_cs_decode_and_resume(self):
         cs, pc, acc = x86.UC_X86_REG_CS, x86.UC_X86_REG_RIP, x86.UC_X86_REG_RAX
@@ -410,11 +456,14 @@ class TestUcState(unittest.TestCase):
             uc.emu_start(uc.reg_read(pc), base + 8)
             self.assertEqual(uc.reg_read_batch((cs, x86.UC_X86_REG_EAX)), (compat, 0))
 
+    # 覆盖 PE32 的 AMD64 指令钩子停止与继续。
     @unittest.skipUnless(MODE == UC_MODE_32, "PE32 在 AMD64 指令前停止")
     def test_amd64_hook_stop(self):
         base = 0x30000000
         seen = []
 
+        # 记录 AMD64 指令的位置与长度后请求停止。
+        # uc 为当前实例，address 和 size 为指令地址与字节数，data 为未使用的钩子数据。
         def stop(uc, address, size, data):
             seen.append((address, size))
             uc.emu_stop()
@@ -434,6 +483,7 @@ class TestUcState(unittest.TestCase):
             uc.emu_start(uc.reg_read(x86.UC_X86_REG_RIP), base + 8)
             self.assertEqual(uc.reg_read_batch(regs), (base + 8, (1 << 40) + 3))
 
+    # 覆盖仿真远跳按虚拟代码段改变 GUEST 译码模式。
     @unittest.skipUnless(MODE == UC_MODE_32, "PE32 虚拟代码段之间的远转移")
     def test_emulated_far_jumps(self):
         base = 0x30000000
@@ -462,6 +512,7 @@ class TestUcState(unittest.TestCase):
             uc.emu_start(uc.reg_read(x86.UC_X86_REG_RIP), last + 1)
             self.assertEqual(uc.reg_read_batch(regs), (compat, last + 1, start + 10, 14))
 
+    # 覆盖高地址外部 GDT 在读写寄存器及快照恢复时保留地址。
     @unittest.skipUnless(MODE == UC_MODE_32, "PE32 在高地址外部 GDT 中加载段描述符")
     def test_high_external_gdt_round_trip(self):
         base, table = 0x30000000, 0x241000000
@@ -497,6 +548,7 @@ class TestUcState(unittest.TestCase):
             self.assertEqual(error.exception.errno, UC_ERR_EXCEPTION)
             self.assertEqual(uc.reg_read(cs), compat)
 
+    # 覆盖受管内存枚举快照独立于后续范围变更。
     def test_region_snapshot(self):
         with closing(Uc(UC_ARCH_X86, MODE, cpu=x86.UC_CPU_X86_WESTMERE)) as uc:
             self.assertEqual(list(uc.mem_regions()), [])
@@ -516,6 +568,7 @@ class TestUcState(unittest.TestCase):
                 self.assertEqual(list(uc.mem_regions()), [first])
                 self.assertEqual(list(regions), [(upper, upper + PAGE - 1, rw)])
 
+    # 覆盖 PE32 下高地址内存映射、访存、执行、原子操作和回收。
     @unittest.skipUnless(MODE == UC_MODE_32, "PE32 的 AMD64 HOST 高地址访存")
     def test_amd64_high_memory_round_trip(self):
         low, high = 0x30000000, 0x241000000
@@ -569,6 +622,7 @@ class TestUcState(unittest.TestCase):
         with closing(Uc(UC_ARCH_X86, MODE)) as uc:
             uc.mem_map(high, PAGE, rw)
 
+    # 覆盖 AMD64 HOST 高地址复制故障由系统处理并终止子进程。
     @unittest.skipUnless(MODE == UC_MODE_32, "PE32 AMD64 HOST 复制的系统异常处理")
     def test_amd64_high_copy_fault(self):
         probe = ("import runpy, sys\n"
@@ -577,6 +631,7 @@ class TestUcState(unittest.TestCase):
         result = subprocess.run([sys.executable, "-B", "-c", probe], capture_output=True)
         self.assertEqual(result.returncode, 0xc0000005, result.stderr.decode(errors="replace"))
 
+    # 覆盖 PE32 中 AMD64 GUEST 原生函数调用与仿真返回。
     @unittest.skipUnless(MODE == UC_MODE_32, "PE32 AMD64 GUEST 原生返回到受管页")
     def test_amd64_native_call_round_trip(self):
         kernel32 = ctypes.windll.kernel32
@@ -620,6 +675,7 @@ class TestUcState(unittest.TestCase):
                                  struct.pack("<QH", returned, compat))
                     uc.mem_write(returned, b"\x90\x90")
                     executed = []
+                    # CODE 回调收集命中地址 address，_uc、_size 和 _data 不参与记录。
                     uc.hook_add(UC_HOOK_CODE, lambda _uc, address, _size, _data: executed.append(address))
                     for _ in range(2):
                         uc.emu_start(low, returned + 1)
@@ -633,6 +689,7 @@ class TestUcState(unittest.TestCase):
         finally:
             kernel32.VirtualFree(native, 0, 0x8000)
 
+    # 覆盖寄存器批量读写与 CPU 快照的独立状态。
     def test_register_snapshot(self):
         regs = (x86.UC_X86_REG_RAX, x86.UC_X86_REG_R15, x86.UC_X86_REG_XMM14,
                 x86.UC_X86_REG_YMM15, x86.UC_X86_REG_ST0)
@@ -660,6 +717,7 @@ class TestUcState(unittest.TestCase):
             self.assertEqual(uc.reg_read_batch(regs), (42, 99, 7, values[3], values[4]))
             self.assertEqual(saved.reg_read_batch(regs), values)
 
+    # 覆盖 x86 PC 寄存器别名及不同宽度读写。
     @unittest.skipUnless(MODE == UC_MODE_32, "x86 的 EIP 和 IP 写入语义")
     def test_x86_pc_aliases(self):
         rip, eip, ip = x86.UC_X86_REG_RIP, x86.UC_X86_REG_EIP, x86.UC_X86_REG_IP
@@ -675,6 +733,7 @@ class TestUcState(unittest.TestCase):
         saved.reg_write(ip, 0xFEDC)
         self.assertEqual(saved.reg_read(rip), 0xFEDC)
 
+    # 覆盖 x87 TOP 改变后 ST 与 FP 寄存器的映射。
     def test_x87_stack_top(self):
         fp3 = (0xC000000000000000, 0x3FFF)  # 1.5
         bits = (fp3[1] << 64) | fp3[0]
@@ -690,6 +749,7 @@ class TestUcState(unittest.TestCase):
         saved.reg_write(x86.UC_X86_REG_ST1, (0x4000 << 64) | (1 << 63))  # 2.0
         self.assertEqual(saved.reg_read(x86.UC_X86_REG_FP3), (1 << 63, 0x4000))
 
+    # 覆盖自有 GDTR 快照恢复时的寻址与所有权。
     def test_gdtr_snapshot_ownership(self):
         gdtr = x86.UC_X86_REG_GDTR
         table = ctypes.create_string_buffer(16)
@@ -710,6 +770,7 @@ class TestUcState(unittest.TestCase):
             self.assertNotIn(restored, (0, base, external[1]))
             self.assertEqual(restored_limit, limit)
 
+    # 覆盖从保存的 CPU 快照继续执行现有映射中的指令。
     def test_resume_from_snapshot(self):
         base = 0x30000000
         regs = (PC, x86.UC_X86_REG_EAX)
@@ -729,6 +790,7 @@ class TestUcState(unittest.TestCase):
             uc.emu_start(uc.reg_read(PC), base + 7)
             self.assertEqual(uc.reg_read_batch(regs), (base + 7, 13))
 
+    # 覆盖从已缓存翻译块中移动停止地址后按新边界退出。
     def test_move_exit_inside_cached_block(self):
         base = 0x241000000 if MODE == UC_MODE_64 else 0x30000000
         acc = x86.UC_X86_REG_EAX
@@ -749,11 +811,14 @@ class TestUcState(unittest.TestCase):
             uc.emu_start(uc.reg_read(PC), base + 12)
             self.assertEqual(uc.reg_read_batch((PC, acc)), (base + 12, 10))
 
+    # 覆盖 CODE 钩子把停止地址移进当前翻译块。
     def test_code_hook_moves_exit_inside_current_block(self):
         base = 0x30000000
         acc = x86.UC_X86_REG_EAX
         changed = False
 
+        # 首次命中时调整当前翻译块的停止地址。
+        # uc 为当前实例，address、size 和 data 为未使用的指令地址、字节数和用户数据。
         def move_exit(uc, address, size, data):
             nonlocal changed
             if not changed:

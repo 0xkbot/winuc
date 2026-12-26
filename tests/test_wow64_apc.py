@@ -13,6 +13,7 @@ from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_ESP
 @unittest.skipUnless(sys.platform == "win32" and struct.calcsize("P") == 4,
                      "requires Windows PE32 on AMD64")
 class TestWow64Apc(unittest.TestCase):
+    # 覆盖 x86 受管 APC 回调沿系统调用帧返回并结束可警报等待。
     def test_managed_callback_resumes_alertable_wait(self):
         kernel32 = ctypes.WinDLL("kernel32")
         queue = ctypes.cast(kernel32.QueueUserAPC, ctypes.c_void_p).value
@@ -28,6 +29,8 @@ class TestWow64Apc(unittest.TestCase):
         resume = entry + len(queue_call) + len(sleep_call)
         reached = []
 
+        # 记录进入 APC 回调及原调用续行处的顺序。
+        # pc 为当前指令地址；uc、size 和 data 为未使用的实例、指令字节数和用户数据。
         def record_pc(uc, pc, size, data):
             if pc in (callback, resume):
                 reached.append(pc)

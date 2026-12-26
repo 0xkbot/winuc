@@ -7,10 +7,10 @@
 ```mermaid
 flowchart TD
     STOP{"until / exits 要求停止？"} -->|是| DONE["结束本次执行，不读取下一指令"]
-    STOP -->|否| VIEW["HOST：runtime_memory_query<br/>Windows 连续区间、region 与改道边界"]
+    STOP -->|否| VIEW["HOST：memory_access_query<br/>Windows 连续区间、region 与改道边界"]
     VIEW --> FETCH{"本次取指去向"}
     FETCH -->|EMULATE| EXEC["按原宽度读取指令字节<br/>交原 UC 翻译与执行"]
-    FETCH -->|WINDOWS| ACCESS["唯一 context_switch 安装 GUEST<br/>实际访问及异常交 Windows"]
+    FETCH -->|GUARD| ACCESS["唯一 context_switch 安装 GUEST<br/>实际访问及异常交 Windows"]
     FETCH -->|FAULT| HOOK["原 UC 取指权限 hook<br/>重试 / 停止 / 未消费后投递系统"]
     FETCH -->|NATIVE| NATIVE["恢复 GUEST 现场及环境<br/>沿真实目标或原 Windows 调用帧继续"]
 ```
@@ -26,7 +26,7 @@ flowchart TD
     SOURCE{"本次访问来源"} -->|UC 自身故障| HOOK["原 invalid-memory hook"]
     HOOK -->|处理并要求重试| RETRY["重新读取 CPU、地址与页面视图"]
     HOOK -->|请求停止| STOP["原 UC 停止，不投递"]
-    HOOK -->|未处理| UCFAULT["runtime_memory_fault<br/>样本 PC + 实际故障片段地址<br/>退出内层并投递 Windows"]
+    HOOK -->|未处理| UCFAULT["win_memory_failure<br/>写入样本 PC 与实际故障片段地址<br/>退出后由 HOST 循环安排投递"]
     SOURCE -->|guard 或实际执行专用页的读| ACTUAL["按 GUEST CS 选择实际访存入口<br/>唯一 context_switch 安装 GUEST"]
     ACTUAL -->|正常完成| RESULT["交付实际读值或已完成写入<br/>不再次访问、不进入 invalid-memory hook"]
     ACTUAL -->|异常| WINDOWS["Windows 原分派<br/>消费一次性 guard、增长栈、搜索与展开"]
@@ -48,21 +48,13 @@ VirtualQuery(Ex)、NtQueryVirtualMemory 及其它样本内存 API 自身返回�
 
 区间查询类型及接口归 [uc_memory](uc_memory.md#区间访问视图)，本文件实现实际 GUEST 读写及交接。
 
-```c
-/* invalid-memory hook 未消费后，调用方用同一Uc同步后的样本PC、真实故障地址及原UC访问类别
- * 填写EXCEPTION_RECORD64，再由本入口写入 uc->win_exit（RUNTIME_EXIT_MEMORY_FAULT）并请求退出内层。
- * 跨页时故障地址取失败片段，不能用请求首址覆盖；ExceptionAddress取样本故障PC，
- * 不能取HOST helper或探测指令PC。系统记录由内层退出后的Windows投递消费。
- * uc/record 仅本次借用；记录随 win_exit 持有至 runtime_execute 消费，下一次事实覆盖。
- * 普通仿真 AV 使用首次机会投递；不为记录分配额外对象，不捕获 GUEST 原生异常。 */
-void runtime_memory_fault(uc_engine * uc, const EXCEPTION_RECORD64 * record);
-```
+invalid-memory hook 未消费后，Unicorn 补丁的 `win_memory_failure` 把系统记录直接写入 `uc->win_exit.memory_fault`，设置 `RUNTIME_EXIT_MEMORY_FAULT` 并退出内层。记录包含同步后的样本故障 PC、原 UC 访问类别和实际故障片段地址。外层 `runtime_execute` 消费该记录，按首次机会投递仿真访问违例。 [故障交接](../exception.md#函数控制流交接图)
 
 ```c
-/* memory.h：本线程 HOST、无项目锁、非 VEH；仅实际页面访问路径使用。
+/* access.h：本线程 HOST、无项目锁、非 VEH；仅实际页面访问路径使用。
  * 经唯一 context_switch 完成当次 GUEST 访问；正常返回交付实际结果，异常沿系统流程。 */
-uint64_t runtime_access_read(uc_engine * uc, gaddr_t address, unsigned size);
-void runtime_access_write(uc_engine * uc, gaddr_t address, unsigned size, uint64_t value);
+uint64_t memory_access_guest_read(uc_engine * uc, gaddr_t address, unsigned size);
+void memory_access_guest_write(uc_engine * uc, gaddr_t address, unsigned size, uint64_t value);
 ```
 ### 同属性跨页访问
 

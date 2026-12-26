@@ -10,13 +10,13 @@
 typedef struct runtime_atomic_value {
     uint64_t lo, hi; /* CAS的compare/new输入或observed输出；16字节用lo/hi，小宽度只用lo。 */
 } runtime_atomic_value_t;
-/* memory.h，调用方cputlb；本承载线程、无项目锁、非VEH。直接路径的R/W与对齐由实际TLB语义满足，宽度由当前HOST可执行的原子指令承担；其余使用既有GUEST实际CAS。 */
+/* atomic.h，调用方cputlb；本承载线程、无项目锁、非VEH。直接路径的R/W与对齐由实际TLB语义满足，宽度由当前HOST可执行的原子指令承担；其余使用既有GUEST实际CAS。 */
 /* observed 正常返回时为真实旧值。 */
 void runtime_atomic_cmpxchg_direct(uint64_t address, unsigned size,
     const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value, runtime_atomic_value_t * observed);
-/* wow64/runtime.h。PE32 HOST 进入 AMD64 HOST 执行直接 CAS，size 为 1/2/4/8/16 字节。
+/* wow64/memory/memory.h。PE32 HOST 进入 AMD64 HOST 执行直接 CAS，size 为 1/2/4/8/16 字节。
  * 操作数只借用至返回，observed 取得实际观察到的原值。 */
-void wow64_atomic_cmpxchg(gaddr_t address, unsigned size,
+void wow64_call_amd64_atomic_cmpxchg(gaddr_t address, unsigned size,
     const runtime_atomic_value_t *compare, const runtime_atomic_value_t *value,
     runtime_atomic_value_t *observed);
 /* 同承载线程进入GUEST执行一次真实CAS；正常返回交付observed，匹配由observed与compare判断；异常交系统。 */
@@ -48,7 +48,7 @@ sequenceDiagram
 compare/value/observed 借用覆盖真实往返，HOST 帧须保持存活；当前范围不考虑同一线程同时发生 NX 交接与 CAS。
 
 ```c
-/* memory.h 声明，atomic.c 实现；固定汇编调用点借用本次实参；HOST 现场直接定位配对环境的唯一槽。
+/* atomic.h 声明，atomic.c 实现；固定汇编调用点借用本次实参；HOST 现场直接定位配对环境的唯一槽。
  * 正常 CAS 完成后经 context_switch 交回该 HOST 帧，原生异常交 Windows。 */
 __declspec(noreturn) void runtime_atomic_guest(uintptr_t address, unsigned size,
     const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value,
@@ -60,11 +60,11 @@ __declspec(noreturn) void runtime_atomic_guest(uintptr_t address, unsigned size,
 __declspec(noreturn) void __fastcall context_atomic_call(
     const uintptr_t * arguments, uintptr_t origin_pc);
 
-/* wow64/runtime.h：PE32 HOST 只取 AMD64 CAS 固定入口的映像地址。 */
-extern const uint8_t wow64_guest_cmpxchg[];
+/* wow64/memory/memory.h：PE32 HOST 只取 AMD64 CAS 固定入口的映像地址。 */
+extern const uint8_t wow64_amd64_guest_cmpxchg[];
 ```
 
-PE32 内的 AMD64 GUEST 由 `wow64_guest_cmpxchg` 在原 GUEST 栈建立可展开的 AMD64 帧。RCX、RDX、R8、R9 交付完整目标 VA、字节数、compare 和 new，R10 携带 observed 指针，由入口写入 AMD64 第五参数位置。R11 交付原指令位置，供展开读取。入口调用已有的 `wow64_native_atomic_cmpxchg` 执行一次实际 CAS。正常完成后经 `wow64_context_return_host` 恢复本次 AMD64 HOST 续行，最后由原 PE32 HOST 调用帧消费 observed。三个操作数对象由本次 HOST 帧持有，实际 CAS 只在往返期间借用。 [AMD64 访存帧](access.md#guest-实际-abi-调用点)
+PE32 内的 AMD64 GUEST 由 `wow64_amd64_guest_cmpxchg` 在原 GUEST 栈建立可展开的 AMD64 帧。RCX、RDX、R8、R9 交付完整目标 VA、字节数、compare 和 new，R10 携带 observed 指针，由入口写入 AMD64 第五参数位置。R11 交付原指令位置，供展开读取。入口调用已有的 `wow64_amd64_atomic_cmpxchg` 执行一次实际 CAS。正常完成后经 `wow64_amd64_context_return_host` 恢复本次 AMD64 HOST 续行，最后由原 PE32 HOST 调用帧消费 observed。三个操作数对象由本次 HOST 帧持有，实际 CAS 只在往返期间借用。 [AMD64 访存帧](access.md#guest-实际-abi-调用点)
 
 ## 原子 RMW
 
@@ -162,8 +162,8 @@ static bool win_memory_invalid(CPUArchState *env, target_ulong address,
     unsigned size, uint64_t value, uintptr_t retaddr,
     uc_err error, bool *synced);
 /* hook 未处理后，先按 retaddr 同步本条样本 CPU，再以 error、真实故障片段地址
- * fault_address 和该 Uc 的本次样本 PC 填写 EXCEPTION_RECORD64；
- * 交 runtime_memory_fault 提交首轮投递并退出内层，不作为普通成功返回。
+ * fault_address 和该 Uc 的本次样本 PC 直接填写 uc->win_exit.memory_fault；
+ * 设置 RUNTIME_EXIT_MEMORY_FAULT 后退出内层，由 HOST 循环安排首次机会投递。
  * synced 决定是否还需由 retaddr 恢复本条现场，不保存故障包装或读取失败状态。hook 要求重试时重新读取其修改后的 CPU/地址/页面；
  * hook 请求停止时沿原 UC 停止分支返回，不投递旧故障记录。 */
 static void win_memory_failure(CPUArchState *env,
@@ -174,7 +174,7 @@ static void win_memory_fault_retry(CPUArchState *env, target_ulong address,
     uc_err error, uint64_t fault_address, bool *synced);
 /* 本次填充后按值取得连续同语义范围；相同 rw/fetch/redirect 的后续区间可合并到本次访问。
  * 取指的原生交接及 UC 故障 hook 在此消费；hook 返回重试重新查询，不跨回调借用 TLB 指针。 */
-static runtime_memory_view_t win_memory_access(CPUArchState *env, target_ulong address,
+static memory_access_view_t win_memory_access(CPUArchState *env, target_ulong address,
     unsigned size, TCGMemOpIdx oi, MMUAccessType type, uint64_t value,
     uintptr_t retaddr, bool *synced);
 /* 比较完整 lo/hi。 */

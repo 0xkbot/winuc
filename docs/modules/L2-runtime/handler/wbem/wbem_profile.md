@@ -1,6 +1,6 @@
 # WMI 固定类、属性与实例画像
 
-本页对应 `src/backend/runtime/handler/wbem/wbem_profile.c`，集中固定 schema、实例路径、属性生成与值日志；服务入口归 [wbem](wbem.md)，筛选和投影归 [wbem_query](wbem_query.md)。声明由 `wbem_int.h` 在 WMI 模块内共享，单文件辅助类型及算法留在实现文件。画像仍读取唯一 g_hardware_profile，输出类型、固定实例、调用时序和引用期限保持既有契约。
+本页对应 `src/backend/runtime/handler/wbem/wbem_profile.c`，集中固定 schema、实例路径、属性生成与值日志；服务入口归 [wbem](wbem.md)，筛选和投影归 [wbem_query](wbem_query.md)。声明由 `wbem_int.h` 在 WMI 模块内共享，单文件辅助类型及算法留在实现文件。画像仍读取唯一 hardware_profile，输出类型、固定实例、调用时序和引用期限保持既有契约。
 
 ## WMI 属性
 

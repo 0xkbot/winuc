@@ -1,0 +1,366 @@
+diff --git a/qemu/accel/tcg/atomic_template.h b/qemu/accel/tcg/atomic_template.h
+index 1b70aa4..883e358 100644
+--- a/qemu/accel/tcg/atomic_template.h
++++ b/qemu/accel/tcg/atomic_template.h
+@@ -57,6 +57,30 @@
+ # define ABI_TYPE  uint32_t
+ #endif
+ 
++/* Managed helpers use one width-correct shared-memory RMW, including its hooks. */
++#if DATA_SIZE == 16
++# define WIN_VALUE(V) ((runtime_atomic_value_t){int128_getlo(V), int128_gethi(V)})
++# define WIN_RESULT(V) int128_make128((V).lo, (V).hi)
++#else
++# define WIN_VALUE(V) ((runtime_atomic_value_t){(DATA_TYPE)(V), 0})
++# define WIN_RESULT(V) ((ABI_TYPE)(V).lo)
++#endif
++/**
++ * @brief 为受管 Uc 完成一次真实原子访存及相应 hook，从外层 helper 返回指定结果。
++ * @param OP 受管原子操作编号。
++ * @param CMP 比较交换使用的期望原值。
++ * @param VALUE 参与计算的新值或操作数。
++ * @param NEW 真时返回提交值，假时返回原观测值。
++ */
++#define WIN_ATOMIC_RETURN(OP, CMP, VALUE, NEW) do {                    \
++    if (env->uc->win) {                                                \
++        win_atomic_result_t win_result = win_atomic_memory(env, addr,  \
++            DATA_SIZE, OP, CMP, VALUE, oi, WIN_ATOMIC_RETADDR);         \
++        runtime_atomic_value_t win_value = (NEW) ? win_result.new_value : win_result.old_value; \
++        return WIN_RESULT(win_value);                                 \
++    }                                                                 \
++} while (0)
++
+ /* Define host-endian atomic operations.  Note that END is used within
+    the ATOMIC_NAME macro, and redefined below.  */
+ #if DATA_SIZE == 1
+@@ -67,9 +91,18 @@
+ # define END  _le
+ #endif
+ 
++/**
++ * @brief 生成使用内存本机字节序的原子比较交换入口。
++ * @param env 当前 GUEST CPU 状态。
++ * @param addr 原子访存的 GUEST 地址。
++ * @param cmpv 期望的原内存值。
++ * @param newv 比较相等时写入的值。
++ * @return 内存原值。EXTRA_ARGS 按实例化方式提供访存属性或真实返回地址。
++ */
+ ABI_TYPE ATOMIC_NAME(cmpxchg)(CPUArchState *env, target_ulong addr,
+                               ABI_TYPE cmpv, ABI_TYPE newv EXTRA_ARGS)
+ {
++    WIN_ATOMIC_RETURN(WIN_ATOMIC_CMPXCHG, WIN_VALUE(cmpv), WIN_VALUE(newv), false);
+     ATOMIC_MMU_DECLS;
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;
+     DATA_TYPE ret;
+@@ -78,7 +111,7 @@ ABI_TYPE ATOMIC_NAME(cmpxchg)(CPUArchState *env, target_ulong addr,
+     ret = atomic16_cmpxchg(haddr, cmpv, newv);
+ #else
+ #ifdef _MSC_VER
+-    ret = atomic_cmpxchg__nocheck((long *)haddr, cmpv, newv);
++    ret = atomic_cmpxchg__nocheck((long *)haddr, (long)cmpv, (long)newv);
+ #else
+     ret = atomic_cmpxchg__nocheck(haddr, cmpv, newv);
+ #endif
+@@ -110,9 +143,17 @@ void ATOMIC_NAME(st)(CPUArchState *env, target_ulong addr,
+ }
+ #endif
+ #else
++/**
++ * @brief 生成使用内存本机字节序的原子交换入口。
++ * @param env 当前 GUEST CPU 状态。
++ * @param addr 原子访存的 GUEST 地址。
++ * @param val 要写入的值。
++ * @return 内存原值。EXTRA_ARGS 按实例化方式提供访存属性或真实返回地址。
++ */
+ ABI_TYPE ATOMIC_NAME(xchg)(CPUArchState *env, target_ulong addr,
+                            ABI_TYPE val EXTRA_ARGS)
+ {
++    WIN_ATOMIC_RETURN(WIN_ATOMIC_XCHG, ((runtime_atomic_value_t){0}), WIN_VALUE(val), false);
+     ATOMIC_MMU_DECLS;
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;
+     DATA_TYPE ret;
+@@ -125,22 +166,38 @@ ABI_TYPE ATOMIC_NAME(xchg)(CPUArchState *env, target_ulong addr,
+ }
+ 
+ #ifdef _MSC_VER
+-#define GEN_ATOMIC_HELPER(X)                                        \
++/**
++ * @brief 生成按指定字节序执行原子读改写的访存 helper。
++ * @param X 生成函数名的操作部分。
++ * @param OP 受管实例使用的原子操作编号。
++ * @param NEW 为真时返回提交值，为假时返回原观测值。
++ * @return 所生成的函数接受 CPU 状态 env、GUEST 地址 addr、操作数 val 及调用点的访存属性和返回地址。
++ */
++#define GEN_ATOMIC_HELPER(X, OP, NEW)                                        \
+ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+                         ABI_TYPE val EXTRA_ARGS)                    \
+ {                                                                   \
++    WIN_ATOMIC_RETURN(OP, ((runtime_atomic_value_t){0}), WIN_VALUE(val), NEW); \
+     ATOMIC_MMU_DECLS;                                               \
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;                           \
+     DATA_TYPE ret;                                                  \
+-    ret = atomic_##X((long *)haddr, val);                           \
++    ret = atomic_##X((long *)haddr, (long)val);                           \
+     ATOMIC_MMU_CLEANUP;                                             \
+     return ret;                                                     \
+ }
+ #else
+-#define GEN_ATOMIC_HELPER(X)                                        \
++/**
++ * @brief 生成使用编译器原子操作的访存 helper，受管路径沿同一原子访存入口。
++ * @param X 生成函数名的操作部分。
++ * @param OP 受管实例使用的原子操作编号。
++ * @param NEW 为真时返回提交值，为假时返回原观测值。
++ * @details 生成的函数接收 CPU 状态 env、GUEST 地址 addr、操作数 val 和调用点附加实参。
++ */
++#define GEN_ATOMIC_HELPER(X, OP, NEW)                                        \
+ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+                         ABI_TYPE val EXTRA_ARGS)                    \
+ {                                                                   \
++    WIN_ATOMIC_RETURN(OP, ((runtime_atomic_value_t){0}), WIN_VALUE(val), NEW); \
+     ATOMIC_MMU_DECLS;                                               \
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;                           \
+     DATA_TYPE ret;                                                  \
+@@ -150,14 +207,14 @@ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+ }
+ #endif
+ 
+-GEN_ATOMIC_HELPER(fetch_add)
+-GEN_ATOMIC_HELPER(fetch_and)
+-GEN_ATOMIC_HELPER(fetch_or)
+-GEN_ATOMIC_HELPER(fetch_xor)
+-GEN_ATOMIC_HELPER(add_fetch)
+-GEN_ATOMIC_HELPER(and_fetch)
+-GEN_ATOMIC_HELPER(or_fetch)
+-GEN_ATOMIC_HELPER(xor_fetch)
++GEN_ATOMIC_HELPER(fetch_add, WIN_ATOMIC_ADD, false)
++GEN_ATOMIC_HELPER(fetch_and, WIN_ATOMIC_AND, false)
++GEN_ATOMIC_HELPER(fetch_or, WIN_ATOMIC_OR, false)
++GEN_ATOMIC_HELPER(fetch_xor, WIN_ATOMIC_XOR, false)
++GEN_ATOMIC_HELPER(add_fetch, WIN_ATOMIC_ADD, true)
++GEN_ATOMIC_HELPER(and_fetch, WIN_ATOMIC_AND, true)
++GEN_ATOMIC_HELPER(or_fetch, WIN_ATOMIC_OR, true)
++GEN_ATOMIC_HELPER(xor_fetch, WIN_ATOMIC_XOR, true)
+ 
+ #undef GEN_ATOMIC_HELPER
+ 
+@@ -168,10 +225,21 @@ GEN_ATOMIC_HELPER(xor_fetch)
+  * Trace this load + RMW loop as a single RMW op. This way, regardless
+  * of CF_PARALLEL's value, we'll trace just a read and a write.
+  */
+-#define GEN_ATOMIC_HELPER_FN(X, FN, XDATA_TYPE, RET)                \
++/**
++ * @brief 生成使用运算表达式更新内存的原子 helper。
++ * @param X 生成函数名的操作部分。
++ * @param FN 由旧值和操作数得到新值的运算。
++ * @param XDATA_TYPE 参与运算的有符号或无符号数据类型。
++ * @param RET 普通原子路径要返回的局部值表达式。
++ * @param OP 受管实例使用的原子操作编号。
++ * @param NEW 受管实例是否返回提交后的值。
++ * @return 所生成的函数接受 CPU 状态 env、GUEST 地址 addr、操作数 xval 及调用点的附加参数。
++ */
++#define GEN_ATOMIC_HELPER_FN(X, FN, XDATA_TYPE, RET, OP, NEW)                \
+ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+                         ABI_TYPE xval EXTRA_ARGS)                   \
+ {                                                                   \
++    WIN_ATOMIC_RETURN(OP, ((runtime_atomic_value_t){0}), WIN_VALUE(xval), NEW); \
+     ATOMIC_MMU_DECLS;                                               \
+     XDATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;                          \
+     XDATA_TYPE cmp, old, new, val = xval;                           \
+@@ -186,15 +254,15 @@ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+     return RET;                                                     \
+ }
+ 
+-GEN_ATOMIC_HELPER_FN(fetch_smin, MIN, SDATA_TYPE, old)
+-GEN_ATOMIC_HELPER_FN(fetch_umin, MIN,  DATA_TYPE, old)
+-GEN_ATOMIC_HELPER_FN(fetch_smax, MAX, SDATA_TYPE, old)
+-GEN_ATOMIC_HELPER_FN(fetch_umax, MAX,  DATA_TYPE, old)
++GEN_ATOMIC_HELPER_FN(fetch_smin, MIN, SDATA_TYPE, old, WIN_ATOMIC_SMIN, false)
++GEN_ATOMIC_HELPER_FN(fetch_umin, MIN,  DATA_TYPE, old, WIN_ATOMIC_UMIN, false)
++GEN_ATOMIC_HELPER_FN(fetch_smax, MAX, SDATA_TYPE, old, WIN_ATOMIC_SMAX, false)
++GEN_ATOMIC_HELPER_FN(fetch_umax, MAX,  DATA_TYPE, old, WIN_ATOMIC_UMAX, false)
+ 
+-GEN_ATOMIC_HELPER_FN(smin_fetch, MIN, SDATA_TYPE, new)
+-GEN_ATOMIC_HELPER_FN(umin_fetch, MIN,  DATA_TYPE, new)
+-GEN_ATOMIC_HELPER_FN(smax_fetch, MAX, SDATA_TYPE, new)
+-GEN_ATOMIC_HELPER_FN(umax_fetch, MAX,  DATA_TYPE, new)
++GEN_ATOMIC_HELPER_FN(smin_fetch, MIN, SDATA_TYPE, new, WIN_ATOMIC_SMIN, true)
++GEN_ATOMIC_HELPER_FN(umin_fetch, MIN,  DATA_TYPE, new, WIN_ATOMIC_UMIN, true)
++GEN_ATOMIC_HELPER_FN(smax_fetch, MAX, SDATA_TYPE, new, WIN_ATOMIC_SMAX, true)
++GEN_ATOMIC_HELPER_FN(umax_fetch, MAX,  DATA_TYPE, new, WIN_ATOMIC_UMAX, true)
+ 
+ #undef GEN_ATOMIC_HELPER_FN
+ #endif /* DATA SIZE >= 16 */
+@@ -211,9 +279,18 @@ GEN_ATOMIC_HELPER_FN(umax_fetch, MAX,  DATA_TYPE, new)
+ # define END  _be
+ #endif
+ 
++/**
++ * @brief 生成需要按 GUEST 字节序交换的原子比较交换入口。
++ * @param env 当前 GUEST CPU 状态。
++ * @param addr 原子访存的 GUEST 地址。
++ * @param cmpv 期望的原内存值。
++ * @param newv 比较相等时写入的值。
++ * @return GUEST 字节序下的内存原值。EXTRA_ARGS 提供调用点的访存属性或真实返回地址。
++ */
+ ABI_TYPE ATOMIC_NAME(cmpxchg)(CPUArchState *env, target_ulong addr,
+                               ABI_TYPE cmpv, ABI_TYPE newv EXTRA_ARGS)
+ {
++    WIN_ATOMIC_RETURN(WIN_ATOMIC_CMPXCHG, WIN_VALUE(cmpv), WIN_VALUE(newv), false);
+     ATOMIC_MMU_DECLS;
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;
+     DATA_TYPE ret;
+@@ -221,7 +298,7 @@ ABI_TYPE ATOMIC_NAME(cmpxchg)(CPUArchState *env, target_ulong addr,
+     ret = atomic16_cmpxchg(haddr, BSWAP(cmpv), BSWAP(newv));
+ #else
+ #ifdef _MSC_VER
+-    ret = atomic_cmpxchg__nocheck((long *)haddr, BSWAP(cmpv), BSWAP(newv));
++    ret = atomic_cmpxchg__nocheck((long *)haddr, (long)BSWAP(cmpv), (long)BSWAP(newv));
+ #else
+     ret = atomic_cmpxchg__nocheck(haddr, BSWAP(cmpv), BSWAP(newv));
+ #endif
+@@ -254,9 +331,17 @@ void ATOMIC_NAME(st)(CPUArchState *env, target_ulong addr,
+ }
+ #endif
+ #else
++/**
++ * @brief 生成需要按 GUEST 字节序交换的原子交换入口。
++ * @param env 当前 GUEST CPU 状态。
++ * @param addr 原子访存的 GUEST 地址。
++ * @param val 要写入的值。
++ * @return GUEST 字节序下的内存原值。EXTRA_ARGS 提供调用点的访存属性或真实返回地址。
++ */
+ ABI_TYPE ATOMIC_NAME(xchg)(CPUArchState *env, target_ulong addr,
+                            ABI_TYPE val EXTRA_ARGS)
+ {
++    WIN_ATOMIC_RETURN(WIN_ATOMIC_XCHG, ((runtime_atomic_value_t){0}), WIN_VALUE(val), false);
+     ATOMIC_MMU_DECLS;
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;
+     ABI_TYPE ret;
+@@ -267,22 +352,38 @@ ABI_TYPE ATOMIC_NAME(xchg)(CPUArchState *env, target_ulong addr,
+ }
+ 
+ #ifdef _MSC_VER
+-#define GEN_ATOMIC_HELPER(X)                                        \
++/**
++ * @brief 生成按指定字节序执行原子读改写的访存 helper。
++ * @param X 生成函数名的操作部分。
++ * @param OP 受管实例使用的原子操作编号。
++ * @param NEW 为真时返回提交值，为假时返回原观测值。
++ * @return 所生成的函数接受 CPU 状态 env、GUEST 地址 addr、操作数 val 及调用点的访存属性和返回地址。
++ */
++#define GEN_ATOMIC_HELPER(X, OP, NEW)                                        \
+ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+                         ABI_TYPE val EXTRA_ARGS)                    \
+ {                                                                   \
++    WIN_ATOMIC_RETURN(OP, ((runtime_atomic_value_t){0}), WIN_VALUE(val), NEW); \
+     ATOMIC_MMU_DECLS;                                               \
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;                           \
+     DATA_TYPE ret;                                                  \
+-    ret = atomic_##X((long *)haddr, BSWAP(val));                    \
++    ret = atomic_##X((long *)haddr, (long)BSWAP(val));                    \
+     ATOMIC_MMU_CLEANUP;                                             \
+     return BSWAP(ret);                                              \
+ }
+ #else
+-#define GEN_ATOMIC_HELPER(X)                                        \
++/**
++ * @brief 生成使用编译器原子操作的访存 helper，受管路径沿同一原子访存入口。
++ * @param X 生成函数名的操作部分。
++ * @param OP 受管实例使用的原子操作编号。
++ * @param NEW 为真时返回提交值，为假时返回原观测值。
++ * @details 生成的函数接收 CPU 状态 env、GUEST 地址 addr、操作数 val 和调用点附加实参。
++ */
++#define GEN_ATOMIC_HELPER(X, OP, NEW)                                        \
+ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+                         ABI_TYPE val EXTRA_ARGS)                    \
+ {                                                                   \
++    WIN_ATOMIC_RETURN(OP, ((runtime_atomic_value_t){0}), WIN_VALUE(val), NEW); \
+     ATOMIC_MMU_DECLS;                                               \
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;                           \
+     DATA_TYPE ret;                                                  \
+@@ -292,12 +393,12 @@ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+ }
+ #endif
+ 
+-GEN_ATOMIC_HELPER(fetch_and)
+-GEN_ATOMIC_HELPER(fetch_or)
+-GEN_ATOMIC_HELPER(fetch_xor)
+-GEN_ATOMIC_HELPER(and_fetch)
+-GEN_ATOMIC_HELPER(or_fetch)
+-GEN_ATOMIC_HELPER(xor_fetch)
++GEN_ATOMIC_HELPER(fetch_and, WIN_ATOMIC_AND, false)
++GEN_ATOMIC_HELPER(fetch_or, WIN_ATOMIC_OR, false)
++GEN_ATOMIC_HELPER(fetch_xor, WIN_ATOMIC_XOR, false)
++GEN_ATOMIC_HELPER(and_fetch, WIN_ATOMIC_AND, true)
++GEN_ATOMIC_HELPER(or_fetch, WIN_ATOMIC_OR, true)
++GEN_ATOMIC_HELPER(xor_fetch, WIN_ATOMIC_XOR, true)
+ 
+ #undef GEN_ATOMIC_HELPER
+ 
+@@ -308,10 +409,21 @@ GEN_ATOMIC_HELPER(xor_fetch)
+  * Trace this load + RMW loop as a single RMW op. This way, regardless
+  * of CF_PARALLEL's value, we'll trace just a read and a write.
+  */
+-#define GEN_ATOMIC_HELPER_FN(X, FN, XDATA_TYPE, RET)                \
++/**
++ * @brief 生成使用运算表达式更新内存的原子 helper。
++ * @param X 生成函数名的操作部分。
++ * @param FN 由旧值和操作数得到新值的运算。
++ * @param XDATA_TYPE 参与运算的有符号或无符号数据类型。
++ * @param RET 普通原子路径要返回的局部值表达式。
++ * @param OP 受管实例使用的原子操作编号。
++ * @param NEW 受管实例是否返回提交后的值。
++ * @return 所生成的函数接受 CPU 状态 env、GUEST 地址 addr、操作数 xval 及调用点的附加参数。
++ */
++#define GEN_ATOMIC_HELPER_FN(X, FN, XDATA_TYPE, RET, OP, NEW)                \
+ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+                         ABI_TYPE xval EXTRA_ARGS)                   \
+ {                                                                   \
++    WIN_ATOMIC_RETURN(OP, ((runtime_atomic_value_t){0}), WIN_VALUE(xval), NEW); \
+     ATOMIC_MMU_DECLS;                                               \
+     XDATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;                          \
+     XDATA_TYPE ldo, ldn, old, new, val = xval;                      \
+@@ -326,21 +438,21 @@ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
+     return RET;                                                     \
+ }
+ 
+-GEN_ATOMIC_HELPER_FN(fetch_smin, MIN, SDATA_TYPE, old)
+-GEN_ATOMIC_HELPER_FN(fetch_umin, MIN,  DATA_TYPE, old)
+-GEN_ATOMIC_HELPER_FN(fetch_smax, MAX, SDATA_TYPE, old)
+-GEN_ATOMIC_HELPER_FN(fetch_umax, MAX,  DATA_TYPE, old)
++GEN_ATOMIC_HELPER_FN(fetch_smin, MIN, SDATA_TYPE, old, WIN_ATOMIC_SMIN, false)
++GEN_ATOMIC_HELPER_FN(fetch_umin, MIN,  DATA_TYPE, old, WIN_ATOMIC_UMIN, false)
++GEN_ATOMIC_HELPER_FN(fetch_smax, MAX, SDATA_TYPE, old, WIN_ATOMIC_SMAX, false)
++GEN_ATOMIC_HELPER_FN(fetch_umax, MAX,  DATA_TYPE, old, WIN_ATOMIC_UMAX, false)
+ 
+-GEN_ATOMIC_HELPER_FN(smin_fetch, MIN, SDATA_TYPE, new)
+-GEN_ATOMIC_HELPER_FN(umin_fetch, MIN,  DATA_TYPE, new)
+-GEN_ATOMIC_HELPER_FN(smax_fetch, MAX, SDATA_TYPE, new)
+-GEN_ATOMIC_HELPER_FN(umax_fetch, MAX,  DATA_TYPE, new)
++GEN_ATOMIC_HELPER_FN(smin_fetch, MIN, SDATA_TYPE, new, WIN_ATOMIC_SMIN, true)
++GEN_ATOMIC_HELPER_FN(umin_fetch, MIN,  DATA_TYPE, new, WIN_ATOMIC_UMIN, true)
++GEN_ATOMIC_HELPER_FN(smax_fetch, MAX, SDATA_TYPE, new, WIN_ATOMIC_SMAX, true)
++GEN_ATOMIC_HELPER_FN(umax_fetch, MAX,  DATA_TYPE, new, WIN_ATOMIC_UMAX, true)
+ 
+ /* Note that for addition, we need to use a separate cmpxchg loop instead
+    of bswaps for the reverse-host-endian helpers.  */
+ #define ADD(X, Y)   (X + Y)
+-GEN_ATOMIC_HELPER_FN(fetch_add, ADD, DATA_TYPE, old)
+-GEN_ATOMIC_HELPER_FN(add_fetch, ADD, DATA_TYPE, new)
++GEN_ATOMIC_HELPER_FN(fetch_add, ADD, DATA_TYPE, old, WIN_ATOMIC_ADD, false)
++GEN_ATOMIC_HELPER_FN(add_fetch, ADD, DATA_TYPE, new, WIN_ATOMIC_ADD, true)
+ #undef ADD
+ 
+ #undef GEN_ATOMIC_HELPER_FN
+@@ -349,6 +461,10 @@ GEN_ATOMIC_HELPER_FN(add_fetch, ADD, DATA_TYPE, new)
+ #undef END
+ #endif /* DATA_SIZE > 1 */
+ 
++#undef WIN_ATOMIC_RETURN
++#undef WIN_VALUE
++#undef WIN_RESULT
++
+ #undef BSWAP
+ #undef ABI_TYPE
+ #undef DATA_TYPE

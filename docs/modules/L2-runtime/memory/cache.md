@@ -7,7 +7,7 @@
 ## 缓存变更发布接口
 
 ```c
-/* memory.h：HOST/GUEST，调用方不持项目锁，且不在 VEH 回调中执行；按统一内部接口普通发布实际变更，不操作其它实例的缓存、不切域。 */
+/* cache.h：HOST/GUEST，调用方不持项目锁，且不在 VEH 回调中执行；按统一内部接口普通发布实际变更，不操作其它实例的缓存、不切域。 */
 /* address/size 为实际完成或已尝试写入的范围；发布者只借用值，可短暂等待 cache 叶锁，分配失败沿 common。
  * 跨度页数超过 CACHE_RANGE_PAGE_LIMIT 时按全清事件发布，失效成本不随地址跨度增长。 */
 void runtime_cache_invalidate(uint64_t address, uint64_t size);
@@ -22,26 +22,24 @@ void runtime_cache_flush(void);
 ## 缓存事件与登记内部声明
 
 ```c
-/* memory.h：cache 发布与 Unicorn 内部缓存请求共用相同页数阈值，超过时全清。 */
+/* cache.h：cache 发布与 Unicorn 内部缓存请求共用相同页数阈值，超过时全清。 */
 enum { CACHE_RANGE_PAGE_LIMIT = 0x400 };
 /* cache.c 文件私有常量：登记节点未消费事件达到上限时折叠为该 Uc 的全清请求。 */
 enum { CACHE_PENDING_LIMIT = 64 };
-/* runtime 内部事件；对象及链指针使用承载 ABI 宽度，范围与读者数保留声明的数值宽度和所需对齐。
- * 发布后范围不再修改，readers 在 cache 叶锁下消费。 */
+/* 向登记的 Uc 发布的一次缓存失效。 */
 typedef struct runtime_cache_event {
-    struct runtime_cache_event * next;
-    uint64_t begin, end; /* 实际变更生产的半开区间；发布后只读，所属 Uc 同步消费。 */
-    uint64_t readers; /* 实际领取事件的 Uc 数，含所属 HOST 正在消费的引用。 */
-    bool all; /* 全清事件置 true：覆盖共享 section 的执行别名，或范围超过页数上限升级；普通范围不合并不相交修改，只失效相交 TB。 */
+    struct runtime_cache_event * next; /* 事件链的下一项，在缓存叶锁内串接。 */
+    uint64_t begin, end; /* 发布后只读的变更半开区间。 */
+    uint64_t readers; /* 尚未归还的 Uc 引用数，含正在消费的引用，由缓存叶锁保护。 */
+    bool all; /* 为 true 时失效全部 TB 和 TLB。 */
 } runtime_cache_event_t;
-/* 缓存登记节点位于静态 TLS 内嵌的 runtime_thread_record_t.cache。发布者与所属 HOST 在 cache 叶锁内移交请求；
- * HOST 可先读 pending 的空值，无需取得叶锁。Uc 由所属记录的 runtime_thread_uc 提供。 */
+/* 将线程的 Uc 接入缓存失效发布链。 */
 typedef struct runtime_cache_registration {
-    struct runtime_cache_registration * next;
-    _Atomic(runtime_cache_event_t *) pending; /* NULL、事件链首项或本 Uc 全清标记。 */
+    struct runtime_cache_registration * next; /* 在缓存叶锁内维护的下一条借用节点。 */
+    _Atomic(struct runtime_cache_event *) pending; /* 待消费链首或本 Uc 全清标记，NULL 表示无请求。 */
 } runtime_cache_registration_t;
 
-/* memory.h：uc 必须属于本承载线程；无请求不变更缓存。 */
+/* cache.h：uc 必须属于本承载线程；无请求不变更缓存。 */
 void runtime_cache_sync(uc_engine * uc);
 ```
 
@@ -160,7 +158,7 @@ bool uc_win_page_has_code(struct uc_struct *uc, uint64_t page);
 
 ## 页面与执行边界
 
-Windows 提交、R/W、guard 与 region 逻辑 X 由 runtime_memory_query 按连续区间交付，在原 UC 的页级 TLB 填充及实际访存路径消费。CPUIOTLBEntry 的 win_size、win_fetch 和 win_page 只交付本次填充结果；代码页成员及 watchpoint 仍按页消费。慢路径写入在每个实际覆盖页入口取一次代码成员，命中时按实际重叠字节执行精确失效。失效范围由已有 `PageDesc` 与 UC 失效流程消费，撤销相交 TB 及直链。下次访问按实际页面状态重新填充 TLB。
+Windows 提交、R/W、guard 与 region 逻辑 X 由 memory_access_query 按连续区间交付，在原 UC 的页级 TLB 填充及实际访存路径消费。CPUIOTLBEntry 的 win_size、win_fetch 和 win_page 只交付本次填充结果；代码页成员及 watchpoint 仍按页消费。慢路径写入在每个实际覆盖页入口取一次代码成员，命中时按实际重叠字节执行精确失效。失效范围由已有 `PageDesc` 与 UC 失效流程消费，撤销相交 TB 及直链。下次访问按实际页面状态重新填充 TLB。
 
 接管实例的页键与失效范围保持完整 64 位宽度。范围迭代以本次实际处理的区间末端推进并在请求末端结束；最高地址页不能因页边界加法回绕到零后继续扫描整个地址空间。范围事件的跨度受 `CACHE_RANGE_PAGE_LIMIT` 约束，超过时按全清事件发布；失效成本不随地址跨度或地址空间大小增长。UC 内部缓存请求产生的范围也遵循同一失效契约，不作为样本参数拒绝。
 

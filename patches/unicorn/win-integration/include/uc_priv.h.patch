@@ -1,0 +1,187 @@
+diff --git a/include/uc_priv.h b/include/uc_priv.h
+index 0be8bcf..fa20d00 100644
+--- a/include/uc_priv.h
++++ b/include/uc_priv.h
+@@ -11,6 +11,7 @@
+ #include "qemu.h"
+ #include "qemu/xxhash.h"
+ #include "unicorn/unicorn.h"
++#include "backend/runtime/execute.h"
+ #include "list.h"
+ 
+ // The max recursive nested uc_emu_start levels
+@@ -147,7 +148,7 @@ typedef void (*uc_tcg_flush_tlb)(struct uc_struct *uc);
+ 
+ // Invalidate the TB at given address
+ typedef void (*uc_invalidate_tb_t)(struct uc_struct *uc, uint64_t start,
+-                                   size_t len);
++                                   uint64_t len);
+ 
+ // Request generating TB at given address
+ typedef uc_err (*uc_gen_tb_t)(struct uc_struct *uc, uint64_t pc, uc_tb *out_tb);
+@@ -269,8 +270,108 @@ static inline bool _hook_exists_bounded(struct list_item *cur, uint64_t addr)
+ typedef struct TargetPageBits TargetPageBits;
+ typedef struct TCGContext TCGContext;
+ 
++/* Windows 接管的寄存器访问规则，供内部 Uc 和 context 访问使用。 */
++#define UC_MODE_WIN_MANAGED (1U << 30)
++#define UC_MODE_WIN_CONTEXT (1U << 29)
++#define UC_MODE_WIN_PRIVATE_GDT (1U << 28)
++
++/* 集成补丁：Unicorn 内部及其与 Windows 后端协作的函数。 */
++/**
++ * @brief 设置内层退出请求并通知当前 CPU。
++ * @param uc 当前执行线程正在运行的接管实例。
++ */
++void uc_win_request_exit(struct uc_struct *uc);
++/**
++ * @brief 将 Windows CPU 快照导入受管逻辑 CPU，并处理其自有 GDT 地址。
++ * @param uc 接受快照的 Uc。
++ * @param context 保存的 CPU 快照。
++ * @return 导入结果的 Unicorn 错误码。
++ */
++uc_err uc_win_context_restore(struct uc_struct *uc, uc_context *context);
++/**
++ * @brief 销毁已完成外层关闭处理的 Unicorn 实例和自有 CPU 资源。
++ * @param uc 待销毁的实例，调用后引用失效。
++ * @return Unicorn 关闭结果。
++ */
++uc_err uc_destroy(struct uc_struct *uc); /* Internal resource-only destruction. */
++/**
++ * @brief 创建逻辑 CPU 并完成本次延迟初始化。
++ * @param uc 尚未完成初始化的 Uc。
++ * @param start 接管实例的 GUEST 初态来源。
++ * @return Unicorn 初始化结果。
++ */
++uc_err uc_init_engine(struct uc_struct *uc, runtime_guest_start_t start);
++/**
++ * @brief 为受管 x86 架构 CPU 安装默认用户段、CPL 及浮点初态。
++ * @param uc 正在初始化的 Uc。
++ * @param teb 当前配对线程借出的真实 TEB。
++ */
++void uc_win_cpu_attach(struct uc_struct *uc, const BYTE *teb);
++/* Install the carrier ABI's CS, PC, SP and register arguments for a fresh RUN frame. */
++/**
++ * @brief 给新 RUN 调用帧安装承载 ABI 的 CS、PC、SP 和参数寄存器。
++ * @param uc 待准备的受管 Uc。
++ * @param pc GUEST 目标起始 VA。
++ * @param sp 已组装的 GUEST 栈顶。
++ * @param amd64_args AMD64 参数寄存器槽数组，x86 路径使用已有参数栈。
++ */
++void uc_x86_prepare_run(struct uc_struct *uc, uintptr_t pc, uintptr_t sp, const uintptr_t *amd64_args);
++/* Install or end the current RUN target's until/timeout limits. */
++/**
++ * @brief 更新当前 RUN 目标的地址限制，启动或结束目标计时。
++ * @param uc 正在执行公开 RUN 的实例。
++ * @param until 可选的 GUEST 停止 VA，零表示无地址限制。
++ * @param timeout 新目标的计时预算，单位微秒，零表示不启动计时线程。
++ */
++void uc_win_run_target(struct uc_struct *uc, uint64_t until, uint64_t timeout);
++struct runtime_cpu_state;
++/* 接管实例 CPU 状态整体读写：通用寄存器、PC、EFLAGS、x87/SSE（FXSAVE 映像）与 YMM 上半部（env 的 CONTEXT 导出/导入） */
++/**
++ * @brief 提供逻辑 CPU 的 CPUID 查询结果。
++ * @param uc 持有逻辑 CPU 的 Uc。
++ * @param leaf CPUID 主叶号。
++ * @param sub 输入子叶号。
++ * @param regs 按 EAX、EBX、ECX、EDX 顺序输出四个值的数组。
++ */
++void uc_win_cpuid(struct uc_struct *uc, unsigned leaf, unsigned sub, unsigned regs[4]);
++/**
++ * @brief 导出受管逻辑 CPU 的寄存器及扩展状态。
++ * @param uc 被读取的 Uc。
++ * @param state 接收当前 CPU 现场的输出结构。
++ */
++void uc_win_cpu_state_get(struct uc_struct *uc, struct runtime_cpu_state *state);
++/**
++ * @brief 用输入现场更新受管逻辑 CPU 的寄存器和扩展状态。
++ * @param uc 接收状态的 Uc。
++ * @param state 保存通用寄存器、段、标志及浮点和向量现场的输入结构。
++ */
++void uc_win_cpu_state_set(struct uc_struct *uc, const struct runtime_cpu_state *state);
++
++typedef enum uc_win_image_kind {
++    UC_WIN_IMAGE_NONE,
++    UC_WIN_IMAGE_PE_EXE,
++    UC_WIN_IMAGE_PE_DLL,
++    UC_WIN_IMAGE_RAW,
++} uc_win_image_kind_t;
++
+ struct uc_struct {
+     uc_arch arch;
++    bool win; /* Windows 接管分支；资源直接归 Uc 或线程模块。 */
++    gaddr_t win_stack_allocation_base;
++    gaddr_t win_image_base;
++    gaddr_t win_entry;
++    uc_win_image_kind_t win_image_kind;
++    uintptr_t *win_image_identity_slot;
++    uintptr_t win_image_identity_original;
++    bool win_run; /* Current public RUN control only; cleared before a later emu_start. */
++    bool win_exits_pending; /* HOST must invalidate blocks at the active exit boundaries. */
++    uint64_t win_run_target_ns; /* Start time until timer join, then elapsed target time. */
++#ifdef _WIN32
++    void *win_timer_done; /* Current managed timeout completion event; released after join. */
++#endif
++    runtime_exit_input_t win_exit;
++    void *win_gdt;            // x86接管CPU取得的平台段描述符存储，CPU释放时归还
++    size_t win_gdt_size;
+     uc_mode mode;
+     uc_err errnum; // qemu/cpu-exec.c
+     AddressSpace address_space_memory;
+@@ -417,6 +518,7 @@ struct uc_struct {
+     sigjmp_buf jmp_bufs[UC_MAX_NESTED_LEVEL]; // To support nested uc_emu_start
+     int nested_level;                         // Current nested_level
+ 
++    unsigned tb_flush_count; /* Existing TB flush generation, kept with its Uc consumers. */
+     struct TranslationBlock *last_tb; // The real last tb we executed.
+ 
+     FlatView *empty_view; // Static function variable moved from flatviews_init
+@@ -430,6 +532,17 @@ struct uc_struct {
+     bool skip_sync_pc_on_exit;
+ };
+ 
++/* 接管实例按本位数寄存器集合访问；附加位只选择段访问路径。 */
++/**
++ * @brief 取得寄存器访问使用的模式及 Windows 接管标记。
++ * @param uc 提供构建模式和接管属性的 Uc。
++ * @return 传给寄存器访问实现的模式位组合。
++ */
++static inline int uc_reg_mode(const uc_engine *uc)
++{
++    return uc->win ? (int)(uc->mode | UC_MODE_WIN_MANAGED) : (int)uc->mode;
++}
++
+ // Metadata stub for the variable-size cpu context used with uc_context_*()
+ struct uc_context {
+     size_t context_size;  // size of the real internal context structure
+@@ -439,7 +552,11 @@ struct uc_context {
+     bool ramblock_freed;  // wheter there was a some ramblock freed
+     RAMBlock *last_block; // The last element of the ramblock list
+     FlatView *fv;         // The current flatview of the memory
++#ifdef _WIN32
++    QEMU_ALIGN(16, char data[0]); // CPUX86State is accessed in place.
++#else
+     char data[0];         // context
++#endif
+ };
+ 
+ // We have to support 32bit system so we can't hold uint64_t on void*
+@@ -573,5 +690,18 @@ void trace_end(uc_tracer *tracer, trace_loc loc, const char *fmt, ...);
+ #define UC_TRACE_END(loc, fmt, ...)
+ #endif
+ 
++/* Internal execution core, including the original setup and timer-thread join. */
++/**
++ * @brief 运行 Unicorn 内部执行核心，完成原执行准备和计时线程收尾。
++ * @param uc 持有待执行逻辑 CPU 的实例。
++ * @param begin GUEST 起始 VA。
++ * @param until 可选的 GUEST 停止 VA。
++ * @param timeout 执行时间预算，单位微秒，零表示不限时。
++ * @param count 最多执行的指令数，零表示不限指令数。
++ * @return 执行的 Unicorn 错误码。
++ */
++uc_err uc_emu_start_internal(uc_engine *uc, uint64_t begin, uint64_t until,
++                           uint64_t timeout, size_t count);
++
+ #endif
+ /* vim: set ts=4 noet:  */

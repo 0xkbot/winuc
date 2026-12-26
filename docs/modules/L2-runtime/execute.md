@@ -2,7 +2,7 @@
 
 ## 用途
 
-execute 是公开执行入口与宿主续行的权威处。`uc_emu_start` 经原 UC 核心 `uc_emu_start_internal` 进入 `runtime_execute` 的本线程 HOST 执行循环，由其保存并结束本次 HOST 续行、消费内层退出，并在公开执行返回后保留现场供继续。公开实例由 `runtime_init` 准备资源，[实例关闭](#实例关闭)时由 `runtime_close` 释放。线程配对和日志等[线程资源](thread.md#线程登记与回收)跨实例关闭保留。
+execute 是公开执行入口与宿主续行的权威处。`uc_emu_start` 经原 UC 核心 `uc_emu_start_internal` 进入 `runtime_execute` 的本线程 HOST 执行循环，由其保存并结束本次 HOST 续行、消费内层退出，并在公开执行返回后保留现场供继续。[thread](thread.md#guest-实例接入与初始化) 负责实例接入及 GUEST CPU 初始化，[实例关闭](#实例关闭)时由 `runtime_close` 释放实例资源。线程配对和日志等[线程资源](thread.md#线程登记与回收)跨实例关闭保留。
 
 当前真实线程已持有唯一 Uc（定位见 [thread](thread.md#线程状态与交接接口)）；执行面向 Windows 接管实例，接管实例不支持在 Unicorn 用户 hook 内直接或间接再次调用 `emu_start` 或 `run`（见[架构执行边界](../../architecture.md#执行边界)与[执行入口与宿主续行](#执行入口与宿主续行)）。HOST/GUEST 两套线程上下文的基础见[线程上下文基础](../../architecture.md#线程上下文基础)，两者的切换归 [context](context.md#线程上下文切换)。
 
@@ -12,30 +12,16 @@ Windows 异常投递、NX 及未处理通知遵守[异常处理范围](exception
 
 ## 类型与接口
 
-执行与内部协作声明统一归 `runtime.h`，实现归 `src/backend/runtime/execute.c`。
+执行与内部协作声明归 `execute.h`，实现归 `src/backend/runtime/execute.c`。
 
 ### 执行与资源公共声明
 
 ```c
-/* 本线程在 HOST 中准备已有 uc 的执行资源，调用时不持项目锁，也不在 VEH 中。
- * 取得实例自有样本栈后，在配对记录的唯一 Uc 槽登记借用引用，再由 runtime_thread_open 准备线程资源。
- * 本线程尚无配对时调用 context_env_open(CONTEXT_ENV_ORIGIN_HOST)：保存 HOST 当前非 TLS 环境，建立 GUEST 必要初值和线程身份记录，保持系统 TLS 原表。
- * 不接收映像路径、RVA、init 或 loader 输出，不运行目标入口、TLS 或 DllMain。
- * 首次真实线程 NX 直接使用 runtime 的线程接入路径，不调用最高层 loader 构造。
- * 自有栈分配失败返回 UC_ERR_NOMEM；其它不可继续的实际内部资源失败沿 common 处理。
- * 公开关闭回收实例资源，线程配对保留到线程退出。 */
-uc_err runtime_init(uc_engine * uc);
 /* 当前线程 HOST 执行段；仅借用 uc，建立并结束本次实际 HOST 续行。
  * 同步运行，可等待Windows；退出结果由原UC执行核心消费，不回收在途GUEST帧。
  * 内层实际退出将本次原生目标、系统门或hook未消费的UC故障交给本HOST循环，
  * 按实际分支直接处理，不转成请求队列；只运行本线程唯一Uc。 */
 void runtime_execute(uc_engine * uc);
-/* 本线程 HOST，在原引擎 reset 后写接管 CPU 初态；借用 uc，不调用样本。
- * 只完成本次初态写入，不建立可恢复的 CPU 副本或其它线程的执行绑定。 */
-void runtime_cpu_init(uc_engine * uc);
-/* 当前执行线程的内层退出点；借用 uc，只请求结束当前内层。
- * 无等待或资源转移；退出后的交接及结果由本线程外层执行边界消费。 */
-void runtime_exit_request(uc_engine * uc);
 /* 所属线程 HOST；调用方已保证 Windows/其它线程不再使用该实例资源。
  * 同步释放本实例拥有的资源，不执行 guest 或取消 Windows 调用；具体关闭顺序见实例关闭。
  * 返回时本实例的后端资源已释放，调用方随后进入原 UC 销毁。
@@ -51,15 +37,15 @@ void runtime_close(uc_engine * uc);
 
 ### 进程期样本映像事实
 
-模块基址、默认入口与主模块身份恢复等进程期事实的定义、写者、消费者和期限归 loader，见 [init 的装载与启动字段归属](../L3-loader/init.md#装载与启动字段归属) 与 [image 的状态](../L3-loader/image.md#状态)。原 `runtime_image_module`、`runtime_image_path` 即其中的映像事实；runtime 只消费装载交付的寻址事实，不另存副本，进程期映像事实不随 Uc 关闭清除。
+模块基址、默认入口与主模块身份恢复等进程期事实的定义、写者、消费者和期限归 loader，见 [init 的装载与启动字段归属](../L3-loader/init.md#装载与启动字段归属) 与 [image 的状态](../L3-loader/image.md#状态)。`handler/process.h` 交付进程查询所需的 `runtime_image_module` 和 `runtime_image_path`；runtime 只消费装载交付的寻址事实，不另存副本，进程期映像事实不随 Uc 关闭清除。
 
 ### Unicorn CPU 数据接口
 
-架构集成通过本段接口读写同一 Uc 的 CPU 数据，具体实现由 Unicorn 集成补丁（`patches/unicorn-win-integration.patch`）承载。
+架构集成通过本段接口读写同一 Uc 的 CPU 数据，具体实现见 [Unicorn x86 CPU 补丁](../../../patches/unicorn/win-integration/qemu/target/i386/unicorn.c.patch)。
 
 ```c
 /* Uc 的 CPU 初始化阶段建立虚拟段缓存、自有 GDT 和 Windows 浮点初态。 */
-void uc_win_cpu_attach(uc_engine *uc);
+void uc_win_cpu_attach(uc_engine *uc, const BYTE *teb);
 ```
 
 ```c
@@ -75,11 +61,7 @@ void uc_win_cpu_state_set(uc_engine * uc, const runtime_cpu_state_t * state);
 ```
 
 ```c
-/* runtime.h 声明，execute.c 实现。HOST 内层已停，非 VEH，无项目锁。
- * out 必须容纳 id 指定的整个寄存器，只借用到本次调用结束。
- * 线程首次接入、日志和故障转换共用，读取失败在发现处记录寄存器及 UC 错误并沿 common 终止。 */
-void runtime_reg_read(uc_engine * uc, int id, void * out);
-/* runtime.h 的架构集成接口；hardware_query_cpuid 借用本线程唯一 Uc 调用。
+/* execute.h 的架构集成接口；hardware_query_cpuid 借用本线程唯一 Uc 调用。
  * 此入口在本线程当前的 HOST 或 GUEST 上下文中只读已建立的型号数据。
  * 调用时不持有项目锁，也不在 VEH 中执行；
  * 不运行CPU、guest或用户hook，也不切换ABI或HOST/GUEST。
@@ -97,6 +79,10 @@ void uc_win_cpuid(uc_engine * uc, unsigned leaf, unsigned sub,
 ### UC 执行核心内部声明
 
 ```c
+/* uc_priv.h 声明，Unicorn 补丁的 cpu-exec.c 实现。当前 HOST 内层执行调用，
+ * 设置 uc->exit_request 并通知逻辑 CPU；调用点负责所需的现场同步及离开内层。 */
+void uc_win_request_exit(uc_engine *uc);
+
 /* 当前 HOST 调用帧，按原 UC 延迟初始化并安装 RUN 的实际 CS、PC 和 SP。
  * AMD64 从 amd64_args 借用四个机器字写入寄存器。x86 参数已由 loader 写入栈。 */
 uc_err uc_win_prepare_run(uc_engine * uc, uintptr_t pc, uintptr_t sp,
@@ -140,7 +126,7 @@ PE32 默认 GDT 包含当前线程的实际用户段和 AMD64 HOST 代码段。�
 
 ```mermaid
 flowchart TD
-    A["HOST：runtime_cpu_init → uc_win_cpu_attach<br/>加载平台初始 CS"] --> B["同一 Uc 的段缓存与执行标志"]
+    A["HOST：runtime_thread_init_guest → uc_win_cpu_attach<br/>加载平台初始 CS"] --> B["同一 Uc 的段缓存与执行标志"]
     C["仿真远转移或公开 CS 写入<br/>加载虚拟表中的目标描述符"] --> B
     D["uc_context_restore<br/>恢复已保存的段缓存和执行标志"] --> B
     B --> E["按当前 CS 和 PC 选取翻译块<br/>执行对应模式的指令"]
@@ -151,13 +137,11 @@ flowchart TD
     F -->|emu_start 续行| B
 ```
 
-CPU 传输类型 `runtime_cpu_segment_t`、`runtime_cpu_state_t` 归 `context.h`，完整定义见 [CPU 现场与平台类型](context.md#cpu-现场与平台类型)。数值传输结构保留 16 组寄存器，x86 系统现场只导入和导出其实际表示的组。Windows 输入只合入实际提供的有效组，具体规则见[现场导出、导入与 HOST 续行捕获](context.md#现场导出导入与-host-续行捕获)。Uc 持有完整虚拟寄存器，公开快照独立保存其副本。
+CPU 传输类型 `runtime_cpu_segment_t`、`runtime_cpu_state_t` 归 `context/state.h`，完整定义见 [CPU 现场与平台类型](context.md#cpu-现场与平台类型)。数值传输结构保留 16 组寄存器，x86 系统现场只导入和导出其实际表示的组。Windows 输入只合入实际提供的有效组，具体规则见[现场导出、导入与 HOST 续行捕获](context.md#现场导出导入与-host-续行捕获)。Uc 持有完整虚拟寄存器，公开快照独立保存其副本。
 
 #### 平台初态数据
 
-`runtime_platform_t` 定义在 `src/backend/runtime/context/context.h`，完整类型与初态采集接口见 [CPU 与平台声明](context.md#cpu-与平台声明)。
-
-完整平台初态及其段描述符用于后端平台初始化和 CPU attach。PE32 进程初始化的 AMD64 阶段取得实际 CS 选择子、属性和界限，随后由每个 Uc 的 CPU attach 将其登记在本实例自有 GDT。六个活动段缓存来自本线程实际初态，附加的 AMD64 描述符供后续装载 CS 使用。后续现场捕获按本次 Windows CONTEXT 的有效组读取选择子和描述符。Unicorn 持有本实例段表至 CPU 释放，真实 Windows GDT 与 TEB 由系统持有。公开段寄存器写入按当前 GDTR/LDT 的实际描述符更新段缓存。PE32 的公开寄存器和离线快照在读取超出 x86 HOST 寻址范围的描述符时，使用既有 [AMD64 HOST 复制入口](memory/uc_memory.md#amd64-host-地址访问)。无效描述符、段权限错误及局部处理器捕获的读取异常沿 UC 寄存器接口返回 `UC_ERR_EXCEPTION`。实际复制异常的系统分派遵循该复制入口的边界。仿真指令仍通过原 guest 访存语义加载描述符。
+CPU attach 从进程的[初始段模板](context.md#初始段模板与线程绑定)和当前配对线程的实际环境构建本实例段缓存及默认 GDT。PE32 的附加 AMD64 描述符供后续装载 CS 使用。首次 NX 和后续交回按本次 Windows CONTEXT 的有效组读入实际选择子和描述符。Unicorn 持有本实例段表至 CPU 释放，真实 Windows GDT 与 TEB 由系统持有。公开段寄存器写入按当前 GDTR/LDT 的实际描述符更新段缓存。PE32 的公开寄存器和离线快照在读取超出 x86 HOST 寻址范围的描述符时，使用既有 [AMD64 HOST 复制入口](memory/uc_memory.md#amd64-host-地址访问)。无效描述符、段权限错误及局部处理器捕获的读取异常沿 UC 寄存器接口返回 `UC_ERR_EXCEPTION`。实际复制异常的系统分派遵循该复制入口的边界。仿真指令仍通过原 guest 访存语义加载描述符。
 
 Windows/Wine 接管实例在 CPU attach 时一次性设置浮点初态。x87 的 `FCW` 为 `0x027f`，`FSW` 和 `TOP` 为零，八个栈槽都为空。SSE 的 `MXCSR` 为 `0x1f80`。两者屏蔽浮点异常并舍入到最近，x87 使用双精度。公开寄存器写入、快照恢复和后续原生交接沿用该 Uc 的实际浮点状态。Windows 线程首次从受管 NX 接入时，系统交付的有效现场组覆盖对应初值。控制位的系统依据见 [Windows x64 ABI](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention#fpcsr)。
 
@@ -237,7 +221,7 @@ C 调用方用 `uc_context_alloc` 取得的快照由 `uc_context_free` 释放。
 
 HOST/GUEST 各自使用独立的栈和环境。跨端交接的来源点与目标点使用同一实际模式的现场和系统恢复入口。目标现场和环境安装完成后，沿该端真实调用帧继续执行函数调用和返回。syscall 是实际 ABI 不同的特殊函数调用，与普通 API 共用 call 的调用准备、handler、日志记录及 `call_return`。地址或服务号查询只确定监控和干预，不决定执行许可。已绑定的 handler 继续完成既定干预，签名为空只影响观察格式化；无 handler 或监控索引未命中时，以原地址或原服务号、原寄存器与 SP 及原参数区交 Windows 执行，不要求未覆盖服务具备 C 原型。PE32 的 x86 和 AMD64 调用由同一执行循环交付，PE32+ 使用本机构建的 AMD64 路径。
 
-普通函数分支把同一 Uc 和本次 GUEST 数值现场交给 `call_prepare_native`。call 按实际 ABI 和 PC 查询索引，从原调用帧读取返回地址和日志实参，并为已绑定的 handler 更新待安装的 PC。原栈与参数区由实际调用点消费。恢复 HOST 并导入实际现场后调用 `call_return(&tls->call, uc)`，实例关闭和线程退出使用同一记录栈。
+普通函数分支把同一 Uc 和本次 GUEST 数值现场交给 `call_prepare_ordinary`。call 按实际 ABI 和 PC 查询索引，从原调用帧和交接现场取得返回地址及日志实参，并为已绑定的 handler 更新待安装的 PC。恢复 HOST 并导入实际现场后，`call_return` 用同一份交回现场匹配返回并记录结果。实例关闭和线程退出使用同一记录栈。
 
 系统调用分支把同一 Uc、本次导出的 GUEST CPU 和指令退出事件交给 `call_prepare_syscall`。call 依据实际指令和 GUEST 模式选择监控项、handler 或本次原生入口，使用原参数并按需要更新待安装 PC。原地址许可及撤 X 页上原生执行的续行契约见[指令种类与原参数位置](api.md#指令种类与原参数位置)及[撤 X 指令的原生入口](api.md#撤-x-指令的原生入口)。execute 随后沿同一上下文交接安装 GUEST 现场，系统实际返回后在 GUEST 沿原控制流继续。
 
@@ -285,7 +269,7 @@ flowchart TD
 
 ### 事件处理
 
-`vm_start` 返回时，HOST 取走本轮 `win_exit.kind` 并将其置为 `NONE`。原 UC 已请求停止或返回错误时，本轮事件在此结束。继续执行时按取走的事件类型准备交接。`NONE` 用当前 PC 查找 region，命中即继续仿真，其余按普通原生目标准备。syscall 从本次事件取得指令和续行信息。CPU 故障先由[异常转换](exception.md#异常转换与初始化接口)更新同一 Uc 的提交 PC，内存故障使用已形成的系统记录。需要切出 HOST 的分支各导出一次 CPU。
+`vm_start` 返回时，HOST 取走本轮 `win_exit.kind` 并将其置为 `NONE`。原 UC 已请求停止或返回错误时，本轮事件在此结束。继续执行时按取走的事件类型准备交接。`NONE` 用当前 PC 查找 region，命中即继续仿真，其余按普通原生目标准备。syscall 的指令种类与原续行保留在载荷中，PC 和 SP 仍由 Uc 交付。CPU 故障先由[异常转换](exception.md#异常转换与初始化接口)更新同一 Uc 的提交 PC，内存故障使用已形成的系统记录。需要切出 HOST 的分支各导出一次 CPU。
 
 恢复 HOST 续行和环境后先消费 loader 的 `emulation_done`，其余路径先把交回现场导入同一 Uc。若有系统未处理通知，交异常模块输出本线程日志，清除事件并通过 UC 错误通道返回。普通交回在导入现场后由 `call_return` 观察本次 PC，再继续仿真。
 
@@ -305,13 +289,13 @@ flowchart TD
 
 ### Unicorn 集成补丁
 
-`unicorn-win-integration.patch` 将执行入口和访存接入后端。普通写 hook 请求停止时在写入前退出，实际访问失败时立即退出。
+Windows 集成阶段在 [Unicorn 执行核心](../../../patches/unicorn/win-integration/qemu/accel/tcg/cpu-exec.c.patch)和[访存路径](../../../patches/unicorn/win-integration/qemu/accel/tcg/cputlb.c.patch)接入后端。普通写 hook 请求停止时在写入前退出，实际访问失败时立即退出。补丁按上游源文件组织，应用顺序见 [Windows 构建](../../guide.md#windows-构建)。
 
 接管实例由 `win_tb_entry` 在进入翻译块时处理停止地址、指令预算和异步退出。翻译块包含 BLOCK 回调时，在回调返回后再次消费该回调产生的退出请求，使 `emu_stop`、改写 PC 或当前块失效在第一条指令执行前生效。
 
 x86 接管的 CODE 和 BLOCK 回调由译码器直接交付当前 TB。MEM 回调沿 JIT 返回地址定位。每个回调返回按[当前指令退出边界](memory/cache.md#仿真停止与重新翻译)消费实际缓存变更、退出请求和当前 TB 状态。
 
-`unicorn-code-hook-size.patch` 在生成 CODE 回调时取得长度参数对应的 TCG 操作，由译码出口直接回填。接管实例在非法或未知编码处报告已消费的字节数。译码因指令超过 15 字节而结束时，长度为 `0`。
+[CODE hook 长度补丁](../../../patches/unicorn/code-hook-size/qemu/target/i386/translate.c.patch)在生成 CODE 回调时取得长度参数对应的 TCG 操作，由译码出口直接回填。接管实例在非法或未知编码处报告已消费的字节数。译码因指令超过 15 字节而结束时，长度为 `0`。
 
 ### 寄存器倒数循环
 
@@ -323,7 +307,7 @@ x86 接管的 CODE 和 BLOCK 回调由译码器直接交付当前 TB。MEM 回�
 
 ### 指令能力
 
-接管实例上 `RDTSC` / `RDTSCP` 的计数取 [time_tsc](time.md#时间视图公共声明)（`RDTSCP` 的 ECX 沿 Unicorn 原值）。`unicorn-win-vex.patch` 在接管实例的 VEX 译码入口保留 BMI1 / BMI2 编码，其余 VEX 编码走非法指令路径。hook 未处理且属于本后端异常处理范围时，按[事件处理](#事件处理)投递 `STATUS_ILLEGAL_INSTRUCTION`；CPUID 特性交集见 [hardware 的处理器能力](handler/hardware/hardware.md#处理器能力与-cpuid)，原生 API 内部的 AVX 由真实 CPU 执行。
+接管实例上 `RDTSC` / `RDTSCP` 的计数取 [runtime_time_tsc](time.md#时间视图公共声明)（`RDTSCP` 的 ECX 沿 Unicorn 原值）。[VEX 译码补丁](../../../patches/unicorn/win-vex/qemu/target/i386/translate.c.patch)在接管实例的 VEX 入口保留 BMI1 / BMI2 编码，其余 VEX 编码走非法指令路径。hook 未处理且属于本后端异常处理范围时，按[事件处理](#事件处理)投递 `STATUS_ILLEGAL_INSTRUCTION`；CPUID 特性交集见 [hardware 的处理器能力](handler/hardware/hardware.md#处理器能力与-cpuid)，原生 API 内部的 AVX 由真实 CPU 执行。
 
 ### x64 跳转缓冲区
 
@@ -355,43 +339,37 @@ loader 启动帧正常完成时设置原 UC 的 `emulation_done` 并恢复当前
 以下成员直接加入既有 Unicorn `uc_struct`；它们是后端所需的实例成员，不定义另一份实例或执行对象。CPU 当前 SP 与即时环境栈边界继续由原 CPU 和线程环境持有，不以资源释放字段代替这些值。`uc_struct` 的后端成员在本节与 loader 的[装载与启动字段归属](../L3-loader/init.md#装载与启动字段归属)中完整定义；后端线程元数据的完整定义见 [thread 的后端线程 TLS 统一布局](thread.md#后端线程-tls-统一布局)。
 
 ```c
-/* runtime.h 定义执行交接的事件输入；vm_start 返回时取走本轮 kind 并置 NONE。
- * 系统未处理回调的事件在 GUEST 交回 HOST 后消费，随后把 kind 置 NONE。
- * NONE 表示无退出输入：原 UC 的停止、完成及重入原因由原 UC 返回码表达，不在此结构。
- * SYSCALL 交付指令种类及原指令续行；Uc CPU 的 PC 保留在尚未原生执行的原指令，SP 仍取自 CPU。
- * next_pc 是原指令真实续行：统一调用日志用于观察，已绑定 handler 在自身实际 ABI 帧中消费。
- * 它不驱动原指令执行，不另建公共返回匹配队列；清 kind 不清该次联合体，handler 首次消费后保存在自身帧。
- * 非受管取指不写 win_exit。context 依据是否收到 GUEST CPU 现场确定方向，SP 随目标现场安装。 */
+/* WinUc 交给 HOST 的退出事件类别。 */
 typedef enum runtime_exit_kind {
-    RUNTIME_EXIT_NONE,
-    RUNTIME_EXIT_SYSCALL,
-    RUNTIME_EXIT_CPU_FAULT,
-    RUNTIME_EXIT_MEMORY_FAULT,
-    RUNTIME_EXIT_UNHANDLED, /* 系统未处理回调交付的通知；不再次投递。 */
+    RUNTIME_EXIT_NONE,         /* 无后端退出事件。 */
+    RUNTIME_EXIT_SYSCALL,      /* 仿真遇到直接系统调用指令。 */
+    RUNTIME_EXIT_CPU_FAULT,    /* 仿真 CPU 异常或软件中断。 */
+    RUNTIME_EXIT_MEMORY_FAULT, /* UC hook 未消费的取指或访存故障。 */
+    RUNTIME_EXIT_UNHANDLED,    /* Windows 未处理异常回调送达的通知。 */
 } runtime_exit_kind_t;
+
+/* 同一 Uc 内交付本次退出事件的数据。 */
 typedef struct runtime_exit_input {
-    runtime_exit_kind_t kind;
+    runtime_exit_kind_t kind; /* 选择有效载荷，HOST 取走事件时置 NONE。 */
     union {
         struct {
-            runtime_syscall_gate_t gate;
-            gaddr_t next_pc;                 /* 原指令真实续行；日志观察及已绑定 handler 的自身 ABI 续行消费，CPU 保持原指令 PC。 */
-        } syscall;                          /* SYSCALL 有效 */
-        runtime_exception_facts_t cpu_fault;  /* CPU_FAULT 有效 */
-        EXCEPTION_RECORD64 memory_fault;      /* MEMORY_FAULT 或 UNHANDLED 有效；后者为系统已交付的记录值。 */
+            runtime_syscall_gate_t gate; /* 原指令类别，决定调用 ABI。 */
+            gaddr_t next_pc; /* 原指令后的 GUEST PC，供日志匹配与 handler 续行。 */
+        } syscall; /* SYSCALL 的调用准备输入。 */
+        runtime_exception_facts_t cpu_fault; /* CPU_FAULT 的架构事实，供转换为 Windows 记录。 */
+        EXCEPTION_RECORD64 memory_fault; /* MEMORY_FAULT 待投递，UNHANDLED 供 HOST 报告。 */
     };
 } runtime_exit_input_t;
-/* uc_struct 的 runtime 自有资源成员；runtime_init 或实际资源取得位置写入，
- * runtime_close 配对释放；借用 Windows 原 GUEST 栈时为 0。 */
-/* 原聚合对象指针缩为接管标识；构造/首次线程接入置 true，
- * 原 UC 各接管分支只读取本位，资源仍由原取得方直接持有。 */
-bool win;
-gaddr_t win_stack_allocation_base;
-runtime_exit_input_t win_exit;
+
+/* uc_struct 内的接管字段。 */
+bool win; /* 公开构造或首次线程接入时置为 true。 */
+gaddr_t win_stack_allocation_base; /* Uc 自有 GUEST 栈的释放基址，借用系统栈时为 0。 */
+runtime_exit_input_t win_exit; /* 本次待交付 HOST 的退出事件。 */
 ```
 
 `win_stack_allocation_base` 只回答分配归属和释放地址。首次真实线程接入取得的 HOST 栈由 [thread 模块 TLS](thread.md#线程状态与交接接口)直接持有，不写入这个 Uc 字段；Windows 原 GUEST 栈不由后端释放。
 
-配对建立时已发布线程身份记录；公开构造和首次受管线程建立唯一 Uc 后，调用 [runtime_thread_register(uc)](thread.md#线程身份索引)写入该记录的唯一 Uc 槽。停止、继续、真实 callback 与公开执行返回均不改变槽值；实例销毁前先注销 Uc。记录和身份句柄按线程配对期限保留，不承担系统 TLS 更新，到解除配对才结束有效期。
+配对建立时已发布线程身份记录。公开构造和首次受管线程取得各自的 Uc 后，经 [runtime_thread_register](thread.md#guest-实例接入与初始化) 设置 Windows 接管标志并写入该记录的唯一 Uc 槽。停止、继续、真实 callback 与公开执行返回均不改变槽值；实例销毁前先注销 Uc。记录和身份句柄按线程配对期限保留，不承担系统 TLS 更新，到解除配对才结束有效期。
 
 ## 实例关闭
 
@@ -410,7 +388,7 @@ flowchart TD
     THREAD --> LOADER["交回 loader 整体关闭及原 UC 收尾"]
 ```
 
-同线程再次构造时，`runtime_init` 在原配对记录中登记新 Uc。[调用记录释放](api.md#调用记录释放)后，新实例从空的待返回记录栈开始，继续使用原线程的日志句柄。即使没有再构造 Uc，[线程退出](thread.md#线程登记与回收)时仍须回收已配对线程持有的资源。
+同线程再次构造时，`runtime_thread_register` 在原配对记录中登记新 Uc。[调用记录释放](api.md#调用记录释放)后，新实例从空的待返回记录栈开始，继续使用原线程的日志句柄。即使没有再构造 Uc，[线程退出](thread.md#线程登记与回收)时仍须回收已配对线程持有的资源。
 
 ## 函数控制流交接图
 
@@ -464,7 +442,7 @@ flowchart TD
 
 | 条件 | 处理与边界 |
 |---|---|
-| `runtime_init` 自有栈分配失败 | 记录 `RtlCreateUserStack` 的实际状态，返回 `UC_ERR_NOMEM` |
+| 公开实例的 GUEST 栈分配失败 | [线程接入](thread.md#guest-实例接入与初始化)记录 `RtlCreateUserStack` 的实际状态，由构造返回 `UC_ERR_NOMEM` |
 | 其它不可继续的内部资源失败 | 沿 [common 致命终止](../L1-common/trace.md#致命终止)处理，不包装为样本非法或成功 |
 | Python `close` 成功 | 返回 `None`，对象随后不可执行；不运行 finally、不修复样本、不回滚对象或真实内存 |
 | 现场安装后未到达目标续行 | 恢复来源环境，在发现处写后端诊断日志并终止，见 [context 转移入口](context.md#转移入口声明) |

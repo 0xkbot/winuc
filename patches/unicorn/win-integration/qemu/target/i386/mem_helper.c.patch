@@ -1,0 +1,112 @@
+diff --git a/qemu/target/i386/mem_helper.c b/qemu/target/i386/mem_helper.c
+index 3917ee1..775fc47 100644
+--- a/qemu/target/i386/mem_helper.c
++++ b/qemu/target/i386/mem_helper.c
+@@ -26,6 +26,24 @@
+ #include "qemu/atomic128.h"
+ #include "tcg/tcg.h"
+ 
++/* Translation has already written this instruction's results and flags. */
++/**
++ * @brief 在原子访存的结果和标志已经提交后消费停止请求。
++ * @param env 当前 Uc 的 x86 GUEST 逻辑 CPU。
++ * @param next_eip 本条指令的正常后继 EIP，hook 已改写 PC 时沿改写后的地址。
++ */
++void helper_win_atomic_retire(CPUX86State *env, target_ulong next_eip)
++{
++    struct uc_struct *uc = env->uc;
++    if (cpu_loop_exit_requested(uc->cpu)) {
++        if (!uc->quit_request) {
++            env->eip = next_eip;
++        }
++        uc->skip_sync_pc_on_exit = false;
++        uc->cpu->tcg_exit_req = 0;
++        cpu_loop_exit(uc->cpu);
++    }
++}
+ 
+ void helper_cmpxchg8b_unlocked(CPUX86State *env, target_ulong a0)
+ {
+@@ -53,9 +71,14 @@ void helper_cmpxchg8b_unlocked(CPUX86State *env, target_ulong a0)
+     CC_SRC = eflags;
+ }
+ 
++/**
++ * @brief 按 CMPXCHG8B 语义更新 64 位内存、期望寄存器和 ZF。
++ * @param env 提供 EDX:EAX 期望值、ECX:EBX 替换值及标志的 GUEST CPU。
++ * @param a0 内存操作数的 GUEST 线性地址。
++ */
+ void helper_cmpxchg8b(CPUX86State *env, target_ulong a0)
+ {
+-#ifdef CONFIG_ATOMIC64
++#if defined(CONFIG_ATOMIC64) || defined(CONFIG_WIN32)
+     uint64_t oldv, cmpv, newv;
+     int eflags;
+ 
+@@ -85,6 +108,11 @@ void helper_cmpxchg8b(CPUX86State *env, target_ulong a0)
+ }
+ 
+ #ifdef TARGET_X86_64
++/**
++ * @brief 按无 LOCK 前缀的 CMPXCHG16B 读写内存，更新 ZF 及失败时的比较寄存器。
++ * @param env 提供 RDX:RAX 期望值、RCX:RBX 替换值并接收比较结果的 GUEST CPU。
++ * @param a0 16 字节内存操作数的 GUEST 线性地址，未对齐时触发 #GP。
++ */
+ void helper_cmpxchg16b_unlocked(CPUX86State *env, target_ulong a0)
+ {
+     uintptr_t ra = GETPC();
+@@ -94,7 +122,7 @@ void helper_cmpxchg16b_unlocked(CPUX86State *env, target_ulong a0)
+     bool success;
+ 
+     if ((a0 & 0xf) != 0) {
+-        raise_exception_ra(env, EXCP0D_GPF, GETPC());
++        raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
+     }
+     eflags = cpu_cc_compute_all(env, CC_OP);
+ 
+@@ -123,23 +151,39 @@ void helper_cmpxchg16b_unlocked(CPUX86State *env, target_ulong a0)
+     CC_SRC = eflags;
+ }
+ 
++/**
++ * @brief 按 LOCK CMPXCHG16B 进行原子比较交换，接管实例使用 Windows 内存入口。
++ * @param env 提供 RDX:RAX 期望值、RCX:RBX 替换值并接收比较结果的 GUEST CPU。
++ * @param a0 16 字节内存操作数的 GUEST 线性地址，未对齐时触发 #GP。
++ */
+ void helper_cmpxchg16b(CPUX86State *env, target_ulong a0)
+ {
+     uintptr_t ra = GETPC();
+ 
+     if ((a0 & 0xf) != 0) {
+-        raise_exception_ra(env, EXCP0D_GPF, ra);
++        raise_exception_err_ra(env, EXCP0D_GPF, 0, ra);
+     } else {
+-#if HAVE_CMPXCHG128 == 1
++#if HAVE_CMPXCHG128 == 1 || defined(CONFIG_WIN32)
+         int eflags = cpu_cc_compute_all(env, CC_OP);
+ 
+         Int128 cmpv = int128_make128(env->regs[R_EAX], env->regs[R_EDX]);
+         Int128 newv = int128_make128(env->regs[R_EBX], env->regs[R_ECX]);
+ 
+-        int mem_idx = cpu_mmu_index(env, false);
+-        TCGMemOpIdx oi = make_memop_idx(MO_TEQ | MO_ALIGN_16, mem_idx);
+-        Int128 oldv = helper_atomic_cmpxchgo_le_mmu(env, a0, cmpv,
+-                                                    newv, oi, ra);
++        Int128 oldv;
++#if defined(CONFIG_WIN32)
++        if (env->uc->win) {
++            oldv = uc_win_atomic_cmpxchg16(env, a0, cmpv, newv, ra);
++        } else
++#endif
++        {
++#if HAVE_CMPXCHG128 == 1
++            int mem_idx = cpu_mmu_index(env, false);
++            TCGMemOpIdx oi = make_memop_idx(MO_TEQ | MO_ALIGN_16, mem_idx);
++            oldv = helper_atomic_cmpxchgo_le_mmu(env, a0, cmpv, newv, oi, ra);
++#else
++            cpu_loop_exit_atomic(env_cpu(env), ra);
++#endif
++        }
+ 
+         if (int128_eq(oldv, cmpv)) {
+             eflags |= CC_Z;

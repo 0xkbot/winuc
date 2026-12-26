@@ -51,6 +51,20 @@ static VOID WINAPI hook_kernel32_global_memory_status(LPMEMORYSTATUS status);
 static VOID WINAPI hook_kernelbase_global_memory_status(LPMEMORYSTATUS status);
 ```
 
+### ntdll 前缀表
+
+承载 ABI 的 handler 使用下列 SDK 补充声明，将 Windows 维护的表头交给原函数初始化。
+
+```c
+typedef struct prefix_table {
+    SHORT node_type_code;
+    SHORT name_length;
+    struct prefix_table_entry *next_prefix_tree;
+} prefix_table_t;
+
+NTSYSAPI VOID NTAPI PfxInitialize(prefix_table_t *table);
+```
+
 ### ETW 注册和注销
 
 `ntdll!EtwEventRegister` 与 `ntdll!EtwEventUnregister` 由承载 ABI 的普通地址登记交付。固定 Wine 中 `advapi32` 和 `kernelbase` 的 `EventRegister`、`EventUnregister` 转发至这两个地址。参数、结果和日志复用 SDK 的 `EventRegister`、`EventUnregister` 原型和签名。原生 Windows 路径以原参数调用实际 ntdll 导出。
@@ -229,7 +243,7 @@ flowchart TD
     BOUNDS -.-> LOG["承载 ABI 的 HOST API 返回日志"]
     NT["GUEST：hook_ntdll_nt_query_system_information<br/>hook_ntdll_nt_query_system_information_ex"] --> CLASS{"本模块覆盖的信息类？"}
     CLASS -->|否| ORIGINAL["原 Windows 查询 → 返回真实结果"]
-    CLASS -->|基本信息 / 调试信息| LOCAL["读取 platform 与 g_hardware_profile<br/>构造本 ABI 局部输出"]
+    CLASS -->|基本信息 / 调试信息| LOCAL["读取 platform 与 hardware_profile<br/>构造本 ABI 局部输出"]
     CLASS -->|处理器拓扑| TOPO["system_nt_topology / topo_win32 → hardware_topology_write"]
     WIN32["system_get_info / hook_kernel32_global_memory_status_ex<br/>hook_kernelbase_get_logical_processor_information_ex<br/>及同族入口"] --> LOCAL
     WIN32 --> TOPO
@@ -254,12 +268,12 @@ flowchart TD
 static NTSTATUS system_query_basic_information(PVOID info, ULONG length, PULONG returned);
 
 /* wow64/handler/policy.h，原生 AMD64 拓扑输出。 */
-uint64_t wow64_native_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, BYTE *out);
-bool wow64_native_relation_known(LOGICAL_PROCESSOR_RELATIONSHIP relation);
-uint64_t wow64_native_processor_mask(void);
+uint64_t wow64_amd64_hardware_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, BYTE *out);
+bool wow64_amd64_hardware_relation_known(LOGICAL_PROCESSOR_RELATIONSHIP relation);
+uint64_t wow64_amd64_hardware_processor_mask(void);
 ```
 
-页面大小与分配粒度借用 common 的 g_page_size 和 g_allocation_granularity，不在本模块复制。
+页面大小与分配粒度借用 common 的 common_page_size 和 common_allocation_granularity，不在本模块复制。
 
 ## 4 状态、所有权与期限
 

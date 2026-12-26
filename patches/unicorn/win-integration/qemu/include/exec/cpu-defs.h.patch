@@ -1,0 +1,15 @@
+diff --git a/qemu/include/exec/cpu-defs.h b/qemu/include/exec/cpu-defs.h
+index 5c11015..c4a9396 100644
+--- a/qemu/include/exec/cpu-defs.h
++++ b/qemu/include/exec/cpu-defs.h
+@@ -141,6 +141,10 @@ typedef struct CPUIOTLBEntry {
+      */
+     hwaddr addr;
+     MemTxAttrs attrs;
++    /* WinUc: current fill's homogeneous span from the TLB page base. */
++    uint64_t win_size;
++    uint8_t win_fetch; /* memory_access_fetch_t; consumed only by WinUc. */
++    uint8_t win_page; /* memory_access_page_t; consumed only by WinUc. */
+ } CPUIOTLBEntry;
+ 
+ /*

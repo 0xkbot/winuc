@@ -10,6 +10,7 @@ from unicorn import Uc, UC_ARCH_X86, UC_HOOK_CODE, UC_MODE_32, x86_const as x86
 
 @unittest.skipUnless(struct.calcsize("P") == 4, "requires the PE32 WoW64 backend")
 class TestWow64CrossMode(unittest.TestCase):
+    # 覆盖原生 x86/AMD64 代码分别触发的 NX 交回同一 Uc。
     def test_real_compat_and_amd64_nx_share_the_original_uc(self):
         kernel32 = ctypes.windll.kernel32
         kernel32.VirtualAlloc.restype = ctypes.c_void_p
@@ -67,6 +68,8 @@ class TestWow64CrossMode(unittest.TestCase):
                 initial_sp = uc.reg_read(x86.UC_X86_REG_RSP)
                 observed = []
 
+                # 收集跨模式交回后在关键地址的仿真现场。
+                # engine 与 address 为当前 Uc 和指令地址，_size 和 _data 为未使用的指令字节数与用户数据。
                 def observe(engine, address, _size, _data):
                     if address == high:
                         # The x86 HOST must enter WoW64 using its original work stack.
@@ -84,6 +87,7 @@ class TestWow64CrossMode(unittest.TestCase):
         finally:
             kernel32.VirtualFree(native, 0, 0x8000)
 
+    # 覆盖 GUEST APC 执行后原 x86 HOST 工作栈仍可续行。
     def test_guest_apc_preserves_ordinary_host_work_stack(self):
         kernel32 = ctypes.WinDLL("kernel32")
         kernel32.VirtualAlloc.restype = ctypes.c_void_p
@@ -132,6 +136,8 @@ class TestWow64CrossMode(unittest.TestCase):
             read_work_stack(ctypes.byref(original))
             reached = []
 
+            # 观察 APC 回调和返回后的续行。
+            # uc 和 pc 为当前实例和指令地址，_size 和 _data 为未使用的指令字节数和用户数据。
             def observe(uc, pc, _size, _data):
                 if pc in (callback, high, resume):
                     reached.append(pc)

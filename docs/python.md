@@ -71,10 +71,10 @@ DLL 一旦登记，其映射在当前承载进程内保持受管直至 Windows �
 
 ### 构造的内部输出布局
 
-绑定仅在本次构造调用中取得 `_uc_win_info`，由 INIT 写入三个 uint64 字段，随后转换为上表的 `SimpleNamespace`。其中原始 tls_callbacks 是 C 数组地址，构造读取后形成 Python 元组；不把数组指针作为长期 Python 状态。C 布局完整定义见 [loader 控制接口](modules/L3-loader/init.md#c-控制接口)。
+绑定仅在本次构造调用中取得 `_UcWinInfo`，由 INIT 写入三个 uint64 字段，随后转换为上表的 `SimpleNamespace`。其中原始 tls_callbacks 是 C 数组地址，构造读取后形成 Python 元组；不把数组指针作为长期 Python 状态。C 布局完整定义见 [loader 控制接口](modules/L3-loader/init.md#c-控制接口)。
 
 ```python
-class _uc_win_info(ctypes.Structure):
+class _UcWinInfo(ctypes.Structure):
     _fields_ = tuple((name, ctypes.c_uint64) for name in
                     ('image_base', 'entry', 'tls_callbacks'))
 ```

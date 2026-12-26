@@ -4,7 +4,7 @@
 
 ## 用途
 
-本页定义 runtime 内 handler 模块的 time 主题：纯延时的有条件缩短与正常完成后的补时、时间查询及 CRT 时间的输出改写和对应干预日志。基准、单调视图、共享页与仿真 TSC 的权威实现在 [runtime time](../time.md)，本页只消费其接口；QueryPerformanceFrequency 不登记改写，`time_shared_read` / `time_tsc` 是 runtime 内部仿真消费者的入口，不是 API handler 登记项。
+本页定义 runtime 内 handler 模块的 time 主题：纯延时的有条件缩短与正常完成后的补时、时间查询及 CRT 时间的输出改写和对应干预日志。基准、单调视图、共享页与仿真 TSC 的权威实现在 [runtime time](../time.md)，本页只消费其接口；QueryPerformanceFrequency 不登记改写，`runtime_time_shared_read` / `runtime_time_tsc` 是 runtime 内部仿真消费者的入口，不是 API handler 登记项。
 
 ### 登记 API
 
@@ -75,7 +75,7 @@ static VOID WINAPI hook_kernelbase_get_system_time_as_file_time(LPFILETIME file_
 static VOID WINAPI hook_kernelbase_get_system_time_precise_as_file_time(LPFILETIME file_time);
 static VOID WINAPI hook_kernelbase_get_system_time(LPSYSTEMTIME system_time);
 static VOID WINAPI hook_kernelbase_get_local_time(LPSYSTEMTIME system_time);
-static __time64_t __cdecl hook_kernelbase__time64(__time64_t *out);
+static __time64_t __cdecl hook_kernelbase_time64(__time64_t *out);
 static time_t __cdecl hook_kernelbase_time(time_t *out);
 static NTSTATUS NTAPI hook_ntdll_nt_delay_execution(BOOLEAN alertable, PLARGE_INTEGER interval);
 static NTSTATUS NTAPI hook_ntdll_nt_query_system_time(PLARGE_INTEGER system_time);
@@ -83,11 +83,11 @@ static NTSTATUS NTAPI hook_ntdll_nt_query_system_time(PLARGE_INTEGER system_time
 static NTSTATUS NTAPI hook_ntdll_nt_query_performance_counter(PLARGE_INTEGER counter, PLARGE_INTEGER frequency);
 static BOOL NTAPI hook_ntdll_rtl_query_performance_counter(PLARGE_INTEGER counter);
 static DWORD WINAPI hook_winmm_time_get_time(void);
-static __time32_t __cdecl hook_ucrtbase__time32(__time32_t *out);
-static __time64_t __cdecl hook_ucrtbase__time64(__time64_t *out);
+static __time32_t __cdecl hook_ucrtbase_time32(__time32_t *out);
+static __time64_t __cdecl hook_ucrtbase_time64(__time64_t *out);
 static clock_t __cdecl hook_ucrtbase_clock(void);
-static __time32_t __cdecl hook_msvcrt__time32(__time32_t *out);
-static __time64_t __cdecl hook_msvcrt__time64(__time64_t *out);
+static __time32_t __cdecl hook_msvcrt_time32(__time32_t *out);
+static __time64_t __cdecl hook_msvcrt_time64(__time64_t *out);
 static clock_t __cdecl hook_msvcrt_clock(void);
 ```
 
@@ -142,7 +142,7 @@ enum {
 };
 ```
 
-`TIME_DELAY_MS` 由 `time_policy.h` 定义，Win32 延时入口与各 ABI 的 NT 延时使用同一门槛。`TIME_UNITS_PER_SECOND` 与 `TIME_UNITS_PER_MS` 在 `runtime.h` 唯一定义，完整声明见 [runtime 单位常量](../time.md#局部常量与私有声明)。
+`TIME_DELAY_MS` 由 `time_policy.h` 定义，Win32 延时入口与各 ABI 的 NT 延时使用同一门槛。`TIME_UNITS_PER_SECOND` 与 `TIME_UNITS_PER_MS` 在 `time.h` 唯一定义，完整声明见 [runtime 单位常量](../time.md#局部常量与私有声明)。
 
 Kernel32 与 KernelBase 的延时入口共用缩短及补时动作，各自传入已登记的原目标。各 CRT 入口共用 FILETIME 到 Unix 秒的换算，调用、成功条件与结果宽度由实际原型处理。
 
@@ -152,7 +152,7 @@ Kernel32 与 KernelBase 的延时入口共用缩短及补时动作，各自传�
 
 ```mermaid
 flowchart TD
-    INIT["time_init：真实 QPC / 墙钟 / uptime 基准"] -.-> VIEW["runtime：真实经过时间 → 唯一单调视图<br/>共享 offset 与单调下限"]
+    INIT["runtime_time_init：真实 QPC / 墙钟 / uptime 基准"] -.-> VIEW["runtime：真实经过时间 → 唯一单调视图<br/>共享 offset 与单调下限"]
     DELAY["GUEST：hook_kernel32_sleep / hook_kernel32_sleep_ex<br/>hook_ntdll_nt_delay_execution"] --> SELECT{"本章可缩短的纯相对延时？"}
     SELECT -->|否| ORIGINAL["原 Windows 延时：原参数"]
     SELECT -->|是| SHORT["记录视图 start<br/>原 Windows 延时：TIME_DELAY_MS"]
@@ -162,7 +162,7 @@ flowchart TD
     ADVANCE --> RESULT
     ORIGINAL --> RESULT
     QUERY["hook_kernel32_get_tick_count / hook_kernel32_query_performance_counter<br/>hook_kernel32_get_system_time / hook_ntdll_nt_query_system_time<br/>CRT time / clock 入口"] --> VIEW
-    SHARED["HOST：runtime_redirect_read → time_shared_read<br/>RDTSC / RDTSCP → time_tsc"] --> VIEW
+    SHARED["HOST：memory_access_redirect_read → runtime_time_shared_read<br/>RDTSC / RDTSCP → runtime_time_tsc"] --> VIEW
     VIEW --> OUTPUT["runtime_time_wall / qpc / uptime<br/>按接口单位与 ABI 输出 → 原调用方"]
     RESULT --> RETURN["实际调用点日志 → 原调用方"]
 ```
@@ -181,13 +181,13 @@ handler 只缩短非可警告、时长有限的纯延时，并在原调用正常
 /* time.c 的 msvcrt_exports 已有 _time32、_time64、clock 定义；
  * 字面 time 名称只增加别名项，不新增 handler 或签名。 */
 static api_export_define_t msvcrt_exports[] = {
-    [TIME_CRT_TIME32] = API_EXPORT(_time32, hook_msvcrt__time32),
-    [TIME_CRT_TIME64] = API_EXPORT(_time64, hook_msvcrt__time64),
+    [TIME_CRT_TIME32] = API_EXPORT(_time32, hook_msvcrt_time32),
+    [TIME_CRT_TIME64] = API_EXPORT(_time64, hook_msvcrt_time64),
     [TIME_CRT_CLOCK] = API_EXPORT(clock, hook_msvcrt_clock),
 #if defined(_WIN64)
-    [TIME_MSVCRT_TIME] = {"time", (uintptr_t)hook_msvcrt__time64, &API_SIGNATURE(_time64), NULL},
+    [TIME_MSVCRT_TIME] = {"time", (uintptr_t)hook_msvcrt_time64, &API_SIGNATURE(_time64), NULL},
 #else
-    [TIME_MSVCRT_TIME] = {"time", (uintptr_t)hook_msvcrt__time32, &API_SIGNATURE(_time32), NULL},
+    [TIME_MSVCRT_TIME] = {"time", (uintptr_t)hook_msvcrt_time32, &API_SIGNATURE(_time32), NULL},
 #endif
 };
 ```

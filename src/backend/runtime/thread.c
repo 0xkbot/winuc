@@ -1,15 +1,30 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
-#include "runtime.h"
 #include "context/context_teb.h"
 #include "qemu/timer.h"
 #include <wchar.h>
+#include "backend/common/common.h"
+#include "backend/common/trace.h"
+#include "backend/runtime/api/call.h"
+#include "backend/runtime/context/context.h"
+#include "backend/runtime/context/environment.h"
+#include "backend/runtime/context/state.h"
+#include "backend/runtime/execute.h"
+#include "backend/runtime/memory/cache.h"
+#include "backend/runtime/memory/memory.h"
+#include "backend/runtime/thread.h"
 
 __declspec(thread) runtime_host_tls_t runtime_host_tls_block;
 static runtime_thread_record_t * thread_record_head = NULL;
 static SRWLOCK thread_index_lock = SRWLOCK_INIT;
 gaddr_t runtime_main_tls_index_address = 0;
 
+/**
+ * @brief 在身份锁内将本线程配对记录接入线程索引。
+ * @param record 由本线程模块 TLS 持有、交索引借用的记录。
+ * @param identity 由配对建立方移交的真实线程句柄。
+ * @param teb 配对存活期间借用的实际承载 ABI 的 TEB。
+ */
 void runtime_thread_identity_open(runtime_thread_record_t *record, HANDLE identity, BYTE *teb)
 {
     record->identity_handle = identity;
@@ -20,6 +35,10 @@ void runtime_thread_identity_open(runtime_thread_record_t *record, HANDLE identi
     ReleaseSRWLockExclusive(&thread_index_lock);
 }
 
+/**
+ * @brief 从身份索引摘除记录，在锁外释放配对持有的真实线程句柄。
+ * @param record 正在解除配对的已发布线程记录。
+ */
 void runtime_thread_identity_close(runtime_thread_record_t *record)
 {
     AcquireSRWLockExclusive(&thread_index_lock);
@@ -28,23 +47,23 @@ void runtime_thread_identity_close(runtime_thread_record_t *record)
     *link = record->next;
     ReleaseSRWLockExclusive(&thread_index_lock);
     if (!CloseHandle(record->identity_handle))
-        common_failure_fatal("runtime_failure operation=CloseHandle(thread) error=%u", (unsigned)GetLastError());
+        trace_failure_fatal("runtime_failure operation=CloseHandle(thread) error=%u", (unsigned)GetLastError());
 }
 
-void runtime_thread_register(uc_engine * uc)
-{
-    runtime_host_tls_t * tls = common_thread_tls();
-    AcquireSRWLockExclusive(&thread_index_lock);
-    tls->record.runtime_thread_uc = uc;
-    ReleaseSRWLockExclusive(&thread_index_lock);
-}
+/** @brief 在身份锁内撤销本线程记录中的 Uc 引用。 */
 void runtime_thread_unregister(void)
 {
     runtime_host_tls_t * tls = common_thread_tls();
     AcquireSRWLockExclusive(&thread_index_lock);
-    tls->record.runtime_thread_uc = NULL;
+    tls->record.uc = NULL;
     ReleaseSRWLockExclusive(&thread_index_lock);
 }
+
+/**
+ * @brief 比较真实线程对象身份，定位线程配对记录并保持调用方原有的错误值。
+ * @param handle 样本提交的目标线程句柄，仅借用到返回。
+ * @return 借用的线程记录，未命中为 NULL。
+ */
 runtime_thread_record_t * runtime_thread_find(HANDLE handle)
 {
     runtime_thread_record_t * found = NULL;
@@ -62,6 +81,11 @@ runtime_thread_record_t * runtime_thread_find(HANDLE handle)
     return found;
 }
 
+/**
+ * @brief 取得另一活动受管工作线程的可等待句柄，供 RUN 收尾使用。
+ * @param self 本 RUN 调用线程的配对记录，从工作线程范围中排除。
+ * @return 等待者负责关闭的新 SYNCHRONIZE 句柄。没有候选线程时为 NULL。
+ */
 static HANDLE thread_wait_handle(const runtime_thread_record_t * self)
 {
     HANDLE process = GetCurrentProcess();
@@ -69,7 +93,7 @@ static HANDLE thread_wait_handle(const runtime_thread_record_t * self)
     DWORD duplicate_error = ERROR_SUCCESS;
     AcquireSRWLockShared(&thread_index_lock);
     for (runtime_thread_record_t * record = thread_record_head; record; record = record->next) {
-        uc_engine * uc = record->runtime_thread_uc;
+        uc_engine * uc = record->uc;
         if (record != self && uc && !uc->win_stack_allocation_base) {
             if (!DuplicateHandle(process, record->identity_handle, process, &thread, SYNCHRONIZE, FALSE, 0))
                 duplicate_error = GetLastError();
@@ -78,10 +102,18 @@ static HANDLE thread_wait_handle(const runtime_thread_record_t * self)
     }
     ReleaseSRWLockShared(&thread_index_lock);
     if (duplicate_error != ERROR_SUCCESS)
-        common_failure_fatal("runtime_failure operation=DuplicateHandle(thread wait) error=%u", (unsigned)duplicate_error);
+        trace_failure_fatal("runtime_failure operation=DuplicateHandle(thread wait) error=%u", (unsigned)duplicate_error);
     return thread;
 }
 
+/**
+ * @brief 等待一个工作线程，按整个等待阶段的剩余预算计算 Windows 等待时长。
+ * @param thread 带 SYNCHRONIZE 权限的工作线程句柄，借用到返回。
+ * @param limited true 按给定预算等待，false 无限期等待。
+ * @param budget_us RUN 目标结束后整个等待阶段可用的微秒预算。
+ * @param start_ns 等待阶段开始的单调时钟值，单位为纳秒。
+ * @return WaitForSingleObject 的系统结果。
+ */
 static DWORD thread_wait(HANDLE thread, bool limited, uint64_t budget_us, uint64_t start_ns)
 {
     if (!limited) return WaitForSingleObject(thread, INFINITE);
@@ -95,6 +127,12 @@ static DWORD thread_wait(HANDLE thread, bool limited, uint64_t budget_us, uint64
     }
 }
 
+/**
+ * @brief 在 RUN 目标完成后按剩余时间预算等待其它受管工作线程。
+ * @param timeout_us RUN 共用的微秒超时，零表示无限等待。
+ * @param target_ns 目标执行阶段已消耗的纳秒。
+ * @return 工作线程均已退出为 true，仍有工作线程且预算耗尽为 false。
+ */
 bool runtime_thread_wait(uint64_t timeout_us, uint64_t target_ns)
 {
     runtime_host_tls_t * tls = common_thread_tls();
@@ -107,40 +145,88 @@ bool runtime_thread_wait(uint64_t timeout_us, uint64_t target_ns)
         DWORD result = thread_wait(thread, timeout_us != 0, budget_us, start_ns);
         DWORD wait_error = result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
         if (!CloseHandle(thread))
-            common_failure_fatal("runtime_failure operation=CloseHandle(thread wait) error=%u", (unsigned)GetLastError());
+            trace_failure_fatal("runtime_failure operation=CloseHandle(thread wait) error=%u", (unsigned)GetLastError());
         if (result == WAIT_FAILED)
-            common_failure_fatal("runtime_failure operation=WaitForSingleObject(thread) error=%u", (unsigned)wait_error);
+            trace_failure_fatal("runtime_failure operation=WaitForSingleObject(thread) error=%u", (unsigned)wait_error);
         if (result == WAIT_TIMEOUT) return false;
     }
 }
 
-void runtime_thread_open(void)
+/**
+ * @brief 建立或复用线程配对，按需取得独立 HOST 栈和线程日志。
+ * @param origin 当前真实线程环境的归属。
+ * @return 借用的本线程 TLS 块，有效至解除配对。
+ */
+runtime_host_tls_t * runtime_thread_open(context_env_origin_t origin)
 {
-    bool guest = common_host_tls_slot == NULL;
-    if (guest) context_env_open(CONTEXT_ENV_ORIGIN_GUEST);
+    if (!common_host_tls_slot) context_env_open(origin);
     runtime_host_tls_t * tls = common_thread_tls();
-    if (guest || !tls->record.runtime_thread_uc) {
-        if (!tls->runtime_thread_host_stack_allocation) {
-            INITIAL_TEB stack = {0};
-            NTSTATUS status = RtlCreateUserStack(0, 0, 0, g_page_size, g_allocation_granularity, &stack);
-            if (status < 0) common_failure_fatal("runtime_failure operation=RtlCreateUserStack(HOST) status=0x%08x", (unsigned)status);
-            tls->runtime_thread_host_stack_allocation = (uintptr_t)stack.StackAllocationBase;
-            tls->context.views.host.stack_base = (uintptr_t)stack.StackBase;
-            tls->context.views.host.stack_limit = (uintptr_t)stack.StackLimit;
-            tls->context.views.host.deallocation_stack = (uintptr_t)stack.StackAllocationBase;
-        }
+    if (origin == CONTEXT_ENV_ORIGIN_GUEST && !tls->record.uc
+        && !tls->host_stack_allocation) {
+        INITIAL_TEB stack = {0};
+        NTSTATUS status = RtlCreateUserStack(0, 0, 0, common_page_size, common_allocation_granularity, &stack);
+        if (status < 0) trace_failure_fatal("runtime_failure operation=RtlCreateUserStack(HOST) status=0x%08x", (unsigned)status);
+        tls->host_stack_allocation = (uintptr_t)stack.StackAllocationBase;
+        tls->context.views.host.stack_base = (uintptr_t)stack.StackBase;
+        tls->context.views.host.stack_limit = (uintptr_t)stack.StackLimit;
+        tls->context.views.host.deallocation_stack = (uintptr_t)stack.StackAllocationBase;
     }
     if (!tls->thread_log_file) {
-        size_t capacity = wcslen(g_trace_dir) + 48;
+        size_t capacity = wcslen(trace_directory) + 48;
         wchar_t * path = common_alloc(capacity * sizeof(wchar_t));
-        _snwprintf(path, capacity, L"%ls\\%lu-%lu.log", g_trace_dir,
+        _snwprintf(path, capacity, L"%ls\\%lu-%lu.log", trace_directory,
             GetCurrentProcessId(), GetCurrentThreadId());
         tls->thread_log_file = (uintptr_t)CreateFileW(path, GENERIC_WRITE,
             FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         common_free(path);
     }
+    return tls;
 }
 
+uc_err runtime_thread_register(uc_engine *uc, runtime_guest_start_t start)
+{
+    runtime_host_tls_t *tls = NULL;
+    switch (start) {
+    case RUNTIME_GUEST_START_DEFAULT: {
+        INITIAL_TEB stack = {0};
+        NTSTATUS status = RtlCreateUserStack(0, 0, 0, common_page_size, common_allocation_granularity, &stack);
+        if (status < 0) {
+            trace_failure_record("runtime_failure operation=RtlCreateUserStack status=0x%08x", (unsigned)status);
+            return UC_ERR_NOMEM;
+        }
+        tls = runtime_thread_open(CONTEXT_ENV_ORIGIN_HOST);
+        uc->win_stack_allocation_base = (uintptr_t)stack.StackAllocationBase;
+        tls->context.views.guest.stack_base = (uintptr_t)stack.StackBase;
+        tls->context.views.guest.stack_limit = (uintptr_t)stack.StackLimit;
+        tls->context.views.guest.deallocation_stack = (uintptr_t)stack.StackAllocationBase;
+        break;
+    }
+    case RUNTIME_GUEST_START_NX:
+        tls = common_thread_tls();
+        break;
+    }
+    uc->win = true;
+    AcquireSRWLockExclusive(&thread_index_lock);
+    tls->record.uc = uc;
+    ReleaseSRWLockExclusive(&thread_index_lock);
+    return UC_ERR_OK;
+}
+
+void runtime_thread_init_guest(uc_engine *uc, runtime_guest_start_t start)
+{
+    runtime_host_tls_t *tls = common_thread_tls();
+    uc_win_cpu_attach(uc, tls->record.teb);
+    runtime_cpu_state_t cpu = {0};
+    uc_win_cpu_state_get(uc, &cpu);
+    cpu.gpr[4] = tls->context.views.guest.stack_base - 0x100;
+    if (start == RUNTIME_GUEST_START_NX)
+        context_guest_import_nx(uc, &tls->context, &cpu);
+    else
+        uc_win_cpu_state_set(uc, &cpu);
+    runtime_cache_attach();
+}
+
+/** @brief 取 Windows 发布的样本 TLS 块，为仿真 TEB 建立本线程的固定寻址表。 */
 void runtime_tls_prepare(void)
 {
     runtime_host_tls_t * tls = common_thread_tls();
@@ -160,11 +246,12 @@ void runtime_tls_prepare(void)
     view->allocation = table; view->root = (uintptr_t)table;
 }
 
+/** @brief 在首次接入的 HOST 续行中建立或取用本线程唯一 Uc，导入 NX 现场并开始仿真。 */
 void runtime_thread_entry(void)
 {
     runtime_host_tls_t * tls = common_thread_tls();
     tls->context.host_context->ContextFlags = 0;
-    uc_engine * uc = tls->record.runtime_thread_uc;
+    uc_engine * uc = tls->record.uc;
     if (!uc) {
 #if defined(_WIN64)
         uc_err error = uc_open(UC_ARCH_X86, UC_MODE_64, &uc);
@@ -172,23 +259,28 @@ void runtime_thread_entry(void)
         uc_err error = uc_open(UC_ARCH_X86, UC_MODE_32, &uc);
 #endif
         if (error != UC_ERR_OK)
-            common_failure_fatal("runtime_failure operation=uc_open(thread) error=%u", (unsigned)error);
-        uc->win = true;
-        runtime_thread_register(uc);
-        /* The first UC register access initializes the CPU before the NX import. */
-        uint64_t pc = 0;
-        runtime_reg_read(uc, UC_X86_REG_RIP, &pc);
+            trace_failure_fatal("runtime_failure operation=uc_open(thread) error=%u", (unsigned)error);
+        runtime_thread_register(uc, RUNTIME_GUEST_START_NX);
     }
-    context_guest_import_nx(uc, &tls->context);
+    if (uc->init_done) {
+        runtime_cpu_state_t cpu = {0};
+        uc_win_cpu_state_get(uc, &cpu);
+        context_guest_import_nx(uc, &tls->context, &cpu);
+    } else {
+        uc_err error = uc_init_engine(uc, RUNTIME_GUEST_START_NX);
+        if (error != UC_ERR_OK)
+            trace_failure_fatal("runtime_failure operation=uc_init_engine(thread) error=%u", (unsigned)error);
+    }
     uc_err error = uc_emu_start_internal(uc, uc->get_pc(uc), 0, 0, 0);
-    common_failure_fatal("runtime_failure operation=runtime_thread_entry returned error=%u", (unsigned)error);
+    trace_failure_fatal("runtime_failure operation=runtime_thread_entry returned error=%u", (unsigned)error);
 }
 
+/** @brief 在线程退出时回收线程自有 Uc 和其它资源并解除配对。 */
 void runtime_thread_detach(void)
 {
     runtime_host_tls_t * tls = common_thread_tls();
     if (!tls) return; /* Threads which never paired have no backend-owned resources. */
-    uc_engine * uc = tls->record.runtime_thread_uc;
+    uc_engine * uc = tls->record.uc;
     if (uc) {
         bool owned = uc->win_stack_allocation_base == 0;
         runtime_cache_detach();
@@ -198,13 +290,13 @@ void runtime_thread_detach(void)
             uc->win = false;
             uc_err error = uc_destroy(uc);
             if (error != UC_ERR_OK)
-                common_failure_fatal("runtime_failure operation=uc_destroy(thread) error=%u", (unsigned)error);
+                trace_failure_fatal("runtime_failure operation=uc_destroy(thread) error=%u", (unsigned)error);
         }
     }
     call_close(&tls->call);
     if (tls->context.guest_tls.allocation) common_free(tls->context.guest_tls.allocation);
-    if (tls->runtime_thread_host_stack_allocation)
-        RtlFreeUserStack((void *)(uintptr_t)tls->runtime_thread_host_stack_allocation);
+    if (tls->host_stack_allocation)
+        RtlFreeUserStack((void *)(uintptr_t)tls->host_stack_allocation);
     if (tls->thread_log_file) CloseHandle((HANDLE)(uintptr_t)tls->thread_log_file);
     context_env_close();
 }

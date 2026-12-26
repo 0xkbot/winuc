@@ -178,12 +178,12 @@ sequenceDiagram
 ```mermaid
 flowchart TD
     INIT["HOST：UC_CTL_WIN_INIT → loader_init<br/>InitOnce：loader_backend_init"] --> BACKEND["common_init → trace_init → common_platform_init<br/>runtime 基础初始化、api_init"]
-    BACKEND --> LOADER["loader_image_init<br/>image_pe_init / image_raw_init"]
-    LOADER --> INSTANCE["实例持有自有栈分配<br/>Unicorn 持有逻辑 CPU"]
+    BACKEND --> INSTANCE["runtime_thread_register：取得实例自有 GUEST 栈<br/>runtime_thread_open(ORIGIN_HOST) → 登记 Uc"]
+    INSTANCE --> LOADER["loader_image_init<br/>image_pe_init / image_raw_init"]
     SCRIPT["Python Uc：run / emu_start"] --> ENTRY["loader_run / uc_emu_start<br/>uc_emu_start_internal → runtime_execute"]
-    INSTANCE -.-> ENTRY
+    LOADER -.-> ENTRY
     ENTRY --> LOOP["HOST：runtime_execute 内部循环 → uc->vm_start"]
-    LOOP --> MEMORY["runtime_memory_query<br/>真实访存、改道或仿真故障"]
+    LOOP --> MEMORY["memory_access_query<br/>真实访存、改道或仿真故障"]
     MEMORY -->|取指离开受管范围| ADDRESS["按实际函数地址查询监控"]
     LOOP -->|系统调用指令退出| NUMBER["按服务号查询监控<br/>保留实际 syscall ABI"]
     ADDRESS --> CALL["call_prepare：统一调用准备与 handler 分发<br/>共用 call_pending_t 日志记录栈，未命中照常执行"]
@@ -210,7 +210,7 @@ flowchart TD
     WAIT --> RESULT
     CHANGE["实际写入 / 内存变更 / 缓存刷新"] --> CACHE["runtime_cache_invalidate / runtime_cache_flush<br/>→ 所属 HOST runtime_cache_sync"]
     CACHE --> LOOP
-    WINDOWS["Windows 新线程首次受管 NX"] --> ROOT["context_first_landing：VEH 外 runtime_thread_open<br/>准备独立 HOST 栈及首次现场<br/>context_switch 恢复本位数 HOST → 取得唯一 Uc"]
+    WINDOWS["Windows 新线程首次受管 NX"] --> ROOT["VEH 外 runtime_thread_open(ORIGIN_GUEST)<br/>准备独立 HOST 栈及首次现场<br/>context_switch 恢复本位数 HOST → 取得唯一 Uc"]
     ROOT --> ENTRY
 ```
 
@@ -331,31 +331,31 @@ PE32 支持同一逻辑 CPU 的 x86 与 AMD64 仿真，以及[高地址受管内
 
 ## 源码目录
 
-源码按 common、runtime、loader 三个功能整体组织。`runtime.h` 统一维护执行主线、Unicorn 集成边界、真实线程记录、唯一后端 TLS 组合布局和跨模块执行协作声明；各模块头文件及实际消费者见 [runtime 的源码声明归属](modules/L2-runtime/runtime.md#源码声明归属)。
+源码按 common、runtime、loader 三个功能整体组织。执行、线程、异常与时间分别通过所属头文件交付，后端 TLS 的组合布局归线程模块；各模块头文件及实际消费者见 [runtime 的源码声明归属](modules/L2-runtime/runtime.md#源码声明归属)。
 
 ```text
 src/backend/
 ├── common/                       系统资源、PE读取与日志
-│   ├── common.h / pe_exports.h
+│   ├── common.h / trace.h / pe_exports.h
 │   └── core.c / trace.c
 ├── runtime/
-│   ├── runtime.h
+│   ├── execute.h / thread.h / time.h / exception.h
 │   ├── execute.c                  原UC执行、退出和停止继续
 │   ├── thread.c                   唯一Uc、独立栈、TLS环境及线程身份
 │   ├── time.c                     时间基准、共享页及仿真TSC
 │   ├── exception.c                UC故障转换、系统投递和未处理通知
 │   ├── context/                   唯一线程上下文切换与必要现场格式转换
-│   │   └── context.h / context.c / context_state.c / context_veh.c / context_x86.asm / context_x64.asm
+│   │   └── context.h / environment.h / state.h / context.c / context_state.c / context_veh.c / context_x86.asm / context_x64.asm
 │   ├── memory/                    真实内存、页面访问、region与缓存协作
-│   │   └── memory.h / memory.c / uc_memory.c / region.c / region_table.h / access.c / atomic.c / cache.c
+│   │   └── memory、uc_memory、region、access、atomic、cache 各有对应的 .h 和 .c
 │   ├── wow64/                     同位数交接、固定跨 ABI 入口、AMD64 NT 与高表
 │   │   ├── context/               AMD64 现场、独立 VEH 和双向 ABI 汇编
 │   │   ├── api/                   AMD64 NT 导出与服务号索引
 │   │   ├── memory/                AMD64 地址访问与高表
 │   │   ├── handler/               AMD64 NT handler，按承载 ABI 的同名主题组织
-│   │   └── runtime.h / native.h / exception.c / exception.h / ntdll.c / common.c
+│   │   └── exception.h / ntdll.h / common.h 及对应实现
 │   ├── api/                       全导出函数索引、签名、调用和系统门分发
-│   │   └── api.h / api.c / call.c
+│   │   └── api.h / call.h / signature.h / registration.h / api.c / call.c
 │   └── handler/                   总领具体API的完整动态干预
 │       ├── hardware/              唯一画像、拓扑、设备身份、目录和固定IO生成
 │       │   └── hardware.h / hardware.c / hardware_topology.c / hardware_query.c
@@ -364,7 +364,7 @@ src/backend/
 │       ├── dxgi.h / dxgi.c        DXGI 方法登记与描述输出
 │       └── 具体API实现            memory_hook、thread、time、process、system等
 └── loader/
-    ├── loader.h / image.c / init.c
+    ├── loader.h / image.h / image.c / init.c
     └── loader_x86.asm / loader_x64.asm  装载、InitOnce、GUEST 线性 RUN 及其实际 ABI 调用点
 ```
 

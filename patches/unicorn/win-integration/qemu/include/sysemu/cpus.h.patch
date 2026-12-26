@@ -1,0 +1,16 @@
+diff --git a/qemu/include/sysemu/cpus.h b/qemu/include/sysemu/cpus.h
+index 37e7dd9..c65060f 100644
+--- a/qemu/include/sysemu/cpus.h
++++ b/qemu/include/sysemu/cpus.h
+@@ -8,6 +8,11 @@
+ bool qemu_in_vcpu_thread(void);
+ void qemu_init_cpu_loop(void);
+ void resume_all_vcpus(struct uc_struct* uc);
++/**
++ * @brief 消费接管实例待同步的停止地址变更，失效相关翻译块。
++ * @param uc 当前 HOST 执行边界上应同步停止地址的接管实例。
++ */
++void uc_win_sync_exits(struct uc_struct *uc);
+ void cpu_stop_current(struct uc_struct* uc);
+ void cpu_ticks_init(void);
+ 

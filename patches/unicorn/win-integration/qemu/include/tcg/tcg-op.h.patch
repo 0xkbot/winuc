@@ -1,0 +1,51 @@
+diff --git a/qemu/include/tcg/tcg-op.h b/qemu/include/tcg/tcg-op.h
+index 93026d1..9085899 100644
+--- a/qemu/include/tcg/tcg-op.h
++++ b/qemu/include/tcg/tcg-op.h
+@@ -47,7 +47,7 @@ static inline void gen_uc_tracecode(TCGContext *tcg_ctx, int32_t size, int32_t t
+     };
+ 
+     const int hook_type = type & UC_HOOK_IDX_MASK;
+-    if (puc->hooks_count[hook_type] == 1 && !(type & UC_HOOK_FLAG_NO_STOP)) {
++    if (!puc->win && puc->hooks_count[hook_type] == 1 && !(type & UC_HOOK_FLAG_NO_STOP)) {
+         cur = puc->hook[hook_type].head;
+         
+         while (cur) {
+@@ -71,6 +71,37 @@ static inline void gen_uc_tracecode(TCGContext *tcg_ctx, int32_t size, int32_t t
+     tcg_temp_free_i32(tcg_ctx, tsize);
+ }
+ 
++#ifdef TARGET_I386
++/**
++ * @brief 生成接管实例的跟踪回调入口，并把当前翻译块地址交给运行期。
++ * @param tcg_ctx 生成 TCG 操作和临时值的翻译上下文。
++ * @param size 传给回调的初始字节长度，由调用点按需回填实际译码长度。
++ * @param type 跟踪 hook 的索引及标志。
++ * @param uc 回调所属的接管实例。
++ * @param pc 交给回调的 GUEST 线性地址。
++ * @param tb 当前正在生成的翻译块，运行期按清刷代次使用。
++ * @return 加载长度操作数的 TCG 操作，可在本次翻译中回填。
++ */
++static inline TCGOp *gen_win_uc_tracecode(TCGContext *tcg_ctx, int32_t size,
++                                       int32_t type, uc_engine *uc,
++                                       uint64_t pc, TranslationBlock *tb)
++{
++    TCGv_i32 tsize = tcg_const_i32(tcg_ctx, size);
++    TCGOp *size_op = tcg_last_op(tcg_ctx);
++    TCGv_i32 ttype = tcg_const_i32(tcg_ctx, type);
++    TCGv_ptr tuc = tcg_const_ptr(tcg_ctx, uc);
++    TCGv_i64 tpc = tcg_const_i64(tcg_ctx, pc);
++    TCGv_ptr ttb = tcg_const_ptr(tcg_ctx, tb);
++    gen_helper_win_uc_tracecode(tcg_ctx, tsize, ttype, tuc, tpc, ttb);
++    tcg_temp_free_ptr(tcg_ctx, ttb);
++    tcg_temp_free_i64(tcg_ctx, tpc);
++    tcg_temp_free_ptr(tcg_ctx, tuc);
++    tcg_temp_free_i32(tcg_ctx, ttype);
++    tcg_temp_free_i32(tcg_ctx, tsize);
++    return size_op;
++}
++#endif
++
+ static inline void gen_uc_traceopcode(TCGContext *tcg_ctx, void* hook, TCGv_i64 arg1, TCGv_i64 arg2, uint32_t size, void *uc, uint64_t pc)
+ {
+     TCGv_ptr thook = tcg_const_ptr(tcg_ctx, hook);

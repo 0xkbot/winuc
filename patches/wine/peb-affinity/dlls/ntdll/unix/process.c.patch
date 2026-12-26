@@ -1,0 +1,87 @@
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 1d10948..f73b7b3 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -1085,6 +1085,15 @@ void fill_vm_counters( VM_COUNTERS_EX *pvmi, int unix_pid )
+ /**********************************************************************
+  *           NtQueryInformationProcess  (NTDLL.@)
+  */
++/**
++ * @brief 按类查询目标进程信息。基本信息和亲和性查询以当前 PEB 的处理器数限定服务器返回的亲和位。
++ * @param handle 目标进程句柄。
++ * @param class 指定查询的信息类及输出布局。
++ * @param[out] info 调用方提供的信息缓冲区。
++ * @param size 信息缓冲区的字节数。
++ * @param[out] ret_len 可选的类相关长度输出，单位为字节。
++ * @return 本次查询的 NTSTATUS。
++ */
+ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class, void *info,
+                                            ULONG size, ULONG *ret_len )
+ {
+@@ -1116,7 +1125,7 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
+     case ProcessBasicInformation:
+         {
+             PROCESS_BASIC_INFORMATION pbi;
+-            const ULONG_PTR affinity_mask = get_system_affinity_mask();
++            const ULONG_PTR affinity_mask = get_system_affinity_mask( peb->NumberOfProcessors );
+ 
+             if (size >= sizeof(PROCESS_BASIC_INFORMATION))
+             {
+@@ -1395,7 +1404,7 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
+         len = sizeof(ULONG_PTR);
+         if (size == len)
+         {
+-            const ULONG_PTR system_mask = get_system_affinity_mask();
++            const ULONG_PTR system_mask = get_system_affinity_mask( peb->NumberOfProcessors );
+ 
+             SERVER_START_REQ(get_process_info)
+             {
+@@ -1603,6 +1612,15 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
+ /**********************************************************************
+  *           NtWow64QueryInformationProcess64  (NTDLL.@)
+  */
++/**
++ * @brief 在 32 位承载构建中查询 64 位布局的 ProcessBasicInformation。亲和位受当前 PEB 的处理器数限定。
++ * @param handle 目标进程句柄。
++ * @param class 本次信息类，此处处理 ProcessBasicInformation。
++ * @param[out] info 接收 PROCESS_BASIC_INFORMATION64 的缓冲区。
++ * @param size 缓冲区的字节数。
++ * @param[out] ret_len 可选的结构长度输出，单位为字节。
++ * @return 本次查询的 NTSTATUS，其余信息类返回 STATUS_NOT_IMPLEMENTED。
++ */
+ NTSTATUS WINAPI NtWow64QueryInformationProcess64( HANDLE handle, PROCESSINFOCLASS class, void *info,
+                                                   ULONG size, ULONG *ret_len )
+ {
+@@ -1616,7 +1634,7 @@ NTSTATUS WINAPI NtWow64QueryInformationProcess64( HANDLE handle, PROCESSINFOCLAS
+     case ProcessBasicInformation:
+         {
+             PROCESS_BASIC_INFORMATION64 pbi;
+-            const ULONG_PTR affinity_mask = get_system_affinity_mask();
++            const ULONG_PTR affinity_mask = get_system_affinity_mask( peb->NumberOfProcessors );
+ 
+             if (size >= sizeof(PROCESS_BASIC_INFORMATION64))
+             {
+@@ -1664,6 +1682,14 @@ NTSTATUS WINAPI NtWow64QueryInformationProcess64( HANDLE handle, PROCESSINFOCLAS
+ /**********************************************************************
+  *           NtSetInformationProcess  (NTDLL.@)
+  */
++/**
++ * @brief 按类设置目标进程信息。亲和请求按当前 PEB 的处理器数判断允许的位，经 Wine server 设置。
++ * @param handle 目标进程句柄。
++ * @param class 指定设置的信息类及输入布局。
++ * @param info 该信息类的输入数据，ProcessAffinityMask 使用指针宽度的掩码。
++ * @param size 输入数据的字节数。
++ * @return 本次设置的 NTSTATUS。
++ */
+ NTSTATUS WINAPI NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class, void *info, ULONG size )
+ {
+     unsigned int ret = STATUS_SUCCESS;
+@@ -1694,7 +1720,7 @@ NTSTATUS WINAPI NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class,
+ 
+     case ProcessAffinityMask:
+     {
+-        const ULONG_PTR system_mask = get_system_affinity_mask();
++        const ULONG_PTR system_mask = get_system_affinity_mask( peb->NumberOfProcessors );
+ 
+         if (size != sizeof(DWORD_PTR)) return STATUS_INVALID_PARAMETER;
+         if (*(PDWORD_PTR)info & ~system_mask)

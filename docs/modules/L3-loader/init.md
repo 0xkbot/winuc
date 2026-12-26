@@ -68,7 +68,7 @@ uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_ALLOC, 3), &base, size, perms);
 ```mermaid
 flowchart TD
     INIT[UC_CTL_WIN_INIT] --> ONCE[InitOnceExecuteOnce：进程期初始化与通知注册]
-    ONCE --> RESOURCE[runtime_init：实例与线程资源]
+    ONCE --> RESOURCE["runtime_thread_register：实例与线程资源"]
     RESOURCE --> MONITOR[复制 DLL 监控名单]
     MONITOR --> PATH{path 是否为空}
     PATH -->|是| DONE[只准备实例]
@@ -111,7 +111,7 @@ static INIT_ONCE loader_once = INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK loader_backend_init(PINIT_ONCE once, PVOID parameter, PVOID *context);
 ```
 
-`loader_init` 的系统调用为 `InitOnceExecuteOnce(&loader_once, loader_backend_init, NULL, NULL)`；一次性初始化完成后，loader_init 调用 runtime_init(uc) 取得本实例执行资源，再按 path 调用 loader_image_init；未传 path 时只准备实例。首次真实线程 NX 由 runtime 自己建立唯一 Uc 并进入执行核心，不经过整体构造，不再次初始化 handler 或装载映像。该调用本身沿 Windows InitOnce 的同步机制完成，不增加后端锁、ready 标志或执行期发布动作。系统接口与回调原型依据 [InitOnceExecuteOnce](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-initonceexecuteonce) 和 [INIT_ONCE_FN](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nc-synchapi-pinit_once_fn)。
+`loader_init` 的系统调用为 `InitOnceExecuteOnce(&loader_once, loader_backend_init, NULL, NULL)`。一次性初始化完成后，loader 通过 [runtime_thread_register](../L2-runtime/thread.md#guest-实例接入与初始化)取得实例启动栈并登记 Uc，再按 path 调用 loader_image_init。首次真实线程 NX 由 runtime 自己取得唯一 Uc，并使用同一 CPU 初始化入口。系统接口与回调原型依据 [InitOnceExecuteOnce](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-initonceexecuteonce) 和 [INIT_ONCE_FN](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nc-synchapi-pinit_once_fn)。
 
 ### 初始化顺序
 
@@ -119,25 +119,25 @@ static BOOL CALLBACK loader_backend_init(PINIT_ONCE once, PVOID parameter, PVOID
 flowchart TD
     INIT["首次 UC_CTL_WIN_INIT：InitOnceExecuteOnce"] --> BASE["common_init()<br/>trace_init → common_platform_init"]
     BASE --> REGION["region_init()：PE32 低表或 PE32+ 本机表"]
-    REGION --> STATE["context_init()：承载 ABI 的现场、环境和 VEH"]
+    REGION --> STATE["context_init()：承载 ABI 的系统现场布局和 VEH"]
     STATE --> EXCEPTION["runtime_exception_init()：承载 ABI 的未处理通知"]
     EXCEPTION --> VIEW["system_init()、统一时间、硬件画像与策略资源"]
     VIEW --> API["api_init()：承载 ABI 的 DLL 通知、模块登记和 WMI / DXGI COM 方法主动获取"]
     API -->|PE32| WOW64["一次固定 ABI 调用：AMD64 进程初始化"]
-    WOW64 -->|交付实际 AMD64 CS，返回 x86 HOST| INSTANCE["runtime_init 取得当前实例与线程资源，再按 path 调用 loader_image_init"]
+    WOW64 -->|交付实际 AMD64 CS，返回 x86 HOST| INSTANCE["runtime_thread_register 取得启动栈并登记 Uc，再按 path 调用 loader_image_init"]
     API -->|PE32+| INSTANCE
 ```
 
-context 建立承载 ABI 的现场布局、配对及 NX 入口。exception 按承载 ABI 登记标准未处理回调。API 静态 handler 和签名按名称登记，运行期 ntdll 登记建立承载 ABI 的服务号索引，WMI 和 DXGI 方法由 api 主动获取。
+context 建立承载 ABI 的现场布局及 NX 入口。exception 按承载 ABI 登记标准未处理回调。API 静态 handler 和签名按名称登记，运行期 ntdll 登记建立承载 ABI 的服务号索引，WMI 和 DXGI 方法由 api 主动获取。公开构造在线程取得实例 GUEST 栈后，按 [runtime 线程接入契约](../L2-runtime/thread.md#线程资源取得接口)建立或复用配对。
 
-PE32 的 x86 阶段完成后，context 从本线程 TEB32 的系统 TLS 原表取得后端模块块基址，计算 `context.wow64`、`context.context_nx_cpu` 和 `context.context_nx_flags` 的模块内字节偏移。x86 HOST 将偏移、XSTATE 掩码和接收实际 AMD64 代码段描述的地址交给固定原型 `wow64_init`。AMD64 HOST 在同一次调用内绑定本进程的 x64 ntdll 并登记承载映像的展开表，随后建立高地址 region 表、绑定异常投递、初始化 AMD64 SDK 现场并登记 AMD64 VEH。内存 handler 的原生依赖和两套 NT 索引也在此帧内取得。调用沿原 x86 帧返回，context 按值持有结果，供 PE32 的 Uc 构造默认 GDT。InitOnce 完成后才取得 Uc 实例资源。 [AMD64 对象承载](../../guide.md#amd64-对象承载) · [NT 索引](../L2-runtime/api.md#pe32-的-amd64-nt-观察)
+PE32 的 x86 阶段完成后，context 从本线程 TEB32 的系统 TLS 原表取得后端模块块基址，计算 `context.wow64`、`context.nx_cpu` 和 `context.nx_flags` 的模块内字节偏移。x86 HOST 将偏移、XSTATE 掩码和接收实际 AMD64 代码段描述的地址交给固定原型 `wow64_call_amd64_init`。AMD64 HOST 在同一次调用内绑定本进程的 x64 ntdll 并登记承载映像的展开表，随后建立高地址 region 表、绑定异常投递、初始化 AMD64 SDK 现场并登记 AMD64 VEH。内存 handler 的原生依赖和两套 NT 索引也在此帧内取得。调用沿原 x86 帧返回，context 按值持有结果，供 PE32 的 Uc 构造默认 GDT。InitOnce 完成后才取得 Uc 实例资源。 [AMD64 对象承载](../../guide.md#amd64-对象承载) · [NT 索引](../L2-runtime/api.md#pe32-的-amd64-nt-观察)
 
 ```c
-/* wow64/runtime.h，PE32 HOST 固定入口。 */
-NTSTATUS wow64_init(uint32_t context_offset, uint32_t nx_cpu_offset, uint32_t nx_flags_offset,
+/* wow64/ntdll.h，PE32 HOST 固定入口。 */
+NTSTATUS wow64_call_amd64_init(uint32_t context_offset, uint32_t nx_cpu_offset, uint32_t nx_flags_offset,
     uint64_t xstate, runtime_cpu_segment_t *amd64_code, uint64_t *failed_operation);
-/* wow64/native.h，AMD64 HOST。两个输出对象仅借用至返回。 */
-NTSTATUS wow64_native_init(uint32_t context_offset, uint32_t nx_cpu_offset, uint32_t nx_flags_offset,
+/* wow64/ntdll.h，AMD64 HOST。两个输出对象仅借用至返回。 */
+NTSTATUS wow64_amd64_init(uint32_t context_offset, uint32_t nx_cpu_offset, uint32_t nx_flags_offset,
     uint64_t xstate, runtime_cpu_segment_t *amd64_code, uint64_t *failed_operation);
 ```
 
@@ -174,7 +174,7 @@ uc_err loader_run(uc_engine * uc, uint64_t entry,
 | 调用 / 数据 | 参数或处理 |
 |---|---|
 | 初始 TLS callback | `(image_base, DLL_PROCESS_ATTACH, NULL)` |
-| 自动 DLL 入口 | `(image_base, DLL_PROCESS_ATTACH, context)`；context 来自同一 Uc guest CPU；在本次 GUEST 帧按实际外部 ABI 读取 g_context_size 取得存储，直接调用 InitializeContext2 / SetXStateFeaturesMask 建立系统布局 |
+| 自动 DLL 入口 | `(image_base, DLL_PROCESS_ATTACH, context)`；context 来自同一 Uc guest CPU；在本次 GUEST 帧按实际外部 ABI 读取 context_size 取得存储，直接调用 InitializeContext2 / SetXStateFeaturesMask 建立系统布局 |
 | context 默认启动入口 / 参数 | 本次 GUEST 启动调用的正常续行 / 当前 PEB；x86 写 EAX/EBX，x64 写 RCX/RDX |
 | 执行边界 | 不创建线程、不调用 RtlUserThreadStart、不安装整份 HOST CONTEXT |
 | 显式 args / 手动 emu_start | 不推断第三参数为 CONTEXT；init=True 的前置 DLL 入口仍自动准备 |

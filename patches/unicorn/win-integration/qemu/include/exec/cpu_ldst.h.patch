@@ -1,0 +1,26 @@
+diff --git a/qemu/include/exec/cpu_ldst.h b/qemu/include/exec/cpu_ldst.h
+index 3f504bd..0a11c1c 100644
+--- a/qemu/include/exec/cpu_ldst.h
++++ b/qemu/include/exec/cpu_ldst.h
+@@ -54,6 +54,21 @@
+ 
+ #include "cpu-defs.h"
+ #include "cpu.h"
++#if defined(CONFIG_WIN32)
++#include "qemu/int128.h"
++/* Managed x86 CMPXCHG16B also exists on a PE32 HOST without compiler CAS128. */
++/**
++ * @brief 执行接管实例的 CMPXCHG16B，PE32 HOST 也使用后端原子内存入口。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param address 实际比较交换的 GUEST 线性地址。
++ * @param compare 期望的 128 位原值。
++ * @param value 比较成功时写入的 128 位新值。
++ * @param retaddr 生成代码的返回位置，用于指令状态恢复。
++ * @return 比较时实际观察到的 128 位旧值。
++ */
++Int128 uc_win_atomic_cmpxchg16(CPUArchState *env, target_ulong address,
++                              Int128 compare, Int128 value, uintptr_t retaddr);
++#endif
+ 
+ typedef target_ulong abi_ptr;
+ #define TARGET_ABI_FMT_ptr TARGET_ABI_FMT_lx

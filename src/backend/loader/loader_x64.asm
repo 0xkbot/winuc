@@ -1,5 +1,13 @@
 .code
 PUBLIC loader_invoke
+; @brief 在当前 AMD64 GUEST 栈准备寄存器、shadow space 及栈实参并调用目标。
+; @param target RCX，目标函数 VA。
+; @param arguments RDX，借用的八字节实参槽数组。
+; @param count R8，数组中的机器字个数。
+; @param capture R9，清零的 AMD64 CONTEXT，零表示只取整数返回值。
+; @param floating 入口 [RSP+28h]，采集时使用的 64 字节对齐、清零的 832 字节缓冲区。
+; @param avx 入口 [RSP+30h]，启用的 XSTATE_MASK_AVX 位或零，仅采集时使用。
+; @return 目标正常返回后，RAX 保留其整数结果，按需交付实际返回现场。
 loader_invoke PROC FRAME
     push rbp
     .pushreg rbp
@@ -42,6 +50,10 @@ call_target:
     mov r8, [rsp+10h]
     mov r9, [rsp+18h]
     call rbx
+; @brief 目标正常返回的实际落点，按需把当前整数、控制、段和浮点状态写入采集缓冲区。
+; @param RAX 目标刚交付的整数结果。
+; @param RSP 目标返回后的栈位置，采集时用于 CONTEXT.Rsp。
+; @param RBP 本调用帧基址，用于读取采集参数并恢复调用方栈。
 invoke_return:
     pushfq
     push rcx

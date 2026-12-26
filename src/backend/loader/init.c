@@ -1,11 +1,45 @@
 #include "qemu/osdep.h"
+#include <unicorn/x86.h>
 #include "backend/runtime/handler/hardware/hardware.h"
 #include "uc_priv.h"
 #include "loader.h"
-#include "backend/runtime/runtime.h"
+#include "backend/common/common.h"
+#include "backend/common/trace.h"
+#include "backend/loader/image.h"
+#include "backend/runtime/api/api.h"
+#include "backend/runtime/context/context.h"
+#include "backend/runtime/context/state.h"
+#include "backend/runtime/exception.h"
+#include "backend/runtime/execute.h"
+#include "backend/runtime/handler/process.h"
+#include "backend/runtime/handler/system.h"
+#include "backend/runtime/memory/region.h"
+#include "backend/runtime/thread.h"
+#include "backend/runtime/time.h"
+
+/**
+ * @brief 按当前 GUEST ABI 调用目标，并按需采集实际返回现场。
+ * @details Windows 管理 callback 与展开，现场输出仅在目标正常返回时交付。
+ * @param target 目标入口 VA。
+ * @param arguments 借用到真实返回的本 ABI 机器字实参。
+ * @param count arguments 中的机器字个数。
+ * @param[out] capture 清零的本 ABI CONTEXT，NULL 时只交付整数结果。
+ * @param[out] floating 采集浮点状态时使用的清零缓冲区，832 字节且按 64 字节对齐。
+ * @param avx 已启用的 XSTATE_MASK_AVX 位或零，只有 capture 非 NULL 时使用。
+ * @return 目标实际返回的 ABI 整数槽。
+ */
+uintptr_t loader_invoke(uintptr_t target, const uintptr_t *arguments, size_t count,
+    CONTEXT *capture, void *floating, uint32_t avx);
 
 static INIT_ONCE loader_once = INIT_ONCE_STATIC_INIT;
 
+/**
+ * @brief 在 Windows InitOnce 的 HOST 帧依次建立进程期后端资源。
+ * @param once Windows 提供的一次性初始化对象，本回调不读取。
+ * @param parameter 调用方交给 InitOnce 的数据，此处未提供。
+ * @param context Windows 用于保存初始化结果的可选槽，本回调不写入。
+ * @return 初始化走到末尾时为 TRUE，致命失败沿所属初始化边界终止。
+ */
 static BOOL CALLBACK loader_backend_init(PINIT_ONCE once, PVOID parameter, PVOID * context)
 {
     common_init();
@@ -15,7 +49,7 @@ static BOOL CALLBACK loader_backend_init(PINIT_ONCE once, PVOID parameter, PVOID
     context_init();
     runtime_exception_init();
     system_init();
-    time_init();
+    runtime_time_init();
     hardware_init();
     process_init();
     api_init();
@@ -25,11 +59,21 @@ static BOOL CALLBACK loader_backend_init(PINIT_ONCE once, PVOID parameter, PVOID
     return TRUE;
 }
 
+/**
+ * @brief 建立一次性后端资源，接入当前 Uc，并在登记监控名单后按需装载样本。
+ * @param uc 要完成 Windows 接管构造的实例。
+ * @param path 样本文件路径，NULL 时仅接入实例。
+ * @param base 首选装载 VA，零沿默认分配。
+ * @param[out] info 成功后接收映像的实际基址、入口及 TLS 回调数组地址。
+ * @param modules 要纳入监控的 DLL 名或路径数组。
+ * @param module_count modules 中的数组元素个数。
+ * @return UC_ERR_OK 或实例初始化、映像装载的 uc_err。
+ */
 uc_err loader_init(uc_engine * uc, const wchar_t * path, uint64_t base, uc_win_info * info,
     const wchar_t *const *modules, size_t module_count)
 {
     InitOnceExecuteOnce(&loader_once, loader_backend_init, NULL, NULL);
-    uc_err error = runtime_init(uc);
+    uc_err error = runtime_thread_register(uc, RUNTIME_GUEST_START_DEFAULT);
     if (error != UC_ERR_OK) return error;
     api_monitor_modules(modules, module_count);
     uc_win_info loaded = {0};
@@ -43,6 +87,14 @@ uc_err loader_init(uc_engine * uc, const wchar_t * path, uint64_t base, uc_win_i
     return UC_ERR_OK;
 }
 
+/**
+ * @brief 在当前 GUEST 帧调用目标，并把正常返回时采集的现场合入同一 Uc。
+ * @param uc 持有 GUEST 逻辑 CPU 的实例。
+ * @param target 目标入口 VA。
+ * @param arguments 调用期间借用的本 ABI 机器字实参。
+ * @param count arguments 中的机器字个数。
+ * @return 目标正常返回时的 ABI 整数槽。
+ */
 static uintptr_t loader_call(uc_engine *uc, uintptr_t target,
     const uintptr_t *arguments, size_t count)
 {
@@ -51,7 +103,7 @@ static uintptr_t loader_call(uc_engine *uc, uintptr_t target,
         XSAVE_AREA state;
         BYTE ymm_high[256];
     } __attribute__((aligned(64))) floating = {0};
-    uint32_t avx = (uint32_t)(g_context_xstate & XSTATE_MASK_AVX);
+    uint32_t avx = (uint32_t)(context_xstate & XSTATE_MASK_AVX);
     uintptr_t result = loader_invoke(target, arguments, count, &capture, &floating, avx);
 
     runtime_cpu_state_t cpu = {0};
@@ -75,16 +127,23 @@ static uintptr_t loader_call(uc_engine *uc, uintptr_t target,
     return result;
 }
 
+/**
+ * @brief 构造本 GUEST 帧的 DLL 启动 CONTEXT 并调用 DllMain，成功后消费改写的启动入口。
+ * @param uc 提供 GUEST 逻辑 CPU 和 DLL 基址的实例。
+ * @param entry DllMain 的实际 VA。
+ * @param requested 是否为本次请求目标，决定是否记录返回现场并在 DllMain 返回后结束 RUN 限制。
+ * @return DllMain 实际交付的 BOOL 是否为真。
+ */
 static bool loader_dll_start(uc_engine * uc, uintptr_t entry, bool requested)
 {
-    DWORD length = (DWORD)g_context_size;
+    DWORD length = (DWORD)context_size;
     BYTE * storage = __builtin_alloca(length);
     CONTEXT * startup = NULL;
-    if (!InitializeContext2(storage, g_context_flags, &startup, &length, g_context_xstate))
-        common_failure_fatal("runtime_failure operation=InitializeContext2(DllMain) error=%u", (unsigned)GetLastError());
-    if ((g_context_flags & CONTEXT_XSTATE) == CONTEXT_XSTATE
-        && !SetXStateFeaturesMask(startup, g_context_xstate))
-        common_failure_fatal("runtime_failure operation=SetXStateFeaturesMask(DllMain) error=%u", (unsigned)GetLastError());
+    if (!InitializeContext2(storage, context_flags, &startup, &length, context_xstate))
+        trace_failure_fatal("runtime_failure operation=InitializeContext2(DllMain) error=%u", (unsigned)GetLastError());
+    if ((context_flags & CONTEXT_XSTATE) == CONTEXT_XSTATE
+        && !SetXStateFeaturesMask(startup, context_xstate))
+        trace_failure_fatal("runtime_failure operation=SetXStateFeaturesMask(DllMain) error=%u", (unsigned)GetLastError());
     context_guest_export(uc, startup);
     uintptr_t continuation = (uintptr_t)&&dll_returned;
 #if defined(_WIN64)
@@ -117,6 +176,16 @@ dll_returned:
     return true;
 }
 
+/**
+ * @brief 在同一真实 GUEST 启动帧完成所请求的初始化和目标调用，再交回 HOST。
+ * @param uc 持有映像信息并消费执行结果的实例。
+ * @param target 请求调用的实际 VA，零表示本帧没有目标调用。
+ * @param arguments 入场时复制为本 ABI 机器字的 64 位实参槽，NULL 选择默认实参。
+ * @param count arguments 中的实参槽个数。
+ * @param init 是否先执行 PE 的初始 TLS 通知和 DLL 初始化。
+ * @param until 仅用于请求目标的停止 VA，零不限地址。
+ * @param timeout 请求目标的计时预算，单位为微秒，零不限时。
+ */
 static void loader_guest_start(uc_engine * uc, uintptr_t target,
     const uint64_t * arguments, size_t count, bool init, uint64_t until, uint64_t timeout)
 {
@@ -155,6 +224,17 @@ static void loader_guest_start(uc_engine * uc, uintptr_t target,
     __builtin_unreachable();
 }
 
+/**
+ * @brief 从 HOST 按本构建 ABI 安装 GUEST 启动帧，运行原 UC 执行核心。
+ * @param uc 持有实际 GUEST 逻辑 CPU 和本次运行状态的实例。
+ * @param target 传给 GUEST 启动帧的目标 VA，零表示没有目标调用。
+ * @param arguments 供 GUEST 启动帧入场时借用并复制的实参槽，NULL 选择默认实参。
+ * @param count arguments 中的实参槽个数。
+ * @param init 是否让 GUEST 启动帧先执行映像初始化。
+ * @param until 传给请求目标的停止 VA，零不限地址。
+ * @param timeout 传给请求目标的微秒预算，零不限时。
+ * @return 现场准备或执行核心返回的 uc_err。
+ */
 static uc_err loader_execute(uc_engine *uc, uintptr_t target, const uint64_t *arguments,
     size_t count, bool init, uint64_t until, uint64_t timeout)
 {
@@ -198,6 +278,15 @@ static uc_err loader_execute(uc_engine *uc, uintptr_t target, const uint64_t *ar
     return error;
 }
 
+/**
+ * @brief 由已有实例执行依赖操作的 GUEST 调用，并读取实际 ABI 的整数结果。
+ * @param uc 运行该调用的 Uc。
+ * @param target 依赖绑定或引用归还入口 VA。
+ * @param arguments GUEST 启动帧读取的 64 位实参槽。
+ * @param count 实参槽个数。
+ * @param[out] result 接收 RAX 或 EAX 中的整数返回值。
+ * @return 执行函数或读取返回寄存器的 uc_err。
+ */
 uc_err loader_call_guest(uc_engine *uc, uintptr_t target, const uint64_t *arguments,
     size_t count, uintptr_t *result)
 {
@@ -210,6 +299,18 @@ uc_err loader_call_guest(uc_engine *uc, uintptr_t target, const uint64_t *argume
 #endif
 }
 
+/**
+ * @brief 选定运行入口和初始化路径，执行启动帧并在正常完成后等待受管线程。
+ * @param uc 持有当前样本基址、入口和 GUEST 逻辑 CPU 的实例。
+ * @param entry 非零时为相对实际基址的入口 RVA，零沿默认入口或 DLL 仅初始化路径。
+ * @param arguments 启动帧借用的 64 位实参槽，NULL 选择默认参数。
+ * @param count arguments 中的槽位数。
+ * @param init 是否先执行初始 TLS 通知和 DLL 初始化。
+ * @param until 请求目标的停止 VA，零不限地址。
+ * @param timeout 目标执行和后续线程等待共用的微秒预算，零不限时。
+ * @param[out] completed 目标或初始化及线程等待均完成后接收 1，其它路径为 0。
+ * @return 本次公开执行返回的 uc_err。
+ */
 uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
     size_t count, bool init, uint64_t until, uint64_t timeout, int * completed)
 {
@@ -227,6 +328,10 @@ uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
     return UC_ERR_OK;
 }
 
+/**
+ * @brief 先归还映像主模块身份，再关闭 runtime 实例资源。
+ * @param uc 当前调用方正在关闭的实例。
+ */
 void loader_close(uc_engine * uc)
 {
     loader_image_detach(uc);

@@ -1,0 +1,151 @@
+diff --git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+index b4ffc6b..1681dd4 100644
+--- a/include/unicorn/unicorn.h
++++ b/include/unicorn/unicorn.h
+@@ -605,6 +605,16 @@ typedef enum uc_control_type {
+     // controle if context_save/restore should work with snapshots
+     // Write: @args = (int)
+     UC_CTL_CONTEXT_MODE,
++    // Windows attach: read/write (const wchar_t *path, uint64_t base, uc_win_info *info).
++    // May append (const wchar_t *const *modules, size_t module_count).
++    UC_CTL_WIN_INIT,
++    // Initialize and call: read/write (uint64_t entry_rva, const uint64_t *args,
++    // size_t count, int init, uint64_t until, uint64_t timeout, int *completed).
++    // Nonzero entry_rva is relative to the loaded file base; until remains a VA.
++    UC_CTL_WIN_RUN,
++    // Windows script allocation: read/write (uint64_t *base, uint64_t size,
++    // uint32_t perms). base carries the preferred address in and actual VA out.
++    UC_CTL_WIN_ALLOC,
+ } uc_control_type;
+ 
+ /*
+@@ -1251,7 +1261,8 @@ uc_err uc_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count);
+  Allocate a region that can be used with uc_context_{save,restore} to perform
+  quick save/rollback of the CPU context, which includes registers and some
+  internal metadata. Contexts may not be shared across engine instances with
+- differing arches or modes.
++ differing arches or modes. WinUc raw copies of CPU-only contexts also require
++ the same project version and build bitness.
+ 
+  @uc: handle returned by uc_open()
+  @context: pointer to a uc_context*. This will be updated with the pointer to
+@@ -1284,7 +1295,10 @@ uc_err uc_free(void *mem);
+  internal CPU state.
+ 
+  @uc: handle returned by uc_open()
+- @context: handle returned by uc_context_alloc()
++ @context: handle returned by uc_context_alloc() or, for CPU-only snapshots,
++   caller-provided storage as described by uc_context_size(). WinUc initializes
++   the CPU metadata on save. With UC_CTL_CONTEXT_MEMORY, use uc_context_alloc()
++   and keep the snapshot on the same engine.
+ 
+  @return UC_ERR_OK on success, or other value on failure (refer to uc_err enum
+    for detailed error).
+@@ -1295,7 +1309,7 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context);
+ /*
+  Write value to a register of a context.
+ 
+- @ctx: handle returned by uc_context_alloc()
++ @ctx: context containing CPU state saved by uc_context_save()
+  @regid:  register ID that is to be modified.
+  @value:  pointer to the value that will be written to register @regid
+ 
+@@ -1307,7 +1321,7 @@ uc_err uc_context_reg_write(uc_context *ctx, int regid, const void *value);
+ /*
+  Read register value from a context.
+ 
+- @ctx: handle returned by uc_context_alloc()
++ @ctx: context containing CPU state saved by uc_context_save()
+  @regid:  register ID that is to be retrieved.
+  @value:  pointer to a variable storing the register value.
+ 
+@@ -1319,7 +1333,7 @@ uc_err uc_context_reg_read(uc_context *ctx, int regid, void *value);
+ /*
+  Write value to a register of a context.
+ 
+- @ctx: handle returned by uc_context_alloc()
++ @ctx: context containing CPU state saved by uc_context_save()
+  @regid:  register ID that is to be modified.
+  @value:  pointer to the value that will be written to register @regid
+  @size:   size of value being written; on return, size of value written
+@@ -1334,7 +1348,7 @@ uc_err uc_context_reg_write2(uc_context *ctx, int regid, const void *value,
+ /*
+  Read register value from a context.
+ 
+- @ctx: handle returned by uc_context_alloc()
++ @ctx: context containing CPU state saved by uc_context_save()
+  @regid:  register ID that is to be retrieved.
+  @value:  pointer to a variable storing the register value.
+  @size:   size of value buffer; on return, size of value read
+@@ -1349,7 +1363,7 @@ uc_err uc_context_reg_read2(uc_context *ctx, int regid, void *value,
+ /*
+  Write multiple register values to registers of a context.
+ 
+- @ctx: handle returned by uc_context_alloc()
++ @ctx: context containing CPU state saved by uc_context_save()
+  @regs:  array of register IDs to store
+  @value: pointer to array of register values
+  @count: length of both *regs and *vals
+@@ -1364,7 +1378,7 @@ uc_err uc_context_reg_write_batch(uc_context *ctx, int const *regs,
+ /*
+  Read multiple register values from a context.
+ 
+- @ctx: handle returned by uc_context_alloc()
++ @ctx: context containing CPU state saved by uc_context_save()
+  @regs:  array of register IDs to retrieve
+  @value: pointer to array of values to hold registers
+  @count: length of both *regs and *vals
+@@ -1379,7 +1393,7 @@ uc_err uc_context_reg_read_batch(uc_context *ctx, int const *regs, void **vals,
+ /*
+  Write multiple register values to registers of a context.
+ 
+- @ctx: handle returned by uc_context_alloc()
++ @ctx: context containing CPU state saved by uc_context_save()
+  @regs:  array of register IDs to store
+  @value: array of pointers to register values
+  @sizes: array of sizes of each value; on return, sizes of each stored register
+@@ -1397,7 +1411,7 @@ uc_err uc_context_reg_write_batch2(uc_context *ctx, int const *regs,
+ /*
+  Read multiple register values from a context.
+ 
+- @ctx: handle returned by uc_context_alloc()
++ @ctx: context containing CPU state saved by uc_context_save()
+  @regs:  array of register IDs to retrieve
+  @value: pointer to array of values to hold registers
+  @sizes: array of sizes of each value; on return, sizes of each retrieved
+@@ -1418,8 +1432,8 @@ uc_err uc_context_reg_read_batch2(uc_context *ctx, int const *regs,
+  state saved by uc_context_save().
+ 
+  @uc: handle returned by uc_open()
+- @context: handle returned by uc_context_alloc that has been used with
+- uc_context_save
++ @context: snapshot saved by uc_context_save(), including a CPU-only snapshot
++   in caller-provided storage. Memory snapshots require the original engine.
+ 
+  @return UC_ERR_OK on success, or other value on failure (refer to uc_err enum
+    for detailed error).
+@@ -1430,6 +1444,9 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context);
+ /*
+   Return the size needed to store the cpu context. Can be used to allocate a
+   buffer to contain the cpu context and directly call uc_context_save.
++  In Windows builds of WinUc, caller-provided storage is for CPU-only
++  snapshots. It must start at a 16-byte aligned address and hold at least the
++  returned number of bytes. The caller owns and releases that storage.
+ 
+   @uc: handle returned by uc_open()
+ 
+@@ -1449,6 +1466,14 @@ size_t uc_context_size(uc_engine *uc);
+ UNICORN_EXPORT
+ uc_err uc_context_free(uc_context *context);
+ 
++/* Windows 初始化输出；由原 uc_ctl 的 UC_CTL_WIN_INIT 填写。目标映像入口由后续执行调用。
++ * INIT 在 uc_open 后、首次 CPU 操作前调用，失败仍由调用方 uc_close。
++ * entry 为实际 VA；RUN 的显式入口为 RVA，默认使用 PE 入口或原始二进制基址。
++ * completed 区分完整结束和停止，DLL 启动入口改写由后端自动续行。 */
++typedef struct uc_win_info {
++    uint64_t image_base, entry, tls_callbacks;
++} uc_win_info;
++
+ #ifdef __cplusplus
+ }
+ #endif

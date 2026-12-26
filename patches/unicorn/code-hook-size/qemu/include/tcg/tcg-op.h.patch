@@ -1,0 +1,47 @@
+diff --git a/qemu/include/tcg/tcg-op.h b/qemu/include/tcg/tcg-op.h
+index a4b34ce..38b547f 100644
+--- a/qemu/include/tcg/tcg-op.h
++++ b/qemu/include/tcg/tcg-op.h
+@@ -29,9 +29,21 @@
+ #include "exec/helper-proto.h"
+ #include "exec/helper-gen.h"
+ 
+-static inline void gen_uc_tracecode(TCGContext *tcg_ctx, int32_t size, int32_t type, void *uc, uint64_t pc)
++/**
++ * @brief 生成调用 Unicorn 指令或翻译块跟踪回调的 TCG 操作。
++ * @param tcg_ctx 接收生成操作和临时值的翻译上下文。
++ * @param size 传给回调的初始长度，以字节为单位，可在译码后回填。
++ * @param type 跟踪 hook 的索引及标志。
++ * @param uc 回调所属的 Unicorn 实例。
++ * @param pc 交给回调的 GUEST 线性地址。
++ * @return 载入长度常量的 TCG 操作，供译码器在当前翻译中回填。
++ */
++static inline TCGOp *gen_uc_tracecode(TCGContext *tcg_ctx, int32_t size,
++                                      int32_t type, void *uc, uint64_t pc)
+ {
+     TCGv_i32 tsize = tcg_const_i32(tcg_ctx, size);
++    /* tcg_const_i32 just emitted the move that supplies the callback size. */
++    TCGOp *size_op = tcg_last_op(tcg_ctx);
+     TCGv_i32 ttype;
+     TCGv_ptr tuc = tcg_const_ptr(tcg_ctx, uc);
+     TCGv_i64 tpc = tcg_const_i64(tcg_ctx, pc);
+@@ -69,6 +81,19 @@ static inline void gen_uc_tracecode(TCGContext *tcg_ctx, int32_t size, int32_t t
+     tcg_temp_free_i64(tcg_ctx, tpc);
+     tcg_temp_free_ptr(tcg_ctx, tuc);
+     tcg_temp_free_i32(tcg_ctx, tsize);
++    return size_op;
++}
++
++/**
++ * @brief 将实际译码的指令长度写入生成的回调参数。
++ * @param size_op 载入长度的 TCG 操作，未生成该回调时为 NULL。
++ * @param size 已译码的指令字节数。
++ */
++static inline void gen_uc_tracecode_set_size(TCGOp *size_op, uint32_t size)
++{
++    if (size_op) {
++        size_op->args[1] = size;
++    }
+ }
+ 
+ #ifdef TARGET_I386

@@ -13,6 +13,11 @@ typedef struct pe_exports {
     const WORD *ordinals;
 } pe_exports_t;
 
+/**
+ * @brief 从已映射 PE 的实际可选头布局读取导出表视图。
+ * @param image 已映射映像的基址。
+ * @return 借用映像内各表的视图，table 为 NULL 表示没有导出目录。
+ */
 static inline pe_exports_t pe_exports_open(const BYTE *image)
 {
     const IMAGE_DOS_HEADER *dos = (const void *)image;
@@ -36,22 +41,45 @@ static inline pe_exports_t pe_exports_open(const BYTE *image)
     return exports;
 }
 
+/**
+ * @brief 读取导出名称表中指定项的字符串。
+ * @param exports 导出表视图。
+ * @param name_index 名称指针表的零基索引。
+ * @return 映像中以 NUL 结尾的借用名称。
+ */
 static inline const char *pe_export_name(const pe_exports_t *exports, DWORD name_index)
 {
     return (const char *)exports->image + exports->names[name_index];
 }
 
+/**
+ * @brief 按导出目录范围识别转发项。
+ * @param exports 提供导出目录位置和大小的视图。
+ * @param rva 导出地址表中的 RVA。
+ * @return RVA 位于导出目录内时为 true。
+ */
 static inline bool pe_export_is_forwarder(const pe_exports_t *exports, DWORD rva)
 {
     return rva - exports->directory.VirtualAddress < exports->directory.Size;
 }
 
+/**
+ * @brief 将直接导出项的 RVA 转为进程内地址。
+ * @param exports 导出项所属的映像视图。
+ * @param rva 导出地址表中的 RVA。
+ * @return 借用到映像卸载的地址，空项或转发项返回 NULL。
+ */
 static inline const BYTE *pe_export_direct(const pe_exports_t *exports, DWORD rva)
 {
     return rva && !pe_export_is_forwarder(exports, rva) ? exports->image + rva : NULL;
 }
 
-/* Used before AMD64 ntdll binds any callable system or CRT entry. */
+/**
+ * @brief 按精确名称寻找直接导出，可在 AMD64 ntdll 绑定系统或 CRT 入口前调用。
+ * @param exports 待查找的导出表视图。
+ * @param name 以 NUL 结尾的目标导出名，按字节区分大小写。
+ * @return 借用到映像卸载的导出地址，无匹配的直接导出时返回 NULL。
+ */
 static inline const BYTE *pe_export_find_direct(const pe_exports_t *exports, const char *name)
 {
     if (exports->table == NULL) return NULL;

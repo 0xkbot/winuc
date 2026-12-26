@@ -1,14 +1,23 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
-#include "../runtime.h"
 #include "device_policy.h"
 #include <wchar.h>
 #include <limits.h>
 #include <setupapi.h>
 #include <initguid.h>
 #include <devpkey.h>
+#include "backend/common/trace.h"
+#include "backend/runtime/api/registration.h"
 
-/* Deliver the selected device property through the Win32 required-size contract. */
+/**
+ * @brief 按 SetupAPI 缓冲区约定交付选定的设备属性。
+ * @param value 画像属性及其注册表类型。
+ * @param type 可选，接收注册表类型。
+ * @param output 属性内容缓冲区。
+ * @param length 缓冲区容量，单位为字节。
+ * @param returned 可选，接收所需字节数。
+ * @return 写入成功返回 TRUE，容量不足返回 FALSE 并设置线程错误值。
+ */
 static BOOL setup_output(hardware_value_t *value, PDWORD type, PBYTE output, DWORD length, PDWORD returned)
 {
     if (type) *type = value->type;
@@ -37,7 +46,17 @@ static api_export_define_t setupapi_exports[SETUP_DEVICE_EXPORT_COUNT];
 static api_export_define_t kernel32_exports[DEVICE_EXPORT_COUNT];
 static api_export_define_t kernelbase_exports[DEVICE_EXPORT_COUNT];
 
-/* setupapi: Deliver a covered property in its Win32 registry type and UTF-16 format. */
+/**
+ * @brief 交付受支持的 UTF-16 设备注册表属性，其余查询交给 SetupAPI。
+ * @param devices 设备信息集句柄。
+ * @param device 设备记录，提供画像匹配所需的类 GUID。
+ * @param property SPDRP 属性编号。
+ * @param type 可选，接收注册表类型。
+ * @param output 属性内容缓冲区。
+ * @param length 缓冲区容量，单位为字节。
+ * @param returned 可选，接收所需字节数。
+ * @return 读取成功返回 TRUE，否则返回 FALSE。
+ */
 static BOOL WINAPI hook_setupapi_setup_di_get_device_registry_property_w(HDEVINFO devices, PSP_DEVINFO_DATA device, DWORD property, PDWORD type, PBYTE output, DWORD length, PDWORD returned)
 {
     hardware_value_t value = {0};
@@ -48,7 +67,15 @@ static BOOL WINAPI hook_setupapi_setup_di_get_device_registry_property_w(HDEVINF
     return setup_output(&value, type, output, length, returned);
 }
 
-/* setupapi: Deliver the covered device identity and required length in UTF-16 units. */
+/**
+ * @brief 交付受支持的 UTF-16 设备实例 ID，其余查询交给 SetupAPI。
+ * @param devices 设备信息集句柄。
+ * @param device 设备记录，提供画像匹配所需的类 GUID。
+ * @param output 实例 ID 缓冲区。
+ * @param length 容量，单位为 UTF-16 代码单元。
+ * @param returned 可选，接收含字符串终止符的所需代码单元数。
+ * @return 读取成功返回 TRUE，否则返回 FALSE。
+ */
 static BOOL WINAPI hook_setupapi_setup_di_get_device_instance_id_w(HDEVINFO devices, PSP_DEVINFO_DATA device, PWSTR output, DWORD length, PDWORD returned)
 {
     hardware_value_t value = {0};
@@ -64,7 +91,17 @@ static BOOL WINAPI hook_setupapi_setup_di_get_device_instance_id_w(HDEVINFO devi
     return TRUE;
 }
 
-/* setupapi: Deliver a covered property in its Win32 registry type and ANSI format. */
+/**
+ * @brief 交付受支持的 ANSI 设备注册表属性，其余查询交给 SetupAPI。
+ * @param devices 设备信息集句柄。
+ * @param device 设备记录，提供画像匹配所需的类 GUID。
+ * @param property SPDRP 属性编号。
+ * @param type 可选，接收注册表类型。
+ * @param output 属性内容缓冲区。
+ * @param length 缓冲区容量，单位为字节。
+ * @param returned 可选，接收转换后所需字节数。
+ * @return 读取成功返回 TRUE，否则返回 FALSE。
+ */
 static BOOL WINAPI hook_setupapi_setup_di_get_device_registry_property_a(HDEVINFO devices, PSP_DEVINFO_DATA device, DWORD property, PDWORD type, PBYTE output, DWORD length, PDWORD returned)
 {
     hardware_value_t value = {0};
@@ -76,7 +113,15 @@ static BOOL WINAPI hook_setupapi_setup_di_get_device_registry_property_a(HDEVINF
     return setup_output(&value, type, output, length, returned);
 }
 
-/* setupapi: Deliver the covered device identity and required length in ANSI bytes. */
+/**
+ * @brief 交付受支持的 ANSI 设备实例 ID，其余查询交给 SetupAPI。
+ * @param devices 设备信息集句柄。
+ * @param device 设备记录，提供画像匹配所需的类 GUID。
+ * @param output 实例 ID 缓冲区。
+ * @param length 缓冲区容量，单位为字节。
+ * @param returned 可选，接收含字符串终止符的所需字节数。
+ * @return 读取成功返回 TRUE，否则返回 FALSE。
+ */
 static BOOL WINAPI hook_setupapi_setup_di_get_device_instance_id_a(HDEVINFO devices, PSP_DEVINFO_DATA device, PSTR output, DWORD length, PDWORD returned)
 {
     hardware_value_t value = {0};
@@ -93,7 +138,18 @@ static BOOL WINAPI hook_setupapi_setup_di_get_device_instance_id_a(HDEVINFO devi
     return TRUE;
 }
 
-/* setupapi: Map a covered property key to the profile and publish its DEVPROPTYPE. */
+/**
+ * @brief 将受支持的设备属性键映射到画像并交付 DEVPROP 类型。
+ * @param devices 设备信息集句柄。
+ * @param device 设备记录，提供类 GUID。
+ * @param property 待查询的设备属性键。
+ * @param type 可选，接收 DEVPROP 类型。
+ * @param output 属性内容缓冲区。
+ * @param length 缓冲区容量，单位为字节。
+ * @param returned 可选，接收所需字节数。
+ * @param flags 传给原 SetupAPI 的查询标志。
+ * @return 读取成功返回 TRUE，否则返回 FALSE。
+ */
 static BOOL WINAPI hook_setupapi_setup_di_get_device_property_w(HDEVINFO devices, PSP_DEVINFO_DATA device, const DEVPROPKEY *property, DEVPROPTYPE *type, PBYTE output, DWORD length, PDWORD returned, DWORD flags)
 {
     __typeof__(&SetupDiGetDevicePropertyW) original = (__typeof__(&SetupDiGetDevicePropertyW))
@@ -127,7 +183,19 @@ static BOOL WINAPI hook_setupapi_setup_di_get_device_property_w(HDEVINFO devices
     return setup_output(&value, NULL, output, length, returned);
 }
 
-/* Select a fixed IO result, then publish the Win32 byte count, status and errors. */
+/**
+ * @brief 同步交付固定设备 IO 应答，按 Win32 约定发布字节数和错误。
+ * @param original 未覆盖请求的真实调用入口。
+ * @param file 交给真实入口的设备句柄。
+ * @param control 设备 IO 控制码。
+ * @param input 控制码对应的输入数据。
+ * @param input_length 输入数据长度，单位为字节。
+ * @param output 应答内容缓冲区。
+ * @param output_length 输出容量，单位为字节。
+ * @param returned 可选，接收实际交付字节数。
+ * @param overlapped 可选，固定应答写入该结构的状态和字节数。
+ * @return 固定应答成功返回 TRUE，失败返回 FALSE，未覆盖请求返回原 API 结果。
+ */
 static BOOL device_control(__typeof__(&DeviceIoControl) original, HANDLE file, DWORD control,
     LPVOID input, DWORD input_length, LPVOID output, DWORD output_length, LPDWORD returned, LPOVERLAPPED overlapped)
 {
@@ -149,7 +217,18 @@ static BOOL device_control(__typeof__(&DeviceIoControl) original, HANDLE file, D
     return TRUE;
 }
 
-/* kernel32: Use the shared synchronous profile reply or call this export's original device IO. */
+/**
+ * @brief 使用固定设备 IO 应答或调用 kernel32 对应的真实入口。
+ * @param file 被请求的设备句柄。
+ * @param control 设备 IO 控制码。
+ * @param input 控制码对应的输入数据。
+ * @param input_length 输入数据长度，单位为字节。
+ * @param output 应答内容缓冲区。
+ * @param output_length 输出容量，单位为字节。
+ * @param returned 可选，接收实际交付字节数。
+ * @param overlapped 可选的重叠 IO 结构。
+ * @return 按 Win32 DeviceIoControl 约定返回成功或失败。
+ */
 static BOOL WINAPI hook_kernel32_device_io_control(HANDLE file, DWORD control, LPVOID input,
     DWORD input_length, LPVOID output, DWORD output_length, LPDWORD returned, LPOVERLAPPED overlapped)
 {
@@ -157,7 +236,18 @@ static BOOL WINAPI hook_kernel32_device_io_control(HANDLE file, DWORD control, L
         file, control, input, input_length, output, output_length, returned, overlapped);
 }
 
-/* kernelbase: Use the shared synchronous profile reply or call this export's original device IO. */
+/**
+ * @brief 使用固定设备 IO 应答或调用 kernelbase 对应的真实入口。
+ * @param file 被请求的设备句柄。
+ * @param control 设备 IO 控制码。
+ * @param input 控制码对应的输入数据。
+ * @param input_length 输入数据长度，单位为字节。
+ * @param output 应答内容缓冲区。
+ * @param output_length 输出容量，单位为字节。
+ * @param returned 可选，接收实际交付字节数。
+ * @param overlapped 可选的重叠 IO 结构。
+ * @return 按 Win32 DeviceIoControl 约定返回成功或失败。
+ */
 static BOOL WINAPI hook_kernelbase_device_io_control(HANDLE file, DWORD control, LPVOID input,
     DWORD input_length, LPVOID output, DWORD output_length, LPDWORD returned, LPOVERLAPPED overlapped)
 {

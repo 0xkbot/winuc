@@ -2,7 +2,7 @@
 
 memory 统一定义真实分配和 reservation 归属、NX 与影子执行权限、UC 内存接口、实际访存及原子操作，以及变更后的 TB/TLB 同步。Windows 操作、region 元数据和缓存事件分别保留其实际所有者；它们是同一内存执行链的协作职责，不按读写、发布或查询步骤拆成独立文档层。
 
-内存、region、缓存变更与登记布局、HOST 消费及 GUEST 辅助调用统一声明在 `memory.h`。region 的发布与读取在 region.c 中共同维护，表根、读者计数、回收链和锁不向模块外暴露。
+内存分配、映射和权限交付归 `memory.h`。region、缓存、访存、原子操作和 Unicorn 内存入口分别由所属头文件交付。region 的发布与读取在 region.c 中共同维护，表根、读者计数、回收链和锁不向模块外暴露。
 
 ## 用途
 
@@ -31,6 +31,14 @@ memory 统一定义真实分配和 reservation 归属、NX 与影子执行权限
 ## 类型与接口
 
 ### 真实内存公共声明
+
+真实页面查询按地址交付 Windows 信息。读写调用通过借用的 HOST 缓冲区复制具有相应访问权限的真实地址字节。
+
+```c
+void memory_query_information(gaddr_t address, MEMORY_BASIC_INFORMATION64 *result);
+void memory_read(gaddr_t address, void *bytes, uint64_t size);
+void memory_write(gaddr_t address, const void *bytes, uint64_t size);
+```
 
 ```c
 typedef struct memory_mapping memory_mapping_t;
@@ -188,7 +196,7 @@ flowchart LR
 | Protect / 脚本 `uc_mem_protect` | `memory_commit_protection` | 系统实际完成范围 |
 | 分配 / 提交、映射 / 脚本 map | `memory_commit_allocation`、`memory_commit_mapping` 与 loader 发布映像的完成点 | 系统实际完成范围 |
 | release / 解除映射 | `memory_release`、解除映射 HOOK 完成点 | 系统实际完成范围，移除 region 登记 |
-| 脚本 `mem_unmap` | `runtime_mem_unmap` → `memory_script_unmap` | 每段成功 decommit 的范围同步移除 region 登记，reservation 继续归属原 Uc |
+| 脚本 `mem_unmap` | `uc_memory_unmap` → `memory_script_unmap` | 每段成功 decommit 的范围同步移除 region 登记，reservation 继续归属原 Uc |
 | 样本原生 decommit | 释放 HOOK 完成点 | 发布系统实际完成范围，保留 region 登记。Win32 零长度请求成功后查询并发布完整分配范围，见[释放范围](../handler/memory_hook.md#释放) |
 | 显式写入与指令缓存刷新 | 写入与刷新完成点 | 写入或尝试范围，见[代码一致性](cache.md#代码一致性) |
 
@@ -222,5 +230,5 @@ Windows 分配通过 `memory_script_*` 与真实 Windows 请求交互；handler 
 | guard 的实际访问 | 系统处理页面状态和原生异常，正常完成后交付实际结果 |
 | GUEST 原生代码、原子操作产生的异常 | Windows/Wine 原分派；不捕获、不改码、不改 PC、不另设终止分支 |
 | UC 内存接口的访问、映射、改权失败 | 按原型返回对应 `UC_ERR_*`（如 `UC_ERR_MAP`、`UC_ERR_ARG`、`UC_ERR_*_PROT`）；已完成段或已复制前缀保留，不回滚 |
-| 写入后原生指令缓存刷新失败 | `runtime_mem_access` 返回 `UC_ERR_WRITE_UNMAPPED`，不回滚已写字节或已发生的 TB 失效 |
+| 写入后原生指令缓存刷新失败 | `uc_memory_access` 返回 `UC_ERR_WRITE_UNMAPPED`，不回滚已写字节或已发生的 TB 失效 |
 | 翻译缓存（TB/TLB）操作 | 沿 Unicorn 原有缓存流程；不读取代码字节作一致性比对，普通 API 返回不触发全量核对 |

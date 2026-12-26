@@ -4,7 +4,7 @@ image 负责样本映像的实际装载和主模块身份恢复，由 [init 的 
 
 ## 接口
 
-映像构造、身份恢复和 TLS 通知声明于 `src/backend/loader/loader.h`，实现于 `src/backend/loader/image.c`。
+映像构造、身份恢复和 TLS 通知声明于 `src/backend/loader/image.h`，实现于 `src/backend/loader/image.c`。
 
 ### 映像接口
 
@@ -24,13 +24,16 @@ uc_err loader_image_init(uc_engine * owner, const wchar_t * path,
 void loader_image_detach(uc_engine * owner);
 /* 当前 GUEST 帧，按本构建 ABI 遍历映像当前的 TLS callback 数组。 */
 void loader_image_tls_notify(uintptr_t base, DWORD reason, PVOID reserved);
+/* 构造期间借用参数槽，经当前 GUEST 调用帧执行依赖操作并交付整数返回槽。 */
+uc_err loader_call_guest(uc_engine *uc, uintptr_t target, const uint64_t *arguments,
+    size_t count, uintptr_t *result);
 ```
 
 ### 声明与实现
 
 | 声明或类型定义 | 实现源文件 | 职责与消费者 |
 |---|---|---|
-| `loader_image_init`、`loader_image_detach`（声明于 `src/backend/loader/loader.h`） | `src/backend/loader/image.c` | 映像装载与主模块身份恢复；loader 构造和关闭调用 |
+| `loader_image_init`、`loader_image_detach`（声明于 `src/backend/loader/image.h`） | `src/backend/loader/image.c` | 映像装载与主模块身份恢复；loader 构造和关闭调用 |
 | `loader_image_tls_notify` | `src/backend/loader/image.c` | RUN 初始通知和 Windows 后续 TLS 通知共用同一回调遍历 |
 | 重定位、导入绑定与 TLS 载体私有函数 | `src/backend/loader/image.c` | 装载调用帧持有临时资源；见[内部声明与局部常量](#内部声明与局部常量) |
 
@@ -48,7 +51,7 @@ loader 读取文件开头的两个字节：MZ 选择 PE 路径，其余内容选
 
 PE32 raw 必须能由本构建的 x86 RUN 调用寻址。首选范围越过 x86 边界时改由 Windows 在本位数选址。读入的字节通过 runtime 的地址写入口写入所分配范围。
 
-原始文件调用 [memory_script_allocate](../L2-runtime/memory/memory.md#脚本分配归属)，以本线程唯一 `uc_engine *` 为 owner、base 为 Windows 地址请求、文件长度为大小、UC_PROT_ALL 为 guest 权限取得内存。`ReadFile` 以固定大小的 HOST 缓冲区分块读取，再由 `runtime_memory_write` 将实际读取的字节写入 `base + offset`。分配沿脚本 reservation、NX 和 region 流程执行。首选请求不能取得时交 Windows 选址，实际 IO 或分配失败返回 `UC_ERR_MAP`。
+原始文件调用 [memory_script_allocate](../L2-runtime/memory/memory.md#脚本分配归属)，以本线程唯一 `uc_engine *` 为 owner、base 为 Windows 地址请求、文件长度为大小、UC_PROT_ALL 为 guest 权限取得内存。`ReadFile` 以固定大小的 HOST 缓冲区分块读取，再由 `memory_write` 将实际读取的字节写入 `base + offset`。分配沿脚本 reservation、NX 和 region 流程执行。首选请求不能取得时交 Windows 选址，实际 IO 或分配失败返回 `UC_ERR_MAP`。
 
 raw 路径没有 PE 重定位、导入、TLS 或 DllMain，也不替换 PEB 的主模块身份、不登记 Windows DLL 模块。info.image_base 和 info.entry 都是实际 raw 基址，TLS callback 为空；构造不执行字节。默认 run 从该基址调用且不传参数，显式非零 entry 仍表示相对该实际基址的 RVA，init=True 没有前置动作。显式 args、until 与 timeout 沿 runtime 的普通目标调用规则执行。
 
@@ -164,7 +167,7 @@ PEB 恢复字段完整声明归 [init](init.md#装载与启动字段归属)。sl
 
 ```mermaid
 flowchart TD
-    INIT["loader_init → runtime_init 准备执行资源 → loader_image_init"] --> PATH["解析完整路径"]
+    INIT["loader_init → runtime_thread_register 接入实例 → loader_image_init"] --> PATH["解析完整路径"]
     PATH -->|复用已发布路径| ATTACH
     PATH --> FILE["打开文件并读取开头两个字节"]
     FILE --> KIND{"MZ / 原始二进制"}
@@ -177,7 +180,7 @@ flowchart TD
     PE -->|Windows 复用已发布模块| ATTACH
     BIND -->|失败或展开| CLEAN["按装载资源关系清理本次取得资源"]
     TLS -->|失败或展开| CLEAN
-    KIND -->|raw| RAW["image_raw_init<br/>GetFileSizeEx → memory_script_allocate<br/>ReadFile → runtime_memory_write"]
+    KIND -->|raw| RAW["image_raw_init<br/>GetFileSizeEx → memory_script_allocate<br/>ReadFile → memory_write"]
     RAW --> INFO["填写 info：实际基址、入口、无 TLS"]
     ATTACH --> RETURN["loader_image_init 的 finally<br/>关闭文件并释放 full_path，返回 loader_init"]
     INFO --> RETURN
