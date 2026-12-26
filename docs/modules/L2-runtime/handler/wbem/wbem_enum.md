@@ -1,0 +1,65 @@
+# wbem_enum：枚举对象
+
+本页是[WMI 查询与对象](wbem.md)中 `wbem_enum.c` 的完整契约。
+
+## 枚举所有权
+
+引用交付与归还见[WMI 对象关系图](wbem.md#wmi-对象的状态与所有权)。
+
+```c
+/* wbem_int.h：flags 只保存 Reset/Clone 消费的 FORWARD_ONLY 事实。 */
+IEnumWbemClassObject * wbem_enum_create(wbem_query_t * query, long flags);
+/* 服务 Async 在当前 GUEST COM 帧交付；sink 可阻塞或回调 guest，调用时无项目锁、非 VEH。 */
+HRESULT wbem_enum_deliver(wbem_query_t * query, IWbemObjectSink * sink);
+/* GetObjectAsync 接手 object 创建引用，回调返回或展开时归还。 */
+HRESULT wbem_object_deliver(IWbemObjectSink * sink, IWbemClassObject * object, HRESULT terminal);
+```
+
+**类型定义位置：** `src/backend/runtime/handler/wbem/wbem_enum.c`（`struct wbem_enum`）。
+
+```c
+/* wbem_enum.c 私有布局；query、cursor 和 COM 身份共用一次分配。 */
+typedef struct wbem_enum {
+    IEnumWbemClassObject iface; /* COM self 指向此首部，按真实接口布局进入方法。 */
+    volatile LONG refs; /* COM 引用计数，原子更新。 */
+    wbem_query_t * query; /* Next/Skip 的只读计划。 */
+    SRWLOCK lock; /* 叶锁，只保护 cursor */
+    ULONG cursor; /* Next/Skip 领取、Reset 复位、Clone 复制的固定候选位置；只在 lock 内修改。 */
+    bool forward_only; /* 来自原 flags；Reset/Clone 据此返回接口限制。 */
+} wbem_enum_t;
+```
+
+[FORWARD_ONLY 的接口限制](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemservices-execquery)由原调用标志决定。
+
+### 枚举对象的私有声明
+
+```c
+/* runtime/handler/wbem/wbem_enum.c 的文件私有声明。 */
+/* 以下引用与 QI 方法在实际 COM 调用线程按 STDMETHODCALLTYPE 执行；refs 原子更新。
+ * QI 仅支持 IUnknown / IEnumWbemClassObject，成功输出另持引用，失败 E_NOINTERFACE；
+ * 不转发真实 provider 的安全接口。 */
+static ULONG STDMETHODCALLTYPE enum_add_ref(IEnumWbemClassObject *self);
+static ULONG STDMETHODCALLTYPE enum_release(IEnumWbemClassObject *self);
+static HRESULT STDMETHODCALLTYPE enum_query_interface(IEnumWbemClassObject *self, REFIID iid, void **out);
+/* next_index 在锁内领取共享游标位置，局部游标直接领取。释放锁后筛选。返回 true 时交付有效 index；
+ * 返回 false 表示固定候选序列已经耗尽。
+ * Next/Skip 不等待 timeout；Next 取得 count 项返回 WBEM_S_NO_ERROR，序列耗尽且数量不足返回 WBEM_S_FALSE。 */
+static bool next_index(wbem_query_t * query, ULONG * cursor, SRWLOCK * lock, ULONG * index);
+/* forward_only 时 Reset/Clone 返回 WBEM_E_INVALID_OPERATION，不改游标或创建对象。
+ * 双向 Reset 将 cursor 归零；Clone 锁内复制位置，锁外创建持同一 query 引用的独立枚举器。 */
+static HRESULT STDMETHODCALLTYPE enum_reset(IEnumWbemClassObject *self);
+static HRESULT STDMETHODCALLTYPE enum_next(IEnumWbemClassObject *self, long timeout, ULONG count,
+                                           IWbemClassObject **objects, ULONG *returned);
+static HRESULT STDMETHODCALLTYPE enum_skip(IEnumWbemClassObject *self, long timeout, ULONG count);
+static HRESULT STDMETHODCALLTYPE enum_clone(IEnumWbemClassObject *self, IEnumWbemClassObject **copy);
+/* NextAsync 用现有游标，服务查询用本帧游标，GetObjectAsync 交接一个已有对象或终态。
+ * 三者由同一交付函数通知 sink 并归还临时引用。 */
+static HRESULT STDMETHODCALLTYPE enum_next_async(IEnumWbemClassObject *self, ULONG count, IWbemObjectSink *sink);
+```
+
+只读 vtable 由本文件持有，`wbem_init` 借其真实方法地址登记参数日志；不持有枚举对象：
+
+```c
+/* wbem_int.h 声明，wbem_enum.c 定义；进程期只读，初始化登记方法地址。 */
+extern const IEnumWbemClassObjectVtbl wbem_enum_vtbl;
+```
