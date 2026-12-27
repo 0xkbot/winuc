@@ -1,8 +1,74 @@
 diff --git a/qemu/tcg/tcg-op.c b/qemu/tcg/tcg-op.c
-index d0223ea..ae788b7 100644
+index d0223ea..6a9b489 100644
 --- a/qemu/tcg/tcg-op.c
 +++ b/qemu/tcg/tcg-op.c
-@@ -3112,12 +3112,21 @@ typedef void (*gen_atomic_cx_i64)(TCGContext *tcg_ctx, TCGv_i64, TCGv_env, TCGv,
+@@ -2917,7 +2917,9 @@ void tcg_gen_qemu_ld_i32(TCGContext *tcg_ctx, TCGv_i32 val, TCGv addr, TCGArg id
+         }
+     }
+ 
+-    check_exit_request(tcg_ctx);
++    if (!tcg_ctx->uc->win) {
++        check_exit_request(tcg_ctx);
++    }
+ }
+ 
+ void tcg_gen_qemu_st_i32(TCGContext *tcg_ctx, TCGv_i32 val, TCGv addr, TCGArg idx, MemOp memop)
+@@ -2952,7 +2954,9 @@ void tcg_gen_qemu_st_i32(TCGContext *tcg_ctx, TCGv_i32 val, TCGv addr, TCGArg id
+         tcg_temp_free_i32(tcg_ctx, swap);
+     }
+ 
+-    check_exit_request(tcg_ctx);
++    if (!tcg_ctx->uc->win) {
++        check_exit_request(tcg_ctx);
++    }
+ }
+ 
+ void tcg_gen_qemu_ld_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg idx, MemOp memop)
+@@ -2967,7 +2971,9 @@ void tcg_gen_qemu_ld_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg id
+         } else {
+             tcg_gen_movi_i32(tcg_ctx, TCGV_HIGH(tcg_ctx, val), 0);
+         }
+-        check_exit_request(tcg_ctx);
++        if (!tcg_ctx->uc->win) {
++            check_exit_request(tcg_ctx);
++        }
+         return;
+     }
+ #endif
+@@ -3009,7 +3015,9 @@ void tcg_gen_qemu_ld_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg id
+             g_assert_not_reached();
+         }
+     }
+-    check_exit_request(tcg_ctx);
++    if (!tcg_ctx->uc->win) {
++        check_exit_request(tcg_ctx);
++    }
+ }
+ 
+ void tcg_gen_qemu_st_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg idx, MemOp memop)
+@@ -3019,7 +3027,9 @@ void tcg_gen_qemu_st_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg id
+ #if TCG_TARGET_REG_BITS == 32
+     if ((memop & MO_SIZE) < MO_64) {
+         tcg_gen_qemu_st_i32(tcg_ctx, TCGV_LOW(tcg_ctx, val), addr, idx, memop);
+-        check_exit_request(tcg_ctx);
++        if (!tcg_ctx->uc->win) {
++            check_exit_request(tcg_ctx);
++        }
+         return;
+     }
+ #endif
+@@ -3055,7 +3065,9 @@ void tcg_gen_qemu_st_i64(TCGContext *tcg_ctx, TCGv_i64 val, TCGv addr, TCGArg id
+     if (swap) {
+         tcg_temp_free_i64(tcg_ctx, swap);
+     }
+-    check_exit_request(tcg_ctx);
++    if (!tcg_ctx->uc->win) {
++        check_exit_request(tcg_ctx);
++    }
+ }
+ 
+ static void tcg_gen_ext_i32(TCGContext *tcg_ctx, TCGv_i32 ret, TCGv_i32 val, MemOp opc)
+@@ -3112,12 +3124,21 @@ typedef void (*gen_atomic_cx_i64)(TCGContext *tcg_ctx, TCGv_i64, TCGv_env, TCGv,
                                    TCGv_i64, TCGv_i64, TCGv_i32);
  typedef void (*gen_atomic_op_i32)(TCGContext *tcg_ctx, TCGv_i32, TCGv_env, TCGv,
                                    TCGv_i32, TCGv_i32);
@@ -25,7 +91,7 @@ index d0223ea..ae788b7 100644
  # define WITH_ATOMIC64(X)
  #endif
  
-@@ -3171,6 +3180,16 @@ void tcg_gen_atomic_cmpxchg_i32(TCGContext *tcg_ctx, TCGv_i32 retv, TCGv addr, T
+@@ -3171,6 +3192,16 @@ void tcg_gen_atomic_cmpxchg_i32(TCGContext *tcg_ctx, TCGv_i32 retv, TCGv addr, T
      }
  }
  
@@ -42,7 +108,7 @@ index d0223ea..ae788b7 100644
  void tcg_gen_atomic_cmpxchg_i64(TCGContext *tcg_ctx, TCGv_i64 retv, TCGv addr, TCGv_i64 cmpv,
                                  TCGv_i64 newv, TCGArg idx, MemOp memop)
  {
-@@ -3194,7 +3213,7 @@ void tcg_gen_atomic_cmpxchg_i64(TCGContext *tcg_ctx, TCGv_i64 retv, TCGv addr, T
+@@ -3194,7 +3225,7 @@ void tcg_gen_atomic_cmpxchg_i64(TCGContext *tcg_ctx, TCGv_i64 retv, TCGv addr, T
          }
          tcg_temp_free_i64(tcg_ctx, t1);
      } else if ((memop & MO_SIZE) == MO_64) {
@@ -51,7 +117,7 @@ index d0223ea..ae788b7 100644
          gen_atomic_cx_i64 gen;
  
          gen = table_cmpxchg[memop & (MO_SIZE | MO_BSWAP)];
-@@ -3290,13 +3309,23 @@ static void do_nonatomic_op_i64(TCGContext *tcg_ctx, TCGv_i64 ret, TCGv addr, TC
+@@ -3290,13 +3321,23 @@ static void do_nonatomic_op_i64(TCGContext *tcg_ctx, TCGv_i64 ret, TCGv addr, TC
      tcg_temp_free_i64(tcg_ctx, t2);
  }
  
@@ -76,7 +142,7 @@ index d0223ea..ae788b7 100644
          gen_atomic_op_i64 gen;
  
          gen = table[memop & (MO_SIZE | MO_BSWAP)];
-@@ -3330,6 +3359,14 @@ static void do_atomic_op_i64(TCGContext *tcg_ctx, TCGv_i64 ret, TCGv addr, TCGv_
+@@ -3330,6 +3371,14 @@ static void do_atomic_op_i64(TCGContext *tcg_ctx, TCGv_i64 ret, TCGv addr, TCGv_
      }
  }
  

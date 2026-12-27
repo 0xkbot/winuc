@@ -2,13 +2,7 @@
 
 ## 用途
 
-execute 是公开执行入口与宿主续行的权威处。`uc_emu_start` 经原 UC 核心 `uc_emu_start_internal` 进入 `runtime_execute` 的本线程 HOST 执行循环，由其保存并结束本次 HOST 续行、消费内层退出，并在公开执行返回后保留现场供继续。[thread](thread.md#guest-实例接入与初始化) 负责实例接入及 GUEST CPU 初始化，[实例关闭](#实例关闭)时由 `runtime_close` 释放实例资源。线程配对和日志等[线程资源](thread.md#线程登记与回收)跨实例关闭保留。
-
-当前真实线程已持有唯一 Uc（定位见 [thread](thread.md#线程状态与交接接口)）；执行面向 Windows 接管实例，接管实例不支持在 Unicorn 用户 hook 内直接或间接再次调用 `emu_start` 或 `run`（见[架构执行边界](../../architecture.md#执行边界)与[执行入口与宿主续行](#执行入口与宿主续行)）。HOST/GUEST 两套线程上下文的基础见[线程上下文基础](../../architecture.md#线程上下文基础)，两者的切换归 [context](context.md#线程上下文切换)。
-
-Windows 异常投递、NX 及未处理通知遵守[异常处理范围](exception.md#异常处理范围)。PE32 按 GUEST 的逻辑模式投递故障。原生往返按 GUEST 目标模式切出，按实际发生 NX 的模式交回。已发布 PE32 模块 TLS 的线程可从首次 AMD64 NX 接入，未处理通知沿 x86 回调。PE32+ 采用本构建的 AMD64 链。
-
-相关实现文档：[context](context.md)、[thread](thread.md)、[exception](exception.md)、[系统调用](api.md#系统调用门与服务号索引)、[cache](memory/cache.md)。
+公开 `uc_emu_start` 和 loader 准备的 RUN 经 `uc_emu_start_internal` 使用 `runtime_execute`。它在所属线程的 HOST 上运行唯一 Uc，消费内层退出，并在公开返回后保留 GUEST 现场供继续。实例接入和线程期限归 [thread](thread.md#guest-实例接入与初始化)，现场交接归 [context](context.md#线程上下文切换)。
 
 ## 类型与接口
 
@@ -33,11 +27,11 @@ void runtime_close(uc_engine * uc);
 
 ### GUEST 故障投递薄入口
 
-执行循环先消费本次内层退出，再调用 `runtime_exception_deliver` 投递仿真故障，或调用 `context_switch` 继续普通原生执行。故障投递返回到同一 HOST 循环，循环随后按既有路径导入交回现场或消费系统未处理通知。固定投递入口、原始故障现场与借用期限见 [exception](exception.md#仿真指令故障向-windows-投递)。
+`runtime_execute` 消费仿真故障后调用 `runtime_exception_deliver`。投递输入、真实调用帧和借用期限见 [exception](exception.md#仿真指令故障向-windows-投递)。
 
 ### 进程期样本映像事实
 
-模块基址、默认入口与主模块身份恢复等进程期事实的定义、写者、消费者和期限归 loader，见 [init 的装载与启动字段归属](../L3-loader/init.md#装载与启动字段归属) 与 [image 的状态](../L3-loader/image.md#状态)。`handler/process.h` 交付进程查询所需的 `runtime_image_module` 和 `runtime_image_path`；runtime 只消费装载交付的寻址事实，不另存副本，进程期映像事实不随 Uc 关闭清除。
+runtime 消费 loader 发布的进程期样本事实。其中 `handler/process.h` 交付进程查询所需的 `runtime_image_module` 和 `runtime_image_path`，生命周期见 [装载与启动字段归属](../L3-loader/init.md#装载与启动字段归属)和[映像状态](../L3-loader/image.md#状态)。
 
 ### Unicorn CPU 数据接口
 
@@ -74,7 +68,7 @@ void uc_win_cpuid(uc_engine * uc, unsigned leaf, unsigned sub,
 
 ### 型号原始数据
 
-`uc_win_cpuid` 只读取调用方借用的 Uc 型号数据，与执行 CPUID 指令、调用用户 hook 及应用画像分开；HOST/GUEST 均在当前调用帧直接访问，不因 Uc 属于 HOST 后端存储而切换上下文。该接口只交付 CPU 型号原始值；运行时的指令及 API 查询在实际调用点直接消费 hardware_query_cpuid 的统一画像结果，属于同一 runtime 功能整体，不增加指令 hook 或共享页回调协议。
+`uc_win_cpuid` 交付 Uc 型号原始值。需要统一画像的指令和 API 在各自调用点消费 `hardware_query_cpuid`，见 [处理器能力与 CPUID](handler/hardware/hardware.md#处理器能力与-cpuid)。
 
 ### UC 执行核心内部声明
 
@@ -89,7 +83,8 @@ uc_err uc_win_prepare_run(uc_engine * uc, uintptr_t pc, uintptr_t sp,
     const uintptr_t * amd64_args);
 
 /* Unicorn 私有执行核心：所属 Uc 的本线程、HOST 入场，无项目锁、非 VEH。
- * uc 仅借用；begin/until 是本次执行地址，timeout 为微秒，count 为原 UC 指令限制。
+ * uc 仅借用；begin 是起始 VA，接管实例的 until 为零时没有单一停止地址。
+ * timeout 为微秒，count 为原 UC 指令限制。
  * 同步执行并可能等待原生调用、callback 或本轮计时线程；正常返回沿原 UC 收尾。
  * 返回原 uc_err；不转移 Uc 所有权，停止后的 CPU 和在途 GUEST 帧仍由实例保留。 */
 uc_err uc_emu_start_internal(uc_engine * uc, uint64_t begin, uint64_t until,
@@ -98,9 +93,7 @@ uc_err uc_emu_start_internal(uc_engine * uc, uint64_t begin, uint64_t until,
 
 ### 接管实例的执行计时
 
-非零 `timeout` 沿本次执行的既有计时线程交付。`emu_start` 仍以计时线程进入时取得的单调时钟为起点，RUN 使用目标入场的起点。计时线程以剩余预算作为 Windows 对完成事件的原生等待期限，按 100ns 单位向上取整。到期沿 `uc_emu_stop` 请求停止后续仿真，原生 Windows 调用按其实际续行边界交回控制。
-
-启动方持有完成事件和创建取得的实际线程句柄。正常目标返回、公开停止或错误退出时，原计时收尾点发送完成事件并 join，随后关闭线程句柄和事件。执行的完成与返回仍由所属调用帧决定。实际计时资源失败沿 [common 致命终止](../L1-common/trace.md#致命终止) 记录。RUN 目标时间与工作线程等待见 [启动帧与实际调用点](../L3-loader/init.md#启动帧与实际调用点)。
+非零 `timeout` 使用本次执行的计时线程。`emu_start` 以计时线程进入时取得的单调时钟为起点，RUN 以目标入场为起点。Windows 按剩余预算等待完成事件，超时参数按 100 ns 向上取整。到期请求 `uc_emu_stop`，见[停止与继续](#停止与继续)。实际计时资源失败沿 [common](../L1-common/trace.md#致命终止)终止。RUN 的目标与工作线程等待见[启动帧与实际调用点](../L3-loader/init.md#启动帧与实际调用点)。
 
 ```mermaid
 flowchart LR
@@ -108,7 +101,7 @@ flowchart LR
     START --> THREAD["原线程句柄由计时线程记录持有"]
     EVENT -.-> WAIT["计时线程借用事件，以剩余预算等待"]
     WAIT -->|预算用尽| STOP["请求 uc_emu_stop"]
-    END["本次目标返回 / 执行收尾"] -->|发送完成信号| EVENT
+    END["本次目标返回 / 公开停止 / 错误退出后的计时收尾"] -->|发送完成信号| EVENT
     END --> JOIN["等待实际线程退出"]
     THREAD -.-> JOIN
     JOIN --> RELEASE["关闭线程句柄和完成事件"]
@@ -209,83 +202,63 @@ C 调用方用 `uc_context_alloc` 取得的快照由 `uc_context_free` 释放。
 
 ## 唯一环境切换契约
 
-本页是公开执行入口与宿主续行的权威处。切换本身（保存来源、安装目标、完成边界）归 [context 的线程上下文切换](context.md#线程上下文切换)；上下文基础、HOST/GUEST 边界与 WoW64 承载规则归[线程上下文基础](../../architecture.md#线程上下文基础)与[核心概念](../../../AGENTS.md#核心概念真实线程上下文与-abi)。本节只列契约要点及 execute 一侧的边界，不复述两端定义。
-
-| 边界 | 执行内容 | 交接规则 |
-|---|---|---|
-| HOST | Unicorn、Python hooks、后端自身系统调用和本端支持代码 | 切出前捕获本次 HOST 续行 |
-| GUEST | 样本 Windows API、handler、实际辅助指令及其异常处理 | 受管取指经 NX 交回 HOST；普通返回使用同一环境切换 |
-| 同一端内部 | 初始化、日志、访存及 handler 普通调用 | 函数按本构建 ABI 使用统一内部数据，真实调用帧承担寄存器、栈及返回责任 |
-| 当前线程跨 HOST/GUEST | 来源环境保存、目标环境安装、现场恢复 | `context_switch` 从给定的 GUEST 数值现场准备本机安装输入，或在 CPU 参数为空时安装已准备的 HOST 续行。NX 沿[对应平台的恢复落点](context.md#nx-落点)交回 HOST |
-| 已暂停线程跨 HOST/GUEST | 挂起期间安装可供实际调度消费的现场和环境 | 使用同一 `context_switch` 的方向及环境边界，目标保持系统挂起 |
-
-HOST/GUEST 各自使用独立的栈和环境。跨端交接的来源点与目标点使用同一实际模式的现场和系统恢复入口。目标现场和环境安装完成后，沿该端真实调用帧继续执行函数调用和返回。syscall 是实际 ABI 不同的特殊函数调用，与普通 API 共用 call 的调用准备、handler、日志记录及 `call_return`。地址或服务号查询只确定监控和干预，不决定执行许可。已绑定的 handler 继续完成既定干预，签名为空只影响观察格式化；无 handler 或监控索引未命中时，以原地址或原服务号、原寄存器与 SP 及原参数区交 Windows 执行，不要求未覆盖服务具备 C 原型。PE32 的 x86 和 AMD64 调用由同一执行循环交付，PE32+ 使用本机构建的 AMD64 路径。
-
-普通函数分支把同一 Uc 和本次 GUEST 数值现场交给 `call_prepare_ordinary`。call 按实际 ABI 和 PC 查询索引，从原调用帧和交接现场取得返回地址及日志实参，并为已绑定的 handler 更新待安装的 PC。恢复 HOST 并导入实际现场后，`call_return` 用同一份交回现场匹配返回并记录结果。实例关闭和线程退出使用同一记录栈。
-
-系统调用分支把同一 Uc、本次导出的 GUEST CPU 和指令退出事件交给 `call_prepare_syscall`。call 依据实际指令和 GUEST 模式选择监控项、handler 或本次原生入口，使用原参数并按需要更新待安装 PC。原地址许可及撤 X 页上原生执行的续行契约见[指令种类与原参数位置](api.md#指令种类与原参数位置)及[撤 X 指令的原生入口](api.md#撤-x-指令的原生入口)。execute 随后沿同一上下文交接安装 GUEST 现场，系统实际返回后在 GUEST 沿原控制流继续。
-
-execute 一侧的边界：[执行入口与宿主续行](#执行入口与宿主续行)定义谁可以进入执行、宿主续行由哪个真实调用帧捕获；[公开执行与返回](#公开执行与返回)定义正常返回、异常与停止条件的结果通道；[停止与继续](#停止与继续)定义停止后保留的现场及再次执行入口；[实例状态](#实例状态)与[实例关闭](#实例关闭)定义 Uc 自有资源的期限。现场采集、系统布局转换、续行槽存储、线程环境字段与 NX 归 context。
+execute 提供待交接的 GUEST 寄存器以及仍存活的 HOST 调用帧。[context](context.md#线程上下文切换)负责保存来源、安装目标、处理跨模式现场与恢复落点。当前线程原生往返、同步访存与原子操作分别在实际调用帧交接。已暂停目标的交接入口与调用顺序见[线程控制](handler/thread.md#线程职责)。
 
 ## 执行入口与宿主续行
 
-| 执行入口 | 约束 |
-|---|---|
-| 用户 hook | 不支持直接/间接 emu_start、run，或同线程启动另一 Uc；等待 hook 及本次执行调用返回 |
-| hook 内 emu_stop | 只是停止请求，不产生重入入口；不增加预检、拒绝码或外层执行保存恢复 |
-| Windows 真实 callback | Windows 调用受管代码时，经同一上下文切换恢复 HOST 并使用同一 Uc 仿真；回调离开受管代码后恢复 GUEST，继续原 Windows 调用帧 |
-| 原生交接 | 沿同一循环继续，不重新初始化执行限制 |
-| 调度 | 只控制当前 Uc；其它线程交 Windows，样本/脚本负责同步；Suspend 原调用成功后将 HOST CONTEXT 保存到配对环境的唯一 HOST 槽，再安装目标 GUEST 上下文；Resume 从同一槽恢复 HOST（含硬件调试组）及既有环境，再调用原入口，见 [线程职责](handler/thread.md#线程职责) |
+用户 hook 直接或间接启动 `emu_start`、`run` 或同线程另一 Uc 均不支持，待 hook 和本次执行返回后再启动。hook 内 `emu_stop` 提交停止请求。接管实例在单出口模式下以 `until=0` 表示没有地址停止条件。到达 VA 0 时沿实际取指流程继续。启用多出口时按显式地址列表匹配。执行入口沿原 UC 处理 begin、count、timeout、hook 异常和 `uc_err`。原生往返沿原执行循环继续使用本次限制。
 
-上层已准备的普通函数调用与 `uc_emu_start` 共用该执行核心；begin/until/count/timeout、hook 异常及 uc_err 沿原 UC 契约。
-
-宿主续行在本次 GUEST 目标准备完成、实际切出 HOST 前，直接捕获到配对环境的[唯一活跃 HOST 现场](context.md#host-现场的唯一存储)。PE32 以 GUEST 目标 CS 选择同位数 HOST 捕获点，由该处的 `NtContinue` 消费 GUEST 现场。同步访存和原子操作沿其实际的局部帧捕获。交回时在与 NX 来源同位数的 HOST 落点恢复原或等效现场，然后沿原调用链继续并清除本次有效组。
+GUEST 目标准备完毕后，由实际切出的 HOST 帧捕获续行，保存到[唯一 HOST 现场槽](context.md#host-现场的唯一存储)。Windows 调用受管 callback 时，经 [NX](context.md#nx-交接)恢复 HOST，原循环在同一 Uc 仿真 callback。退出受管代码时切回 GUEST，沿原 Windows 调用帧续行。
 
 ## 公开执行与返回
 
 ### 真实调用返回与异常
 
-已配对的 PE32 线程取指进入原生目标时，内层先退出，再由[原生往返](context.md#已配对线程的-amd64-原生往返)交给该真实目标。原生代码在 GUEST 内改变模式时，NX 来源决定有效组的读取格式和 HOST 交回落点。若原 HOST 续行位数不同，context 在 VEH 外准备同位数的等效安装现场，再沿原 HOST 调用链续行。脚本继续使用同一 Uc 的 `run` / `emu_start` 和寄存器接口。
-
-AMD64 普通 NT 入口以原调用帧中的返回地址登记观察边界，由同一 Uc 在实际交回后消费返回记录。未消费的 CPU 或内存仿真故障将完整异常记录和故障现场交给 [AMD64 原生投递](context.md#amd64-仿真故障的原生投递)。PE32 受管页中的直接 `syscall` 由同一 Uc 译码。指令 hook 先获得消费机会，其余走 call 的原生调用准备，随后进入 AMD64 GUEST。 [调用与返回控制流](api.md#调用与返回控制流)
-
-```mermaid
-flowchart TD
-    CALL["GUEST：真实调用方调用目标"] --> TARGET["样本 / Windows API"]
-    TARGET -->|正常返回| NORMAL["真实返回位置<br/>取得仍需写回 Uc 的结果现场"]
-    NORMAL --> SWITCH["同一次 GUEST → HOST 切换<br/>恢复本次 HOST 续行"]
-    SWITCH --> HOST["HOST：合入必要现场，沿原调用继续"]
-    TARGET -->|异常| SYSTEM["Windows/Wine 分派<br/>样本处理器、搜索及实际展开"]
-    SYSTEM -->|处理成功| TARGET
-    SYSTEM -->|到达已登记的系统未处理回调| EXCEPT["runtime_unhandled_exception<br/>借用系统异常记录与故障 CONTEXT"]
-    EXCEPT --> ERROR["同一次 GUEST → HOST 切换<br/>合入故障现场，写现有线程日志"]
-    ERROR --> UC["原 UC 收尾 → UC_ERR_EXCEPTION<br/>Python 获知、记录或尝试介入"]
-    SYSTEM -->|未进入通知回调而实际终止| TERM["Windows/Wine 原终止流程"]
-```
-
-系统异常输入仅在本次交接借用，公开返回前消费系统已交付的有效 CPU 组并形成[线程通知日志](exception.md#未处理异常通知日志)，不保留系统指针。通知允许 Python 读取、记录或尝试修改 Uc；不保证可靠恢复，不表示 GUEST 调用或 Windows 展开已经完成。处理器和 finally 仍通过 NX 执行，搜索或展开期间的停止遵守[停止与继续](#停止与继续)。
-
-系统机制依据：[Windows 未处理异常与终止](../../windows/termination.md#未处理异常与终止)、[SetUnhandledExceptionFilter](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setunhandledexceptionfilter)。
+| 交回或退出条件 | HOST 的消费动作 |
+|---|---|
+| loader 启动帧正常完成 | 目标返回现场已交给 Uc，`runtime_execute` 消费 `emulation_done`，跳过 NX 导入并结束本轮执行 |
+| 受管 NX 交回 | 导入实际可用现场，`call_return` 以交回 PC 观察返回后继续仿真，见 [API 调用与返回](api.md#调用与返回控制流) |
+| 到达系统未处理回调且具备通知消费者 | 导入故障现场，由 `runtime_exception_log_unhandled` 写线程日志，清除当次事件，原绑定以 `UcError(UC_ERR_EXCEPTION)` 通知 Python。待返回记录与在途 GUEST 帧仍保留。 [通知条件](exception.md#未处理异常通知) |
+| 系统实际终止 | 沿 Windows/Wine 原路径，Python 可能收不到返回，[系统分派](exception.md#系统分派与未处理通知) |
 
 ### 事件处理
 
-`vm_start` 返回时，HOST 取走本轮 `win_exit.kind` 并将其置为 `NONE`。原 UC 已请求停止或返回错误时，本轮事件在此结束。继续执行时按取走的事件类型准备交接。`NONE` 用当前 PC 查找 region，命中即继续仿真，其余按普通原生目标准备。syscall 的指令种类与原续行保留在载荷中，PC 和 SP 仍由 Uc 交付。CPU 故障先由[异常转换](exception.md#异常转换与初始化接口)更新同一 Uc 的提交 PC，内存故障使用已形成的系统记录。需要切出 HOST 的分支各导出一次 CPU。
+`win_exit` 交付本轮内层退出事实。`vm_start` 返回后，HOST 取出 `kind` 并置为 `NONE`。原 UC 已停止或出错时直接结束本轮。需要原生交接的分支各取得一次 CPU 现场。故障的原 hook 消费规则见[异常主流程](exception.md#函数控制流交接图)。syscall 的指令种类与原续行来自事件载荷，PC 和 SP 来自同一 Uc。
 
-恢复 HOST 续行和环境后先消费 loader 的 `emulation_done`，其余路径先把交回现场导入同一 Uc。若有系统未处理通知，交异常模块输出本线程日志，清除事件并通过 UC 错误通道返回。普通交回在导入现场后由 `call_return` 观察本次 PC，再继续仿真。
+## 函数控制流交接图
 
-| 事件 | 保留的原有语义 |
-|---|---|
-| UC_HOOK_INSN_INVALID 返回已处理 / UC_HOOK_INTR 已被调用 | 原 Unicorn 消费语义 |
-| 无效访存 hook 修复后 | 重新取得实际地址/权限并重试 |
-| 异常处理范围内未消费的非法指令、PROT / UNMAPPED | 先投递 Windows，不提前返回原指令或访存错误；见 [故障转换](exception.md#cpu-故障事实与记录转换) |
-| 原生 API 异常、真实 callback | 沿 Windows 原分派；系统未处理通知不替代实际搜索与展开 |
-| 到达系统未处理回调且本线程有分析调用消费 | 同一环境切换后返回 UC_ERR_EXCEPTION；原 Python 绑定呈现 UcError |
-| 没有本线程分析调用消费，或系统实际终止 | 沿系统原未处理流程；普通 Uc 的原始错误返回不变 |
-| count / until / timeout / stop | 原 UC 执行控制 |
+### 执行调用与内层退出
+
+```mermaid
+flowchart TD
+    ENTRY["uc_emu_start 或 loader 准备的 RUN"] --> CORE["uc_emu_start_internal"]
+    CORE --> LOOP["HOST：runtime_execute<br/>runtime_cache_sync → uc->vm_start"]
+    LOOP --> EXIT["取走 win_exit.kind，置为 NONE"]
+    EXIT -->|已停止或有 UC 错误| RETURN["结束本次 HOST 续行有效期<br/>原 UC 收尾，等待已启动的计时线程，返回 uc_err"]
+    EXIT -->|NONE 且 PC 仍受管| LOOP
+    EXIT -->|NONE 且 PC 离开受管范围| CALL["call_prepare_ordinary"]
+    EXIT -->|SYSCALL| SYS["call_prepare_syscall"]
+    CALL --> SWITCH["context_switch：安装 GUEST 现场与环境"]
+    SYS --> SWITCH
+    EXIT -->|CPU_FAULT 或 MEMORY_FAULT| FAULT["CPU 故障先转换并提交 PC，访存沿用已形成记录<br/>runtime_exception_deliver：同一交接进入 GUEST 投递"]
+    SWITCH --> GUEST["GUEST：按实际 ABI 执行<br/>Windows 处理真实调用、返回、callback 和异常"]
+    FAULT --> GUEST
+    GUEST -->|受管 NX、启动帧完成或系统未处理通知交回| BACK["恢复原 HOST 续行"]
+    BACK -->|emulation_done| RETURN
+    BACK -->|其余返回| IMPORT["将实际交回现场合入同一 Uc"]
+    IMPORT -->|UNHANDLED| ERROR["记录通知，清除事件<br/>uc_err 为 UC_ERR_EXCEPTION"]
+    ERROR --> RETURN
+    IMPORT -->|普通交回| OBSERVE["call_return 观察本次 PC"]
+    OBSERVE --> LOOP
+```
+
+### 真实 callback 与域内函数调用
+
+GUEST 真实调用进入受管 callback 的往返见[执行入口与宿主续行](#执行入口与宿主续行)。日志、CPUID、region 发布和归档按当前调用环境使用承载 ABI 的内部布局和外部原型。涉及真实 Windows 读写的[访存入口](memory/uc_memory.md#真实地址访存模型)在 GUEST 完成访问，正常完成后交回原内层调用点。系统异常沿[异常处理范围](exception.md#异常处理范围)处理。
 
 ## 执行边界
 
-停止、继续与公开返回时的现场保留和禁止动作见[停止与继续](#停止与继续)。接管实例不支持从 Unicorn 用户 hook 内直接或间接再次调用 `emu_start`，也不支持通过 `run` 或其它 Uc 在同一线程重入执行；不为此增加重入预检、额外错误码、嵌套执行层或外层执行状态保存恢复。Windows 的真实 callback 与普通函数调用按原流程处理（[架构执行边界](../../architecture.md#执行边界)）。
+公开执行只控制当前 Uc。其它线程由 Windows 调度，操作同步及资源期限由样本和脚本负责。原生调用阻塞时的停止与再次执行见[停止与继续](#停止与继续)。
 
 ### Unicorn 集成补丁
 
@@ -311,7 +284,7 @@ x86 接管的 CODE 和 BLOCK 回调由译码器直接交付当前 TB。MEM 回�
 
 ### x64 跳转缓冲区
 
-Unicorn 执行循环以本线程内仍存活的捕获帧的专用跳转返回，不执行 Windows 逐帧展开；构建限定 clang-cl，原因见[编译模式与关键选项](../../guide.md#编译模式与关键选项)。
+Unicorn 执行循环以本线程内仍存活的捕获帧的专用跳转返回，不执行 Windows 逐帧展开；构建限定 clang-cl，原因见[编译模式与关键选项](../../guide.md#编译模式与关键选项)。跳转缓冲区沿现有布局保存调用方续行栈、非易失寄存器与浮点控制状态；承载进程按[平台约束](exception.md#平台约束)关闭 CET 用户态影子栈，不保存或恢复 SSP。
 
 ## 停止与继续
 
@@ -328,9 +301,7 @@ flowchart TD
     RETURN --> RUN["新 RUN：按既定参数布置准备新调用<br/>调用方维持旧调用仍使用资源的有效期"]
 ```
 
-停止只影响当前 Uc，不取消 Windows 调用或 callback，不主动展开或运行额外 finally。再次执行不引用已返回 HOST 帧；新 RUN 不完成或取消旧调用。同步及资源寿命属于样本/脚本，后端不捕获任意 HOST/JIT 暂停点作为 GUEST CPU。
-
-loader 启动帧正常完成时设置原 UC 的 `emulation_done` 并恢复当前 HOST 续行。`runtime_execute` 在导入 NX 输入之前消费完成位并退出循环；此时同一 Uc 已持有目标真实返回时取得的现场，不能用此前 NX 交接的现场覆盖。RUN 的目标限制及计时线程期限见 [启动帧与实际调用点](../L3-loader/init.md#启动帧与实际调用点)。
+停止位置取实际仿真指令边界。再次执行捕获本次有效的 HOST 续行，新 RUN 的调用方应保留旧调用仍在使用的栈和数据。
 
 ## 实例状态
 
@@ -390,54 +361,6 @@ flowchart TD
 
 同线程再次构造时，`runtime_thread_register` 在原配对记录中登记新 Uc。[调用记录释放](api.md#调用记录释放)后，新实例从空的待返回记录栈开始，继续使用原线程的日志句柄。即使没有再构造 Uc，[线程退出](thread.md#线程登记与回收)时仍须回收已配对线程持有的资源。
 
-## 函数控制流交接图
-
-图按设计职责给出函数边界。环境切换安装目标执行模式、独立栈和线程环境后，从目标真实调用流程继续；函数正常返回与现场安装分别标明。“runtime_execute 内部循环”是本函数职责，不是另一执行入口。已有 HOST 帧直接恢复；新真实线程首次受管 NX 的建立过程见[首次线程接入](thread.md#首次线程接入与资源回收)。
-
-### 执行调用与内层退出
-
-```mermaid
-flowchart TD
-    ENTRY["uc_emu_start"] --> CORE["uc_emu_start_internal<br/>原 UC 参数、停止条件、计时线程"]
-    CORE --> EXEC["HOST：runtime_execute(uc)<br/>使用 TLS 中本线程唯一 Uc"]
-    EXEC --> VM["Unicorn 内层执行、用户 hooks"]
-    VM -->|真实 Windows 页面访问| ACCESS["GUEST 完成本次实际读写；正常完成后交回内层调用点"]
-    ACCESS -->|Windows 最终未处理| UNHANDLED
-    VM --> REASON{"实际退出原因"}
-    REASON -->|原生目标 / 系统调用| INPUT["HOST：准备原 GUEST 现场或实际 handler 调用点<br/>必要 ABI 适配仅用于已有 handler，日志只观察"]
-    REASON -->|hook 未消费的仿真故障| FAULT["HOST：转换实际故障事实<br/>准备 Windows 记录与 GUEST 投递现场"]
-    INPUT --> CAPTURE["准备完成后在 GUEST 目标模式的 HOST 点捕获唯一续行"]
-    FAULT --> CAPTURE
-    CAPTURE --> SWITCH["context_switch：HOST → GUEST<br/>安装目标执行模式、现场及独立环境"]
-    SWITCH --> GUEST["GUEST：真实目标函数 / 原系统调用 / 异常投递<br/>Windows 维护调用、返回及异常流程"]
-    GUEST -->|系统实际返回| NEXT["GUEST：从实际调用点的下一条指令继续"]
-    NEXT -->|进入受管代码| BACK
-    GUEST -->|Windows callback 进入受管代码| BACK["受管 NX 保存 Windows 已捕获的必要现场<br/>同位数交接安装原或等效 HOST 现场及环境"]
-    BACK --> IMPORT["HOST：导入同一 Uc<br/>仅匹配真实返回时由 call_return 消费统一调用日志"]
-    IMPORT -->|继续执行| VM
-    GUEST -->|正常返回调用方| CALLER["GUEST 实际调用方取得必要来源现场<br/>同一次 GUEST → HOST 切换"]
-    GUEST -->|系统到达未处理异常回调| UNHANDLED["runtime_unhandled_exception<br/>借用系统记录与故障现场<br/>同一次 GUEST → HOST 切换"]
-    UNHANDLED --> NOTICE["HOST：合入故障现场、记录通知<br/>原 UC 错误通道取得 UC_ERR_EXCEPTION"]
-    NOTICE --> RETURN
-    CALLER --> RESULT["HOST：合入来源现场<br/>沿原调用分支消费结果"]
-    RESULT --> RETURN
-    REASON -->|原 UC 停止| RETURN["结束本次 HOST 现场有效期，保留 TLS Uc<br/>原 UC 收尾并等待计时线程结束，返回 uc_err"]
-```
-
-`win_exit` 只交付本次实际退出事实；系统未处理输入的复制及借用期归 [exception](exception.md#未处理异常通知)，日志匹配归 [call](api.md#待返回记录与范围)。二者均不决定栈恢复、执行续行或系统调用完成。
-
-### 真实 callback 与域内函数调用
-
-```mermaid
-flowchart TD
-    API["GUEST：真实 Windows API / handler"] -->|Windows 调用受管 callback| NX["NX 保存实际必要现场<br/>恢复 HOST 续行和环境"]
-    NX --> CPU["HOST：导入 Uc，仿真 callback"]
-    CPU -->|callback 离开受管代码| RETURN["准备 GUEST 续行与实际系统现场<br/>context_switch 恢复其执行模式及独立环境"]
-    RETURN --> API
-```
-
-普通数据处理、CPUID、region 发布和归档留在本次上下文，内部使用承载 ABI 的布局，外部调用按真实原型执行，不建立函数编号、参数包或 HOST 服务。callback 返回沿原 Windows 调用帧继续；切换不传函数编号、业务包或完成标记，不增加 leave/post/abandon 协议。
-
 ## 失败边界
 
 | 条件 | 处理与边界 |
@@ -446,7 +369,4 @@ flowchart TD
 | 其它不可继续的内部资源失败 | 沿 [common 致命终止](../L1-common/trace.md#致命终止)处理，不包装为样本非法或成功 |
 | Python `close` 成功 | 返回 `None`，对象随后不可执行；不运行 finally、不修复样本、不回滚对象或真实内存 |
 | 现场安装后未到达目标续行 | 恢复来源环境，在发现处写后端诊断日志并终止，见 [context 转移入口](context.md#转移入口声明) |
-| 系统未处理异常回调 | 同一环境切换后经原 UC 错误通道返回 `UC_ERR_EXCEPTION`；不表示展开或调用已完成，pending 保留（[真实调用返回与异常](#真实调用返回与异常)） |
-| 系统实际终止 | 沿 Windows/Wine 原行为，不承诺返回 Python |
-| hook 内重入 `emu_start` / `run` | 不支持；不增加预检、错误码或外层执行状态保存恢复 |
 | 线程资源回收 / 无公开调用方意外返回 | 见 [thread 的线程登记与回收](thread.md#线程登记与回收)：向 `runtime-fault.log` 写实际 `uc_err` 和原因后终止 |

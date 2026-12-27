@@ -11,7 +11,7 @@
 
 ## 内部设计
 
-从 [WinUc 架构](architecture.md) 了解项目边界、分层、执行主线、状态归属和平台范围。协作与编码要求见 [AGENTS.md](../AGENTS.md)。
+从[架构执行主线](architecture.md#执行主线)进入跨层流程。协作与编码要求见 [AGENTS.md](../AGENTS.md)。
 
 | 模块入口 | 查找内容 |
 |---|---|
@@ -19,16 +19,19 @@
 | [L2 runtime](modules/L2-runtime/runtime.md) | 执行、上下文、线程、异常、内存、API 与 handler |
 | [L3 loader](modules/L3-loader/loader.md) | 接管初始化、映像装载、启动与关闭 |
 
-### 执行机制阅读路径
+### 按调用路径阅读
 
-| 要追踪的路径 | 阅读 |
+| 要追踪的路径 | 入口 |
 |---|---|
-| 执行、停止与继续，HOST/GUEST 现场交接 | [执行入口](modules/L2-runtime/execute.md#唯一环境切换契约) → [线程上下文切换](modules/L2-runtime/context.md#线程上下文切换) |
-| 线程身份、TLS、Suspend/Resume 与 Get/SetContext | [线程契约](modules/L2-runtime/thread.md) → [线程控制](modules/L2-runtime/handler/thread.md#线程职责) |
-| 样本 callback、NX 和异常 | [NX 交接](modules/L2-runtime/context.md#nx-交接) → [异常投递与通知](modules/L2-runtime/exception.md) |
-| 内存、region、权限与代码缓存 | [内存模块索引](modules/L2-runtime/memory/memory.md#子文档索引) |
-| 普通 API、直接 syscall、日志与干预 | [API 分发与调用](modules/L2-runtime/api.md) → [handler 实现索引](modules/L2-runtime/handler/handler.md#实现索引) |
-| PE32 的 x86/AMD64 交接与实测场景 | [WoW64 源码与模块索引](modules/L2-runtime/runtime.md#wow64-源码与资源入口) → [对象承载](guide.md#amd64-对象承载) → [功能回归](guide.md#wow64-功能回归) |
+| 构造、装载与 RUN 启动 | [loader 功能链路](modules/L3-loader/loader.md#功能链路) |
+| 执行、停止与恢复同一 Uc | [停止与继续](modules/L2-runtime/execute.md#停止与继续) |
+| Windows callback、NX 认领和 HOST 续行 | [NX 交接](modules/L2-runtime/context.md#nx-交接) |
+| 线程首次接入、身份与 TLS | [线程契约](modules/L2-runtime/thread.md) |
+| Suspend/Resume 与 Get/SetContext | [线程职责](modules/L2-runtime/handler/thread.md#线程职责) |
+| 普通 API、直接 syscall、干预及返回日志 | [调用与返回控制流](modules/L2-runtime/api.md#调用与返回控制流) |
+| 仿真故障、Windows 展开与未处理通知 | [异常控制流](modules/L2-runtime/exception.md#函数控制流交接图) |
+| 内存权限、region、缓存失效 | [内存协作与所属接口](modules/L2-runtime/memory/memory.md) |
+| PE32 的 AMD64 交接、高地址操作与 NT 入口 | [WoW64 源码与资源入口](modules/L2-runtime/runtime.md#wow64-源码与资源入口) |
 
 ## Windows 参考资料
 

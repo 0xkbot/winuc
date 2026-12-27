@@ -117,15 +117,7 @@ flowchart LR
 
 ## Unicorn 集成层原子类型
 
-```c
-/* 第三方 DisasContext 中本项目新增字段；其余未修改字段归 Unicorn。
- * 仅翻译本条指令期间有效，无共享运行时状态。 */
-bool win_atomic_rmw; /* 原子操作生成点置位；insn_start清除；正常指令末尾消费 */
-/* helper.h / mem_helper.c：只由managed原子指令在结果与flags写回后生成调用。
- * 有实际退出请求时保留quit_request的PC，否则设置next_eip；清除旧PC同步标记后直接退出。
- * 无项目锁，不重放指令，不恢复当前helper的GETPC。 */
-void helper_win_atomic_retire(CPUX86State *env, target_ulong next_eip);
-```
+原子指令和普通访存指令共用[结果提交后的退出边界](cache.md#仿真停止与重新翻译)，由实际生成的访存与指令 helper 调用决定出口；不另存原子退休标记。操作结果和 flags 写回后，沿该边界消费退出请求。
 
 operation 由当前指令选择；result 保存实际 CAS 观察值与最终替换值。
 
@@ -152,10 +144,11 @@ typedef struct win_atomic_result {
 这些私有接口由本次 TCG 真实访存或 RMW 路径调用；env、retaddr、MMU 参数及操作数由当前指令执行帧提供。invalid-memory hook、重试、写入失效及实际异常的消费边界沿前文，不对第三方普通实例改变内存模型。
 
 ```c
-/* 本条访存的 HOST 执行帧调用，无项目锁；env/retaddr 借用，synced 为本次现场同步输出；返回是否实际调用 hook，回调可停止执行。 */
-static bool win_memory_hook(CPUArchState *env, target_ulong address,
+/* 本条访存的 HOST 执行帧调用，无项目锁；env/retaddr 借用，synced 为本次现场同步输出。
+ * 每个回调返回消费缓存失效；committed 表示已发生访存，退出延后至指令结果完成。 */
+static void win_memory_hook(CPUArchState *env, target_ulong address,
     unsigned size, int hook_index, uc_mem_type event, uint64_t value,
-    uintptr_t retaddr, bool *synced);
+    uintptr_t retaddr, bool *synced, bool committed);
 /* 按 error 选择原 UC 无效访存 hook，返回脚本是否处理；不提前建立 Windows 异常记录。
  * 地址、宽度和值来自本次真实 UC 访问，synced 只在当前指令帧借用。 */
 static bool win_memory_invalid(CPUArchState *env, target_ulong address,

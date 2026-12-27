@@ -166,7 +166,17 @@ index 0be8bcf..fa20d00 100644
  };
  
  // We have to support 32bit system so we can't hold uint64_t on void*
-@@ -573,5 +690,18 @@ void trace_end(uc_tracer *tracer, trace_loc loc, const char *fmt, ...);
+@@ -461,7 +578,8 @@ static inline int uc_addr_is_exit(uc_engine *uc, uint64_t addr)
+     if (uc->use_exits) {
+         return g_tree_lookup(uc->ctl_exits, (gpointer)(&addr)) == (gpointer)1;
+     } else {
+-        return uc->exits[uc->nested_level - 1] == addr;
++        /* Managed execution uses until == 0 to disable the single exit. */
++        return uc->exits[uc->nested_level - 1] == addr && (!uc->win || addr != 0);
+     }
+ }
+ 
+@@ -573,5 +691,18 @@ void trace_end(uc_tracer *tracer, trace_loc loc, const char *fmt, ...);
  #define UC_TRACE_END(loc, fmt, ...)
  #endif
  
@@ -175,7 +185,7 @@ index 0be8bcf..fa20d00 100644
 + * @brief 运行 Unicorn 内部执行核心，完成原执行准备和计时线程收尾。
 + * @param uc 持有待执行逻辑 CPU 的实例。
 + * @param begin GUEST 起始 VA。
-+ * @param until 可选的 GUEST 停止 VA。
++ * @param until 可选的 GUEST 停止 VA，接管实例以零表示无单一停止地址。
 + * @param timeout 执行时间预算，单位微秒，零表示不限时。
 + * @param count 最多执行的指令数，零表示不限指令数。
 + * @return 执行的 Unicorn 错误码。

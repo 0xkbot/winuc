@@ -1,14 +1,10 @@
 # region：受管范围与发布
 
-本页维护[内存](memory.md)的受管范围登记、表内算法和[双表元数据接口](#双表元数据接口)。
-
-PE32 由 `memory/region.c` 和 `wow64/memory/region.c` 分别持有低表和高表。PE32+ 由 `memory/region.c` 持有本构建的表。`region_info_t` 与协作入口声明在 `region.h`。每张表的写者持有本表的叶锁和回收链。PE32 和 AMD64 对低表共用发布及借用接口。handler 的局部状态归各自调用帧。完整归属见 [WoW64 分表与回收](#wow64-扩展的分表与回收)。
-
-Windows reservation 是保留的真实地址范围；region 保存 Windows 页面属性无法表达的样本执行归属和被我方 NX 隐去的执行权限。页面提交与内容仍归 Windows；实际系统 API 的同原型干预及其结果消费见 [内存 handler](../handler/memory_hook.md)，缓存失效由 [cache.c](cache.md#代码一致性)消费实际变化，UC 读写和映射入口见 [uc_memory.c](uc_memory.md#uc-内存入口与页面视图)。
+region 登记样本执行归属和被 NX 隐去的执行权限，页面提交、真实读写保护、guard 与内容由 Windows 维护。`region.h` 交付按值查询与范围登记接口，`region.c` 管理表版本。PE32 另有 AMD64 高表，见[双表元数据接口](#双表元数据接口)。
 
 ## 受管范围类型
 
-`region.h` 定义按值交付的 `region_info_t`。两个表所有者编译 `region_table.h` 的同一有序索引和表内算法，分别持有发布和回收状态。执行分类保留原 `PAGE_EXECUTE` 的语义，供查询还原。
+各表所有者编译 `region_table.h` 的同一有序索引与编辑算法，分别持有表的发布和回收状态。
 
 ```c
 /* region.h */
@@ -50,8 +46,7 @@ typedef enum region_edit {
 
 ## region 状态与发布
 
-表项表示该范围属于 GUEST。页面提交、实际读写及 guard 由 Windows 决定。`current_x` 和 `allocation_x` 表示当前及登记时的执行分类，分别用于 Protect 与 AllocationProtect。`PAGE_EXECUTE` 记为 `REGION_EXECUTE_ONLY`，查询仍呈现仅执行保护，HOST 通过撤 X 后的真实 `PAGE_READONLY` 取指。原生 decommit 保留归属与执行分类，真实未提交状态决定访问结果。release 或解除映射移除表项，脚本 `mem_unmap` 对 decommit 成功的目标也移除登记，reservation 保留到所属 Uc 关闭。
-
+表项表示该范围属于 GUEST。`current_x` 和 `allocation_x` 分别服务 `Protect` 与 `AllocationProtect` 的样本可见值。`PAGE_EXECUTE` 对应 `REGION_EXECUTE_ONLY`，撤 X 后 HOST 以实际 `PAGE_READONLY` 取字节，样本查询仍呈现仅执行保护。页面是否提交与脚本 reservation 由原所有者管理。 [变更与登记期限](memory.md#变更失效发布)
 
 ```c
 /* region.c 文件私有 内部声明：拓扑写者的叶锁，只保护当前表发布与待回收链，不跨执行域切换。
@@ -62,31 +57,20 @@ static region_table_t * retired;
 
 ```mermaid
 flowchart TD
-    INPUT[实际范围和拓扑动作] --> BORROW[登记读者并借用同一不可变 old 表]
-    BORROW --> BUILD[锁外按 old.count 分配并构造 fresh]
-    BUILD --> LOCK[取得 region 叶锁]
-    LOCK --> PUBLISH{CAS 将 old 根替换为 fresh}
-    PUBLISH -->|实际冲突| RETRY[释放叶锁与 old 借用；锁外释放 fresh]
+    INIT["region_init 在 VEH 登记前发布初表"] --> ROOT["每张表唯一当前根<br/>顺序一致原子操作"]
+    BORROW["先登记读者，再加载对应表根"] --> ROOT
+    ROOT -->|读侧借用| READ["查询按值复制，snapshot 在锁外分配并复制"]
+    READ --> RELEASE["归还借用，递减读者计数"]
+    READ -->|snapshot 副本| CALLER["交调用方 common_free"]
+    ROOT -->|写侧借用| BUILD["region_update 按同一 old 版本计算容量<br/>锁外构造 fresh"]
+    BUILD --> CAS{"叶锁内 CAS 发布 fresh"}
+    CAS -->|冲突| RETRY["释放锁与 old 借用<br/>锁外释放 fresh"]
     RETRY --> BORROW
-    PUBLISH -->|成功| RETIRE[old 进入待回收链]
-    RETIRE --> RELEASE[结束本次 old 借用，摘下已无读者的旧表链]
-    RELEASE --> FREE[释放叶锁，锁外回收]
+    CAS -->|成功| RETIRE["old 接入待回收链，结束本次借用"]
+    RETIRE -->|写者观察本表读者归零| FREE["叶锁内摘链，锁外释放"]
 ```
 
-容量计算和构造使用同一借用版本。原表有 N 个块时，ADD / PROTECT 至多增加两个块，REMOVE 至多增加一个，TRACK 和 COMMIT_X 按最多 2N+1 个输出块分配。追加时仅合并本表内相邻且 current_x、allocation_x、host_x 全相同的段。[枚举快照](#读侧查询与借用接口)从合并后的块中复制可见范围。
-
-```mermaid
-flowchart LR
-    INIT["region_init<br/>VEH 登记前发布初表"] --> ROOT["region.c 唯一当前根<br/>顺序一致原子操作"]
-    BORROW["REGION_TABLE_BORROW<br/>先加读者计数，再加载根"] --> ROOT
-    ROOT -->|借用不可变表| READ["lookup / access_segment 按值交付<br/>snapshot 锁外分配并复制可见范围"]
-    READ --> RELEASE["REGION_TABLE_RELEASE<br/>结束借用，递减计数"]
-    READ -->|snapshot 数组所有权| CALLER["调用方 common_free"]
-    ROOT -->|被 CAS 替换| RETIRED["region.c 待回收表链"]
-    RETIRED -->|后续写者观察读者归零| FREE["锁内摘链，锁外释放"]
-```
-
-VEH lookup 无锁、不等待、不分配。表借用不跨 UC 执行、guest 回调或 HOST/GUEST 切换；写者借用覆盖锁外分配及构造，直至 CAS 成功或冲突后结束。
+VEH lookup 无锁、不等待、不分配。表借用止于本次调用，在 UC 执行、GUEST 回调或上下文切换前归还。表有 N 个块时，ADD / PROTECT 至多增加两个块，REMOVE 至多增加一个，TRACK 和 COMMIT_X 按最多 2N+1 个结果块分配。追加时仅合并本表内相邻且 `current_x`、`allocation_x`、`host_x` 全相同的段。
 
 ### 执行缓存
 
@@ -112,25 +96,20 @@ static uint64_t region_lower_bound(const region_index_t *index, gaddr_t address)
 
 ## 归属与登记
 
-guest 指按下表装载、映射与改权明确登记的样本地址范围；其余内存统称为**普通模块**，采用原生执行。guest 没有当前 X 权限就不能执行。X 相关变化由对应同原型 HOOK 与 UC 接口发布；样本显式写 API 的请求和结果保留行为日志，但不据此推导执行归属。取指时只消费 region，不再查询其它归属来源。
-
-这里的“普通模块”是执行归属类别，不表示该地址一定属于一个 PE 模块。X 表示执行权限；region 保存样本可见的 X，真实页的执行权限则可能已被后端撤掉，用来触发 NX 接管。
+取指按表中登记判定归属。未登记范围沿原生执行，包括 PE 模块之外的地址。受管范围的 X 由 `current_x` 交付，真实页面与 NX 交接见[取指归属判定](access.md#取指归属判定)。
 
 | 登记来源 | 时点 | 去 X |
 |---|---|---|
 | 样本映像 | [UC_CTL_WIN_INIT](../../L3-loader/image.md#装载) 在依赖前准备 NX，依赖与 TLS 登记成功后发布 region | 依赖初始化前撤 X，发布前不接管目标取指 |
 | 受监控 API 分配或映射的样本内存 | 系统成功后交 [变更完成](memory.md#变更完成的共源实现) | 是，按 [CFG 有效调用目标](../handler/memory_hook.md#cfg-有效调用目标) |
-| 不在 region 内的本进程页被样本改为带 X | Protect HOOK 原调用成功后（[改权完成处理](#拓扑写入与登记推进)） | 映像页（`MEM_IMAGE`）否，保留宿主 X；其余页是 |
+| 未登记的本进程页被样本或脚本改为带 X | 原 Protect 或 `uc_mem_protect` 的系统调用成功后，见[改权完成处理](#拓扑写入与登记推进) | 映像页（`MEM_IMAGE`）保留宿主 X，其余页撤 X |
 | 脚本分配的内存 | `uc_mem_map`，或 `mem_map_ptr` / `mmio_map` 鸭子方法成功后，按实际基址登记（[接管内存接口](uc_memory.md#接管内存接口)） | 是，按请求的执行权限及 [CFG 有效调用目标](../handler/memory_hook.md#cfg-有效调用目标) |
-| 不在 region 内的页被脚本经 `uc_mem_protect` 标为带 X | Protect 成功后（[改权完成处理](#拓扑写入与登记推进)） | 映像页（`MEM_IMAGE`）否，保留宿主 X；其余页是 |
 
-普通模块映像页在实际 Protect(X) 纳入 region 后保留宿主 X：仿真控制流进入这些页时由仿真器执行，原生代码调用时仍原生执行。后端不备份这些页的权限或内容。受监控 WriteProcessMemory / NtWriteVirtualMemory 的样本请求与真实结果保留行为日志，原参数交 Windows；写入本身不发布 region，完成量不由后端替换、读取或复制。既有 region 的代码修改由实际写入和权限变更发布缓存失效；其余映像或宿主 X 页保持普通执行归属，可通过 UC 改权或实际 Protect(X) 明确纳入。跨进程写入仍交 Windows，原调用返回后按 [memory 跨进程写入归档](../handler/memory_hook.md#跨进程写入归档) 保存满足条件的请求数据；Windows 内部写入仍由 Windows 处理。
-
-下文所说的去 X、建立或维持 NX，都只用于我方执行接管干预。样本自身的 guard、不可访问保护及其异常仍沿 Windows 原请求和原处理路径执行，不因地址已受管而改写或修补。handler 按实际 API 结果更新 region；只有我方干预本身无法建立或收束时，才进入内部致命路径。
+保留宿主 X 的映像页从仿真控制流进入时执行仿真，从原生调用进入时执行原生代码。普通写入不改 region 归属。`WriteProcessMemory` / `NtWriteVirtualMemory` 的原调用、日志及成功后归档归 [memory handler](../handler/memory_hook.md#跨进程写入归档)，代码失效归 [cache](cache.md#代码一致性)。样本 guard 与不可访问保护继续沿 Windows 页面语义。 [失败边界](memory.md#失败边界)
 
 ## 写参数与登记接口
 
-拓扑写调用直接传入实际动作 `region_edit_t`（[类型定义](#受管范围类型)）、范围及 x/host_x，不构造额外请求对象，也不进入长期表。以下协作入口由 `region.h` 对上层提供，runtime 内部直接调用；HOST/GUEST 当前线程普通调用，无调用方项目锁，非 VEH，内部叶锁只保护元数据发布，系统调用、分配与释放均在锁外。
+`region.h` 的登记入口由当前 HOST/GUEST 普通调用，调用方无项目锁且在 VEH 外。编辑动作和范围属性只在本次调用中使用。 [元数据发布](#region-状态与发布)
 
 ```c
 /* 以下既有协作入口由 region.h 对上层提供，runtime 内部直接调用。
@@ -159,9 +138,7 @@ void region_track(gaddr_t address, uint64_t size, region_execute_t executable, b
 
 `region_allocate` 和 [`wow64_call_amd64_region_allocate`](#双表元数据接口) 对实际生效范围使用相同的登记规则。含 `MEM_RESERVE` 时按新保留范围覆盖登记。仅提交（含 `MEM_COMMIT` 且不含 `MEM_RESERVE`）时，不带 X 只清除既有交集的 `current_x`。带 X 时，每张涉及的表用一次编辑同时完成两项变更，既有交集只将 `current_x` 设为 `true`，保留 `allocation_x` 和 `host_x`，缺口按 `(true, true, false)` 登记。每表只发布一次，读者不会看到仅更新交集、尚未填补缺口的中间版本。
 
-样本原生 decommit 保留归属及当前/登记 X。脚本 `mem_unmap` 则移除已完成段的登记。两者均由完成点按[变更失效发布](memory.md#变更失效发布)发布范围失效。
-
-分配、改权、释放、映射与指令缓存刷新的原参数、保护实参、去 X 与结果消费时序归 [内存 handler](../handler/memory_hook.md#内存-api-处理)。分配成功后通过 `region_allocate` 更新实际范围，改权完成处理用 `region_protect` 和 `region_track` 更新，释放完成后通过 `region_remove` 撤销。region 只接收实际结果，Windows 查询及 [范围失效发布](memory.md#变更失效发布)由完成点承担。
+各入口接收 Windows 实际完成的范围，原生参数与结果归 [内存 handler](../handler/memory_hook.md#内存-api-处理)。 [变更与登记期限](memory.md#变更失效发布)
 
 ## 拓扑写入与登记推进
 
@@ -187,14 +164,12 @@ static void table_initial_publish(region_table_t *table);
 static bool table_publish(const region_index_t *old, region_table_t *fresh);
 ```
 
-真实线程调度与 Windows 对象同步由 Windows 和样本负责。映射完成的 NX 处理见 [内存变更完成](memory.md#变更完成的共源实现)。
-
-Protect 成功后，`memory_commit_protection` 先对实际范围调用一次 `region_protect` 更新既有块的 `current_x`，保留 `allocation_x` 和 `host_x`。请求含 X 时，从当前位置取得实际系统区段，再用 `region_lookup_span` 取得当前登记块或缺口的末端。取实际生效范围、系统区段和 region 区间的交集处理一次。返回值只表示本次是否真实撤 X，完整范围处理完后发布一次缓存失效。
+Protect 成功后，由 `memory_commit_protection` 对实际范围更新 `current_x`，保留 `allocation_x` 和 `host_x`。请求含 X 时按下图处理实际生效范围、系统区段及 region 区间的交集。函数返回本次是否撤 X。 [内存变更完成](memory.md#变更完成的共源实现)
 
 ```mermaid
 flowchart TD
     input[实际改权范围已按系统页覆盖] --> query[锁外查询当前页原生区段]
-    query --> span[取得登记块或缺口及本段末端]
+    query --> span[region_lookup_span 取得登记块或缺口及本段末端]
     span --> executable{该段已提交且带 X？}
     executable -->|是| managed{已登记？}
     managed -->|是| existing[按 host_x 保留或撤掉宿主 X]
@@ -231,7 +206,7 @@ bool region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t *out, gadd
 region_info_t * region_snapshot(bool include_high, uint64_t * count);
 ```
 
-[公开内存枚举](uc_memory.md#公开内存枚举)按当前 GUEST 模式决定 `include_high`。`include_high=false` 取各块与 `[0, 0x1_0000_0000)` 的非空交集，跨界块只缩短副本的 `size`。`include_high=true` 取全部块。两者均保留块的三个权限字段，空结果的 `count` 为 0。PE32+ 的公开枚举取完整表。`region_lookup` 和写入入口按显式地址工作。访问区间在实际查询所到达的表内取得。
+[公开内存枚举](uc_memory.md#公开内存枚举)按当前 GUEST 模式决定 `include_high`。`false` 取各块与 `[0, 0x1_0000_0000)` 的非空交集，跨界块仅缩短副本的 `size`。`true` 取全部块。两者保留权限字段，空结果以 `count=0` 交付。PE32+ 枚举使用完整表。显式地址查询与写入按地址选表。
 
 ```c
 /* 登记读者并加载当前不可变表，返回本次借用；在同一调用帧与 release 配对。
@@ -325,7 +300,7 @@ PE32 产品的地址分界与公开枚举范围如下。
 | 低于 4 GiB，含 `0xFFFF_FFFF` | PE32 的 `memory/region.c`，沿用上文的表布局 | x86、AMD64 |
 | 自 `0x1_0000_0000` 起 | `wow64/memory/region.c`，使用[高地址表私有布局](#双表元数据接口) | AMD64 |
 
-产品按实际生效范围登记。x86 完成点直接调用低表所有者。AMD64 完成点需要发布低段时，固定原型进入拥有低表的 PE32 实现，调用与返回沿当时所属端的原调用链。分段只涉及元数据，分配归属与缓存失效由原完成点处理。 [脚本分配归属](memory.md#脚本分配归属) [变更失效发布](memory.md#变更失效发布)
+固定原型调用和返回沿当时所属端的原调用链。分表交付范围元数据，分配归属与失效发布由原完成点处理。 [变更失效发布](memory.md#变更失效发布)
 
 ```mermaid
 flowchart LR
@@ -338,6 +313,4 @@ flowchart LR
     HIGH -->|被替换的版本| H["高表写者在高表读者归零后回收"]
 ```
 
-两张表分别沿用[发布与回收流程](#region-状态与发布)。AMD64 读取低表时按 PE32 布局解释，计入低表读者。高表按值交付范围和权限，PE32 不持有高表内部指针。各表复制完即归还本表借用。模式改变时两表原地保留。
-
-低表版本归 PE32 所有者。跨 ABI 写入由 PE32 所有者使用本表叶锁发布版本并回收旧版本。高表版本归 AMD64 所有者，初始和后续版本都通过已绑定的 x64 ntdll `NtAllocateVirtualMemory` 取得，按原分配基址调用 `NtFreeVirtualMemory` 释放。跨 ABI 的公开枚举结果仍由 PE32 低表所有者分配，归调用方释放。 [WoW64 资源入口](../runtime.md#wow64-源码与资源入口) · [初始化顺序](../../L3-loader/init.md#初始化顺序)
+AMD64 读取低表时按 PE32 布局解释，计入低表读者。高表按值交付，PE32 持有的是枚举副本。GUEST 模式切换时两表原地保留。高表版本经已绑定的 x64 ntdll `NtAllocateVirtualMemory` 取得，按原分配基址调用 `NtFreeVirtualMemory` 释放。 [WoW64 资源入口](../runtime.md#wow64-源码与资源入口) · [初始化顺序](../../L3-loader/init.md#初始化顺序)

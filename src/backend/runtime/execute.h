@@ -41,7 +41,7 @@ uc_err uc_win_prepare_run(uc_engine * uc, uintptr_t pc, uintptr_t sp,
  * 停止后的 CPU 和在途 GUEST 帧由实例保留。
  * @param uc 所属 Uc，借用到返回。
  * @param begin 本轮起始虚拟地址。
- * @param until 本轮停止虚拟地址，遵循原 UC 执行语义。
+ * @param until 本轮停止虚拟地址，接管实例以零表示无单一停止地址。
  * @param timeout 本轮超时预算，单位为微秒。
  * @param count 原 UC 指令数限制。
  * @return 原 UC 执行及收尾路径返回的 uc_err。
@@ -107,6 +107,13 @@ bool uc_win_page_has_code(struct uc_struct * uc, uint64_t page);
  * @param counted 当前指令是否已计入指令限额。
  */
 void uc_win_hook_return(uc_engine * uc, uintptr_t jit_return, unsigned flush_count, bool counted);
+/**
+ * @brief 在已完成访存的回调返回后消费失效，请求当前指令完成结果后退出；不回退计数。
+ * @param uc 本线程 HOST 正在执行的实例，无项目锁。
+ * @param jit_return 定位调用者翻译块的 JIT 返回地址。
+ * @param flush_count 回调前的整体清刷代次，匹配时才定位旧 TB。
+ */
+void uc_win_hook_return_after(uc_engine * uc, uintptr_t jit_return, unsigned flush_count);
 struct TranslationBlock;
 /**
  * @brief 在所属 HOST 的 CODE/BLOCK hook 返回后处理本次退出或翻译缓存变更，无项目锁。

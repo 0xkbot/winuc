@@ -1,21 +1,8 @@
 # 内存、受管范围与执行缓存
 
-memory 统一定义真实分配和 reservation 归属、NX 与影子执行权限、UC 内存接口、实际访存及原子操作，以及变更后的 TB/TLB 同步。Windows 操作、region 元数据和缓存事件分别保留其实际所有者；它们是同一内存执行链的协作职责，不按读写、发布或查询步骤拆成独立文档层。
-
-内存分配、映射和权限交付归 `memory.h`。region、缓存、访存、原子操作和 Unicorn 内存入口分别由所属头文件交付。region 的发布与读取在 region.c 中共同维护，表根、读者计数、回收链和锁不向模块外暴露。
-
 ## 用途
 
-样本指令的取指、读、写及原子访问使用 Windows 的实际页面语义和 region 的样本执行权限。UC 内存入口及受监控内存 API 在实际分配、映射与改权完成后登记范围。WoW64 的 AMD64 内存 handler 调用本位数原生 NT 入口，随后按实际范围交付 region 和缓存更新。Windows 持有页面提交、读写保护、guard 及文件映射内容。 [内存 handler](../handler/memory_hook.md) [同位数交接](../context.md)
-
-| 目标实现 | 本模块内的职责 |
-|---|---|
-| `src/backend/runtime/memory/memory.c` | 分配归属、权限完成、映像构造准备与关闭释放 |
-| `src/backend/runtime/memory/region.c` | 同一范围表的发布、借用、快照与回收 |
-| `src/backend/runtime/memory/uc_memory.c` | 公开 UC 内存接口、连续区间查询和 TEB/共享页改道 |
-| `src/backend/runtime/memory/access.c` | GUEST 实际读写、故障及上下文交接 |
-| `src/backend/runtime/memory/atomic.c` | 真实原子比较交换及 RMW hook 时序 |
-| `src/backend/runtime/memory/cache.c` | 代码变更发布、跨实例通知与所属 HOST 缓存同步 |
+WinUc 的访存消费 Windows 的实际页面状态与 region 的样本执行权限。`memory.h` 交付脚本分配、映像准备和实际内存变更的完成接口。原生入口由各实际 ABI 的 handler 调用，按系统实际完成范围交付 NX、region 和缓存失效。 [内存 handler](../handler/memory_hook.md) · [函数控制流交接图](#函数控制流交接图)
 
 ### 子文档索引
 
@@ -125,9 +112,9 @@ static uint64_t mapped_segment(gaddr_t page, gaddr_t end, DWORD * protection);
 
 ### 变更完成的共源实现
 
-`memory_commit.h` 在 `memory.c` 和 PE32 的 AMD64 内存 handler 中按实际 ABI 编译。它消费 Windows 已成功建立的范围，按实际保护确定执行分类、完成撤 X 与 region 登记，并在完整操作完成后发布一次缓存事件。两边使用本次 ABI 的系统基本查询及改权入口，region 与缓存继续归原所有者。
+`memory.c` 和 PE32 的 AMD64 内存 handler 按实际 ABI 编译 `memory_commit.h`，各自提供系统查询和改权入口，共用执行分类、撤 X、登记和失效发布的完成逻辑。缓存与 region 仍由各自的所有者维护。 [变更失效发布](#变更失效发布)
 
-已成功的视图在调用帧内按实际系统区段登记，映像视图采用 `SizeOfImage`。loader 构造跨装载步骤，需要在发布前保留可恢复的保护链，因此继续使用 `memory_mapping_prepare`、`memory_mapping_publish` 和 `memory_mapping_discard`。两条路径共用撤 X 的保护转换。`PAGE_EXECUTE` 使用 `PAGE_READONLY` 供 HOST 取字节，原执行分类保存在 region，查询仍呈现 `PAGE_EXECUTE`。真实 guard、未提交和不可访问状态继续按实际页面语义处理。
+实际映射完成后在当前调用帧内按系统区段登记，映像视图采用 `SizeOfImage`。跨装载步骤的构造沿[映像撤 X 与发布](#映像撤-x-与发布)。两条路径共用撤 X 的保护转换。`PAGE_EXECUTE` 撤 X 后使用 `PAGE_READONLY` 供 HOST 取字节，region 保留执行分类供查询还原。guard、未提交和不可访问状态按[页面语义](access.md#页面语义)处理。
 
 ```c
 /* memory.h：请求保护、撤 X 和可见值转换。 */
@@ -171,11 +158,11 @@ flowchart TD
     LIVE -->|样本 MEM_DECOMMIT| KEEP["保留 reservation 归属和 region<br/>完成点发布范围失效"]
 ```
 
-分配结果是后续访问和解除映射的地址来源，loader 的 raw 文件 IO 失败同样由 `memory_script_close` 清理。PE32 的 AMD64 `NtFreeVirtualMemory` 实际释放成功后，经固定原型将系统返回的完整区间交给原 PE32 `memory_release`。该调用一次完成脚本归属摘除、region 移除及缓存失效。释放实际失败沿后端内部失败边界处理。 [接管内存接口](uc_memory.md#接管内存接口) [VirtualAlloc](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc) [VirtualFree](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualfree)
+后续访问和解除映射使用实际分配地址。loader 的 raw 文件 IO 失败沿 `memory_script_close` 清理。PE32 的 AMD64 `NtFreeVirtualMemory` 释放成功后，经固定原型把完整实际区间交给 PE32 的 `memory_release`。 [接管内存接口](uc_memory.md#接管内存接口) · [VirtualAlloc](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc) · [VirtualFree](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualfree)
 
 ### 映像撤 X 与发布
 
-准备记录保存本次映像撤 X 前的实际保护。loader 构造过程持有准备记录，成功后发布，失败时 discard 使用 `PAGE_TARGETS_NO_UPDATE` 恢复 X 并保留 CFG。内容字节保持不变。GUEST 装载通知对已匹配的 DLL 在同一通知帧内准备并立即发布，卸载后撤销 region 和缓存。
+准备记录保存撤 X 前的实际保护。discard 恢复 X 时使用 `PAGE_TARGETS_NO_UPDATE` 保留 CFG，准备和恢复都只操作保护。已匹配 DLL 的装载通知在同一 GUEST 帧完成准备和发布，卸载后撤销 region 并发布失效。
 
 ```mermaid
 flowchart LR
@@ -189,31 +176,30 @@ flowchart LR
 
 ## 变更失效发布
 
-系统调用实际成功后，完成函数在系统实际完成的范围上调用一次 `runtime_cache_invalidate`。region 的拓扑写入口只更新范围元数据，TB/TLB 通过该事件获知系统内存变更。`runtime_cache_sync` 在所属 Uc 的 HOST 执行边界按范围失效相交 TB，消费这一批事件后全清该 Uc 的 TLB。跨度超过 `CACHE_RANGE_PAGE_LIMIT` 的事件还会全清 TB，见[代码一致性](cache.md#代码一致性)。
+完成点以 Windows 实际交付的范围为输入。映射和提交可逐段完成，失败段沿对应接口返回。变更的发布与消费见下图。 [缓存同步控制流](cache.md#缓存同步控制流)
 
-| 实际变更 | 完成点 | 发布范围 |
-|---|---|---|
-| Protect / 脚本 `uc_mem_protect` | `memory_commit_protection` | 系统实际完成范围 |
-| 分配 / 提交、映射 / 脚本 map | `memory_commit_allocation`、`memory_commit_mapping` 与 loader 发布映像的完成点 | 系统实际完成范围 |
-| release / 解除映射 | `memory_release`、解除映射 HOOK 完成点 | 系统实际完成范围，移除 region 登记 |
-| 脚本 `mem_unmap` | `uc_memory_unmap` → `memory_script_unmap` | 每段成功 decommit 的范围同步移除 region 登记，reservation 继续归属原 Uc |
-| 样本原生 decommit | 释放 HOOK 完成点 | 发布系统实际完成范围，保留 region 登记。Win32 零长度请求成功后查询并发布完整分配范围，见[释放范围](../handler/memory_hook.md#释放) |
-| 显式写入与指令缓存刷新 | 写入与刷新完成点 | 写入或尝试范围，见[代码一致性](cache.md#代码一致性) |
-
-样本仿真 store 与原子写沿 UC 精确 SMC 失效路径，不发布全局失效事件，见[代码一致性](cache.md#代码一致性)。完成点只在系统操作成功后发布，不因失败或未完成部分发布。
-
-## 函数控制流交接图
+### 函数控制流交接图
 
 ```mermaid
 flowchart TD
-    SCRIPT["脚本分配与构造<br/>取得 / 交付 / 释放见上方资源图"] --> CHANGE
-    HANDLER["原 Windows 内存 API 实际完成"] --> CHANGE["memory 的权限 / 归属完成点"]
-    CHANGE --> META["NX 及 region 更新<br/>region 只维护范围元数据"]
-    META --> INVALIDATE["runtime_cache_invalidate<br/>仅发布系统实际完成范围"]
-    INVALIDATE --> SYNC["所属 Uc 的 HOST 执行边界<br/>runtime_cache_sync 按事件失效 TB、全清 TLB"]
+    SYSTEM["原 Windows 内存操作成功<br/>UC、loader 或 handler 交付实际范围"] --> CHANGE["完成点处理 NX 或归属变化<br/>region 接收范围元数据"]
+    CHANGE --> RANGE["runtime_cache_invalidate<br/>发布范围事件"]
+    WRITE["公开 UC 内存写入<br/>使用本次实际尝试区段"] --> RANGE
+    FLUSH["受监控的本进程指令缓存刷新成功"] -->|私有内存范围| RANGE
+    FLUSH -->|整进程或 section 映射| ALL["runtime_cache_flush<br/>发布全清事件"]
+    RANGE --> SYNC["所属 Uc 的 HOST 调用 runtime_cache_sync<br/>按一批事件失效 TB、全清 TLB"]
+    ALL --> SYNC
 ```
 
-Windows 分配通过 `memory_script_*` 与真实 Windows 请求交互；handler 侧的同原型入口及结果消费见[内存函数控制流交接图](../handler/memory_hook.md#内存函数控制流交接图)。
+| 实际变更 | 完成点与发布范围 |
+|---|---|
+| 改权、分配或视图映射 | `memory_commit_protection`、`memory_commit_allocation` 或 `memory_commit_mapping`，完成整个实际区间后发布一次 |
+| loader 或 DLL 装载通知交付映像 | `memory_mapping_publish`，按准备记录逐段登记和发布 |
+| release、解除映射或 Uc 关闭 | `memory_release`、解除映射 handler 或 `memory_script_close`，移除对应 region，按已释放范围发布 |
+| 脚本 `mem_unmap` | `memory_script_unmap`，逐段取消提交，移除成功段的 region 并发布，reservation 保留 |
+| 样本原生 decommit | 释放 handler 按实际完成范围发布，保留 region。Win32 零长度请求成功后发布完整分配范围。 [释放范围](../handler/memory_hook.md#释放) |
+
+仿真 store 和原子写由 Unicorn 精确 SMC 路径消费。显式写入与指令缓存刷新的返回边界，以及大范围折叠为全清的规则见 [代码一致性](cache.md#代码一致性)。
 
 ## 失败边界
 
@@ -223,12 +209,9 @@ Windows 分配通过 `memory_script_*` 与真实 Windows 请求交互；handler 
 | 样本内存 API（VirtualQuery(Ex)、NtQueryVirtualMemory 等）自身失败或异常 | 保留原结果；异常由 Windows 与样本处理，不转为 guest AV 或后端 fatal |
 | 我方撤 X、恢复保护或维持 NX 实际失败 | 沿内部致命边界（[common 致命终止](../../L1-common/trace.md#致命终止)）终止，不伪装为样本失败 |
 | 内部元数据分配（region 表、脚本归属节点、缓存事件、构造记录）失败 | 沿 common 致命边界；不保留半发布表，已完成的 Windows 变更不回滚 |
-| region 发布 CAS 冲突 | 结束本轮借用、锁外释放 fresh 后重新构造，不丢失另一写者更新 |
-| 页状态查询、内部查询或内部读取失败 | 后端缺陷，沿地址来源和有效期修复；不作为页面语义结果、不缓存为 guard/NOACCESS 结论、不并入范围为空或默认值（真实 guard/NOACCESS 页面语义本身仍按 Windows 处理） |
-| UC 自身判定的取指或访存故障 | 先沿原 UC hook；未消费时按样本现场投递 Windows，见[页面语义](access.md#页面语义) |
-| 确定拒绝的仿真访问 | 原 UC hook 未消费后，用 GUEST 原指令现场交付 Windows |
-| guard 的实际访问 | 系统处理页面状态和原生异常，正常完成后交付实际结果 |
-| GUEST 原生代码、原子操作产生的异常 | Windows/Wine 原分派；不捕获、不改码、不改 PC、不另设终止分支 |
+| region 发布 CAS 冲突 | 按[表发布与回收](region.md#region-状态与发布)重新构造 |
+| 仿真取指、访存拒绝或实际 guard | 按[页面语义](access.md#页面语义)区分原 UC hook、样本故障投递和 Windows 的原生现场。内部查询或读取失败沿后端地址来源与有效期修复 |
+| GUEST 原生代码、原子操作产生的异常 | 使用系统当场取得的现场，沿 Windows/Wine 原分派 |
 | UC 内存接口的访问、映射、改权失败 | 按原型返回对应 `UC_ERR_*`（如 `UC_ERR_MAP`、`UC_ERR_ARG`、`UC_ERR_*_PROT`）；已完成段或已复制前缀保留，不回滚 |
 | 写入后原生指令缓存刷新失败 | `uc_memory_access` 返回 `UC_ERR_WRITE_UNMAPPED`，不回滚已写字节或已发生的 TB 失效 |
-| 翻译缓存（TB/TLB）操作 | 沿 Unicorn 原有缓存流程；不读取代码字节作一致性比对，普通 API 返回不触发全量核对 |
+| 翻译缓存操作 | 按实际变更和所属 HOST 的消费点应用原 Unicorn 缓存流程。 [缓存同步](cache.md#缓存同步控制流) |

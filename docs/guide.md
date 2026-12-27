@@ -346,6 +346,8 @@ cd "$runtime_root"
 
 ## Windows 与 Wine 功能回归
 
+[tests/test_instruction_commit.py](../tests/test_instruction_commit.py) 在两种构建中观察标量跨页写入的故障、停止与重试，逐个访存回调的代码失效，以及 READ_AFTER 的结果、计数和实际续行；同时覆盖四种 SSE 比较的 denormal、x87 精度异常、弹栈、存储和未屏蔽溢出/下溢结果。使用下文相同的宿主和环境运行该文件。READ_AFTER 沿现有 C 注册入口登记，不改变 Python 公开 hook 类型。
+
 [tests/test_uc_state.py](../tests/test_uc_state.py) 使用 Python 标准库 `unittest`。两种构建分别运行，覆盖受管执行、Windows 线程首次 NX 接入和下列状态操作。PE32 还覆盖 AMD64 原生往返。
 
 - 首次内存枚举、迭代期间的范围可见性，以及缓存块内变更 `until` 和多个出口。

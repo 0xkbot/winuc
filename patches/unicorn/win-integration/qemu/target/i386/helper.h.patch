@@ -1,5 +1,5 @@
 diff --git a/qemu/target/i386/helper.h b/qemu/target/i386/helper.h
-index 399cc0d..abde111 100644
+index 399cc0d..f91df4c 100644
 --- a/qemu/target/i386/helper.h
 +++ b/qemu/target/i386/helper.h
 @@ -1,4 +1,13 @@
@@ -48,15 +48,57 @@ index 399cc0d..abde111 100644
  DEF_HELPER_2(cmpxchg8b_unlocked, void, env, tl)
  DEF_HELPER_2(cmpxchg8b, void, env, tl)
 +/**
-+ * @brief 生成原子结果和标志提交后观察停止请求的调用。
++ * @brief 生成访存指令结果和标志提交后消费退出请求的调用。
 + * @param env 当前 Uc 的 x86 GUEST 逻辑 CPU。
 + * @param next_eip 本条指令的正常后继 EIP。
 + */
-+DEF_HELPER_2(win_atomic_retire, void, env, tl)
++DEF_HELPER_2(win_memory_retire, void, env, tl)
  #ifdef TARGET_X86_64
  DEF_HELPER_2(cmpxchg16b_unlocked, void, env, tl)
  DEF_HELPER_2(cmpxchg16b, void, env, tl)
-@@ -173,6 +201,12 @@ DEF_HELPER_1(fnstcw, i32, env)
+@@ -133,6 +161,8 @@ DEF_HELPER_2(fldt_ST0, void, env, tl)
+ DEF_HELPER_2(fstt_ST0, void, env, tl)
+ DEF_HELPER_1(fpush, void, env)
+ DEF_HELPER_1(fpop, void, env)
++/* op is the decoded x87 memory-store form, defining format and stack action. */
++DEF_HELPER_3(win_fst_ST0, void, env, tl, int)
+ DEF_HELPER_1(fdecstp, void, env)
+ DEF_HELPER_1(fincstp, void, env)
+ DEF_HELPER_2(ffree_STN, void, env, int)
+@@ -141,22 +171,22 @@ DEF_HELPER_2(fmov_FT0_STN, void, env, int)
+ DEF_HELPER_2(fmov_ST0_STN, void, env, int)
+ DEF_HELPER_2(fmov_STN_ST0, void, env, int)
+ DEF_HELPER_2(fxchg_ST0_STN, void, env, int)
+-DEF_HELPER_1(fcom_ST0_FT0, void, env)
+-DEF_HELPER_1(fucom_ST0_FT0, void, env)
+-DEF_HELPER_1(fcomi_ST0_FT0, void, env)
+-DEF_HELPER_1(fucomi_ST0_FT0, void, env)
++DEF_HELPER_2(fcom_ST0_FT0, void, env, int)
++DEF_HELPER_2(fucom_ST0_FT0, void, env, int)
++DEF_HELPER_2(fcomi_ST0_FT0, void, env, int)
++DEF_HELPER_2(fucomi_ST0_FT0, void, env, int)
+ DEF_HELPER_1(fadd_ST0_FT0, void, env)
+ DEF_HELPER_1(fmul_ST0_FT0, void, env)
+ DEF_HELPER_1(fsub_ST0_FT0, void, env)
+ DEF_HELPER_1(fsubr_ST0_FT0, void, env)
+ DEF_HELPER_1(fdiv_ST0_FT0, void, env)
+ DEF_HELPER_1(fdivr_ST0_FT0, void, env)
+-DEF_HELPER_2(fadd_STN_ST0, void, env, int)
+-DEF_HELPER_2(fmul_STN_ST0, void, env, int)
+-DEF_HELPER_2(fsub_STN_ST0, void, env, int)
+-DEF_HELPER_2(fsubr_STN_ST0, void, env, int)
+-DEF_HELPER_2(fdiv_STN_ST0, void, env, int)
+-DEF_HELPER_2(fdivr_STN_ST0, void, env, int)
++DEF_HELPER_3(fadd_STN_ST0, void, env, int, int)
++DEF_HELPER_3(fmul_STN_ST0, void, env, int, int)
++DEF_HELPER_3(fsub_STN_ST0, void, env, int, int)
++DEF_HELPER_3(fsubr_STN_ST0, void, env, int, int)
++DEF_HELPER_3(fdiv_STN_ST0, void, env, int, int)
++DEF_HELPER_3(fdivr_STN_ST0, void, env, int, int)
+ DEF_HELPER_1(fchs_ST0, void, env)
+ DEF_HELPER_1(fabs_ST0, void, env)
+ DEF_HELPER_1(fxam_ST0, void, env)
+@@ -173,6 +203,12 @@ DEF_HELPER_1(fnstcw, i32, env)
  DEF_HELPER_2(fldcw, void, env, i32)
  DEF_HELPER_1(fclex, void, env)
  DEF_HELPER_1(fwait, void, env)

@@ -790,6 +790,29 @@ class TestUcState(unittest.TestCase):
             uc.emu_start(uc.reg_read(PC), base + 7)
             self.assertEqual(uc.reg_read_batch(regs), (base + 7, 13))
 
+    # 子进程执行到 VA 0 时产生原生取指异常，显式多出口可在取指前停止。
+    def test_zero_until_allows_fetch_at_zero(self):
+        probe = ("import ctypes, sys\n"
+                 f"sys.path[:] = {sys.path!r}\n"
+                 "from unicorn import Uc, UC_ARCH_X86\n"
+                 "ctypes.windll.kernel32.SetErrorMode(0x0002)\n"
+                 f"uc = Uc(UC_ARCH_X86, {MODE})\n"
+                 "base = 0x30000000\n"
+                 f"uc.mem_map(base, {PAGE})\n"
+                 # xor eax, eax / jmp rax (AMD64) or jmp eax (x86)
+                 "uc.mem_write(base, bytes.fromhex('31 c0 ff e0'))\n")
+        cases = (
+            ("emu_start", "uc.emu_start(base, 0)\n", 0xc0000005),
+            ("run", "uc.run(entry=base, init=False, until=0)\n", 0xc0000005),
+            ("multiple exits", "uc.ctl_exits_enabled(True)\nuc.ctl_set_exits([0])\n"
+             f"uc.emu_start(base, 0)\nassert uc.reg_read({PC}) == 0\n", 0),
+        )
+        for name, operation, status in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                result = subprocess.run([sys.executable, "-B", "-c", probe + operation],
+                                        cwd=directory, capture_output=True)
+                self.assertEqual(result.returncode, status, result.stderr.decode(errors="replace"))
+
     # 覆盖从已缓存翻译块中移动停止地址后按新边界退出。
     def test_move_exit_inside_cached_block(self):
         base = 0x241000000 if MODE == UC_MODE_64 else 0x30000000

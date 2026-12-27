@@ -17,24 +17,13 @@ flowchart LR
     SCRIPT["公开 mem_read / mem_write"] -->|指定 VA，不经仿真字段改道| REAL
 ```
 
-**静态 TLS：**Windows 维护真实系统表，样本与宿主模块通过不同模块索引使用各自数据块，其他 DLL 共用系统环境。受管主 EXE 的仿真 TEB 读取经 [固定样本寻址表](../thread.md#静态-tls-寻址视图)，槽 0 和样本实际索引借用同一个系统样本块。
+仿真主 EXE 的 TEB 静态 TLS 根读取可使用槽 0 与样本索引指向同一系统块的固定表。独立 DLL/raw 样本默认读系统当前原表。公开 `mem_read` / `mem_write` 作用于指定真实 VA，读真实 TEB 时取得当前安装端的字段。 [固定样本寻址表](../thread.md#静态-tls-寻址视图)
 
-| 访问路径 | 数据来源 |
-|---|---|
-| HOST 内执行的 Unicorn、Python hook 与后端调用 | 真实系统原表及各模块自己的数据块 |
-| GUEST 原生 API / loader / 共享 DLL | 同一真实系统原表；模块索引、扩容和回收沿 Windows 原流程 |
-| 主 EXE 仿真自身静态 TLS | 固定样本表的槽 0 和实际索引；与标准原生索引访问同一个系统样本块 |
-| 公开 mem_read / mem_write | 指定 VA 的真实进程内存，不经仿真 TEB 改道；读取真实 TEB 得到当前安装端的字段 |
-
-固定样本表不表示其他模块，也不安装到真实 TEB。独立 DLL/raw 样本没有主 EXE 别名，默认读取系统当前原表。
-
-**共享页：**guest 仿真读取 KUSER_SHARED_DATA（`0x7FFE0000` 页）经改道调用 [runtime_time_shared_read](../time.md#时间视图公共声明)，按时间视图及画像字段返回，其余字节为真实页内容，见 [共享页与 TSC](../time.md#共享页与-tsc)；该页只读，拒绝写入经原 UC 故障路径交付 Windows。
+仿真读取只读的 KUSER_SHARED_DATA（`0x7FFE0000` 页）调用 `runtime_time_shared_read`，按时间视图和画像返回相关字段，其余字节取真实页内容。写入拒绝沿原 UC 故障路径交付 Windows。 [共享页与 TSC](../time.md#共享页与-tsc)
 
 ## 区间访问视图
 
-memory_access_query 取得连续同属性系统区间，再与 region 的连续 managed/current_x 范围及 TEB/KUSER 改道边界取交集。PE32 高地址的系统页查询和高表区间定位在同一次 AMD64 HOST 调用内完成，交回原视图所需的区间和权限事实，原 HOST 继续计算本线程改道边界。base 等于请求地址，size 是从该地址起可统一消费的长度；页只是属性变化和 TLB 安装的最小单位。region 的 allocation_x/host_x 仍服务各自原消费者，不阻止本次相同执行语义的连续消费。
-
-取指未登记范围交原生执行。受管范围的 guard 交 GUEST 实际访问，未提交或明确拒绝取指的范围交既有 UC 故障路径。其它受管范围按 current_x 的执行分类选择仿真或原 UC 取指权限 hook。`PAGE_EXECUTE` 撤 X 后的真实 `PAGE_READONLY` 供 HOST 取字节，原执行分类用于样本查询。rw 记录真实页面允许的读写，page 区分普通已提交、未提交、guard 和实际执行专用页。执行专用页的读沿实际系统访问，消费 Windows/Wine 当前可读性的真实结果。普通已提交页缺少对应读写权限时，经原 UC hook 后用 GUEST 原指令现场投递访问违例。查询不探测实际内容、不消费 guard、不修改保护。
+`memory_access_query` 从请求地址取得 Windows 同属性区间、region 的连续 `managed/current_x` 区间与改道界限的交集。PE32 高地址的系统页查询和高表定位在一次 AMD64 HOST 调用中完成，原 HOST 再计算本线程改道边界。结果 `base` 是请求地址，`size` 是可统一消费的长度。取指与实际访问的分流见 [access](access.md#取指归属判定)。
 
 ```mermaid
 flowchart TD
@@ -44,7 +33,7 @@ flowchart TD
     ACCESS --> CHANGE["hook / GUEST 往返后结束旧视图有效期<br/>实际结果直接交付，后续访问重新查询"]
 ```
 
-Windows 与 region 各自持有系统状态和执行归属；view 仅由本次查询帧持有。TLB 的 win_size、win_fetch 与 win_page 随项替换、victim 迁移和失效，慢路径从本次填充读取，不建立跨回调区间缓存。系统内存变更继续由实际完成点发布原缓存失效；SMC 和 watchpoint 的页级信息不由区间属性取代。
+`win_size`、`win_fetch` 与 `win_page` 随 TLB 项替换、victim 迁移和失效。慢路径消费本次填充，SMC 与 watchpoint 仍按实际页处理。 [缓存同步](cache.md#缓存同步控制流)
 
 ## UC 内存入口与页面视图
 
@@ -128,8 +117,6 @@ Python `mem_map_ptr` 使用请求的 `perms`，`mmio_map` 分配 `UC_PROT_READ |
 
 `uc_memory_regions` 将本次 [`uc_win_guest_is_amd64(uc)`](../execute.md#创建配置与当前模式) 的结果作为 [`region_snapshot(include_high, &blocks)`](region.md#读侧查询与借用接口) 的 `include_high` 参数。CPU 尚未初始化时按创建模式取值，枚举不触发初始化。已交付的快照独立于后续模式和范围变更。PE32 的 x86 模式只取低于 4 GiB 的低表，AMD64 模式有序取两张表。PE32+ 取本构建的表。
 
-在 [WoW64 扩展设计](region.md#wow64-扩展的分表与回收)中，同一 Uc 的逻辑模式可能变化，枚举必须以当前 GUEST 状态为准。x86 只列出低表，AMD64 按地址顺序先列出低表再列出高表。Python 位数和 Uc 创建配置均不足以区分这两种结果。
-
 1. 按地址顺序取得范围值副本，结束表借用后再查询 Windows。枚举不改动登记、页面状态或权限。
 2. 将每个块与 Windows 同属性区段取交集。先将区段基址提升到 `gaddr_t` 再加区段长度，保证 PE32 的排他上界可达 `0x1_0000_0000`。每段 `[begin, stop)` 输出为 `(begin, stop - 1, perms)`。权限感知的 `uc_vmem_*` 和枚举使用同一视图。guard、NOACCESS 和未提交段无权限。仅执行段只交付 `UC_PROT_EXEC`，其余段的 R/W 来自实际可访问性，X 取可访问性与 `current_x` 的交集。
 3. `uc_memory_regions` 用 `common_free` 释放内部快照。成功时把结果数组交给 UC 调用方，`count` 只计输出区段，无可见段时为 0。结果数组分配或扩容失败时释放已取得的数组及快照，返回 `UC_ERR_NOMEM`。系统区段查询实际失败沿[致命终止](../../L1-common/trace.md#致命终止)处理。
@@ -212,24 +199,7 @@ TEB32 另含 ExceptionList `0x0`，其余字段按相同顺序依次为 `0x4`、
 
 PE32 的 TEB64 字段由 [AMD64 context](../context.md#已配对线程的-amd64-原生往返) 读写，TEB64 的 TLS 和 FLS 字段沿系统真实存储。样本显式访问 TEB32 时使用同一 PE32 样本 TLS 逻辑。公开 UC 内存接口读写指定真实地址，仿真中的 TEB 环境改道只由 guest 指令触发。
 
-仿真故障使用同一 Uc 的样本指令现场及实际故障地址投递。GUEST 原生代码触发 guard、栈增长或其它异常时，Windows 已经拥有原生现场并按原流程处理及续行；仿真无法直接访问的真实页由 access 在 GUEST 完成本次操作，不预先做一次探测；系统现场保留实际访问位置，不截获后重投递为 UC 故障。
-
-```mermaid
-flowchart TD
-    U["Unicorn 访存语义判定"] --> SOURCE{"故障来源"}
-    SOURCE -->|UC 自身| HOOK["原 Python 无效访存 hook"]
-    SOURCE -->|真实 Windows 页面访问| NATIVE
-    HOOK -->|脚本显式处理| CONT["按原 UC 语义继续或重试"]
-    HOOK -->|未处理的仿真故障| INPUT["保存本次真实 UC 故障事实<br/>退出内层，准备系统记录与样本 CONTEXT"]
-    INPUT --> WINDOWS["Windows/Wine 分派<br/>调用样本 VEH/SEH，完成修复、搜索与展开"]
-    NATIVE["GUEST 原生代码产生的异常"] --> WINDOWS
-    WINDOWS -->|系统恢复执行| CONT
-    WINDOWS -->|到达标准未处理异常入口| UNHANDLED["已登记的未处理回调<br/>同一 context_switch 切回 HOST"]
-    UNHANDLED --> PY["UC_ERR_EXCEPTION → Python 通知 / 介入<br/>不保证可靠恢复，不自动丢弃 pending"]
-    WINDOWS -->|系统实际终止| END["原线程 / 进程终止"]
-```
-
-hook 明确要求继续时，重新读取可能被其修改的 CPU、地址和 TLB 状态。栈增长、写时复制、guard 与 SO 沿 Windows 原流程；通知消费者和未处理回调边界见 [runtime](../execute.md#真实调用返回与异常)。
+仿真权限故障、hook 重试和 guard 的 GUEST 实际访问沿 [access 页面语义](access.md#页面语义)。Windows 负责系统访问产生的写时复制、栈增长和异常分派，通知消费者和回调条件见[未处理异常通知](../exception.md#未处理异常通知)。
 
 ### 虚拟内存适配入口
 

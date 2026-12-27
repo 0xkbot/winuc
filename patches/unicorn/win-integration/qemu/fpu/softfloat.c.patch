@@ -1,5 +1,5 @@
 diff --git a/qemu/fpu/softfloat.c b/qemu/fpu/softfloat.c
-index 0e7938d..651f284 100644
+index 0e7938d..994c39e 100644
 --- a/qemu/fpu/softfloat.c
 +++ b/qemu/fpu/softfloat.c
 @@ -665,6 +665,13 @@ static inline float64 float64_pack_raw(FloatParts p)
@@ -26,6 +26,24 @@ index 0e7938d..651f284 100644
              int shift = clz64(part.frac) - 1;
              part.cls = float_class_normal;
              part.exp = parm->frac_shift - parm->exp_bias - shift + 1;
+@@ -3024,7 +3034,7 @@ f32_compare(float32 xa, float32 xb, bool is_quiet, float_status *s)
+     ua.s = xa;
+     ub.s = xb;
+ 
+-    if (QEMU_NO_HARDFLOAT) {
++    if (QEMU_NO_HARDFLOAT || s->report_denormal_operand) {
+         goto soft;
+     }
+ 
+@@ -3063,7 +3073,7 @@ f64_compare(float64 xa, float64 xb, bool is_quiet, float_status *s)
+     ua.s = xa;
+     ub.s = xb;
+ 
+-    if (QEMU_NO_HARDFLOAT) {
++    if (QEMU_NO_HARDFLOAT || s->report_denormal_operand) {
+         goto soft;
+     }
+ 
 @@ -3387,22 +3397,34 @@ float16 float16_squash_input_denormal(float16 a, float_status *status)
      return a;
  }
@@ -65,3 +83,135 @@ index 0e7938d..651f284 100644
              return float64_set_sign(float64_zero, p.sign);
          }
      }
+@@ -3450,6 +3472,8 @@ static int32_t roundAndPackInt32(flag zSign, uint64_t absZ, float_status *status
+         abort();
+     }
+     roundBits = absZ & 0x7F;
++    status->floatx80_round_up = (roundBits + roundIncrement > 0x7f) &&
++        !(roundNearestEven && roundBits == 0x40 && !(absZ & 0x80));
+     absZ = ( absZ + roundIncrement )>>7;
+     absZ &= ~ ( ( ( roundBits ^ 0x40 ) == 0 ) & roundNearestEven );
+     z = absZ;
+@@ -3506,6 +3530,8 @@ static int64_t roundAndPackInt64(flag zSign, uint64_t absZ0, uint64_t absZ1,
+     default:
+         abort();
+     }
++    status->floatx80_round_up = absZ1 && increment &&
++        !(roundNearestEven && (absZ1 << 1) == 0 && !(absZ0 & 1));
+     if ( increment ) {
+         ++absZ0;
+         if ( absZ0 == 0 ) goto overflow;
+@@ -3693,6 +3719,8 @@ static float32 roundAndPackFloat32(flag zSign, int zExp, uint32_t zSig,
+     if (roundBits) {
+         status->float_exception_flags |= float_flag_inexact;
+     }
++    status->floatx80_round_up = (roundBits + roundIncrement > 0x7f) &&
++        !(roundNearestEven && roundBits == 0x40 && !(zSig & 0x80));
+     zSig = ( zSig + roundIncrement )>>7;
+     zSig &= ~ ( ( ( roundBits ^ 0x40 ) == 0 ) & roundNearestEven );
+     if ( zSig == 0 ) zExp = 0;
+@@ -3849,6 +3877,8 @@ static float64 roundAndPackFloat64(flag zSign, int zExp, uint64_t zSig,
+     if (roundBits) {
+         status->float_exception_flags |= float_flag_inexact;
+     }
++    status->floatx80_round_up = (roundBits + roundIncrement > 0x3ff) &&
++        !(roundNearestEven && roundBits == 0x200 && !(zSig & 0x400));
+     zSig = ( zSig + roundIncrement )>>10;
+     zSig &= ~ ( ( ( roundBits ^ 0x200 ) == 0 ) & roundNearestEven );
+     if ( zSig == 0 ) zExp = 0;
+@@ -3926,6 +3956,10 @@ floatx80 roundAndPackFloatx80(int8_t roundingPrecision, flag zSign,
+     flag roundNearestEven, increment, isTiny;
+     int64_t roundIncrement, roundMask, roundBits;
+ 
++    if (zExp <= 0 && (status->floatx80_unmasked & float_flag_underflow)) {
++        float_raise(float_flag_underflow, status);
++        zExp += 24576;
++    }
+     roundingMode = status->float_rounding_mode;
+     roundNearestEven = ( roundingMode == float_round_nearest_even );
+     if ( roundingPrecision == 80 ) goto precision80;
+@@ -3983,6 +4017,9 @@ floatx80 roundAndPackFloatx80(int8_t roundingPrecision, flag zSign,
+             if (roundBits) {
+                 status->float_exception_flags |= float_flag_inexact;
+             }
++            status->floatx80_round_up = (roundBits + roundIncrement > roundMask) &&
++                !(roundNearestEven && (roundBits << 1) == roundMask + 1 &&
++                  !(zSig0 & (roundMask + 1)));
+             zSig0 += roundIncrement;
+             if ( (int64_t) zSig0 < 0 ) zExp = 1;
+             roundIncrement = roundMask + 1;
+@@ -3996,6 +4033,9 @@ floatx80 roundAndPackFloatx80(int8_t roundingPrecision, flag zSign,
+     if (roundBits) {
+         status->float_exception_flags |= float_flag_inexact;
+     }
++    status->floatx80_round_up = (roundBits + roundIncrement > roundMask) &&
++        !(roundNearestEven && (roundBits << 1) == roundMask + 1 &&
++          !(zSig0 & (roundMask + 1)));
+     zSig0 += roundIncrement;
+     if ( zSig0 < roundIncrement ) {
+         ++zExp;
+@@ -4035,6 +4075,11 @@ floatx80 roundAndPackFloatx80(int8_t roundingPrecision, flag zSign,
+            ) {
+             roundMask = 0;
+  overflow:
++            if (status->floatx80_unmasked & float_flag_overflow) {
++                float_raise(float_flag_overflow, status);
++                return roundAndPackFloatx80(roundingPrecision, zSign,
++                    zExp - 24576, zSig0, zSig1, status);
++            }
+             float_raise(float_flag_overflow | float_flag_inexact, status);
+             if (    ( roundingMode == float_round_to_zero )
+                  || ( zSign && ( roundingMode == float_round_up ) )
+@@ -4078,6 +4123,8 @@ floatx80 roundAndPackFloatx80(int8_t roundingPrecision, flag zSign,
+             default:
+                 abort();
+             }
++            status->floatx80_round_up = zSig1 && increment &&
++                !(roundNearestEven && (zSig1 << 1) == 0 && !(zSig0 & 1));
+             if ( increment ) {
+                 ++zSig0;
+                 zSig0 &=
+@@ -4090,6 +4137,8 @@ floatx80 roundAndPackFloatx80(int8_t roundingPrecision, flag zSign,
+     if (zSig1) {
+         status->float_exception_flags |= float_flag_inexact;
+     }
++    status->floatx80_round_up = zSig1 && increment &&
++        !(roundNearestEven && (zSig1 << 1) == 0 && !(zSig0 & 1));
+     if ( increment ) {
+         ++zSig0;
+         if ( zSig0 == 0 ) {
+@@ -5819,21 +5868,25 @@ floatx80 floatx80_round_to_int(floatx80 a, float_status *status)
+          case float_round_nearest_even:
+             if ( ( aExp == 0x3FFE ) && (uint64_t) ( extractFloatx80Frac( a )<<1 )
+                ) {
++                status->floatx80_round_up = true;
+                 return
+                     packFloatx80( aSign, 0x3FFF, UINT64_C(0x8000000000000000));
+             }
+             break;
+         case float_round_ties_away:
+             if (aExp == 0x3FFE) {
++                status->floatx80_round_up = true;
+                 return packFloatx80(aSign, 0x3FFF, UINT64_C(0x8000000000000000));
+             }
+             break;
+          case float_round_down:
++            status->floatx80_round_up = aSign;
+             return
+                   aSign ?
+                       packFloatx80( 1, 0x3FFF, UINT64_C(0x8000000000000000))
+                 : packFloatx80( 0, 0, 0 );
+          case float_round_up:
++            status->floatx80_round_up = !aSign;
+             return
+                   aSign ? packFloatx80( 1, 0, 0 )
+                 : packFloatx80( 0, 0x3FFF, UINT64_C(0x8000000000000000));
+@@ -5877,6 +5930,8 @@ floatx80 floatx80_round_to_int(floatx80 a, float_status *status)
+     if (z.low != a.low) {
+         status->float_exception_flags |= float_flag_inexact;
+     }
++    status->floatx80_round_up = (z.high & 0x7fff) > (a.high & 0x7fff) ||
++        ((z.high & 0x7fff) == (a.high & 0x7fff) && z.low > a.low);
+     return z;
+ 
+ }

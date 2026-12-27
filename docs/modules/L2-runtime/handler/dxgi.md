@@ -6,7 +6,7 @@
 
 ## 1 用途
 
-本页定义 DXGI GetDesc 系列方法的同原型接口和描述输出；方法函数项与实际地址由 `api_init` 调用 `dxgi_init` 主动获取真实接口后登记，固定字段来自同一 hardware 画像，固定画像范围见[固定画像直接应答](hardware/hardware.md#固定画像直接应答)。handler 在 GUEST 真实调用帧中按实际 COM ABI 执行，无项目锁、非 VEH；COM 对象的创建、枚举与引用计数沿其真实接口交 Windows，不建立通用 callback leave/post/abandon 协议。
+DXGI handler 为 GetDesc 系列方法写入同一硬件画像的描述字段。`api_init` 在 HOST 调用 `dxgi_init` 取得并登记真实方法地址。后续 COM 对象的创建、枚举与引用计数沿 Windows 原接口执行。 [固定画像直接应答](hardware/hardware.md#固定画像直接应答)
 
 ## 2 类型与接口
 
@@ -29,7 +29,7 @@ DXGI 的专用显存、专用系统内存和共享系统内存分别为 gpu_memo
 
 ### 本文件私有声明
 
-这些声明属于 dxgi.c；画像数据只读借用，本次输出由实际 GetDesc 调用帧持有。初始化的真实接口取得、释放及失败边界见[真实方法初始化与登记](#真实方法初始化与登记)。
+这些声明属于 dxgi.c。画像数据只读借用。
 
 ```c
 /* runtime/handler/dxgi.c 的文件私有声明。 */
@@ -53,10 +53,12 @@ void dxgi_init(void);
 
 ```mermaid
 flowchart TD
-    INIT["HOST：api_init → dxgi_init"] --> FACTORY["CreateDXGIFactory1 → EnumAdapters<br/>QueryInterface：Adapter1 / Adapter2 / Adapter4"]
-    FACTORY --> BIND["记录真实 GetDesc 方法地址<br/>api_init 记录模块名与 RVA 并填写方法函数项 target"]
+    INIT["HOST：api_init → dxgi_init"] --> FACTORY["CreateDXGIFactory1 → EnumAdapters"]
+    FACTORY -->|"取得 Adapter"| INTERFACE["QueryInterface：Adapter1 / Adapter2 / Adapter4"]
+    INTERFACE --> BIND["读取 vtable 地址并填写 dxgi_methods<br/>api_methods_record 记录所属模块与 RVA"]
+    FACTORY -->|"DXGI_ERROR_NOT_FOUND"| RELEASE
     BIND --> RELEASE["Release 本次临时 adapter / factory"]
-    CALL["GUEST：真实 COM 方法地址<br/>api_match_address / call_prepare 重定向"] --> HOOK["hook_dxgi_get_desc / hook_dxgi_get_desc1<br/>hook_dxgi_get_desc2 / hook_dxgi_get_desc3"]
+    CALL["HOST：按真实 COM 方法地址匹配<br/>call_prepare_ordinary 选择已登记入口"] -->|"切入 GUEST"| HOOK["hook_dxgi_get_desc / hook_dxgi_get_desc1<br/>hook_dxgi_get_desc2 / hook_dxgi_get_desc3"]
     HOOK --> DESC["desc_fields：读取 hardware_profile<br/>写对应 DXGI 描述布局"]
     DESC --> RETURN["返回 S_OK<br/>沿真实 COM 调用 ABI 返回"]
     BIND -.-> CALL
@@ -64,9 +66,7 @@ flowchart TD
 
 ### 真实方法初始化与登记
 
-方法清单共同给出闭集下标、实际接口与 vtable 成员和同原型入口。初始化用接口名和成员名组成日志名称和签名键，按清单填入实际地址。在释放临时 COM 引用前调用 `api_methods_record(methods, count)`；完整声明及方法位置所有权归 [api](../api.md#符号索引的内部声明)。
-
-初始化在 guest 执行前、无项目锁且非 VEH 的真实调用帧中由 `api_init` 调用执行，主动创建真实 COM 对象取得接口和方法地址，释放临时接口前由 `api_init` 记录方法的模块名与 RVA，把实际地址写入方法函数项 target 并填入方法位置记录；不建立独立绑定单元或新的注册框架。
+初始化在 guest 执行前调用，无项目锁且在 VEH 外。方法清单给出下标、真实接口及 vtable 成员、同原型入口。接口名与成员名共同组成日志名称和签名键。`api_methods_record` 的完整声明及方法位置所有权见 [API 索引](../api.md#符号索引的内部声明)。
 
 ```c
 #define DXGI_METHODS(X) \
@@ -86,16 +86,12 @@ enum {
 static api_export_t dxgi_methods[DXGI_METHOD_COUNT];
 ```
 
-dxgi_init 通过 CreateDXGIFactory1 创建真实 Factory，并以 EnumAdapters 取得 Adapter，从其真实 QueryInterface 取得 Adapter1 / 2 / 4，读取 GetDesc / 1 / 2 / 3 方法。EnumAdapters 返回 DXGI_ERROR_NOT_FOUND 表示没有交付 Adapter，不存在待登记方法。所有临时接口由本帧释放。
-
 DXGI 系统库作为后端的普通链接依赖交 Windows 管理，依据见 [CreateDXGIFactory1](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-createdxgifactory1)。
 
 ## 4 状态、所有权与期限
 
-专项登记只持有静态方法函数项，不持有初始化时的 COM 对象；后续对象的创建、枚举与引用计数沿其真实接口执行。`dxgi_methods` 的 target 由 api 随所属代码模块装卸填写或清零；初始化取得的真实接口仅在本帧借用，全部临时引用在本帧释放。
-
-GetDesc 方法只标识原调用 `self`，不 AddRef/Release，也不取得 Adapter 所有权；`output` 为调用方提供的对应 DESC 布局，本次写完即结束，不保留输出。画像数据只读借用，方法位置的模块期限由 runtime 的 api 索引管理。
+初始化帧持有临时 COM 引用，释放后仅保留静态方法函数项及其位置。`dxgi_methods` 的 target 由 API 索引随所属代码模块装卸填写或清零。GetDesc 对 `self` 和 `output` 的借用期限见[方法声明](#dxgi-描述)。
 
 ## 5 失败边界
 
-固定描述生成不等待真实设备查询；输出访问异常交 Windows，日志设施按既定可用契约使用。初始化直接在每次真实 COM 调用之后消费实际 HRESULT，不为失败判断包一层 check 函数；实际初始化失败在发现处沿 common 的诊断/终止边界处理，方法位置的模块期限由 runtime 的 api 索引管理。EnumAdapters 返回 DXGI_ERROR_NOT_FOUND 表示没有交付 Adapter，不存在待登记方法，其余实际初始化失败经 common 终止。
+枚举首个 Adapter 返回 `DXGI_ERROR_NOT_FOUND` 时释放本次临时引用并继续初始化，此次没有待登记的方法。初始化的其他实际 COM 失败在发现处交 common 记录并终止。 [致命诊断](../../L1-common/trace.md#致命终止)

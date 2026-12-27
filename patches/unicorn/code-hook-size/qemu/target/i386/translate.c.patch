@@ -1,8 +1,7 @@
 diff --git a/qemu/target/i386/translate.c b/qemu/target/i386/translate.c
-index fc621e7..a8187c4 100644
 --- a/qemu/target/i386/translate.c
 +++ b/qemu/target/i386/translate.c
-@@ -4925,8 +4925,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -5019,8 +5019,7 @@
      target_ulong next_eip, tval;
      int rex_w, rex_r, rex_byte, rex_index;
      target_ulong pc_start = s->base.pc_next;
@@ -12,7 +11,7 @@ index fc621e7..a8187c4 100644
  
      s->pc_start = tcg_ctx->pc_start = s->pc = pc_start;
      s->prefix = 0;
-@@ -4955,13 +4954,12 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+@@ -5049,13 +5048,12 @@
          // Sync PC in advance
          gen_sync_pc(tcg_ctx, pc_start - s->cs_base);
  
@@ -30,9 +29,9 @@ index fc621e7..a8187c4 100644
          }
  
          check_exit_request(tcg_ctx);
-@@ -9397,30 +9395,21 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
-         gen_helper_win_atomic_retire(tcg_ctx, tcg_ctx->cpu_env,
-             tcg_const_tl(tcg_ctx, s->pc - s->cs_base));
+@@ -9489,30 +9487,21 @@
+             }
+         }
      }
 -    if (insn_hook) {
 -        // Unicorn: patch the callback to have the proper instruction size.

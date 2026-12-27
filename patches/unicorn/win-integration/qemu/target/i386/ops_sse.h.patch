@@ -1,5 +1,5 @@
 diff --git a/qemu/target/i386/ops_sse.h b/qemu/target/i386/ops_sse.h
-index ec1ec74..a7f3d7c 100644
+index ec1ec74..0c86a69 100644
 --- a/qemu/target/i386/ops_sse.h
 +++ b/qemu/target/i386/ops_sse.h
 @@ -579,29 +579,44 @@ void glue(helper_pshufhw, SUFFIX)(Reg *d, Reg *s, int order)
@@ -693,7 +693,7 @@ index ec1ec74..a7f3d7c 100644
      s0 = d->ZMM_S(0);
      s1 = s->ZMM_S(0);
      ret = float32_compare_quiet(s0, s1, &env->sse_status);
-+    unsigned unmasked = win_sse_exception(env, 0x21);
++    unsigned unmasked = win_sse_exception(env, 0x03);
 +    if (unmasked) {
 +        raise_exception_err_ra_cause(env, EXCP13_XM, 0, GETPC(),
 +            RUNTIME_EXCEPTION_ARCHITECTURAL, unmasked);
@@ -716,7 +716,7 @@ index ec1ec74..a7f3d7c 100644
      s0 = d->ZMM_S(0);
      s1 = s->ZMM_S(0);
      ret = float32_compare(s0, s1, &env->sse_status);
-+    unsigned unmasked = win_sse_exception(env, 0x21);
++    unsigned unmasked = win_sse_exception(env, 0x03);
 +    if (unmasked) {
 +        raise_exception_err_ra_cause(env, EXCP13_XM, 0, GETPC(),
 +            RUNTIME_EXCEPTION_ARCHITECTURAL, unmasked);
@@ -739,7 +739,7 @@ index ec1ec74..a7f3d7c 100644
      d0 = d->ZMM_D(0);
      d1 = s->ZMM_D(0);
      ret = float64_compare_quiet(d0, d1, &env->sse_status);
-+    unsigned unmasked = win_sse_exception(env, 0x21);
++    unsigned unmasked = win_sse_exception(env, 0x03);
 +    if (unmasked) {
 +        raise_exception_err_ra_cause(env, EXCP13_XM, 0, GETPC(),
 +            RUNTIME_EXCEPTION_ARCHITECTURAL, unmasked);
@@ -762,7 +762,7 @@ index ec1ec74..a7f3d7c 100644
      d0 = d->ZMM_D(0);
      d1 = s->ZMM_D(0);
      ret = float64_compare(d0, d1, &env->sse_status);
-+    unsigned unmasked = win_sse_exception(env, 0x21);
++    unsigned unmasked = win_sse_exception(env, 0x03);
 +    if (unmasked) {
 +        raise_exception_err_ra_cause(env, EXCP13_XM, 0, GETPC(),
 +            RUNTIME_EXCEPTION_ARCHITECTURAL, unmasked);

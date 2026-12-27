@@ -12,11 +12,11 @@
 
 ### 主线中的位置
 
-runtime 在 HOST 初始化共享基准；GUEST 的时间 API handler 与 HOST 的仿真路径消费同一 runtime 时间能力。handler 在 api 分发后的 GUEST 真实调用帧中执行，按[共同功能链路](handler.md#功能链路图)完成原函数调用、输出转换和本次日志。可警告调用及同步等待保留各自的 Windows 调用流程。
+原调用、输出转换和动作日志在本次 GUEST 帧中完成。可警告调用及同步等待沿 Windows 原流程。 [handler 调用链](handler.md#功能链路图)
 
 ### 时间与共享页
 
-API 时间输出与仿真 TSC、KUSER_SHARED_DATA 读取使用同一 runtime 时间视图。共享页偏移、字段编码、只读保护和单次取值边界完整归 [runtime 共享页与 TSC](../time.md#共享页与-tsc)。handler 不登记共享页处理器或复制整页。原生 Windows 代码继续读取真实页，系统计时器继续按 Windows 调度触发。
+API 时间输出与仿真 TSC、KUSER_SHARED_DATA 读取共同消费 HOST 初始化的时间基准。原生 Windows 代码仍读取真实页，系统计时器按 Windows 调度触发。 [仿真共享页与 TSC](../time.md#共享页与-tsc)
 
 ## 类型与接口
 
@@ -121,7 +121,7 @@ static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_query_performan
 
 ### 时间接口
 
-时间 API handler 只消费 [runtime 时间视图公共声明](../time.md#时间视图公共声明)的查询、推进及 clock 补差接口，不直接访问共享时间状态：`runtime_time_elapsed()` 返回 100ns 经过时间，纯延时以它加原请求时长形成目标；只有原调用正常完成才调用 `runtime_time_advance(target)` 补足目标；查询分别消费 `runtime_time_wall()` 的 FILETIME、`runtime_time_qpc()` 的 QPC 计数和 `runtime_time_uptime()` 的 100ns uptime，再按真实 API 的单位、宽度和输出布局写入本次结果。基准、offset/floor 和补时算法完整归 [runtime 时间基准与单调视图](../time.md#时间基准与单调视图)；handler 不暴露私有基准，也不修改基准。QueryPerformanceFrequency 不登记改写，NtQueryPerformanceCounter 的频率保持原系统输出，runtime 的 QPC 视图按该真实频率换算。
+纯延时用 `runtime_time_elapsed()` 取得 100ns 经过时间，查询分别使用 `runtime_time_wall()` 的 FILETIME、`runtime_time_qpc()` 的 QPC 计数和 `runtime_time_uptime()` 的 100ns uptime。结果按实际 API 的单位、宽度和布局交付。`QueryPerformanceFrequency` 不登记改写，`NtQueryPerformanceCounter` 的频率保持系统输出，QPC 视图按该真实频率换算。 [runtime 时间接口](../time.md#时间视图公共声明)
 
 承载入口、PE32 AMD64 入口及签名生成通过 `time.h` 使用同一组补充系统原型。调用原系统入口时由实际声明确定函数指针类型。
 
@@ -152,22 +152,21 @@ Kernel32 与 KernelBase 的延时入口共用缩短及补时动作，各自传�
 
 ```mermaid
 flowchart TD
-    INIT["runtime_time_init：真实 QPC / 墙钟 / uptime 基准"] -.-> VIEW["runtime：真实经过时间 → 唯一单调视图<br/>共享 offset 与单调下限"]
     DELAY["GUEST：hook_kernel32_sleep / hook_kernel32_sleep_ex<br/>hook_ntdll_nt_delay_execution"] --> SELECT{"本章可缩短的纯相对延时？"}
     SELECT -->|否| ORIGINAL["原 Windows 延时：原参数"]
-    SELECT -->|是| SHORT["记录视图 start<br/>原 Windows 延时：TIME_DELAY_MS"]
-    SHORT --> DONE{"实际完成结果允许推进？"}
-    DONE -->|是| ADVANCE["runtime_time_advance：正常完成后补足目标经过时间"]
-    DONE -->|否| RESULT["保留原返回结果；不推进"]
-    ADVANCE --> RESULT
+    SELECT -->|是| SHORT["runtime_time_elapsed 取开始时点<br/>原 Windows 延时：50ms 或局部 interval"]
+    SHORT --> DONE{"原调用正常完成？"}
+    DONE -->|是| ADVANCE["runtime_time_advance：补足到开始时点加请求时长"]
+    DONE -->|否| ACTION["记录实际延时改写"]
+    ADVANCE --> ACTION
+    ACTION --> RESULT["保留实际返回结果"]
     ORIGINAL --> RESULT
-    QUERY["hook_kernel32_get_tick_count / hook_kernel32_query_performance_counter<br/>hook_kernel32_get_system_time / hook_ntdll_nt_query_system_time<br/>CRT time / clock 入口"] --> VIEW
-    SHARED["HOST：memory_access_redirect_read → runtime_time_shared_read<br/>RDTSC / RDTSCP → runtime_time_tsc"] --> VIEW
-    VIEW --> OUTPUT["runtime_time_wall / qpc / uptime<br/>按接口单位与 ABI 输出 → 原调用方"]
-    RESULT --> RETURN["实际调用点日志 → 原调用方"]
+    QUERY["GUEST：GetTickCount、QueryPerformanceCounter、CRT 等入口"] --> QUERY_ROUTE{"保留原调用？"}
+    QUERY_ROUTE -->|否| OUTPUT["从 runtime 时间视图取值<br/>按实际 ABI 交付结果并记录改写"]
+    QUERY_ROUTE -->|是| QUERY_ORIGINAL["调用原函数"]
+    QUERY_ORIGINAL -->|实际成功| OUTPUT
+    QUERY_ORIGINAL -->|实际失败| RESULT
 ```
-
-handler 只缩短非可警告、时长有限的纯延时，并在原调用正常完成后推进 runtime 的唯一时间视图。等待、APC、对象、计时器与回调由 Windows 调度。Windows、CRT 的原型、成功判定、输出转换与日志归 `src/backend/runtime/handler/time.c`；TSC、共享页和共享状态算法归 `src/backend/runtime/time.c`，两者在 runtime 内直接协作。具体条件、参数读取和错误值处理见[同原型时间 HOOK](#同原型时间-hook)。
 
 ### 同原型时间 HOOK
 
@@ -196,31 +195,11 @@ static api_export_define_t msvcrt_exports[] = {
 
 #### 纯延时
 
-```mermaid
-sequenceDiagram
-    participant H as Sleep / SleepEx / NtDelayExecution HOOK
-    participant W as 原 Windows 函数
-    participant T as 共享时间视图
-    H->>H: 真实形参；保留本次必要原请求
-    alt 有限 Sleep 或 SleepEx(x, FALSE) 大于 50ms，或非可警告相对 NT 延时大于 50ms
-        H->>T: 读取开始时点
-        H->>W: 原函数直接调用，实参为 50ms / 局部 interval
-        W-->>H: 实际返回
-        opt 正常完成
-            H->>T: 内部补时：CAS 补尚缺时长
-        end
-    else 其它请求
-        H->>W: 原形参直接调用
-        W-->>H: 实际返回
-    end
-    H-->>H: 按原 ABI 返回
-```
-
-替代用的 NT interval 只在本次 HOOK 的 C 帧中存活，不改写原输入缓冲或样本参数槽。可警告或 interval 为 NULL 的 NT 请求直接以原参数交付系统。其余 NT 请求在当前 GUEST 帧以原生指针和 memcpy 读取 interval，决定是否缩短。
+缩短范围为大于 50ms 的有限 Sleep、SleepEx(x, FALSE) 和非可警告的相对 NT 延时。可警告或 interval 为 NULL 的 NT 请求直接以原参数交付系统。其余 NT 请求在当前 GUEST 帧以原生指针和 memcpy 读取 interval。替代 interval 由本次帧持有，原输入缓冲和样本参数槽保留原值。
 
 只有正常完成（Sleep 返回、SleepEx 返回 0、NtDelayExecution 返回 `STATUS_SUCCESS`）才补足完整请求的时长；实际失败时保留原结果。补时以开始时点加请求时长为目标，通过 `runtime_time_advance(target)` 由该接口补足尚缺时长，因此并发重叠的延时不会重复累加。
 
-不超过 50ms 的延时、Sleep(0)、无限等待（Sleep 的 `INFINITE`、NT interval 的 `0x8000000000000000`，固定 Wine 也接受空 NT interval）、绝对 NT 时间（interval ≥ 0）、SleepEx(x, TRUE) 及对象、消息、多对象等待均交 Windows/Wine 处理。可警告调用中的真实 APC 回调沿 NX 路径执行，之后继续原调用。
+不超过 50ms 的延时、Sleep(0)、无限等待（Sleep 的 `INFINITE`、NT interval 的 `0x8000000000000000`，固定 Wine 也接受空 NT interval）、绝对 NT 时间（interval ≥ 0）、SleepEx(x, TRUE) 及对象、消息、多对象等待均交 Windows/Wine 处理。可警告调用中的真实 APC 回调沿 NX 路径执行，之后继续原调用，`WAIT_IO_COMPLETION` 由 Windows 返回。
 
 #### 时间查询
 
@@ -230,7 +209,7 @@ sequenceDiagram
 
 这四项为 void 接口，不调用原函数。
 
-timeGetTime（winmm）按[文档](https://learn.microsoft.com/en-us/windows/win32/api/timeapi/nf-timeapi-timegettime)返回系统启动以来的毫秒数，取 uptime 视图的毫秒值并保留 DWORD 回绕，与 GetTickCount 同源。SleepEx 在 `alertable` 为 FALSE 时按 Sleep 处理并返回原调用的结果（时间到返回 0）；为 TRUE 时原样调用，APC 与 `WAIT_IO_COMPLETION` 沿 Windows。
+timeGetTime（winmm）与 GetTickCount 同源，取 uptime 视图的毫秒值并保留 DWORD 回绕。 [timeGetTime](https://learn.microsoft.com/en-us/windows/win32/api/timeapi/nf-timeapi-timegettime)
 
 #### CRT 时间
 
@@ -265,7 +244,7 @@ AMD64 查询和推进的真实声明见[时间视图公共声明](../time.md#时
 
 ## 状态、所有权与期限
 
-本模块不持有线程期或进程期时间状态。handler 只持有本次开始时点、原请求时长和替代 interval，使用上述接口消费或推进同一视图；基准、offset/floor 与单调视图只有一份权威存储，归 [runtime time](../time.md#时间基准与单调视图)。替代用的 NT interval 只在本次 HOOK 的 C 帧中存活，不改写原输入缓冲或样本参数槽；原请求、替代 interval 和开始时点由本次 GUEST 调用帧持有，参数和输出借用至本次调用返回，不保存第二份时间状态。
+本次 GUEST 调用帧持有开始时点、原请求时长和替代 interval，借用参数和输出至实际返回。进程期基准、offset/floor 与单调视图归 runtime time。 [时间基准与单调视图](../time.md#时间基准与单调视图)
 
 trace 的 `t=` 前缀取真实 QPC，emu 的 `timeout` 按原语义真实计时，两者不消费时间视图。
 

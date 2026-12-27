@@ -140,7 +140,7 @@ Windows 的 [DllMain 公开约定](https://learn.microsoft.com/en-us/windows/win
 
 | 接口 | 行为与返回 |
 |---|---|
-| `uc.emu_start(begin, until, timeout=0, count=0)` | 从 VA `begin` 执行，到 VA `until` 前停止；`timeout` 单位为微秒，`count` 限制仿真指令数，二者为 `0` 时不限。正常停止返回 `None` |
+| `uc.emu_start(begin, until, timeout=0, count=0)` | 从 VA `begin` 执行。`until` 指定停止地址，`timeout` 限制执行时间，`count` 限制仿真指令数。正常停止返回 `None` |
 | `uc.emu_stop()` | 请求停止当前执行，常用于 hook 内；返回 `None` |
 
 `run` 自动准备函数调用及所请求的初始化；`emu_start` 保留原 UC 的现场执行方式。继续暂停调用时保留当前寄存器和栈，从当前 PC 恢复；`until_va` 为脚本指定的停止 VA：
@@ -151,7 +151,7 @@ from unicorn.x86_const import UC_X86_REG_RIP  # x86 使用 UC_X86_REG_EIP
 uc.emu_start(uc.reg_read(UC_X86_REG_RIP), until_va)
 ```
 
-`until` 在仿真到达该地址时停止，`count` 只统计该实例的仿真指令。`timeout` 从本次公开 emu_start 调用开始计时，原生 API 执行期间也计时；Windows 调用阻塞时，停止请求保留至控制返回后端后处理，不强行中断原 API。
+WinUc 接管实例在到达非零 `until` 指定的 VA 时停止，该地址的指令尚未执行。`until=0` 表示本次执行没有单一停止地址。启用多出口后，地址停止条件由出口列表决定。`count` 只统计该实例的仿真指令。`timeout` 单位为微秒，从本次公开 `emu_start` 调用开始计时，原生 API 执行期间也计时。`count` 和 `timeout` 为 `0` 时，对应维度不限。Windows 调用阻塞时，停止请求保留至控制返回后端后处理，不强行中断原 API。
 
 `emu_start` 的执行限制和 `emu_stop` 只控制当前 Uc 的执行。公开调用返回后仍存活的线程按 Windows 调度运行；继续当前 Uc 不改变其它线程的挂起状态。样本显式调用 SuspendThread/ResumeThread 时，挂起计数、调度和实际结果仍按 Windows 原契约执行，目标上下文的交接顺序见 [thread handler](modules/L2-runtime/handler/thread.md#线程职责)；线程和共享数据的同步由样本及脚本负责，Get/SetContext 的调用时机和具体使用也属于样本；目标在原生 Windows 调用中时同样如此。内部线程 Uc 没有用户 hook，公开实例的 hooks、until 和 count 只覆盖该实例的仿真执行。
 

@@ -1,8 +1,8 @@
 diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
-index 77168f3..c89c691 100644
+index 77168f3..443f084 100644
 --- a/qemu/accel/tcg/cpu-exec.c
 +++ b/qemu/accel/tcg/cpu-exec.c
-@@ -27,7 +27,105 @@
+@@ -27,7 +27,124 @@
  #include "exec/tb-hash.h"
  #include "exec/tb-lookup.h"
  #include "sysemu/cpus.h"
@@ -69,6 +69,25 @@ index 77168f3..c89c691 100644
 +}
 +
 +/**
++ * @brief 消费已经完成访存的回调失效，请求在本条指令结果提交后退出。
++ * @param uc 当前 HOST 正在执行的实例。
++ * @param jit_return 访存 helper 的 JIT 返回地址。
++ * @param flush_count 回调前的整体清刷代次，匹配时才定位旧 TB。
++ */
++void uc_win_hook_return_after(uc_engine *uc, uintptr_t jit_return,
++                              unsigned flush_count)
++{
++    runtime_cache_sync(uc);
++    if (uc->win_exits_pending) {
++        uc_win_sync_exits(uc);
++    }
++    if (uc->quit_request || flush_count != uc->tb_flush_count ||
++        (tb_cflags(tcg_tb_lookup(uc->tcg_ctx, jit_return - GETPC_ADJ)) & CF_INVALID)) {
++        cpu_exit(uc->cpu);
++    }
++}
++
++/**
 + * @brief 在 CODE 或 BLOCK hook 返回时使用生成点提供的翻译块处理失效及执行退出请求。
 + * @param uc 当前 HOST 正在执行的接管实例。
 + * @param tb 调用点借用的旧翻译块，仅当整体清刷代次仍匹配时读取。
@@ -108,7 +127,7 @@ index 77168f3..c89c691 100644
  
  /* -icount align implementation. */
  
-@@ -108,11 +206,18 @@ static inline tcg_target_ulong cpu_tb_exec(CPUState *cpu, TranslationBlock *itb)
+@@ -108,11 +225,18 @@ static inline tcg_target_ulong cpu_tb_exec(CPUState *cpu, TranslationBlock *itb)
  
  /* Execute the code without caching the generated code. An interpreter
     could be used if available. */
@@ -128,7 +147,7 @@ index 77168f3..c89c691 100644
  
      if (ignore_icount) {
          cflags &= ~CF_USE_ICOUNT;
-@@ -333,6 +438,12 @@ static inline void cpu_handle_debug_exception(CPUState *cpu)
+@@ -333,6 +457,12 @@ static inline void cpu_handle_debug_exception(CPUState *cpu)
      cc->debug_excp_handler(cpu);
  }
  
@@ -141,7 +160,7 @@ index 77168f3..c89c691 100644
  static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
  {
      bool catched = false;
-@@ -354,6 +465,17 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+@@ -354,6 +484,17 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
                  break;
              }
          }
@@ -159,7 +178,7 @@ index 77168f3..c89c691 100644
          if (!catched) {
              uc->invalid_error = UC_ERR_INSN_INVALID;
              // we want to stop emulation
-@@ -380,10 +502,16 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+@@ -380,10 +521,16 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
      } else {
  #if defined(TARGET_X86_64)
          CPUArchState *env = cpu->env_ptr;
@@ -176,7 +195,7 @@ index 77168f3..c89c691 100644
  #endif
  #if defined(TARGET_MIPS) || defined(TARGET_MIPS64)
          // Unicorn: Imported from https://github.com/unicorn-engine/unicorn/pull/1098
-@@ -412,6 +540,26 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+@@ -412,6 +559,26 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
              JIT_CALLBACK_GUARD(((uc_cb_hookintr_t)hook->callback)(uc, cpu->exception_index, hook->user_data));
              catched = true;
          }
@@ -203,7 +222,7 @@ index 77168f3..c89c691 100644
          // Unicorn: If un-catched interrupt, stop executions.
          if (!catched) {
              // printf("AAAAAAAAAAAA\n"); qq
-@@ -550,6 +698,12 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
+@@ -550,6 +717,12 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
  }
  
  /* main execution loop */
@@ -216,7 +235,7 @@ index 77168f3..c89c691 100644
  int cpu_exec(struct uc_struct *uc, CPUState *cpu)
  {
      CPUClass *cc = CPU_GET_CLASS(cpu);
-@@ -605,11 +759,32 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
+@@ -605,11 +778,32 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
                 have CF_INVALID set, -1 is a convenient invalid value that
                 does not require tcg headers for cpu_common_reset.  */
              if (cflags == -1) {

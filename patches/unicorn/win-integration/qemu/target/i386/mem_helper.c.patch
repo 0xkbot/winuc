@@ -1,5 +1,5 @@
 diff --git a/qemu/target/i386/mem_helper.c b/qemu/target/i386/mem_helper.c
-index 3917ee1..775fc47 100644
+index 3917ee1..9ae0727 100644
 --- a/qemu/target/i386/mem_helper.c
 +++ b/qemu/target/i386/mem_helper.c
 @@ -26,6 +26,24 @@
@@ -8,11 +8,11 @@ index 3917ee1..775fc47 100644
  
 +/* Translation has already written this instruction's results and flags. */
 +/**
-+ * @brief 在原子访存的结果和标志已经提交后消费停止请求。
++ * @brief 在访存指令的结果和标志已经提交后消费退出请求。
 + * @param env 当前 Uc 的 x86 GUEST 逻辑 CPU。
 + * @param next_eip 本条指令的正常后继 EIP，hook 已改写 PC 时沿改写后的地址。
 + */
-+void helper_win_atomic_retire(CPUX86State *env, target_ulong next_eip)
++void helper_win_memory_retire(CPUX86State *env, target_ulong next_eip)
 +{
 +    struct uc_struct *uc = env->uc;
 +    if (cpu_loop_exit_requested(uc->cpu)) {

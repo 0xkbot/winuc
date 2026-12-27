@@ -577,7 +577,7 @@ index 75b89a0..8489871 100644
 + * @brief 使用指定的开始位置及停止条件同步执行一次 Unicorn 仿真。
 + * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
 + * @param begin 本次执行的起始虚拟地址。
-+ * @param until 原 UC 的停止地址，开启退出地址列表时由列表控制。
++ * @param until 停止 VA，接管实例以零表示无单一停止地址；开启多出口时由列表控制。
 + * @param timeout 本次仿真的超时预算，单位为微秒，0 表示不限时。
 + * @param count 原 UC 的仿真指令数限制，0 表示不限数量。
 + * @return 本次执行收尾后交付的 UC 状态。
@@ -593,7 +593,7 @@ index 75b89a0..8489871 100644
 + * @brief 准备本轮 PC、计数和计时，按实例类型进入受管执行循环或普通 VM。
 + * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
 + * @param begin 本次执行的起始虚拟地址。
-+ * @param until 原 UC 的停止地址，开启退出地址列表时由列表控制。
++ * @param until 停止 VA，接管实例以零表示无单一停止地址；开启多出口时由列表控制。
 + * @param timeout 本次仿真的超时预算，单位为微秒，0 表示不限时。
 + * @param count 原 UC 的仿真指令数限制，0 表示不限数量。
 + * @details 接管实例按实际 GUEST 逻辑模式设置 PC，并结束本轮 Windows 计时线程。

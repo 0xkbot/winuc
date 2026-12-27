@@ -1,8 +1,8 @@
 diff --git a/qemu/util/setjmp-wrapper-win32.asm b/qemu/util/setjmp-wrapper-win32.asm
-index 6e6b6ab..067904c 100644
+index 6e6b6ab..b000979 100644
 --- a/qemu/util/setjmp-wrapper-win32.asm
 +++ b/qemu/util/setjmp-wrapper-win32.asm
-@@ -1,26 +1,113 @@
+@@ -1,26 +1,92 @@
 -EXTERN _setjmp: proc
 -PUBLIC _setjmp_wrapper
 +; x64 MSVC / clang-cl: uc_setjmp / uc_longjmp, used by sigsetjmp / siglongjmp
@@ -13,11 +13,11 @@ index 6e6b6ab..067904c 100644
 +; process, fast-fails (FAST_FAIL_INVALID_SET_OF_CONTEXT) on Frame == 0
 +; (crt/src/vcruntime/jbcxrval.c). Frame != 0 makes it unwind through JIT frames
 +; that carry no unwind info, which fails as well.
-+; See the x64 jump buffer section of the Windows backend docs (docs/runtime.md).
++; See the x64 jump buffer section of the Windows backend docs (docs/modules/L2-runtime/execute.md).
 +;
 +; The buffer keeps the _JUMP_BUFFER layout (jmp_buf, 256 bytes) and the state
-+; restored by the CRT non-unwinding path; the Frame slot holds the shadow stack
-+; pointer (0 when no shadow stack is active). Both are leaf functions.
++; restored by the CRT non-unwinding path. The host runs without CET shadow
++; stacks, as required by the Windows backend contract. Both are leaf functions.
  
 -_TEXT SEGMENT
 -
@@ -44,9 +44,6 @@ index 6e6b6ab..067904c 100644
 +; @param env RCX 指向调用方持有的 jmp_buf，保存后供 uc_longjmp 使用。
 +; @return 初次执行时 EAX 为 0，之后从 uc_longjmp 续行时读取其交付值。
 +uc_setjmp PROC
-+    xor eax, eax
-+    rdsspq rax                 ; NOP (rax stays 0) without an active shadow stack
-+    mov [rcx+00h], rax
 +    mov [rcx+08h], rbx
 +    lea r8, [rsp+8]            ; caller rsp after return
 +    mov [rcx+10h], r8
@@ -87,24 +84,6 @@ index 6e6b6ab..067904c 100644
 +    jnz @F
 +    inc eax                    ; longjmp(env, 0) returns 1
 +@@:
-+    ; shadow stack: pop entries until SSP equals the saved one
-+    xor r8, r8
-+    rdsspq r8
-+    test r8, r8
-+    jz noss
-+    mov r9, [rcx+00h]
-+    sub r9, r8                 ; bytes to pop (the saved SSP is higher)
-+    shr r9, 3
-+sslp:
-+    test r9, r9
-+    jz noss
-+    mov r10, 255               ; incsspq uses the low 8 bits of its operand
-+    cmp r9, r10
-+    cmovb r10, r9
-+    incsspq r10
-+    sub r9, r10
-+    jmp sslp
-+noss:
 +    mov rbx, [rcx+08h]
 +    mov rbp, [rcx+18h]
 +    mov rsi, [rcx+20h]
