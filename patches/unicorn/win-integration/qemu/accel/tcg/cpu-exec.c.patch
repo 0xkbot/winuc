@@ -1,0 +1,271 @@
+diff --git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
+index 77168f3..443f084 100644
+--- a/qemu/accel/tcg/cpu-exec.c
++++ b/qemu/accel/tcg/cpu-exec.c
+@@ -27,7 +27,124 @@
+ #include "exec/tb-hash.h"
+ #include "exec/tb-lookup.h"
+ #include "sysemu/cpus.h"
++#include "translate-all.h"
+ #include "uc_priv.h"
++#include "backend/runtime/exception.h"
++#include "backend/runtime/execute.h"
++#include "backend/runtime/memory/cache.h"
++
++void uc_win_request_exit(uc_engine *uc)
++{
++    uc->exit_request = true;
++    cpu_exit(uc->cpu);
++}
++
++/* A whole flush invalidates both the borrowed TB and its JIT address. */
++/**
++ * @brief 在 hook 返回后消费失效和停止请求，必要时丢弃待执行指令并退出旧翻译块。
++ * @param uc 当前 HOST 正在执行的接管实例。
++ * @param current 生成点借用的翻译块；MEM 回调路径传 NULL。
++ * @param jit_return MEM 回调的真实 JIT 返回地址，用于查找当前翻译块。
++ * @param flush_count 执行 hook 前取得的整体清刷代次，相同才可读取旧块。
++ * @param counted 本条尚未完成的指令是否已通过计数 hook。
++ */
++static inline __attribute__((always_inline)) void win_hook_return(
++    uc_engine *uc, TranslationBlock *current, uintptr_t jit_return,
++    unsigned flush_count, bool counted)
++{
++    runtime_cache_sync(uc);
++    if (uc->stop_request || uc->exit_request || uc->win_exit.kind != RUNTIME_EXIT_NONE || uc->invalid_error != UC_ERR_OK) {
++        return;
++    }
++    if (uc->win_exits_pending)
++        uc_win_sync_exits(uc);
++    if (!uc->quit_request) {
++        if (flush_count == uc->tb_flush_count) {
++            TranslationBlock *tb = current ? current :
++                tcg_tb_lookup(uc->tcg_ctx, jit_return - GETPC_ADJ);
++            if (!(tb_cflags(tb) & CF_INVALID)) {
++                return;
++            }
++        }
++        uc->quit_request = true;
++        cpu_exit(uc->cpu);
++    }
++    /* A new PC or decode mode abandons this instruction just like a stale
++     * translation. BLOCK callbacks run before the instruction count hook. */
++    if (counted && uc->count_hook != 0) {
++        uc->emu_counter--;
++    }
++}
++
++/**
++ * @brief 在 MEM hook 返回时从实际 JIT 返回地址定位当前翻译块，消费缓存失效及执行退出请求。
++ * @param uc 当前 HOST 正在执行的接管实例。
++ * @param jit_return 该访存 helper 的原始 JIT 返回地址。
++ * @param flush_count 回调前观察到的整体清刷代次。
++ * @param counted 当前尚未完成的指令是否已经计入本次执行预算。
++ */
++void uc_win_hook_return(uc_engine *uc, uintptr_t jit_return,
++                        unsigned flush_count, bool counted)
++{
++    win_hook_return(uc, NULL, jit_return, flush_count, counted);
++}
++
++/**
++ * @brief 消费已经完成访存的回调失效，请求在本条指令结果提交后退出。
++ * @param uc 当前 HOST 正在执行的实例。
++ * @param jit_return 访存 helper 的 JIT 返回地址。
++ * @param flush_count 回调前的整体清刷代次，匹配时才定位旧 TB。
++ */
++void uc_win_hook_return_after(uc_engine *uc, uintptr_t jit_return,
++                              unsigned flush_count)
++{
++    runtime_cache_sync(uc);
++    if (uc->win_exits_pending) {
++        uc_win_sync_exits(uc);
++    }
++    if (uc->quit_request || flush_count != uc->tb_flush_count ||
++        (tb_cflags(tcg_tb_lookup(uc->tcg_ctx, jit_return - GETPC_ADJ)) & CF_INVALID)) {
++        cpu_exit(uc->cpu);
++    }
++}
++
++/**
++ * @brief 在 CODE 或 BLOCK hook 返回时使用生成点提供的翻译块处理失效及执行退出请求。
++ * @param uc 当前 HOST 正在执行的接管实例。
++ * @param tb 调用点借用的旧翻译块，仅当整体清刷代次仍匹配时读取。
++ * @param flush_count 回调前观察到的整体清刷代次。
++ * @param counted 当前尚未完成的指令是否已经计入本次执行预算。
++ */
++void uc_win_hook_return_tb(uc_engine *uc, TranslationBlock *tb,
++                           unsigned flush_count, bool counted)
++{
++    win_hook_return(uc, tb, 0, flush_count, counted);
++}
++
++#if defined(TARGET_X86_64)
++/**
++ * @brief 向 runtime 交付原 Unicorn hook 未消费的架构异常事实。
++ * @param cpu 持有逻辑 x86 CPU 现场和异常来源分类。
++ * @param vector CPU 异常向量号。
++ * @param software 指示来源是否为软件 INT 指令。
++ * @param pc 故障指令或软件 INT 的 GUEST PC。
++ * @param next_pc 软件 INT 的续行 PC；同步故障通常与 pc 相同。
++ */
++static void win_cpu_exception(CPUState *cpu, int vector, bool software,
++                              uint64_t pc, uint64_t next_pc)
++{
++    uc_engine *uc = cpu->uc;
++    CPUX86State *env = cpu->env_ptr;
++    uc->win_exit.cpu_fault = (runtime_exception_facts_t){
++        .pc = pc, .next_pc = next_pc, .vector = vector,
++        .software_interrupt = software,
++        .cause = (runtime_exception_cause_t)env->win_exception_cause,
++        .simd_cause = env->win_simd_cause,
++    };
++    uc->win_exit.kind = RUNTIME_EXIT_CPU_FAULT;
++    uc_win_request_exit(uc);
++}
++#endif
+ 
+ /* -icount align implementation. */
+ 
+@@ -108,11 +225,18 @@ static inline tcg_target_ulong cpu_tb_exec(CPUState *cpu, TranslationBlock *itb)
+ 
+ /* Execute the code without caching the generated code. An interpreter
+    could be used if available. */
++/**
++ * @brief 缩短超出本次执行预算的翻译块，执行该临时块后移除其生成代码。
++ * @param cpu 实际执行临时块的逻辑 CPU。
++ * @param max_cycles 用来限制临时块的指令数。
++ * @param orig_tb 提供指令起点、代码段基址和译码标志的原翻译块。
++ * @param ignore_icount 置位时让临时块停用 CF_USE_ICOUNT。
++ */
+ static void cpu_exec_nocache(CPUState *cpu, int max_cycles,
+                              TranslationBlock *orig_tb, bool ignore_icount)
+ {
+     TranslationBlock *tb;
+-    uint32_t cflags = curr_cflags() | CF_NOCACHE;
++    uint32_t cflags = curr_cflags(cpu->uc->win) | CF_NOCACHE;
+ 
+     if (ignore_icount) {
+         cflags &= ~CF_USE_ICOUNT;
+@@ -333,6 +457,12 @@ static inline void cpu_handle_debug_exception(CPUState *cpu)
+     cc->debug_excp_handler(cpu);
+ }
+ 
++/**
++ * @brief 处理待分派的逻辑 CPU 异常和执行退出请求，用户 hook 未消费的接管实例故障交给 Windows 后端。
++ * @param cpu 持有当前异常向量、指令状态及所属 Uc 的逻辑 CPU。
++ * @param [out] ret 退出时写入 CPU 执行循环状态；已处理的中断也可写入 EXCP_INTERRUPT。
++ * @return 应返回外层执行循环时为 true，逻辑 CPU 可继续执行时为 false。
++ */
+ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+ {
+     bool catched = false;
+@@ -354,6 +484,17 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+                 break;
+             }
+         }
++#if defined(TARGET_X86_64)
++        if (!catched && uc->win) {
++            /* Transfer architectural facts after user invalid-instruction hooks. */
++            CPUX86State *xenv = cpu->env_ptr;
++            win_cpu_exception(cpu, cpu->exception_index, false, xenv->eip, xenv->eip);
++            cpu->exception_index = -1;
++            
++            *ret = EXCP_HLT;
++            return true;
++        }
++#endif
+         if (!catched) {
+             uc->invalid_error = UC_ERR_INSN_INVALID;
+             // we want to stop emulation
+@@ -380,10 +521,16 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+     } else {
+ #if defined(TARGET_X86_64)
+         CPUArchState *env = cpu->env_ptr;
++        target_ulong win_start = env->eip; /* Preserve software INT origin before advancing EIP. */
+         if (env->exception_is_int) {
+             // point EIP to the next instruction after INT
+             env->eip = env->exception_next_eip;
+         }
++        if (uc->win) {
++            /* 接管实例：本次异常由 hook 或后端消费，不再作为下一次异常的嵌套前序（原实现只在 do_interrupt
++             * 中清除，Unicorn 不调用它，第二次 #DE / #GP 会被 check_exception 升级为 #DF） */
++            env->old_exception = -1;
++        }
+ #endif
+ #if defined(TARGET_MIPS) || defined(TARGET_MIPS64)
+         // Unicorn: Imported from https://github.com/unicorn-engine/unicorn/pull/1098
+@@ -412,6 +559,26 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *ret)
+             JIT_CALLBACK_GUARD(((uc_cb_hookintr_t)hook->callback)(uc, cpu->exception_index, hook->user_data));
+             catched = true;
+         }
++#if defined(TARGET_X86_64)
++        if (!catched && uc->win) {
++            /* Native Windows dispatch consumes unhandled faults and system-call instructions. */
++#if !defined(_WIN64)
++            if (cpu->exception_index == 0x2e && env->exception_is_int && !(env->hflags & HF_CS64_MASK)) {
++                uc->win_exit.kind = RUNTIME_EXIT_SYSCALL;
++                uc->win_exit.syscall.gate = RUNTIME_GATE_INT2E;
++                uc->win_exit.syscall.next_pc = env->eip;
++                env->eip = win_start;
++                uc_win_request_exit(uc);
++            } else
++#endif
++            win_cpu_exception(cpu, cpu->exception_index, env->exception_is_int,
++                win_start, env->eip);
++            cpu->exception_index = -1;
++            
++            *ret = EXCP_HLT;
++            return true;
++        }
++#endif
+         // Unicorn: If un-catched interrupt, stop executions.
+         if (!catched) {
+             // printf("AAAAAAAAAAAA\n"); qq
+@@ -550,6 +717,12 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
+ }
+ 
+ /* main execution loop */
++/**
++ * @brief 运行逻辑 CPU 的翻译块循环，接管实例在查找下一块前消费停止地址和指令预算。
++ * @param uc 持有运行请求、指令计数和退出状态的实例。
++ * @param cpu 本轮查询并执行翻译块的逻辑 CPU。
++ * @return 交给外层 TCG 执行循环的退出原因。
++ */
+ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
+ {
+     CPUClass *cc = CPU_GET_CLASS(cpu);
+@@ -605,11 +778,32 @@ int cpu_exec(struct uc_struct *uc, CPUState *cpu)
+                have CF_INVALID set, -1 is a convenient invalid value that
+                does not require tcg headers for cpu_common_reset.  */
+             if (cflags == -1) {
+-                cflags = curr_cflags();
++                cflags = curr_cflags(cpu->uc->win);
+             } else {
+                 cpu->cflags_next_tb = -1;
+             }
+ 
++            if (uc->win) {
++                target_ulong pc, cs_base;
++                uint32_t flags;
++                cpu_get_tb_cpu_state(cpu->env_ptr, &pc, &cs_base, &flags);
++                /* Stop before lookup can translate or probe the next PC. */
++                if (uc_addr_is_exit(uc, pc) ||
++                    (uc->count_hook && uc->emu_count &&
++                     uc->emu_counter >= uc->emu_count)) {
++                    uc_emu_stop(uc);
++                    continue;
++                }
++                if (uc->count_hook && uc->emu_count) {
++                    size_t remaining = uc->emu_count - uc->emu_counter;
++                    uint32_t limit = cflags & CF_COUNT_MASK;
++                    if (limit == 0) {
++                        limit = CF_COUNT_MASK;
++                    }
++                    cflags = (cflags & ~CF_COUNT_MASK) | MIN(remaining, limit);
++                }
++            }
++
+             tb = tb_find(cpu, last_tb, tb_exit, cflags);
+             if (unlikely(cpu->exit_request)) {
+                 continue;

@@ -1,0 +1,80 @@
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 23e2263..409a45c 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -2213,6 +2213,15 @@ static BOOL is_process_wow64( const CLIENT_ID *id )
+ /******************************************************************************
+  *              NtQueryInformationThread  (NTDLL.@)
+  */
++/**
++ * @brief 按类查询目标线程信息。基本信息、亲和性和组亲和性输出按当前 PEB 的处理器数限定亲和位。
++ * @param handle 目标线程句柄。
++ * @param class 指定查询的信息类及输出布局。
++ * @param[out] data 调用方提供的输出缓冲区。
++ * @param length 输出缓冲区的字节数。
++ * @param[out] ret_len 可选的类相关长度输出，单位为字节。
++ * @return 本次查询的 NTSTATUS。
++ */
+ NTSTATUS WINAPI NtQueryInformationThread( HANDLE handle, THREADINFOCLASS class,
+                                           void *data, ULONG length, ULONG *ret_len )
+ {
+@@ -2225,7 +2234,7 @@ NTSTATUS WINAPI NtQueryInformationThread( HANDLE handle, THREADINFOCLASS class,
+     case ThreadBasicInformation:
+     {
+         THREAD_BASIC_INFORMATION info;
+-        const ULONG_PTR affinity_mask = get_system_affinity_mask();
++        const ULONG_PTR affinity_mask = get_system_affinity_mask( peb->NumberOfProcessors );
+ 
+         SERVER_START_REQ( get_thread_info )
+         {
+@@ -2258,7 +2267,7 @@ NTSTATUS WINAPI NtQueryInformationThread( HANDLE handle, THREADINFOCLASS class,
+ 
+     case ThreadAffinityMask:
+     {
+-        const ULONG_PTR affinity_mask = get_system_affinity_mask();
++        const ULONG_PTR affinity_mask = get_system_affinity_mask( peb->NumberOfProcessors );
+         ULONG_PTR affinity = 0;
+ 
+         SERVER_START_REQ( get_thread_info )
+@@ -2360,7 +2369,7 @@ NTSTATUS WINAPI NtQueryInformationThread( HANDLE handle, THREADINFOCLASS class,
+ 
+     case ThreadGroupInformation:
+     {
+-        const ULONG_PTR affinity_mask = get_system_affinity_mask();
++        const ULONG_PTR affinity_mask = get_system_affinity_mask( peb->NumberOfProcessors );
+         GROUP_AFFINITY affinity;
+ 
+         memset( &affinity, 0, sizeof(affinity) );
+@@ -2522,6 +2531,14 @@ NTSTATUS WINAPI NtQueryInformationThread( HANDLE handle, THREADINFOCLASS class,
+ /******************************************************************************
+  *              NtSetInformationThread  (NTDLL.@)
+  */
++/**
++ * @brief 按类设置目标线程信息。普通亲和及组亲和请求把原请求掩码及当前 PEB 对应的有效位域一并交给 Wine server。
++ * @param handle 目标线程句柄。
++ * @param class 指定设置的信息类及输入布局。
++ * @param data 该类的输入数据，亲和性用 ULONG_PTR，组亲和性用 GROUP_AFFINITY。
++ * @param length 输入数据的字节数。
++ * @return 本次设置的 NTSTATUS。
++ */
+ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
+                                         const void *data, ULONG length )
+ {
+@@ -2598,7 +2615,7 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
+         {
+             req->handle   = wine_server_obj_handle( handle );
+             req->affinity = req_aff;
+-            req->system_affinity = get_system_affinity_mask();
++            req->system_affinity = get_system_affinity_mask( peb->NumberOfProcessors );
+             req->mask     = SET_THREAD_INFO_AFFINITY;
+             status = wine_server_call( req );
+         }
+@@ -2652,7 +2669,7 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
+         {
+             req->handle   = wine_server_obj_handle( handle );
+             req->affinity = affinity_mask;
+-            req->system_affinity = get_system_affinity_mask();
++            req->system_affinity = get_system_affinity_mask( peb->NumberOfProcessors );
+             req->mask     = SET_THREAD_INFO_GROUP_AFFINITY;
+             status = wine_server_call( req );
+         }

@@ -1,0 +1,303 @@
+diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
+index 6f50eab..b5302fd 100644
+--- a/bindings/python/unicorn/unicorn_py3/unicorn.py
++++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
+@@ -7,6 +7,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Generic, Iterable, Iterat
+ 
+ import ctypes
+ import functools
++import os
++import sys
++from itertools import takewhile
++from types import SimpleNamespace
+ import weakref
+ import warnings
+ from unicorn import unicorn_const as uc
+@@ -625,34 +629,28 @@ def ucsubclass(cls):
+     return cls
+ 
+ 
++class _UcWinInfo(ctypes.Structure):
++    _fields_ = tuple((name, ctypes.c_uint64) for name in
++                    ('image_base', 'entry', 'tls_callbacks'))
++
++
+ class Uc(RegStateManager):
+     """Unicorn Engine class.
+     """
+ 
+-    @staticmethod
+-    def __is_compliant() -> bool:
+-        """Checks whether Unicorn binding version complies with Unicorn library.
+-
+-        Returns: `True` if versions match, `False` otherwise
+-        """
+-
+-        uc_maj, uc_min, _ = uc_version()
+-        bnd_maj, bnd_min, _ = version_bind()
+-
+-        return (uc_maj, uc_min) == (bnd_maj, bnd_min)
+-
+-    def __new__(cls, arch: int, mode: int, cpu: Optional[int] = None):
+-        # verify version compatibility with the core before doing anything
+-        if not Uc.__is_compliant():
+-            raise UcError(uc.UC_ERR_VERSION)
+-
++    # cls 是接收构造调用的类型，arch 决定要创建的 Unicorn 子类。
++    # mode 和 cpu 交给初始化选择 CPU 模式和型号。path、base、monitor_modules 用于 Windows 装载。
++    def __new__(cls, arch: int, mode: int, cpu: Optional[int] = None, *,
++                path=None, base=0, monitor_modules=None):
+         import importlib
+ 
++        # 返回延迟导入 pkgname 架构包并取出 clsname 子类的工厂。
+         def __uc_subclass(pkgname: str, clsname: str):
+             """Use a lazy subclass instantiation to avoid importing unnecessary arch
+             classes.
+             """
+ 
++            # 首次选择此架构时导入对应模块，返回构造使用的 Uc 子类。
+             def __wrapped() -> Type[Uc]:
+                 archmod = importlib.import_module(f'.arch.{pkgname}', 'unicorn.unicorn_py3')
+ 
+@@ -660,6 +658,7 @@ class Uc(RegStateManager):
+ 
+             return __wrapped
+ 
++        # 为没有专用绑定的架构返回通用 Uc 类型。
+         def __uc_generic():
+             return Uc
+ 
+@@ -681,13 +680,19 @@ class Uc(RegStateManager):
+         # return the appropriate unicorn subclass type
+         return super(Uc, cls).__new__(subclass)
+ 
+-    def __init__(self, arch: int, mode: int, cpu: Optional[int] = None) -> None:
++    # 按 arch 和 mode 初始化 self，cpu 可选指定 CPU 型号。
++    # path 是样本文件，base 是首选基址，monitor_modules 指定额外监控的 DLL 名称或路径。
++    def __init__(self, arch: int, mode: int, cpu: Optional[int] = None, *,
++                 path=None, base=0, monitor_modules=None) -> None:
+         """Initialize a Unicorn engine instance.
+ 
+         Args:
+             arch: emulated architecture identifier (see UC_ARCH_* constants)
+             mode: emulated processor mode (see UC_MODE_* constants)
+             cpu: emulated cpu model (see UC_CPU_* constants) [optional]
++            path: optional EXE/DLL path on Windows, including Windows Python under Wine
++            base: preferred image address; Windows returns the actual address
++            monitor_modules: optional DLL name, path, or sequence of names and paths
+         """
+ 
+         self._arch = arch
+@@ -701,9 +706,6 @@ class Uc(RegStateManager):
+             self._uch = None
+             raise UcError(status)
+ 
+-        if cpu is not None:
+-            self.ctl_set_cpu_model(cpu)
+-
+         # we have to keep a reference to the callbacks so they do not get gc-ed
+         # see: https://docs.python.org/3/library/ctypes.html#callback-functions
+         self._callbacks: Dict[int, ctypes._FuncPointer] = {}
+@@ -714,6 +716,81 @@ class Uc(RegStateManager):
+         # create a finalizer object that will appropriately free up resources when
+         # this instance undergoes garbage collection.
+         self.__finalizer = weakref.finalize(self, Uc.release_handle, self._uch)
++        try:
++            if cpu is not None:
++                self.ctl_set_cpu_model(cpu)
++            if sys.platform == 'win32' and arch == uc.UC_ARCH_X86:
++                if monitor_modules is None:
++                    monitor_modules = ()
++                elif isinstance(monitor_modules, (str, os.PathLike)):
++                    monitor_modules = (monitor_modules,)
++                names_or_paths = []
++                for module in monitor_modules:
++                    name_or_path = os.fspath(module)
++                    if isinstance(module, os.PathLike) or os.path.dirname(name_or_path):
++                        name_or_path = os.path.abspath(name_or_path)
++                    names_or_paths.append(name_or_path)
++                modules = (ctypes.c_wchar_p * len(names_or_paths))(*names_or_paths)
++                info = _UcWinInfo()
++                self.ctl(uc.UC_CTL_WIN_INIT, uc.UC_CTL_IO_READ_WRITE,
++                         ctypes.c_wchar_p(None if path is None else os.fspath(path)),
++                         ctypes.c_uint64(base), ctypes.byref(info),
++                         modules, ctypes.c_size_t(len(modules)))
++                callbacks = ()
++                if info.tls_callbacks:
++                    pointers = ctypes.cast(info.tls_callbacks, ctypes.POINTER(ctypes.c_void_p))
++                    callbacks = tuple(takewhile(bool, pointers))
++                self.win_info = SimpleNamespace(image_base=info.image_base, entry=info.entry,
++                                                tls_callbacks=callbacks)
++        except BaseException:
++            self.close()
++            raise
++
++    # 关闭 self 的后端实例，再撤销自动回收和 Python 回调引用。
++    def close(self) -> None:
++        """Release the engine; live Windows frames finish on their original thread."""
++        status = uclib.uc_close(self._uch)
++        if status != uc.UC_ERR_OK:
++            raise UcError(status)
++        self.__finalizer.detach()
++        self._uch = None
++        self._callbacks.clear()
++        self._mmio_callbacks.clear()
++
++    # 启动 self 的目标调用。entry 是入口 RVA，args 提供整数或指针实参，init 决定是否先初始化样本。
++    # until 是目标停止 VA，timeout 是目标执行和正常返回后等待工作线程共享的微秒预算。
++    # 目标及等待正常完成时返回 True，主动停止、到达 until 或超时返回 False。
++    def run(self, entry: Optional[int] = None, args=None, *, init: bool = True,
++            until: Optional[int] = None, timeout: Optional[int] = None) -> bool:
++        """Call an entry RVA in the loaded PE or raw binary.
++
++        None or zero uses the PE entry or the raw binary's allocation base.
++        With no loaded file, the image base is zero. until remains an absolute VA.
++        init defaults to True: run TLS and DLL DllMain before the target; a DLL
++        entry is then not called twice. A rewritten startup entry is called
++        automatically. Raw binaries have no PE initialization or default arguments.
++        args=None selects standard PE entry arguments; an explicit sequence supplies
++        integer/pointer slots. until applies to the target. timeout (microseconds)
++        is shared by the target and the wait for managed worker threads after
++        normal completion. Initialization and automatic continuation are outside
++        that budget. None or zero means no time limit. Returns True when both
++        execution and waiting complete, and False on stop or timeout. Use
++        emu_start to resume a paused target. Errors and hooks propagate.
++        """
++        self._hook_exception = None
++        completed = ctypes.c_int()
++        count = 0 if args is None else len(args)
++        arguments = (ctypes.POINTER(ctypes.c_uint64)() if args is None else
++                     (ctypes.c_uint64 * count)(*args))
++        self.ctl(uc.UC_CTL_WIN_RUN, uc.UC_CTL_IO_READ_WRITE,
++                 ctypes.c_uint64(0 if entry is None else entry),
++                 arguments, ctypes.c_size_t(count), ctypes.c_int(bool(init)),
++                 ctypes.c_uint64(0 if until is None else until),
++                 ctypes.c_uint64(0 if timeout is None else timeout), ctypes.byref(completed))
++        if self._hook_exception is not None:
++            raise self._hook_exception
++        return bool(completed.value)
++
+ 
+     @staticmethod
+     def release_handle(uch: uc_engine) -> None:
+@@ -745,13 +822,15 @@ class Uc(RegStateManager):
+     #  Emulation controllers  #
+     ###########################
+ 
++    # 以 self 的当前逻辑 CPU 和栈从 begin 运行，until 指定停止 VA。
++    # timeout 限制实际执行时间（微秒），count 限制执行指令数，传零表示对应限制关闭。
+     def emu_start(self, begin: int, until: int, timeout: int = 0, count: int = 0) -> None:
+         """Start emulation from a specified address to another.
+ 
+         Args:
+             begin   : emulation starting address
+             until   : emulation ending address
+-            timeout : limit emulation to a certain amount of time (milliseconds)
++            timeout : limit emulation to a certain amount of time (microseconds)
+             count   : limit emulation to a certain amount of instructions
+ 
+         Raises:
+@@ -833,9 +912,22 @@ class Uc(RegStateManager):
+         if status != uc.UC_ERR_OK:
+             raise UcError(status)
+ 
+-    def mem_map_ptr(self, address: int, size: int, perms: int, ptr: int) -> None:
++    # 请求真实 Windows 内存分配并返回实际基址。
++    # address 为首选基址，size 为字节数，perms 为 Unicorn 页面权限。
++    def _win_allocate(self, address: int, size: int, perms: int) -> int:
++        actual = ctypes.c_uint64(address)
++        self.ctl(uc.UC_CTL_WIN_ALLOC, uc.UC_CTL_IO_READ_WRITE,
++                 ctypes.byref(actual), ctypes.c_uint64(size), ctypes.c_uint32(perms))
++        return actual.value
++
++    # 为 self 建立内存映射。address 为请求基址，size 为字节数，perms 为访问权限。
++    # ptr 是原 Unicorn 路径使用的已有缓冲地址。Windows 路径返回实际分配地址。
++    def mem_map_ptr(self, address: int, size: int, perms: int, ptr: int) -> Optional[int]:
+         """Map a memory range and point to existing data on host memory.
+ 
++        WinUc allocates Windows-backed memory with the requested permissions
++        and returns its address. The pointer argument is unused in that case.
++
+         Args:
+             address : range base address
+             size    : range size (in bytes)
+@@ -845,6 +937,9 @@ class Uc(RegStateManager):
+         Raises: `UcError` in case memory could not be mapped
+         """
+ 
++        if sys.platform == 'win32' and self._arch == uc.UC_ARCH_X86:
++            return self._win_allocate(address, size, perms)
++
+         assert (perms & ~uc.UC_PROT_ALL) == 0, 'unexpected perms bitmask'
+ 
+         status = uclib.uc_mem_map_ptr(self._uch, address, size, perms, ptr)
+@@ -897,12 +992,18 @@ class Uc(RegStateManager):
+         if status != uc.UC_ERR_OK:
+             raise UcError(status)
+ 
++    # 为 self 请求 address 起始的 size 字节映射。
++    # read_cb/read_ud、write_cb/write_ud 分别是原 Unicorn 路径的读写回调和对应数据。
++    # Windows 路径分配普通可读写内存并返回实际地址。
+     def mmio_map(self, address: int, size: int,
+-            read_cb: Optional[UC_MMIO_READ_TYPE], read_ud: Any,
+-            write_cb: Optional[UC_MMIO_WRITE_TYPE], write_ud: Any) -> None:
++            read_cb: Optional[UC_MMIO_READ_TYPE] = None, read_ud: Any = None,
++            write_cb: Optional[UC_MMIO_WRITE_TYPE] = None, write_ud: Any = None) -> Optional[int]:
+         """Map an MMIO range. This method binds a memory range to read and write accessors
+         to simulate a hardware device. Unicorn does not allocate memory to back this range.
+ 
++        WinUc allocates a readable and writable Windows range and returns its
++        address. The callbacks and their user data are unused in that case.
++
+         Args:
+             address  : range base address
+             size     : range size (in bytes)
+@@ -914,6 +1015,9 @@ class Uc(RegStateManager):
+             write_ud : optional context object to pass on to the write callback
+         """
+ 
++        if sys.platform == 'win32' and self._arch == uc.UC_ARCH_X86:
++            return self._win_allocate(address, size, uc.UC_PROT_READ | uc.UC_PROT_WRITE)
++
+         @uccallback(self, MMIO_READ_CFUNC)
+         def __mmio_map_read_cb(uc: Uc, offset: int, size: int, key: int) -> int:
+             assert read_cb is not None
+@@ -1493,6 +1597,15 @@ class UcContext(RegStateManager):
+         self._arch = arch
+         self._mode = mode
+ 
++    # 为指定编号的离线寄存器选择 ctypes 传输类型。
++    # reg_id 为寄存器编号，Windows x86 快照沿用 UcIntel 的类型映射。
++    def _select_reg_class(self, reg_id: int) -> Type:
++        if sys.platform == 'win32' and self._arch == uc.UC_ARCH_X86:
++            from .arch.intel import UcIntel
++            return UcIntel._select_reg_class(reg_id)
++
++        return super()._select_reg_class(reg_id)
++
+     @property
+     def context(self):
+         """Underlying context data.
+@@ -1552,10 +1665,21 @@ class UcContext(RegStateManager):
+     def __getstate__(self) -> Tuple[bytes, int, int, int]:
+         return bytes(self), self.size, self.arch, self.mode
+ 
++    # 从序列化状态重建离线快照，Windows x86 快照的数据区按 CPU 布局对齐。
++    # state 依次提供快照字节、缓冲区大小、架构和模式。
+     def __setstate__(self, state: Tuple[bytes, int, int, int]) -> None:
+         context, size, arch, mode = state
+ 
+-        self._context = ctypes.cast(ctypes.create_string_buffer(context, size), uc_context)
++        if sys.platform == 'win32' and arch == uc.UC_ARCH_X86:
++            # The cast retains the aligned view, which owns a reference to storage.
++            storage = ctypes.create_string_buffer(size + 15)
++            offset = -ctypes.addressof(storage) & 15
++            data = (ctypes.c_char * size).from_buffer(storage, offset)
++            data.raw = context
++        else:
++            data = ctypes.create_string_buffer(context, size)
++
++        self._context = ctypes.cast(data, uc_context)
+         self._size = size
+         self._arch = arch
+         self._mode = mode

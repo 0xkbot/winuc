@@ -23,7 +23,6 @@ set(UC_WIN_C_FLAGS
 
 set(UC_WIN_BACKEND_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/core.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/pe.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/common/trace.c)
 
 add_library(ucwin_backend OBJECT ${UC_WIN_BACKEND_SOURCES})
@@ -39,6 +38,20 @@ if(UC_WIN_COMMON_ONLY)
   return()
 endif()
 
+if(UC_WIN_ARCH STREQUAL "x86")
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  set(UC_WIN_WOW64_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/wow64)
+  set(UC_WIN_WOW64_OUT ${CMAKE_CURRENT_BINARY_DIR}/wow64)
+  set(UC_WIN_WOW64_C_FLAGS "" CACHE STRING "Additional AMD64 compiler flags for the WoW64 objects")
+  separate_arguments(UC_WIN_WOW64_C_FLAGS_LIST NATIVE_COMMAND "${UC_WIN_WOW64_C_FLAGS}")
+  set(UC_WIN_WOW64_NATIVE_C_FLAGS ${UC_WIN_C_FLAGS} ${UC_WIN_WOW64_C_FLAGS_LIST}
+    /O2 /GS- /Zl /DWINUC_WOW64_NATIVE
+    /clang:-ffreestanding /clang:-fno-builtin /clang:-fno-addrsig
+    /clang:-Xclang=-fexceptions /clang:-Xclang=-fasync-exceptions
+    /I${CMAKE_CURRENT_SOURCE_DIR}/src /I${UC_WIN_WOW64_OUT}
+    /imsvc${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/include)
+endif()
+
 enable_language(ASM_MASM)
 set(UC_WIN_API_CONTEXT_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/api/api.c
@@ -46,13 +59,27 @@ set(UC_WIN_API_CONTEXT_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_state.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_veh.c)
-set(UC_WIN_CONTEXT_ASM ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_${UC_WIN_ARCH}.asm)
+set(UC_WIN_CONTEXT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context)
+set(UC_WIN_CONTEXT_ASM ${UC_WIN_CONTEXT_DIR}/context_${UC_WIN_ARCH}.asm)
+set(UC_WIN_CONTEXT_CAPTURE ${UC_WIN_CONTEXT_DIR}/context_capture_x64.inc)
+set(UC_WIN_CONTEXT_ACCESS ${UC_WIN_CONTEXT_DIR}/context_access_x64.inc)
 if(UC_WIN_ARCH STREQUAL "x86")
   set_source_files_properties(${UC_WIN_CONTEXT_ASM} PROPERTIES COMPILE_OPTIONS "/safeseh")
+else()
+  set_source_files_properties(${UC_WIN_CONTEXT_ASM} PROPERTIES
+    COMPILE_OPTIONS "/I${UC_WIN_CONTEXT_DIR}" OBJECT_DEPENDS "${UC_WIN_CONTEXT_CAPTURE};${UC_WIN_CONTEXT_ACCESS}")
 endif()
 # LLVM's MASM frontend spells the same COFF SECREL relocation differently.
 if(CMAKE_ASM_MASM_COMPILER MATCHES "llvm-ml")
   set_source_files_properties(${UC_WIN_CONTEXT_ASM} PROPERTIES COMPILE_DEFINITIONS "WINUC_LLVM_ML=1")
+endif()
+if(UC_WIN_API_CONTEXT_ONLY OR UC_WIN_RUNTIME_ONLY)
+  target_include_directories(ucwin_backend SYSTEM PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/msvc
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/glib_compat
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu/tcg)
 endif()
 if(UC_WIN_API_CONTEXT_ONLY)
   target_sources(ucwin_backend PRIVATE ${UC_WIN_API_CONTEXT_SOURCES} ${UC_WIN_CONTEXT_ASM})
@@ -71,13 +98,19 @@ set(UC_WIN_EXECUTION_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/memory/cache.c)
 if(UC_WIN_RUNTIME_ONLY)
   target_sources(ucwin_backend PRIVATE ${UC_WIN_API_CONTEXT_SOURCES} ${UC_WIN_CONTEXT_ASM} ${UC_WIN_EXECUTION_SOURCES})
-  target_include_directories(ucwin_backend SYSTEM PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/msvc
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/glib_compat
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu/tcg)
   return()
+endif()
+
+# 原生 AMD64 构建也可独立运行双表算法用例。
+if(UC_WIN_ARCH STREQUAL "x64")
+  add_executable(test_wow64_region EXCLUDE_FROM_ALL
+    tests/test_wow64_region.c
+    src/backend/runtime/wow64/memory/region.c
+    src/backend/runtime/memory/region.c)
+  target_compile_options(test_wow64_region PRIVATE ${UC_WIN_C_FLAGS})
+  target_include_directories(test_wow64_region PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_include_directories(test_wow64_region SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/include)
+  target_link_libraries(test_wow64_region PRIVATE ucwin_backend)
 endif()
 
 # ---- Unicorn 2.1.4（外部克隆，已打补丁）与后端同一 unicorn 目标 ----
@@ -87,27 +120,61 @@ set(UNICORN_INSTALL OFF CACHE BOOL "" FORCE)
 set(UNICORN_LEGACY_STATIC_ARCHIVE OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
 add_subdirectory(src/third_party/unicorn)
+if(UC_WIN_ARCH STREQUAL "x86")
+  add_executable(test_wow64_cache EXCLUDE_FROM_ALL tests/test_wow64_cache.c)
+  target_compile_options(test_wow64_cache PRIVATE ${UC_WIN_C_FLAGS})
+  target_include_directories(test_wow64_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_include_directories(test_wow64_cache SYSTEM PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/msvc
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/glib_compat
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu/tcg)
+  target_link_libraries(test_wow64_cache PRIVATE unicorn)
+  set_target_properties(test_wow64_cache PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:unicorn>")
+endif()
 # unicorn-common 也使用扩展后的 uc_priv.h，须能定位后端声明。
 target_include_directories(unicorn-common PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 # 后端直接编入 Unicorn：动态库 unicorn 与静态库 unicorn_static 都含 uc.c，二者同样加入后端。
-# 日志签名只生成承载 ABI 一份；WoW64 不生成或关联 AMD64 API 监控签名。
+# 两种承载 ABI 使用各自的全量签名图。PE32 的原生观察另使用 AMD64 NT 日志图。
 # 契约见 docs/modules/L2-runtime/api.md#签名生成器。
 # 生成规则所在目录与使用它的 Unicorn 目标不同：经 sigdb_generate 目标排序，并在 Unicorn 目录标记为生成文件。
 file(GLOB UC_WIN_SIGDB_GROUPS CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb/*.c
   ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb/*.cpp)
-set(UC_WIN_SIGDB ${CMAKE_CURRENT_BINARY_DIR}/sigdb_${UC_WIN_ARCH}.c)
 set(UC_WIN_LIBCLANG "${CMAKE_CURRENT_SOURCE_DIR}/build/llvm/bin/libclang.dll" CACHE FILEPATH "签名生成器使用的 libclang")
-set(UC_WIN_SIGDB_EXPORTS ${CMAKE_CURRENT_BINARY_DIR}/sigdb_exports.h)
-add_custom_command(OUTPUT ${UC_WIN_SIGDB} ${UC_WIN_SIGDB_EXPORTS}
-  COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen-sigdb.ps1
-          -Arch ${UC_WIN_ARCH} -Libclang ${UC_WIN_LIBCLANG}
-          -Groups ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb -Out ${UC_WIN_SIGDB}
-  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen-sigdb.ps1
-          ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb/generator.cs
-          ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb ${UC_WIN_SIGDB_GROUPS}
-  VERBATIM)
-add_custom_target(sigdb_generate DEPENDS ${UC_WIN_SIGDB} ${UC_WIN_SIGDB_EXPORTS})
+
+# 声明生成签名图及其导出清单的构建规则。
+# target 为生成目标名，arch 为签名图的 ABI，output 为生成的 C 源文件路径。
+# ARGN 转交签名生成脚本，例如用 -Wow64NT 只生成 AMD64 NT 签名。
+function(uc_win_add_sigdb target arch output)
+  get_filename_component(output_dir "${output}" DIRECTORY)
+  set(exports "${output_dir}/sigdb_exports.h")
+  add_custom_command(OUTPUT "${output}" "${exports}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${output_dir}"
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen-sigdb.ps1
+            -Arch ${arch} ${ARGN} -Libclang ${UC_WIN_LIBCLANG}
+            -Groups ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb -Out "${output}"
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen-sigdb.ps1
+            ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb/generator.cs
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/memory_api.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/thread_api.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/registry.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/system_api.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/time.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/ui_api.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/volume.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/scripts/sigdb ${UC_WIN_SIGDB_GROUPS}
+    VERBATIM)
+  add_custom_target(${target} DEPENDS "${output}" "${exports}")
+endfunction()
+
+set(UC_WIN_SIGDB ${CMAKE_CURRENT_BINARY_DIR}/sigdb_${UC_WIN_ARCH}.c)
+uc_win_add_sigdb(sigdb_generate ${UC_WIN_ARCH} "${UC_WIN_SIGDB}")
+if(UC_WIN_ARCH STREQUAL "x86")
+  uc_win_add_sigdb(wow64_sigdb x64 "${CMAKE_CURRENT_BINARY_DIR}/wow64/sigdb.c" -Wow64NT)
+endif()
 set_source_files_properties(${UC_WIN_SIGDB} DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn PROPERTIES GENERATED TRUE)
 
 file(GLOB_RECURSE UC_WIN_HANDLER_SOURCES CONFIGURE_DEPENDS
@@ -128,21 +195,101 @@ set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/thre
   /clang:-Xclang=-fexceptions /clang:-Xclang=-fasync-exceptions)
 set(UC_WIN_LOADER_ASM ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/loader/loader_${UC_WIN_ARCH}.asm)
 list(APPEND UC_WIN_RUNTIME_SOURCES ${UC_WIN_CONTEXT_ASM} ${UC_WIN_LOADER_ASM})
+if(UC_WIN_ARCH STREQUAL "x64")
+  list(APPEND UC_WIN_RUNTIME_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/handler/ui_x64.asm)
+endif()
 if(UC_WIN_ARCH STREQUAL "x86")
   set_source_files_properties(${UC_WIN_CONTEXT_ASM} ${UC_WIN_LOADER_ASM}
     DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn PROPERTIES COMPILE_OPTIONS "/safeseh")
+else()
+  set_source_files_properties(${UC_WIN_CONTEXT_ASM}
+    DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn PROPERTIES
+    COMPILE_OPTIONS "/I${UC_WIN_CONTEXT_DIR}" OBJECT_DEPENDS "${UC_WIN_CONTEXT_CAPTURE};${UC_WIN_CONTEXT_ACCESS}")
 endif()
 if(CMAKE_ASM_MASM_COMPILER MATCHES "llvm-ml")
   set_source_files_properties(${UC_WIN_CONTEXT_ASM}
     DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn PROPERTIES COMPILE_DEFINITIONS "WINUC_LLVM_ML=1")
 endif()
+if(UC_WIN_ARCH STREQUAL "x86")
+  set(UC_WIN_WOW64_PACK ${CMAKE_CURRENT_SOURCE_DIR}/scripts/pack-wow64-object.py)
+  file(GLOB_RECURSE UC_WIN_WOW64_HANDLER_SOURCES RELATIVE "${UC_WIN_WOW64_DIR}" CONFIGURE_DEPENDS
+    "${UC_WIN_WOW64_DIR}/handler/*.c")
+  foreach(source ntdll.c common.c memory/memory.c memory/region.c context/context.c context/context_veh.c
+      exception.c api/api.c ${UC_WIN_WOW64_HANDLER_SOURCES}
+      ../time.c ../handler/hardware/hardware_topology.c ../handler/hardware/hardware_device.c sigdb.c)
+    string(REGEX REPLACE "^\\.\\./" "" object_name "${source}")
+    set(native_source ${UC_WIN_WOW64_DIR}/${source})
+    set(signature_header)
+    if(source STREQUAL "sigdb.c")
+      set(native_source ${UC_WIN_WOW64_OUT}/${source})
+    elseif(source MATCHES "^handler/")
+      set(signature_header ${UC_WIN_WOW64_OUT}/sigdb_exports.h)
+    endif()
+    set(native_object ${UC_WIN_WOW64_OUT}/${object_name}.amd64.obj)
+    set(carried_object ${UC_WIN_WOW64_OUT}/${object_name}.obj)
+    # 依赖由 clang-cl 记录，目标是 PE32 链接器消费的承载对象。
+    set(depfile ${carried_object}.d)
+    get_filename_component(object_dir "${native_object}" DIRECTORY)
+    add_custom_command(OUTPUT ${carried_object}
+      BYPRODUCTS ${native_object}
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${object_dir}
+      COMMAND ${CMAKE_C_COMPILER} ${UC_WIN_WOW64_NATIVE_C_FLAGS} --target=x86_64-pc-windows-msvc
+              /Fo${native_object} /clang:-MMD /clang:-MF /clang:${depfile} /clang:-MQ /clang:${carried_object}
+              /c ${native_source}
+      COMMAND ${Python3_EXECUTABLE} ${UC_WIN_WOW64_PACK} ${native_object} ${carried_object}
+      DEPENDS ${native_source} ${signature_header} ${UC_WIN_WOW64_PACK}
+      DEPFILE ${depfile}
+      VERBATIM)
+    list(APPEND UC_WIN_WOW64_OBJECTS ${carried_object})
+  endforeach()
+  if(CMAKE_ASM_MASM_COMPILER MATCHES "llvm-ml")
+    set(wow64_masm64 ${CMAKE_ASM_MASM_COMPILER} --m64)
+    set(wow64_masm_definitions /DWINUC_LLVM_ML=1)
+  else()
+    get_filename_component(masm_dir "${CMAKE_ASM_MASM_COMPILER}" DIRECTORY)
+    find_program(UC_WIN_WOW64_MASM64 NAMES ml64 HINTS "${masm_dir}/../x64" REQUIRED)
+    set(wow64_masm64 ${UC_WIN_WOW64_MASM64})
+  endif()
+  set(x64_abi_source ${UC_WIN_WOW64_DIR}/context/context_x64.asm)
+  set(x64_native_object ${UC_WIN_WOW64_OUT}/context/context_x64.asm.amd64.obj)
+  set(x64_abi_object ${UC_WIN_WOW64_OUT}/context/context_x64.asm.obj)
+  add_custom_command(OUTPUT ${x64_abi_object}
+    BYPRODUCTS ${x64_native_object}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${UC_WIN_WOW64_OUT}/context
+    COMMAND ${wow64_masm64} ${wow64_masm_definitions} /nologo /I${UC_WIN_CONTEXT_DIR} /Fo${x64_native_object} /c ${x64_abi_source}
+    COMMAND ${Python3_EXECUTABLE} ${UC_WIN_WOW64_PACK} ${x64_native_object} ${x64_abi_object}
+    DEPENDS ${x64_abi_source} ${UC_WIN_CONTEXT_CAPTURE} ${UC_WIN_CONTEXT_ACCESS} ${UC_WIN_WOW64_PACK} VERBATIM)
+
+  set(x86_abi_source ${UC_WIN_WOW64_DIR}/context/context_x86.asm)
+  set(x86_abi_object ${UC_WIN_WOW64_OUT}/context/context_x86.asm.obj)
+  add_custom_command(OUTPUT ${x86_abi_object}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${UC_WIN_WOW64_OUT}/context
+    COMMAND ${CMAKE_ASM_MASM_COMPILER} ${wow64_masm_definitions}
+            /nologo /safeseh /Fo${x86_abi_object} /c ${x86_abi_source}
+    DEPENDS ${x86_abi_source} VERBATIM)
+  list(APPEND UC_WIN_WOW64_OBJECTS ${x64_abi_object} ${x86_abi_object})
+  add_custom_target(wow64_objects DEPENDS ${UC_WIN_WOW64_OBJECTS})
+  add_dependencies(wow64_objects wow64_sigdb)
+  set_source_files_properties(${UC_WIN_WOW64_OBJECTS} DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn
+    PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+endif()
+if(CMAKE_HOST_WIN32)
+  set(UC_WIN_HANDLE_LIB OneCore)
+else()
+  set(UC_WIN_HANDLE_LIB kernelbase)
+endif()
 foreach(uc_target unicorn unicorn_static)
   target_sources(${uc_target} PRIVATE ${UC_WIN_RUNTIME_SOURCES})
   target_include_directories(${uc_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR})
+  if(UC_WIN_ARCH STREQUAL "x86")
+    target_sources(${uc_target} PRIVATE ${UC_WIN_WOW64_OBJECTS})
+    target_include_directories(${uc_target} PRIVATE ${UC_WIN_WOW64_OUT})
+    add_dependencies(${uc_target} wow64_objects)
+  endif()
   target_include_directories(${uc_target} SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/include)
   # COM / DXGI 主动初始化及 GUID；oleaut32 在 WMI 创建后使用（docs/handlers/hardware/hardware.md#专项方法绑定）。
   # UI 的窗口确认消息使用 user32；comctl32 原入口由实际导出绑定借用。
-  target_link_libraries(${uc_target} PRIVATE ucwin_backend ntdll kernelbase synchronization wbemuuid dxgi dxguid uuid ole32 oleaut32 advapi32 user32)
+  target_link_libraries(${uc_target} PRIVATE ucwin_backend ntdll ${UC_WIN_HANDLE_LIB} synchronization wbemuuid dxgi dxguid uuid ole32 oleaut32 advapi32 user32)
   add_dependencies(${uc_target} sigdb_generate)
 endforeach()
 target_include_directories(x86_64-softmmu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

@@ -4,7 +4,7 @@
 
 模块标识、平台与版本边界见[Windows 机制总览](../windows.md#平台与版本依据)。本页保留对应系统模块观察和公开接口依据。
 
-本文是 Windows/Wine 系统机制参考。WinUc 只支持独立的32位或64位执行，不支持样本的天堂之门；下述系统能力不构成后端支持承诺。
+本文记录 Windows/Wine 系统机制。WinUc 的混合位数执行范围见 [Python 接口](../python.md#构造)及[异常处理范围](../modules/L2-runtime/exception.md#异常处理范围)。
 
 ## 跨模式执行与 WoW64
 
@@ -60,7 +60,7 @@ Microsoft 对三个 WoW64 DLL 的职责定义见 [WoW64 实现细节](https://le
 
 ### 初始化与第一段 x86 执行
 
-WoW64 进程包含原生 ntdll 和 WoW64 运行环境。系统先建立原生启动条件，再准备 x86 装载器所需现场；应用入口之前仍有 x86 装载初始化。Microsoft 对 x86 ntdll 的装载和初始化职责说明见 [WoW64 实现细节](https://learn.microsoft.com/en-us/windows/win32/winprog64/wow64-implementation-details)。
+WoW64 进程包含原生 ntdll 和 WoW64 运行环境。普通 x86 线程先建立原生启动条件，再准备 x86 装载器所需现场。x86 应用入口之前，x86 装载器为本线程发布 PE32 模块的静态 TLS。线程后续进入 AMD64 时仍可从原 TEB32 读取该模块的 TLS 块。 [WoW64 实现细节](https://learn.microsoft.com/en-us/windows/win32/winprog64/wow64-implementation-details) · [PE 静态 TLS](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-section)
 
 内部调用关系可表示为：
 
@@ -76,6 +76,8 @@ WoW64 进程包含原生 ntdll 和 WoW64 运行环境。系统先建立原生启
 ```
 
 `wow64.dll` 通过 `BTCpu*` 接口族调用 `wow64cpu.dll`。本文将后者称为 WoW64 的 CPU 层：`BTCpuGetBopCode` 提供转换入口，`BTCpuSimulate` 衔接执行，另有初始化、现场读写和一致状态恢复接口。调用关系见 [Windows 10 build 18247 的 CPU 模块观察](https://wbenny.github.io/2018/11/04/wow64-internals.html#initialization-of-the-wow64-process)。
+
+Windows 11 23H2 的 W23 中，`Wow64LdrpInitialize` 在建立普通 x86 线程现场前调用 `Run64IfContextIs64`。该分支根据原生启动现场和原生装载器里的映像判定入口。判定为已有 AMD64 映像的原生入口时，控制流返回原生装载器，跳过普通 x86 启动链及随该链执行的 PE32 静态 TLS 安装。此结论来自 W23 与 N23-32 的静态追踪。已走过 x86 启动、后来改变 CPU 模式的同一真实线程继续使用原来的 PE32 静态 TLS。 [W23 映像](https://msdl.microsoft.com/download/symbols/wow64.dll/FD0387EE57000/wow64.dll) · [W23 符号](https://msdl.microsoft.com/download/symbols/wow64.pdb/E96E776F498056AFAA3F32437D2107EF1/wow64.pdb) · [N23-32 映像](https://msdl.microsoft.com/download/symbols/ntdll.dll/4009274B1b2000/ntdll.dll)
 
 #### 原生工作帧与首次安装现场
 
@@ -312,6 +314,10 @@ APC、异常和内核发起的用户回调分别有自己的分派路径，它�
 
 对普通用户 APC，排队和交付受 APC 契约控制；`QueueUserAPC` 文档特别指出跨位数地址问题。不能仅因线程执行过 x64 代码，就把任意架构的函数地址直接当成兼容的 APC 回调。[QueueUserAPC](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-queueuserapc)。
 
+WoW64 为每次待返回的 x86 APC 保留原 x86 `CONTEXT` 的地址和对应的原生续行现场。Windows 10 和 Windows 11 23H2 的 `Wow64NtContinue` 先安装传入的 x86 现场，再以该地址查找系统保存的 APC 项。在回调中恢复异常现场时，传入的是该次异常的 `CONTEXT`，未命中时 APC 链保持原状。x86 APC 分派器随后提交原 `CONTEXT`，WoW64 摘除匹配项并按对应的原生现场继续等待路径。经普通 `QueueUserAPC` 交付后，受中断的可警报等待按系统契约报告 `WAIT_IO_COMPLETION`。 [Windows 10 wow64.dll](https://msdl.microsoft.com/download/symbols/wow64.dll/8C1A0C5B59000/wow64.dll) · [Windows 11 23H2 wow64.dll](https://msdl.microsoft.com/download/symbols/wow64.dll/FD0387EE57000/wow64.dll) · [QueueUserAPC](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-queueuserapc)
+
+固定 Wine 的 `wow64_NtContinueEx` 同样在找到匹配的 x86 `CONTEXT` 时才更新 APC 链并恢复对应的原生现场。受管 APC 回调中间提交的其它现场按普通 x86 续行处理，保留系统记录，供原 APC 分派帧恢复可警报等待并返回 `WAIT_IO_COMPLETION`。 [Wine 补丁](../../patches/wine/wow64-apc-continue/dlls/wow64/syscall.c.patch) · [APC 回归用例](../../tests/test_wow64_apc.py)
+
 GUI 系统回调还涉及 Win32k 与用户态之间的数据转换，属于 `wow64win` 的职责范围。应用回调可以再次调用系统服务，因此实际执行可形成嵌套的 x86 / 原生调用链。普通回调返回、内核回调返回和异常恢复各自沿真实系统帧完成，不存在由改写 CS 自动建立的统一回调返回协议。
 
 系统 callback 的异常边界见 [Windows 系统 callback 边界](exception.md#系统-callback-边界)；模块职责见 [WoW64 实现细节](https://learn.microsoft.com/en-us/windows/win32/winprog64/wow64-implementation-details)。
@@ -396,6 +402,8 @@ sequenceDiagram
 ```
 
 W23 的 `Wow64PrepareForException` RVA `0x1b0f0` 调用 `CpuResetToConsistentState`。C23 的 `BTCpuResetToConsistentState` RVA `0x1d90` 识别 x86 来源，调用 `RtlpWow64CtxFromAmd64` 保存现场，再把原生 `CONTEXT` 指到原生返回桩。`BTCpuSimulate` 的 scope filter 位于 C23 RVA `0x1d40`，`0x1d55` 调用 `Wow64PassExceptionToGuest`；W23 的该函数 RVA `0x175f0`，`0x1776b` 转换异常记录，`0x17777` 建立 x86 分派。filter 返回 1 后，原生 `__C_specific_handler` 展开到 C23 `0x1d77`，再由 `RunSimulatedCode` 安装 x86 分派现场。
+
+Windows 11 23H2 的原生 APC 从被打断线程的 RSP 建立分派帧。`KiUserApcDispatcher` 进入 `Wow64ApcRoutine` 后，x86 回调沿 x86 ESP 执行，嵌套 WoW64 调用使用当时的原生 APC 栈作为工作栈。若 x86 回调产生硬件异常，原生 `RtlDispatchException` 在调用向量处理器后按 TEB64 范围搜索原生帧。工作栈在该范围之外时，搜索无法到达上图中的 WoW64 filter，也就无法进入 x86 VEH。此顺序来自实际 Windows 模块的静态追踪。 [Windows 11 23H2 ntdll.dll](https://msdl.microsoft.com/download/symbols/ntdll.dll/AC55DAA3218000/ntdll.dll) · [Windows 11 23H2 wow64.dll](https://msdl.microsoft.com/download/symbols/wow64.dll/FD0387EE57000/wow64.dll)
 
 ### 软件提交与 x86 分派帧
 

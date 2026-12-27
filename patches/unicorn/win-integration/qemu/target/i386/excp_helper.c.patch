@@ -1,0 +1,174 @@
+diff --git a/qemu/target/i386/excp_helper.c b/qemu/target/i386/excp_helper.c
+index d820b18..cb50a8b 100644
+--- a/qemu/target/i386/excp_helper.c
++++ b/qemu/target/i386/excp_helper.c
+@@ -19,6 +19,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "cpu.h"
++#include "backend/runtime/exception.h"
+ #include "exec/exec-all.h"
+ #include "qemu/log.h"
+ #include "exec/helper-proto.h"
+@@ -36,6 +37,17 @@ void helper_raise_exception(CPUX86State *env, int exception_index)
+     raise_exception(env, exception_index);
+ }
+ 
++/**
++ * @brief 将翻译器已定位的带原因异常交给架构异常出口。
++ * @param env 当前 Uc 的 x86 GUEST 逻辑 CPU。
++ * @param exception_index x86 异常向量。
++ * @param cause 本次异常的 runtime 原因分类。
++ */
++void helper_raise_exception_cause(CPUX86State *env, int exception_index, int cause)
++{
++    raise_exception_err_ra_cause(env, exception_index, 0, 0, cause, 0);
++}
++
+ /*
+  * Check nested exceptions and change to double or triple fault if
+  * needed. It should only be called, if this is not an interrupt.
+@@ -85,10 +97,22 @@ static int check_exception(CPUX86State *env, int intno, int *error_code,
+  * env->eip value AFTER the interrupt instruction. It is only relevant if
+  * is_int is TRUE.
+  */
++/**
++ * @brief 保存本次架构中断或异常的完整事实并退出内层执行。
++ * @param env 当前 Uc 的 x86 GUEST 逻辑 CPU。
++ * @param intno 中断号或异常向量。
++ * @param is_int 是否由软件中断指令发起。
++ * @param error_code 架构提供的异常错误码。
++ * @param next_eip_addend 从当前 EIP 到架构续行位置的位移。
++ * @param retaddr 用于恢复故障位置的 TCG 返回地址，零表示现场已同步。
++ * @param cause 本次异常的 runtime 原因分类。
++ * @param simd_cause 本次操作的未屏蔽 SIMD 异常位。
++ */
+ static void QEMU_NORETURN raise_interrupt2(CPUX86State *env, int intno,
+                                            int is_int, int error_code,
+                                            int next_eip_addend,
+-                                           uintptr_t retaddr)
++                                           uintptr_t retaddr, unsigned cause,
++                                           uint32_t simd_cause)
+ {
+     CPUState *cs = env_cpu(env);
+ 
+@@ -102,6 +126,8 @@ static void QEMU_NORETURN raise_interrupt2(CPUX86State *env, int intno,
+ 
+     cs->exception_index = intno;
+     env->error_code = error_code;
++    env->win_exception_cause = cause;
++    env->win_simd_cause = simd_cause;
+     env->exception_is_int = is_int;
+     env->exception_next_eip = env->eip + next_eip_addend;
+     cpu_loop_exit_restore(cs, retaddr);
+@@ -109,32 +135,79 @@ static void QEMU_NORETURN raise_interrupt2(CPUX86State *env, int intno,
+ 
+ /* shortcuts to generate exceptions */
+ 
++/**
++ * @brief 把软件中断及它的下一条指令位置交给架构出口。
++ * @param env 当前 Uc 的 x86 GUEST 逻辑 CPU。
++ * @param intno 中断号或向量。
++ * @param is_int 是否为软件中断。
++ * @param error_code 架构错误码。
++ * @param next_eip_addend 到续行位置的 EIP 位移。
++ */
+ void QEMU_NORETURN raise_interrupt(CPUX86State *env, int intno, int is_int,
+                                    int error_code, int next_eip_addend)
+ {
+-    raise_interrupt2(env, intno, is_int, error_code, next_eip_addend, 0);
++    raise_interrupt2(env, intno, is_int, error_code, next_eip_addend, 0, RUNTIME_EXCEPTION_ARCHITECTURAL, 0);
+ }
+ 
++/**
++ * @brief 在已同步位置交付带错误码的架构异常。
++ * @param env 当前 Uc 的 x86 GUEST 逻辑 CPU。
++ * @param exception_index x86 异常向量。
++ * @param error_code 架构错误码。
++ */
+ void raise_exception_err(CPUX86State *env, int exception_index,
+                          int error_code)
+ {
+-    raise_interrupt2(env, exception_index, 0, error_code, 0, 0);
++    raise_interrupt2(env, exception_index, 0, error_code, 0, 0, RUNTIME_EXCEPTION_ARCHITECTURAL, 0);
+ }
+ 
++/**
++ * @brief 从 TCG 返回点恢复故障现场，并交付带错误码的架构异常。
++ * @param env 当前 Uc 的 x86 GUEST 逻辑 CPU。
++ * @param exception_index x86 异常向量。
++ * @param error_code 架构错误码。
++ * @param retaddr 定位当前 guest 指令的 TCG 返回地址。
++ */
+ void raise_exception_err_ra(CPUX86State *env, int exception_index,
+                             int error_code, uintptr_t retaddr)
+ {
+-    raise_interrupt2(env, exception_index, 0, error_code, 0, retaddr);
++    raise_interrupt2(env, exception_index, 0, error_code, 0, retaddr, RUNTIME_EXCEPTION_ARCHITECTURAL, 0);
+ }
+ 
++/**
++ * @brief 在已同步位置交付不带错误码的架构异常。
++ * @param env 当前 Uc 的 x86 GUEST 逻辑 CPU。
++ * @param exception_index x86 异常向量。
++ */
+ void raise_exception(CPUX86State *env, int exception_index)
+ {
+-    raise_interrupt2(env, exception_index, 0, 0, 0, 0);
++    raise_interrupt2(env, exception_index, 0, 0, 0, 0, RUNTIME_EXCEPTION_ARCHITECTURAL, 0);
+ }
+ 
++/**
++ * @brief 从 TCG 返回点恢复故障现场，并交付不带错误码的架构异常。
++ * @param env 当前 Uc 的 x86 GUEST 逻辑 CPU。
++ * @param exception_index x86 异常向量。
++ * @param retaddr 定位当前 GUEST 指令的 TCG 返回地址。
++ */
+ void raise_exception_ra(CPUX86State *env, int exception_index, uintptr_t retaddr)
+ {
+-    raise_interrupt2(env, exception_index, 0, 0, 0, retaddr);
++    raise_interrupt2(env, exception_index, 0, 0, 0, retaddr, RUNTIME_EXCEPTION_ARCHITECTURAL, 0);
++}
++
++/**
++ * @brief 在架构异常出口保存本条指令的错误码、原因和 SIMD 状态。
++ * @param env 当前 Uc 的 x86 GUEST 逻辑 CPU。
++ * @param exception_index 本次 x86 异常向量。
++ * @param error_code 系统架构定义的异常错误码，无错误码时传零。
++ * @param retaddr 用于恢复 GUEST 指令现场的 TCG 返回地址，现场已同步时可传零。
++ * @param cause 供 runtime 消费的本次异常原因。
++ * @param simd_cause 本次 SIMD 操作实际未屏蔽的异常位，其它异常传零。
++ */
++void raise_exception_err_ra_cause(CPUX86State *env, int exception_index,
++    int error_code, uintptr_t retaddr, unsigned cause, uint32_t simd_cause)
++{
++    raise_interrupt2(env, exception_index, 0, error_code, 0, retaddr, cause, simd_cause);
+ }
+ 
+ static hwaddr get_hphys(CPUState *cs, hwaddr gphys, MMUAccessType access_type,
+@@ -345,6 +418,15 @@ static hwaddr get_hphys(CPUState *cs, hwaddr gphys, MMUAccessType access_type,
+  * 0  = nothing more to do
+  * 1  = generate PF fault
+  */
++/**
++ * @brief 执行 x86 页表查找并发布页映射，长模式下非规范地址生成 #GP。
++ * @param cs 提供当前模式与 TLB 的 CPU 状态。
++ * @param addr 待翻译的 GUEST 线性地址。
++ * @param size 调用方传入的访问字节数，本次页表查找按 addr 定位。
++ * @param is_write1 MMU 访问类型，区分读取、写入和取指。
++ * @param mmu_idx 本次访问的 MMU 索引，用于选择用户或系统权限。
++ * @return 零表示已建立映射，一表示已产生架构故障。
++ */
+ static int handle_mmu_fault(CPUState *cs, vaddr addr, int size,
+                             int is_write1, int mmu_idx)
+ {
+@@ -401,6 +483,9 @@ static int handle_mmu_fault(CPUState *cs, vaddr addr, int size,
+             if (sext != 0 && sext != -1) {
+                 env->error_code = 0;
+                 cs->exception_index = EXCP0D_GPF;
++                env->exception_is_int = 0;
++                env->win_exception_cause = RUNTIME_EXCEPTION_ARCHITECTURAL;
++                env->win_simd_cause = 0;
+                 return 1;
+             }
+ 

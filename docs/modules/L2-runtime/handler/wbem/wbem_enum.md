@@ -11,6 +11,8 @@
 IEnumWbemClassObject * wbem_enum_create(wbem_query_t * query, long flags);
 /* 服务 Async 在当前 GUEST COM 帧交付；sink 可阻塞或回调 guest，调用时无项目锁、非 VEH。 */
 HRESULT wbem_enum_deliver(wbem_query_t * query, IWbemObjectSink * sink);
+/* GetObjectAsync 接手 object 创建引用，回调返回或展开时归还。 */
+HRESULT wbem_object_deliver(IWbemObjectSink * sink, IWbemClassObject * object, HRESULT terminal);
 ```
 
 **类型定义位置：** `src/backend/runtime/handler/wbem/wbem_enum.c`（`struct wbem_enum`）。
@@ -39,10 +41,10 @@ typedef struct wbem_enum {
 static ULONG STDMETHODCALLTYPE enum_add_ref(IEnumWbemClassObject *self);
 static ULONG STDMETHODCALLTYPE enum_release(IEnumWbemClassObject *self);
 static HRESULT STDMETHODCALLTYPE enum_query_interface(IEnumWbemClassObject *self, REFIID iid, void **out);
-/* next_index 在锁内领取候选位置，释放锁后筛选。返回 true 时交付有效 index；
+/* next_index 在锁内领取共享游标位置，局部游标直接领取。释放锁后筛选。返回 true 时交付有效 index；
  * 返回 false 表示固定候选序列已经耗尽。
  * Next/Skip 不等待 timeout；Next 取得 count 项返回 WBEM_S_NO_ERROR，序列耗尽且数量不足返回 WBEM_S_FALSE。 */
-static bool next_index(wbem_enum_t * enumerator, ULONG * index);
+static bool next_index(wbem_query_t * query, ULONG * cursor, SRWLOCK * lock, ULONG * index);
 /* forward_only 时 Reset/Clone 返回 WBEM_E_INVALID_OPERATION，不改游标或创建对象。
  * 双向 Reset 将 cursor 归零；Clone 锁内复制位置，锁外创建持同一 query 引用的独立枚举器。 */
 static HRESULT STDMETHODCALLTYPE enum_reset(IEnumWbemClassObject *self);
@@ -50,10 +52,8 @@ static HRESULT STDMETHODCALLTYPE enum_next(IEnumWbemClassObject *self, long time
                                            IWbemClassObject **objects, ULONG *returned);
 static HRESULT STDMETHODCALLTYPE enum_skip(IEnumWbemClassObject *self, long timeout, ULONG count);
 static HRESULT STDMETHODCALLTYPE enum_clone(IEnumWbemClassObject *self, IEnumWbemClassObject **copy);
-/* enumerator 非空时消费其游标；为空时从本帧 cursor 遍历整个 query。
- * delivery_next 在锁外筛选；回调及引用归还时序见主文档。 */
-static bool delivery_next(wbem_query_t *query, wbem_enum_t *enumerator, ULONG *cursor, ULONG *index);
-static HRESULT enum_emit(wbem_query_t *query, wbem_enum_t *enumerator, ULONG count, IWbemObjectSink *sink);
+/* NextAsync 用现有游标，服务查询用本帧游标，GetObjectAsync 交接一个已有对象或终态。
+ * 三者由同一交付函数通知 sink 并归还临时引用。 */
 static HRESULT STDMETHODCALLTYPE enum_next_async(IEnumWbemClassObject *self, ULONG count, IWbemObjectSink *sink);
 ```
 

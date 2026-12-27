@@ -1,0 +1,1329 @@
+diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
+index 3d0bebd..7f1455e 100644
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -36,6 +36,11 @@
+ #include <uc_priv.h>
+ 
+ #include <glib_compat.h>
++#include "backend/runtime/execute.h"
++#include "backend/runtime/memory/access.h"
++#include "backend/runtime/memory/atomic.h"
++#include "backend/runtime/memory/region.h"
++#include "backend/runtime/time.h"
+ 
+ /* DEBUG defines, enable DEBUG_TLB_LOG to log to the CPU_LOG_MMU target */
+ /* #define DEBUG_TLB */
+@@ -612,16 +617,33 @@ void tlb_flush_page_all_cpus_synced(CPUState *src, target_ulong addr)
+ 
+ /* update the TLBs so that writes to code in the virtual page 'addr'
+    can be detected */
++/**
++ * @brief 使代码页后续的写入经失效处理，接管实例通过刷新页 TLB 生效。
++ * @param uc 持有代码页和 TLB 的实例。
++ * @param ram_addr 页起点；接管实例使用真实 GUEST 地址作为代码页键。
++ */
+ void tlb_protect_code(struct uc_struct *uc, ram_addr_t ram_addr)
+ {
++    if (uc->win) {
++        tlb_flush_page(uc->cpu, ram_addr);
++        return;
++    }
+     cpu_physical_memory_test_and_clear_dirty(ram_addr, TARGET_PAGE_SIZE,
+                                              DIRTY_MEMORY_CODE);
+ }
+ 
+ /* update the TLB so that writes in physical page 'phys_addr' are no longer
+    tested for self modifying code */
++/**
++ * @brief 撤去普通实例的代码脏位跟踪，接管实例的代码成员关系由翻译页元数据维护。
++ * @param uc 待更新状态所属的实例。
++ * @param ram_addr 普通实例待撤去脏位跟踪的 RAM 页地址。
++ */
+ void tlb_unprotect_code(struct uc_struct *uc, ram_addr_t ram_addr)
+ {
++    if (uc->win) {
++        return;
++    }
+     cpu_physical_memory_set_dirty_flag(ram_addr, DIRTY_MEMORY_CODE);
+ }
+ 
+@@ -800,20 +822,22 @@ static void tlb_add_large_page(CPUArchState *env, int mmu_idx,
+     env_tlb(env)->d[mmu_idx].large_page_mask = lp_mask;
+ }
+ 
+-/* Add a new TLB entry. At most one entry for a given virtual address
+- * is permitted. Only a single TARGET_PAGE_SIZE region is mapped, the
+- * supplied size is only used by tlb_flush_page.
+- *
+- * Called from TCG-generated code, which is under an RCU read-side
+- * critical section.
++/**
++ * @brief 在指定 MMU 视图填充单页 TLB 和 IOTLB。接管实例从 Windows 页视图及 region 确定直接访问、改道和取指归属。
++ * @param cpu 持有要更新的 TLB 的虚拟 CPU。
++ * @param vaddr 待映射的 GUEST 虚拟地址，由函数按目标页对齐。
++ * @param paddr 普通映射的 GUEST 物理地址，接管实例以 vaddr 对应的真实地址访存。
++ * @param attrs 当前事务的地址空间和访存属性，保存在 IOTLB 中。
++ * @param prot 普通映射的读、写和执行权限，接管实例改用实际页视图的权限。
++ * @param mmu_idx 待填充的 MMU 视图索引。
++ * @param size MMU 报告的映射范围大小，供普通映射标记子页及记录大页刷新范围。
++ * @note TCG 生成代码调用时处于 RCU 读侧临界区。
+  */
+ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+                              hwaddr paddr, MemTxAttrs attrs, int prot,
+                              int mmu_idx, target_ulong size)
+ {
+-#ifdef TARGET_ARM
+     struct uc_struct *uc = cpu->uc;
+-#endif
+     CPUArchState *env = cpu->env_ptr;
+     CPUTLB *tlb = env_tlb(env);
+     CPUTLBDesc *desc = &tlb->d[mmu_idx];
+@@ -828,6 +852,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+     int asidx = cpu_asidx_from_attrs(cpu, attrs);
+     int wp_flags;
+     bool is_ram;
++    memory_access_view_t win_view = {0};
+ 
+     // assert_cpu_is_self(cpu);
+ 
+@@ -840,6 +865,24 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+     vaddr_page = vaddr & TARGET_PAGE_MASK;
+     paddr_page = paddr & TARGET_PAGE_MASK;
+ 
++    if (uc->win) {
++        /* 接管实例：guest 地址即真实地址，按 Windows 页状态与 region 建直接项（docs/runtime.md#真实地址访存模型）。 */
++        win_view = memory_access_query(vaddr_page);
++        prot = win_view.rw | (win_view.fetch == MEMORY_ACCESS_FETCH_EMULATE ? PAGE_EXEC : 0);
++        bool code_page = uc_win_page_has_code(uc, vaddr_page);
++        address = vaddr_page;
++        if (win_view.redirect || vaddr_page > UINTPTR_MAX) {
++            address |= TLB_MMIO; /* Read code through the helper for redirected or unaddressable pages. */
++        }
++        write_address = address;
++        if (code_page) {
++            write_address |= TLB_NOTDIRTY;
++        }
++        addend = vaddr_page;
++        iotlb = vaddr_page;
++        goto win_fill;
++    }
++
+     section = address_space_translate_for_iotlb(cpu, asidx, paddr_page,
+                                                 &xlat, &sz, attrs, &prot);
+     assert(sz >= TARGET_PAGE_SIZE);
+@@ -892,6 +935,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+         //}
+     }
+ 
++win_fill:
+     wp_flags = cpu_watchpoint_address_matches(cpu, vaddr_page,
+                                               TARGET_PAGE_SIZE);
+ 
+@@ -933,6 +977,11 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+      */
+     desc->iotlb[index].addr = iotlb - vaddr_page;
+     desc->iotlb[index].attrs = attrs;
++    if (uc->win) {
++        desc->iotlb[index].win_size = win_view.size;
++        desc->iotlb[index].win_fetch = win_view.fetch;
++        desc->iotlb[index].win_page = win_view.page;
++    }
+ 
+     /* Now calculate the new entry */
+     tn.addend = addend - vaddr_page;
+@@ -1130,15 +1179,13 @@ static bool victim_tlb_hit(CPUArchState *env, size_t mmu_idx, size_t index,
+   victim_tlb_hit(env, mmu_idx, index, offsetof(CPUTLBEntry, TY), \
+                  (ADDR) & TARGET_PAGE_MASK)
+ 
+-/*
+- * Return a ram_addr_t for the virtual address for execution.
+- *
+- * Return -1 if we can't translate and execute from an entire page
+- * of RAM.  This will force us to execute by loading and translating
+- * one insn at a time, without caching.
+- *
+- * NOTE: This function will trigger an exception if the page is
+- * not executable.
++/**
++ * @brief 解析取指地址在翻译缓存中的代码页标识，并在可直接读取时交付 HOST 地址。
++ * @param env 提供取指 MMU 视图的 GUEST 逻辑 CPU。
++ * @param addr 请求取指的 GUEST 线性地址。
++ * @param hostp 可选输出。直接读取时获得 HOST 指针，改道或接管实例高地址取指时获得 NULL。
++ * @return 接管实例使用实际 GUEST 地址，普通实例使用 RAM 地址。返回 (tb_page_addr_t)-1 时逐条取指和翻译。
++ * @note 填充取指 TLB 时可能触发 MMU 异常。
+  */
+ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
+                                         void **hostp)
+@@ -1163,6 +1210,13 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
+                 return -1;
+             }
+         }
++        if (uc->win && !tlb_hit(uc, entry->addr_code, addr)) {
++            /* 接管实例：不可取指的页逐条经 load_helper，由取指归属判定处理。 */
++            if (hostp) {
++                *hostp = NULL;
++            }
++            return -1;
++        }
+         assert(tlb_hit(uc, entry->addr_code, addr));
+     }
+ 
+@@ -1171,6 +1225,12 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
+         if (hostp) {
+             *hostp = NULL;
+         }
++        if (uc->win) {
++            /* Managed high addresses have no HOST pointer. Their real guest
++             * address still identifies the code page; translation fetches
++             * bytes through the existing load helper. */
++            return (tb_page_addr_t)addr;
++        }
+         return -1;
+     }
+ 
+@@ -1178,6 +1238,9 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
+     if (hostp) {
+         *hostp = p;
+     }
++    if (uc->win) {
++        return (tb_page_addr_t)addr;
++    }
+     return qemu_ram_addr_from_host_nofail(env->uc, p);
+ }
+ 
+@@ -1186,6 +1249,15 @@ tb_page_addr_t get_page_addr_code(CPUArchState *env, target_ulong addr)
+     return get_page_addr_code_hostp(env, addr, NULL);
+ }
+ 
++/**
++ * @brief 在写入代码页前精确失效与写入范围相交的翻译块，并按代码页状态更新写入 TLB。
++ * @param cpu 执行写入且持有相关 TLB 的虚拟 CPU。
++ * @param mem_vaddr GUEST 写入起始地址。
++ * @param size 写入字节数。
++ * @param iotlbentry 提供将写入地址转换成代码页地址的偏移。
++ * @param retaddr 供精确自修改代码处理恢复当前指令的 JIT 位置。
++ * @param tlbe 提供普通实例的物理映射、写入标记和取指标记。
++ */
+ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+                            CPUIOTLBEntry *iotlbentry, uintptr_t retaddr,
+                            CPUTLBEntry *tlbe)
+@@ -1194,7 +1266,20 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+     struct uc_struct *uc = cpu->uc;
+ #endif
+     ram_addr_t ram_addr = mem_vaddr + iotlbentry->addr;
+-    MemoryRegion *mr = cpu->uc->memory_mapping(cpu->uc, tlbe->paddr | (mem_vaddr & ~TARGET_PAGE_MASK));
++    MemoryRegion *mr;
++
++    if (cpu->uc->win) {
++        /* Preserve precise SMC invalidation; PageDesc owns code-page membership. */
++        struct page_collection *pages
++            = page_collection_lock(cpu->uc, ram_addr, ram_addr + size);
++        tb_invalidate_phys_page_fast(cpu->uc, pages, ram_addr, size, retaddr);
++        page_collection_unlock(pages);
++        if (!uc_win_page_has_code(cpu->uc, ram_addr & TARGET_PAGE_MASK)) {
++            tlb_set_dirty(cpu, mem_vaddr);
++        }
++        return;
++    }
++    mr = cpu->uc->memory_mapping(cpu->uc, tlbe->paddr | (mem_vaddr & ~TARGET_PAGE_MASK));
+ 
+     if (mr && (mr->perms & UC_PROT_EXEC) != 0) {
+         struct page_collection *pages
+@@ -1507,10 +1592,251 @@ load_memop(const void *haddr, MemOp op)
+     }
+ }
+ 
++
++
++/* Only the current access owns these facts; callbacks may replace every TLB entry. */
++/**
++ * @brief 结束当前访存的翻译执行，必要时先把逻辑 CPU 恢复到该指令。
++ * @param uc 即将退出执行循环的接管实例。
++ * @param retaddr 用于恢复逻辑 CPU 的已调整 JIT 返回位置，非 JIT 路径为 0。
++ * @param synced 此前是否已经恢复本条指令的 CPU 位置。
++ */
++static void win_access_exit(struct uc_struct *uc, uintptr_t retaddr, bool synced)
++{
++    if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
++        cpu_restore_state(uc->cpu, retaddr, false);
++    }
++    cpu_exit(uc->cpu);
++    cpu_loop_exit(uc->cpu);
++}
++
++/**
++ * @brief 向命中范围的普通访存 hook 交付一次访问事件。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param address 本次访问的 GUEST 线性地址。
++ * @param size 访问的字节数。
++ * @param hook_index Uc 的访存 hook 列表索引。
++ * @param event 传给用户回调的访存事件类型。
++ * @param value 回调参数中的写入值或读后值，读前事件传 0。
++ * @param retaddr 用于同步当前指令的已调整 JIT 返回位置，非 JIT 路径为 0。
++ * @param [in,out] synced 标记本条指令的逻辑 CPU 位置是否已经同步。
++ * @param committed 为 true 时访存已经提交，只能在本条指令完成后退出。
++ */
++static void win_memory_hook(CPUArchState *env, target_ulong address,
++    unsigned size, int hook_index, uc_mem_type event, uint64_t value,
++    uintptr_t retaddr, bool *synced, bool committed)
++{
++    struct uc_struct *uc = env->uc;
++    struct hook *hook;
++    HOOK_FOREACH_VAR_DECLARE;
++    for (cur = uc->hook[hook_index].head; cur != NULL && ((hook = cur->data)); cur = cur->next) {
++        if (hook->to_delete || !HOOK_BOUND_CHECK(hook, address)) {
++            continue;
++        }
++        if (!*synced && !uc->skip_sync_pc_on_exit && retaddr) {
++            cpu_restore_state(uc->cpu, retaddr, false);
++            *synced = true;
++        }
++        unsigned flush_count = uc->tb_flush_count;
++        JIT_CALLBACK_GUARD(((uc_cb_hookmem_t)hook->callback)(uc, event,
++            address, size, value, hook->user_data));
++        if (retaddr) {
++            if (committed) {
++                uc_win_hook_return_after(uc, retaddr, flush_count);
++            } else {
++                uc_win_hook_return(uc, retaddr, flush_count, uc->count_hook != 0);
++            }
++        }
++        if (uc->stop_request || uc->quit_request) {
++            break;
++        }
++    }
++}
++
++/**
++ * @brief 根据实际访存失败类型通知当前地址范围内的无效访存 hook。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param address 交给 hook 的访问起始地址。
++ * @param size 本次访问的字节数。
++ * @param value 交给 hook 的写入值，读或取指事件传 0。
++ * @param retaddr 用于同步当前指令的已调整 JIT 返回位置，非 JIT 路径为 0。
++ * @param error 决定 hook 列表及回调事件的 UC 错误。
++ * @param [in,out] synced 标记本条指令的逻辑 CPU 位置是否已经同步。
++ * @return hook 消费故障并请求重试时为 true。
++ */
++static bool win_memory_invalid(CPUArchState *env, target_ulong address,
++    unsigned size, uint64_t value, uintptr_t retaddr,
++    uc_err error, bool *synced)
++{
++    struct uc_struct *uc = env->uc;
++    struct hook *hook;
++    HOOK_FOREACH_VAR_DECLARE;
++    bool handled = false;
++    int hook_index;
++    uc_mem_type event;
++    switch (error) {
++    case UC_ERR_READ_UNMAPPED: hook_index = UC_HOOK_MEM_READ_UNMAPPED_IDX; event = UC_MEM_READ_UNMAPPED; break;
++    case UC_ERR_READ_PROT: hook_index = UC_HOOK_MEM_READ_PROT_IDX; event = UC_MEM_READ_PROT; break;
++    case UC_ERR_WRITE_UNMAPPED: hook_index = UC_HOOK_MEM_WRITE_UNMAPPED_IDX; event = UC_MEM_WRITE_UNMAPPED; break;
++    case UC_ERR_WRITE_PROT: hook_index = UC_HOOK_MEM_WRITE_PROT_IDX; event = UC_MEM_WRITE_PROT; break;
++    case UC_ERR_FETCH_UNMAPPED: hook_index = UC_HOOK_MEM_FETCH_UNMAPPED_IDX; event = UC_MEM_FETCH_UNMAPPED; break;
++    case UC_ERR_FETCH_PROT: hook_index = UC_HOOK_MEM_FETCH_PROT_IDX; event = UC_MEM_FETCH_PROT; break;
++    default: return false;
++    }
++    for (cur = uc->hook[hook_index].head; cur != NULL && ((hook = cur->data)); cur = cur->next) {
++        if (hook->to_delete || !HOOK_BOUND_CHECK(hook, address)) {
++            continue;
++        }
++        if (!*synced && !uc->skip_sync_pc_on_exit && retaddr) {
++            cpu_restore_state(uc->cpu, retaddr, false);
++            *synced = true;
++        }
++        unsigned flush_count = uc->tb_flush_count;
++        JIT_CALLBACK_GUARD_VAR(handled, ((uc_cb_eventmem_t)hook->callback)(
++            uc, event, address, size, value, hook->user_data));
++        if (retaddr) {
++            uc_win_hook_return(uc, retaddr, flush_count, uc->count_hook != 0);
++        }
++        if (handled || uc->stop_request || uc->quit_request) {
++            break;
++        }
++    }
++    return handled;
++}
++
++/**
++ * @brief 将 hook 未消费的访存故障转换为 Windows 访问违例，再退出当前执行。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param retaddr 用于同步故障指令的已调整 JIT 返回位置，非 JIT 路径为 0。
++ * @param error 用于确定 Windows 读、写或执行访问信息的 UC 错误。
++ * @param fault_address 写入异常记录的实际故障地址。
++ * @param synced 是否已同步故障指令的逻辑 CPU 位置。
++ */
++static void win_memory_failure(CPUArchState *env,
++    uintptr_t retaddr, uc_err error, uint64_t fault_address, bool synced)
++{
++    struct uc_struct *uc = env->uc;
++    if (!synced && !uc->skip_sync_pc_on_exit && retaddr)
++        cpu_restore_state(uc->cpu, retaddr, false);
++    uc->win_exit.memory_fault = (EXCEPTION_RECORD64){
++        .ExceptionCode = EXCEPTION_ACCESS_VIOLATION,
++        .ExceptionAddress = uc->get_pc(uc),
++        .NumberParameters = 2,
++        .ExceptionInformation = {
++            error == UC_ERR_WRITE_PROT || error == UC_ERR_WRITE_UNMAPPED ? 1 :
++                error == UC_ERR_FETCH_PROT || error == UC_ERR_FETCH_UNMAPPED ? 8 : 0,
++            fault_address,
++        },
++    };
++    uc->win_exit.kind = RUNTIME_EXIT_MEMORY_FAULT;
++    uc_win_request_exit(uc);
++    win_access_exit(uc, retaddr, true);
++}
++
++/**
++ * @brief 交付故障 hook 并消费返回后的退出请求，未消费故障时转入 Windows 投递。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param address 交给 hook 的原始访问起始地址。
++ * @param size 访问的字节数。
++ * @param value 交给 hook 的写入值，读或取指事件传 0。
++ * @param retaddr 已调整的本次 JIT 返回位置，非 JIT 路径为 0。
++ * @param error 原始 UC 访存故障类型。
++ * @param fault_address 供 Windows 异常记录使用的实际故障地址。
++ * @param [in,out] synced 标记本条指令的逻辑 CPU 位置是否已经同步。
++ */
++static void win_memory_fault_retry(CPUArchState *env, target_ulong address,
++    unsigned size, uint64_t value, uintptr_t retaddr,
++    uc_err error, uint64_t fault_address, bool *synced)
++{
++    struct uc_struct *uc = env->uc;
++    bool handled = win_memory_invalid(env, address, size, value, retaddr, error, synced);
++    if (uc->stop_request || uc->quit_request)
++        win_access_exit(uc, retaddr, *synced);
++    if (!handled)
++        win_memory_failure(env, retaddr, error, fault_address, *synced);
++}
++
++static void win_memory_invalidate(CPUArchState *env, target_ulong address,
++                                  unsigned size, uintptr_t retaddr);
++
++/**
++ * @brief 取得本次读、写或取指的实际内存视图，并处理取指的原生交接与故障。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param address 访问的 GUEST 线性起点。
++ * @param size 尝试在同一属性范围内覆盖的字节数。
++ * @param oi 携带 MMU 索引的访存操作描述。
++ * @param type 访问种类，决定取指归属及原生退出。
++ * @param value 发生访存故障时传给 hook 的值。
++ * @param retaddr 用于同步当前指令的已调整 JIT 返回位置，非 JIT 路径为 0。
++ * @param [in,out] synced 标记本条指令的逻辑 CPU 位置是否已经同步。
++ * @return 从 address 起属性一致的内存范围，覆盖不足时由调用方按实际分段访问。
++ */
++static memory_access_view_t win_memory_access(CPUArchState *env, target_ulong address,
++    unsigned size, TCGMemOpIdx oi, MMUAccessType type, uint64_t value,
++    uintptr_t retaddr, bool *synced)
++{
++    struct uc_struct *uc = env->uc;
++    uintptr_t mmu_idx = get_mmuidx(oi);
++    while (true) {
++        /* Every callback/guest return ends the previous fill's lifetime. */
++        tlb_fill(env_cpu(env), address, size, type, mmu_idx, retaddr);
++        CPUTLBEntry *entry = tlb_entry(env, mmu_idx, address);
++        uintptr_t index = tlb_index(env, mmu_idx, address);
++        CPUIOTLBEntry *io = &env_tlb(env)->d[mmu_idx].iotlb[index];
++        target_ulong page = address & TARGET_PAGE_MASK;
++        memory_access_view_t view = {
++            .base = address,
++            .size = io->win_size - (address - page),
++            .rw = (entry->addr_read != (target_ulong)-1 ? UC_PROT_READ : 0)
++                | (tlb_addr_write(entry) != (target_ulong)-1 ? UC_PROT_WRITE : 0),
++            .fetch = (memory_access_fetch_t)io->win_fetch,
++            .page = (memory_access_page_t)io->win_page,
++            .redirect = page == TIME_SHARED_PAGE || memory_access_teb_page(page),
++        };
++        if (type == MMU_INST_FETCH) {
++            switch (view.fetch) {
++            case MEMORY_ACCESS_FETCH_NATIVE:
++                uc_win_request_exit(uc);
++                win_access_exit(uc, retaddr, *synced);
++                break;
++            case MEMORY_ACCESS_FETCH_FAULT: {
++                uc_err error = view.page == MEMORY_ACCESS_PAGE_UNCOMMITTED
++                    ? UC_ERR_FETCH_UNMAPPED : UC_ERR_FETCH_PROT;
++                win_memory_fault_retry(env, address, size, value, retaddr,
++                    error, address, synced);
++                continue;
++            }
++            case MEMORY_ACCESS_FETCH_GUARD:
++            case MEMORY_ACCESS_FETCH_EMULATE:
++                break;
++            }
++        }
++        while (view.size < size) {
++            memory_access_view_t next = memory_access_query(view.base + view.size);
++            if (view.rw != next.rw || view.fetch != next.fetch ||
++                view.redirect != next.redirect || view.page != next.page) break;
++            view.size += next.size;
++        }
++        return view;
++    }
++}
++
++/**
++ * @brief 读取数据或指令字节，接管实例按实际页语义进行访问及回调。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 访问的 GUEST 线性起点。
++ * @param oi 提供本次访存的 MMU 索引和对齐规则。
++ * @param retaddr 用于恢复当前指令的 JIT 位置，非 JIT 路径为 0。
++ * @param op 用于解码读取字节的访问宽度和字节序。
++ * @param code_read 是否属于指令取指。
++ * @param full_load 普通 Unicorn 非对齐访问使用的完整读取入口。
++ * @param fragment 接管实例的分段读取，原始访问的读前事件只由外层发出。
++ * @return 按 op 解码的读取值。
++ */
+ static inline uint64_t
+ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+             uintptr_t retaddr, MemOp op, bool code_read,
+-            FullLoadHelper *full_load)
++            FullLoadHelper *full_load, bool fragment)
+ {
+     uintptr_t mmu_idx = get_mmuidx(oi);
+     uintptr_t index = tlb_index(env, mmu_idx, addr);
+@@ -1533,12 +1859,83 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+     MemoryRegion *mr;
+     bool synced = false;
+ 
++    /* An earlier completed access in this instruction may have requested exit. */
++    bool committed = uc->win && retaddr && cpu_loop_exit_requested(uc->cpu);
++
+     /* Handle CPU specific unaligned behaviour */
+     if (addr & ((1 << a_bits) - 1)) {
+         cpu_unaligned_access(env_cpu(env), addr, access_type,
+                              mmu_idx, retaddr);
+     }
+ 
++    if (uc->win) {
++        paddr = addr;
++        if (!code_read && !fragment) {
++            win_memory_hook(env, addr, size, UC_HOOK_MEM_READ_IDX,
++                UC_MEM_READ, 0, retaddr, &synced, committed);
++        }
++        if (!committed && (uc->stop_request || uc->quit_request)) {
++            win_access_exit(uc, retaddr, synced);
++        }
++win_load:;
++        memory_access_view_t view = win_memory_access(env, addr, size, oi, access_type,
++            0, retaddr, &synced);
++        if (view.size < size) {
++            res = 0;
++            for (unsigned i = 0; i < size; ++i) {
++                uint64_t byte = load_helper(env, addr + i,
++                    make_memop_idx(MO_UB, mmu_idx), retaddr, MO_UB, code_read, full_load, true);
++                unsigned shift = memop_big_endian(op) ? (size - 1 - i) * 8 : i * 8;
++                res |= byte << shift;
++            }
++            goto _out;
++        }
++        int watch = code_read ? 0 : cpu_watchpoint_address_matches(env_cpu(env), addr, size);
++        if (watch & BP_MEM_READ) {
++            cpu_check_watchpoint(env_cpu(env), addr, size,
++                env_tlb(env)->d[mmu_idx].iotlb[tlb_index(env, mmu_idx, addr)].attrs,
++                BP_MEM_READ, retaddr);
++        }
++        bool windows = view.page == MEMORY_ACCESS_PAGE_GUARD || view.page == MEMORY_ACCESS_PAGE_EXECUTE_ONLY;
++        if (!code_read && !windows && !(view.rw & UC_PROT_READ)) {
++            uc_err error = view.page == MEMORY_ACCESS_PAGE_UNCOMMITTED
++                ? UC_ERR_READ_UNMAPPED : UC_ERR_READ_PROT;
++            win_memory_fault_retry(env, addr, size, 0, retaddr, error, addr, &synced);
++            goto win_load;
++        }
++        if (windows) {
++            if (!synced && retaddr) {
++                cpu_restore_state(uc->cpu, retaddr, false);
++                synced = true;
++            }
++            uint64_t loaded = memory_access_guest_read(uc, addr, size);
++            if (code_read) {
++                region_info_t region = {0};
++                if (region_lookup(addr, &region) && !region.current_x) {
++                    win_memory_fault_retry(env, addr, size, 0, retaddr,
++                        UC_ERR_FETCH_PROT, addr, &synced);
++                    goto win_load;
++                }
++            }
++            res = load_memop(&loaded, op);
++        } else if (view.redirect) {
++            uint64_t loaded = memory_access_redirect_read(addr, size);
++            res = load_memop(&loaded, op);
++        } else {
++#if HOST_LONG_BITS == 32
++            if (addr > UINTPTR_MAX || size - 1 > UINTPTR_MAX - addr) {
++                uint64_t loaded = 0;
++                memory_read(addr, &loaded, size);
++                res = load_memop(&loaded, op);
++            } else
++#endif
++            {
++                res = load_memop((const void *)(uintptr_t)addr, op);
++            }
++        }
++        goto _out;
++    }
++
+     /* If the TLB entry is for a different page, reload and try again.  */
+     if (!tlb_hit(env->uc, tlb_addr, addr)) {
+         if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
+@@ -1846,8 +2243,13 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+ 
+ _out:
+     // Unicorn: callback on successful data read
+-    if (!code_read) {
+-        if (!uc->size_recur_mem) { // disabling read callback if in recursive call
++    if (uc->win) {
++        if (!code_read && !fragment) {
++            win_memory_hook(env, addr, size, UC_HOOK_MEM_READ_AFTER_IDX,
++                UC_MEM_READ_AFTER, res, retaddr, &synced, true);
++        }
++    } else if (!code_read) {
++        if (!uc->size_recur_mem) {
+             HOOK_FOREACH(uc, hook, UC_HOOK_MEM_READ_AFTER) {
+                 if (hook->to_delete)
+                     continue;
+@@ -1878,10 +2280,18 @@ _out:
+  * We don't bother with this widened value for SOFTMMU_CODE_ACCESS.
+  */
+ 
++/**
++ * @brief 读取一个无符号数据字节，按完整数据读取路径处理访存。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 数据读取的 GUEST 线性起点。
++ * @param oi 提供 MMU 视图索引和对齐约定的访存描述。
++ * @param retaddr 供访问异常或回调定位当前指令的 JIT 位置，非 JIT 调用传 0。
++ * @return 读取的 8 位值，零扩展至 64 位。
++ */
+ static uint64_t full_ldub_mmu(CPUArchState *env, target_ulong addr,
+                               TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+-    return load_helper(env, addr, oi, retaddr, MO_UB, false, full_ldub_mmu);
++    return load_helper(env, addr, oi, retaddr, MO_UB, false, full_ldub_mmu, false);
+ }
+ 
+ tcg_target_ulong helper_ret_ldub_mmu(CPUArchState *env, target_ulong addr,
+@@ -1890,11 +2300,19 @@ tcg_target_ulong helper_ret_ldub_mmu(CPUArchState *env, target_ulong addr,
+     return full_ldub_mmu(env, addr, oi, retaddr);
+ }
+ 
++/**
++ * @brief 以小端序读取 16 位无符号数据，按完整数据读取路径处理访存。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 数据读取的 GUEST 线性起点。
++ * @param oi 提供 MMU 视图索引和对齐约定的访存描述。
++ * @param retaddr 供访问异常或回调定位当前指令的 JIT 位置，非 JIT 调用传 0。
++ * @return 读取的 16 位值，零扩展至 64 位。
++ */
+ static uint64_t full_le_lduw_mmu(CPUArchState *env, target_ulong addr,
+                                  TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+     return load_helper(env, addr, oi, retaddr, MO_LEUW, false,
+-                       full_le_lduw_mmu);
++                       full_le_lduw_mmu, false);
+ }
+ 
+ tcg_target_ulong helper_le_lduw_mmu(CPUArchState *env, target_ulong addr,
+@@ -1903,11 +2321,19 @@ tcg_target_ulong helper_le_lduw_mmu(CPUArchState *env, target_ulong addr,
+     return full_le_lduw_mmu(env, addr, oi, retaddr);
+ }
+ 
++/**
++ * @brief 以大端序读取 16 位无符号数据，按完整数据读取路径处理访存。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 数据读取的 GUEST 线性起点。
++ * @param oi 提供 MMU 视图索引和对齐约定的访存描述。
++ * @param retaddr 供访问异常或回调定位当前指令的 JIT 位置，非 JIT 调用传 0。
++ * @return 读取的 16 位值，零扩展至 64 位。
++ */
+ static uint64_t full_be_lduw_mmu(CPUArchState *env, target_ulong addr,
+                                  TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+     return load_helper(env, addr, oi, retaddr, MO_BEUW, false,
+-                       full_be_lduw_mmu);
++                       full_be_lduw_mmu, false);
+ }
+ 
+ tcg_target_ulong helper_be_lduw_mmu(CPUArchState *env, target_ulong addr,
+@@ -1916,11 +2342,19 @@ tcg_target_ulong helper_be_lduw_mmu(CPUArchState *env, target_ulong addr,
+     return full_be_lduw_mmu(env, addr, oi, retaddr);
+ }
+ 
++/**
++ * @brief 以小端序读取 32 位无符号数据，按完整数据读取路径处理访存。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 数据读取的 GUEST 线性起点。
++ * @param oi 提供 MMU 视图索引和对齐约定的访存描述。
++ * @param retaddr 供访问异常或回调定位当前指令的 JIT 位置，非 JIT 调用传 0。
++ * @return 读取的 32 位值，零扩展至 64 位。
++ */
+ static uint64_t full_le_ldul_mmu(CPUArchState *env, target_ulong addr,
+                                  TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+     return load_helper(env, addr, oi, retaddr, MO_LEUL, false,
+-                       full_le_ldul_mmu);
++                       full_le_ldul_mmu, false);
+ }
+ 
+ tcg_target_ulong helper_le_ldul_mmu(CPUArchState *env, target_ulong addr,
+@@ -1929,11 +2363,19 @@ tcg_target_ulong helper_le_ldul_mmu(CPUArchState *env, target_ulong addr,
+     return full_le_ldul_mmu(env, addr, oi, retaddr);
+ }
+ 
++/**
++ * @brief 以大端序读取 32 位无符号数据，按完整数据读取路径处理访存。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 数据读取的 GUEST 线性起点。
++ * @param oi 提供 MMU 视图索引和对齐约定的访存描述。
++ * @param retaddr 供访问异常或回调定位当前指令的 JIT 位置，非 JIT 调用传 0。
++ * @return 读取的 32 位值，零扩展至 64 位。
++ */
+ static uint64_t full_be_ldul_mmu(CPUArchState *env, target_ulong addr,
+                                  TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+     return load_helper(env, addr, oi, retaddr, MO_BEUL, false,
+-                       full_be_ldul_mmu);
++                       full_be_ldul_mmu, false);
+ }
+ 
+ tcg_target_ulong helper_be_ldul_mmu(CPUArchState *env, target_ulong addr,
+@@ -1942,18 +2384,34 @@ tcg_target_ulong helper_be_ldul_mmu(CPUArchState *env, target_ulong addr,
+     return full_be_ldul_mmu(env, addr, oi, retaddr);
+ }
+ 
++/**
++ * @brief 为 TCG 的小端加载读取 64 位数据，按完整数据读取路径处理访存。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 数据读取的 GUEST 线性起点。
++ * @param oi 提供 MMU 视图索引和对齐约定的访存描述。
++ * @param retaddr 供访问异常或回调定位当前指令的 JIT 位置，非 JIT 调用传 0。
++ * @return 读取的 64 位值。
++ */
+ uint64_t helper_le_ldq_mmu(CPUArchState *env, target_ulong addr,
+                            TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+     return load_helper(env, addr, oi, retaddr, MO_LEQ, false,
+-                       helper_le_ldq_mmu);
++                       helper_le_ldq_mmu, false);
+ }
+ 
++/**
++ * @brief 为 TCG 的大端加载读取 64 位数据，按完整数据读取路径处理访存。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 数据读取的 GUEST 线性起点。
++ * @param oi 提供 MMU 视图索引和对齐约定的访存描述。
++ * @param retaddr 供访问异常或回调定位当前指令的 JIT 位置，非 JIT 调用传 0。
++ * @return 读取的 64 位值。
++ */
+ uint64_t helper_be_ldq_mmu(CPUArchState *env, target_ulong addr,
+                            TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+     return load_helper(env, addr, oi, retaddr, MO_BEQ, false,
+-                       helper_be_ldq_mmu);
++                       helper_be_ldq_mmu, false);
+ }
+ 
+ /*
+@@ -2152,6 +2610,15 @@ store_memop(void *haddr, uint64_t val, MemOp op)
+     }
+ }
+ 
++/**
++ * @brief 写入 GUEST 值，接管实例按实际页语义交付回调并失效覆盖的代码。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 访问的 GUEST 线性起点。
++ * @param val 要按 op 编码写入的值。
++ * @param oi 提供本次访存的 MMU 索引和对齐规则。
++ * @param retaddr 用于恢复当前指令的 JIT 位置，非 JIT 路径为 0。
++ * @param op 用于编码写入字节的访问宽度和字节序。
++ */
+ static inline void
+ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+              TCGMemOpIdx oi, uintptr_t retaddr, MemOp op)
+@@ -2172,12 +2639,89 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+     MemoryRegion *mr;
+     bool synced = false;
+ 
++    /* An earlier completed access in this instruction may have requested exit. */
++    bool committed = uc->win && retaddr && cpu_loop_exit_requested(uc->cpu);
++
+     /* Handle CPU specific unaligned behaviour */
+     if (addr & ((1 << a_bits) - 1)) {
+         cpu_unaligned_access(env_cpu(env), addr, MMU_DATA_STORE,
+                              mmu_idx, retaddr);
+     }
+ 
++    if (uc->win) {
++        win_memory_hook(env, addr, size, UC_HOOK_MEM_WRITE_IDX,
++            UC_MEM_WRITE, val, retaddr, &synced, committed);
++        if (!committed && (uc->stop_request || uc->quit_request)) {
++            win_access_exit(uc, retaddr, synced);
++        }
++win_store:;
++        /* Resolve the scalar operand before committing any of its bytes.
++         * Each view is borrowed only until a hook or native guest access. */
++        memory_access_view_t spans[8];
++        unsigned span_count = 0, offset = 0;
++        bool windows = false, redirected = false;
++        while (offset < size) {
++            memory_access_view_t view = win_memory_access(env, addr + offset,
++                size - offset, oi, MMU_DATA_STORE, val, retaddr, &synced);
++            if (view.page == MEMORY_ACCESS_PAGE_GUARD) {
++                windows = true;
++                break;
++            }
++            if (!(view.rw & UC_PROT_WRITE)) {
++                uc_err error = view.page == MEMORY_ACCESS_PAGE_UNCOMMITTED
++                    ? UC_ERR_WRITE_UNMAPPED : UC_ERR_WRITE_PROT;
++                win_memory_fault_retry(env, addr, size, val, retaddr,
++                    error, addr + offset, &synced);
++                goto win_store;
++            }
++            view.size = MIN(view.size, size - offset);
++            spans[span_count++] = view;
++            redirected |= view.redirect;
++            offset += view.size;
++        }
++        int watch = cpu_watchpoint_address_matches(env_cpu(env), addr, size);
++        if (watch & BP_MEM_WRITE) {
++            cpu_check_watchpoint(env_cpu(env), addr, size,
++                env_tlb(env)->d[mmu_idx].iotlb[tlb_index(env, mmu_idx, addr)].attrs,
++                BP_MEM_WRITE, retaddr);
++        }
++        win_memory_invalidate(env, addr, size, retaddr);
++        if (windows) {
++            if (!synced && retaddr) {
++                cpu_restore_state(uc->cpu, retaddr, false);
++                synced = true;
++            }
++            uint64_t stored = 0;
++            store_memop(&stored, val, op);
++            memory_access_guest_write(uc, addr, size, stored);
++        } else if (redirected) {
++            uint64_t stored = 0;
++            store_memop(&stored, val, op);
++            for (unsigned i = 0, shift = 0; i < span_count; ++i) {
++                memory_access_view_t *span = &spans[i];
++                if (span->redirect) {
++                    memory_access_redirect_write(span->base, span->size,
++                        stored >> (shift * 8));
++                } else {
++                    memory_write(span->base, (const char *)&stored + shift, span->size);
++                }
++                shift += span->size;
++            }
++        } else {
++#if HOST_LONG_BITS == 32
++            if (addr > UINTPTR_MAX || size - 1 > UINTPTR_MAX - addr) {
++                uint64_t stored = 0;
++                store_memop(&stored, val, op);
++                memory_write(addr, &stored, size);
++            } else
++#endif
++            {
++                store_memop((void *)(uintptr_t)addr, val, op);
++            }
++        }
++        return;
++    }
++
+     /* If the TLB entry is for a different page, reload and try again.  */
+     if (!tlb_hit(env->uc, tlb_addr, addr)) {
+         if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
+@@ -2451,42 +2995,98 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+     store_memop(haddr, val, op);
+ }
+ 
++/**
++ * @brief 为 TCG 写入一个数据字节，按完整数据写入路径处理访存。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 数据写入的 GUEST 线性起点。
++ * @param val 要写入的 8 位值。
++ * @param oi 提供 MMU 视图索引和对齐约定的访存描述。
++ * @param retaddr 供访问异常、回调或代码失效定位当前指令的 JIT 位置。
++ */
+ void helper_ret_stb_mmu(CPUArchState *env, target_ulong addr, uint8_t val,
+                         TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+     store_helper(env, addr, val, oi, retaddr, MO_UB);
+ }
+ 
++/**
++ * @brief 为 TCG 以小端序写入 16 位数据，按完整数据写入路径处理访存。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 数据写入的 GUEST 线性起点。
++ * @param val 要写入的 16 位值。
++ * @param oi 提供 MMU 视图索引和对齐约定的访存描述。
++ * @param retaddr 供访问异常、回调或代码失效定位当前指令的 JIT 位置。
++ */
+ void helper_le_stw_mmu(CPUArchState *env, target_ulong addr, uint16_t val,
+                        TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+     store_helper(env, addr, val, oi, retaddr, MO_LEUW);
+ }
+ 
++/**
++ * @brief 为 TCG 以大端序写入 16 位数据，按完整数据写入路径处理访存。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 数据写入的 GUEST 线性起点。
++ * @param val 要写入的 16 位值。
++ * @param oi 提供 MMU 视图索引和对齐约定的访存描述。
++ * @param retaddr 供访问异常、回调或代码失效定位当前指令的 JIT 位置。
++ */
+ void helper_be_stw_mmu(CPUArchState *env, target_ulong addr, uint16_t val,
+                        TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+     store_helper(env, addr, val, oi, retaddr, MO_BEUW);
+ }
+ 
++/**
++ * @brief 为 TCG 以小端序写入 32 位数据，按完整数据写入路径处理访存。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 数据写入的 GUEST 线性起点。
++ * @param val 要写入的 32 位值。
++ * @param oi 提供 MMU 视图索引和对齐约定的访存描述。
++ * @param retaddr 供访问异常、回调或代码失效定位当前指令的 JIT 位置。
++ */
+ void helper_le_stl_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
+                        TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+     store_helper(env, addr, val, oi, retaddr, MO_LEUL);
+ }
+ 
++/**
++ * @brief 为 TCG 以大端序写入 32 位数据，按完整数据写入路径处理访存。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 数据写入的 GUEST 线性起点。
++ * @param val 要写入的 32 位值。
++ * @param oi 提供 MMU 视图索引和对齐约定的访存描述。
++ * @param retaddr 供访问异常、回调或代码失效定位当前指令的 JIT 位置。
++ */
+ void helper_be_stl_mmu(CPUArchState *env, target_ulong addr, uint32_t val,
+                        TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+     store_helper(env, addr, val, oi, retaddr, MO_BEUL);
+ }
+ 
++/**
++ * @brief 为 TCG 以小端序写入 64 位数据，按完整数据写入路径处理访存。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 数据写入的 GUEST 线性起点。
++ * @param val 要写入的 64 位值。
++ * @param oi 提供 MMU 视图索引和对齐约定的访存描述。
++ * @param retaddr 供访问异常、回调或代码失效定位当前指令的 JIT 位置。
++ */
+ void helper_le_stq_mmu(CPUArchState *env, target_ulong addr, uint64_t val,
+                        TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+     store_helper(env, addr, val, oi, retaddr, MO_LEQ);
+ }
+ 
++/**
++ * @brief 为 TCG 以大端序写入 64 位数据，按完整数据写入路径处理访存。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 数据写入的 GUEST 线性起点。
++ * @param val 要写入的 64 位值。
++ * @param oi 提供 MMU 视图索引和对齐约定的访存描述。
++ * @param retaddr 供访问异常、回调或代码失效定位当前指令的 JIT 位置。
++ */
+ void helper_be_stq_mmu(CPUArchState *env, target_ulong addr, uint64_t val,
+                        TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+@@ -2497,6 +3097,15 @@ void helper_be_stq_mmu(CPUArchState *env, target_ulong addr, uint64_t val,
+  * Store Helpers for cpu_ldst.h
+  */
+ 
++/**
++ * @brief 将 cpu_ldst 接口给出的操作和 MMU 索引组合后交给完整写入路径。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 写入起始的 GUEST 线性地址。
++ * @param val 待写值，写入宽度由 op 决定。
++ * @param mmu_idx 本次访问的 MMU 视图索引。
++ * @param retaddr 供访问异常恢复指令的 JIT 位置，非 JIT 调用传 0。
++ * @param op 本次写入的宽度、字节序及对齐约定。
++ */
+ static inline void
+ cpu_store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+                  int mmu_idx, uintptr_t retaddr, MemOp op) // qq
+@@ -2575,8 +3184,258 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+     cpu_stq_data_ra(env, ptr, val, 0);
+ }
+ 
+-/* First set of helpers allows passing in of OI and RETADDR.  This makes
+-   them callable from other helpers.  */
++/* WinUc shared real-memory RMW. Other Uc instances keep atomic_mmu_lookup. */
++typedef enum win_atomic_op {
++    WIN_ATOMIC_CMPXCHG,
++    WIN_ATOMIC_XCHG,
++    WIN_ATOMIC_ADD,
++    WIN_ATOMIC_AND,
++    WIN_ATOMIC_OR,
++    WIN_ATOMIC_XOR,
++    WIN_ATOMIC_SMIN,
++    WIN_ATOMIC_UMIN,
++    WIN_ATOMIC_SMAX,
++    WIN_ATOMIC_UMAX,
++} win_atomic_op_t;
++
++typedef struct win_atomic_result {
++    runtime_atomic_value_t old_value, new_value;
++} win_atomic_result_t;
++
++/**
++ * @brief 比较原子操作所用数值的两段位模式。
++ * @param a 第一个低高 64 位数值。
++ * @param b 第二个低高 64 位数值。
++ * @return 两段均相同时为 true。
++ */
++static bool win_atomic_equal(runtime_atomic_value_t a, runtime_atomic_value_t b)
++{
++    return a.lo == b.lo && a.hi == b.hi;
++}
++
++/**
++ * @brief 在 GUEST 操作数顺序与底层实际内存字节序之间转换值。
++ * @param value 待转换的原子操作数。
++ * @param size 操作数占用的字节数，可为 1、2、4、8 或 16。
++ * @param op MO_BSWAP 决定是否交换字节。
++ * @return 转换后的值。
++ */
++static runtime_atomic_value_t win_atomic_endian(runtime_atomic_value_t value,
++                                           unsigned size, MemOp op)
++{
++    if (op & MO_BSWAP) {
++        switch (size) {
++        case 1: break;
++        case 2: value.lo = bswap16(value.lo); break;
++        case 4: value.lo = bswap32(value.lo); break;
++        case 8: value.lo = bswap64(value.lo); break;
++        case 16: {
++            uint64_t low = bswap64(value.hi);
++            value.hi = bswap64(value.lo);
++            value.lo = low;
++            break;
++        }
++        }
++    }
++    return value;
++}
++
++/**
++ * @brief 用观察值和 GUEST 操作数计算原子访存结果。
++ * @param operation 比较交换、交换或指定的读改写运算。
++ * @param old 从共享内存观察到的 GUEST 顺序的旧值。
++ * @param compare 比较交换使用的期望值。
++ * @param value 待交换的值或读改写的输入操作数。
++ * @param size 运算宽度，以字节为单位。
++ * @return 该指令完成后的值，比较不匹配时保留旧值。
++ */
++static runtime_atomic_value_t win_atomic_new(win_atomic_op_t operation,
++    runtime_atomic_value_t old, runtime_atomic_value_t compare,
++    runtime_atomic_value_t value, unsigned size)
++{
++    runtime_atomic_value_t result = old;
++    unsigned bits = size * 8;
++    switch (operation) {
++    case WIN_ATOMIC_CMPXCHG:
++        result = win_atomic_equal(old, compare) ? value : old;
++        break;
++    case WIN_ATOMIC_XCHG: result = value; break;
++    case WIN_ATOMIC_ADD: result.lo = old.lo + value.lo; break;
++    case WIN_ATOMIC_AND: result.lo = old.lo & value.lo; break;
++    case WIN_ATOMIC_OR: result.lo = old.lo | value.lo; break;
++    case WIN_ATOMIC_XOR: result.lo = old.lo ^ value.lo; break;
++    case WIN_ATOMIC_SMIN:
++        result = sextract64(old.lo, 0, bits) < sextract64(value.lo, 0, bits) ? old : value;
++        break;
++    case WIN_ATOMIC_UMIN: result = old.lo < value.lo ? old : value; break;
++    case WIN_ATOMIC_SMAX:
++        result = sextract64(old.lo, 0, bits) > sextract64(value.lo, 0, bits) ? old : value;
++        break;
++    case WIN_ATOMIC_UMAX: result = old.lo > value.lo ? old : value; break;
++    }
++    if (size < 8) {
++        result.lo &= MAKE_64BIT_MASK(0, bits);
++    }
++    return result;
++}
++
++/**
++ * @brief 按真实页视图选择是否可直接访问此原子操作的地址。
++ * @param env 调用方的逻辑 CPU，选择直接路径时只消费进程共享页视图。
++ * @param address 原子操作的 GUEST 线性地址。
++ * @param size 原子操作宽度，以字节为单位。
++ * @return 访问对齐、落在同质范围内且该范围可读写并无改道时为 true。
++ */
++static bool win_atomic_direct_page(CPUArchState *env, target_ulong address,
++                                   unsigned size)
++{
++    memory_access_view_t view = memory_access_query(address);
++    return (view.rw & (UC_PROT_READ | UC_PROT_WRITE)) == (UC_PROT_READ | UC_PROT_WRITE) &&
++           !view.redirect && !(address & (size - 1)) && size <= view.size;
++}
++
++/**
++ * @brief 按实际写入范围逐页失效相交的翻译块，保留当前指令的 SMC 重译语义。
++ * @param env 提供当前 GUEST 逻辑 CPU 和代码页归属。
++ * @param address 待写入的 GUEST 线性起点。
++ * @param size 本次写入的字节数。
++ * @param retaddr 当前指令对应的已调整 JIT 返回位置，用于恢复精确 SMC 现场。
++ */
++static void win_memory_invalidate(CPUArchState *env, target_ulong address,
++                                  unsigned size, uintptr_t retaddr)
++{
++    struct uc_struct *uc = env->uc;
++    while (size) {
++        target_ulong page = address & TARGET_PAGE_MASK;
++        unsigned page_remaining = TARGET_PAGE_SIZE - (address - page);
++        unsigned span = MIN(size, page_remaining);
++
++        if (uc_win_page_has_code(uc, page)) {
++            struct page_collection *pages = page_collection_lock(uc, address, address + span);
++            target_ulong start = address;
++            unsigned remaining = span;
++            while (remaining) {
++                /* Cover exactly the bytes written using the fast SMC interface's
++                 * naturally aligned chunks of at most eight bytes. */
++                unsigned chunk = 8;
++                while (chunk > remaining || (start & (chunk - 1))) {
++                    chunk >>= 1;
++                }
++                tb_invalidate_phys_page_fast(uc, pages, start, chunk, retaddr);
++                start += chunk;
++                remaining -= chunk;
++            }
++            page_collection_unlock(pages);
++        }
++        address += span;
++        size -= span;
++    }
++}
++
++/* One actual shared-memory CAS, preserving the managed fault path. */
++/**
++ * @brief 在真实共享地址上执行一次 CAS，按页访问语义选择直接执行或 Windows 故障路径。
++ * @param env 当前 GUEST 逻辑 CPU，用于故障路径的指令恢复。
++ * @param address 实际原子访问的 GUEST 线性地址。
++ * @param size 比较交换的字节宽度。
++ * @param retaddr 用于故障路径的已调整 JIT 返回位置。
++ * @param compare 按实际内存字节序排列的期望值。
++ * @param value 按实际内存字节序排列的待写值。
++ * @param [out] observed 按实际内存字节序交付 CAS 观察到的原值。
++ */
++static void win_atomic_cas(CPUArchState *env, target_ulong address,
++    unsigned size, uintptr_t retaddr, const runtime_atomic_value_t *compare,
++    const runtime_atomic_value_t *value, runtime_atomic_value_t *observed)
++{
++    if (win_atomic_direct_page(env, address, size)) {
++        runtime_atomic_cmpxchg_direct(address, size, compare, value, observed);
++    } else {
++        cpu_restore_state(env->uc->cpu, retaddr, false);
++        runtime_atomic_cmpxchg_probe(address, size, compare, value, observed);
++    }
++}
++
++/**
++ * @brief 执行接管实例真实内存的原子访存，按提交时点交付访问回调。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param address 实际原子访问的 GUEST 线性地址。
++ * @param size 原子访问宽度，以字节为单位。
++ * @param operation 比较交换、交换或具体的读改写运算。
++ * @param compare 比较交换的期望值，使用 GUEST 操作数顺序。
++ * @param value 待写值或读改写输入，使用 GUEST 操作数顺序。
++ * @param oi 编码字节序等属性的访存操作描述。
++ * @param retaddr 生成代码交付的返回位置，函数内按 GETPC_ADJ 调整。
++ * @return GUEST 操作数顺序的观察值和指令完成后的值。
++ */
++static win_atomic_result_t win_atomic_memory(CPUArchState *env,
++    target_ulong address, unsigned size, win_atomic_op_t operation,
++    runtime_atomic_value_t compare, runtime_atomic_value_t value,
++    TCGMemOpIdx oi, uintptr_t retaddr)
++{
++    struct uc_struct *uc = env->uc;
++    MemOp op = get_memop(oi);
++    runtime_atomic_value_t zero = {0}, candidate = {0};
++    win_atomic_result_t result = {0};
++    bool synced = false;
++    retaddr -= GETPC_ADJ;
++    /* Code invalidation may restart the instruction; no user event/commit yet. */
++    win_memory_invalidate(env, address, size, retaddr);
++    win_memory_hook(env, address, size, UC_HOOK_MEM_READ_IDX, UC_MEM_READ, 0,
++                    retaddr + GETPC_ADJ, &synced, false);
++    if (uc->stop_request || uc->quit_request) {
++        win_access_exit(uc, retaddr, synced);
++    }
++    if (operation == WIN_ATOMIC_CMPXCHG) {
++        runtime_atomic_value_t physical_compare = win_atomic_endian(compare, size, op);
++        runtime_atomic_value_t physical_value = win_atomic_endian(value, size, op);
++        /* The guest already supplies both operands. A mismatching comparison
++         * completes this instruction with the observed value; it is not a retry. */
++        win_atomic_cas(env, address, size, retaddr,
++                       &physical_compare, &physical_value, &candidate);
++        result.old_value = win_atomic_endian(candidate, size, op);
++        result.new_value = win_atomic_new(operation, result.old_value, compare, value, size);
++    } else {
++        win_atomic_cas(env, address, size, retaddr, &zero, &zero, &candidate);
++        while (true) {
++            result.old_value = win_atomic_endian(candidate, size, op);
++            result.new_value = win_atomic_new(operation, result.old_value, compare, value, size);
++            runtime_atomic_value_t physical = win_atomic_endian(result.new_value, size, op);
++            runtime_atomic_value_t observed = {0};
++            win_atomic_cas(env, address, size, retaddr, &candidate, &physical, &observed);
++            if (win_atomic_equal(observed, candidate)) break;
++            candidate = observed;
++        }
++    }
++    win_memory_hook(env, address, size, UC_HOOK_MEM_READ_AFTER_IDX, UC_MEM_READ_AFTER,
++                    result.old_value.lo, retaddr + GETPC_ADJ, &synced, true);
++    win_memory_hook(env, address, size, UC_HOOK_MEM_WRITE_IDX, UC_MEM_WRITE,
++                    result.new_value.lo, retaddr + GETPC_ADJ, &synced, true);
++    return result;
++}
++
++#if defined(CONFIG_WIN32)
++/**
++ * @brief 在接管实例的真实内存执行 16 字节原子比较交换，并由统一原子路径交付访存结果。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param address 16 字节操作数的 GUEST 线性起点。
++ * @param compare 用于匹配当前内存值的 128 位期望值。
++ * @param value 比较成功时写入的 128 位新值。
++ * @param retaddr 来自生成代码的返回位置，供原子路径恢复当前指令。
++ * @return 比较交换观察到的原 128 位值。
++ */
++Int128 uc_win_atomic_cmpxchg16(CPUArchState *env, target_ulong address,
++                              Int128 compare, Int128 value, uintptr_t retaddr)
++{
++    TCGMemOpIdx oi = make_memop_idx(MO_TEQ | MO_ALIGN_16, cpu_mmu_index(env, false));
++    win_atomic_result_t result = win_atomic_memory(env, address, 16, WIN_ATOMIC_CMPXCHG,
++        (runtime_atomic_value_t){int128_getlo(compare), int128_gethi(compare)},
++        (runtime_atomic_value_t){int128_getlo(value), int128_gethi(value)}, oi, retaddr);
++    return int128_make128(result.old_value.lo, result.old_value.hi);
++}
++#endif
++
++/* 从其他 helper 调用的原子入口显式接收 oi 和 retaddr，分别交付
++ * MMU 访存描述及用于恢复 GUEST 指令的 JIT 返回位置。 */
+ 
+ #define EXTRA_ARGS     , TCGMemOpIdx oi, uintptr_t retaddr
+ #define ATOMIC_NAME(X) \
+@@ -2585,6 +3444,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+ #define ATOMIC_MMU_LOOKUP atomic_mmu_lookup(env, addr, oi, retaddr)
+ #define ATOMIC_MMU_CLEANUP
+ #define ATOMIC_MMU_IDX   get_mmuidx(oi)
++#define WIN_ATOMIC_RETADDR retaddr
+ 
+ #define DATA_SIZE 1
+ #include "atomic_template.h"
+@@ -2595,7 +3455,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+ #define DATA_SIZE 4
+ #include "atomic_template.h"
+ 
+-#ifdef CONFIG_ATOMIC64
++#if defined(CONFIG_ATOMIC64) || defined(CONFIG_WIN32)
+ #define DATA_SIZE 8
+ #include "atomic_template.h"
+ #endif
+@@ -2605,11 +3465,13 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+ #include "atomic_template.h"
+ #endif
+ 
+-/* Second set of helpers are directly callable from TCG as helpers.  */
++/* TCG 直接调用的原子入口接收 oi，并通过 GETPC() 取得自身调用点。 */
+ 
+ #undef EXTRA_ARGS
+ #undef ATOMIC_NAME
+ #undef ATOMIC_MMU_LOOKUP
++#undef WIN_ATOMIC_RETADDR
++#define WIN_ATOMIC_RETADDR GETPC()
+ #define EXTRA_ARGS         , TCGMemOpIdx oi
+ #define ATOMIC_NAME(X)     HELPER(glue(glue(atomic_ ## X, SUFFIX), END))
+ #define ATOMIC_MMU_LOOKUP  atomic_mmu_lookup(env, addr, oi, GETPC())
+@@ -2623,7 +3485,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+ #define DATA_SIZE 4
+ #include "atomic_template.h"
+ 
+-#ifdef CONFIG_ATOMIC64
++#if defined(CONFIG_ATOMIC64) || defined(CONFIG_WIN32)
+ #define DATA_SIZE 8
+ #include "atomic_template.h"
+ #endif
+@@ -2631,10 +3493,18 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+ 
+ /* Code access functions.  */
+ 
++/**
++ * @brief 读取一个指令字节，经取指路径应用执行权限和原生交接语义。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 指令读取的 GUEST 线性起点。
++ * @param oi 提供取指 MMU 视图索引与对齐约定的访存描述。
++ * @param retaddr 恢复当前指令用的 JIT 位置，译码阶段传 0。
++ * @return 读取的 8 位值，零扩展至 64 位。
++ */
+ static uint64_t full_ldub_code(CPUArchState *env, target_ulong addr,
+                                TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+-    return load_helper(env, addr, oi, retaddr, MO_8, true, full_ldub_code);
++    return load_helper(env, addr, oi, retaddr, MO_8, true, full_ldub_code, false);
+ }
+ 
+ uint32_t cpu_ldub_code(CPUArchState *env, abi_ptr addr)
+@@ -2643,10 +3513,18 @@ uint32_t cpu_ldub_code(CPUArchState *env, abi_ptr addr)
+     return full_ldub_code(env, addr, oi, 0);
+ }
+ 
++/**
++ * @brief 按目标架构字节序读取 16 位指令数据，经取指路径应用执行权限和原生交接语义。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 指令读取的 GUEST 线性起点。
++ * @param oi 提供取指 MMU 视图索引与对齐约定的访存描述。
++ * @param retaddr 恢复当前指令用的 JIT 位置，译码阶段传 0。
++ * @return 读取的 16 位值，零扩展至 64 位。
++ */
+ static uint64_t full_lduw_code(CPUArchState *env, target_ulong addr,
+                                TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+-    return load_helper(env, addr, oi, retaddr, MO_TEUW, true, full_lduw_code);
++    return load_helper(env, addr, oi, retaddr, MO_TEUW, true, full_lduw_code, false);
+ }
+ 
+ uint32_t cpu_lduw_code(CPUArchState *env, abi_ptr addr)
+@@ -2655,10 +3533,18 @@ uint32_t cpu_lduw_code(CPUArchState *env, abi_ptr addr)
+     return full_lduw_code(env, addr, oi, 0);
+ }
+ 
++/**
++ * @brief 按目标架构字节序读取 32 位指令数据，经取指路径应用执行权限和原生交接语义。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 指令读取的 GUEST 线性起点。
++ * @param oi 提供取指 MMU 视图索引与对齐约定的访存描述。
++ * @param retaddr 恢复当前指令用的 JIT 位置，译码阶段传 0。
++ * @return 读取的 32 位值，零扩展至 64 位。
++ */
+ static uint64_t full_ldl_code(CPUArchState *env, target_ulong addr,
+                               TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+-    return load_helper(env, addr, oi, retaddr, MO_TEUL, true, full_ldl_code);
++    return load_helper(env, addr, oi, retaddr, MO_TEUL, true, full_ldl_code, false);
+ }
+ 
+ uint32_t cpu_ldl_code(CPUArchState *env, abi_ptr addr)
+@@ -2667,10 +3553,18 @@ uint32_t cpu_ldl_code(CPUArchState *env, abi_ptr addr)
+     return full_ldl_code(env, addr, oi, 0);
+ }
+ 
++/**
++ * @brief 按目标架构字节序读取 64 位指令数据，经取指路径应用执行权限和原生交接语义。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param addr 指令读取的 GUEST 线性起点。
++ * @param oi 提供取指 MMU 视图索引与对齐约定的访存描述。
++ * @param retaddr 恢复当前指令用的 JIT 位置，译码阶段传 0。
++ * @return 读取的 64 位值。
++ */
+ static uint64_t full_ldq_code(CPUArchState *env, target_ulong addr,
+                               TCGMemOpIdx oi, uintptr_t retaddr)
+ {
+-    return load_helper(env, addr, oi, retaddr, MO_TEQ, true, full_ldq_code);
++    return load_helper(env, addr, oi, retaddr, MO_TEQ, true, full_ldq_code, false);
+ }
+ 
+ uint64_t cpu_ldq_code(CPUArchState *env, abi_ptr addr)

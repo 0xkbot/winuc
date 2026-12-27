@@ -7,6 +7,8 @@ import sys
 import tempfile
 
 
+# 功能：将补丁后的 Python 绑定与对应 DLL 打包成 Windows wheel，并输出到 dist。
+# 命令行参数 --arch：已构建 DLL 的目标位数（x86 或 x64），决定 wheel 的平台标记。
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", required=True, help="x64 or x86")

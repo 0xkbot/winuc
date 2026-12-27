@@ -1,0 +1,135 @@
+diff --git a/qemu/util/qemu-thread-win32.c b/qemu/util/qemu-thread-win32.c
+index 3a85e6a..7484833 100644
+--- a/qemu/util/qemu-thread-win32.c
++++ b/qemu/util/qemu-thread-win32.c
+@@ -13,6 +13,8 @@
+ #include "qemu-common.h"
+ #include "qemu/thread.h"
++#include "backend/common/trace.h"
+ #include <process.h>
++#include <errno.h>
+ #include <assert.h>
+ #include <limits.h>
+ 
+@@ -41,6 +43,7 @@ struct QemuThreadData {
+     void             *ret;
+     CRITICAL_SECTION  cs;
+     struct uc_struct *uc;
++    HANDLE            managed_handle; /* WinUc timer join owns the original thread handle. */
+ };
+ 
+ static unsigned __stdcall win32_start_routine(void *arg)
+@@ -58,6 +61,11 @@ static unsigned __stdcall win32_start_routine(void *arg)
+     abort();
+ }
+ 
++/**
++ * @brief 发布可等待线程的结果并沿 Windows CRT 结束当前线程。
++ * @param uc 持有当前线程数据的 Uc。
++ * @param arg 供等待方读取的线程函数结果。
++ */
+ void qemu_thread_exit(struct uc_struct *uc, void *arg)
+ {
+     QemuThreadData *data = uc->qemu_thread_data;
+@@ -65,13 +73,20 @@ void qemu_thread_exit(struct uc_struct *uc, void *arg)
+     if (data) {
+         assert(data->mode != QEMU_THREAD_DETACHED);
+         data->ret = arg;
+-        EnterCriticalSection(&data->cs);
+-        data->exited = true;
+-        LeaveCriticalSection(&data->cs);
++        if (!uc->win) {
++            EnterCriticalSection(&data->cs);
++            data->exited = true;
++            LeaveCriticalSection(&data->cs);
++        }
+     }
+     _endthreadex(0);
+ }
+ 
++/**
++ * @brief 等待线程结束并回收本次调用的线程数据。受管计时线程使用创建时保留的原句柄。
++ * @param thread 包含线程身份及可等待数据的对象。
++ * @return 线程函数发布的结果，没有可等待数据时返回 NULL。
++ */
+ void *qemu_thread_join(QemuThread *thread)
+ {
+     QemuThreadData *data;
+@@ -82,27 +97,39 @@ void *qemu_thread_join(QemuThread *thread)
+     if (!data) {
+         return NULL;
+     }
+-    /*
+-     * Because multiple copies of the QemuThread can exist via
+-     * qemu_thread_get_self, we need to store a value that cannot
+-     * leak there.  The simplest, non racy way is to store the TID,
+-     * discard the handle that _beginthreadex gives back, and
+-     * get another copy of the handle here.
+-     */
+-    handle = qemu_thread_get_handle(thread);
+-    if (handle) {
+-        WaitForSingleObject(handle, INFINITE);
+-        CloseHandle(handle);
++    if (data->uc->win) {
++        handle = data->managed_handle;
++        if (WaitForSingleObject(handle, INFINITE) == WAIT_FAILED)
++            trace_failure_fatal("runtime_failure operation=WaitForSingleObject(timeout thread) error=%u", (unsigned)GetLastError());
++        if (!CloseHandle(handle))
++            trace_failure_fatal("runtime_failure operation=CloseHandle(timeout thread) error=%u", (unsigned)GetLastError());
++    } else {
++        /* A copied QemuThread can still look up the ordinary thread by TID. */
++        handle = qemu_thread_get_handle(thread);
++        if (handle) {
++            WaitForSingleObject(handle, INFINITE);
++            CloseHandle(handle);
++        }
++        DeleteCriticalSection(&data->cs);
+     }
+     ret = data->ret;
+     assert(data->mode != QEMU_THREAD_DETACHED);
+-    DeleteCriticalSection(&data->cs);
+     data->uc->qemu_thread_data = NULL;
+     g_free(data);
+     data = NULL;
+     return ret;
+ }
+ 
++/**
++ * @brief 创建 Win32 工作线程，可等待的受管线程将原线程句柄交给 qemu_thread_join。
++ * @param uc 保存线程数据的 Uc。
++ * @param thread 接收 Windows 线程身份和可等待数据的对象。
++ * @param name 保留为 QEMU 线程命名参数，此实现不读取。
++ * @param start_routine 在新线程中调用的函数。
++ * @param arg 传给线程函数的实参。
++ * @param mode 决定线程是否可等待。
++ * @return 成功时为 0，创建失败沿对应调用路径处理。
++ */
+ int qemu_thread_create(struct uc_struct *uc, QemuThread *thread, const char *name,
+                        void *(*start_routine)(void *),
+                        void *arg, int mode)
+@@ -119,18 +146,23 @@ int qemu_thread_create(struct uc_struct *uc, QemuThread *thread, const char *nam
+ 
+     uc->qemu_thread_data = data;
+ 
+-    if (data->mode != QEMU_THREAD_DETACHED) {
++    if (!uc->win && data->mode != QEMU_THREAD_DETACHED) {
+         InitializeCriticalSection(&data->cs);
+     }
+ 
+     hThread = (HANDLE) _beginthreadex(NULL, 0, win32_start_routine,
+                                       data, 0, &thread->tid);
+     if (!hThread) {
++        if (uc->win)
++            trace_failure_fatal("runtime_failure operation=_beginthreadex(timeout) errno=%d", errno);
+         error_exit(GetLastError(), __func__);
+         return -1;
+     }
+ 
+-    CloseHandle(hThread);
++    if (uc->win && mode == QEMU_THREAD_JOINABLE)
++        data->managed_handle = hThread;
++    else
++        CloseHandle(hThread);
+     thread->data = (mode == QEMU_THREAD_DETACHED) ? NULL : data;
+ 
+     return 0;

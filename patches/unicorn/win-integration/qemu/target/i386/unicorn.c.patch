@@ -1,0 +1,629 @@
+diff --git a/qemu/target/i386/unicorn.c b/qemu/target/i386/unicorn.c
+index 1e79b94..7ef6c5b 100644
+--- a/qemu/target/i386/unicorn.c
++++ b/qemu/target/i386/unicorn.c
+@@ -8,6 +8,12 @@
+ #include "unicorn_common.h"
+ #include <unicorn/x86.h> /* needed for uc_x86_mmr */
+ #include "unicorn.h"
++#include "backend/runtime/context/state.h"
++#if !defined(_WIN64)
++#include "backend/runtime/memory/memory.h"
++#include "backend/runtime/wow64/memory/memory.h"
++#endif
++#include "backend/runtime/execute.h"
+ 
+ #define FPST(n) (env->fpregs[(env->fpstt + (n)) & 7].d)
+ 
+@@ -43,6 +49,10 @@ static uint64_t x86_get_pc(struct uc_struct *uc)
+     }
+ }
+ 
++/**
++ * @brief 回收 x86 CPU 的翻译资源、型号数据和接管实例自有 GDT。
++ * @param ctx 关联待释放实例的 TCG 上下文，以通用回调原型传入。
++ */
+ static void x86_release(void *ctx)
+ {
+     int i;
+@@ -63,6 +73,7 @@ static void x86_release(void *ctx)
+     }
+ 
+     free(xcc->model);
++    g_free(tcg_ctx->uc->win_gdt);
+ }
+ 
+ static void reg_reset(struct uc_struct *uc)
+@@ -234,12 +245,91 @@ static int x86_msr_write(CPUX86State *env, uc_x86_msr *msr)
+     return 0;
+ }
+ 
++/* Owned descriptor bytes are relative to the context allocation. Keep no raw
++ * self pointer in serialized CPU data; Python moves these bytes when unpickling. */
++/**
++ * @brief 在寄存器操作针对离线快照时，由 CPU 数据首址定位其容器。
++ * @param env 当前 CPU 数据首址，可来自活动 Uc 或快照。
++ * @param mode 含 UC_MODE_WIN_CONTEXT 的寄存器访问模式。
++ * @return 离线快照的借用地址，活动 Uc 数据返回 NULL。
++ */
++static uc_context *win_register_context(void *env, int mode)
++{
++    return mode & UC_MODE_WIN_CONTEXT ? (uc_context *)((char *)env - offsetof(uc_context, data)) : NULL;
++}
++
++/**
++ * @brief 以快照实际位置解释其内嵌私有 GDT 的地址，支持序列化后搬移。
++ * @param context 同时保存 CPU 数据和自有描述符字节的快照。
++ * @return 快照自有 GDT 在当前地址空间中的基址。
++ */
++static uint64_t win_context_gdt_base(uc_context *context)
++{
++    return (uintptr_t)(context->data + offsetof(CPUX86State, end_reset_fields));
++}
++
++/**
++ * @brief 设置逻辑 GDTR 基址，并为快照记录其是否引用自身的 GDT。
++ * @param env 接受 GDTR 更新的 CPU 数据。
++ * @param context 当前离线快照，更新活动 Uc 时为 NULL。
++ * @param base 请求写入 GDTR 的数值基址。
++ */
++static void win_write_gdt_base(CPUX86State *env, uc_context *context, uint64_t base)
++{
++    if (context != NULL) {
++        context->mode &= ~UC_MODE_WIN_PRIVATE_GDT;
++        if (base == win_context_gdt_base(context)) {
++            context->mode |= UC_MODE_WIN_PRIVATE_GDT;
++            base = 0;
++        }
++    }
++    env->gdt.base = base;
++}
++
++/* Select the data accessor for this ID only. Existing x86 aliases keep
++ * their original write semantics and buffer sizes in both Uc and snapshots. */
++/**
++ * @brief 按当前寄存器 ID 选择原始 x86 或扩展 AMD64 数据访问规则。
++ * @param mode 创建模式及 Windows 接管、快照相关模式位。
++ * @param regid 公开 Unicorn 寄存器编号。
++ * @return 用于本项数据访问的 Unicorn 模式。
++ */
++static int win_register_mode(int mode, unsigned int regid)
++{
++    int creation = mode & ~(UC_MODE_WIN_MANAGED | UC_MODE_WIN_CONTEXT | UC_MODE_WIN_PRIVATE_GDT);
++    if ((mode & UC_MODE_WIN_MANAGED) && creation == UC_MODE_32 &&
++        ((regid >= UC_X86_REG_RAX && regid <= UC_X86_REG_RIP) ||
++         regid == UC_X86_REG_RSI || regid == UC_X86_REG_RSP ||
++         regid == UC_X86_REG_BPL || regid == UC_X86_REG_DIL ||
++         regid == UC_X86_REG_SIL || regid == UC_X86_REG_SPL ||
++         (regid >= UC_X86_REG_R8 && regid <= UC_X86_REG_R15) ||
++         (regid >= UC_X86_REG_R8B && regid <= UC_X86_REG_R15W) ||
++         (regid >= UC_X86_REG_XMM8 && regid <= UC_X86_REG_XMM15) ||
++         (regid >= UC_X86_REG_YMM8 && regid <= UC_X86_REG_YMM15) ||
++         regid == UC_X86_REG_RFLAGS || regid == UC_X86_REG_GS_BASE ||
++         regid == UC_X86_REG_GDTR)) {
++        return UC_MODE_64;
++    }
++    return creation;
++}
++
++/**
++ * @brief 按寄存器 ID 从活动逻辑 CPU 或离线快照取得寄存器值。
++ * @param _env 活动 CPU 或离线快照的 CPU 数据首址。
++ * @param mode 此次访问的创建模式与内部 Windows 模式位。
++ * @param regid 要读取的公开寄存器 ID。
++ * @param [out] value 接收本寄存器原生宽度字节的缓冲区。
++ * @param [in,out] size 调用方交付的容量及接口报告的实际寄存器宽度。
++ * @return 本次公开寄存器读取的 uc_err。
++ */
+ DEFAULT_VISIBILITY
+ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
+                 size_t *size)
+ {
+     CPUX86State *env = _env;
++    uc_context *context = win_register_context(_env, mode);
+     uc_err ret = UC_ERR_ARG;
++    mode = win_register_mode(mode, regid);
+ 
+     switch (regid) {
+     default:
+@@ -567,7 +657,8 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
+         case UC_X86_REG_GDTR:
+             CHECK_REG_TYPE(uc_x86_mmr);
+             ((uc_x86_mmr *)value)->limit = (uint16_t)env->gdt.limit;
+-            ((uc_x86_mmr *)value)->base = (uint32_t)env->gdt.base;
++            ((uc_x86_mmr *)value)->base = context != NULL && (context->mode & UC_MODE_WIN_PRIVATE_GDT)
++                ? win_context_gdt_base(context) : (uint32_t)env->gdt.base;
+             break;
+         case UC_X86_REG_LDTR:
+             CHECK_REG_TYPE(uc_x86_mmr);
+@@ -951,7 +1042,8 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
+         case UC_X86_REG_GDTR:
+             CHECK_REG_TYPE(uc_x86_mmr);
+             ((uc_x86_mmr *)value)->limit = (uint16_t)env->gdt.limit;
+-            ((uc_x86_mmr *)value)->base = env->gdt.base;
++            ((uc_x86_mmr *)value)->base = context != NULL && (context->mode & UC_MODE_WIN_PRIVATE_GDT)
++                ? win_context_gdt_base(context) : env->gdt.base;
+             break;
+         case UC_X86_REG_LDTR:
+             CHECK_REG_TYPE(uc_x86_mmr);
+@@ -1101,12 +1193,123 @@ uc_err reg_read(void *_env, int mode, unsigned int regid, void *value,
+     return ret;
+ }
+ 
++/* Public register/context writes have no active emulation frame. Read descriptor
++ * bytes at the actual native address within this public register error boundary. */
++/**
++ * @brief 解析逻辑 GDT/LDT 描述符并按段选择子语义更新对应段缓存。
++ * @param env 提供当前 CPL、GDTR 和 LDTR 的 CPU 数据。
++ * @param index 待加载段寄存器的内部编号。
++ * @param selector 调用方请求写入的 16 位选择子。
++ * @param context 供解析内嵌 GDT 的离线快照，活动 Uc 为 NULL。
++ * @return 安装成功时为 UC_ERR_OK，描述符读取或架构段规则失败时为 UC_ERR_EXCEPTION。
++ */
++static uc_err win_segment_write(CPUX86State *env, int index, uint16_t selector, uc_context *context)
++{
++    uint32_t cpl = env->hflags & HF_CPL_MASK;
++    if ((selector & 0xfffc) == 0) {
++        if (index == R_CS || index == R_SS) {
++            return UC_ERR_EXCEPTION;
++        }
++        cpu_x86_load_seg_cache(env, index, selector, 0, 0, 0);
++        return UC_ERR_OK;
++    }
++    const SegmentCache *table = (selector & 4) ? &env->ldt : &env->gdt;
++    uint32_t offset = selector & ~7u;
++    if (offset + 7 > table->limit) {
++        return UC_ERR_EXCEPTION;
++    }
++    uint64_t table_base = table->base;
++    if ((selector & 4) == 0 && context != NULL && (context->mode & UC_MODE_WIN_PRIVATE_GDT)) {
++        table_base = win_context_gdt_base(context);
++    }
++    gaddr_t address = table_base + offset;
++    uint32_t descriptor[2] = {0};
++#if !defined(_WIN64)
++    if (memory_range_exceeds_pe32(address, sizeof(descriptor))) {
++        if (wow64_call_amd64_memory_copy(address, descriptor, sizeof(descriptor), false, 0)
++            != MEMORY_COPY_COMPLETE) {
++            return UC_ERR_EXCEPTION;
++        }
++    } else
++#endif
++    {
++        __try {
++            memcpy(descriptor, (const void *)(uintptr_t)address, sizeof(descriptor));
++        } __except(EXCEPTION_EXECUTE_HANDLER) {
++            return UC_ERR_EXCEPTION;
++        }
++    }
++    uint32_t high = descriptor[1];
++    uint32_t rpl = selector & 3, dpl = (high >> DESC_DPL_SHIFT) & 3;
++    if (!(high & DESC_S_MASK) || !(high & DESC_P_MASK)) {
++        return UC_ERR_EXCEPTION;
++    }
++    if (index == R_CS) {
++        if (!(high & DESC_CS_MASK) || rpl != cpl ||
++            ((high & DESC_C_MASK) ? dpl > cpl : dpl != cpl) ||
++            ((high & (DESC_L_MASK | DESC_B_MASK)) == (DESC_L_MASK | DESC_B_MASK))) {
++            return UC_ERR_EXCEPTION;
++        }
++    } else if (index == R_SS) {
++        if ((high & DESC_CS_MASK) || !(high & DESC_W_MASK) || rpl != cpl || dpl != cpl) {
++            return UC_ERR_EXCEPTION;
++        }
++    } else if (((high & (DESC_CS_MASK | DESC_R_MASK)) == DESC_CS_MASK) ||
++               ((!(high & DESC_CS_MASK) || !(high & DESC_C_MASK)) && (dpl < cpl || dpl < rpl))) {
++        return UC_ERR_EXCEPTION;
++    }
++    uint32_t limit = (descriptor[0] & 0xffffu) | (high & 0x000f0000u);
++    if (high & DESC_G_MASK) {
++        limit = (limit << 12) | 0xfffu;
++    }
++    uint64_t base = (descriptor[0] >> 16) | ((high & 0xffu) << 16) | (high & 0xff000000u);
++    cpu_x86_load_seg_cache(env, index, selector, base, limit, high);
++    return UC_ERR_OK;
++}
++
++/**
++ * @brief 按公开寄存器 ID 修改活动 CPU 或离线快照中的数据和段缓存。
++ * @param _env 活动 CPU 或离线快照的 CPU 数据首址。
++ * @param mode 此次访问的创建模式与内部 Windows 模式位。
++ * @param regid 要写入的公开寄存器 ID。
++ * @param value 带寄存器值的调用方字节区。
++ * @param [in,out] size 调用方交付的容量及接口报告的实际寄存器宽度。
++ * @param [in,out] setpc 成功改写 PC 或相关段状态时通知调用方刷新执行现场的标志。
++ * @return 本次公开寄存器写入的 uc_err。
++ */
+ DEFAULT_VISIBILITY
+ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
+                  size_t *size, int *setpc)
+ {
+     CPUX86State *env = _env;
++    uc_context *context = win_register_context(_env, mode);
+     uc_err ret = UC_ERR_ARG;
++    if (mode & UC_MODE_WIN_MANAGED) {
++        int segment = -1;
++        switch (regid) {
++        case UC_X86_REG_ES: segment = R_ES; break;
++        case UC_X86_REG_CS: segment = R_CS; break;
++        case UC_X86_REG_SS: segment = R_SS; break;
++        case UC_X86_REG_DS: segment = R_DS; break;
++        case UC_X86_REG_FS: segment = R_FS; break;
++        case UC_X86_REG_GS: segment = R_GS; break;
++        default: break;
++        }
++        if (segment >= 0) {
++            CHECK_REG_TYPE(uint16_t);
++            ret = win_segment_write(env, segment, *(const uint16_t *)value, context);
++            if (ret == UC_ERR_OK) {
++                *setpc = 1;
++            }
++            return ret;
++        }
++        if ((mode & UC_MODE_32) && regid == UC_X86_REG_FS_BASE) {
++            CHECK_REG_TYPE(uint32_t);
++            env->segs[R_FS].base = *(const uint32_t *)value;
++            return ret;
++        }
++        mode = win_register_mode(mode, regid);
++    }
+ 
+     switch (regid) {
+     default:
+@@ -1447,7 +1650,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
+         case UC_X86_REG_GDTR:
+             CHECK_REG_TYPE(uc_x86_mmr);
+             env->gdt.limit = (uint16_t)((uc_x86_mmr *)value)->limit;
+-            env->gdt.base = (uint32_t)((uc_x86_mmr *)value)->base;
++            win_write_gdt_base(env, context, (uint32_t)((const uc_x86_mmr *)value)->base);
+             break;
+         case UC_X86_REG_LDTR:
+             CHECK_REG_TYPE(uc_x86_mmr);
+@@ -1861,7 +2064,7 @@ uc_err reg_write(void *_env, int mode, unsigned int regid, const void *value,
+         case UC_X86_REG_GDTR:
+             CHECK_REG_TYPE(uc_x86_mmr);
+             env->gdt.limit = (uint16_t)((uc_x86_mmr *)value)->limit;
+-            env->gdt.base = ((uc_x86_mmr *)value)->base;
++            win_write_gdt_base(env, context, ((const uc_x86_mmr *)value)->base);
+             break;
+         case UC_X86_REG_LDTR:
+             CHECK_REG_TYPE(uc_x86_mmr);
+@@ -2087,3 +2290,338 @@ void uc_init(struct uc_struct *uc)
+ }
+ 
+ /* vim: set ts=4 sts=4 sw=4 et:  */
++
++/* 接管实例的创建配置保持不变，当前译码由虚拟 CPU 的段缓存决定。 */
++
++/**
++ * @brief 读取接管实例当前的 GUEST 译码模式。
++ * @param uc 待查询的实例，CPU 尚未建立时读取创建配置。
++ * @return AMD64 译码模式为真，x86 译码模式为假。
++ */
++bool uc_win_guest_is_amd64(uc_engine *uc)
++{
++    if (!uc->init_done) {
++        return (uc->mode & UC_MODE_64) != 0;
++    }
++    const CPUX86State *env = uc->cpu->env_ptr;
++    return (env->hflags & HF_CS64_MASK) != 0;
++}
++
++/**
++ * @brief 读取已建立的 CPU 型号对指定叶及子叶的原始 CPUID 数据。
++ * @param uc 用于提供型号数据的实例。
++ * @param leaf CPUID 叶号。
++ * @param sub CPUID 子叶号。
++ * @param [out] regs 四个调用方槽，依次接收 EAX、EBX、ECX、EDX。
++ */
++void uc_win_cpuid(struct uc_struct *uc, unsigned leaf, unsigned sub, unsigned regs[4])
++{
++    cpu_x86_cpuid(uc->cpu->env_ptr, leaf, sub, &regs[0], &regs[1], &regs[2], &regs[3]);
++}
++
++/**
++ * @brief 在已建立的 CPU 上安装 RUN 的实际代码段、入口地址、栈及寄存器参数。
++ * @param uc 承载 GUEST 逻辑 CPU 的实例。
++ * @param pc 启动帧入口 VA。
++ * @param sp 启动帧初始栈指针。
++ * @param amd64_args AMD64 下借用的四个机器字，依次供 RCX、RDX、R8 和 R9。
++ */
++void uc_x86_prepare_run(struct uc_struct *uc, uintptr_t pc, uintptr_t sp,
++                        const uintptr_t *amd64_args)
++{
++    CPUX86State *env = uc->cpu->env_ptr;
++    runtime_cpu_segment_t code = {0};
++    context_current_code_segment(&code);
++    cpu_x86_load_seg_cache(env, R_CS, code.selector, code.base, code.limit,
++                           code.flags);
++    env->eip = pc;
++    env->regs[R_ESP] = sp;
++#if defined(_WIN64)
++    env->regs[R_ECX] = amd64_args[0];
++    env->regs[R_EDX] = amd64_args[1];
++    env->regs[R_R8] = amd64_args[2];
++    env->regs[R_R9] = amd64_args[3];
++#else
++    (void)amd64_args;
++#endif
++}
++
++/* 平台描述符在CPU取得时建立；原始Windows GDT保持系统所有，UC只保存可用的用户段。 */
++/**
++ * @brief 把平台取得的用户段缓存字段编码为 x86 GDT 描述符字节。
++ * @param segment 提供段基址、界限和属性的段缓存。
++ * @return 按 x86 段描述符格式编码的 64 位值。
++ */
++static uint64_t win_descriptor(const runtime_cpu_segment_t *segment)
++{
++    uint32_t limit = segment->limit;
++    if (segment->flags & DESC_G_MASK) {
++        limit >>= 12;
++    }
++    uint32_t low = (limit & 0xffffu) | ((uint32_t)segment->base << 16);
++    uint32_t high = (segment->flags & 0x00f0ff00u) | (limit & 0x000f0000u) |
++                    ((uint32_t)(segment->base >> 16) & 0xffu) |
++                    ((uint32_t)segment->base & 0xff000000u);
++    return low | ((uint64_t)high << 32);
++}
++
++/* Context owns the backend descriptor bytes it references, independently of
++ * the source Uc lifetime. Guest GDTR/LDT remain ordinary guest memory. */
++/**
++ * @brief 取得接管实例的快照数据容量。
++ * @param uc 提供 CPU 数据大小及自有 GDT 大小的实例。
++ * @return CPU 数据与自有 GDT 所需的总字节数。
++ */
++static size_t win_context_size(struct uc_struct *uc)
++{
++    return uc->cpu_context_size + uc->win_gdt_size;
++}
++
++/**
++ * @brief 将逻辑 CPU 和自有 GDT 复制给快照，并记录 GDTR 是否引用这份内嵌表。
++ * @param uc 提供 CPU 数据和自有 GDT 的源实例。
++ * @param [out] context 用于保存本次 CPU 数据和描述符字节的已分配快照。
++ * @return 完成保存时返回 UC_ERR_OK。
++ */
++static uc_err win_context_save(struct uc_struct *uc, uc_context *context)
++{
++    CPUX86State *env = uc->cpu->env_ptr;
++    CPUX86State *saved = (CPUX86State *)context->data;
++    void *descriptors = context->data + uc->cpu_context_size;
++    memcpy(saved, env, uc->cpu_context_size);
++    memcpy(descriptors, uc->win_gdt, uc->win_gdt_size);
++    context->mode = (uc_mode)(uc_reg_mode(uc) | UC_MODE_WIN_CONTEXT);
++    if (env->gdt.base == (uintptr_t)uc->win_gdt) {
++        context->mode |= UC_MODE_WIN_PRIVATE_GDT;
++        saved->gdt.base = 0;
++    }
++    return UC_ERR_OK;
++}
++
++/**
++ * @brief 从快照恢复逻辑 CPU 及段表归属，正在执行时按新译码键决定是否离开当前块。
++ * @param uc 接收快照的目标实例。
++ * @param context 提供 CPU 数据和自有描述符字节的快照。
++ * @return 完成恢复时返回 UC_ERR_OK。
++ */
++uc_err uc_win_context_restore(struct uc_struct *uc, uc_context *context)
++{
++    CPUX86State *env = uc->cpu->env_ptr;
++    const CPUX86State *saved = (const CPUX86State *)context->data;
++    const void *descriptors = context->data + uc->cpu_context_size;
++    size_t size = context->context_size - uc->cpu_context_size;
++    if (size != 0 && (uc->win || (context->mode & UC_MODE_WIN_PRIVATE_GDT))) {
++        uc->win_gdt = g_realloc(uc->win_gdt, size);
++        uc->win_gdt_size = size;
++        memcpy(uc->win_gdt, descriptors, size);
++    }
++    /* A callback can restore a different instruction at the same address.
++     * Use the translator's own key so data-only restores stay in this TB. */
++    bool executing = uc->win && uc->nested_level != 0;
++    target_ulong pc = 0, cs_base = 0;
++    uint32_t flags = 0;
++    if (executing) {
++        cpu_get_tb_cpu_state(env, &pc, &cs_base, &flags);
++    }
++    memcpy(env, saved, uc->cpu_context_size);
++    if (context->mode & UC_MODE_WIN_PRIVATE_GDT) {
++        env->gdt.base = (uintptr_t)uc->win_gdt;
++    }
++    if (executing) {
++        target_ulong next_pc = 0, next_base = 0;
++        uint32_t next_flags = 0;
++        cpu_get_tb_cpu_state(env, &next_pc, &next_base, &next_flags);
++        if (pc != next_pc || cs_base != next_base || flags != next_flags) {
++            uc->quit_request = true;
++            uc->skip_sync_pc_on_exit = true;
++            break_translation_loop(uc);
++        }
++    }
++    return UC_ERR_OK;
++}
++
++/**
++ * @brief 从实际平台段初始化逻辑 CPU 的自有 GDT、段缓存和 Windows 浮点初态。
++ * @param uc CPU 已创建、准备接入 Windows 后端的实例。
++ * @param teb 当前配对线程借出的真实 TEB。
++ */
++void uc_win_cpu_attach(struct uc_struct *uc, const BYTE *teb)
++{
++    CPUX86State *env = &((X86CPU *)uc->cpu)->env;
++    runtime_cpu_segment_t segments[CONTEXT_INITIAL_SEGMENT_COUNT];
++    context_guest_initial_segments(teb, segments);
++    unsigned count = 0;
++    for (unsigned i = 0; i < CONTEXT_INITIAL_SEGMENT_COUNT; ++i) {
++        unsigned end = (segments[i].selector >> 3) + 1;
++        if (end > count) {
++            count = end;
++        }
++    }
++    uint64_t *descriptors = g_malloc0(count * sizeof(*descriptors));
++    uc->win_gdt = descriptors;
++    uc->win_gdt_size = count * sizeof(*descriptors);
++    uc->context_size = win_context_size;
++    uc->context_save = win_context_save;
++    uc->context_restore = uc_win_context_restore;
++    for (unsigned i = 0; i < CONTEXT_INITIAL_SEGMENT_COUNT; ++i) {
++        const runtime_cpu_segment_t *segment = &segments[i];
++        if (segment->selector != 0) {
++            descriptors[segment->selector >> 3] = win_descriptor(segment);
++        }
++    }
++    env->gdt.base = (uintptr_t)descriptors;
++    env->gdt.limit = count * sizeof(*descriptors) - 1;
++    /* WoW64 starts in compatibility mode. Load EFER before CS so the
++     * initial segment and subsequent CS loads use the same decoding rules. */
++    env->features[FEAT_8000_0001_EDX] |= CPUID_EXT2_LM;
++    cpu_load_efer(env, env->efer | MSR_EFER_LME | MSR_EFER_LMA);
++    for (unsigned i = 0; i < CONTEXT_ACTIVE_SEGMENT_COUNT; ++i) {
++        const runtime_cpu_segment_t *segment = &segments[i];
++        cpu_x86_load_seg_cache(env, i, segment->selector, segment->base,
++                              segment->limit, segment->flags);
++    }
++    env->hflags = (env->hflags & ~HF_CPL_MASK) | 3;
++    env->cr[0] |= CR0_NE_MASK;
++    env->cr[4] |= CR4_OSXMMEXCPT_MASK | CR4_PAE_MASK;
++    /* Windows starts with a masked, double-precision x87 and an empty stack. */
++    cpu_set_fpuc(env, 0x027f);
++    memset(env->fptags, 1, sizeof(env->fptags));
++    cpu_set_mxcsr(env, 0x1f80);
++    env->sse_status.report_denormal_operand = true;
++}
++
++/* FXSAVE 映像与 env 的互转，布局同 do_fxsave / do_fxrstor（fpu_helper.c）；包括 FIP/FDP/FOP 与 x86 选择子。 */
++/**
++ * @brief 读取同一 GUEST 逻辑 CPU 的整数寄存器、段缓存及 FXSAVE 和 AVX 数据。
++ * @param uc 提供已建立的 GUEST 逻辑 CPU 的实例。
++ * @param [out] s 接收本次 CPU 现场的调用方存储，FIP/FDP 按实际 CS 布局写入。
++ */
++void uc_win_cpu_state_get(struct uc_struct *uc, runtime_cpu_state_t *s)
++{
++    CPUX86State *env = &((X86CPU *)uc->cpu)->env;
++    const int nregs = sizeof(s->gpr) / sizeof(s->gpr[0]);
++    int i;
++    memset(s, 0, sizeof(*s));
++    for (i = 0; i < nregs; i++) {
++        s->gpr[i] = env->regs[i];
++    }
++    for (i = 0; i < 6; i++) {
++        const SegmentCache *segment = &env->segs[i];
++        s->segment[i] = (runtime_cpu_segment_t){.base = segment->base,
++            .limit = segment->limit, .flags = segment->flags,
++            .selector = segment->selector};
++    }
++    s->pc = env->eip;
++    s->eflags = (uint32_t)cpu_compute_eflags(env);
++    uint16_t fsw = (env->fpus & ~0x3800) | (env->fpstt & 0x7) << 11;
++    uint8_t ftw = 0;
++    for (i = 0; i < 8; i++) {
++        ftw |= (uint8_t)((env->fptags[i] ^ 1) << i);
++    }
++    memcpy(s->fx + 0, &env->fpuc, 2);
++    memcpy(s->fx + 2, &fsw, 2);
++    s->fx[4] = ftw;
++    memcpy(s->fx + 6, &env->fpop, 2);
++    if (env->hflags & HF_CS64_MASK) {
++        memcpy(s->fx + 8, &env->fpip, 8);
++        memcpy(s->fx + 16, &env->fpdp, 8);
++    } else {
++        uint32_t ip = env->fpip, dp = env->fpdp;
++        memcpy(s->fx + 8, &ip, 4);
++        memcpy(s->fx + 12, &env->fpcs, 2);
++        memcpy(s->fx + 16, &dp, 4);
++        memcpy(s->fx + 20, &env->fpds, 2);
++    }
++    memcpy(s->fx + 24, &env->mxcsr, 4);
++    uint32_t mask = 0xffff;
++    memcpy(s->fx + 28, &mask, 4);
++    for (i = 0; i < 8; i++) {
++        floatx80 st = env->fpregs[(env->fpstt + i) & 7].d;
++        memcpy(s->fx + 32 + 16 * i, &st.low, 8);
++        memcpy(s->fx + 32 + 16 * i + 8, &st.high, 2);
++    }
++    for (i = 0; i < nregs; i++) {
++        memcpy(s->fx + 160 + 16 * i, &env->xmm_regs[i].ZMM_Q(0), 8);
++        memcpy(s->fx + 160 + 16 * i + 8, &env->xmm_regs[i].ZMM_Q(1), 8);
++        memcpy(s->ymmh + 16 * i, &env->xmm_regs[i].ZMM_Q(2), 8);
++        memcpy(s->ymmh + 16 * i + 8, &env->xmm_regs[i].ZMM_Q(3), 8);
++    }
++}
++
++static const unsigned win_debug_indices[] = {0, 1, 2, 3, 6, 7};
++
++void uc_win_debug_read(uc_engine *uc, bool amd64, uint64_t *debug)
++{
++    const CPUX86State *env = uc->cpu->env_ptr;
++    for (unsigned i = 0; i < ARRAY_SIZE(win_debug_indices); ++i) {
++        uint64_t value = env->dr[win_debug_indices[i]];
++        debug[i] = amd64 ? value : (uint32_t)value;
++    }
++}
++
++void uc_win_debug_write(uc_engine *uc, bool amd64, const uint64_t *debug)
++{
++    CPUX86State *env = uc->cpu->env_ptr;
++    for (unsigned i = 0; i < ARRAY_SIZE(win_debug_indices); ++i) {
++        env->dr[win_debug_indices[i]] = amd64 ? debug[i] : (uint32_t)debug[i];
++    }
++}
++
++/**
++ * @brief 将段缓存、整数现场及 x87、SSE、AVX 数据合入同一 GUEST 逻辑 CPU。
++ * @param uc 接受虚拟 CPU 更新的实例。
++ * @param s 待安装的逻辑现场，FXSAVE 布局由其中的 CS 决定。
++ */
++void uc_win_cpu_state_set(struct uc_struct *uc, const runtime_cpu_state_t *s)
++{
++    CPUX86State *env = &((X86CPU *)uc->cpu)->env;
++    const int nregs = sizeof(s->gpr) / sizeof(s->gpr[0]);
++    int i;
++    for (i = 0; i < nregs; i++) {
++        env->regs[i] = s->gpr[i];
++    }
++    for (i = 0; i < 6; i++) {
++        const runtime_cpu_segment_t *segment = &s->segment[i];
++        cpu_x86_load_seg_cache(env, i, segment->selector, segment->base,
++                              segment->limit, segment->flags);
++    }
++    env->eip = s->pc;
++    cpu_load_eflags(env, s->eflags, -1);
++    uint16_t fcw, fsw;
++    uint32_t mxcsr;
++    memcpy(&fcw, s->fx + 0, 2);
++    memcpy(&fsw, s->fx + 2, 2);
++    memcpy(&mxcsr, s->fx + 24, 4);
++    env->fpstt = (fsw >> 11) & 7;
++    env->fpus = fsw & ~0x3800;
++    memcpy(&env->fpop, s->fx + 6, 2);
++    if (env->hflags & HF_CS64_MASK) {
++        memcpy(&env->fpip, s->fx + 8, 8);
++        memcpy(&env->fpdp, s->fx + 16, 8);
++    } else {
++        uint32_t ip = 0, dp = 0;
++        memcpy(&ip, s->fx + 8, 4);
++        memcpy(&env->fpcs, s->fx + 12, 2);
++        memcpy(&dp, s->fx + 16, 4);
++        memcpy(&env->fpds, s->fx + 20, 2);
++        env->fpip = ip;
++        env->fpdp = dp;
++    }
++    for (i = 0; i < 8; i++) {
++        env->fptags[i] = ((s->fx[4] >> i) & 1) ^ 1;
++    }
++    for (i = 0; i < 8; i++) {
++        floatx80 st;
++        memcpy(&st.low, s->fx + 32 + 16 * i, 8);
++        memcpy(&st.high, s->fx + 32 + 16 * i + 8, 2);
++        env->fpregs[(env->fpstt + i) & 7].d = st;
++    }
++    cpu_set_fpuc(env, fcw);
++    cpu_set_mxcsr(env, mxcsr);
++    for (i = 0; i < nregs; i++) {
++        memcpy(&env->xmm_regs[i].ZMM_Q(0), s->fx + 160 + 16 * i, 8);
++        memcpy(&env->xmm_regs[i].ZMM_Q(1), s->fx + 160 + 16 * i + 8, 8);
++        memcpy(&env->xmm_regs[i].ZMM_Q(2), s->ymmh + 16 * i, 8);
++        memcpy(&env->xmm_regs[i].ZMM_Q(3), s->ymmh + 16 * i + 8, 8);
++    }
++}

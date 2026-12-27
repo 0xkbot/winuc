@@ -1,0 +1,13 @@
+diff --git a/qemu/include/tcg/tcg.h b/qemu/include/tcg/tcg.h
+index bbeb4b9..daba512 100644
+--- a/qemu/include/tcg/tcg.h
++++ b/qemu/include/tcg/tcg.h
+@@ -1488,7 +1488,7 @@ TYPE helper_atomic_ ## NAME ## SUFFIX ## _mmu         \
+     (CPUArchState *env, target_ulong addr, TYPE val,  \
+      TCGMemOpIdx oi, uintptr_t retaddr);
+ 
+-#ifdef CONFIG_ATOMIC64
++#if defined(CONFIG_ATOMIC64) || defined(CONFIG_WIN32)
+ #define GEN_ATOMIC_HELPER_ALL(NAME)          \
+     GEN_ATOMIC_HELPER(NAME, uint32_t, b)     \
+     GEN_ATOMIC_HELPER(NAME, uint32_t, w_le)  \

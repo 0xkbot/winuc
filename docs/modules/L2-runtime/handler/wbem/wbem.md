@@ -1,6 +1,6 @@
 # WMI 查询与对象
 
-本页定义 `src/backend/runtime/handler/wbem/` 内的 WMI 服务、查询计划、枚举、结果对象与 MOF 文本；它们属于 runtime 内的 WMI handler 模块，按完整主题集中维护。方法登记入口和槽数量归 `wbem.h`，模块内部类型及协作接口归 `wbem_int.h`，文件私有声明归各自 `.c`。
+本页定义 `src/backend/runtime/handler/wbem/` 内的 WMI 服务、查询计划、枚举、结果对象与 MOF 文本；它们属于 runtime 内的 WMI handler 模块，按完整主题集中维护。方法登记入口归 `wbem.h`，方法槽和总数归 `wbem.c`，模块内部类型及协作接口归 `wbem_int.h`，文件私有声明归各自 `.c`。
 
 > 所属：[handler 共同边界](../handler.md)。
 
@@ -37,85 +37,88 @@ static const wchar_t * path_skip_space(const wchar_t * p, const wchar_t * end);
 static HRESULT path_identity(const wchar_t * p, const wchar_t * end, wchar_t * identity);
 /* false 时交原服务；true 时 result 是本地结果，成功 object 交 caller Release。 */
 static bool image_object(BSTR path, IWbemClassObject ** object, HRESULT * result);
+/* 把本地 GetObject 结果交付同步输出或立即完成对象，消费 generated 的引用。 */
+static HRESULT wbem_complete_get_object(IWbemClassObject *generated, HRESULT result, long flags,
+    IWbemClassObject **object, IWbemCallResult **call_result);
 static bool wql_language(BSTR language);
 ```
 
 ### WMI 方法索引与绑定
 
-以下 wbem.h 枚举索引绑定槽和真实 vtable 成员；target 的发布与清除由 api 管理。三个本地 COM 接口的枚举顺序与服务方法相同，均按 SDK vtable 成员顺序排列。
+`wbem.c` 的方法清单按服务、画像结果、枚举器、已完成结果的顺序展开到一个索引。服务项由真实 `IWbemServices` 的 vtable 取得地址，画像结果等三个本地接口分别使用其只读 vtable。日志名称由接口名和成员名组成，继承的 QueryInterface、AddRef、Release 统一使用 IUnknown 名称。登记次序决定同址项的优先顺序，target 随代码模块装卸更新。
 
 ```c
+#define WBEM_SERVICE_METHODS(X) \
+    X(WBEM_GET_OBJECT, GetObject, hook_wbem_get_object) \
+    X(WBEM_GET_OBJECT_ASYNC, GetObjectAsync, hook_wbem_get_object_async) \
+    X(WBEM_EXEC_QUERY, ExecQuery, hook_wbem_exec_query) \
+    X(WBEM_CREATE_INSTANCE_ENUM, CreateInstanceEnum, hook_wbem_create_instance_enum) \
+    X(WBEM_EXEC_QUERY_ASYNC, ExecQueryAsync, hook_wbem_exec_query_async) \
+    X(WBEM_CREATE_INSTANCE_ENUM_ASYNC, CreateInstanceEnumAsync, hook_wbem_create_instance_enum_async) \
+    X(WBEM_CANCEL_ASYNC_CALL, CancelAsyncCall, 0)
+
+#define WBEM_OBJECT_METHODS(X, vtbl) \
+    X(WBEM_OBJECT_QUERY_INTERFACE, vtbl, IUnknown, QueryInterface) \
+    X(WBEM_OBJECT_ADD_REF, vtbl, IUnknown, AddRef) \
+    X(WBEM_OBJECT_RELEASE, vtbl, IUnknown, Release) \
+    X(WBEM_OBJECT_GET_QUALIFIER_SET, vtbl, IWbemClassObject, GetQualifierSet) \
+    X(WBEM_OBJECT_GET, vtbl, IWbemClassObject, Get) \
+    X(WBEM_OBJECT_PUT, vtbl, IWbemClassObject, Put) \
+    X(WBEM_OBJECT_DELETE, vtbl, IWbemClassObject, Delete) \
+    X(WBEM_OBJECT_GET_NAMES, vtbl, IWbemClassObject, GetNames) \
+    X(WBEM_OBJECT_BEGIN_ENUMERATION, vtbl, IWbemClassObject, BeginEnumeration) \
+    X(WBEM_OBJECT_NEXT, vtbl, IWbemClassObject, Next) \
+    X(WBEM_OBJECT_END_ENUMERATION, vtbl, IWbemClassObject, EndEnumeration) \
+    X(WBEM_OBJECT_GET_PROPERTY_QUALIFIER_SET, vtbl, IWbemClassObject, GetPropertyQualifierSet) \
+    X(WBEM_OBJECT_CLONE, vtbl, IWbemClassObject, Clone) \
+    X(WBEM_OBJECT_GET_OBJECT_TEXT, vtbl, IWbemClassObject, GetObjectText) \
+    X(WBEM_OBJECT_SPAWN_DERIVED_CLASS, vtbl, IWbemClassObject, SpawnDerivedClass) \
+    X(WBEM_OBJECT_SPAWN_INSTANCE, vtbl, IWbemClassObject, SpawnInstance) \
+    X(WBEM_OBJECT_COMPARE_TO, vtbl, IWbemClassObject, CompareTo) \
+    X(WBEM_OBJECT_GET_PROPERTY_ORIGIN, vtbl, IWbemClassObject, GetPropertyOrigin) \
+    X(WBEM_OBJECT_INHERITS_FROM, vtbl, IWbemClassObject, InheritsFrom) \
+    X(WBEM_OBJECT_GET_METHOD, vtbl, IWbemClassObject, GetMethod) \
+    X(WBEM_OBJECT_PUT_METHOD, vtbl, IWbemClassObject, PutMethod) \
+    X(WBEM_OBJECT_DELETE_METHOD, vtbl, IWbemClassObject, DeleteMethod) \
+    X(WBEM_OBJECT_BEGIN_METHOD_ENUMERATION, vtbl, IWbemClassObject, BeginMethodEnumeration) \
+    X(WBEM_OBJECT_NEXT_METHOD, vtbl, IWbemClassObject, NextMethod) \
+    X(WBEM_OBJECT_END_METHOD_ENUMERATION, vtbl, IWbemClassObject, EndMethodEnumeration) \
+    X(WBEM_OBJECT_GET_METHOD_QUALIFIER_SET, vtbl, IWbemClassObject, GetMethodQualifierSet) \
+    X(WBEM_OBJECT_GET_METHOD_ORIGIN, vtbl, IWbemClassObject, GetMethodOrigin)
+
+#define WBEM_ENUM_METHODS(X, vtbl) \
+    X(WBEM_ENUM_METHOD_QUERY_INTERFACE, vtbl, IUnknown, QueryInterface) \
+    X(WBEM_ENUM_METHOD_ADD_REF, vtbl, IUnknown, AddRef) \
+    X(WBEM_ENUM_METHOD_RELEASE, vtbl, IUnknown, Release) \
+    X(WBEM_ENUM_METHOD_RESET, vtbl, IEnumWbemClassObject, Reset) \
+    X(WBEM_ENUM_METHOD_NEXT, vtbl, IEnumWbemClassObject, Next) \
+    X(WBEM_ENUM_METHOD_NEXT_ASYNC, vtbl, IEnumWbemClassObject, NextAsync) \
+    X(WBEM_ENUM_METHOD_CLONE, vtbl, IEnumWbemClassObject, Clone) \
+    X(WBEM_ENUM_METHOD_SKIP, vtbl, IEnumWbemClassObject, Skip)
+
+#define WBEM_CALL_RESULT_METHODS(X, vtbl) \
+    X(WBEM_CALL_RESULT_METHOD_QUERY_INTERFACE, vtbl, IUnknown, QueryInterface) \
+    X(WBEM_CALL_RESULT_METHOD_ADD_REF, vtbl, IUnknown, AddRef) \
+    X(WBEM_CALL_RESULT_METHOD_RELEASE, vtbl, IUnknown, Release) \
+    X(WBEM_CALL_RESULT_METHOD_GET_RESULT_OBJECT, vtbl, IWbemCallResult, GetResultObject) \
+    X(WBEM_CALL_RESULT_METHOD_GET_RESULT_STRING, vtbl, IWbemCallResult, GetResultString) \
+    X(WBEM_CALL_RESULT_METHOD_GET_RESULT_SERVICES, vtbl, IWbemCallResult, GetResultServices) \
+    X(WBEM_CALL_RESULT_METHOD_GET_CALL_STATUS, vtbl, IWbemCallResult, GetCallStatus)
+
+#define WBEM_LOCAL_METHODS(X) \
+    WBEM_OBJECT_METHODS(X, wbem_view_vtbl) \
+    WBEM_ENUM_METHODS(X, wbem_enum_vtbl) \
+    WBEM_CALL_RESULT_METHODS(X, wbem_call_result_vtbl)
+
+#define WBEM_METHOD_INDEX(id, ...) id,
 enum {
-    WBEM_OBJECT_QUERY_INTERFACE,
-    WBEM_OBJECT_ADD_REF,
-    WBEM_OBJECT_RELEASE,
-    WBEM_OBJECT_GET_QUALIFIER_SET,
-    WBEM_OBJECT_GET,
-    WBEM_OBJECT_PUT,
-    WBEM_OBJECT_DELETE,
-    WBEM_OBJECT_GET_NAMES,
-    WBEM_OBJECT_BEGIN_ENUMERATION,
-    WBEM_OBJECT_NEXT,
-    WBEM_OBJECT_END_ENUMERATION,
-    WBEM_OBJECT_GET_PROPERTY_QUALIFIER_SET,
-    WBEM_OBJECT_CLONE,
-    WBEM_OBJECT_GET_OBJECT_TEXT,
-    WBEM_OBJECT_SPAWN_DERIVED_CLASS,
-    WBEM_OBJECT_SPAWN_INSTANCE,
-    WBEM_OBJECT_COMPARE_TO,
-    WBEM_OBJECT_GET_PROPERTY_ORIGIN,
-    WBEM_OBJECT_INHERITS_FROM,
-    WBEM_OBJECT_GET_METHOD,
-    WBEM_OBJECT_PUT_METHOD,
-    WBEM_OBJECT_DELETE_METHOD,
-    WBEM_OBJECT_BEGIN_METHOD_ENUMERATION,
-    WBEM_OBJECT_NEXT_METHOD,
-    WBEM_OBJECT_END_METHOD_ENUMERATION,
-    WBEM_OBJECT_GET_METHOD_QUALIFIER_SET,
-    WBEM_OBJECT_GET_METHOD_ORIGIN,
-    WBEM_OBJECT_METHOD_COUNT,
+    WBEM_SERVICE_METHODS(WBEM_METHOD_INDEX)
+    WBEM_LOCAL_METHODS(WBEM_METHOD_INDEX)
+    WBEM_METHOD_COUNT,
 };
-enum {
-    WBEM_ENUM_METHOD_QUERY_INTERFACE,
-    WBEM_ENUM_METHOD_ADD_REF,
-    WBEM_ENUM_METHOD_RELEASE,
-    WBEM_ENUM_METHOD_RESET,
-    WBEM_ENUM_METHOD_NEXT,
-    WBEM_ENUM_METHOD_NEXT_ASYNC,
-    WBEM_ENUM_METHOD_CLONE,
-    WBEM_ENUM_METHOD_SKIP,
-    WBEM_ENUM_METHOD_COUNT,
-};
-enum {
-    WBEM_CALL_RESULT_METHOD_QUERY_INTERFACE,
-    WBEM_CALL_RESULT_METHOD_ADD_REF,
-    WBEM_CALL_RESULT_METHOD_RELEASE,
-    WBEM_CALL_RESULT_METHOD_GET_RESULT_OBJECT,
-    WBEM_CALL_RESULT_METHOD_GET_RESULT_STRING,
-    WBEM_CALL_RESULT_METHOD_GET_RESULT_SERVICES,
-    WBEM_CALL_RESULT_METHOD_GET_CALL_STATUS,
-    WBEM_CALL_RESULT_METHOD_COUNT,
-};
-enum {
-    WBEM_GET_OBJECT,
-    WBEM_GET_OBJECT_ASYNC,
-    WBEM_EXEC_QUERY,
-    WBEM_CREATE_INSTANCE_ENUM,
-    WBEM_EXEC_QUERY_ASYNC,
-    WBEM_CREATE_INSTANCE_ENUM_ASYNC,
-    WBEM_CANCEL_ASYNC_CALL,
-    WBEM_NATIVE_METHOD_COUNT,
-    WBEM_ENUM_METHOD_FIRST = WBEM_NATIVE_METHOD_COUNT + WBEM_OBJECT_METHOD_COUNT,
-    WBEM_CALL_RESULT_METHOD_FIRST = WBEM_ENUM_METHOD_FIRST + WBEM_ENUM_METHOD_COUNT,
-    WBEM_METHOD_COUNT = WBEM_CALL_RESULT_METHOD_FIRST + WBEM_CALL_RESULT_METHOD_COUNT,
-};
-/* wbem.c 的静态方法函数项模板：真实服务方法与三个本地 COM 接口 vtable 成员共用同一数组。
- * 下标依次为 WBEM_GET_OBJECT 起的服务方法、WBEM_NATIVE_METHOD_COUNT 起的
- * WBEM_OBJECT_* 成员、WBEM_ENUM_METHOD_FIRST 起的枚举成员和
- * WBEM_CALL_RESULT_METHOD_FIRST 起的结果成员，共 WBEM_METHOD_COUNT 项。
- * 每项给出方法名、handler 与生成签名；api_init 调用 wbem_init 主动获取真实服务方法后填入 target，
- * 并记录方法所属模块名与 RVA，方法位置记录的 function 指向本项。
- * api 随所属代码模块装卸恢复或清零 target，不持有 COM 对象或 vtable 实例。 */
+#undef WBEM_METHOD_INDEX
+
+/* 服务与本地方法共用的进程期函数项，按上述索引发布。 */
 static api_export_t wbem_methods[WBEM_METHOD_COUNT];
 ```
 
@@ -136,17 +139,17 @@ WMI / DXGI 在 `api_init` 中主动创建真实对象并读取所需 vtable 槽�
  * 本次本地画像引用在真实 finally 归还，无返回后后台请求；明确 PROTOTYPE 请求在构造前
  * 交对应原服务方法，保留全部原参数、输出与系统时序。表外请求同样交原方法，保留系统阻塞和异常；
  * 本地资源失败与已选固定类的解析失败沿本节 common 边界，不伪造 HRESULT 成功。 */
-static HRESULT STDMETHODCALLTYPE wbem_hook_get_object(IWbemServices *self, const BSTR path, long flags,
+static HRESULT STDMETHODCALLTYPE hook_wbem_get_object(IWbemServices *self, const BSTR path, long flags,
     IWbemContext *context, IWbemClassObject **object, IWbemCallResult **call_result);
-static HRESULT STDMETHODCALLTYPE wbem_hook_get_object_async(IWbemServices *self, const BSTR path, long flags,
+static HRESULT STDMETHODCALLTYPE hook_wbem_get_object_async(IWbemServices *self, const BSTR path, long flags,
     IWbemContext *context, IWbemObjectSink *sink);
-static HRESULT STDMETHODCALLTYPE wbem_hook_exec_query(IWbemServices *self, const BSTR language, const BSTR query, long flags,
+static HRESULT STDMETHODCALLTYPE hook_wbem_exec_query(IWbemServices *self, const BSTR language, const BSTR query, long flags,
                                                IWbemContext *context, IEnumWbemClassObject **result);
-static HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum(IWbemServices *self, const BSTR filter, long flags,
+static HRESULT STDMETHODCALLTYPE hook_wbem_create_instance_enum(IWbemServices *self, const BSTR filter, long flags,
                                                          IWbemContext *context, IEnumWbemClassObject **result);
-static HRESULT STDMETHODCALLTYPE wbem_hook_exec_query_async(IWbemServices *self, const BSTR language, const BSTR query,
+static HRESULT STDMETHODCALLTYPE hook_wbem_exec_query_async(IWbemServices *self, const BSTR language, const BSTR query,
                                                      long flags, IWbemContext *context, IWbemObjectSink *sink);
-static HRESULT STDMETHODCALLTYPE wbem_hook_create_instance_enum_async(IWbemServices *self, const BSTR filter, long flags,
+static HRESULT STDMETHODCALLTYPE hook_wbem_create_instance_enum_async(IWbemServices *self, const BSTR filter, long flags,
                                                                IWbemContext *context, IWbemObjectSink *sink);
 
 ```
@@ -194,7 +197,7 @@ flowchart TD
     CLASS --> KNOWN{固定类？}
     KNOWN -->|否 / 未知查询语言| ORIGINAL
     KNOWN -->|是| PLAN[构造投影与条件；处理器类捕获 ProcessorId]
-    PLAN -->|画像语义无法执行| FATAL[common_failure_fatal]
+    PLAN -->|画像语义无法执行| FATAL[trace_failure_fatal]
     GET[GetObject / Async] --> PATH[image_object：路径、对象种类与实例 index]
     PATH -->|表外 / 空路径| ORIGINAL
     PATH -->|命中| PLAN
@@ -241,7 +244,7 @@ GetCallStatus 自身返回 WBEM_S_NO_ERROR，并将最终 HRESULT 写到状态�
 
 API 的输出接口依据 [GetObject](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemservices-getobject) 与 [IWbemCallResult](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nn-wbemcli-iwbemcallresult)；本地结果始终完成是本项目的固定画像契约。
 
-GetObjectAsync 直接回调 sink。成功时先调用一次 Indicate，再调用 SetStatus；表内实例缺失或路径非法时，不调用 Indicate，而是直接以 NOT_FOUND 或 INVALID_OBJECT_PATH 报告终态。SetStatus 成功时发起方法返回 WBEM_S_NO_ERROR；回调自身失败沿既有直接回调规则处理。接口定义见 [GetObjectAsync](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemservices-getobjectasync)，具体当前调用内完成的时序归本模块。
+GetObjectAsync 与枚举和查询共用 WMI 的 sink 交付及引用归还。成功时先调用一次 Indicate，再以 WBEM_S_NO_ERROR 调用 SetStatus；表内实例缺失或路径非法时，不调用 Indicate，而是直接以 NOT_FOUND 或 INVALID_OBJECT_PATH 报告终态。SetStatus 成功时发起方法返回 WBEM_S_NO_ERROR；回调自身失败沿既有直接回调规则处理。接口定义见 [GetObjectAsync](https://learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemservices-getobjectasync)，具体当前调用内完成的时序归本模块。
 
 ## 状态、所有权与期限
 
@@ -293,9 +296,9 @@ sequenceDiagram
 ## 失败边界
 
 - 表外类、未知查询语言、WBEM_FLAG_PROTOTYPE 请求与普通资源操作交原 IWbemServices 方法，保留原 flags、参数、输出与系统时序；本地画像类中未定义属性按 schema 缺席处理，不向 provider 查询，`Get` 对未定义或未投影字段返回 WBEM_E_NOT_FOUND。
-- 已选定固定类但 WQL 无法按契约生成，或画像表达式语义无法执行时，经 `common_failure_fatal` 终止，不回退到真实 provider。表内资源分配失败沿 common 边界，不伪造 HRESULT 成功。
+- 已选定固定类但 WQL 无法按契约生成，或画像表达式语义无法执行时，经 `trace_failure_fatal` 终止，不回退到真实 provider。表内资源分配失败沿 common 边界，不伪造 HRESULT 成功。
 - 表内未知实例或不匹配的显式 namespace 返回 WBEM_E_NOT_FOUND；不支持的表内路径语法返回 WBEM_E_INVALID_OBJECT_PATH。GetObjectAsync 在这些情况下不调用 Indicate，直接以对应终态报告。
 - 本地调用结果的 GetResultServices / GetResultString 置空输出并返回 WBEM_E_INVALID_OPERATION；未支持的限定符、方法、派生等操作返回 WBEM_E_NOT_SUPPORTED；`InheritsFrom` 返回 WBEM_S_FALSE；`CompareTo` 等不向 provider 转发。
 - QI 仅支持 IUnknown 与所属 COM 接口，失败返回 E_NOINTERFACE；forward-only 枚举器对 Reset/Clone 返回 WBEM_E_INVALID_OPERATION，不改游标或创建对象。
 - Next 取得 count 项返回 WBEM_S_NO_ERROR，序列耗尽且数量不足返回 WBEM_S_FALSE；Next/Skip 不等待 timeout。Async 交付中 Indicate 失败即停止后续交付，并以该 HRESULT 调用 SetStatus；SetStatus 失败作为发起方法结果。回调自身失败沿既有直接回调规则处理。
-- 初始化时 CoCreateInstance、ConnectServer 等实际失败在发现处经 `common_failure_fatal` 记录原 HRESULT 并终止；引用归还与 COM 初始化配对见上图。
+- 初始化时 CoCreateInstance、ConnectServer 等实际失败在发现处经 `trace_failure_fatal` 记录原 HRESULT 并终止；引用归还与 COM 初始化配对见上图。

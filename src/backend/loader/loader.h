@@ -1,32 +1,42 @@
 #ifndef WINUC_LOADER_H
 #define WINUC_LOADER_H
-#include "backend/runtime/runtime.h"
-typedef enum uc_win_image_kind {
-    UC_WIN_IMAGE_NONE,
-    UC_WIN_IMAGE_PE_EXE,
-    UC_WIN_IMAGE_PE_DLL,
-    UC_WIN_IMAGE_RAW,
-} uc_win_image_kind_t;
-/* 当前线程 HOST、无项目锁、非 VEH；成功才交付 info，构造不执行样本。
- * 资源取得/装载失败由原 uc_close 回收已取得实例。 */
-uc_err loader_init(uc_engine * uc, const wchar_t * path, uint64_t base, uc_win_info * info);
-/* 同线程 HOST；初始化及目标沿同一 GUEST 帧，停止保留现场及栈。
- * arguments 只借用本次入场；completed 表示实际完成，非函数返回值。 */
-uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
-    uint64_t count, bool init, uint64_t until, uint64_t timeout, int * completed);
-/* HOST、无项目锁、非 VEH；恢复本 Uc 的主模块身份后释放实例自有资源。
- * 调用方维持 Windows 在途调用及其它线程的资源使用期限。 */
-uc_err loader_close(uc_engine * uc);
-/* HOST 装载帧，可以等待文件 IO 和依赖初始化；成功才填写 info。
- * raw 分配归 owner；成功 PE 引用保留进程期，失败返回 UC_ERR_MAP。 */
-uc_err loader_image_init(uc_engine * owner, const wchar_t * path,
-    uint64_t base, uc_win_info * info);
-/* HOST、无项目锁、非 VEH；仅消费 owner 的 PEB 身份恢复责任，不等待线程。 */
-void loader_image_detach(uc_engine * owner);
+#include <stdbool.h>
+#include <unicorn/unicorn.h>
 
-/* GUEST 普通 ABI 调用；参数借用到真实返回，Windows 管理 callback 与展开。 */
-uintptr_t loader_invoke(uintptr_t target, const uintptr_t * arguments, size_t count);
-/* 当前公开控制为 RUN 时，目标调用前安装限制，实际返回以 0/0 结束限制及原计时线程。
- * 后续 emu_start 使用其自身控制参数；原 UC 收尾处理公开停止时的计时线程。 */
-void uc_win_run_target(uc_engine * uc, uint64_t until, uint64_t timeout);
+/**
+ * @brief 构造 Windows 接管实例，按需装载样本供后续执行。
+ * @details 在 uc_open 后、首次 CPU 操作前由当前线程 HOST 调用，无项目锁、非 VEH。
+ * 失败后由原 uc_close 回收已取得的实例资源。
+ * @param uc 要接入后端的 Unicorn 实例。
+ * @param path 样本路径，NULL 时仅建立实例。
+ * @param base 首选装载 VA，零沿默认分配。
+ * @param[out] info 成功时接收装载信息。
+ * @param modules 借用的待监控 DLL 名或绝对路径数组，在装载目标前复制。
+ * @param module_count modules 中的模块名个数。
+ * @return UC_ERR_OK 或初始化、装载返回的 uc_err。
+ */
+uc_err loader_init(uc_engine * uc, const wchar_t * path, uint64_t base, uc_win_info * info,
+    const wchar_t *const *modules, size_t module_count);
+/**
+ * @brief 从 HOST 启动同一 GUEST 帧中的映像初始化和目标调用，正常完成后等待受管线程。
+ * @details 停止时保留现场和栈，供后续 emu_start 继续。
+ * @param uc 持有映像和 GUEST 逻辑 CPU 的实例。
+ * @param entry 相对实际映像基址的入口 RVA，零选择默认入口，DLL 在 init 为 true 时仅初始化。
+ * @param arguments 本次入场借用的 64 位实参槽，NULL 选择默认实参。
+ * @param count 实参槽个数，非 NULL 数组配合零表示显式无参。
+ * @param init 是否先执行初始 TLS 通知和 DLL 初始化。
+ * @param until 请求目标的停止 VA，零不限地址。
+ * @param timeout 目标与正常完成后等待所共用的微秒预算，零不限时。
+ * @param[out] completed 目标或初始化以及线程等待均完成时置为 1。
+ * @return 本次 RUN 的 uc_err，停止及等待状态见 completed 和原 UC 状态。
+ */
+uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
+    size_t count, bool init, uint64_t until, uint64_t timeout, int * completed);
+/**
+ * @brief 恢复主模块身份并释放实例自有资源。
+ * @details HOST 调用，无项目锁、非 VEH。调用方维持在途 Windows 调用及其它线程的资源使用期限。
+ * @param uc 正在关闭的实例。
+ */
+void loader_close(uc_engine * uc);
+
 #endif

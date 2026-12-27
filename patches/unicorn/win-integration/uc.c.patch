@@ -1,0 +1,1124 @@
+diff --git a/uc.c b/uc.c
+index 75b89a0..8489871 100644
+--- a/uc.c
++++ b/uc.c
+@@ -13,8 +13,20 @@
+ 
+ #include <time.h> // nanosleep
+ #include <string.h>
++#ifdef _WIN32
++#include <malloc.h>
++#endif
++#ifdef _MSC_VER
++#include <intrin.h>
++#endif
+ 
+ #include "uc_priv.h"
++#include "backend/runtime/execute.h"
++#include "backend/common/trace.h"
++#include "backend/runtime/memory/memory.h"
++#include "backend/runtime/thread.h"
++#include "backend/runtime/memory/uc_memory.h"
++#include "backend/loader/loader.h"
+ 
+ // target specific headers
+ #include "qemu/target/m68k/unicorn.h"
+@@ -247,7 +259,7 @@
+ #define UC_INIT(uc)                                                            \
+     save_jit_state(uc);                                                        \
+     if (unlikely(!(uc)->init_done)) {                                          \
+-        int __init_ret = uc_init_engine(uc);                                   \
++        int __init_ret = uc_init_engine(uc, RUNTIME_GUEST_START_DEFAULT);        \
+         if (unlikely(__init_ret != UC_ERR_OK)) {                               \
+             return __init_ret;                                                 \
+         }                                                                      \
+@@ -267,6 +279,12 @@ static gint uc_exits_cmp(gconstpointer a, gpointer b, gpointer user_data)
+     }
+ }
+ 
++/**
++ * @brief 完成 Unicorn 延迟初始化，并为接管实例设置 GUEST 逻辑 CPU 的初始状态。
++ * @param uc 待初始化的实例，提供架构和接管属性并持有初始化后的资源。
++ * @param start 接管实例的 GUEST 初态来源。
++ * @return 初始化成功、重复初始化或机器资源建立失败对应的 UC 状态。
++ */
+-static uc_err uc_init_engine(uc_engine *uc)
++uc_err uc_init_engine(uc_engine *uc, runtime_guest_start_t start)
+ {
+     if (uc->init_done) {
+@@ -297,6 +315,10 @@ static uc_err uc_init_engine(uc_engine *uc)
+         uc->reg_reset(uc);
+     }
+ 
++    if (uc->win) {
++        runtime_thread_init_guest(uc, start);
++    }
++
+     uc->context_content = UC_CTL_CONTEXT_CPU;
+ 
+     uc->unmapped_regions = g_array_new(false, false, sizeof(MemoryRegion *));
+@@ -306,6 +328,23 @@ static uc_err uc_init_engine(uc_engine *uc)
+     return UC_ERR_OK;
+ }
+ 
++/**
++ * @brief 在 loader 首次执行前安装实际 GUEST 入口段、PC、SP 和寄存器实参。
++ * @param uc 本次 RUN 使用的接管实例。
++ * @param pc 实际 GUEST 入口虚拟地址。
++ * @param sp loader 准备的 GUEST 栈指针，x86 实参已置于栈上。
++ * @param amd64_args 借用的 AMD64 前四个机器字实参，到返回为止。
++ * @return 原 UC 延迟初始化状态，或现场就绪后的 UC_ERR_OK。
++ */
++uc_err uc_win_prepare_run(uc_engine *uc, uintptr_t pc, uintptr_t sp,
++                          const uintptr_t *amd64_args)
++{
++    UC_INIT(uc);
++    uc_x86_prepare_run(uc, pc, sp, amd64_args);
++    restore_jit_state(uc);
++    return UC_ERR_OK;
++}
++
+ UNICORN_EXPORT
+ uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
+ {
+@@ -493,8 +532,25 @@ uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
+     }
+ }
+ 
++/**
++ * @brief 关闭公开持有的 Uc，接管实例先交 loader 收尾其 Windows 资源。
++ * @param uc 本次关闭会释放的 Unicorn 实例。
++ * @return 底层 UC 析构状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_close(uc_engine *uc)
++{
++    if (uc->win)
++        loader_close(uc);
++    return uc_destroy(uc);
++}
++
++/**
++ * @brief 释放实例持有的 Unicorn CPU、翻译缓存、内存对象和钩子。
++ * @param uc 待释放的 Uc，所属调用方已完成或放弃执行。
++ * @return 释放完成后返回 UC_ERR_OK。
++ */
++uc_err uc_destroy(uc_engine *uc)
+ {
+     int i;
+     MemoryRegion *mr;
+@@ -574,13 +630,21 @@ uc_err uc_close(uc_engine *uc)
+     return UC_ERR_OK;
+ }
+ 
++/**
++ * @brief 按当前寄存器语义顺序读取多个值，接管实例采用 GUEST 的实际逻辑模式。
++ * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
++ * @param regs 按访问顺序列出的寄存器编号数组。
++ * @param vals 按 regs 顺序存放指向各输出缓冲区的指针。
++ * @param count 并行数组中的寄存器个数。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
+ {
+     UC_INIT(uc);
+     reg_read_t reg_read = uc->reg_read;
+     void *env = uc->cpu->env_ptr;
+-    int mode = uc->mode;
++    int mode = uc_reg_mode(uc);
+     int i;
+ 
+     for (i = 0; i < count; i++) {
+@@ -598,6 +662,14 @@ uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
+     return UC_ERR_OK;
+ }
+ 
++/**
++ * @brief 按当前寄存器语义顺序写入多值，成功改变 PC 时使当前翻译让出执行。
++ * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
++ * @param regs 按访问顺序列出的寄存器编号数组。
++ * @param vals 按 regs 顺序存放指向各输入值的指针。
++ * @param count 并行数组中的寄存器个数。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
+                           int count)
+@@ -605,7 +677,7 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
+     UC_INIT(uc);
+     reg_write_t reg_write = uc->reg_write;
+     void *env = uc->cpu->env_ptr;
+-    int mode = uc->mode;
++    int mode = uc_reg_mode(uc);
+     int setpc = 0;
+     int i;
+ 
+@@ -622,6 +694,9 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
+     if (setpc) {
+         // force to quit execution and flush TB
+         uc->quit_request = true;
++        if (uc->win) {
++            uc->skip_sync_pc_on_exit = true;
++        }
+         break_translation_loop(uc);
+     }
+ 
+@@ -629,6 +704,15 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
+     return UC_ERR_OK;
+ }
+ 
++/**
++ * @brief 按当前寄存器语义批量读取并传递各寄存器的独立缓冲区长度。
++ * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
++ * @param regs 按访问顺序列出的寄存器编号数组。
++ * @param vals 按 regs 顺序存放指向各输出缓冲区的指针。
++ * @param[in,out] sizes 与 regs 对应的字节容量数组，接收各次访问的寄存器宽度。
++ * @param count 并行数组中的寄存器个数。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_reg_read_batch2(uc_engine *uc, int const *regs, void *const *vals,
+                           size_t *sizes, int count)
+@@ -636,7 +720,7 @@ uc_err uc_reg_read_batch2(uc_engine *uc, int const *regs, void *const *vals,
+     UC_INIT(uc);
+     reg_read_t reg_read = uc->reg_read;
+     void *env = uc->cpu->env_ptr;
+-    int mode = uc->mode;
++    int mode = uc_reg_mode(uc);
+     int i;
+ 
+     for (i = 0; i < count; i++) {
+@@ -653,6 +737,15 @@ uc_err uc_reg_read_batch2(uc_engine *uc, int const *regs, void *const *vals,
+     return UC_ERR_OK;
+ }
+ 
++/**
++ * @brief 按当前寄存器语义批量写入并传递各寄存器的独立缓冲区长度。
++ * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
++ * @param regs 按访问顺序列出的寄存器编号数组。
++ * @param vals 按 regs 顺序存放指向各输入值的指针。
++ * @param[in,out] sizes 与 regs 对应的字节容量数组，接收各次访问的寄存器宽度。
++ * @param count 并行数组中的寄存器个数。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
+                            const void *const *vals, size_t *sizes, int count)
+@@ -660,7 +753,7 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
+     UC_INIT(uc);
+     reg_write_t reg_write = uc->reg_write;
+     void *env = uc->cpu->env_ptr;
+-    int mode = uc->mode;
++    int mode = uc_reg_mode(uc);
+     int setpc = 0;
+     int i;
+ 
+@@ -676,6 +769,9 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
+     if (setpc) {
+         // force to quit execution and flush TB
+         uc->quit_request = true;
++        if (uc->win) {
++            uc->skip_sync_pc_on_exit = true;
++        }
+         break_translation_loop(uc);
+     }
+ 
+@@ -683,16 +779,30 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
+     return UC_ERR_OK;
+ }
+ 
++/**
++ * @brief 读取逻辑 CPU 的一个寄存器，接管实例使用当前 x86 或 AMD64 模式解释编号。
++ * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
++ * @param regid 目标架构定义的寄存器编号。
++ * @param[out] value 接收寄存器值，缓冲区大小须匹配寄存器宽度。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_reg_read(uc_engine *uc, int regid, void *value)
+ {
+     UC_INIT(uc);
+     size_t size = (size_t)-1;
+-    uc_err err = uc->reg_read(uc->cpu->env_ptr, uc->mode, regid, value, &size);
++    uc_err err = uc->reg_read(uc->cpu->env_ptr, uc_reg_mode(uc), regid, value, &size);
+     restore_jit_state(uc);
+     return err;
+ }
+ 
++/**
++ * @brief 写入逻辑 CPU 的一个寄存器，成功改变 PC 时退出翻译以继续新地址。
++ * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
++ * @param regid 目标架构定义的寄存器编号。
++ * @param value 指向要写入的寄存器值。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
+ {
+@@ -700,7 +810,7 @@ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
+     int setpc = 0;
+     size_t size = (size_t)-1;
+     uc_err err =
+-        uc->reg_write(uc->cpu->env_ptr, uc->mode, regid, value, &size, &setpc);
++        uc->reg_write(uc->cpu->env_ptr, uc_reg_mode(uc), regid, value, &size, &setpc);
+     if (err) {
+         restore_jit_state(uc);
+         return err;
+@@ -716,22 +826,38 @@ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
+     return UC_ERR_OK;
+ }
+ 
++/**
++ * @brief 以调用方给出的容量读取当前逻辑模式的一个寄存器。
++ * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
++ * @param regid 目标架构定义的寄存器编号。
++ * @param[out] value 接收寄存器值，缓冲区大小须匹配寄存器宽度。
++ * @param[in,out] size value 所指缓冲区的字节容量，接收访问使用的寄存器宽度。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_reg_read2(uc_engine *uc, int regid, void *value, size_t *size)
+ {
+     UC_INIT(uc);
+-    uc_err err = uc->reg_read(uc->cpu->env_ptr, uc->mode, regid, value, size);
++    uc_err err = uc->reg_read(uc->cpu->env_ptr, uc_reg_mode(uc), regid, value, size);
+     restore_jit_state(uc);
+     return err;
+ }
+ 
++/**
++ * @brief 以调用方给出的长度写入当前逻辑模式的一个寄存器。
++ * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
++ * @param regid 目标架构定义的寄存器编号。
++ * @param value 指向要写入的寄存器值。
++ * @param[in,out] size value 所指缓冲区的字节容量，接收访问使用的寄存器宽度。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_reg_write2(uc_engine *uc, int regid, const void *value, size_t *size)
+ {
+     UC_INIT(uc);
+     int setpc = 0;
+     uc_err err =
+-        uc->reg_write(uc->cpu->env_ptr, uc->mode, regid, value, size, &setpc);
++        uc->reg_write(uc->cpu->env_ptr, uc_reg_mode(uc), regid, value, size, &setpc);
+     if (err) {
+         restore_jit_state(uc);
+         return err;
+@@ -739,6 +865,9 @@ uc_err uc_reg_write2(uc_engine *uc, int regid, const void *value, size_t *size)
+     if (setpc) {
+         // force to quit execution and flush TB
+         uc->quit_request = true;
++        if (uc->win) {
++            uc->skip_sync_pc_on_exit = true;
++        }
+         break_translation_loop(uc);
+     }
+ 
+@@ -777,9 +906,22 @@ static bool check_mem_area(uc_engine *uc, uint64_t address, size_t size)
+     return (count == size);
+ }
+ 
++/**
++ * @brief 按指定访问类型取得普通实例的物理地址，接管实例直接交付真实虚拟地址。
++ * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
++ * @param address 待转换的 GUEST 虚拟地址。
++ * @param prot 普通实例使用的读、写或取指权限。
++ * @param[out] paddress 接收翻译结果，接管实例返回 address。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ uc_err uc_vmem_translate(uc_engine *uc, uint64_t address, uc_prot prot,
+                               uint64_t *paddress)
+ {
++    if (uc->win) {
++        /* 接管实例：guest 地址即真实地址，无地址翻译（docs/region.md#定制内存接口） */
++        *paddress = address;
++        return UC_ERR_OK;
++    }
+     UC_INIT(uc);
+ 
+     if (!(UC_PROT_READ == prot || UC_PROT_WRITE == prot ||
+@@ -812,10 +954,22 @@ uc_err uc_vmem_translate(uc_engine *uc, uint64_t address, uc_prot prot,
+     return UC_ERR_OK;
+ }
+ 
++/**
++ * @brief 按虚拟地址和请求保护读取内存，接管实例读取实际进程页面。
++ * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
++ * @param address 请求读取的 GUEST 虚拟地址。
++ * @param prot 访问时使用的 UC 保护位，接管路径传入 0 时允许临时调整保护。
++ * @param[out] _bytes 接收内存内容的宿主缓冲区，容量至少为 size 字节。
++ * @param size 请求的字节数。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_vmem_read(uc_engine *uc, uint64_t address, uc_prot prot,
+                            void *_bytes, size_t size)
+ {
++    if (uc->win) {
++        return uc_memory_access(uc, address, prot, _bytes, size, false);
++    }
+     size_t count = 0, len;
+     uint8_t *bytes = _bytes;
+     uint64_t align;
+@@ -858,10 +1012,22 @@ uc_err uc_vmem_read(uc_engine *uc, uint64_t address, uc_prot prot,
+     return UC_ERR_OK;
+ }
+ 
++/**
++ * @brief 按虚拟地址和请求保护写入内存，接管实例发布已发生写入的翻译失效。
++ * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
++ * @param address 请求写入的 GUEST 虚拟地址。
++ * @param prot 访问时使用的 UC 保护位，接管路径传入 0 时允许临时调整保护。
++ * @param _bytes 提供至少 size 字节数据的宿主缓冲区。
++ * @param size 请求的字节数。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
+                            void *_bytes, size_t size)
+ {
++    if (uc->win) {
++        return uc_memory_access(uc, address, prot, _bytes, size, true);
++    }
+     size_t count = 0, len;
+     uint8_t *bytes = _bytes;
+     uint64_t align;
+@@ -909,9 +1075,20 @@ uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
+     return UC_ERR_OK;
+ }
+ 
++/**
++ * @brief 直接读取已映射内存，接管实例访问真实进程页面并可为复制临时改权。
++ * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
++ * @param address 访问首地址，在接管实例中为真实进程虚拟地址。
++ * @param[out] _bytes 接收内存内容的宿主缓冲区，容量至少为 size 字节。
++ * @param size 请求的字节数。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_mem_read(uc_engine *uc, uint64_t address, void *_bytes, uint64_t size)
+ {
++    if (uc->win) {
++        return uc_memory_access(uc, address, 0, _bytes, (size_t)size, false);
++    }
+     uint64_t count = 0, len;
+     uint8_t *bytes = _bytes;
+ 
+@@ -948,10 +1125,21 @@ uc_err uc_mem_read(uc_engine *uc, uint64_t address, void *_bytes, uint64_t size)
+     }
+ }
+ 
++/**
++ * @brief 直接写入已映射内存，接管实例写实际进程页面并处理代码缓存同步。
++ * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
++ * @param address 访问首地址，在接管实例中为真实进程虚拟地址。
++ * @param _bytes 提供至少 size 字节数据的宿主缓冲区。
++ * @param size 请求的字节数。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
+                     uint64_t size)
+ {
++    if (uc->win) {
++        return uc_memory_access(uc, address, 0, (void *)_bytes, (size_t)size, true);
++    }
+     uint64_t count = 0, len;
+     const uint8_t *bytes = _bytes;
+ 
+@@ -1010,10 +1198,15 @@ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
+ }
+ 
+ #define TIMEOUT_STEP 2 // microseconds
++/**
++ * @brief 轮询普通 UC 执行完成情况，到达预算期限时请求停止。
++ * @param arg 计时线程借用的 Uc，RUN 以实例记录的目标开始时点计时。
++ * @return 计时线程退出时返回 NULL。
++ */
+ static void *_timeout_fn(void *arg)
+ {
+     struct uc_struct *uc = arg;
+-    int64_t current_time = get_clock();
++    uint64_t start_ns = uc->win_run ? uc->win_run_target_ns : (uint64_t)get_clock();
+ 
+     do {
+         usleep(TIMEOUT_STEP);
+@@ -1021,7 +1214,7 @@ static void *_timeout_fn(void *arg)
+         if (uc->emulation_done) {
+             break;
+         }
+-    } while ((uint64_t)(get_clock() - current_time) < uc->timeout);
++    } while ((uint64_t)get_clock() - start_ns < uc->timeout);
+ 
+     // timeout before emulation is done?
+     if (!uc->emulation_done) {
+@@ -1033,13 +1226,113 @@ static void *_timeout_fn(void *arg)
+     return NULL;
+ }
+ 
++#ifdef _WIN32
++/* The Win32 SDK's winternl.h omits the native event declaration. */
++typedef enum win_event_type {
++    WIN_NOTIFICATION_EVENT,
++    WIN_SYNCHRONIZATION_EVENT,
++} win_event_type_t;
++
++NTSYSAPI NTSTATUS NTAPI NtCreateEvent(PHANDLE handle, ACCESS_MASK access,
++    POBJECT_ATTRIBUTES attributes, win_event_type_t type, BOOLEAN initial_state);
++
++/**
++ * @brief 等待受管执行完成事件，时间耗尽时请求停止执行。
++ * @param arg 计时期间借用的 Uc 指针。
++ * @return 线程返回 NULL。
++ */
++static void *win_timeout_fn(void *arg)
++{
++    uc_engine *uc = arg;
++    uint64_t start_ns = uc->win_run ? uc->win_run_target_ns : (uint64_t)get_clock();
++    uint64_t elapsed_ns = (uint64_t)get_clock() - start_ns;
++    uint64_t remaining_ns = elapsed_ns < uc->timeout ? uc->timeout - elapsed_ns : 0;
++    uint64_t ticks = remaining_ns / 100 + (remaining_ns % 100 != 0);
++    LARGE_INTEGER due = {0};
++    due.QuadPart = -(LONGLONG)ticks;
++
++    NTSTATUS status = NtWaitForSingleObject(uc->win_timer_done, FALSE, &due);
++    if (status < 0)
++        trace_failure_fatal("runtime_failure operation=NtWaitForSingleObject(timeout) status=0x%08x", (unsigned)status);
++    if (status == STATUS_TIMEOUT) {
++        uc->timed_out = true;
++        uc_emu_stop(uc);
++    }
++    return NULL;
++}
++
++/**
++ * @brief 唤醒并等待受管计时线程，随后关闭本次计时事件。
++ * @param uc 持有计时线程及其完成事件的 Uc。
++ */
++static void win_emu_timer_join(uc_engine *uc)
++{
++    if (!SetEvent(uc->win_timer_done))
++        trace_failure_fatal("runtime_failure operation=SetEvent(timeout) error=%u", (unsigned)GetLastError());
++    qemu_thread_join(&uc->timer);
++    if (!CloseHandle(uc->win_timer_done))
++        trace_failure_fatal("runtime_failure operation=CloseHandle(timeout event) error=%u", (unsigned)GetLastError());
++    uc->win_timer_done = NULL;
++}
++#endif
++
++/**
++ * @brief 按本次执行预算建立计时线程。
++ * @param uc 持有计时状态的 Uc。
++ * @param timeout 本次预算，单位微秒。
++ */
+ static void enable_emu_timer(uc_engine *uc, uint64_t timeout)
+ {
+-    uc->timeout = timeout;
++    uc->timeout = (uc->win ? MIN(timeout, UINT64_MAX / 1000) : timeout) * 1000;
++#ifdef _WIN32
++    if (uc->win) {
++        /* RUN arms the timer in GUEST. Keep that frame's Windows error values. */
++        HANDLE done = NULL;
++        NTSTATUS status = NtCreateEvent(&done, EVENT_MODIFY_STATE | SYNCHRONIZE,
++            NULL, WIN_NOTIFICATION_EVENT, FALSE);
++        if (status < 0)
++            trace_failure_fatal("runtime_failure operation=NtCreateEvent(timeout) status=0x%08x", (unsigned)status);
++        uc->win_timer_done = done;
++        qemu_thread_create(uc, &uc->timer, "timeout", win_timeout_fn, uc,
++                           QEMU_THREAD_JOINABLE);
++        return;
++    }
++#endif
+     qemu_thread_create(uc, &uc->timer, "timeout", _timeout_fn, uc,
+                        QEMU_THREAD_JOINABLE);
+ }
+ 
++/**
++ * @brief 为当前受管 RUN 更新目标停止地址，结束上一段计时并按新预算启用计时。
++ * @param uc 正在执行 RUN 的接管实例，持有本执行层的停止地址、计时线程和开始时点。
++ * @param until 目标停止虚拟地址，0 清除本段的地址限制。
++ * @param timeout 目标段的预算，单位为微秒，0 表示不启动新计时。
++ */
++void uc_win_run_target(uc_engine *uc, uint64_t until, uint64_t timeout)
++{
++    if (!uc->win_run) {
++        return;
++    }
++
++    uc->exits[uc->nested_level - 1] = until;
++    uc->win_exits_pending = true;
++    if (uc->qemu_thread_data) {
++        uint64_t elapsed_ns = (uint64_t)get_clock() - uc->win_run_target_ns;
++#ifdef _WIN32
++        win_emu_timer_join(uc);
++#else
++        uc->emulation_done = true;
++        qemu_thread_join(&uc->timer);
++        uc->emulation_done = false;
++#endif
++        uc->win_run_target_ns = elapsed_ns;
++    }
++    if (timeout) {
++        uc->win_run_target_ns = (uint64_t)get_clock();
++        enable_emu_timer(uc, timeout);
++    }
++}
++
+ static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
+                           void *user_data)
+ {
+@@ -1072,9 +1365,34 @@ static void clear_deleted_hooks(uc_engine *uc)
+     list_clear(&uc->hooks_to_del);
+ }
+ 
++/**
++ * @brief 使用指定的开始位置及停止条件同步执行一次 Unicorn 仿真。
++ * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
++ * @param begin 本次执行的起始虚拟地址。
++ * @param until 停止 VA，接管实例以零表示无单一停止地址；开启多出口时由列表控制。
++ * @param timeout 本次仿真的超时预算，单位为微秒，0 表示不限时。
++ * @param count 原 UC 的仿真指令数限制，0 表示不限数量。
++ * @return 本次执行收尾后交付的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+                     uint64_t timeout, size_t count)
++{
++    return uc_emu_start_internal(uc, begin, until, timeout, count);
++}
++
++/**
++ * @brief 准备本轮 PC、计数和计时，按实例类型进入受管执行循环或普通 VM。
++ * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
++ * @param begin 本次执行的起始虚拟地址。
++ * @param until 停止 VA，接管实例以零表示无单一停止地址；开启多出口时由列表控制。
++ * @param timeout 本次仿真的超时预算，单位为微秒，0 表示不限时。
++ * @param count 原 UC 的仿真指令数限制，0 表示不限数量。
++ * @details 接管实例按实际 GUEST 逻辑模式设置 PC，并结束本轮 Windows 计时线程。
++ * @return 本次执行及计时收尾后的 UC 状态。
++ */
++uc_err uc_emu_start_internal(uc_engine *uc, uint64_t begin, uint64_t until,
++                           uint64_t timeout, size_t count)
+ {
+     uc_err err;
+ 
+@@ -1110,6 +1428,10 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+ #endif
+ #ifdef UNICORN_HAS_X86
+     case UC_ARCH_X86:
++        if (uc->win) {
++            uc->set_pc(uc, begin);
++            break;
++        }
+         switch (uc->mode) {
+         default:
+             break;
+@@ -1221,11 +1543,22 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+         uc->exits[uc->nested_level - 1] = until;
+     }
+ 
++    if (uc->win)
++        uc->win_exits_pending = true;
++
+     if (timeout) {
+-        enable_emu_timer(uc, timeout * 1000); // microseconds -> nanoseconds
++        enable_emu_timer(uc, timeout);
+     }
+ 
+-    uc->vm_start(uc);
++    if (uc->win) {
++        runtime_execute(uc);
++#ifdef _WIN32
++        if (uc->qemu_thread_data)
++            win_emu_timer_join(uc);
++#endif
++    } else {
++        uc->vm_start(uc);
++    }
+ 
+     uc->nested_level--;
+ 
+@@ -1241,8 +1574,11 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+         restore_jit_state(uc);
+     }
+ 
+-    if (timeout) {
+-        // wait for the timer to finish
++#ifdef _WIN32
++    if (timeout && !uc->win) {
++#else
++    if (timeout || (uc->win && uc->qemu_thread_data)) {
++#endif
+         qemu_thread_join(&uc->timer);
+     }
+ 
+@@ -1350,8 +1686,16 @@ static uc_err mem_map(uc_engine *uc, MemoryRegion *block)
+     return UC_ERR_OK;
+ }
+ 
++/**
++ * @brief 按普通 Unicorn 映射语义判断长度、页对齐、保护和已有映射重叠。
++ * @param uc 提供普通实例页尺寸及现有映射。
++ * @param address 请求的映射首地址。
++ * @param size 请求的字节数。
++ * @param perms 请求的 UC_PROT_* 权限掩码。
++ * @return 参数无效时为 UC_ERR_ARG，重叠时为 UC_ERR_MAP，可建立映射时为 UC_ERR_OK。
++ */
+ static uc_err mem_map_check(uc_engine *uc, uint64_t address, uint64_t size,
+-                            uint32_t perms)
++                     uint32_t perms)
+ {
+     if (size == 0) {
+         // invalid memory mapping
+@@ -1386,10 +1730,21 @@ static uc_err mem_map_check(uc_engine *uc, uint64_t address, uint64_t size,
+     return UC_ERR_OK;
+ }
+ 
++/**
++ * @brief 建立内存映射，接管实例按固定请求地址调用 Windows 分配路径。
++ * @param uc 持有新增映射的 Unicorn 实例。
++ * @param address 请求的映射首地址。
++ * @param size 请求的字节数。
++ * @param perms 请求的 UC_PROT_* 权限掩码。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_mem_map(uc_engine *uc, uint64_t address, uint64_t size,
+                   uint32_t perms)
+ {
++    if (uc->win) {
++        return uc_memory_map(uc, address, size, perms);
++    }
+     uc_err res;
+ 
+     UC_INIT(uc);
+@@ -1405,10 +1760,22 @@ uc_err uc_mem_map(uc_engine *uc, uint64_t address, uint64_t size,
+     return res;
+ }
+ 
++/**
++ * @brief 将调用者缓冲区映射到普通 Unicorn 实例。
++ * @param uc 待映射的 Unicorn 实例。
++ * @param address GUEST 的映射首地址。
++ * @param size 请求的字节数。
++ * @param perms 请求的 UC_PROT_* 权限掩码。
++ * @param ptr 调用方提供且在映射期间保持存活的宿主存储。
++ * @return 接管实例返回 UC_ERR_ARG，普通实例返回映射结果。
++ */
+ UNICORN_EXPORT
+ uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
+                       uint32_t perms, void *ptr)
+ {
++    if (uc->win) {
++        return UC_ERR_ARG;
++    }
+     uc_err res;
+ 
+     UC_INIT(uc);
+@@ -1429,11 +1796,25 @@ uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
+     return res;
+ }
+ 
++/**
++ * @brief 为普通 Unicorn 实例建立由调用者回调服务的 MMIO 区域。
++ * @param uc 待映射的 Unicorn 实例。
++ * @param address MMIO 区域的 GUEST 首地址。
++ * @param size 请求的字节数。
++ * @param read_cb 可选读回调，接收进入此区域的读取。
++ * @param user_data_read 原样交给读回调的调用方数据。
++ * @param write_cb 可选写回调，接收进入此区域的写入。
++ * @param user_data_write 原样交给写回调的调用方数据。
++ * @return 接管实例返回 UC_ERR_ARG，普通实例返回映射结果。
++ */
+ UNICORN_EXPORT
+ uc_err uc_mmio_map(uc_engine *uc, uint64_t address, uint64_t size,
+                    uc_cb_mmio_read_t read_cb, void *user_data_read,
+                    uc_cb_mmio_write_t write_cb, void *user_data_write)
+ {
++    if (uc->win) {
++        return UC_ERR_ARG;
++    }
+     uc_err res;
+ 
+     UC_INIT(uc);
+@@ -1709,10 +2090,21 @@ error:
+     return false;
+ }
+ 
++/**
++ * @brief 更新指定区间的可见权限，接管实例应用真实页保护并发布受管区变化。
++ * @param uc 发出改权请求的实例。
++ * @param address 请求改权的起始地址。
++ * @param size 请求的字节数。
++ * @param perms 请求的 UC_PROT_* 权限掩码。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_mem_protect(struct uc_struct *uc, uint64_t address, uint64_t size,
+                       uint32_t perms)
+ {
++    if (uc->win) {
++        return uc_memory_protect(uc, address, size, perms);
++    }
+     MemoryRegion *mr;
+     uint64_t addr = address;
+     uint64_t pc;
+@@ -1832,9 +2224,19 @@ static uc_err uc_mem_unmap_snapshot(struct uc_struct *uc, uint64_t address,
+     return UC_ERR_OK;
+ }
+ 
++/**
++ * @brief 解除普通实例映射，或在接管实例中对实际 Windows 区间逐段取消提交。
++ * @param uc 发出解除映射请求的实例。
++ * @param address 受影响区间的起始地址。
++ * @param size 请求的字节数。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
+ {
++    if (uc->win) {
++        return uc_memory_unmap(uc, address, size);
++    }
+     MemoryRegion *mr;
+     uint64_t addr;
+     uint64_t count, len;
+@@ -2094,12 +2496,20 @@ void helper_uc_traceopcode(struct hook *hook, uint64_t arg1, uint64_t arg2,
+     }
+ }
+ 
+-void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+-                         int64_t address);
+-void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+-                         int64_t address)
++/**
++ * @brief 分派指令或翻译块钩子，受管路径在回调后消费实际代码变化。
++ * @param size 指令或块的字节长度。
++ * @param index 待派发的钩子类型索引。
++ * @param uc 正在仿真的实例。
++ * @param address 触发钩子的 GUEST 地址。
++ * @param tb 本次回调借用的受管翻译块，普通路径为空。
++ */
++static inline __attribute__((always_inline)) void dispatch_tracecode(
++    int32_t size, uc_hook_idx index, uc_engine *uc, int64_t address,
++    struct TranslationBlock *tb)
+ {
+-    struct uc_struct *uc = handle;
++    unsigned flush_count = tb ? uc->tb_flush_count : 0;
++    bool counted = false;
+     struct list_item *cur;
+     struct hook *hook;
+     int hook_flags =
+@@ -2146,8 +2556,19 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+         }
+ 
+         if (HOOK_BOUND_CHECK(hook, (uint64_t)address)) {
++            if (tb && hook == (struct hook *)(uintptr_t)uc->count_hook) {
++                counted = true;
++            }
+             JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(
+                 uc, address, size, hook->user_data));
++            if (tb) {
++                /* A callback may replace this instruction. Consume its actual
++                 * cache mutation before another callback sees the old size. */
++                uc_win_hook_return_tb(uc, tb, flush_count, counted);
++                if (uc->quit_request) {
++                    break;
++                }
++            }
+         }
+ 
+         // the last callback may already asked to stop emulation
+@@ -2164,9 +2585,46 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+     }
+ }
+ 
++/**
++ * @brief 从生成代码分派普通 Unicorn 指令或块钩子。
++ * @param size 指令或块的字节长度。
++ * @param index 钩子类型索引。
++ * @param handle 发出该回调的 Uc。
++ * @param address 触发钩子的 GUEST 地址。
++ */
++void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
++                         int64_t address)
++{
++    dispatch_tracecode(size, index, handle, address, NULL);
++}
++
++/**
++ * @brief 从生成代码分派受管指令或块钩子，并将当前翻译块交给返回观察路径。
++ * @param size 指令或块的字节长度。
++ * @param index 钩子类型索引。
++ * @param handle 发出该回调的 Uc。
++ * @param address 触发钩子的 GUEST 地址。
++ * @param tb 本次通知借用的当前翻译块。
++ */
++void helper_win_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
++                             int64_t address, void *tb)
++{
++    dispatch_tracecode(size, index, handle, address, tb);
++}
++
++/**
++ * @brief 列举公开内存区间，接管实例根据 GUEST 模式及真实页面生成受管映射视图。
++ * @param uc 待枚举的实例，接管路径使用它的 GUEST 逻辑模式。
++ * @param[out] regions 接收应由调用方用 uc_free 释放的区段数组。
++ * @param[out] count 接收区段数。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count)
+ {
++    if (uc->win) {
++        return uc_memory_regions(uc, regions, count);
++    }
+     uint32_t i;
+     uc_mem_region *r = NULL;
+ 
+@@ -2230,20 +2688,58 @@ uc_err uc_query(uc_engine *uc, uc_query_type type, size_t *result)
+     return UC_ERR_OK;
+ }
+ 
++/**
++ * @brief 取得本实例保存 CPU 状态所需的空间。
++ * @param uc 提供 CPU 布局或布局回调的实例。
++ * @return CPU 数据区的字节数。
++ */
++static size_t context_data_size(uc_engine *uc)
++{
++    return uc->context_size ? uc->context_size(uc) : uc->cpu_context_size;
++}
++
++/**
++ * @brief 记录供寄存器访问及恢复使用的 CPU 快照元数据。
++ * @param uc 提供架构和模式的 Uc。
++ * @param context 接收元数据的快照头。
++ * @param data_size CPU 数据区的字节数。
++ */
++static void context_cpu_metadata(uc_engine *uc, uc_context *context,
++                                 size_t data_size)
++{
++    context->context_size = data_size;
++    context->arch = uc->arch;
++    context->mode = (uc_mode)(uc_reg_mode(uc) | (uc->win ? UC_MODE_WIN_CONTEXT : 0));
++}
++
++/**
++ * @brief 分配快照头与架构 CPU 数据区，并记录访问所用的逻辑模式。
++ * @param uc 提供快照架构和布局的实例。
++ * @param[out] context 接收应由调用方用 uc_context_free 释放的快照。
++ * @return 成功为 UC_ERR_OK 或原 UC 初始化与分配错误。
++ */
+ UNICORN_EXPORT
+ uc_err uc_context_alloc(uc_engine *uc, uc_context **context)
+ {
+     struct uc_context **_context = context;
+-    size_t size = uc_context_size(uc);
+ 
+     UC_INIT(uc);
++    size_t data_size = context_data_size(uc);
++    size_t size = sizeof(uc_context) + data_size;
+ 
++#ifdef _WIN32
++    *_context = _aligned_malloc(size, _Alignof(uc_context));
++#else
+     *_context = g_malloc(size);
++#endif
+     if (*_context) {
+-        (*_context)->context_size = size - sizeof(uc_context);
+-        (*_context)->arch = uc->arch;
+-        (*_context)->mode = uc->mode;
++#ifdef _WIN32
++        // Serialized snapshots include the padding before the CPU data.
++        memset(*_context, 0, sizeof(uc_context));
++#else
+         (*_context)->fv = NULL;
++#endif
++        context_cpu_metadata(uc, *_context, data_size);
+         restore_jit_state(uc);
+         return UC_ERR_OK;
+     } else {
+@@ -2259,20 +2755,26 @@ uc_err uc_free(void *mem)
+     return UC_ERR_OK;
+ }
+ 
++/**
++ * @brief 计算当前实例的 CPU 快照所需缓冲区容量。
++ * @param uc 提供架构数据区尺寸的实例。
++ * @return 快照头与 CPU 数据区的总字节数。
++ */
+ UNICORN_EXPORT
+ size_t uc_context_size(uc_engine *uc)
+ {
+     UC_INIT(uc);
+ 
+     restore_jit_state(uc);
+-    if (!uc->context_size) {
+-        // return the total size of struct uc_context
+-        return sizeof(uc_context) + uc->cpu_context_size;
+-    } else {
+-        return sizeof(uc_context) + uc->context_size(uc);
+-    }
++    return sizeof(uc_context) + context_data_size(uc);
+ }
+ 
++/**
++ * @brief 保存实例当前所选的快照内容，受管 CPU 快照记录实际 GUEST 模式。
++ * @param uc 提供当前现场和快照内容选择的实例。
++ * @param[in,out] context 具备 uc_context_size 所需容量并接收本轮快照内容的缓冲区。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_context_save(uc_engine *uc, uc_context *context)
+ {
+@@ -2304,6 +2806,10 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context)
+     context->snapshot_level = uc->snapshot_level;
+ 
+     if (uc->context_content & UC_CTL_CONTEXT_CPU) {
++#ifdef _WIN32
++        // Caller-owned CPU buffers have no allocation-time metadata.
++        context_cpu_metadata(uc, context, context_data_size(uc));
++#endif
+         if (!uc->context_save) {
+             memcpy(context->data, uc->cpu->env_ptr, context->context_size);
+             restore_jit_state(uc);
+@@ -2557,6 +3063,12 @@ uc_err uc_context_reg_read_batch2(uc_context *ctx, int const *regs,
+     return UC_ERR_OK;
+ }
+ 
++/**
++ * @brief 把快照的选中内容装入实例，x86 导入带接管标记的 CPU 快照时使用架构转换入口。
++ * @param uc 消费快照的 Unicorn 实例。
++ * @param context 提供兼容的快照头及所请求的数据。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
+ {
+@@ -2581,6 +3093,13 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
+     }
+ 
+     if (uc->context_content & UC_CTL_CONTEXT_CPU) {
++#ifdef UNICORN_HAS_X86
++        if (!uc->context_restore && uc->arch == UC_ARCH_X86 &&
++            (context->mode & UC_MODE_WIN_CONTEXT)) {
++            // Explicit architecture import. Ordinary VM memory remains ordinary.
++            uc->context_restore = uc_win_context_restore;
++        }
++#endif
+         if (!uc->context_restore) {
+             memcpy(uc->cpu->env_ptr, context->data, context->context_size);
+             restore_jit_state(uc);
+@@ -2594,6 +3113,11 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
+     return UC_ERR_OK;
+ }
+ 
++/**
++ * @brief 释放快照拥有的区段副本和快照缓冲区，Windows 使用配对的对齐释放。
++ * @param context 由 uc_context_alloc 返回的快照对象。
++ * @return 释放完成后返回 UC_ERR_OK。
++ */
+ UNICORN_EXPORT
+ uc_err uc_context_free(uc_context *context)
+ {
+@@ -2601,7 +3125,12 @@ uc_err uc_context_free(uc_context *context)
+         free(context->fv->ranges);
+         g_free(context->fv);
+     }
++#ifdef _WIN32
++    _aligned_free(context);
++    return UC_ERR_OK;
++#else
+     return uc_free(context);
++#endif
+ }
+ 
+ typedef struct _uc_ctl_exit_request {
+@@ -2619,6 +3148,16 @@ static inline gboolean uc_read_exit_iter(gpointer key, gpointer val,
+     return false;
+ }
+ 
++/**
++ * @brief 根据控制字分发通用 Unicorn 控制或 WinUc 装载、执行与真实内存分配。
++ * @param uc 消费控制请求和维护实例状态的 Uc。
++ * @param control 编码操作类型、读写方向及实参数量的控制字。
++ * @param ... 按所选控制项读取的可变实参。
++ * @details UC_CTL_WIN_INIT 依次接收 UTF-16 路径、首选基址、结果结构和可选的 DLL 列表及项数。
++ * UC_CTL_WIN_RUN 接收入口 RVA、64 位实参数组、参数数、初始化标志、停止 VA、微秒预算和完成结果。
++ * UC_CTL_WIN_ALLOC 接收首选地址和最终地址的共享槽、字节数及 UC 权限。
++ * @return 操作完成或失败的 UC 状态。
++ */
+ UNICORN_EXPORT
+ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+ {
+@@ -2632,6 +3171,37 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+     va_start(args, control);
+ 
+     switch (type) {
++    case UC_CTL_WIN_INIT: {
++        const wchar_t *path = va_arg(args, const wchar_t *);
++        uint64_t base = va_arg(args, uint64_t);
++        uc_win_info *info = va_arg(args, uc_win_info *);
++        const wchar_t *const *modules = NULL;
++        size_t module_count = 0;
++        if (control == UC_CTL_READ_WRITE(UC_CTL_WIN_INIT, 5)) {
++            modules = va_arg(args, const wchar_t *const *);
++            module_count = va_arg(args, size_t);
++        }
++        err = loader_init(uc, path, base, info, modules, module_count);
++        break;
++    }
++    case UC_CTL_WIN_RUN: {
++        uint64_t entry = va_arg(args, uint64_t);
++        const uint64_t *arguments = va_arg(args, const uint64_t *);
++        size_t count = va_arg(args, size_t);
++        int init = va_arg(args, int);
++        uint64_t until = va_arg(args, uint64_t);
++        uint64_t timeout = va_arg(args, uint64_t);
++        int *completed = va_arg(args, int *);
++        err = loader_run(uc, entry, arguments, count, init != 0, until, timeout, completed);
++        break;
++    }
++    case UC_CTL_WIN_ALLOC: {
++        uint64_t *base = va_arg(args, uint64_t *);
++        uint64_t size = va_arg(args, uint64_t);
++        uint32_t perms = va_arg(args, uint32_t);
++        err = memory_script_allocate(uc, base, size, perms);
++        break;
++    }
+     case UC_CTL_UC_MODE: {
+         if (rw == UC_CTL_IO_READ) {
+             int *pmode = va_arg(args, int *);
+@@ -2708,6 +3278,8 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+         if (rw == UC_CTL_IO_WRITE) {
+             int use_exits = va_arg(args, int);
+             uc->use_exits = use_exits;
++            if (uc->win)
++                uc->win_exits_pending = true;
+         } else {
+             err = UC_ERR_ARG;
+         }
+@@ -2758,6 +3330,8 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+             for (size_t i = 0; i < cnt; i++) {
+                 uc_add_exit(uc, exits[i]);
+             }
++            if (uc->win)
++                uc->win_exits_pending = true;
+         } else {
+             err = UC_ERR_ARG;
+         }
+@@ -2911,6 +3485,11 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+ 
+         if (rw == UC_CTL_IO_WRITE) {
+             uc->tb_flush(uc);
++            if (uc->win && uc->nested_level != 0) {
++                /* Pre-commit callbacks retry the current instruction; an
++                 * atomic post callback exits only after its existing retire. */
++                break_translation_loop(uc);
++            }
+         } else {
+             err = UC_ERR_ARG;
+         }

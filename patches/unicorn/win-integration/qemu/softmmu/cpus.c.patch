@@ -1,0 +1,135 @@
+diff --git a/qemu/softmmu/cpus.c b/qemu/softmmu/cpus.c
+index afb8bbe..a6e610e 100644
+--- a/qemu/softmmu/cpus.c
++++ b/qemu/softmmu/cpus.c
+@@ -30,6 +30,7 @@
+ #include "accel/tcg/translate-all.h"
+ 
+ #include "uc_priv.h"
++#include "backend/runtime/execute.h"
+ 
+ 
+ int64_t cpu_icount_to_ns(int64_t icount)
+@@ -81,6 +82,11 @@ static void cpu_handle_guest_debug(CPUState *cpu)
+     cpu->stopped = true;
+ }
+ 
++/**
++ * @brief 驱动逻辑 CPU 执行，接管实例内部继续重译，并在原生交接、故障或停止时返回外层边界。
++ * @param uc 持有当前逻辑 CPU、执行请求及交接输入的实例。
++ * @return 当前 TCG CPU 循环结束时为 1，否则为 0。
++ */
+ static int tcg_cpu_exec(struct uc_struct *uc)
+ {
+     int r;
+@@ -97,7 +103,8 @@ static int tcg_cpu_exec(struct uc_struct *uc)
+             r = cpu_exec(uc, cpu);
+ 
+             // quit current TB but continue emulating?
+-            if (uc->quit_request && !uc->stop_request) {
++            if (uc->quit_request && !uc->stop_request &&
++                (!uc->win || (uc->win_exit.kind == RUNTIME_EXIT_NONE && !uc->exit_request && uc->invalid_error == UC_ERR_OK))) {
+                 // reset stop_request
+                 uc->stop_request = false;
+ 
+@@ -106,12 +113,24 @@ static int tcg_cpu_exec(struct uc_struct *uc)
+                 cpu->exit_request = 0;
+                 cpu->exception_index = -1;
+                 cpu_resume(cpu);
++                if (uc->win) {
++                    /* Retranslation stays in this public execution scope. The
++                     * explicit PC write has now completed its exit handoff. */
++                    uc->skip_sync_pc_on_exit = false;
++                    continue;
++                }
+             } else if (uc->stop_request) {
+                 //printf(">>> got STOP request!!!\n");
+                 finish = true;
+                 break;
+             }
+ 
++            // 接管实例：后端请求退出内层执行（原生目标、故障输入）
++            if (uc->exit_request || uc->win_exit.kind != RUNTIME_EXIT_NONE) {
++                finish = true;
++                break;
++            }
++
+             // save invalid memory access error & quit
+             if (uc->invalid_error) {
+                 // printf(">>> invalid memory accessed, STOP = %u!!!\n", env->invalid_error);
+@@ -119,6 +138,13 @@ static int tcg_cpu_exec(struct uc_struct *uc)
+                 break;
+             }
+ 
++            // 接管实例：TCG 缓冲区耗尽或已退休指令的缓存退出返回后端执行边界
++            if (uc->win && r == EXCP_INTERRUPT) {
++                uc_win_request_exit(uc);
++                finish = true;
++                break;
++            }
++
+             // printf(">>> stop with r = %x, HLT=%x\n", r, EXCP_HLT);
+             if (r == EXCP_DEBUG) {
+                 cpu_handle_guest_debug(cpu);
+@@ -203,11 +229,43 @@ static inline gboolean uc_exit_invalidate_iter(gpointer key, gpointer val, gpoin
+     return false;
+ }
+ 
++/**
++ * @brief 让停止地址对应的旧翻译块失效。
++ * @param uc 提供当前停止项集合或本次嵌套层单一停止地址的实例。
++ */
++static void invalidate_exit_blocks(uc_engine *uc)
++{
++    if (uc->use_exits) {
++        g_tree_foreach(uc->ctl_exits, uc_exit_invalidate_iter, (void*)uc);
++    } else {
++        uc_exit_invalidate_iter((gpointer)&uc->exits[uc->nested_level - 1], NULL, (gpointer)uc);
++    }
++}
++
++/**
++ * @brief 消费接管实例的停止地址变更并失效相应的旧翻译块。
++ * @param uc 当前 HOST 执行边界使用的接管实例。
++ */
++void uc_win_sync_exits(uc_engine *uc)
++{
++    uc->win_exits_pending = false;
++    invalidate_exit_blocks(uc);
++}
++
++/**
++ * @brief 恢复当前逻辑 CPU 的 TCG 执行，按接管状态消费停止地址变更。
++ * @param uc 拥有当前逻辑 CPU 与逻辑执行状态的实例。
++ */
+ void resume_all_vcpus(struct uc_struct* uc)
+ {
+     CPUState *cpu = uc->cpu;
+     cpu->halted = 0;
+-    cpu->exit_request = 0;
++    // 接管实例保留原生交接期间实际到达的退出请求，返回仿真时先消费停止或缓存退出。
++    if (!uc->win) {
++        cpu->exit_request = 0;
++    } else if (uc->win_exits_pending) {
++        uc_win_sync_exits(uc);
++    }
+     cpu->exception_index = -1;
+     cpu_resume(cpu);
+     /* static void qemu_tcg_cpu_loop(struct uc_struct *uc) */
+@@ -218,13 +276,9 @@ void resume_all_vcpus(struct uc_struct* uc)
+         }
+     }
+ 
+-    // clear the cache of the exits address, since the generated code
+-    // at that address is to exit emulation, but not for the instruction there.
+-    // if we dont do this, next time we cannot emulate at that address
+-    if (uc->use_exits) {
+-        g_tree_foreach(uc->ctl_exits, uc_exit_invalidate_iter, (void*)uc);
+-    } else {
+-        uc_exit_invalidate_iter((gpointer)&uc->exits[uc->nested_level - 1], NULL, (gpointer)uc);
++    if (!uc->win) {
++        /* Ordinary Unicorn emits a synthetic halt at the previous exit. */
++        invalidate_exit_blocks(uc);
+     }
+ 
+     cpu->created = false;

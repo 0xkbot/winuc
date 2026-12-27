@@ -1,0 +1,21 @@
+diff --git a/qemu/include/fpu/softfloat-types.h b/qemu/include/fpu/softfloat-types.h
+index 565dced..edb50d1 100644
+--- a/qemu/include/fpu/softfloat-types.h
++++ b/qemu/include/fpu/softfloat-types.h
+@@ -170,10 +170,16 @@ typedef struct float_status {
+     signed char float_rounding_mode;
+     uint8_t     float_exception_flags;
+     signed char floatx80_rounding_precision;
++    /* x87 exponent wrapping controls, decoded from its control word. */
++    uint8_t floatx80_unmasked;
++    /* Current x80 operation rounded the magnitude upward; consumed as x87 C1. */
++    flag floatx80_round_up;
+     /* should denormalised results go to zero and set the inexact flag? */
+     flag flush_to_zero;
+     /* should denormalised inputs go to zero and set the input_denormal flag? */
+     flag flush_inputs_to_zero;
++    /* Report denormal operands even when inputs are preserved. */
++    flag report_denormal_operand;
+     flag default_nan_mode;
+     /* not always used -- see snan_bit_is_one() in softfloat-specialize.h */
+     flag snan_bit_is_one;

@@ -1,23 +1,34 @@
 # pe：已映射映像的导出读取
 
-实现：`src/backend/common/pe.c`；公共声明：`src/backend/common/common.h`。
+导出表布局与读取实现在 `src/backend/common/pe_exports.h`。
 
 ## 用途
 
-pe 是 L1 common 的单文件能力，从已映射的 PE32 / PE32+ 映像查询指定直接导出，供平台识别及 runtime 的 API 索引使用。WoW64 查询实际 x86 映像，不解析高地址 ntdll，不建立 AMD64 导出、签名或系统调用监控；原生 x64 后端查询其实际 AMD64 映像。它通过 `common.h` 直接提供，不建立独立 PE 层，不持有模块表、绑定、handler 或日志状态，也不调用 Windows loader 或 GetProcAddress。
+平台识别、runtime 模块登记和 WoW64 AMD64 ntdll 初始化使用同一份 PE32 / PE32+ 导出表读取实现。平台识别查询承载 ABI 的 ntdll，runtime 按各自索引契约消费名称、序号和地址，AMD64 启动绑定查询已加载的原生 ntdll。模块引用由 Windows 持有，绑定、签名与日志状态归 runtime。
 
-调用发生在启动或模块登记路径，目标模块内容由 Windows 保留在真实地址空间；调用不持项目锁，也不在 VEH 中执行。映像内容直接通过本处原生指针和 memcpy 读取，初始化和运行期使用同一方式。
+启动或模块登记调用发生在当前能寻址映像的 CPU 模式，调用方无项目锁且在 VEH 外。读取实现使用本处原生指针和无 CRT 的名称比较，AMD64 ntdll 启动绑定在系统诊断入口尚未绑定时也能直接消费。
 
 ## 类型与接口
 
 ### 导出读取声明
 
-本文件只暴露导出查询接口。输入为已映射模块的实际基址和导出名称，结果供平台识别与 API 索引使用；普通字节读取和名称比较直接使用标准库。
+`pe_exports_t` 的指针借用映像至模块回收。`table` 为空表示映像无导出目录，此时不消费表项。名称索引取自名称表，函数索引取自名称序号表或调用方的函数遍历。
 
 ```c
-/* 启动或模块登记路径调用，不持项目锁，也不在 VEH 中执行。
- * 查询期间映像须保持已映射；实际读取异常沿 Windows 原帧。 */
-bool pe_export_lookup(gaddr_t base, const char * name, gaddr_t * out);
+typedef struct pe_exports {
+    const BYTE *image;
+    IMAGE_DATA_DIRECTORY directory;
+    const IMAGE_EXPORT_DIRECTORY *table;
+    const DWORD *functions;
+    const DWORD *names;
+    const WORD *ordinals;
+} pe_exports_t;
+
+static inline pe_exports_t pe_exports_open(const BYTE *image);
+static inline const char *pe_export_name(const pe_exports_t *exports, DWORD name_index);
+static inline bool pe_export_is_forwarder(const pe_exports_t *exports, DWORD rva);
+static inline const BYTE *pe_export_direct(const pe_exports_t *exports, DWORD rva);
+static inline const BYTE *pe_export_find_direct(const pe_exports_t *exports, const char *name);
 ```
 
 ## 执行流程
@@ -26,23 +37,21 @@ bool pe_export_lookup(gaddr_t base, const char * name, gaddr_t * out);
 
 ```mermaid
 flowchart TD
-    CALL["pe_export_lookup(base, name, out)"] --> HEAD["以完整 gaddr_t 读取已映射映像的 PE32 / PE32+ 头与导出目录"]
-    HEAD --> NAME["在导出名称表查找 name，以 strcmp 比较导出名与 name"]
-    NAME -->|未找到| FALSE["返回 false，不消费 out"]
-    NAME -->|找到| RVA["按名称项对应的序号读取导出地址表中的 RVA"]
-    RVA -->|RVA 为零| FALSE
-    RVA -->|RVA 落在导出目录内（forwarder）| FALSE
-    RVA -->|直接导出| TRUE["向 out 写入实际导出地址，返回 true"]
+    CALL["pe_exports_open(image)"] --> HEAD["按映像格式读取导出目录与表地址"]
+    HEAD --> INDEX["模块登记遍历名称、函数和序号表"]
+    HEAD --> NAME["pe_export_find_direct 搜索名称表"]
+    NAME -->|找到| RVA["按名称对应的序号读取函数 RVA"]
+    INDEX --> RVA
+    RVA -->|零 RVA 或转发项| SKIP["直接地址为空，索引可消费原始 RVA"]
+    RVA -->|直接项| TARGET["pe_export_direct 返回 image + RVA"]
 ```
 
-目录与导出地址表的解释依据见 [PE 导出地址表](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#export-address-table)；API 索引调用方消费直接入口查询结果。
-
-PE32 / PE32+ 的目录字段按实际映像格式解释，模块基址用 gaddr_t 保留数值，普通输出和名称指针使用本处原生宽度。实际字节读取使用本处原生指针和 memcpy，导出名称比较同样使用本处原生指针和 strcmp。WoW64 的 x86 调用方直接读取本 ABI 的映像，原生 x64 后端以自己的64位指针读取 AMD64 映像；不为 WoW64 增加高地址 ntdll 解析入口。映像格式与调用原型分别决定字段布局和传参方式，见 [core 访存与参数](core.md#访存与参数)。
+`pe_export_is_forwarder` 判定 RVA 是否落在导出目录范围内。登记方决定如何保存和消费转发项。`pe_export_find_direct` 返回查得的直接地址，在无导出目录、名称未找到、零 RVA 或名称指向转发项时返回空。目录与导出地址表的解释依据见 [PE 导出地址表](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#export-address-table)。
 
 ## 状态、所有权与期限
 
-调用方按模块登记时机保证查询期间映像保持已映射；模块内容由 Windows 维护。
+调用方按启动和模块登记时机保证借用期间映像保持已映射。`pe_exports_t` 只携带当前读取所需的借用地址和目录范围，无分配或持久索引。
 
 ## 失败边界
 
-查询结果分支见[导出解析](#导出解析)。普通读取异常沿 Windows 原调用帧处理，不按页面状态预检可读性或转换为后端复制故障。
+普通读取异常沿 Windows 原调用帧处理。AMD64 启动绑定对缺失直接入口的处理见 [trace 致命终止](trace.md#致命终止)。

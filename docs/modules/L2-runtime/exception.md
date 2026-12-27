@@ -2,31 +2,25 @@
 
 ## 用途
 
-exception.c 定义仿真故障事实、Windows 异常记录（`EXCEPTION_RECORD64`）的转换、仿真故障向 Windows 的投递接线、系统未处理异常通知及平台约束。Unicorn 补丁在真实故障生产处产生故障事实（见[CPU 故障生产处的集成声明](#cpu-故障生产处的集成声明)），runtime 在 HOST 把事实转换为实际 ABI 的系统记录，再经同一环境切换在 GUEST 调用 `NtRaiseException` 投递；实际的分派、处理、恢复和展开由 Windows/Wine 按所属端的原异常环境执行。异常搜索、处理器调用和展开不另设后端协议，跨端交接统一使用 [context_transfer](context.md#转移入口声明)。
-
-GUEST 异常环境及其处理流程由 Windows/Wine 管理；后端不依据异常类型替样本修复内存或执行上下文，不建立额外异常处理环境。样本专用修复策略属于仓库外的高层代码，不属于本模块契约。在下述异常处理范围内，未被原 UC hook 消费的仿真故障自动投递 Windows。系统最终未处理时，后端仅在 `SetUnhandledExceptionFilter` 登记的回调中读取系统异常信息并转换为 UC 通知，处理边界见[未处理异常通知](#未处理异常通知)。
+exception 将未被原 Unicorn hook 消费的仿真故障转换并投递 Windows，并在已登记的系统未处理回调中把交付的错误转为 UC 通知。样本处理器、搜索、恢复和展开沿 GUEST 的真实 Windows/Wine 流程执行。样本专用修复由仓库外代码负责。
 
 ### 异常处理范围
 
-WoW64 后端只处理 x86 异常，仿真故障转换与投递、我方 NX 接管及未处理异常通知均使用 x86 现场和 x86 异常分派链。原生 x64 后端处理自己的 AMD64 异常。本文后续的投递、NX 交接和通知流程均在各自范围内成立。
+| 路径 | PE32 | PE32+ |
+|---|---|---|
+| 仿真故障投递 | 按故障时的 GUEST 逻辑模式选择 x86 或 AMD64 | 本构建的 AMD64 入口 |
+| 受管 NX | x86 和 AMD64 各消费所属系统现场。AMD64 VEH 从当前线程的 TEB32 定位环境，PE32 模块 TLS 已发布后可交回已有续行或[首次接入](thread.md#首次线程接入与资源回收) | 本构建的 AMD64 路径 |
+| 未处理异常通知 | 系统 x86 回调，经实际 x86 落点交回 HOST | 系统 AMD64 回调 |
 
-WoW64 不处理跨位数异常：不把 GUEST AMD64 故障转换为 x86 异常，不接管 AMD64 NX，不将 AMD64 故障现场经 x86 未处理回调转换为 UC 通知。真实 AMD64 异常沿 Windows/Wine 原流程处理；后端不为其增加异常链、现场补采、跨位数投递或通知协议。系统内部的 WoW64 转换仍归系统，不构成后端处理跨位数异常的契约。
+采用 Windows 接管的公开实例和内部线程 Uc 都适用上述仿真故障投递，普通 Uc 沿原错误返回。原生异常消费系统当场捕获的现场，HOST 内部错误沿后端自己的边界。VEH 按 [NX 归属](context.md#nx-交接)捕获需交接的执行异常，其他异常继续系统分派。跨位数时按原 HOST 帧构造等效现场，系统内部 WoW64 转换继续由 Windows/Wine 处理。 [AMD64 原生往返](context.md#已配对线程的-amd64-原生往返)
 
-本页样本异常的归属以发生时推进的 GUEST 逻辑或原生现场为准。HOST 在仿真 x64 样本时发生的后端内部错误，仍属于 HOST 执行；它不会因 Uc 的逻辑 CS 为 x64 就成为样本 x64 异常。GUEST 原生异常则消费系统当场捕获的真实现场，与 HOST 后端寄存器及 WoW64 转换临时寄存器分别处理，见[执行要素及其消费者](../../architecture.md#执行要素及其消费者)。
+PE32 WoW64 的 APC 覆盖 x86 回调。系统的 x86 分派帧调用受管回调，经同模式交接继续仿真，等待结果仍由系统交付。 [APC 分派](../../windows/wow64.md#apc系统回调与嵌套执行)
 
-32 位后端仅执行和处理 x86 样本，64 位后端仅执行和处理 AMD64 样本。两者各自使用本位数系统入口、CONTEXT 和异常链，不保留混合模式执行及跨位数异常转换。
-
-- 样本故障的转换与投递只用于 Unicorn 明确产生、且原用户 hook 未消费的故障；公开实例与内部线程根都投递 Windows，普通 Uc 保留原错误返回。
-- 真实 Windows 调用、样本自身异常及 GUEST 原生辅助指令产生的异常由 Windows/Wine 当场捕获并分派，不经过本节转换后重新投递。
-- 后端 VEH 只认领满足 [NX 归属条件](context.md#nx-交接)的我方执行异常，不增加指令身份匹配或异常 PC 修补。
-- 最终未处理异常的返回、Windows 调用返回及线程资源收尾见 [runtime 的真实调用返回与异常](execute.md#真实调用返回与异常)；现场安装窗口及恢复入口归 [context](context.md#现场安装与续行原语) 与 [转移入口声明](context.md#转移入口声明)。
-- 平台选择只读 [common](../L1-common/core.md#平台事实声明)发布的 `g_platform_wine`，不重复识别 Wine、不保存第二份平台状态。
+固定 Wine 的 WoW64 线程先建立 TEB32，原生高地址入口可在 PE32 装载器发布模块 TLS 前启动。该阶段的 AMD64 取指异常继续由系统分派。运行时使用 [common](../L1-common/core.md#平台事实声明)发布的 `common_platform_wine` 选择平台语义。 [固定 Wine 构建与运行](../../guide.md#wine-构建与运行)
 
 ### VCH 适用边界
 
-VCH（Vectored Continue Handler，向量继续处理器）的专项适配暂不纳入当前设计和审计范围，登记、移除及分派沿 Windows 原流程执行。没有实际样本触发并体现行为影响时，不将受管 VCH 入口取指与我方 NX 交接之间的理论交互列为当前设计缺陷或待办，也不为此增加 handler、状态或切换协议。
-
-遇到实际样本后，再依据其系统版本、VCH 登记、真实异常分派调用链和行为结果分析处理需求。[Windows 的 VCH 调用条件](../../windows/exception.md#vch-的实际调用条件)是平台机制观察，不据此推导当前必须增加 VCH 专项适配。
+向量继续处理器 VCH 的登记、移除与分派沿 Windows 原流程。专项适配及审计以实际样本的系统版本、登记、分派调用链和行为影响为依据。 [Windows 的 VCH 调用条件](../../windows/exception.md#vch-的实际调用条件)
 
 ## 类型与接口
 
@@ -38,22 +32,14 @@ typedef enum runtime_exception_cause {
     RUNTIME_EXCEPTION_DIVIDE_OVERFLOW, /* 除法 helper 确认的非零商溢出，区别于除零。 */
     RUNTIME_EXCEPTION_PRIVILEGED, /* CPL/IOPL 拒绝处写入，转换为实际特权故障。 */
 } runtime_exception_cause_t;
-/* CPU 故障生产点填写，runtime_cpu_exception 复制到 Uc，HOST 的 convert 消费。
- * 每次故障完整覆盖，不能沿用上次原因或 SIMD 状态。 */
+/* 供 HOST 转换成本次 Windows 异常的 CPU 事件事实。 */
 typedef struct runtime_exception_facts {
-    /* 本次 fault 起点或已提交 trap PC，以及软件中断续行；convert 决定系统地址/PC。 */
-    uint64_t pc, next_pc;
-    int32_t vector;                 /* 原架构异常/中断号；转换选择 Windows 异常及参数。 */
-    bool software_interrupt;    /* 指令生产点区分软件中断与硬件故障，决定续行和分派语义。 */
-    runtime_exception_cause_t cause; /* 生产点确认的必要原因，convert 区分同一 vector 的结果。 */
-    uint32_t simd_cause;         /* 本操作未屏蔽 SIMD 原因位；只供本次转换，不从 sticky 位推测。 */
+    uint64_t pc, next_pc; /* 故障指令或已提交 trap 的 PC，以及软件中断的续行 PC。 */
+    int32_t vector; /* 原架构异常或中断号。 */
+    bool software_interrupt; /* 软件 INT 事件使用对应的续行和分派语义。 */
+    runtime_exception_cause_t cause; /* 指令生产点确认的原因，区分同一 vector 的不同异常。 */
+    uint32_t simd_cause; /* 本次操作的未屏蔽 SIMD 异常位。 */
 } runtime_exception_facts_t;
-/* 当前 Uc 的执行线程在 VEH 外调用，调用时不持项目锁；函数把本次事实写入 uc->win_exit
- * （RUNTIME_EXIT_CPU_FAULT）并请求退出，复制后由 Uc 持有至 runtime_execute 消费。
- * pc 为故障指令，next_pc 为软件中断续行；TF trap 的 pc 已是提交后的下一指令。
- * facts 仅在调用内借用；不执行样本或等待系统异常处理。x86 INT 2Eh 保留现有平台服务路由。 */
-void runtime_cpu_exception(uc_engine * uc,
-    const runtime_exception_facts_t * facts);
 ```
 
 ### 异常转换与初始化接口
@@ -65,104 +51,97 @@ void runtime_cpu_exception(uc_engine * uc,
  * 不投递探测异常，不分配临时 GUEST 栈或切换上下文。 */
 void runtime_exception_init(void);
 /* 本线程在 HOST 的 VEH 外调用，调用时不持项目锁。
- * uc/fault 是只读输入，exception/cpu 是本次投递输出。
- * 只转换本后端异常处理范围内的故障：WoW64 为 x86，原生 x64 为 AMD64，不做跨位数异常转换。
- * 从同一 Uc 取得实际投递所需 CPU 组，准备 Windows 记录及样本 PC/SP，不执行投递。
+ * fault 只读借用，exception 接收本次系统记录，cpu 是本次交接已导出的故障现场。
+ * 系统地址与整数参数的有效宽度取 GUEST 当前逻辑模式。
+ * 从 cpu 取本次故障所需寄存器，将提交 PC 写入交接现场及其所属 Uc。
  * PC 按 fault、trap 和软件中断的实际生产事实准备，ExceptionAddress 和参数保持故障事实；
  * 不应用初始化探测得到的断点 PC 补偿，后续分派和现场交付沿真实 Windows 路径。
  * 返回 NtRaiseException 的 FirstChance 实参：普通异常为 true，fast-fail 为 false。 */
 bool runtime_exception_convert(uc_engine * uc,
     const runtime_exception_facts_t * fault,
-    EXCEPTION_RECORD64 * exception, runtime_cpu_state_t * cpu);
+    runtime_cpu_state_t * cpu, EXCEPTION_RECORD64 * exception);
+/* HOST 在 VEH 外借用本次仿真故障及其 CPU 现场，无项目锁。 */
+void runtime_exception_deliver(runtime_cpu_state_t *cpu, const EXCEPTION_RECORD64 *fault, bool first);
+/* wow64/exception.h，AMD64 进程初始化，绑定原生投递和状态入口。 */
+void wow64_amd64_exception_init(void);
+/* HOST 已导入交回现场，借用系统未处理记录，同步输出本线程通知日志。 */
+void runtime_exception_log_unhandled(const EXCEPTION_RECORD64 * record);
 ```
 
 ### CPU 故障生产处的集成声明
 
-以下私有函数在 Unicorn 当前指令的真实故障生产处取得 vector、PC 和浮点原因，随后交给 [CPU 故障事实与记录转换](#cpu-故障事实与记录转换)唯一故障事实转换，不重放样本指令。CPU 状态及结果由原引擎持有，不取得线程期异常存储。声明属 Unicorn 集成补丁（`patches/unicorn-win-integration.patch`），不增加后端导出。
+Unicorn 补丁在当前指令的真实故障生产处取得 vector、PC 和浮点原因，随后交给 [CPU 故障事实与记录转换](#cpu-故障事实与记录转换)。故障事实由 Uc 持有至 HOST 循环消费。 [执行核心补丁](../../../patches/unicorn/win-integration/qemu/accel/tcg/cpu-exec.c.patch) · [浮点 helper 补丁](../../../patches/unicorn/win-integration/qemu/target/i386/fpu_helper.c.patch)
 
 ```c
 /* 当前执行线程在 HOST 的 Unicorn 故障生产处调用，调用时不持项目锁，也不位于 VEH 中。
- * 收集本次 vector/software/pc/next_pc，走原 hook 消费与退出路径；不等待系统分派。 */
+ * 原 hook 未消费后填写 uc->win_exit.cpu_fault，设置 RUNTIME_EXIT_CPU_FAULT 并请求退出。
+ * pc 是故障指令或 TF trap 提交后的下一指令，next_pc 是软件中断的续行。 */
 static void win_cpu_exception(CPUState * cpu, int vector, bool software,
                               uint64_t pc, uint64_t next_pc);
 /* 读取本次 softfloat 状态，返回用于异常转换的原因位。 */
 static unsigned win_float_flags(float_status *status);
 /* 以下 x87/SSE helper 在本次指令的 HOST 调用帧中借用 CPU；调用时不持项目锁，也不在 VEH 中。
  * begin 开始本操作的异常原因采集；exception 消费操作结果，不能取历史 sticky 位代替。
- * x87 返回本次是否形成待交付异常；SSE 返回 allowed 范围内实际未屏蔽原因。 */
+ * x87 合并状态字并返回本次实际未屏蔽原因；SSE 返回 allowed 范围内实际未屏蔽原因。 */
 static void win_x87_begin(CPUX86State *env);
-static bool win_x87_exception(CPUX86State *env);
+static unsigned win_x87_exception(CPUX86State *env);
 static void win_sse_begin(CPUX86State *env);
 static unsigned win_sse_exception(CPUX86State *env, unsigned allowed);
 ```
 
 ## 函数控制流交接图
 
-图在[异常处理范围](#异常处理范围)内，从实际故障生产处追到 Windows 的处理、续行或最终返回。Unicorn 产生的故障使用样本指令现场转换和投递；GUEST 原生代码产生的异常使用 Windows 当场捕获的真实记录与现场，两条路径不互相替换。GUEST 实际访问 guard 后由系统按原现场继续；access 的实际访问成功后直接交付结果，不额外探测、不重复操作。故障投递的现场交接见 [context](context.md#仿真故障投递)。
-
 ```mermaid
 flowchart TD
-    CPU["HOST：Unicorn CPU 故障<br/>原非法指令 / 中断 hook"] --> CPURESULT{"hook 是否消费？"}
-    CPURESULT -->|是| CONTINUE["按原 Unicorn 语义继续"]
-    CPURESULT -->|否| FACT["runtime_cpu_exception<br/>本次 CPU 故障事实；退出内层"]
-    MEM["Unicorn 判定的仿真访存故障"] --> HOOK["原 invalid memory hook"]
-    HOOK -->|处理后重试| CONTINUE
-    HOOK -->|未处理| RECORD["runtime_memory_fault<br/>EXCEPTION_RECORD64；退出内层"]
-    FACT --> LOOP["完全退出内层 → runtime_execute 内部循环"]
-    RECORD --> LOOP
-    LOOP --> CONVERT["CPU：runtime_exception_convert<br/>访存：hook 未处理后形成的系统记录<br/>按实际安装消费者取得同一 Uc 的必要 CPU 组"]
-    CONVERT --> ENTER["准备原始 fault CONTEXT 与 EXCEPTION_RECORD<br/>context_transfer：进入 GUEST 投递续行"]
-    ENTER --> RAISE["GUEST：按实际 ABI 调用 NtRaiseException"]
-    RAISE --> DISPATCH["Windows 实际搜索、续行或展开"]
-    NATIVE["GUEST：原生 API / 样本原生异常"] --> DISPATCH
-    DISPATCH -->|执行受管处理器 / finally| NX["context_veh 保存原必要值和有效组，再改写落点<br/>VEH 外 landing 经 context_transfer 直接恢复 HOST<br/>导入同一 Uc → runtime_execute 内部循环"]
-    NX -->|处理器按真实 ABI 返回| DISPATCH
-    DISPATCH -->|处理成功| RESUME["Windows 恢复其选定的 GUEST 现场"]
-    RESUME -->|恢复到受管代码| NX
-    RESUME -->|恢复到普通原生代码| NATIVE_CONTINUE["沿原 GUEST 调用帧继续执行"]
-    DISPATCH -->|到达已登记的系统未处理回调| CALLER["runtime_unhandled_exception<br/>借用系统记录与故障 CONTEXT<br/>context_transfer：GUEST → HOST"]
-    CALLER --> DONE["HOST：合入故障现场，记录通知<br/>原 UC 错误通道返回 UC_ERR_EXCEPTION<br/>保留 pending，不宣称展开完成"]
-    DISPATCH -->|未进入通知回调而实际终止| SYSTEM["沿 Windows 原线程 / 进程终止路径"]
+    CPU["HOST：Unicorn CPU 故障"] --> CPUHOOK["原非法指令 / 中断 hook"]
+    CPUHOOK -->|消费| CONTINUE["按原 Unicorn 语义继续"]
+    CPUHOOK -->|未消费| CPUIN["win_cpu_exception 交付 CPU 故障事实"]
+    MEMORY["HOST：Unicorn 判定仿真访存故障"] --> MEMHOOK["原 invalid-memory hook"]
+    MEMHOOK -->|处理| RETRY["重新取得实际地址与权限后重试"]
+    MEMHOOK -->|未处理| MEMIN["win_memory_failure 交付 EXCEPTION_RECORD64"]
+    CPUIN --> LOOP["完全退出内层，runtime_execute 取走输入"]
+    MEMIN --> LOOP
+    LOOP -->|本轮继续，CPU 故障| CONVERT["runtime_exception_convert<br/>生成记录并提交故障 PC"]
+    LOOP -->|本轮继续，访存故障| DELIVER
+    LOOP -->|本轮停止或 UC 错误| OUT["原 UC 返回"]
+    CONVERT --> DELIVER["runtime_exception_deliver<br/>按实际模式准备原故障 CONTEXT 与 GUEST 投递入口"]
+    DELIVER --> RAISE["安装 GUEST 环境 → NtRaiseException"]
+    RAISE --> DISPATCH["Windows：按真实栈搜索、处理或展开"]
+    NATIVE["GUEST：原生异常<br/>系统当场捕获记录和原现场"] --> DISPATCH
+    DISPATCH -->|调用受管处理器或 finally| HANDLER["NX 交回 HOST，导入同一 Uc 并仿真"]
+    HANDLER -->|按实际 ABI 返回| DISPATCH
+    DISPATCH -->|处理后恢复| RESUME["Windows 安装选定的 GUEST 现场<br/>受管落点经 NX 交回，其余沿原生帧继续"]
+    DISPATCH -->|实际进入已登记的标准回调| UNHANDLED["按未处理异常通知的回调分支执行"]
+    DISPATCH -->|系统实际终止| TERMINATE["Windows 原线程或进程终止路径"]
 ```
 
-样本故障 PC/SP 的投递契约只用于 Unicorn 明确产生并由 hook 未消费的故障。实际 GUEST 辅助指令发生原生异常时，ExceptionAddress、PC、SP 和异常参数来自 Windows 的真实捕获，不承诺把辅助指令位置替换成原仿真指令位置；不通过截获、修改或重新投递来制造这种等价。
-
-后端 VEH 只认领已定义归属的我方 NX；样本原生访问和门指令的异常均交系统，不增加指令身份匹配或异常 PC 修补。Windows 展开期间的受管代码可以被分析停止，再次执行从当前 CPU 继续；样本处理器或系统仍在处理时不提前返回错误。Windows 机制依据见[真实展开与清理](../../windows/unwind.md#真实展开与清理)。
+`UC_HOOK_INSN_INVALID` 返回已处理或原 `UC_HOOK_INTR` 已被调用时，沿原 Unicorn 消费语义。搜索或展开期间，到达的受管代码仍可按[停止与继续](execute.md#停止与继续)停下并从当前 CPU 继续。 [NX 交接](context.md#nx-交接) · [Windows 真实展开](../../windows/unwind.md#真实展开与清理)
 
 ## 仿真指令故障向 Windows 投递
 
-本节沿用[函数控制流交接图](#函数控制流交接图)中 UC hook 的消费及异常处理范围。普通故障使用首次机会投递；fast-fail 使用同一交接入口的第二次机会输入。真实页保护、guard 与原生 CAS 异常沿 Windows 当场捕获的记录处理，见[真实地址访存模型](memory/uc_memory.md#真实地址访存模型)。
+`runtime_exception_deliver` 在 HOST 借用本次从 Uc 导出的 CPU 现场、`EXCEPTION_RECORD64` 和 FirstChance。在仍存活的 HOST 帧中准备原故障 `CONTEXT`、本机异常记录和独立的投递入口现场。`context_run_guest` 安装投递入口现场。GUEST 薄入口在实际 ABI 栈帧上安排样本故障 PC 作为返回地址，并把原故障 `CONTEXT` 交给 `NtRaiseException`。首次机会由系统在样本栈建立分派副本，处理器的修改由系统恢复。一般故障从首次机会开始，fast-fail 使用第二次机会。 [现场安装](context.md#现场安装与续行原语) · [Windows 首次机会](../../windows/exception.md#首次机会如何交付用户态)
 
-```mermaid
-sequenceDiagram
-    participant U as 内层 CPU
-    participant E as Windows 后端
-    participant W as Windows 异常分派
-    U-->>E: hook 未消费，写入实际访存异常或 CPU 原始信息，完全退出
-    E->>E: CPU 故障转换为 EXCEPTION_RECORD64；访存沿用 hook 未处理后形成的记录
-    E->>E: 保留原始 fault CONTEXT，准备 GUEST 薄投递入口及参数
-    E->>E: context_transfer 安装 GUEST 的目标模式、现场及独立环境
-    E->>W: GUEST 薄入口调用 NtRaiseException(record, fault_context, first_chance)
-    W->>W: 内核读取记录与现场，在样本栈建立分派副本供后续处理
-    W->>E: 受管处理器取指命中我方 NX；VEH 先保存必要原值和有效组，再改写恢复落点
-    E->>E: VEH 外 landing 经 context_transfer 直接恢复 HOST 原模式、独立栈和环境
-    E->>U: HOST 导入已保存的有效组，由同一 Uc 执行样本处理器
-    U->>W: 处理器返回时，context_transfer 恢复 GUEST 目标现场和独立环境，继续 Windows 分派
-    W->>W: 样本处理器选择继续执行，恢复分派帧中的 guest 现场
-    W->>E: 恢复取指命中我方 NX
-    E->>U: 保存本次 NX 输入；landing 直接恢复 HOST，由原循环导入有效组并继续
+```c
+/* arguments 借用 HOST 帧中的三个机器字，依次为记录、故障 CONTEXT、FirstChance。
+ * origin_pc 用作 GUEST 投递帧的异常展开返回地址。 */
+__declspec(noreturn) void __fastcall runtime_exception_entry(const uintptr_t *arguments, uintptr_t origin_pc);
+/* GUEST 实际 ABI 调用帧。系统投递若返回，记录 NTSTATUS 后终止。 */
+__declspec(noreturn) void runtime_exception_raise(EXCEPTION_RECORD *record, CONTEXT *fault, BOOLEAN first);
 ```
 
-内部 `EXCEPTION_RECORD64` 和原始 fault CONTEXT 在系统调用边界转换为实际 ABI 布局。GUEST 薄入口的安装输入与原始 fault CONTEXT 分开，不能回写 Uc；薄入口只使用实际 ABI 所需帧，不建立局部 CONTEXT 或额外异常栈。Windows 交付后，由系统分派帧持有处理器消费的副本，处理器修改由系统恢复。安装窗口见 [context](context.md#现场安装与续行原语)，系统交付见[首次机会](../../windows/exception.md#首次机会如何交付用户态)。
+PE32 的 AMD64 固定入口由 `wow64/exception.c` 构造本机 `EXCEPTION_RECORD` 及 AMD64 SDK 现场，沿原生往返共用的安装入口投递。目标 RSP 为故障 PC 留出返回槽，`wow64/context/context_x64.asm` 建立实际调用帧。以下输入由本次 AMD64 HOST 帧持有，GUEST 投递入口借用至系统消费。
 
-真实原生异常的信息直接来自 Windows 在原生异常栈上交付的 `EXCEPTION_POINTERS`：`ExceptionRecord` 提供异常事实，`ContextRecord` 提供故障现场。NX 和未处理回调在系统借用期内保存其实际消费者需要的内容，再沿已有上下文切换交回 HOST；不以落点重新捕获的寄存器替代原故障现场。仿真故障尚无系统异常帧，仍按 Unicorn 的生产事实构造系统投递输入；不通过初始化断点探测、专用栈或持久 PC 偏移改写这些输入。
+```c
+typedef struct wow64_exception_call {
+    EXCEPTION_RECORD record;
+    CONTEXT *fault;
+    BOOLEAN first;
+} wow64_exception_call_t;
 
-| 实际路径 | 顺序、返回与失败 |
-|---|---|
-| 正式 NtRaiseException 实际返回 | 无论状态，发现处向同一通道记录原始状态并终止；记录和终止见 [common](../L1-common/trace.md#致命终止) |
-| 其它原生异常 | Windows/Wine 分派；不按辅助 PC、指令地址、模块、栈或执行域抢先认领 |
-| 样本以 First=1 添加 VEH | 原调用成功后，`RtlAddVectoredExceptionHandler` 的同原型入口重新置我方 NX VEH 为链首，见 [NX](context.md#nx-交接) 与 [内置登记](handler/api_exports.md#内置登记)；其余异常继续系统搜索 |
-| 处理器选择继续 | 系统恢复分派帧中的 guest 现场及修改；其它搜索、展开、未处理终止沿系统流程 |
+__declspec(noreturn) void wow64_amd64_exception_raise(wow64_exception_call_t *call);
+```
+
+原生 `EXCEPTION_POINTERS` 的 `ExceptionRecord` 提供异常事实，`ContextRecord` 提供故障现场。NX 与未处理回调在系统借用期内保存实际输入，辅助指令发生异常时也沿用系统交付的异常地址、PC、SP 和参数。仿真故障的投递现场来自 Unicorn 生产事实。 `NtRaiseException` 实际返回时的边界见[失败边界](#失败边界)。
 
 ### 栈增长与栈溢出
 
@@ -178,29 +157,11 @@ sequenceDiagram
 
 ### 一次性 PAGE_GUARD
 
-```mermaid
-flowchart LR
-    A["GUEST 实际访问 guard 页"] --> W["Windows/Wine 消费一次性 guard<br/>建立原始异常并分派"]
-    W --> H["样本 VEH/SEH 与系统处理"]
-    H -->|修复或系统已处理| C["系统恢复其选定现场，继续执行"]
-    H -->|系统最终未处理| F["系统未处理入口；有分析调用时转 UC 错误通知"]
-```
-
-| 约束 | 契约 |
-|---|---|
-| 原生 guard 异常 | 保持系统异常码、PC、参数和时序，不由后端抢先消费后重投递 |
-| guard 状态 | 后端不为查询、日志或错误补救提前清除，不重复访问已由系统消费的 guard |
-| 样本继续执行 | 由 Windows/Wine 恢复现场；不增加后端“已修复”标记或重试状态机 |
-| Python 用户 hook | 保留原 Unicorn 事件接口；后端不替脚本添加修复策略 |
+GUEST 实际访问由 Windows/Wine 消费一次性 guard、捕获现场并分派。记录使用系统提供的异常码、PC、参数及原时序，后端查询和日志不提前清除 guard、不重复访问。样本恢复沿系统选定现场，Python 用户 hook 沿原 Unicorn 事件契约。原生 CAS 的异常同样沿系统现场。 [真实地址访存模型](memory/uc_memory.md#真实地址访存模型)
 
 ### 访问违例
 
-| 故障来源 | 交付系统的现场 |
-|---|---|
-| Unicorn 产生的仿真读、写、取指故障 | 从本次 UC 故障事实和当前样本 CPU 准备 Windows 记录及 CONTEXT，完全退出内层后投递 |
-| GUEST 原生代码、原门指令异常 | Windows/Wine 已有原始记录与现场直接分派；不改 PC、异常码或参数，不再投递一遍 |
-
-仿真 AV 的必要格式转换如下；它不修复访问、不改变内存或控制流。
+仿真读、写和取指故障在内层退出后使用以下记录。GUEST 原生代码、原门指令、系统 guard、栈溢出和分页失败沿原记录处理。
 
 ```c
 /* 原 invalid-memory hook 未处理后，由故障调用点直接填写；无需另建记录包装。
@@ -216,11 +177,11 @@ EXCEPTION_RECORD64 record = {
 };
 ```
 
-记录直接供本次投递使用，不转为长期 CPU 镜像。系统原生 guard、SO、分页失败等保持系统记录，不套用上述仿真 AV 布局。系统格式依据：[EXCEPTION_RECORD](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-exception_record)。
+记录的有效期至本次投递。 [EXCEPTION_RECORD](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-exception_record)
 
 ### 非访存故障
 
-仿真执行产生的非访存故障由 `runtime_exception_convert` 消费本次故障事实，按实际 ABI 及 common 发布的平台事实生成异常码、`ExceptionAddress`、参数与提交 PC，不原生重执行指令。整数溢出、x87/SSE 异常及软件中断沿同一转换入口处理。下列为常见故障映射：
+常见故障对应的 Windows 异常码如下。
 
 | 故障 | 异常码 | 继续执行且未改 PC 时 |
 |---|---|---|
@@ -232,35 +193,31 @@ EXCEPTION_RECORD64 record = {
 
 ### CPU 故障事实与记录转换
 
-本节使用 Unicorn 在真实故障生产处记录的必要原因，不原生重放普通样本指令；系统调用按[实际指令与 ABI](api.md#指令种类与原参数位置)进入共同 call 路径。hook 未消费时，将同一份事实交给 runtime，完全退出内层后转换并投递。事实只在该实例本次异常退出期间有效，由下一次异常覆盖，不建立线程期 CONTEXT 镜像或临时可执行槽。
+`raise_interrupt2` 的每次出口都写入本次原因与 SIMD 信息。普通出口填 ARCHITECTURAL / 0，非零商溢出填 DIVIDE_OVERFLOW，CPL/IOPL 拒绝填 PRIVILEGED，对齐和地址错误使用架构 vector。`simd_cause` 记录本次操作未屏蔽的原因，MXCSR 保存运算所得的 sticky 位。x87 延迟异常读取 FPCW、FPSW 与 FIP。
 
-**类型定义位置：** `src/backend/runtime/runtime.h`（`enum runtime_exception_cause`、`struct runtime_exception_facts`）。
+x87 结果提交依据本次异常类别和目的形式。未屏蔽 invalid、denormal 和 zero-divide 保留目的及相应栈状态；单独未屏蔽 precision 提交舍入结果并保留待处理异常。overflow、underflow 分别按寄存器或内存目的语义处理。带 pop 指令在自身 helper 中以本次原因决定结果、TOP 和 tag 的提交，不用历史 SE 统一禁止结果或弹栈；等待指令继续交付延迟异常。COMISS、UCOMISS、COMISD 和 UCOMISD 只允许 invalid、denormal 两类 SIMD 原因，未屏蔽异常先于比较标志提交。依据见 [Intel SDM §8.5](https://www.intel.com.mx/content/dam/www/public/us/en/documents/manuals/64-ia-32-architectures-software-developer-vol-1-manual.pdf#page=217) 与 [比较指令说明](https://www.felixcloutier.com/x86/comiss)。
 
-`raise_interrupt2` 的每次出口完整写入原因和 SIMD 信息；普通出口显式写 ARCHITECTURAL / 0，不借用上次异常的状态。除法 helper 的非零商溢出分支写 DIVIDE_OVERFLOW；CPL/IOPL 拒绝点写 PRIVILEGED；对齐与地址故障由实际架构 vector 表达，不另存没有独立消费者的原因分类。
+SoftFloat 的 x87 舍入生产处没有 CPU 指针，由现有 `fp_status` 交付所需控制和本次计算事实：`floatx80_unmasked` 随 `update_fp_status` 从权威 FPCW 解码，只供扩展精度舍入在未屏蔽 overflow/underflow 时调整指数；普通 Uc 为零。`floatx80_round_up` 是本次舍入的方向，`win_x87_begin` 清零，舍入处写入，`win_x87_exception` 消费为 FSW.C1；它不表示指令是否完成。两者归同一 CPU 的已有 SoftFloat 环境，不另设异常或弹栈阶段。
 
-SIMD 的 `simd_cause` 为本次操作未屏蔽的异常原因，不能从含历史 sticky 位的最终 MXCSR 猜测；MXCSR 保留本次计算产生的 sticky 位。x87 延迟异常消费 CPU 已保存的控制字、状态字与错误指令位置。记录转换使用本次异常事实和目标平台的系统语义。
+```mermaid
+flowchart LR
+    CW["FPCW → update_fp_status"] --> CONTROL["fp_status.floatx80_unmasked"]
+    BEGIN["win_x87_begin：清本次原因与舍入方向"] --> ROUND["SoftFloat 计算与舍入"]
+    CONTROL --> ROUND
+    ROUND --> CAUSE["win_x87_exception：合并 FSW，交付本次原因与 C1"]
+    CAUSE --> COMMIT["指令 helper：目的结果、TOP、tag"]
+    CAUSE --> WAIT["后续等待指令交付延迟异常"]
+```
 
-记录转换保留 fault、trap 与软件中断的 PC 区别。x64 与 WoW64 的 flags 及断点投递补偿分别按所属 ABI 处理。断点、断言、整数除零/溢出、特权、段/对齐、x87 与 SIMD 使用本次生产事实；不读 guest 指令重新译码，不重放写入、原子或其它副作用。
-
-记录参数和现场格式见 [EXCEPTION_RECORD](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-exception_record)，底层分派及展开职责见 [Windows 参考资料](../../windows.md)。
-
-两种后端共用 `runtime_exception_convert` 消费各自异常处理范围内的故障事实并填写 `EXCEPTION_RECORD64`；记录不带 UC 错误或自有阶段标记。该内部记录保留64位数值，不扩大异常处理范围；WoW64 只转换 x86 故障并沿 x86 异常入口投递，原生 x64 后端转换 AMD64 故障并沿 AMD64 异常入口投递，系统调用边界按各自格式转换记录和 CONTEXT。返回的 FirstChance 直接用于该次系统调用，不转存到自有结果包。转换不读取指令、不取得可执行槽。fast-fail 使用现有 `NtRaiseException` 的第二次分派输入，不进入用户首轮处理。
-
-异常初始化只登记既有标准未处理回调。`runtime_exception_convert` 在当前 HOST 帧借用 fault、输出记录及 CPU，按仿真产生的实际 PC 和异常事实准备系统投递输入，不消费或修复样本异常，不执行原生重放。薄投递桩的参数只在真实调用期有效，搜索、展开与续行由 Windows 执行，不持项目锁。原生异常的记录和故障现场直接读取系统原生异常帧，不经初始化探测生成。
+`runtime_exception_convert` 借用本次 CPU 故障事实及已导出的交接现场，按需读取 ECX、本位数累加器及 x87 状态。转换后填充完整地址和参数宽度的 `EXCEPTION_RECORD64`，将提交 PC 写入本次交接现场及同一 Uc。fault、已提交的 trap 和软件中断各用实际生产的 PC。断点、断言、整数除零/溢出、特权、段与对齐、x87 和 SIMD 均直接使用故障数据，不重译或重放原指令。 [CPU 数据接口](execute.md#unicorn-cpu-数据接口) · [异常事实类型](#cpu-异常事实与退出接口)
 
 ### 断点与单步
 
-断点、软件中断与单步由 [CPU 故障事实与记录转换](#cpu-故障事实与记录转换)转换。fault 与 trap 分别保留故障位置和已提交的续行位置。软件中断保留中断号与续行，区分断言、debug service、fast-fail 及现有平台服务，不统一伪造成可继续的异常。
-
-记录转换保留 CPU 提供的异常种类、软件中断标记和实际 PC。普通 Uc 保留原有指令和 debug 退出语义。
-
-本平台既有系统调用指令（x86 `int 2eh`）按服务号定位监控项，进入[共同调用准备](api.md#调用准备与日志)路径。断点的记录和 PC 按实际生产事实交付系统，分派结果直接从系统原生异常帧消费，见[仿真故障投递](#仿真指令故障向-windows-投递)。TF 的采集与安装见 [CPU 现场定义](context.md#cpu-现场与平台类型)，虚拟 Dr0–Dr7 的 Get/Set 见[线程入口定义](handler/thread.md#实际同原型-api-入口)。
-
-未被用户 hook 消费的断点与单步异常，先交 Windows 和样本处理；到达系统未处理回调时按[未处理异常通知](#未处理异常通知)交回正常 UC 错误；其余沿 Windows 原流程，见 [runtime 的真实调用返回与异常](execute.md#真实调用返回与异常)。
+软件中断记录保留中断号与续行，区分断言、debug service、fast-fail 和现用平台服务。直接系统调用门如 x86 `int 2eh` 进入[共同调用准备](api.md#调用准备与日志)。断点和单步由实际故障事实选择 PC 与 flags，按平台与实际 ABI 交付，普通 Uc 沿上游指令和 debug 退出语义。 [TF 现场定义](context.md#cpu-现场与平台类型) · [虚拟 Dr0–Dr7 的 Get/Set](handler/thread.md#实际同原型-api-入口)
 
 ### 未处理异常通知
 
-用途：在[异常处理范围](#异常处理范围)内，系统分派与样本处理未能恢复执行，进入 Windows/Wine 的未处理异常机制时，在 `SetUnhandledExceptionFilter` 登记的回调中读取系统交付的异常信息，将已经交付的错误转为正常 UC 错误，让 Python 有机会获知、记录或尝试介入。该回调只承担通知转换，不处理 GUEST 异常、不替样本修正现场，也不提供可靠恢复保证。
+系统实际调用 `SetUnhandledExceptionFilter` 登记的入口、原过滤器未请求继续执行且有通知消费者时，后端以故障记录通知 Python。脚本可获知、记录或尝试介入，通知本身不提供恢复保证。
 
 ```c
 /* runtime_exception_init 保存 SetUnhandledExceptionFilter 返回的原应用过滤器地址。
@@ -269,7 +226,7 @@ static gaddr_t previous_unhandled_filter;
 /* 系统未处理回调，实际回调 ABI、本线程 GUEST、无项目锁；不主动展开。
  * WoW64 仅消费系统 x86 输入，原生 x64 消费 AMD64 输入。
  * info 及其记录/CONTEXT 只在本次 Windows 回调帧借用，取故障现场有效组而非 helper PC/SP。
- * 通知消费者须有仍存活的真实 HOST 帧，唯一 host_context 的有效 CPU 组表示可恢复续行；
+ * 通知消费者须有仍存活的真实 HOST 帧，实际捕获槽的有效 CPU 组表示可恢复续行。
  * 只有 TLS Uc 存在不足以满足条件，流程及原过滤器结果见下图。
  * 后端在仍可能收到回调时保持加载；应用替换过滤器或系统终止沿原行为，不抢回登记。 */
 static LONG WINAPI runtime_unhandled_exception(EXCEPTION_POINTERS *info);
@@ -277,26 +234,26 @@ static LONG WINAPI runtime_unhandled_exception(EXCEPTION_POINTERS *info);
 
 ```mermaid
 flowchart TD
-    INIT["HOST：runtime_exception_init<br/>SetUnhandledExceptionFilter 登记后端入口<br/>保存原应用过滤器地址，映像期只借用"] --> READY["故障真实线程 GUEST<br/>Windows/Wine 标准未处理回调"]
+    INIT["HOST：runtime_exception_init<br/>SetUnhandledExceptionFilter 登记后端入口<br/>保存原应用过滤器地址"] -.-> READY["故障真实线程 GUEST<br/>Windows/Wine 标准未处理回调"]
     READY --> OLD{"有原应用过滤器？"}
     OLD -->|有| APP["沿真实 Windows 帧调用原过滤器<br/>受管回调使用同一 Uc"]
     APP -->|EXCEPTION_CONTINUE_EXECUTION| RESUME["向 Windows 返回继续执行<br/>系统恢复选定现场"]
     APP -->|CONTINUE_SEARCH / EXECUTE_HANDLER| CONSUMER
-    OLD -->|无| CONSUMER{"唯一 host_context 保存<br/>仍存活 HOST 帧的有效续行？"}
+    OLD -->|无| CONSUMER{"已定位配对，仍有 Uc、存活 HOST 帧与有效续行？"}
     CONSUMER -->|无| SEARCH["将原过滤器结果交回 Windows<br/>无原过滤器则 CONTINUE_SEARCH"]
-    CONSUMER -->|有| INPUT["本次回调帧借用系统记录与故障 CONTEXT<br/>记录按值交 win_exit.memory_fault，kind=UNHANDLED<br/>有效 CPU 组交既有 NX 输入槽"]
-    INPUT --> SWITCH["context_transfer：GUEST → HOST<br/>本回调不沿 C 帧返回，GUEST 在途帧仍保留"]
+    CONSUMER -->|有| INPUT["本次回调帧借用系统记录与故障 CONTEXT<br/>记录按值交 win_exit.memory_fault，kind=UNHANDLED<br/>保存 HOST 恢复后实际消费的有效 CPU 组"]
+    INPUT --> SWITCH["经回调实际模式的落点交回 HOST<br/>GUEST 在途帧保留"]
     SWITCH --> HOST["HOST：将故障现场合入同一 Uc<br/>execute 消费记录、同步打印线程通知<br/>设置原 UC 错误 UC_ERR_EXCEPTION"]
-    HOST --> PUBLIC["原 UC 收尾并返回 Python<br/>pending 保留，不宣称调用或展开完成"]
+    HOST --> PUBLIC["原 UC 收尾并返回 Python<br/>保留 pending 及在途 GUEST 帧"]
 ```
 
-系统搜索、展开及其它终止路径仍归 Windows；此回调仅交付已有错误的通知，不保证可靠恢复。HOST 续行的内容和存储期限见 [context](context.md#host-现场的唯一存储)。
+HOST 续行与期限见 [context](context.md#host-现场的唯一存储)。Python 收到通知时可读取已导入的故障现场，继续执行的结果由故障现场和 Windows 尚在途的调用决定。
 
-机制依据：[SetUnhandledExceptionFilter](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setunhandledexceptionfilter)（进程范围登记、原地址及故障线程回调）、[Windows 未处理异常与终止](../../windows/termination.md#未处理异常与终止)。
+[SetUnhandledExceptionFilter 的登记与回调](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-setunhandledexceptionfilter) · [Windows 未处理异常与终止](../../windows/termination.md#未处理异常与终止)
 
 ### 未处理异常通知日志
 
-上图的 HOST 通知写入使用现有 `trace_log` 和本线程日志；后端致命故障通道与此不同。
+`runtime_exception_log_unhandled` 使用现有 `trace_log` 写入本线程日志。事件和 UC 错误由执行循环消费。
 
 通知直接输出系统记录的实际字段：ExceptionCode 用 8 位小写十六进制，ExceptionAddress 和全部有效 ExceptionInformation 用 `0x` 十六进制，NumberParameters 用十进制；沿普通日志的真实 tid/QPC 前缀。示例：
 
@@ -308,43 +265,29 @@ flowchart TD
 
 ## 系统分派与未处理通知
 
-Windows/Wine 的分派、搜索、展开、恢复与终止沿系统原流程执行；后端不接管 VEH/SEH 搜索，不主动调用 `RtlUnwind` / `RtlUnwindEx`，不伪造另一架构的展开链。`RaiseException`、`NtRaiseException`、`NtContinue`、`RtlRestoreContext`、`RtlUnwind`、`RtlUnwindEx` 沿原调用帧进入系统，保留真实 SEH 和展开信息。系统到达已登记的标准未处理回调时，按[未处理异常通知](#未处理异常通知)交回正常 UC 错误；未到通知回调而实际终止时沿系统原行为，不虚构 UC 返回。调用返回、通知及停止的完整边界见 [runtime 的真实调用返回与异常](execute.md#真实调用返回与异常)。
+`RaiseException`、`NtRaiseException`、`NtContinue`、`RtlRestoreContext`、`RtlUnwind` 和 `RtlUnwindEx` 沿实际 GUEST ABI 帧进入系统，使用系统维护的 SEH 链和展开信息。到达已登记回调且有通知消费者时，按[未处理异常通知](#未处理异常通知)转换为 UC 错误。
 
 ### 异常归属与执行边界
 
-| 边界 | 行为与约束 |
-|---|---|
-| 真实 Windows / 样本异常 | Windows 和样本处理；不吸收、不改异常码、不归入后端致命路径、不在宿主栈搜索 |
-| 仿真指令事件 | 先遵循原 UC hook 消费语义；本后端异常处理范围内未消费的事件由公开实例与内部线程根投递 Windows；普通 Uc 保留原错误返回 |
-| 后端 VEH | 只认领满足 [NX 归属条件](context.md#nx-交接)的我方执行异常；不认领样本侧原生异常 |
-| 正式投递 | 先切入 GUEST，再调用本端系统入口；NX 在 GUEST 消费实际异常，将已捕获 CPU 交 HOST |
-| 切换机制 | 不收异常记录、不判异常类别、不增加异常安装分支；搜索、恢复和展开都在所属端内部完成 |
-| UC 错误通知 | 系统到达[未处理异常回调](#未处理异常通知)后，消费其真实记录，经同一切换返回 `UC_ERR_EXCEPTION`；Python 仍沿原绑定呈现，不主动展开，不保证可靠恢复 |
-| 系统帧 ABI | WoW64 只处理 x86 异常，不处理跨位数异常；系统内部转换仍交 Windows/Wine。原生 x64 后端处理自己的 AMD64 异常；平台选择只读 `g_platform_wine` |
-
-GUEST 异常在实际 GUEST 栈上由系统搜索与展开；HOST 续行由仍活跃的调用帧捕获，保存在 [HOST 现场唯一槽](context.md#host-现场的唯一存储)。未处理通知不依赖后端另造的库调用底部 SEH，也不因切回 HOST 而完成 GUEST 栈展开。后端实际失败的记录与终止见[失败边界](#失败边界)。
+Windows/Wine 和样本处理真实 Windows 与 GUEST 原生异常，搜索和展开使用实际 GUEST 栈。context 只交接现场和环境，HOST 续行由仍存活的调用帧持有。样本以 First=1 调用 `RtlAddVectoredExceptionHandler` 成功后，由原型一致的 handler 将我方 NX VEH 重新置于链首。认领按 [NX 归属](context.md#nx-交接)执行。 [VEH 登记](handler/api_exports.md#内置登记)
 
 ## 平台约束
 
-x64 使用本架构的现场。WoW64 x86 的接管在执行 guest 前启用 DEP、关闭 ATL thunk 仿真。Windows 宿主还需保留 `IMAGE_DISPATCH_ENABLE | EXECUTE_DISPATCH_ENABLE`（`ProcessExecuteFlags` 的 0x30 位），使去 X 页或非映像内存中的 SEH 处理器仍能进入分派。
+| 环境 | 系统分派前提 |
+|---|---|
+| PE32 | 初始化一次调用 `SetProcessDEPPolicy(PROCESS_DEP_ENABLE \| PROCESS_DEP_DISABLE_ATL_THUNK_EMULATION)`。宿主使用 `/NXCOMPAT:NO` |
+| Windows WoW64 x86 | 宿主不带 DEP creation policy，保留 `IMAGE_DISPATCH_ENABLE \| EXECUTE_DISPATCH_ENABLE`（`ProcessExecuteFlags` 的 0x30 位）。Windows 据此分派去 X 页或非映像内存中的 SEH 处理器，并按自身规则处理 SafeSEH 与异常链合法性 |
+| 固定 Wine 新 WoW64 x86 | Wine 承担 Windows 兼容分派。实际 DEP/NX 失败沿后端内部失败边界，Windows 的 0x30 标志不适用于此路径 |
+| x64 | 使用本架构现场及系统 DEP |
+| 两种构建 | 承载进程使用未启用 CET 用户态影子栈的环境。仿真进入的 handler 用真实 `ret` 返回，系统 CONTEXT 恢复 GUEST 时也没有对应的硬件 call。交接产生的实际异常由系统处理，内部现场安装失败沿既有失败边界 |
 
-x86 宿主使用 `/NXCOMPAT:NO`，且不带 DEP creation policy 启动。SafeSEH 与异常链的有效性仍由系统处理；后端不能假定被系统拒绝的处理器还会产生可接管的 NX。系统搜索边界见 [x86 异常注册链](../../windows/exception.md#x86teb32-的异常注册链)。
+[WinUc Python 宿主](../../guide.md#winuc-python-宿主) · [x86 异常注册链](../../windows/exception.md#x86teb32-的异常注册链) · [系统 CET 策略](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-process_mitigation_user_shadow_stack_policy) · [GUEST mitigation 请求](handler/process.md#进程与反调试)
 
-后端初始化时调用一次 `SetProcessDEPPolicy(PROCESS_DEP_ENABLE | PROCESS_DEP_DISABLE_ATL_THUNK_EMULATION)`，不预查执行标志，也不修改系统分派器。
+显式请求可执行保护时，先按原请求建立或更新 CFG，再撤 X。x64 Unicorn 跳转沿本线程存活帧继续，系统异常回调保留 x86 SEH 链及 x64 unwind 信息。context 在安装 CONTEXT 前使目标实际栈视图覆盖目标 SP，由系统处理增长并决定能否恢复。 [CFG 有效调用目标](handler/memory_hook.md#cfg-有效调用目标) · [x64 跳转缓冲区](execute.md#x64-跳转缓冲区) · [现场安装与续行](context.md#现场安装与续行原语) · [Windows 恢复执行](../../windows/unwind.md#恢复执行的实际边界)
 
-两种位数都要求承载进程未启用 CET 用户态影子栈。HOOK 由仿真调用进入、由真实 `ret` 返回，没有配对的硬件 call；通过系统 CONTEXT 安装 guest 续行时，也不会建立这类配对。
+### Wine AMD64 软件异常分派
 
-后端不为此建立初始化预检或主动拒绝路径，也不关闭影子栈或绕过系统判定；该承载前提由运行环境满足，不代表启用影子栈的进程获得接管支持。实际交接若产生原生异常，交 Windows 处理；内部现场安装系统调用若实际返回失败，沿已有安装失败边界处理，不保证返回 Python。系统策略字段见 [PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-process_mitigation_user_shadow_stack_policy)。guest 的 mitigation 请求仍交给 Windows，见[进程](handler/process.md#进程与反调试)。
-
-WoW64 x86 承载宿主不以 NX 兼容方式启动。`scripts/make-x86-host.ps1` 在同一 Python 目录生成清除 `IMAGE_DLLCHARACTERISTICS_NX_COMPAT` 的 `python-host.exe`，其余文件沿用原包。后端不检查宿主 PE 头与执行标志；DEP/NX 及 SEH 分派前提由宿主满足。处理器地址与异常链的合法性由真实 Windows 分派器判断，后端不 hook 或修改系统判定。
-
-项目固定 Wine 以新 WoW64 承载 PE32，Windows 兼容异常分派由 Wine 完成。Windows 的 0x30 执行标志要求不作为 Wine 的数值前提；后端不读取或补造这些标志来拒绝样本，DEP/NX 实际失效按现有内部失败边界处理。
-
-我方去 X 的页须先按原请求的可执行保护建立或更新 CFG，再撤 X，非 X 请求不预先建立有效目标，规则见 [CFG 有效调用目标](handler/memory_hook.md#cfg-有效调用目标)。Unicorn 的 x64 执行循环使用不经 CRT、不执行系统展开的[自有跳转实现](execute.md#x64-跳转缓冲区)。
-
-转移入口在安装 CONTEXT 前，使目标域的实际栈视图覆盖目标 SP；栈增长仍交 Windows。目标现场是否被接受由系统决定，安装调用实际返回时沿 common 的致命边界处理，不为不同系统结果建立额外恢复协议。系统现场恢复边界见 [恢复执行](../../windows/unwind.md#恢复执行的实际边界)。
-
-HOST 捕获范围与 NT 安装窗口见 [context](context.md#现场安装与续行原语)；系统未处理回调和普通 callback 入口保留 Windows 要求的 x86 SEH 链与 x64 unwind 信息。
+[固定 Wine 12.0-rc2](../../guide.md#wine-构建与运行) 的 AMD64 `NtRaiseException` 将首次机会异常交给用户态分派时，`call_user_exception_dispatcher` 先把故障现场保存到异常栈，再准备进入 `KiUserExceptionDispatcher` 的执行现场。[分派标志补丁](../../../patches/wine/amd64-exception-flags/dlls/ntdll/unix/signal_x86_64.c.patch) 只清除后者的单步标志 TF、方向标志 DF 和对齐检查标志 AC，与硬件异常路径 `setup_raise_exception` 的入口行为一致。异常处理器收到的 `CONTEXT.EFlags` 保留原值。
 
 ### Wine AMD64 展开失败边界
 
@@ -366,8 +309,7 @@ static DWORD floating_code(unsigned causes, bool stack_fault);
 | 后端实际失败 | 处理边界 |
 |---|---|
 | 安装 CONTEXT 实际返回 | 发现处恢复来源环境，向后端诊断日志写入后终止 |
-| GUEST 正式 `NtRaiseException` 实际返回 | 当前 ABI 的发现处按 common 记录原状态并终止；不按正常 GUEST 返回消费，不增加诊断返回协议 |
+| GUEST 正式 `NtRaiseException` 实际返回 | 承载 ABI 的调用沿 common 原状态诊断与终止边界。PE32 的 AMD64 调用由原生 `RtlRaiseStatus` 提交原状态 |
 | 系统未进入通知回调而实际终止 | 沿 Windows/Wine 原终止路径，不虚构 UC 返回，不保证返回 Python，不写后端日志，不建立备用异常栈或终结协议 |
-| 未处理异常通知 | 不保证可靠恢复，不表示 Windows 展开或在途调用已经完成；保留 pending，不主动展开、不抢回过滤器登记 |
 
 记录和终止通道归 [common](../L1-common/trace.md#致命终止)。`EXCEPTION_RECORD64` 的完整系统布局由 SDK 定义，本页只使用其字段，不另设项目异常记录。

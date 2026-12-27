@@ -1,13 +1,18 @@
 #include "qemu/osdep.h"
 #include "uc_priv.h"
-#include "../runtime.h"
-#include "backend/runtime/handler/hardware/hardware.h"
 #include "sigdb_exports.h"
+#include "registry_policy.h"
 #include <wchar.h>
 #include <limits.h>
-NTSYSAPI NTSTATUS NTAPI NtQueryKey(HANDLE, ULONG, PVOID, ULONG, PULONG);
-NTSYSAPI NTSTATUS NTAPI NtQueryValueKey(HANDLE, PUNICODE_STRING, ULONG, PVOID, ULONG, PULONG);
-
+#include "backend/common/common.h"
+#include "backend/common/trace.h"
+#include "backend/runtime/api/registration.h"
+/**
+ * @brief 取得实际 NT 键路径，并按请求附加相对子键。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param subkey 可选的相对子键路径。
+ * @return 调用方用 common_free 释放的路径，无法解析时为 NULL。
+ */
 static wchar_t *key_path(HKEY key, const wchar_t *subkey)
 {
     wchar_t *path = NULL;
@@ -32,6 +37,13 @@ static wchar_t *key_path(HKEY key, const wchar_t *subkey)
     if (subkey && *subkey) { wcscat(path, L"\\"); wcscat(path, subkey); }
     return path;
 }
+
+/**
+ * @brief 解析键路径并匹配固定画像目录。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param subkey 可选的相对子键路径。
+ * @return 借用的固定目录，未匹配时为 NULL。
+ */
 static const hardware_registry_directory_t *registry_directory(HKEY key, const wchar_t *subkey)
 {
     wchar_t *path = key_path(key, subkey);
@@ -39,7 +51,21 @@ static const hardware_registry_directory_t *registry_directory(HKEY key, const w
     const hardware_registry_directory_t *directory = hardware_registry_find(path);
     common_free(path); return directory;
 }
-static const hardware_registry_directory_t *nt_directory(HANDLE key) { return registry_directory(key, NULL); }
+
+/**
+ * @brief 按实际 NT 键定位供画像查询使用的目录。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @return 借用的固定目录，未匹配时为 NULL。
+ */
+static const hardware_registry_directory_t *registry_nt_directory(HANDLE key) { return registry_directory(key, NULL); }
+
+/**
+ * @brief 有显式 WoW64 视图标志时按该视图打开子键，再定位固定目录。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param subkey 可选的相对子键路径。
+ * @param flags RegGetValue 标志，使用其中的 WoW64 视图选择位。
+ * @return 借用的固定目录，实际打开失败或未匹配时为 NULL。
+ */
 static const hardware_registry_directory_t *get_value_directory(HKEY key, LPCWSTR subkey, DWORD flags)
 {
     DWORD view = flags & (RRF_SUBKEY_WOW6464KEY | RRF_SUBKEY_WOW6432KEY);
@@ -49,9 +75,19 @@ static const hardware_registry_directory_t *get_value_directory(HKEY key, LPCWST
     if (RegOpenKeyExW(key, subkey, 0, access, &opened) != ERROR_SUCCESS) return NULL;
     const hardware_registry_directory_t *directory = registry_directory(opened, NULL);
     LSTATUS closed = RegCloseKey(opened);
-    if (closed) common_failure_fatal("RegCloseKey status=0x%lx", closed);
+    if (closed) trace_failure_fatal("RegCloseKey status=0x%lx", closed);
     return directory;
 }
+
+/**
+ * @brief 把画像值写入共用的 Win32 类型、长度和数据输出。
+ * @param value 画像值的类型、字节长度及数据。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @param result 完成输出时要返回的状态。
+ * @return 缓冲区不足时为 ERROR_MORE_DATA，否则为传入状态。
+ */
 static LSTATUS registry_output(hardware_value_t *value, LPDWORD type, PVOID output, LPDWORD length, LSTATUS result)
 {
     DWORD capacity = length ? *length : 0;
@@ -64,11 +100,29 @@ static LSTATUS registry_output(hardware_value_t *value, LPDWORD type, PVOID outp
     trace_log("注册表画像生成：type=%lu，bytes=%lu", value->type, value->length);
     return result;
 }
+
+/**
+ * @brief 选择需要交由原 RegGetValue 处理的标志和输出组合。
+ * @param flags RegGetValue 的类型、视图和输出行为标志。
+ * @param output 调用方请求的可选数据输出缓冲区。
+ * @param length 调用方提供的可选长度指针。
+ * @return 原 API 承接该请求时为真。
+ */
 static bool get_value_uses_original(DWORD flags, PVOID output, LPDWORD length)
 {
-    return (flags & ~(RRF_RT_ANY | RRF_NOEXPAND | RRF_ZEROONFAILURE | RRF_SUBKEY_WOW6464KEY | RRF_SUBKEY_WOW6432KEY)) ||
-        ((flags & RRF_SUBKEY_WOW6464KEY) && (flags & RRF_SUBKEY_WOW6432KEY)) || (output && !length);
+    DWORD types = flags & RRF_RT_ANY;
+    return (flags & ~(RRF_RT_ANY | RRF_NOEXPAND | RRF_ZEROONFAILURE | RRF_SUBKEY_WOW6464KEY | RRF_SUBKEY_WOW6432KEY))
+        || ((types & RRF_RT_REG_EXPAND_SZ) && types != RRF_RT_ANY && !(flags & RRF_NOEXPAND))
+        || ((flags & RRF_SUBKEY_WOW6464KEY) && (flags & RRF_SUBKEY_WOW6432KEY))
+        || (output && !length);
 }
+
+/**
+ * @brief 按 RegGetValue 类型掩码检查画像值可否返回。
+ * @param flags RegGetValue 的类型、视图和输出行为标志。
+ * @param value 待返回的画像值，二进制值按请求标量宽度判断。
+ * @return 匹配时为 ERROR_SUCCESS，否则为类型错误。
+ */
 static LSTATUS get_value_type(DWORD flags, const hardware_value_t *value)
 {
     DWORD mask = flags & RRF_RT_ANY;
@@ -78,6 +132,17 @@ static LSTATUS get_value_type(DWORD flags, const hardware_value_t *value)
     DWORD bit = value->type <= REG_DWORD ? 1u << value->type : value->type == REG_MULTI_SZ ? RRF_RT_REG_MULTI_SZ : value->type == REG_QWORD ? RRF_RT_REG_QWORD : 0;
     return mask & bit ? ERROR_SUCCESS : ERROR_UNSUPPORTED_TYPE;
 }
+
+/**
+ * @brief 按 RegGetValue 的类型、缓冲区大小及失败清零要求提供画像值。
+ * @param value 查找到的画像值，只有 matched 为真时使用。
+ * @param matched 是否找到了目标值。
+ * @param flags RegGetValue 的类型、视图和输出行为标志。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 查找、类型筛选或输出处理后的 Win32 状态。
+ */
 static LSTATUS get_value_output(const hardware_value_t *value, bool matched, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
 {
     DWORD capacity = length ? *length : 0;
@@ -94,231 +159,409 @@ static LSTATUS get_value_output(const hardware_value_t *value, bool matched, DWO
     if (result && output && (flags & RRF_ZEROONFAILURE)) memset(output, 0, capacity);
     return result;
 }
-static api_export_define_t advapi32_exports[6];
-static api_export_define_t kernelbase_exports[6];
-static api_export_define_t ntdll_exports[1];
 
+enum {
+    REGISTRY_QUERY_VALUE_EX_W,
+    REGISTRY_GET_VALUE_W,
+    REGISTRY_ENUM_VALUE_W,
+    REGISTRY_QUERY_VALUE_EX_A,
+    REGISTRY_GET_VALUE_A,
+    REGISTRY_ENUM_VALUE_A,
+    REGISTRY_EXPORT_COUNT,
+};
+
+static api_export_define_t advapi32_exports[REGISTRY_EXPORT_COUNT];
+static api_export_define_t kernelbase_exports[REGISTRY_EXPORT_COUNT];
+
+/**
+ * @brief 按 ANSI 名称查找画像值并将命中的值转换为系统代码页。
+ * @param directory 借用的固定目录。
+ * @param name ANSI 值名，NULL 查默认值。
+ * @param[out] value 命中时接收 ANSI 表示的画像值。
+ * @return 命中时为真。
+ */
+static bool registry_find_ansi_value(const hardware_registry_directory_t *directory,
+    LPCSTR name, hardware_value_t *value)
+{
+    int count = name ? MultiByteToWideChar(CP_ACP, 0, name, -1, NULL, 0) : 1;
+    wchar_t *wide_name = common_alloc((uint64_t)count * sizeof(wchar_t));
+    if (name) MultiByteToWideChar(CP_ACP, 0, name, -1, wide_name, count);
+    bool matched = hardware_registry_value(directory, wide_name, value);
+    common_free(wide_name);
+    if (matched) hardware_value_ansi(value);
+    return matched;
+}
+
+/**
+ * @brief 在命中的画像目录按 UTF-16 值名查询，其余键交原接口。
+ * @param original 对应模块绑定的原 Win32 入口。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param name UTF-16 值名，NULL 查询默认值。
+ * @param reserved 保留参数，转交原 Win32 接口。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 本次查询或原接口返回的 Win32 状态。
+ */
+static LSTATUS registry_query_value_ex_w(__typeof__(&RegQueryValueExW) original, HKEY key, LPCWSTR name, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
+{
+    const hardware_registry_directory_t *directory = registry_directory(key, NULL);
+    if (!directory) return original(key, name, reserved, type, output, length);
+    const wchar_t *wide_name = name ? name : L"";
+    hardware_value_t value = {0};
+    bool matched = hardware_registry_value(directory, wide_name, &value);
+    if (!matched) return ERROR_FILE_NOT_FOUND;
+    return registry_output(&value, type, output, length, ERROR_SUCCESS);
+}
+
+/**
+ * @brief 按 UTF-16 子键和值名选择实际视图，再应用 RegGetValue 的画像输出规则。
+ * @param original 对应模块绑定的原 Win32 入口。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param subkey 可选的 UTF-16 相对子键路径。
+ * @param name UTF-16 值名，NULL 查询默认值。
+ * @param flags RegGetValue 的类型、视图和输出行为标志。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 本次查询或原接口返回的 Win32 状态。
+ */
+static LSTATUS registry_get_value_w(__typeof__(&RegGetValueW) original, HKEY key, LPCWSTR subkey, LPCWSTR name, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
+{
+    if (get_value_uses_original(flags, output, length)) return original(key, subkey, name, flags, type, output, length);
+    const wchar_t *wide_subkey = subkey;
+    const hardware_registry_directory_t *directory = get_value_directory(key, wide_subkey, flags);
+    if (!directory) return original(key, subkey, name, flags, type, output, length);
+    const wchar_t *wide_name = name ? name : L"";
+    hardware_value_t value = {0};
+    bool matched = hardware_registry_value(directory, wide_name, &value);
+    return get_value_output(&value, matched, flags, type, output, length);
+}
+
+/**
+ * @brief 按画像目录顺序枚举值，并以 UTF-16 写入名称。
+ * @param original 对应模块绑定的原 Win32 入口。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param index 当前键的值序号，从 0 开始。
+ * @param[out] name 接收 UTF-16 值名称。
+ * @param[in,out] name_length 输入名称容量，输出不含终止符的长度，单位为UTF-16 代码单元。
+ * @param reserved 保留参数，转交原 Win32 接口。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 本次查询或原接口返回的 Win32 状态。
+ */
+static LSTATUS registry_enum_value_w(__typeof__(&RegEnumValueW) original, HKEY key, DWORD index, LPWSTR name, LPDWORD name_length, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
+{
+    const hardware_registry_directory_t *directory = registry_directory(key, NULL);
+    if (!directory) return original(key, index, name, name_length, reserved, type, output, length);
+    if (index >= hardware_registry_count(directory)) return ERROR_NO_MORE_ITEMS;
+    const wchar_t *wide_name = NULL; hardware_value_t value = {0};
+    hardware_registry_at(directory, index, &wide_name, &value);
+    DWORD chars = (DWORD)wcslen(wide_name);
+    DWORD capacity = *name_length;
+    if (capacity > chars) memcpy(name, wide_name, (chars + 1) * sizeof(wchar_t));
+    *name_length = chars;
+    LSTATUS result = registry_output(&value, type, output, length, ERROR_SUCCESS);
+    return capacity <= chars ? ERROR_MORE_DATA : result;
+}
+
+/**
+ * @brief 在命中的画像目录按 ANSI 值名查询，其余键交原接口。
+ * @param original 对应模块绑定的原 Win32 入口。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param name ANSI 值名，NULL 查询默认值。
+ * @param reserved 保留参数，转交原 Win32 接口。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 本次查询或原接口返回的 Win32 状态。
+ */
+static LSTATUS registry_query_value_ex_a(__typeof__(&RegQueryValueExA) original, HKEY key, LPCSTR name, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
+{
+    const hardware_registry_directory_t *directory = registry_directory(key, NULL);
+    if (!directory) return original(key, name, reserved, type, output, length);
+    hardware_value_t value = {0};
+    if (!registry_find_ansi_value(directory, name, &value)) return ERROR_FILE_NOT_FOUND;
+    return registry_output(&value, type, output, length, ERROR_SUCCESS);
+}
+
+/**
+ * @brief 按 ANSI 子键和值名选择实际视图，再应用 RegGetValue 的画像输出规则。
+ * @param original 对应模块绑定的原 Win32 入口。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param subkey 可选的 ANSI 相对子键路径。
+ * @param name ANSI 值名，NULL 查询默认值。
+ * @param flags RegGetValue 的类型、视图和输出行为标志。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 本次查询或原接口返回的 Win32 状态。
+ */
+static LSTATUS registry_get_value_a(__typeof__(&RegGetValueA) original, HKEY key, LPCSTR subkey, LPCSTR name, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
+{
+    if (get_value_uses_original(flags, output, length)) return original(key, subkey, name, flags, type, output, length);
+    int sub_count = subkey ? MultiByteToWideChar(CP_ACP, 0, subkey, -1, NULL, 0) : 1;
+    wchar_t *wide_subkey = common_alloc((uint64_t)sub_count * sizeof(wchar_t));
+    if (subkey) MultiByteToWideChar(CP_ACP, 0, subkey, -1, wide_subkey, sub_count);
+    const hardware_registry_directory_t *directory = get_value_directory(key, wide_subkey, flags);
+    common_free(wide_subkey);
+    if (!directory) return original(key, subkey, name, flags, type, output, length);
+    hardware_value_t value = {0};
+    bool matched = registry_find_ansi_value(directory, name, &value);
+    return get_value_output(&value, matched, flags, type, output, length);
+}
+
+/**
+ * @brief 按画像目录顺序枚举值，并以 ANSI 写入名称。
+ * @param original 对应模块绑定的原 Win32 入口。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param index 当前键的值序号，从 0 开始。
+ * @param[out] name 接收 ANSI 值名称。
+ * @param[in,out] name_length 输入名称容量，输出不含终止符的长度，单位为字节。
+ * @param reserved 保留参数，转交原 Win32 接口。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 本次查询或原接口返回的 Win32 状态。
+ */
+static LSTATUS registry_enum_value_a(__typeof__(&RegEnumValueA) original, HKEY key, DWORD index, LPSTR name, LPDWORD name_length, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
+{
+    const hardware_registry_directory_t *directory = registry_directory(key, NULL);
+    if (!directory) return original(key, index, name, name_length, reserved, type, output, length);
+    if (index >= hardware_registry_count(directory)) return ERROR_NO_MORE_ITEMS;
+    const wchar_t *wide_name = NULL; hardware_value_t value = {0};
+    hardware_registry_at(directory, index, &wide_name, &value);
+    hardware_value_ansi(&value);
+    int bytes = WideCharToMultiByte(CP_ACP, 0, wide_name, -1, NULL, 0, NULL, NULL);
+    DWORD chars = (DWORD)bytes - 1;
+    DWORD capacity = *name_length;
+    if (capacity > chars) WideCharToMultiByte(CP_ACP, 0, wide_name, -1, name, bytes, NULL, NULL);
+    *name_length = chars;
+    LSTATUS result = registry_output(&value, type, output, length, ERROR_SUCCESS);
+    return capacity <= chars ? ERROR_MORE_DATA : result;
+}
+
+/**
+ * @brief advapi32 入口，在命中的画像目录按 UTF-16 值名查询，其余键交原接口。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param name UTF-16 值名，NULL 查询默认值。
+ * @param reserved 保留参数，转交原 Win32 接口。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 本次查询或原接口返回的 Win32 状态。
+ */
 static LSTATUS WINAPI hook_advapi32_reg_query_value_ex_w(HKEY key, LPCWSTR name, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
-    const hardware_registry_directory_t *directory = registry_directory(key, NULL);
-    if (!directory) return ((__typeof__(&RegQueryValueExW))(uintptr_t)advapi32_exports[0].function->target)(key, name, reserved, type, output, length);
-    const wchar_t *wide_name = name ? name : L"";
-    hardware_value_t value = {0};
-    bool matched = hardware_registry_value(directory, wide_name, &value);
-    if (!matched) return ERROR_FILE_NOT_FOUND;
-    return registry_output(&value, type, output, length, ERROR_SUCCESS);
+    return registry_query_value_ex_w((__typeof__(&RegQueryValueExW))advapi32_exports[REGISTRY_QUERY_VALUE_EX_W].function->target,
+        key, name, reserved, type, output, length);
 }
-static LSTATUS WINAPI hook_advapi32_reg_get_value_w(HKEY key, LPCWSTR subkey, LPCWSTR name, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
-{
-    if (get_value_uses_original(flags, output, length)) return ((__typeof__(&RegGetValueW))(uintptr_t)advapi32_exports[1].function->target)(key, subkey, name, flags, type, output, length);
-    const wchar_t *wide_subkey = subkey;
-    const hardware_registry_directory_t *directory = get_value_directory(key, wide_subkey, flags);
-    if (!directory) return ((__typeof__(&RegGetValueW))(uintptr_t)advapi32_exports[1].function->target)(key, subkey, name, flags, type, output, length);
-    const wchar_t *wide_name = name ? name : L"";
-    hardware_value_t value = {0};
-    bool matched = hardware_registry_value(directory, wide_name, &value);
-    return get_value_output(&value, matched, flags, type, output, length);
-}
-static LSTATUS WINAPI hook_advapi32_reg_enum_value_w(HKEY key, DWORD index, LPWSTR name, LPDWORD name_length, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
-{
-    const hardware_registry_directory_t *directory = registry_directory(key, NULL);
-    if (!directory) return ((__typeof__(&RegEnumValueW))(uintptr_t)advapi32_exports[2].function->target)(key, index, name, name_length, reserved, type, output, length);
-    if (index >= hardware_registry_count(directory)) return ERROR_NO_MORE_ITEMS;
-    const wchar_t *wide_name = NULL; hardware_value_t value = {0};
-    hardware_registry_at(directory, index, &wide_name, &value);
-    DWORD chars = (DWORD)wcslen(wide_name);
-    DWORD capacity = *name_length;
-    if (capacity > chars) memcpy(name, wide_name, (chars + 1) * sizeof(wchar_t));
-    *name_length = chars;
-    LSTATUS result = registry_output(&value, type, output, length, ERROR_SUCCESS);
-    return capacity <= chars ? ERROR_MORE_DATA : result;
-}
-static LSTATUS WINAPI hook_advapi32_reg_query_value_ex_a(HKEY key, LPCSTR name, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
-{
-    const hardware_registry_directory_t *directory = registry_directory(key, NULL);
-    if (!directory) return ((__typeof__(&RegQueryValueExA))(uintptr_t)advapi32_exports[3].function->target)(key, name, reserved, type, output, length);
-    int count = name ? MultiByteToWideChar(CP_ACP, 0, name, -1, NULL, 0) : 1;
-    wchar_t *wide_name = common_alloc((uint64_t)count * sizeof(wchar_t));
-    if (name) MultiByteToWideChar(CP_ACP, 0, name, -1, wide_name, count);
-    hardware_value_t value = {0};
-    bool matched = hardware_registry_value(directory, wide_name, &value);
-    common_free(wide_name);
-    if (!matched) return ERROR_FILE_NOT_FOUND;
-    hardware_value_ansi(&value);
-    return registry_output(&value, type, output, length, ERROR_SUCCESS);
-}
-static LSTATUS WINAPI hook_advapi32_reg_get_value_a(HKEY key, LPCSTR subkey, LPCSTR name, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
-{
-    if (get_value_uses_original(flags, output, length)) return ((__typeof__(&RegGetValueA))(uintptr_t)advapi32_exports[4].function->target)(key, subkey, name, flags, type, output, length);
-    int sub_count = subkey ? MultiByteToWideChar(CP_ACP, 0, subkey, -1, NULL, 0) : 1;
-    wchar_t *wide_subkey = common_alloc((uint64_t)sub_count * sizeof(wchar_t));
-    if (subkey) MultiByteToWideChar(CP_ACP, 0, subkey, -1, wide_subkey, sub_count);
-    const hardware_registry_directory_t *directory = get_value_directory(key, wide_subkey, flags);
-    common_free(wide_subkey);
-    if (!directory) return ((__typeof__(&RegGetValueA))(uintptr_t)advapi32_exports[4].function->target)(key, subkey, name, flags, type, output, length);
-    int count = name ? MultiByteToWideChar(CP_ACP, 0, name, -1, NULL, 0) : 1;
-    wchar_t *wide_name = common_alloc((uint64_t)count * sizeof(wchar_t));
-    if (name) MultiByteToWideChar(CP_ACP, 0, name, -1, wide_name, count);
-    hardware_value_t value = {0};
-    bool matched = hardware_registry_value(directory, wide_name, &value);
-    common_free(wide_name);
-    if (matched) hardware_value_ansi(&value);
-    return get_value_output(&value, matched, flags, type, output, length);
-}
-static LSTATUS WINAPI hook_advapi32_reg_enum_value_a(HKEY key, DWORD index, LPSTR name, LPDWORD name_length, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
-{
-    const hardware_registry_directory_t *directory = registry_directory(key, NULL);
-    if (!directory) return ((__typeof__(&RegEnumValueA))(uintptr_t)advapi32_exports[5].function->target)(key, index, name, name_length, reserved, type, output, length);
-    if (index >= hardware_registry_count(directory)) return ERROR_NO_MORE_ITEMS;
-    const wchar_t *wide_name = NULL; hardware_value_t value = {0};
-    hardware_registry_at(directory, index, &wide_name, &value);
-    hardware_value_ansi(&value);
-    int bytes = WideCharToMultiByte(CP_ACP, 0, wide_name, -1, NULL, 0, NULL, NULL);
-    DWORD chars = (DWORD)bytes - 1;
-    DWORD capacity = *name_length;
-    if (capacity > chars) WideCharToMultiByte(CP_ACP, 0, wide_name, -1, name, bytes, NULL, NULL);
-    *name_length = chars;
-    LSTATUS result = registry_output(&value, type, output, length, ERROR_SUCCESS);
-    return capacity <= chars ? ERROR_MORE_DATA : result;
-}
+
+/**
+ * @brief kernelbase 入口，在命中的画像目录按 UTF-16 值名查询，其余键交原接口。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param name UTF-16 值名，NULL 查询默认值。
+ * @param reserved 保留参数，转交原 Win32 接口。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 本次查询或原接口返回的 Win32 状态。
+ */
 static LSTATUS WINAPI hook_kernelbase_reg_query_value_ex_w(HKEY key, LPCWSTR name, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
-    const hardware_registry_directory_t *directory = registry_directory(key, NULL);
-    if (!directory) return ((__typeof__(&RegQueryValueExW))(uintptr_t)kernelbase_exports[0].function->target)(key, name, reserved, type, output, length);
-    const wchar_t *wide_name = name ? name : L"";
-    hardware_value_t value = {0};
-    bool matched = hardware_registry_value(directory, wide_name, &value);
-    if (!matched) return ERROR_FILE_NOT_FOUND;
-    return registry_output(&value, type, output, length, ERROR_SUCCESS);
+    return registry_query_value_ex_w((__typeof__(&RegQueryValueExW))kernelbase_exports[REGISTRY_QUERY_VALUE_EX_W].function->target,
+        key, name, reserved, type, output, length);
 }
+
+/**
+ * @brief advapi32 入口，按 UTF-16 子键和值名选择实际视图，再应用 RegGetValue 的画像输出规则。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param subkey 可选的 UTF-16 相对子键路径。
+ * @param name UTF-16 值名，NULL 查询默认值。
+ * @param flags RegGetValue 的类型、视图和输出行为标志。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 本次查询或原接口返回的 Win32 状态。
+ */
+static LSTATUS WINAPI hook_advapi32_reg_get_value_w(HKEY key, LPCWSTR subkey, LPCWSTR name, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
+{
+    return registry_get_value_w((__typeof__(&RegGetValueW))advapi32_exports[REGISTRY_GET_VALUE_W].function->target,
+        key, subkey, name, flags, type, output, length);
+}
+
+/**
+ * @brief kernelbase 入口，按 UTF-16 子键和值名选择实际视图，再应用 RegGetValue 的画像输出规则。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param subkey 可选的 UTF-16 相对子键路径。
+ * @param name UTF-16 值名，NULL 查询默认值。
+ * @param flags RegGetValue 的类型、视图和输出行为标志。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 本次查询或原接口返回的 Win32 状态。
+ */
 static LSTATUS WINAPI hook_kernelbase_reg_get_value_w(HKEY key, LPCWSTR subkey, LPCWSTR name, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
 {
-    if (get_value_uses_original(flags, output, length)) return ((__typeof__(&RegGetValueW))(uintptr_t)kernelbase_exports[1].function->target)(key, subkey, name, flags, type, output, length);
-    const wchar_t *wide_subkey = subkey;
-    const hardware_registry_directory_t *directory = get_value_directory(key, wide_subkey, flags);
-    if (!directory) return ((__typeof__(&RegGetValueW))(uintptr_t)kernelbase_exports[1].function->target)(key, subkey, name, flags, type, output, length);
-    const wchar_t *wide_name = name ? name : L"";
-    hardware_value_t value = {0};
-    bool matched = hardware_registry_value(directory, wide_name, &value);
-    return get_value_output(&value, matched, flags, type, output, length);
+    return registry_get_value_w((__typeof__(&RegGetValueW))kernelbase_exports[REGISTRY_GET_VALUE_W].function->target,
+        key, subkey, name, flags, type, output, length);
 }
+
+/**
+ * @brief advapi32 入口，按画像目录顺序枚举值，并以 UTF-16 写入名称。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param index 当前键的值序号，从 0 开始。
+ * @param[out] name 接收 UTF-16 值名称。
+ * @param[in,out] name_length 输入名称容量，输出不含终止符的长度，单位为UTF-16 代码单元。
+ * @param reserved 保留参数，转交原 Win32 接口。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 本次查询或原接口返回的 Win32 状态。
+ */
+static LSTATUS WINAPI hook_advapi32_reg_enum_value_w(HKEY key, DWORD index, LPWSTR name, LPDWORD name_length, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
+{
+    return registry_enum_value_w((__typeof__(&RegEnumValueW))advapi32_exports[REGISTRY_ENUM_VALUE_W].function->target,
+        key, index, name, name_length, reserved, type, output, length);
+}
+
+/**
+ * @brief kernelbase 入口，按画像目录顺序枚举值，并以 UTF-16 写入名称。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param index 当前键的值序号，从 0 开始。
+ * @param[out] name 接收 UTF-16 值名称。
+ * @param[in,out] name_length 输入名称容量，输出不含终止符的长度，单位为UTF-16 代码单元。
+ * @param reserved 保留参数，转交原 Win32 接口。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 本次查询或原接口返回的 Win32 状态。
+ */
 static LSTATUS WINAPI hook_kernelbase_reg_enum_value_w(HKEY key, DWORD index, LPWSTR name, LPDWORD name_length, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
-    const hardware_registry_directory_t *directory = registry_directory(key, NULL);
-    if (!directory) return ((__typeof__(&RegEnumValueW))(uintptr_t)kernelbase_exports[2].function->target)(key, index, name, name_length, reserved, type, output, length);
-    if (index >= hardware_registry_count(directory)) return ERROR_NO_MORE_ITEMS;
-    const wchar_t *wide_name = NULL; hardware_value_t value = {0};
-    hardware_registry_at(directory, index, &wide_name, &value);
-    DWORD chars = (DWORD)wcslen(wide_name);
-    DWORD capacity = *name_length;
-    if (capacity > chars) memcpy(name, wide_name, (chars + 1) * sizeof(wchar_t));
-    *name_length = chars;
-    LSTATUS result = registry_output(&value, type, output, length, ERROR_SUCCESS);
-    return capacity <= chars ? ERROR_MORE_DATA : result;
+    return registry_enum_value_w((__typeof__(&RegEnumValueW))kernelbase_exports[REGISTRY_ENUM_VALUE_W].function->target,
+        key, index, name, name_length, reserved, type, output, length);
 }
+
+/**
+ * @brief advapi32 入口，在命中的画像目录按 ANSI 值名查询，其余键交原接口。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param name ANSI 值名，NULL 查询默认值。
+ * @param reserved 保留参数，转交原 Win32 接口。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 本次查询或原接口返回的 Win32 状态。
+ */
+static LSTATUS WINAPI hook_advapi32_reg_query_value_ex_a(HKEY key, LPCSTR name, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
+{
+    return registry_query_value_ex_a((__typeof__(&RegQueryValueExA))advapi32_exports[REGISTRY_QUERY_VALUE_EX_A].function->target,
+        key, name, reserved, type, output, length);
+}
+
+/**
+ * @brief kernelbase 入口，在命中的画像目录按 ANSI 值名查询，其余键交原接口。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param name ANSI 值名，NULL 查询默认值。
+ * @param reserved 保留参数，转交原 Win32 接口。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 本次查询或原接口返回的 Win32 状态。
+ */
 static LSTATUS WINAPI hook_kernelbase_reg_query_value_ex_a(HKEY key, LPCSTR name, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
-    const hardware_registry_directory_t *directory = registry_directory(key, NULL);
-    if (!directory) return ((__typeof__(&RegQueryValueExA))(uintptr_t)kernelbase_exports[3].function->target)(key, name, reserved, type, output, length);
-    int count = name ? MultiByteToWideChar(CP_ACP, 0, name, -1, NULL, 0) : 1;
-    wchar_t *wide_name = common_alloc((uint64_t)count * sizeof(wchar_t));
-    if (name) MultiByteToWideChar(CP_ACP, 0, name, -1, wide_name, count);
-    hardware_value_t value = {0};
-    bool matched = hardware_registry_value(directory, wide_name, &value);
-    common_free(wide_name);
-    if (!matched) return ERROR_FILE_NOT_FOUND;
-    hardware_value_ansi(&value);
-    return registry_output(&value, type, output, length, ERROR_SUCCESS);
+    return registry_query_value_ex_a((__typeof__(&RegQueryValueExA))kernelbase_exports[REGISTRY_QUERY_VALUE_EX_A].function->target,
+        key, name, reserved, type, output, length);
 }
+
+/**
+ * @brief advapi32 入口，按 ANSI 子键和值名选择实际视图，再应用 RegGetValue 的画像输出规则。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param subkey 可选的 ANSI 相对子键路径。
+ * @param name ANSI 值名，NULL 查询默认值。
+ * @param flags RegGetValue 的类型、视图和输出行为标志。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 本次查询或原接口返回的 Win32 状态。
+ */
+static LSTATUS WINAPI hook_advapi32_reg_get_value_a(HKEY key, LPCSTR subkey, LPCSTR name, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
+{
+    return registry_get_value_a((__typeof__(&RegGetValueA))advapi32_exports[REGISTRY_GET_VALUE_A].function->target,
+        key, subkey, name, flags, type, output, length);
+}
+
+/**
+ * @brief kernelbase 入口，按 ANSI 子键和值名选择实际视图，再应用 RegGetValue 的画像输出规则。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param subkey 可选的 ANSI 相对子键路径。
+ * @param name ANSI 值名，NULL 查询默认值。
+ * @param flags RegGetValue 的类型、视图和输出行为标志。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 本次查询或原接口返回的 Win32 状态。
+ */
 static LSTATUS WINAPI hook_kernelbase_reg_get_value_a(HKEY key, LPCSTR subkey, LPCSTR name, DWORD flags, LPDWORD type, PVOID output, LPDWORD length)
 {
-    if (get_value_uses_original(flags, output, length)) return ((__typeof__(&RegGetValueA))(uintptr_t)kernelbase_exports[4].function->target)(key, subkey, name, flags, type, output, length);
-    int sub_count = subkey ? MultiByteToWideChar(CP_ACP, 0, subkey, -1, NULL, 0) : 1;
-    wchar_t *wide_subkey = common_alloc((uint64_t)sub_count * sizeof(wchar_t));
-    if (subkey) MultiByteToWideChar(CP_ACP, 0, subkey, -1, wide_subkey, sub_count);
-    const hardware_registry_directory_t *directory = get_value_directory(key, wide_subkey, flags);
-    common_free(wide_subkey);
-    if (!directory) return ((__typeof__(&RegGetValueA))(uintptr_t)kernelbase_exports[4].function->target)(key, subkey, name, flags, type, output, length);
-    int count = name ? MultiByteToWideChar(CP_ACP, 0, name, -1, NULL, 0) : 1;
-    wchar_t *wide_name = common_alloc((uint64_t)count * sizeof(wchar_t));
-    if (name) MultiByteToWideChar(CP_ACP, 0, name, -1, wide_name, count);
-    hardware_value_t value = {0};
-    bool matched = hardware_registry_value(directory, wide_name, &value);
-    common_free(wide_name);
-    if (matched) hardware_value_ansi(&value);
-    return get_value_output(&value, matched, flags, type, output, length);
+    return registry_get_value_a((__typeof__(&RegGetValueA))kernelbase_exports[REGISTRY_GET_VALUE_A].function->target,
+        key, subkey, name, flags, type, output, length);
 }
+
+/**
+ * @brief advapi32 入口，按画像目录顺序枚举值，并以 ANSI 写入名称。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param index 当前键的值序号，从 0 开始。
+ * @param[out] name 接收 ANSI 值名称。
+ * @param[in,out] name_length 输入名称容量，输出不含终止符的长度，单位为字节。
+ * @param reserved 保留参数，转交原 Win32 接口。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 本次查询或原接口返回的 Win32 状态。
+ */
+static LSTATUS WINAPI hook_advapi32_reg_enum_value_a(HKEY key, DWORD index, LPSTR name, LPDWORD name_length, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
+{
+    return registry_enum_value_a((__typeof__(&RegEnumValueA))advapi32_exports[REGISTRY_ENUM_VALUE_A].function->target,
+        key, index, name, name_length, reserved, type, output, length);
+}
+
+/**
+ * @brief kernelbase 入口，按画像目录顺序枚举值，并以 ANSI 写入名称。
+ * @param key 要查询的注册表键句柄或预定义根键。
+ * @param index 当前键的值序号，从 0 开始。
+ * @param[out] name 接收 ANSI 值名称。
+ * @param[in,out] name_length 输入名称容量，输出不含终止符的长度，单位为字节。
+ * @param reserved 保留参数，转交原 Win32 接口。
+ * @param[out] type 可选，接收 REG_* 值类型。
+ * @param[out] output 可选，接收值的数据。
+ * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
+ * @return 本次查询或原接口返回的 Win32 状态。
+ */
 static LSTATUS WINAPI hook_kernelbase_reg_enum_value_a(HKEY key, DWORD index, LPSTR name, LPDWORD name_length, LPDWORD reserved, LPDWORD type, LPBYTE output, LPDWORD length)
 {
-    const hardware_registry_directory_t *directory = registry_directory(key, NULL);
-    if (!directory) return ((__typeof__(&RegEnumValueA))(uintptr_t)kernelbase_exports[5].function->target)(key, index, name, name_length, reserved, type, output, length);
-    if (index >= hardware_registry_count(directory)) return ERROR_NO_MORE_ITEMS;
-    const wchar_t *wide_name = NULL; hardware_value_t value = {0};
-    hardware_registry_at(directory, index, &wide_name, &value);
-    hardware_value_ansi(&value);
-    int bytes = WideCharToMultiByte(CP_ACP, 0, wide_name, -1, NULL, 0, NULL, NULL);
-    DWORD chars = (DWORD)bytes - 1;
-    DWORD capacity = *name_length;
-    if (capacity > chars) WideCharToMultiByte(CP_ACP, 0, wide_name, -1, name, bytes, NULL, NULL);
-    *name_length = chars;
-    LSTATUS result = registry_output(&value, type, output, length, ERROR_SUCCESS);
-    return capacity <= chars ? ERROR_MORE_DATA : result;
-}
-static NTSTATUS WINAPI hook_ntdll_nt_query_value_key(HANDLE key, PUNICODE_STRING name, ULONG info_class, PVOID output, ULONG length, PULONG returned)
-{
-    if (info_class < 1 || info_class > 4) return ((__typeof__(&NtQueryValueKey))(uintptr_t)ntdll_exports[0].function->target)(key, name, info_class, output, length, returned);
-    const hardware_registry_directory_t *directory = nt_directory(key);
-    if (!directory) return ((__typeof__(&NtQueryValueKey))(uintptr_t)ntdll_exports[0].function->target)(key, name, info_class, output, length, returned);
-    wchar_t *text = common_alloc((uint64_t)name->Length + sizeof(wchar_t));
-    memcpy(text, name->Buffer, name->Length); text[name->Length / sizeof(wchar_t)] = 0;
-    hardware_value_t value = {0}; bool matched = hardware_registry_value(directory, text, &value);
-    common_free(text);
-    if (!matched) return (NTSTATUS)0xc0000034;
-    ULONG header[5] = {0}, base = 0, data_offset = 0;
-    bool full = info_class == 1 || info_class == 3;
-    if (full) {
-        base = sizeof(header); data_offset = (base + name->Length + (info_class == 3 ? 7 : 3)) & ~(info_class == 3 ? 7u : 3u);
-        header[1] = value.type; header[2] = data_offset; header[3] = value.length; header[4] = name->Length;
-    } else if (info_class == 2) { base = data_offset = 12; header[1] = value.type; header[2] = value.length; }
-    else { base = data_offset = 8; header[0] = value.type; header[1] = value.length; }
-    ULONG required = data_offset + value.length;
-    if (returned) *returned = required;
-    if (length < base) return (NTSTATUS)0xc0000023;
-    ULONG copied = length < required ? length : required;
-    memset(output, 0, copied); memcpy(output, header, base);
-    if (full && copied > base) memcpy((BYTE *)output + base, name->Buffer, copied - base < name->Length ? copied - base : name->Length);
-    if (copied > data_offset) memcpy((BYTE *)output + data_offset, value.bytes, copied - data_offset);
-    trace_log("NtQueryValueKey 画像生成：class=%lu，bytes=%lu", info_class, copied);
-    return length < required ? (NTSTATUS)0x80000005 : 0;
+    return registry_enum_value_a((__typeof__(&RegEnumValueA))kernelbase_exports[REGISTRY_ENUM_VALUE_A].function->target,
+        key, index, name, name_length, reserved, type, output, length);
 }
 
-HANDLER_INSTRUCTION_ENTRY(registry_nt_query_value_key_instruction,
-    hook_ntdll_nt_query_value_key, (HANDLE key, PUNICODE_STRING name, ULONG info_class, PVOID output, ULONG length, PULONG returned), 6, 2)
-
-static api_export_define_t ntdll_syscalls[] = { API_SYSCALL(NtQueryValueKey, registry_nt_query_value_key_instruction) };
-API_SYSCALL_MODULE(L"ntdll.dll", ntdll_syscalls);
-
-static api_export_define_t advapi32_exports[6] = {
-    API_EXPORT(RegQueryValueExW, hook_advapi32_reg_query_value_ex_w),
-    API_EXPORT(RegGetValueW, hook_advapi32_reg_get_value_w),
-    API_EXPORT(RegEnumValueW, hook_advapi32_reg_enum_value_w),
-    API_EXPORT(RegQueryValueExA, hook_advapi32_reg_query_value_ex_a),
-    API_EXPORT(RegGetValueA, hook_advapi32_reg_get_value_a),
-    API_EXPORT(RegEnumValueA, hook_advapi32_reg_enum_value_a),
+static api_export_define_t advapi32_exports[REGISTRY_EXPORT_COUNT] = {
+    [REGISTRY_QUERY_VALUE_EX_W] = API_EXPORT(RegQueryValueExW, hook_advapi32_reg_query_value_ex_w),
+    [REGISTRY_GET_VALUE_W] = API_EXPORT(RegGetValueW, hook_advapi32_reg_get_value_w),
+    [REGISTRY_ENUM_VALUE_W] = API_EXPORT(RegEnumValueW, hook_advapi32_reg_enum_value_w),
+    [REGISTRY_QUERY_VALUE_EX_A] = API_EXPORT(RegQueryValueExA, hook_advapi32_reg_query_value_ex_a),
+    [REGISTRY_GET_VALUE_A] = API_EXPORT(RegGetValueA, hook_advapi32_reg_get_value_a),
+    [REGISTRY_ENUM_VALUE_A] = API_EXPORT(RegEnumValueA, hook_advapi32_reg_enum_value_a),
 };
 API_EXPORT_MODULE(L"advapi32.dll", advapi32_exports);
 
-static api_export_define_t kernelbase_exports[6] = {
-    API_EXPORT(RegQueryValueExW, hook_kernelbase_reg_query_value_ex_w),
-    API_EXPORT(RegGetValueW, hook_kernelbase_reg_get_value_w),
-    API_EXPORT(RegEnumValueW, hook_kernelbase_reg_enum_value_w),
-    API_EXPORT(RegQueryValueExA, hook_kernelbase_reg_query_value_ex_a),
-    API_EXPORT(RegGetValueA, hook_kernelbase_reg_get_value_a),
-    API_EXPORT(RegEnumValueA, hook_kernelbase_reg_enum_value_a),
+static api_export_define_t kernelbase_exports[REGISTRY_EXPORT_COUNT] = {
+    [REGISTRY_QUERY_VALUE_EX_W] = API_EXPORT(RegQueryValueExW, hook_kernelbase_reg_query_value_ex_w),
+    [REGISTRY_GET_VALUE_W] = API_EXPORT(RegGetValueW, hook_kernelbase_reg_get_value_w),
+    [REGISTRY_ENUM_VALUE_W] = API_EXPORT(RegEnumValueW, hook_kernelbase_reg_enum_value_w),
+    [REGISTRY_QUERY_VALUE_EX_A] = API_EXPORT(RegQueryValueExA, hook_kernelbase_reg_query_value_ex_a),
+    [REGISTRY_GET_VALUE_A] = API_EXPORT(RegGetValueA, hook_kernelbase_reg_get_value_a),
+    [REGISTRY_ENUM_VALUE_A] = API_EXPORT(RegEnumValueA, hook_kernelbase_reg_enum_value_a),
 };
 API_EXPORT_MODULE(L"kernelbase.dll", kernelbase_exports);
-
-static api_export_define_t ntdll_exports[1] = {
-    API_EXPORT(NtQueryValueKey, hook_ntdll_nt_query_value_key),
-};
-API_EXPORT_MODULE(L"ntdll.dll", ntdll_exports);

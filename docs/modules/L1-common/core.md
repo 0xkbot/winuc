@@ -4,7 +4,7 @@
 
 ## 用途
 
-core 是 L1 common 的系统底座，向 loader 与 runtime 提供后端私有堆（`common_alloc` / `common_free`）、页面与分配粒度、平台事实（`g_platform_wine`）、HOST 后端模块 TLS 的基础定位，以及用户态 Windows SDK 未完整提供的系统补充声明。HOST/GUEST 的普通系统操作均直接调用实际 ABI 的 Windows API，core 不建立私有 NT 入口表或系统调用存根。
+core 是 L1 common 的系统底座，向 loader 与 runtime 提供后端私有堆（`common_alloc` / `common_free`）、页面与分配粒度、平台事实（`common_platform_wine`）、HOST 后端模块 TLS 的基础定位，以及用户态 Windows SDK 未完整提供的系统补充声明。HOST/GUEST 的普通系统操作均直接调用实际 ABI 的 Windows API，core 不建立私有 NT 入口表或系统调用存根。
 
 进程期初始化由 [loader 唯一 InitOnce](../L3-loader/init.md#后端生命周期) 编排，顺序见[函数控制流图](#函数控制流交接图)。真实计数由调用点使用 QueryPerformanceCounter；PE 导出读取归 [pe](pe.md#导出解析)，日志与后端诊断归 [trace](trace.md#职责与输出)。
 
@@ -12,12 +12,9 @@ core 是 L1 common 的系统底座，向 loader 与 runtime 提供后端私有�
 
 ### 系统补充声明
 
-这些是当前支持平台实际使用的系统 ABI 补充声明。用户态 Windows SDK 未提供完整声明的入口和类型由 `common.h` 补齐；SDK 已提供的类型直接复用，不把必要系统布局另建为后端状态协议。`MemoryBasicInformation` 是样本 Nt 页查询的实际信息类，普通后端页查询直接使用 VirtualQuery；`INITIAL_TEB` 与 `RtlCreateUserStack` / `RtlFreeUserStack` 由 runtime 的栈取得与释放帧使用，CONTEXT 布局与栈资源的使用约束分别见 [context](../L2-runtime/context.md#系统布局与复制) 和 [执行栈](../L2-runtime/thread.md#线程自有-host-栈)。补充声明按实际外部 ABI 编译，不引入 WDK 依赖。
+`INITIAL_TEB` 与 `RtlCreateUserStack` / `RtlFreeUserStack` 是用户态 Windows SDK 的补充声明，供 runtime 的栈取得与释放帧按实际外部 ABI 使用。系统现场和栈资源约束分别见 [context](../L2-runtime/context.md#系统布局与复制) 和 [执行栈](../L2-runtime/thread.md#线程自有-host-栈)。
 
 ```c
-typedef enum _MEMORY_INFORMATION_CLASS {
-    MemoryBasicInformation = 0,
-} MEMORY_INFORMATION_CLASS;
 typedef struct _INITIAL_TEB {
     struct {
         PVOID OldStackBase;
@@ -39,8 +36,8 @@ NTSYSAPI VOID NTAPI RtlFreeUserStack(PVOID allocation_base);
 ```c
 typedef uint64_t gaddr_t; /* GUEST 地址数值，不是后端对象指针。 */
 /* common_init 从 GetSystemInfo 取得；memory、栈和范围算法分别按页面与 reservation 粒度处理。 */
-extern DWORD g_page_size;
-extern DWORD g_allocation_granularity;
+extern DWORD common_page_size;
+extern DWORD common_allocation_granularity;
 ```
 
 ### 初始化接口
@@ -50,8 +47,7 @@ extern DWORD g_allocation_granularity;
  * 诊断通道建立前的失败见初始化失败。 */
 void common_init(void);
 /* 同一初始化线程在 trace_init 后调用；不持项目锁、不执行 guest。
- * 发布平台事实并执行 DEP 策略。
- * SetProcessDEPPolicy 的返回值按既定策略不作判定。 */
+ * 发布平台事实。PE32 一次启用 DEP 并关闭 ATL thunk 仿真，继续使用系统实际执行策略。 */
 void common_platform_init(void);
 ```
 
@@ -59,8 +55,8 @@ void common_platform_init(void);
 
 ```c
 /* common_platform_init 唯一写入；guest 执行前发布，进程期只读。
- * exception/syscall/thread/crypto 借用，不重复探测或保存第二份平台状态。 */
-extern bool g_platform_wine;
+ * x86 syscall 入口解析与系统加密平台适配只读借用。 */
+extern bool common_platform_wine;
 ```
 
 ### 私有资源接口
@@ -89,7 +85,7 @@ extern __declspec(thread) void *common_host_tls_slot;
 /* 本真实线程 HOST/GUEST 均可调用，入口按实际 ABI 编译。
  * 按后端承载 PE 对应的系统 TLS 布局，从真实 TEB 当前原表定位本模块的同一槽，
  * 返回槽内 HOST 后端元数据地址，不读取仿真样本表。
- * 块首为 uint64_t thread_log_file，trace 按该类型读取；完整组合布局归 runtime.h。
+ * 块首为 uint64_t thread_log_file，trace 按该类型读取；完整组合布局归 runtime/thread.h。
  * 无锁、非阻塞；借用至配对环境回收，保持当前上下文。 */
 void * common_thread_tls(void);
 ```
@@ -112,7 +108,7 @@ CONTEXT 布局状态、初始化与存储接口由 context 唯一持有，common
 
 ### Windows/Wine 平台事实
 
-core.c 唯一持有 bool g_platform_wine。loader 的唯一 InitOnce 回调在 common_platform_init 中，以承载 ABI 的 ntdll 是否导出 wine_get_version 取得平台事实；WoW64 只使用 x86 ntdll。此后直到进程退出只读，exception、syscall 和 thread 消费它选择既定平台路径，crypto 消费它选择原 033 或真实 032；各消费者不保存副本，不重复探测，不增加初始化步骤。common.h 公开只读借用约束，Windows 在进程结束时回收全局存储。
+`core.c` 唯一持有 `common_platform_wine`。loader 的 `InitOnce` 回调在 `common_platform_init` 中查询承载 ABI 的 ntdll 是否导出 `wine_get_version`，WoW64 使用 x86 ntdll。此后 x86 syscall 入口解析借用该值选择编号解析路径，系统加密平台适配借用该值选择真实入口。该状态有效至进程结束。
 
 普通接口、对象指针和 Windows 参数均使用本构建 ABI，32 位与64位后端分别访问自身进程的对象。
 
@@ -127,8 +123,8 @@ HOST/GUEST 的 VirtualQuery / VirtualProtect 直接作用于本进程，不取�
 ## 实现状态
 
 ```c
-/* core.c 私有堆句柄；调用外部 API 时按 HANDLE 原型解释。 */
-static uint64_t g_private_heap;
+/* core.c 持有的承载 ABI 私有堆句柄。 */
+static HANDLE g_private_heap;
 ```
 
 ## 函数控制流交接图
@@ -155,7 +151,7 @@ flowchart TD
 
 后端普通对象、指针和 SDK 借用类型使用本构建 ABI 的原生布局，32 位指针定位32位进程对象，64 位指针定位64位进程对象。gaddr_t、CPU 寄存器等数值按实际需要保留宽度，不能据此在32位后端解引用64位地址。对象读取直接使用本处实际 C 指针和 memcpy，长度、有效期和异常边界沿原调用链。
 
-HOST/GUEST 使用同位数的两套独立上下文，访问唯一后端元数据时保持当前环境；只有执行交接才调用 context_transfer。普通 Windows API、日志和私有堆操作按本构建 ABI 调用，不建立跨位数代码、读取服务、调用包或系统代读。32 位程序的 WoW64 系统转换由 Windows/Wine 自行维护。
+HOST/GUEST 使用同位数的两套独立上下文，访问唯一后端元数据时保持当前环境；只有执行交接才调用 context_switch。普通 Windows API、日志和私有堆操作按本构建 ABI 调用，不建立跨位数代码、读取服务、调用包或系统代读。32 位程序的 WoW64 系统转换由 Windows/Wine 自行维护。
 
 | 共同边界 | 约束 |
 |---|---|
@@ -203,4 +199,4 @@ handler 内的查询、转换、日志和资源收尾属于对应 API 的处理�
 
 ### 初始化失败
 
-诊断通道建立前，common 私有资源实际初始化失败直接以 STATUS_UNSUCCESSFUL（0xC0000001）终止；通道可用时的分流见 [trace 致命终止](trace.md#致命终止)。样本系统调用错误和普通读取异常沿 Windows 原流程。
+私有堆创建或诊断文件打开所需的初始化操作实际失败时，诊断通道尚未建立，当前 HOST 帧直接以 `STATUS_UNSUCCESSFUL`（0xC0000001）终止。诊断文件打开后才从私有堆分配持久目录。通道可用后的行为见 [trace 致命终止](trace.md#致命终止)。样本系统调用错误和普通读取异常沿 Windows 原流程。

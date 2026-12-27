@@ -1,14 +1,14 @@
 # 内存 API 与写入归档
 
-本页定义 `src/backend/runtime/handler/memory_hook.c` 的内存 API 干预、流程和完整声明。内存协作接口归 `memory/memory.h`，API 登记接口归 `api/api.h`，同原型入口和本帧辅助类型由本文件私有持有；所属共同边界见 [handler 共同边界](handler.md)。
+本页定义 `src/backend/runtime/handler/memory_hook.c` 的内存 API 干预、流程和完整声明。内存协作接口归 `memory/memory.h`，API 登记接口归 `api/registration.h`，同原型入口和本帧辅助类型由本文件私有持有；所属共同边界见 [handler 共同边界](handler.md)。
 
 ## 用途与登记接口
 
-内存 handler 消费 Windows 的实际操作结果，向 runtime 的 region、脚本 reservation 与缓存模块提交效果；调用和资源时序见[控制流图](#内存函数控制流交接图)。loader 构造和公开 UC 接口仍在各自调用方的上下文中执行。原目标与静态登记遵循[共同边界](handler.md)，由 `memory_hook.c` 的所属定义项 `function->target` 取得。
+内存 handler 消费 Windows 的实际操作结果，向 runtime 的 region、脚本 reservation 与缓存模块提交效果；调用和资源时序见[控制流图](#内存函数控制流交接图)。loader 构造和公开 UC 接口仍在各自调用方的上下文中执行。原目标与静态登记遵循[共同边界](handler.md)，由实际 ABI 所属定义项的 `function->target` 取得。
 
-具体导出与 handler 的对应关系见[导出名称记录](#导出名称记录)。导出入口为跳转桩时，仍以该入口地址绑定。Zw* 与 Nt* 为 ntdll 同址别名，经 [api_match](../api.md#注册与填表) 命中同一导出函数项；[syscall 监控](../api.md#同原型-hook-完成一次调用)按实际服务号查询，必要参数适配归实际 ABI 调用点，并进入同一 handler；不以函数地址匹配服务号。
+具体导出与 handler 的对应关系见[导出名称记录](#导出名称记录)。导出入口为跳转桩时，仍以该入口地址绑定。Zw* 与 Nt* 为 ntdll 同址别名，经 [api_match_address](../api.md#注册与填表) 命中同一导出函数项；[syscall 监控](../api.md#同原型-hook-完成一次调用)按实际服务号查询，必要参数适配归实际 ABI 调用点，并进入同一 handler；不以函数地址匹配服务号。
 
-memory_hook.c 只按承载 ABI 编译业务策略：WoW64 为 x86，原生 x64 后端为 AMD64。受监控入口按实际原型解释参数、输出和 SIZE_T，内部地址与范围保持 gaddr_t / uint64_t。syscall 在实际 ABI 调用点消费原参数并进入同一 handler。同一受监控 API 的分配、NX、输出、日志及归档由一个完整 handler 完成。
+`memory_hook.c` 按产品的承载 ABI 编译。PE32 的 AMD64 原生 ntdll 在 `wow64/handler/memory_hook.c` 登记本篇的十一项 NT 入口。两处入口按实际原型解释参数、输出和 `SIZE_T`，内部地址与范围保持 `gaddr_t` 和 `uint64_t`。syscall 在实际 ABI 调用点消费原参数并进入该 ABI 的同一 handler。同一受监控 API 的分配、NX、输出、日志及归档在该 handler 的实际 GUEST 调用帧完成。
 
 ### 内存职责
 
@@ -23,20 +23,37 @@ flowchart LR
 
 登记来源与取指归属归 [region](../memory/region.md#归属与登记)，缓存发布契约归[变更失效发布](../memory/memory.md#变更失效发布)。
 
+PE32 的 AMD64 handler 用本进程原生 ntdll 的实际 NT 原型调用系统。改权与映射按本位数的系统区段处理，region 在同一次调用中按实际范围分表。低表更新交 PE32 持有者，高表更新由 AMD64 持有者完成。翻译缓存的失效和脚本 reservation 的释放经固定 ABI 交给 PE32 持有者，地址和长度保留完整宽度。系统操作及 GUEST 内容访问在项目锁外执行。
+
+```c
+/* wow64/handler/memory_hook.c。AMD64 HOST 初始化，在绑定本进程原生 ntdll 后调用。 */
+void wow64_amd64_memory_handler_init(void);
+```
+
 ## 实际同原型 API 入口
 
 ```c
 /* memory_hook.c 文件私有入口，按当前构建的 Windows ABI 调用。 */
 static LPVOID WINAPI hook_kernel32_virtual_alloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect);
+static LPVOID WINAPI hook_kernelbase_virtual_alloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect);
 static LPVOID WINAPI hook_kernel32_virtual_alloc_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect);
+static LPVOID WINAPI hook_kernelbase_virtual_alloc_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect);
 static LPVOID WINAPI hook_kernel32_virtual_alloc_ex_numa(HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect, DWORD node);
+static LPVOID WINAPI hook_kernelbase_virtual_alloc_ex_numa(HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect, DWORD node);
 static BOOL WINAPI hook_kernel32_virtual_protect(LPVOID address, SIZE_T size, DWORD protect, PDWORD previous);
+static BOOL WINAPI hook_kernelbase_virtual_protect(LPVOID address, SIZE_T size, DWORD protect, PDWORD previous);
 static BOOL WINAPI hook_kernel32_virtual_protect_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD protect, PDWORD previous);
+static BOOL WINAPI hook_kernelbase_virtual_protect_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD protect, PDWORD previous);
 static BOOL WINAPI hook_kernel32_virtual_free(LPVOID address, SIZE_T size, DWORD type);
+static BOOL WINAPI hook_kernelbase_virtual_free(LPVOID address, SIZE_T size, DWORD type);
 static BOOL WINAPI hook_kernel32_virtual_free_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD type);
+static BOOL WINAPI hook_kernelbase_virtual_free_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD type);
 static BOOL WINAPI hook_kernel32_flush_instruction_cache(HANDLE process, LPCVOID address, SIZE_T size);
+static BOOL WINAPI hook_kernelbase_flush_instruction_cache(HANDLE process, LPCVOID address, SIZE_T size);
 static SIZE_T WINAPI hook_kernel32_virtual_query(LPCVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T length);
+static SIZE_T WINAPI hook_kernelbase_virtual_query(LPCVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T length);
 static SIZE_T WINAPI hook_kernel32_virtual_query_ex(HANDLE process, LPCVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T length);
+static SIZE_T WINAPI hook_kernelbase_virtual_query_ex(HANDLE process, LPCVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T length);
 static PVOID WINAPI hook_kernelbase_virtual_alloc2(HANDLE process, PVOID address, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
 static PVOID WINAPI hook_kernelbase_virtual_alloc_from_app(PVOID address, SIZE_T size, ULONG type, ULONG protect);
 static PVOID WINAPI hook_kernelbase_virtual_alloc2_from_app(HANDLE process, PVOID address, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
@@ -48,9 +65,13 @@ static NTSTATUS NTAPI hook_ntdll_nt_free_virtual_memory(HANDLE process, PVOID *a
 static NTSTATUS NTAPI hook_ntdll_nt_flush_instruction_cache(HANDLE process, PVOID address, SIZE_T size);
 static NTSTATUS NTAPI hook_ntdll_nt_query_virtual_memory(HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length, PSIZE_T returned);
 static LPVOID WINAPI hook_kernel32_map_view_of_file(HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size);
+static LPVOID WINAPI hook_kernelbase_map_view_of_file(HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size);
 static LPVOID WINAPI hook_kernel32_map_view_of_file_ex(HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size, LPVOID address);
+static LPVOID WINAPI hook_kernelbase_map_view_of_file_ex(HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size, LPVOID address);
 static LPVOID WINAPI hook_kernel32_map_view_of_file_ex_numa(HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size, LPVOID address, DWORD node);
+static LPVOID WINAPI hook_kernelbase_map_view_of_file_ex_numa(HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size, LPVOID address, DWORD node);
 static BOOL WINAPI hook_kernel32_unmap_view_of_file(LPCVOID address);
+static BOOL WINAPI hook_kernelbase_unmap_view_of_file(LPCVOID address);
 static PVOID WINAPI hook_kernelbase_map_view_of_file3(HANDLE mapping, HANDLE process, PVOID address, ULONG64 offset, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
 static PVOID WINAPI hook_kernelbase_map_view_of_file3_from_app(HANDLE mapping, HANDLE process, PVOID address, ULONG64 offset, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
 static PVOID WINAPI hook_kernelbase_map_view_of_file_from_app(HANDLE mapping, ULONG access, ULONG64 offset, SIZE_T size);
@@ -63,6 +84,8 @@ static NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section(HANDLE process, PVOID 
 static NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section_ex(HANDLE process, PVOID address, ULONG flags);
 static BOOL WINAPI hook_kernel32_write_process_memory(HANDLE process, LPVOID address,
     LPCVOID buffer, SIZE_T size, SIZE_T *written);
+static BOOL WINAPI hook_kernelbase_write_process_memory(HANDLE process, LPVOID address,
+    LPCVOID buffer, SIZE_T size, SIZE_T *written);
 static NTSTATUS NTAPI hook_ntdll_nt_write_virtual_memory(HANDLE process, PVOID address,
     PVOID buffer, SIZE_T size, PSIZE_T written);
 ```
@@ -72,127 +95,210 @@ static NTSTATUS NTAPI hook_ntdll_nt_write_virtual_memory(HANDLE process, PVOID a
 下列入口由[编译期入口模板](api_exports.md#handler-指令-abi-入口模板)展开，只由本次原指令的 GUEST 现场进入，不供普通 C 调用；形参类型与其实际调用的同原型主体一致。原参数从实际指令 ABI 读取，登记引用该入口，业务仍由上列唯一 handler 完成。共同帧与展开契约见[handler 自身的指令 ABI 帧](handler.md#handler-自身的指令-abi-帧)。
 
 ```c
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_allocate_virtual_memory_instruction(HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_allocate_virtual_memory_ex_instruction(HANDLE process, PVOID *address, PSIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_protect_virtual_memory_instruction(HANDLE process, PVOID *address, PSIZE_T size, ULONG protect, PULONG previous);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_free_virtual_memory_instruction(HANDLE process, PVOID *address, PSIZE_T size, ULONG type);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_flush_instruction_cache_instruction(HANDLE process, PVOID address, SIZE_T size);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_query_virtual_memory_instruction(HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length, PSIZE_T returned);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_map_view_of_section_instruction(HANDLE section, HANDLE process, PVOID *address, ULONG_PTR zero_bits, SIZE_T commit_size, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG inherit, ULONG type, ULONG protect);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_map_view_of_section_ex_instruction(HANDLE section, HANDLE process, PVOID *address, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_unmap_view_of_section_instruction(HANDLE process, PVOID address);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_unmap_view_of_section_ex_instruction(HANDLE process, PVOID address, ULONG flags);
-static __attribute__((used, naked)) NTSTATUS NTAPI memory_nt_write_virtual_memory_instruction(HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_allocate_virtual_memory_instruction(HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_allocate_virtual_memory_ex_instruction(HANDLE process, PVOID *address, PSIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_protect_virtual_memory_instruction(HANDLE process, PVOID *address, PSIZE_T size, ULONG protect, PULONG previous);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_free_virtual_memory_instruction(HANDLE process, PVOID *address, PSIZE_T size, ULONG type);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_flush_instruction_cache_instruction(HANDLE process, PVOID address, SIZE_T size);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_query_virtual_memory_instruction(HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length, PSIZE_T returned);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section_instruction(HANDLE section, HANDLE process, PVOID *address, ULONG_PTR zero_bits, SIZE_T commit_size, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG inherit, ULONG type, ULONG protect);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section_ex_instruction(HANDLE section, HANDLE process, PVOID *address, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section_instruction(HANDLE process, PVOID address);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section_ex_instruction(HANDLE process, PVOID address, ULONG flags);
+static __attribute__((used, naked)) NTSTATUS NTAPI hook_ntdll_nt_write_virtual_memory_instruction(HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written);
 ```
 
-本文件的实际模板登记明确给出主体、形参及两个 ABI 的固定机器槽布局：
+`memory_api.h` 交付承载 ABI 和 PE32 内 AMD64 共用的 NT 声明。两个实现单元分别展开该声明，交付自己的普通定义、原目标访问函数、指令入口和 syscall 定义。实际 ABI 的主体通过下列原目标访问函数在当前 GUEST 帧调用普通定义绑定的原目标。指令入口的机器槽数由同一声明给出。 [共享登记规则](api_exports.md#同时干预普通-nt-调用和直接-syscall)
 
 ```c
-HANDLER_INSTRUCTION_ENTRY(memory_nt_allocate_virtual_memory_instruction,
-    hook_ntdll_nt_allocate_virtual_memory, (HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, ULONG protect), 6, 2)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_allocate_virtual_memory_ex_instruction,
-    hook_ntdll_nt_allocate_virtual_memory_ex, (HANDLE process, PVOID *address, PSIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count), 7, 3)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_protect_virtual_memory_instruction,
-    hook_ntdll_nt_protect_virtual_memory, (HANDLE process, PVOID *address, PSIZE_T size, ULONG protect, PULONG previous), 5, 1)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_free_virtual_memory_instruction,
-    hook_ntdll_nt_free_virtual_memory, (HANDLE process, PVOID *address, PSIZE_T size, ULONG type), 4, 0)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_flush_instruction_cache_instruction,
-    hook_ntdll_nt_flush_instruction_cache, (HANDLE process, PVOID address, SIZE_T size), 3, 0)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_query_virtual_memory_instruction,
-    hook_ntdll_nt_query_virtual_memory, (HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, SIZE_T length, PSIZE_T returned), 6, 2)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_map_view_of_section_instruction,
-    hook_ntdll_nt_map_view_of_section, (HANDLE section, HANDLE process, PVOID *address, ULONG_PTR zero_bits, SIZE_T commit_size, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG inherit, ULONG type, ULONG protect), 10, 6)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_map_view_of_section_ex_instruction,
-    hook_ntdll_nt_map_view_of_section_ex, (HANDLE section, HANDLE process, PVOID *address, PLARGE_INTEGER offset, PSIZE_T view_size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count), 9, 5)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_unmap_view_of_section_instruction,
-    hook_ntdll_nt_unmap_view_of_section, (HANDLE process, PVOID address), 2, 0)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_unmap_view_of_section_ex_instruction,
-    hook_ntdll_nt_unmap_view_of_section_ex, (HANDLE process, PVOID address, ULONG flags), 3, 0)
-HANDLER_INSTRUCTION_ENTRY(memory_nt_write_virtual_memory_instruction,
-    hook_ntdll_nt_write_virtual_memory, (HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written), 5, 1)
-```
+#define MEMORY_NT_HANDLERS(X) \
+    X(ALLOCATE_VIRTUAL_MEMORY, NtAllocateVirtualMemory, hook_ntdll_nt_allocate_virtual_memory, \
+      (HANDLE process, PVOID *address, ULONG_PTR zero_bits, PSIZE_T size, ULONG type, \
+       ULONG protect), 6, 2) \
+    X(ALLOCATE_VIRTUAL_MEMORY_EX, NtAllocateVirtualMemoryEx, hook_ntdll_nt_allocate_virtual_memory_ex, \
+      (HANDLE process, PVOID *address, PSIZE_T size, ULONG type, ULONG protect, \
+       MEM_EXTENDED_PARAMETER *parameters, ULONG count), 7, 3) \
+    X(PROTECT_VIRTUAL_MEMORY, NtProtectVirtualMemory, hook_ntdll_nt_protect_virtual_memory, \
+      (HANDLE process, PVOID *address, PSIZE_T size, ULONG protect, PULONG previous), 5, 1) \
+    X(FREE_VIRTUAL_MEMORY, NtFreeVirtualMemory, hook_ntdll_nt_free_virtual_memory, \
+      (HANDLE process, PVOID *address, PSIZE_T size, ULONG type), 4, 0) \
+    X(FLUSH_INSTRUCTION_CACHE, NtFlushInstructionCache, hook_ntdll_nt_flush_instruction_cache, \
+      (HANDLE process, PVOID address, SIZE_T size), 3, 0) \
+    X(QUERY_VIRTUAL_MEMORY, NtQueryVirtualMemory, hook_ntdll_nt_query_virtual_memory, \
+      (HANDLE process, PVOID address, MEMORY_INFORMATION_CLASS info_class, PVOID info, \
+       SIZE_T length, PSIZE_T returned), 6, 2) \
+    X(MAP_VIEW_OF_SECTION, NtMapViewOfSection, hook_ntdll_nt_map_view_of_section, \
+      (HANDLE section, HANDLE process, PVOID *address, ULONG_PTR zero_bits, SIZE_T commit_size, \
+       PLARGE_INTEGER offset, PSIZE_T view_size, ULONG inherit, ULONG type, ULONG protect), 10, 6) \
+    X(MAP_VIEW_OF_SECTION_EX, NtMapViewOfSectionEx, hook_ntdll_nt_map_view_of_section_ex, \
+      (HANDLE section, HANDLE process, PVOID *address, PLARGE_INTEGER offset, PSIZE_T view_size, \
+       ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count), 9, 5) \
+    X(UNMAP_VIEW_OF_SECTION, NtUnmapViewOfSection, hook_ntdll_nt_unmap_view_of_section, \
+      (HANDLE process, PVOID address), 2, 0) \
+    X(UNMAP_VIEW_OF_SECTION_EX, NtUnmapViewOfSectionEx, hook_ntdll_nt_unmap_view_of_section_ex, \
+      (HANDLE process, PVOID address, ULONG flags), 3, 0) \
+    X(WRITE_VIRTUAL_MEMORY, NtWriteVirtualMemory, hook_ntdll_nt_write_virtual_memory, \
+      (HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written), 5, 1)
 
-上述普通入口与同名 NT 服务监控由 `memory_hook.c` 登记；共同规则见[静态登记宏](api_exports.md#静态登记宏)及[handler 调用链](handler.md#功能链路图)。
+API_NT_HANDLERS(MEMORY_NT_HANDLERS);
+static inline __typeof__(&NtAllocateVirtualMemory) hook_ntdll_nt_allocate_virtual_memory_original(void);
+static inline __typeof__(&NtAllocateVirtualMemoryEx) hook_ntdll_nt_allocate_virtual_memory_ex_original(void);
+static inline __typeof__(&NtProtectVirtualMemory) hook_ntdll_nt_protect_virtual_memory_original(void);
+static inline __typeof__(&NtFreeVirtualMemory) hook_ntdll_nt_free_virtual_memory_original(void);
+static inline __typeof__(&NtFlushInstructionCache) hook_ntdll_nt_flush_instruction_cache_original(void);
+static inline __typeof__(&NtQueryVirtualMemory) hook_ntdll_nt_query_virtual_memory_original(void);
+static inline __typeof__(&NtMapViewOfSection) hook_ntdll_nt_map_view_of_section_original(void);
+static inline __typeof__(&NtMapViewOfSectionEx) hook_ntdll_nt_map_view_of_section_ex_original(void);
+static inline __typeof__(&NtUnmapViewOfSection) hook_ntdll_nt_unmap_view_of_section_original(void);
+static inline __typeof__(&NtUnmapViewOfSectionEx) hook_ntdll_nt_unmap_view_of_section_ex_original(void);
+static inline __typeof__(&NtWriteVirtualMemory) hook_ntdll_nt_write_virtual_memory_original(void);
+```
 
 ### 导出名称记录
 
-kernel32 与 kernelbase 的同名导出各保留一条导出名称记录，下表列出其共用的 handler。kernelbase 独有的导出（VirtualAlloc2、VirtualAllocFromApp、VirtualAlloc2FromApp、VirtualProtectFromApp、MapViewOfFile3、MapViewOfFile3FromApp、MapViewOfFileFromApp、MapViewOfFileNuma2、UnmapViewOfFile2、UnmapViewOfFileEx）以及 ntdll 的 Nt*/Zw* 导出各由本页同名 handler 处理。
+kernel32 与 kernelbase 的同名导出各保留导出名称与普通定义。真实地址不同的入口各自从所属 DLL 的普通定义取得原函数，再进入下表的共享处理函数。同址及可解析转发沿 API 索引选择实际目标的绑定。kernelbase 独有的导出（VirtualAlloc2、VirtualAllocFromApp、VirtualAlloc2FromApp、VirtualProtectFromApp、MapViewOfFile3、MapViewOfFile3FromApp、MapViewOfFileFromApp、MapViewOfFileNuma2、UnmapViewOfFile2、UnmapViewOfFileEx）以及 ntdll 的 Nt*/Zw* 导出各由本页同名 handler 处理。
 
-| 导出名称记录（两模块） | 共用 handler |
+| 导出名称记录（两模块） | 共享处理函数 |
 |---|---|
-| kernel32!VirtualAlloc、kernelbase!VirtualAlloc | hook_kernel32_virtual_alloc |
-| kernel32!VirtualAllocEx、kernelbase!VirtualAllocEx | hook_kernel32_virtual_alloc_ex |
-| kernel32!VirtualAllocExNuma、kernelbase!VirtualAllocExNuma | hook_kernel32_virtual_alloc_ex_numa |
-| kernel32!VirtualProtect、kernelbase!VirtualProtect | hook_kernel32_virtual_protect |
-| kernel32!VirtualProtectEx、kernelbase!VirtualProtectEx | hook_kernel32_virtual_protect_ex |
-| kernel32!VirtualFree、kernelbase!VirtualFree | hook_kernel32_virtual_free |
-| kernel32!VirtualFreeEx、kernelbase!VirtualFreeEx | hook_kernel32_virtual_free_ex |
-| kernel32!FlushInstructionCache、kernelbase!FlushInstructionCache | hook_kernel32_flush_instruction_cache |
-| kernel32!VirtualQuery、kernelbase!VirtualQuery | hook_kernel32_virtual_query |
-| kernel32!VirtualQueryEx、kernelbase!VirtualQueryEx | hook_kernel32_virtual_query_ex |
-| kernel32!MapViewOfFile、kernelbase!MapViewOfFile | hook_kernel32_map_view_of_file |
-| kernel32!MapViewOfFileEx、kernelbase!MapViewOfFileEx | hook_kernel32_map_view_of_file_ex |
-| kernel32!MapViewOfFileExNuma、kernelbase!MapViewOfFileExNuma | hook_kernel32_map_view_of_file_ex_numa |
-| kernel32!UnmapViewOfFile、kernelbase!UnmapViewOfFile | hook_kernel32_unmap_view_of_file |
-| kernel32!WriteProcessMemory、kernelbase!WriteProcessMemory | hook_kernel32_write_process_memory |
+| kernel32!VirtualAlloc、kernelbase!VirtualAlloc | memory_virtual_alloc |
+| kernel32!VirtualAllocEx、kernelbase!VirtualAllocEx | memory_virtual_alloc_ex |
+| kernel32!VirtualAllocExNuma、kernelbase!VirtualAllocExNuma | memory_virtual_alloc_ex_numa |
+| kernel32!VirtualProtect、kernelbase!VirtualProtect | memory_virtual_protect |
+| kernel32!VirtualProtectEx、kernelbase!VirtualProtectEx | memory_virtual_protect_ex |
+| kernel32!VirtualFree、kernelbase!VirtualFree | memory_virtual_free |
+| kernel32!VirtualFreeEx、kernelbase!VirtualFreeEx | memory_virtual_free_ex |
+| kernel32!FlushInstructionCache、kernelbase!FlushInstructionCache | memory_flush_instruction_cache |
+| kernel32!VirtualQuery、kernelbase!VirtualQuery | memory_virtual_query |
+| kernel32!VirtualQueryEx、kernelbase!VirtualQueryEx | memory_virtual_query_ex |
+| kernel32!MapViewOfFile、kernelbase!MapViewOfFile | memory_map_view_of_file |
+| kernel32!MapViewOfFileEx、kernelbase!MapViewOfFileEx | memory_map_view_of_file_ex |
+| kernel32!MapViewOfFileExNuma、kernelbase!MapViewOfFileExNuma | memory_map_view_of_file_ex_numa |
+| kernel32!UnmapViewOfFile、kernelbase!UnmapViewOfFile | memory_unmap_view_of_file |
+| kernel32!WriteProcessMemory、kernelbase!WriteProcessMemory | memory_write_process_memory |
 
 ### 函数指针声明（memory_hook.c）
 
 ```c
-typedef LPVOID(WINAPI *virtual_alloc_t)(LPVOID, SIZE_T, DWORD, DWORD);
-typedef LPVOID(WINAPI *virtual_alloc_ex_t)(HANDLE, LPVOID, SIZE_T, DWORD, DWORD);
-typedef LPVOID(WINAPI *virtual_alloc_ex_numa_t)(HANDLE, LPVOID, SIZE_T, DWORD, DWORD, DWORD);
+typedef __typeof__(&VirtualAlloc) virtual_alloc_t;
+typedef __typeof__(&VirtualAllocEx) virtual_alloc_ex_t;
+typedef __typeof__(&VirtualAllocExNuma) virtual_alloc_ex_numa_t;
 typedef PVOID(WINAPI *virtual_alloc_from_app_t)(PVOID, SIZE_T, ULONG, ULONG);
 typedef PVOID(WINAPI *virtual_alloc2_t)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG);
 typedef PVOID(WINAPI *virtual_alloc2_from_app_t)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG);
-typedef NTSTATUS(NTAPI *nt_allocate_t)(HANDLE, PVOID *, ULONG_PTR, PSIZE_T, ULONG, ULONG);
-typedef NTSTATUS(NTAPI *nt_allocate_ex_t)(HANDLE, PVOID *, PSIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG);
-typedef BOOL(WINAPI *virtual_protect_t)(LPVOID, SIZE_T, DWORD, PDWORD);
-typedef BOOL(WINAPI *virtual_protect_ex_t)(HANDLE, LPVOID, SIZE_T, DWORD, PDWORD);
+typedef __typeof__(&VirtualProtect) virtual_protect_t;
+typedef __typeof__(&VirtualProtectEx) virtual_protect_ex_t;
 typedef BOOL(WINAPI *virtual_protect_from_app_t)(PVOID, SIZE_T, ULONG, PULONG);
-typedef NTSTATUS(NTAPI *nt_protect_t)(HANDLE, PVOID *, PSIZE_T, ULONG, PULONG);
-typedef BOOL(WINAPI *virtual_free_t)(LPVOID, SIZE_T, DWORD);
-typedef BOOL(WINAPI *virtual_free_ex_t)(HANDLE, LPVOID, SIZE_T, DWORD);
-typedef NTSTATUS(NTAPI *nt_free_t)(HANDLE, PVOID *, PSIZE_T, ULONG);
-typedef BOOL(WINAPI *flush_instruction_cache_t)(HANDLE, LPCVOID, SIZE_T);
-typedef NTSTATUS(NTAPI *nt_flush_t)(HANDLE, PVOID, SIZE_T);
-typedef SIZE_T(WINAPI *virtual_query_t)(LPCVOID, PMEMORY_BASIC_INFORMATION, SIZE_T);
-typedef SIZE_T(WINAPI *virtual_query_ex_t)(HANDLE, LPCVOID, PMEMORY_BASIC_INFORMATION, SIZE_T);
-typedef NTSTATUS(NTAPI *nt_query_t)(HANDLE, PVOID, MEMORY_INFORMATION_CLASS, PVOID, SIZE_T, PSIZE_T);
-typedef LPVOID(WINAPI *map_view_of_file_t)(HANDLE, DWORD, DWORD, DWORD, SIZE_T);
-typedef LPVOID(WINAPI *map_view_of_file_ex_t)(HANDLE, DWORD, DWORD, DWORD, SIZE_T, LPVOID);
-typedef LPVOID(WINAPI *map_view_of_file_ex_numa_t)(HANDLE, DWORD, DWORD, DWORD, SIZE_T, LPVOID, DWORD);
+typedef __typeof__(&VirtualFree) virtual_free_t;
+typedef __typeof__(&VirtualFreeEx) virtual_free_ex_t;
+typedef __typeof__(&FlushInstructionCache) flush_instruction_cache_t;
+typedef __typeof__(&VirtualQuery) virtual_query_t;
+typedef __typeof__(&VirtualQueryEx) virtual_query_ex_t;
+typedef __typeof__(&MapViewOfFile) map_view_of_file_t;
+typedef __typeof__(&MapViewOfFileEx) map_view_of_file_ex_t;
+typedef __typeof__(&MapViewOfFileExNuma) map_view_of_file_ex_numa_t;
 typedef PVOID(WINAPI *map_view_of_file_from_app_t)(HANDLE, ULONG, ULONG64, SIZE_T);
 typedef PVOID(WINAPI *map_view_of_file3_t)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG,
                                            MEM_EXTENDED_PARAMETER *, ULONG);
 typedef PVOID(WINAPI *map_view_of_file3_from_app_t)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG,
                                                     MEM_EXTENDED_PARAMETER *, ULONG);
 typedef PVOID(WINAPI *map_view_of_file_numa2_t)(HANDLE, HANDLE, ULONG64, PVOID, SIZE_T, ULONG, ULONG, ULONG);
-typedef NTSTATUS(NTAPI *nt_map_t)(HANDLE, HANDLE, PVOID *, ULONG_PTR, SIZE_T, PLARGE_INTEGER, PSIZE_T, ULONG, ULONG,
-                                  ULONG);
-typedef NTSTATUS(NTAPI *nt_map_ex_t)(HANDLE, HANDLE, PVOID *, PLARGE_INTEGER, PSIZE_T, ULONG, ULONG,
-                                     MEM_EXTENDED_PARAMETER *, ULONG);
-typedef BOOL(WINAPI *unmap_view_of_file_t)(LPCVOID);
+typedef __typeof__(&UnmapViewOfFile) unmap_view_of_file_t;
 typedef BOOL(WINAPI *unmap_view_of_file_ex_t)(PVOID, ULONG);
 typedef BOOL(WINAPI *unmap_view_of_file2_t)(HANDLE, PVOID, ULONG);
-typedef NTSTATUS(NTAPI *nt_unmap_t)(HANDLE, PVOID);
-typedef NTSTATUS(NTAPI *nt_unmap_ex_t)(HANDLE, PVOID, ULONG);
-typedef BOOL(WINAPI *write_process_memory_t)(HANDLE, LPVOID, LPCVOID, SIZE_T, SIZE_T *);
-typedef NTSTATUS(NTAPI *nt_write_virtual_memory_t)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
+typedef __typeof__(&WriteProcessMemory) write_process_memory_t;
+```
+
+### 同名普通定义的位置
+
+同名项在 kernel32 表中从首项开始，kernelbase 的专有项在同名项之前。实际入口按所属表引用对应静态定义。
+
+```c
+enum {
+    MEMORY_VIRTUAL_ALLOC,
+    MEMORY_VIRTUAL_ALLOC_EX,
+    MEMORY_VIRTUAL_ALLOC_EX_NUMA,
+    MEMORY_VIRTUAL_PROTECT,
+    MEMORY_VIRTUAL_PROTECT_EX,
+    MEMORY_VIRTUAL_FREE,
+    MEMORY_VIRTUAL_FREE_EX,
+    MEMORY_FLUSH_INSTRUCTION_CACHE,
+    MEMORY_VIRTUAL_QUERY,
+    MEMORY_VIRTUAL_QUERY_EX,
+    MEMORY_MAP_VIEW_OF_FILE,
+    MEMORY_MAP_VIEW_OF_FILE_EX,
+    MEMORY_MAP_VIEW_OF_FILE_EX_NUMA,
+    MEMORY_UNMAP_VIEW_OF_FILE,
+    MEMORY_WRITE_PROCESS_MEMORY,
+    MEMORY_SHARED_EXPORTS,
+};
+
+enum {
+    KERNELBASE_VIRTUAL_ALLOC2,
+    KERNELBASE_VIRTUAL_ALLOC_FROM_APP,
+    KERNELBASE_VIRTUAL_ALLOC2_FROM_APP,
+    KERNELBASE_VIRTUAL_PROTECT_FROM_APP,
+    KERNELBASE_MAP_VIEW_OF_FILE3,
+    KERNELBASE_MAP_VIEW_OF_FILE3_FROM_APP,
+    KERNELBASE_MAP_VIEW_OF_FILE_FROM_APP,
+    KERNELBASE_MAP_VIEW_OF_FILE_NUMA2,
+    KERNELBASE_UNMAP_VIEW_OF_FILE2,
+    KERNELBASE_UNMAP_VIEW_OF_FILE_EX,
+    KERNELBASE_MEMORY_FIRST,
+};
+static api_export_define_t kernel32_exports[MEMORY_SHARED_EXPORTS];
+static api_export_define_t kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_SHARED_EXPORTS];
+```
+
+### 两模块共源处理
+
+共享处理接收本次入口取得的原函数及原实参。它消费真实调用的结果并在实际返回前完成各自的内存干预。原函数类型来自 Windows SDK，借用期限为本次调用帧。
+
+```c
+static LPVOID memory_virtual_alloc(virtual_alloc_t original,
+    LPVOID address, SIZE_T size, DWORD type, DWORD protect);
+static LPVOID memory_virtual_alloc_ex(virtual_alloc_ex_t original,
+    HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect);
+static LPVOID memory_virtual_alloc_ex_numa(virtual_alloc_ex_numa_t original,
+    HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect, DWORD node);
+static BOOL memory_virtual_protect(virtual_protect_t original,
+    LPVOID address, SIZE_T size, DWORD protect, PDWORD previous);
+static BOOL memory_virtual_protect_ex(virtual_protect_ex_t original,
+    HANDLE process, LPVOID address, SIZE_T size, DWORD protect, PDWORD previous);
+static BOOL memory_virtual_free(virtual_free_t original,
+    LPVOID address, SIZE_T size, DWORD type);
+static BOOL memory_virtual_free_ex(virtual_free_ex_t original,
+    HANDLE process, LPVOID address, SIZE_T size, DWORD type);
+static BOOL memory_flush_instruction_cache(flush_instruction_cache_t original,
+    HANDLE process, LPCVOID address, SIZE_T size);
+static SIZE_T memory_virtual_query(virtual_query_t original,
+    LPCVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T length);
+static SIZE_T memory_virtual_query_ex(virtual_query_ex_t original,
+    HANDLE process, LPCVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T length);
+static LPVOID memory_map_view_of_file(map_view_of_file_t original,
+    HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size);
+static LPVOID memory_map_view_of_file_ex(map_view_of_file_ex_t original,
+    HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size, LPVOID address);
+static LPVOID memory_map_view_of_file_ex_numa(map_view_of_file_ex_numa_t original,
+    HANDLE mapping, DWORD access, DWORD offset_high, DWORD offset_low, SIZE_T size, LPVOID address, DWORD node);
+static BOOL memory_unmap_view_of_file(unmap_view_of_file_t original,
+    LPCVOID address);
+static BOOL memory_write_process_memory(write_process_memory_t original,
+    HANDLE process, LPVOID address, LPCVOID buffer, SIZE_T size, SIZE_T *written);
 ```
 
 ## 内存函数控制流交接图
 
 ```mermaid
 flowchart TD
-    CALL[GUEST handler：按真实原型执行原 Windows API] --> RESULT{实际结果}
+    ENTRY[GUEST：实际模块的同原型入口取本次绑定] --> CALL[GUEST：共享处理按原参数调用原函数]
+    CALL --> RESULT{实际结果}
     RESULT -->|失败| RETURN[保留原返回值与错误值]
     RESULT -->|异常| UNWIND[Windows 分派与展开]
     RESULT -->|成功| KIND{操作}
-    KIND -->|分配| ALLOC[alloc_commit：撤 X；region_allocate]
+    KIND -->|分配| ALLOC[memory_commit_allocation：撤 X、登记及失效发布]
     KIND -->|改权| PROTECT[memory_commit_protection：撤 X、更新元数据并修正旧保护]
-    KIND -->|查询| QUERY[query_view：修正 Protect / AllocationProtect / RegionSize]
-    KIND -->|映射| MAP[memory_mapping_prepare / publish：按实际保护撤 X 并登记]
+    KIND -->|查询| QUERY[memory_query_view：修正 Protect / AllocationProtect / RegionSize]
+    KIND -->|映射| MAP[memory_commit_mapping：按实际保护撤 X 并登记]
     KIND -->|release| FREE[memory_release：撤销脚本归属、移除 region]
     KIND -->|解除映射| UNMAP[region_remove]
     KIND -->|decommit| DECOMMIT[保留 region 与 reservation]
@@ -237,16 +343,16 @@ flowchart TD
 
 ## 内存 API 处理
 
-Windows 结果槽按实际外部 ABI 的宽度用本处原生指针和 memcpy 读取，再扩展为统一内部地址及长度；页面对齐使用系统页大小计算。当前进程身份通过本次调用 ABI 的私有 `NtCompareObjects` 判断。只读查询先形成同一 `MEMORY_BASIC_INFORMATION64` 内部视图，修正影子 X 后在实际输出边界转换为调用方布局。
+Windows 结果槽在原调用成功后由本处原生指针按实际外部 ABI 读取，再扩展为内部地址和长度；页面对齐使用系统页大小计算。当前进程身份通过本次调用 ABI 的私有 `NtCompareObjects` 判断。只读查询在各 ABI 的原生 `MEMORY_BASIC_INFORMATION` 输出中修正保护与区间长度。
 
 
 
 | API 组 | 实际效果的消费方式 |
 |---|---|
 | VirtualAlloc(Ex) / NtAllocateVirtualMemory(Ex) | 按原保护真实分配，仅原请求含 X 的提交成功后撤 X，成功后登记原 guest X；NT 使用系统回写范围，Win32 使用返回地址、请求及必要查询 |
-| VirtualProtect(Ex) / NtProtectVirtualMemory | 需要我方 NX 干预时先以原请求调用、再撤 X（见 [CFG 有效调用目标](#cfg-有效调用目标)），`host_x` 块及其余请求保留原请求；返回前收束我方旧保护差异，既有块经 region_protect 更新，不在 region 内且结果带 X 的页经 [memory_track_code](../memory/memory.md#真实内存公共声明) 登记 |
+| VirtualProtect(Ex) / NtProtectVirtualMemory | 先以原请求调用，成功后按[改权](#改权)更新既有块、撤 X 及登记结果带 X 的缺口；返回前收束我方旧保护差异 |
 | VirtualFree(Ex) / NtFreeVirtualMemory | release 成功后按实际范围撤销 region；decommit 成功后按实际范围发布缓存失效，不改变 region 表或逻辑 X |
-| 堆 API | 不注册 HOOK，不登记堆对象或堆返回范围；堆页只经上列改权（[memory_track_code](../memory/memory.md#真实内存公共声明)）登记。堆内部的 decommit 不经 HOOK，已登记页之后的取指与访问按 Windows 实际页状态处理（未提交即按[页面语义](../memory/access.md#页面语义)投递 AV） |
+| 堆 API | 堆页由[改权](#改权)完成处理登记。堆内部的 decommit 沿 Windows 流程执行，已登记页之后的取指与访问按实际页状态处理（未提交即按[页面语义](../memory/access.md#页面语义)投递 AV） |
 | MapViewOfFile* / NtMapViewOfSection(Ex) / 解除映射 | 普通映射按干预边界处理保护实参；SEC_IMAGE 只对需要我方接管的实际映像页去 X，返回前提交 region；解除映射按实际范围清理 |
 | WriteProcessMemory / NtWriteVirtualMemory | 原参数交 Windows；请求大小大于 `0x100` 且目标不是本进程时，原调用返回后按真实结果归档完整源缓冲区，见[跨进程写入归档](#跨进程写入归档) |
 | VirtualQuery(Ex) / NtQueryVirtualMemory | 只改基本信息的可见 Protect / AllocationProtect，按这两个最终值及 region 归属截断 RegionSize，见[基本查询](#基本查询) |
@@ -255,9 +361,9 @@ Windows 结果槽按实际外部 ABI 的宽度用本处原生指针和 memcpy �
 
 带进程句柄的入口使用本次实际 ABI 的私有 `NtCompareObjects(process, 当前进程伪句柄)` 判定是否为本进程。命中本进程时，按各操作章节处理；其余请求以原实参调用原函数，不提交 region。跨进程写入仅执行[归档策略](#跨进程写入归档)，其它组不打印干预行。不带进程句柄的入口作用于本进程。VirtualAlloc2 / VirtualAlloc2FromApp 的 process 为 NULL 时，本模块同样走本进程处理分支；当前进程伪句柄仍交同一对象身份接口判断。
 
-我方撤 X 统一使用 `memory_protect_host`，region 与定制内存接口也消费这一实际改权结果。HOST 可由承载 ABI 表达的改权和基本查询直接使用 VirtualProtect / VirtualQuery，不为统一使用 NT 表而切换位数；GUEST 原生帧按本次真实 ABI 调用所需入口，完整地址不能截断后交给 x86 原型，见 [common 的实际调用边界](../../L1-common/core.md#初始化与状态)。Win32 release 在释放前取得原分配范围。内部地址与长度保留 64 位，不随调用方 ABI 收窄。分配成功后的 region 保护与缺口登记在本次 GUEST 调用中完成；MEM_RELEASE 成功后的脚本归属和 region 移除也在本帧普通完成，不建立 HOST 业务服务或通用位数转换包。handler 的原函数取自本次绑定，内部操作不能因样本进入 x64 而改写既有 x86 绑定。
+分配、改权、映射的成功收尾按实际 ABI 编译同一份逻辑，见 [内存变更完成](../memory/memory.md#变更完成的共源实现)。HOST 可由承载 ABI 表达的改权和基本查询直接使用 VirtualProtect / VirtualQuery；GUEST 原生帧按本次真实 ABI 调用所需入口，完整地址和长度沿既有内存接口交付。Win32 release 在释放前取得原分配范围。真实系统成功后在本次调用帧完成干预及元数据更新，原函数地址来自本次绑定。
 
-撤 X 返回失败状态属于我方 NX 干预实际失败，按[致命终止](../../L1-common/trace.md#致命终止)记录 `operation=NtProtectVirtualMemory`、实际状态、地址与长度后终止。Nt 入口在原调用成功后按本次 ABI 直接读取系统回写的基址与长度；普通读取异常交 Windows，不另设复制故障或终止协议。
+撤 X 的实际失败在发现处记录系统错误、地址与长度并沿 [致命终止](../../L1-common/trace.md#致命终止) 结束。承载内存入口记录 DOS 错误，PE32 的 AMD64 原生 handler 记录 NTSTATUS。Nt 入口在原调用成功后按本次 ABI 读取系统回写的基址与长度，普通读取异常沿 Windows 调用帧分派。
 
 本模块所称的“实际范围”按操作取得。Nt 入口读取系统回写的基址和长度；Win32 Protect 与非零长度 release 将请求覆盖范围按页对齐。Win32 分配以实际返回地址为起点，以请求地址（为 NULL 时取返回地址）加请求长度向上按页对齐为末尾。映射与零长度 release 按[映射](#映射)与[释放](#释放)中的规则取得完整分配范围。
 
@@ -270,7 +376,7 @@ Windows 结果槽按实际外部 ABI 的宽度用本处原生指针和 memcpy �
 | 含 `MEM_COMMIT`，原保护不含 X | 原请求 | 登记实际范围，不改保护或 CFG |
 | 含 `MEM_COMMIT`，原保护含 X | 原请求，包括 CFG 标志 | 成功后仅撤 X，再登记实际范围 |
 
-登记 region 时，HOOK 在本次调用中直接调用 [region_allocate](../memory/region.md#写参数与登记接口)`(实际范围, type, memory_has_x(protect))`；该接口按分配类型处理：含 `MEM_RESERVE` 的新保留范围直接登记，仅提交路径先对完整实际范围更新既有块的当前 X（保留 `allocation_x` 和 `host_x`），再遍历跳过既有块、仅对尚未登记的缺口登记。原调用失败时，将原返回值交给样本，不提交变更。登记范围与保护/去 X 的分步规则归 [memory 受管范围与发布](../memory/region.md)。
+HOOK 在原调用成功后将实际范围、分配类型及保护交 `memory_commit_allocation`。含 `MEM_RESERVE` 时按新保留范围登记。仅提交且带 X 时，既有块当前 X 的更新和缺口登记在同一表版本中一并发布。原调用失败直接返回原结果。登记规则见 [region](../memory/region.md#写参数与登记接口)。
 
 分配撤 X 时，在本次提交后经 `trace_log`（格式见[干预行为日志的输出约定](../api.md#干预行为日志的输出约定)）打印原请求保护与撤 X 后的实际保护，例如 `VirtualAlloc 保护改写：请求=0x40，实际=0x4`；返回值由真实返回后的统一 API 日志记录。
 
@@ -303,7 +409,7 @@ Win32 原调用返回非 NULL，或 Nt 原调用满足 `NT_SUCCESS`（含 `STATU
 
 映像视图（首页 `MEM_IMAGE`）的范围取头部 `SizeOfImage`，不将该范围之外的相邻页纳入映像登记或撤 X。
 
-取得范围后，HOOK 顺序调用 `memory_mapping_prepare` 与 `memory_mapping_publish`：按 Windows 实际区段推进至请求范围末尾，已提交段使用实际保护，未提交段按无 X 处理。带 X 的段以 `memory_protect_host` 撤 X，再以原 X 调用 `region_add`；其余段登记为不可执行。SEC_IMAGE 视图与普通视图使用同一路径。
+取得范围后，HOOK 调用 `memory_commit_mapping`。该入口按 Windows 实际区段推进，使用已提交段的实际保护和执行分类，撤 X 后登记，未提交段登记为无 X。整个视图登记完成后发布一次实际范围失效。SEC_IMAGE 视图与普通视图使用同一路径。
 
 ### 解除映射
 
@@ -311,28 +417,28 @@ Win32 原调用返回非 NULL，或 Nt 原调用满足 `NT_SUCCESS`（含 `STATU
 
 ### 改权
 
-调用前，HOOK 用 `region_lookup` 读取首页状态。如果首页在 region 内且 `host_x` 为 false，HOOK 会在本次调用栈上保存该块的 `current_x`，用于在成功后修正旧保护输出。
+两种 ABI 的 NT HOOK 都在原调用成功后读取系统回写槽和首页的旧 region 分类，再完成保护变更。Win32 HOOK 从原请求的地址和大小计算页范围，也在原调用成功后读首页的旧 region 分类。首页受管且 `host_x` 为 false 时，使用该次读取的 `current_x` 修正旧保护输出。
 
-原 Windows 调用成功后，`memory_commit_protection` 先对完整实际生效范围调用一次 `region_protect`，更新既有块的当前 X、保留 `allocation_x` 和 `host_x`，再遍历处理各块撤 X 与缺口登记，最后对完整实际生效范围发布一次缓存失效。Win32 入口根据原请求对齐范围；NT 入口读取系统回写的基址和长度。
+`memory_commit_protection` 先按完整实际生效范围更新既有块的当前执行分类，保留 `allocation_x` 和 `host_x`。随后每轮在系统区段、region 块或缺口和请求范围中取最早的末端，处理撤 X 与缺口登记，再从该地址继续。各路径由实际 ABI 调用系统改权，Windows 按页施加权限。完成后对完整实际生效范围发布一次缓存失效。Win32 入口根据原请求对齐范围，NT 入口读取系统回写的基址和长度。
 
 | 请求 | 原调用 | 成功后 |
 |---|---|---|
-| 含 X | 原请求（第一次调用） | 完整范围的 `region_protect(范围, true)` 已更新既有块；非 `host_x` 块以 `memory_host_protection(protect)` 撤 X，`host_x` 块保留宿主 X；不在 region 内的页经 `memory_track_code`（`MEM_IMAGE` 页置 `host_x` 保留宿主 X，其余页撤 X 并登记） |
+| 含 X | 原请求（第一次调用） | 完整范围的 `region_protect(范围, true)` 更新既有块。随后按[系统区段及 region 边界](../memory/region.md#拓扑写入与登记推进)推进。实际带 X 的既有块按 `host_x` 决定是否撤 X。实际已提交且带 X 的缺口中，`MEM_IMAGE` 页置 `host_x` 并保留宿主 X，其余页撤 X 后登记 |
 | 不含 X | 原请求 | 完整范围的 `region_protect(范围, false)` 更新既有块，不登记缺口 |
 
-旧保护输出取 Windows 回报的首页旧保护。首页属于 region 内非 `host_x` 块时，HOOK 将其修正为 `memory_guest_protection(旧保护, 调用前 current_x)`；否则保持原样。第一次调用失败时，HOOK 将原返回值交给样本，不提交变更，也不修正输出。
+旧保护输出取 Windows 回报的首页旧保护。首页属于 region 内非 `host_x` 块且旧保护可访问时，HOOK 按发布前的 `current_x` 修正样本可见值。真实 `PAGE_NOACCESS` 沿系统结果。第一次调用失败时，HOOK 直接返回原结果。
 
 撤 X 或修正旧保护时，在本次提交后经 `trace_log`（格式见[干预行为日志的输出约定](../api.md#干预行为日志的输出约定)）打印本次请求保护、最终宿主保护与样本可见旧保护，例如 `VirtualProtect 保护改写：请求=0x40，实际=0x04，可见旧保护=0x20`；返回值由真实返回后的统一 API 日志记录。本次调用既未撤 X、也未修正旧保护输出时，不打印干预行，结果仍由统一 API 日志记录。
 
-`memory_track_code` 的 bool 结果只表示本次真实撤 X，Protect 完成处理把各段是否真实撤 X 合并为 `removed`，据此决定是否打印干预行。仅登记 `MEM_IMAGE` 并保留宿主 X 时，不按撤 X 打印保护改写；旧保护确有修正时仍沿原规则报告。
+`memory_commit_protection` 返回的 `removed` 只表示本次真实撤 X。仅登记 `MEM_IMAGE` 并保留宿主 X 时，沿原规则根据是否修正旧保护决定是否打印干预行。
 
 ### 基本查询
 
-VirtualQuery(Ex) 返回非零，或 NtQueryVirtualMemory 以 `MemoryBasicInformation` 成功后，HOOK 对 `MEM_FREE` 输出保持原样。对于其余基本查询输出，HOOK 先保留本次 Windows 返回的原始 Protect / AllocationProtect，再从 BaseAddress 开始，在该原生区段内按系统页查询 region；遇到已登记块时直接推进至块末尾。每段都使用同一对原始保护值计算最终可见值，不能用已修正的首页输出计算后续段。
+VirtualQuery(Ex) 返回非零，或 NtQueryVirtualMemory 以 `MemoryBasicInformation` 成功后，HOOK 对 `MEM_FREE` 输出保持原样。对于其余基本查询输出，两种 ABI 共用 `memory_query_view`，直接处理各自原生布局的 `MEMORY_BASIC_INFORMATION`。函数保留本次 Windows 返回的原始 Protect / AllocationProtect，以 BaseAddress 为首个采样页，在原生区段内跳到每个 region 块或缺口末端对应的下一采样页。每段都使用同一对原始保护值计算最终可见值。
 
 | 当前页归属 | 可见 Protect | 可见 AllocationProtect |
 |---|---|---|
-| region 内 | `memory_guest_protection(原始 Protect, current_x)` | `memory_guest_protection(memory_host_protection(原始 AllocationProtect), allocation_x)` |
+| region 内 | 保留真实 `PAGE_NOACCESS`，其余 `Protect` 按 `current_x` 修正 | 去除执行阶段 CFG 位后，将原始 AllocationProtect 与 `allocation_x` 交 `memory_guest_protection` |
 | region 外 | 原始 Protect | 原始 AllocationProtect |
 
 本次输出以首页的归属和可见保护值为准。遇到 region 归属或上述任一最终可见值不同的首个页时，HOOK 把 RegionSize 截断至该页起点。非页对齐的 region 边界推进至下一采样页，不作字节截断。AllocationProtect 按登记 X 收束我方撤 X 的查询视图，不改写非 X 原请求的系统结果。其它信息类原样返回，查询修正不打印干预行。
@@ -343,7 +449,7 @@ VirtualQuery(Ex) 返回非零，或 NtQueryVirtualMemory 以 `MemoryBasicInforma
 flowchart LR
     native[Windows 成功返回基本信息] --> raw[保留原始保护对及原生区段末尾]
     raw --> first[按首页归属计算并输出可见保护对]
-    first --> sample[在原生区段内按 region 块与系统页推进]
+    first --> sample[沿 region 块或缺口的边界推进至下一采样页]
     sample --> compare{归属或最终保护对与首页不同？}
     compare -->|是| cut[截断 RegionSize 至该页起点]
     compare -->|否，仍有页| sample
@@ -374,7 +480,7 @@ handler 在 GUEST 的真实调用帧调用原目标，不改参数、返回值�
 
 ## 跨进程写入归档
 
-`WriteProcessMemory`（kernel32 / kernelbase 的导出分别按实际入口地址绑定，共用 `hook_kernel32_write_process_memory` 处理逻辑）与 `NtWriteVirtualMemory` 共用归档规则，受监控 NT 入口覆盖本承载 ABI 的 Zw 同址别名与 syscall 门。先按原参数完成真实 Windows 调用，包括原完成量指针及 NULL；随后只在请求大小严格大于 `0x100` 且进程对象不是本进程时归档。Win32 返回非零对应 `True`，NT 使用 `NT_SUCCESS(status)` 对应 `True`，其余对应 `False`；失败和部分完成的失败状态同样保存全部请求数据，不根据完成量裁剪。
+`WriteProcessMemory`（kernel32 / kernelbase 的导出分别按实际入口地址绑定，共用 `memory_write_process_memory` 处理逻辑）与 `NtWriteVirtualMemory` 共用归档规则，受监控 NT 入口覆盖其实际 ABI 的 Zw 同址别名与 syscall 门。先按原参数完成真实 Windows 调用，包括原完成量指针及 NULL；随后只在请求大小严格大于 `0x100` 且进程对象不是本进程时归档。Win32 返回非零对应 `True`，NT 使用 `NT_SUCCESS(status)` 对应 `True`，其余对应 `False`；失败和部分完成的失败状态同样保存全部请求数据，不根据完成量裁剪。
 
 归档内容为本次源缓冲区 `[buffer, buffer + size)`，不回读目标进程，不替换、读取或补写完成量输出。调用抛出异常而未正常返回时，沿 Windows 原帧分派与展开，没有返回状态，不归档该次调用。源缓冲区和目标句柄在 handler 返回前的寿命、同步由样本维持。
 
@@ -389,7 +495,7 @@ static void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buff
     uint64_t size, bool success);
 ```
 
-目标名称使用当前查询 ABI 的系统 `UNICODE_STRING`，源读取使用本处原生指针与 memcpy。文件和缓冲资源按[归档流程图](#内存函数控制流交接图)取得与释放。
+目标名称使用当前查询 ABI 的系统 `UNICODE_STRING`，源读取使用本处原生指针与 `memcpy`。PE32 的 AMD64 handler 在本次原生帧内解析相对 DOS 路径，用 x64 ntdll 的 `NtCreateFile`、`NtWriteFile` 和 `NtClose` 完成同一归档。AMD64 handler 在同一帧分配、写入和释放路径日志的 UTF-8 缓冲。文件和缓冲资源按[归档流程图](#内存函数控制流交接图)取得与释放。
 
 进程名查询、目录/文件创建、写入及关闭发生实际系统调用失败时，在发现处向初始化已预开的 `trace/runtime-fault.log` 记录一次原始错误；写入失败还记录该块的源地址、请求大小与实际已写字节数。随后按 [common 致命终止](../../L1-common/trace.md#致命终止)结束；已经产生的部分文件保留，不静默漏档，不把归档失败伪装为原 API 的错误。普通源数据读取使用本处原生指针和 memcpy，原生访存异常交 Windows，不另设复制故障转换与终止分支。不能以未知进程名替代查询失败。Windows 完成进程终止时回收尚未释放的资源。
 
@@ -401,10 +507,10 @@ static void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buff
 
 ```c
 /* runtime/handler/memory_hook.c 的文件私有声明。 */
-static bool alloc_commit(DWORD type, DWORD protect, gaddr_t base, uint64_t n); /* 提交实际分配效果；返回是否发生我方 NX 干预供日志使用。 */
-/* 转换我方执行权限影子。 */
-static DWORD memory_host_protection(DWORD protection);
-static DWORD memory_guest_protection(DWORD protection, bool executable);
+static void alloc_commit(DWORD type, DWORD protect, gaddr_t base, uint64_t size);
+static void mapping_commit_address(gaddr_t address);
+static void win32_protection_commit(const char *name, gaddr_t address, uint64_t size, DWORD protect,
+    DWORD *previous);
 /* 原缓存刷新已经成功；按请求的实际映射类型发布范围或全清事件。
  * 内部查询失败沿 common。 */
 static void cache_flush_request(const void *address, SIZE_T size);
@@ -412,7 +518,17 @@ static void cache_flush_request(const void *address, SIZE_T size);
  * release / 解除映射在原调用前使用；Win32 零长度 decommit 在原调用成功后使用仍保留的 reservation。
  * 查询失败沿本章内部失败边界。 */
 static void allocation_range(gaddr_t address, gaddr_t *base, uint64_t *n);
-static void query_view(MEMORY_BASIC_INFORMATION64 * info); /* 统一64位内部查询值修正；外部32位输出仅在实际API交付处转换，不改系统查询结果状态。 */
+/* Win32 与 NT 原写入返回后共用，按进程身份选择本地缓存或跨进程归档。 */
+static void memory_complete_write(HANDLE process, gaddr_t address, gaddr_t buffer,
+    uint64_t size, bool succeeded);
+/* 原解除映射成功后消费原先捕获的映射范围。 */
+static void memory_unmap_commit(gaddr_t base, uint64_t span);
+```
+
+```c
+/* 两个 handler 单元编译的 memory_query_view.h。 */
+/* 原系统调用成功后，按各 ABI 的本机布局修正保护值和 RegionSize。 */
+static void memory_query_view(MEMORY_BASIC_INFORMATION *info);
 ```
 
 ```c
@@ -420,12 +536,30 @@ static void query_view(MEMORY_BASIC_INFORMATION64 * info); /* 统一64位内部�
 enum { NAME_BYTES = 0x10000, WRITE_CHUNK = 0x10000 };
 ```
 
+```c
+/* wow64/handler/memory_hook.c 的本机 GUEST 助手。地址及长度以完整数值交付。 */
+static bool memory_is_current_process(HANDLE process);
+static void memory_query(gaddr_t address, MEMORY_BASIC_INFORMATION *info);
+static NTSTATUS memory_allocation_range(gaddr_t address, gaddr_t *base, uint64_t *size);
+static void memory_unmap_commit(gaddr_t base, uint64_t size, NTSTATUS range_status);
+static void memory_allocation_commit(gaddr_t base, uint64_t size, DWORD type, DWORD protection);
+static void memory_flush_request(gaddr_t address, uint64_t size);
+static void memory_archive_close(HANDLE file);
+static NTSTATUS memory_archive_open(const wchar_t *path, HANDLE *file, ACCESS_MASK access,
+    ULONG disposition, ULONG options);
+static void memory_archive_write(HANDLE process, gaddr_t address, const void *buffer,
+    uint64_t size, bool success);
+enum { ARCHIVE_NAME_BYTES = 0x10000, ARCHIVE_WRITE_CHUNK = 0x10000 };
+```
+
+AMD64 解除映射先取得原分配范围。原函数按原参数执行，成功后消费范围并更新 region 和缓存。失败沿原函数的返回值继续。
+
 ## 失败边界
 
 | 实际失败 | 处理与边界 |
 |---|---|
 | Windows 原调用失败（分配、改权、释放、映射、查询） | 原返回值、错误值或异常沿 Windows 调用帧交样本；不提交 region、NX 或脚本归属，不修正输出；零长度 decommit 不查询完成范围、不发布缓存失效 |
-| 我方撤 X 或恢复保护实际失败 | 按 [common 致命终止](../../L1-common/trace.md#致命终止)记录 `operation=NtProtectVirtualMemory`、实际状态、地址与长度后终止，不伪装为样本失败 |
+| 我方撤 X 或恢复保护实际失败 | 在发现处记录实际系统错误并沿 [common 致命终止](../../L1-common/trace.md#致命终止) 结束 |
 | 本进程写入后需要发布失效 | 成功与失败可能已有部分效果相同，均按实际尝试范围发布；不读取系统未承诺的完成量 |
 | 归档查询、目录/文件创建、写入或关闭的实际系统调用失败 | 在发现处写入 `trace/runtime-fault.log` 后按 common 致命终止；部分文件保留；不改变原 API 返回值 |
 | 内部查询或读取失败（包括 release/解除映射前、零长度 decommit 成功后的分配范围查询及页状态查询） | 后端缺陷，沿来源修复；不转换为“范围为空”、默认值或不缓存结论（真实的 `MEM_FREE` 页面语义仍按 Windows 结果处理） |

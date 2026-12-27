@@ -4,7 +4,7 @@
 
 ## 画像实例对象
 
-COM 对象与 query 的引用关系见[WMI 对象关系图](wbem.md#wmi-对象的状态与所有权)。Put 保留输入 VARIANT 的类型和值；VariantCopy / VariantClear 对接口值调用 AddRef / Release，可能进入 guest，必须在对象叶锁外执行。
+COM 对象与 query 的引用关系见[WMI 对象关系图](wbem.md#wmi-对象的状态与所有权)。Put 保留输入 VARIANT 的类型和值。GetObjectText 读取同一对象值快照，按实际 VARIANT 类型解码并沿固定 CIM 类型生成 MOF。VT_EMPTY 和 VT_NULL 输出 NULL。字符串与布尔使用相应标量类型，整数使用值与目标类型可表示的范围，CIM_UINT32 保留 VT_I4 的位模式，CIM_UINT64 保留十进制 BSTR 约定。不可表示的值返回 WBEM_E_TYPE_MISMATCH，输出为空。文本调用帧归还已取得的全部快照。VariantCopy / VariantClear 对接口值调用 AddRef / Release，可能进入 guest，必须在对象叶锁外执行。
 
 ```mermaid
 sequenceDiagram
@@ -96,7 +96,8 @@ static void fixed_property(wbem_view_t * view, int index, BSTR * name, VARIANT *
  * 失败保留本节 HRESULT。 */
 static HRESULT STDMETHODCALLTYPE view_get_names(IWbemClassObject *self, LPCWSTR qualifier, long flags,
                                                 VARIANT *qualifier_value, SAFEARRAY **names);
-/* Get 对未定义或未投影字段返回 WBEM_E_NOT_FOUND；只交付本地值。 */
+/* Get 对未定义或未投影字段返回 WBEM_E_NOT_FOUND，只交付本地值。
+ * 写入值时，Get 在本次调用帧内复制属性名并保留原拼写，日志借用该副本至返回。 */
 static HRESULT STDMETHODCALLTYPE view_get(IWbemClassObject *self, LPCWSTR name, long flags, VARIANT *value,
                                           CIMTYPE *type, long *flavor);
 /* Begin/Next/End 仅操作本对象属性游标；Next 只交付投影内的可见字段。 */
@@ -161,7 +162,7 @@ extern const IWbemCallResultVtbl wbem_call_result_vtbl;
 
 ```c
 typedef struct text_buffer {
-    wchar_t * data; /* append 取得/扩容的私有堆缓冲；形成交付 BSTR 后由 text_create 释放。 */
+    wchar_t * data; /* append 取得/扩容的私有堆缓冲；由 GetObjectText 帧释放。 */
     uint64_t length, capacity; /* append 写；以 wchar_t 计的已用量和容量。 */
 } text_buffer_t;
 ```
@@ -176,30 +177,13 @@ typedef struct text_buffer {
  * 内部存储与 BSTR 实际分配失败走已建立的 common 通道，不生成截断 MOF。 */
 static void append(text_buffer_t * out, const wchar_t * text, uint64_t length);
 static void string_value(text_buffer_t * out, BSTR value);
-static void property_value(text_buffer_t * out, const wbem_text_property_t * property, bool quoted_number);
+static bool property_value(text_buffer_t * out, const VARIANT * value, CIMTYPE type);
+static bool append_property(text_buffer_t * out, wbem_view_t * view, int index, LPCWSTR name);
 static LPCWSTR type_name(CIMTYPE type);
 
-enum { WBEM_SYSTEM_PROPERTY_COUNT = 5 };
-/* Get/GetNames/Next 共用系统属性顺序，与固定画像生成器一致。 */
-static const wchar_t *const wbem_system_names[] = {
-    L"__CLASS", L"__GENUS", L"__NAMESPACE", L"__RELPATH", L"__PROPERTY_COUNT"
-};
+/* Get/GetNames/Next 借用 wbem_int.h 声明的共同系统属性目录。 */
 ```
 
 ### MOF 属性输入
 
-**类型定义位置：** `src/backend/runtime/handler/wbem/wbem_view.c`（`struct wbem_text_property`）。
-
-```c
-typedef struct wbem_text_property {
-    const wchar_t * name; /* GetObjectText 选定的 schema 属性名。 */
-    VARIANT value; /* 本次对象值快照；序列化借用，调用方在文本构造后 VariantClear。 */
-    CIMTYPE type; /* schema 中的 CIM 类型，决定 MOF 类型及数值引号。 */
-} wbem_text_property_t;
-
-/* wbem_view.c 文件私有；在原调用线程执行，调用时不持项目锁，也不在 VEH 中运行。
- * 输入只借用至返回。返回的 BSTR 交调用方持有，并由调用方 SysFreeString。
- * 选中属性来自同一对象定义和值，不读取原 MOF；实际分配失败沿 common 边界处理。 */
-static BSTR wbem_text_create(LPCWSTR klass, wbem_object_kind_t kind,
-    const wbem_text_property_t * properties, uint64_t count);
-```
+GetObjectText 按 schema 顺序借用已投影的属性名及 CIMTYPE，逐个复制当前 VARIANT。每个副本在同一属性的调用帧内归还，文本缓冲在 GetObjectText 帧内归还。对象叶锁只用于固定源记录的有效期，复制、格式化和清理在锁外执行。成功时向调用方交付新 BSTR，调用方负责 SysFreeString。实际分配失败沿 common 终止。

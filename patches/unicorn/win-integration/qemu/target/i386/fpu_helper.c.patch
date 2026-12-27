@@ -1,0 +1,666 @@
+diff --git a/qemu/target/i386/fpu_helper.c b/qemu/target/i386/fpu_helper.c
+index b3f5370..63e9dc8 100644
+--- a/qemu/target/i386/fpu_helper.c
++++ b/qemu/target/i386/fpu_helper.c
+@@ -20,6 +20,7 @@
+ #include "qemu/osdep.h"
+ #include <math.h>
+ #include "cpu.h"
++#include "backend/runtime/exception.h"
+ #include "exec/helper-proto.h"
+ #include "qemu/host-utils.h"
+ #include "exec/exec-all.h"
+@@ -133,6 +134,24 @@ static inline floatx80 double_to_floatx80(CPUX86State *env, double a)
+     return float64_to_floatx80(u.f64, &env->fp_status);
+ }
+ 
++/**
++ * @brief 将 SoftFloat 异常标志映射为 x87 状态字或 MXCSR 使用的低六位。
++ * @param status 本次计算使用的 SoftFloat 状态。
++ * @return x86 浮点异常位。
++ */
++static unsigned win_float_flags(float_status *status)
++{
++    unsigned flags = get_float_exception_flags(status);
++    unsigned x86 = flags & (float_flag_invalid | float_flag_divbyzero |
++                            float_flag_overflow | float_flag_underflow |
++                            float_flag_inexact);
++    if (flags & float_flag_input_denormal) {
++        x86 |= 2;
++    }
++    return x86;
++}
++
++
+ static void fpu_set_exception(CPUX86State *env, int mask)
+ {
+     env->fpus |= mask;
+@@ -141,9 +160,48 @@ static void fpu_set_exception(CPUX86State *env, int mask)
+     }
+ }
+ 
++/**
++ * @brief 在接管实例执行一条 x87 计算前清除 SoftFloat 临时异常标志。
++ * @param env 提供 x87 寄存器、控制字和状态字的 GUEST CPU。
++ */
++static void win_x87_begin(CPUX86State *env)
++{
++    if (env->uc->win) {
++        set_float_exception_flags(0, &env->fp_status);
++        env->fp_status.floatx80_round_up = false;
++    }
++}
++
++/**
++ * @brief 在接管实例合并本次 SoftFloat 结果的异常位，决定是否提交 x87 结果。
++ * @param env 提供 x87 寄存器、控制字和状态字的 GUEST CPU。
++ * @return 本次运算按控制字及优先级确定的未屏蔽原因。
++ */
++static unsigned win_x87_exception(CPUX86State *env)
++{
++    if (env->uc->win) {
++        unsigned flags = win_float_flags(&env->fp_status);
++        unsigned unmasked = flags & ~env->fpuc & FPUC_EM;
++        if (unmasked & FPUS_IE) {
++            flags &= FPUS_IE;
++        } else if (unmasked & FPUS_DE) {
++            flags &= FPUS_IE | FPUS_DE;
++        } else if (unmasked & FPUS_ZE) {
++            flags &= FPUS_IE | FPUS_DE | FPUS_ZE;
++        }
++        env->fpus &= ~0x200;
++        if ((flags & FPUS_PE) && env->fp_status.floatx80_round_up) {
++            env->fpus |= 0x200;
++        }
++        fpu_set_exception(env, flags);
++        return flags & ~env->fpuc & FPUC_EM;
++    }
++    return 0;
++}
++
+ static inline floatx80 helper_fdiv(CPUX86State *env, floatx80 a, floatx80 b)
+ {
+-    if (floatx80_is_zero(b)) {
++    if (!env->uc->win && floatx80_is_zero(b)) {
+         fpu_set_exception(env, FPUS_ZE);
+     }
+     return floatx80_div(a, b, &env->fp_status);
+@@ -262,6 +320,9 @@ int32_t helper_fist_ST0(CPUX86State *env)
+     val = floatx80_to_int32(ST0, &env->fp_status);
+     if (val != (int16_t)val) {
+         val = -32768;
++        if (env->uc->win) {
++            float_raise(float_flag_invalid, &env->fp_status);
++        }
+     }
+     return val;
+ }
+@@ -307,6 +368,9 @@ int32_t helper_fistt_ST0(CPUX86State *env)
+     val = floatx80_to_int32_round_to_zero(ST0, &env->fp_status);
+     if (val != (int16_t)val) {
+         val = -32768;
++        if (env->uc->win) {
++            float_raise(float_flag_invalid, &env->fp_status);
++        }
+     }
+     return val;
+ }
+@@ -321,6 +385,48 @@ int64_t helper_fisttll_ST0(CPUX86State *env)
+     return floatx80_to_int64_round_to_zero(ST0, &env->fp_status);
+ }
+ 
++/**
++ * @brief 按实际 x87 存储编码完成转换、异常状态、真实写入及可选弹栈。
++ * @param env 当前 GUEST 逻辑 CPU。
++ * @param ptr 本条存储的 GUEST 地址。
++ * @param op 译码得到的 x87 内存操作编号，含目的格式及 pop/truncate 语义。
++ */
++void helper_win_fst_ST0(CPUX86State *env, target_ulong ptr, int op)
++{
++    uint64_t value = 0;
++    unsigned size = 0;
++    win_x87_begin(env);
++    switch (op) {
++    case 0x0a: case 0x0b:
++        value = helper_fsts_ST0(env); size = 4; break;
++    case 0x2a: case 0x2b:
++        value = helper_fstl_ST0(env); size = 8; break;
++    case 0x1a: case 0x1b:
++        value = helper_fistl_ST0(env); size = 4; break;
++    case 0x3a: case 0x3b:
++        value = helper_fist_ST0(env); size = 2; break;
++    case 0x19:
++        value = helper_fisttl_ST0(env); size = 4; break;
++    case 0x29:
++        value = helper_fisttll_ST0(env); size = 8; break;
++    case 0x39:
++        value = helper_fistt_ST0(env); size = 2; break;
++    case 0x3f:
++        value = helper_fistll_ST0(env); size = 8; break;
++    }
++    if (win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE | FPUS_OE | FPUS_UE)) {
++        return;
++    }
++    switch (size) {
++    case 2: cpu_stw_data_ra(env, ptr, value, GETPC()); break;
++    case 4: cpu_stl_data_ra(env, ptr, value, GETPC()); break;
++    case 8: cpu_stq_data_ra(env, ptr, value, GETPC()); break;
++    }
++    if ((op & 7) == 1 || (op & 7) == 3 || op == 0x3f) {
++        fpop(env);
++    }
++}
++
+ void helper_fldt_ST0(CPUX86State *env, target_ulong ptr)
+ {
+     int new_fpstt;
+@@ -341,6 +447,10 @@ void helper_fpush(CPUX86State *env)
+     fpush(env);
+ }
+ 
++/**
++ * @brief 执行无条件弹栈；有异常提交条件的指令在自身 helper 中完成弹栈。
++ * @param env 提供 x87 寄存器、控制字和状态字的 GUEST CPU。
++ */
+ void helper_fpop(CPUX86State *env)
+ {
+     fpop(env);
+@@ -398,112 +508,282 @@ void helper_fxchg_ST0_STN(CPUX86State *env, int st_index)
+ 
+ static const int fcom_ccval[4] = {0x0100, 0x4000, 0x0000, 0x4500};
+ 
+-void helper_fcom_ST0_FT0(CPUX86State *env)
++/**
++ * @brief 比较 ST(0) 和 FT0，并在本次无未屏蔽操作数异常时更新x87 条件码。
++ * @param env 提供 ST(0)、FT0、x87 控制字及状态字的 GUEST CPU。
++ * @param pops 本条比较正常完成后的弹栈次数。
++ */
++void helper_fcom_ST0_FT0(CPUX86State *env, int pops)
+ {
+     int ret;
+ 
++    win_x87_begin(env);
+     ret = floatx80_compare(ST0, FT0, &env->fp_status);
++    if (win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE)) {
++        return;
++    }
+     env->fpus = (env->fpus & ~0x4500) | fcom_ccval[ret + 1];
++    while (pops--) {
++        fpop(env);
++    }
+ }
+ 
+-void helper_fucom_ST0_FT0(CPUX86State *env)
++/**
++ * @brief 按静默 NaN 规则比较 ST(0) 和 FT0，并在本次无未屏蔽操作数异常时更新x87 条件码。
++ * @param env 提供 ST(0)、FT0、x87 控制字及状态字的 GUEST CPU。
++ * @param pops 本条比较正常完成后的弹栈次数。
++ */
++void helper_fucom_ST0_FT0(CPUX86State *env, int pops)
+ {
+     int ret;
+ 
++    win_x87_begin(env);
+     ret = floatx80_compare_quiet(ST0, FT0, &env->fp_status);
++    if (win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE)) {
++        return;
++    }
+     env->fpus = (env->fpus & ~0x4500) | fcom_ccval[ret + 1];
++    while (pops--) {
++        fpop(env);
++    }
+ }
+ 
+ static const int fcomi_ccval[4] = {CC_C, CC_Z, 0, CC_Z | CC_P | CC_C};
+ 
+-void helper_fcomi_ST0_FT0(CPUX86State *env)
++/**
++ * @brief 比较 ST(0) 和 FT0，并在本次无未屏蔽操作数异常时更新整数条件码。
++ * @param env 提供 ST(0)、FT0、x87 控制字及状态字的 GUEST CPU。
++ * @param pops 本条比较正常完成后的弹栈次数。
++ */
++void helper_fcomi_ST0_FT0(CPUX86State *env, int pops)
+ {
+     int eflags;
+     int ret;
+ 
++    win_x87_begin(env);
+     ret = floatx80_compare(ST0, FT0, &env->fp_status);
++    if (win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE)) {
++        CC_SRC = cpu_cc_compute_all(env, CC_OP);
++        return;
++    }
+     eflags = cpu_cc_compute_all(env, CC_OP);
+     eflags = (eflags & ~(CC_Z | CC_P | CC_C)) | fcomi_ccval[ret + 1];
+     CC_SRC = eflags;
++    while (pops--) {
++        fpop(env);
++    }
+ }
+ 
+-void helper_fucomi_ST0_FT0(CPUX86State *env)
++/**
++ * @brief 按静默 NaN 规则比较 ST(0) 和 FT0，并在本次无未屏蔽操作数异常时更新整数条件码。
++ * @param env 提供 ST(0)、FT0、x87 控制字及状态字的 GUEST CPU。
++ * @param pops 本条比较正常完成后的弹栈次数。
++ */
++void helper_fucomi_ST0_FT0(CPUX86State *env, int pops)
+ {
+     int eflags;
+     int ret;
+ 
++    win_x87_begin(env);
+     ret = floatx80_compare_quiet(ST0, FT0, &env->fp_status);
++    if (win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE)) {
++        CC_SRC = cpu_cc_compute_all(env, CC_OP);
++        return;
++    }
+     eflags = cpu_cc_compute_all(env, CC_OP);
+     eflags = (eflags & ~(CC_Z | CC_P | CC_C)) | fcomi_ccval[ret + 1];
+     CC_SRC = eflags;
++    while (pops--) {
++        fpop(env);
++    }
+ }
+ 
++/**
++ * @brief 计算 ST(0) 加 FT0，在无未屏蔽操作数异常时提交给 ST(0)。
++ * @param env 提供 x87 寄存器、控制字和状态字的 GUEST CPU。
++ */
+ void helper_fadd_ST0_FT0(CPUX86State *env)
+ {
+-    ST0 = floatx80_add(ST0, FT0, &env->fp_status);
++    win_x87_begin(env);
++    floatx80 result = floatx80_add(ST0, FT0, &env->fp_status);
++    if (!(win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE))) {
++        ST0 = result;
++    }
+ }
+ 
++/**
++ * @brief 计算 ST(0) 乘 FT0，在无未屏蔽操作数异常时提交给 ST(0)。
++ * @param env 提供 x87 寄存器、控制字和状态字的 GUEST CPU。
++ */
+ void helper_fmul_ST0_FT0(CPUX86State *env)
+ {
+-    ST0 = floatx80_mul(ST0, FT0, &env->fp_status);
++    win_x87_begin(env);
++    floatx80 result = floatx80_mul(ST0, FT0, &env->fp_status);
++    if (!(win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE))) {
++        ST0 = result;
++    }
+ }
+ 
++/**
++ * @brief 计算 ST(0) 减 FT0，在无未屏蔽操作数异常时提交给 ST(0)。
++ * @param env 提供 x87 寄存器、控制字和状态字的 GUEST CPU。
++ */
+ void helper_fsub_ST0_FT0(CPUX86State *env)
+ {
+-    ST0 = floatx80_sub(ST0, FT0, &env->fp_status);
++    win_x87_begin(env);
++    floatx80 result = floatx80_sub(ST0, FT0, &env->fp_status);
++    if (!(win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE))) {
++        ST0 = result;
++    }
+ }
+ 
++/**
++ * @brief 计算 FT0 减 ST(0)，在无未屏蔽操作数异常时提交给 ST(0)。
++ * @param env 提供 x87 寄存器、控制字和状态字的 GUEST CPU。
++ */
+ void helper_fsubr_ST0_FT0(CPUX86State *env)
+ {
+-    ST0 = floatx80_sub(FT0, ST0, &env->fp_status);
++    win_x87_begin(env);
++    floatx80 result = floatx80_sub(FT0, ST0, &env->fp_status);
++    if (!(win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE))) {
++        ST0 = result;
++    }
+ }
+ 
++/**
++ * @brief 计算 ST(0) 除以 FT0，在无未屏蔽操作数异常时提交给 ST(0)。
++ * @param env 提供 x87 寄存器、控制字和状态字的 GUEST CPU。
++ */
+ void helper_fdiv_ST0_FT0(CPUX86State *env)
+ {
+-    ST0 = helper_fdiv(env, ST0, FT0);
++    win_x87_begin(env);
++    floatx80 result = helper_fdiv(env, ST0, FT0);
++    if (!(win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE))) {
++        ST0 = result;
++    }
+ }
+ 
++/**
++ * @brief 计算 FT0 除以 ST(0)，在无未屏蔽操作数异常时提交给 ST(0)。
++ * @param env 提供 x87 寄存器、控制字和状态字的 GUEST CPU。
++ */
+ void helper_fdivr_ST0_FT0(CPUX86State *env)
+ {
+-    ST0 = helper_fdiv(env, FT0, ST0);
++    win_x87_begin(env);
++    floatx80 result = helper_fdiv(env, FT0, ST0);
++    if (!(win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE))) {
++        ST0 = result;
++    }
+ }
+ 
+ /* fp operations between STN and ST0 */
+ 
+-void helper_fadd_STN_ST0(CPUX86State *env, int st_index)
+-{
+-    ST(st_index) = floatx80_add(ST(st_index), ST0, &env->fp_status);
++/**
++ * @brief 计算目标栈项加 ST(0)，在无未屏蔽操作数异常时更新目标栈项。
++ * @param env 提供 x87 寄存器、控制字和状态字的 GUEST CPU。
++ * @param st_index 目的 x87 栈项相对于当前 TOP 的编号。
++ * @param pop 本条算术指令正常提交结果后是否弹栈。
++ */
++void helper_fadd_STN_ST0(CPUX86State *env, int st_index, int pop)
++{
++    win_x87_begin(env);
++    floatx80 result = floatx80_add(ST(st_index), ST0, &env->fp_status);
++    if (!(win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE))) {
++        ST(st_index) = result;
++        if (pop) {
++            fpop(env);
++        }
++    }
+ }
+ 
+-void helper_fmul_STN_ST0(CPUX86State *env, int st_index)
+-{
+-    ST(st_index) = floatx80_mul(ST(st_index), ST0, &env->fp_status);
++/**
++ * @brief 计算目标栈项乘 ST(0)，在无未屏蔽操作数异常时更新目标栈项。
++ * @param env 提供 x87 寄存器、控制字和状态字的 GUEST CPU。
++ * @param st_index 目的 x87 栈项相对于当前 TOP 的编号。
++ * @param pop 本条算术指令正常提交结果后是否弹栈。
++ */
++void helper_fmul_STN_ST0(CPUX86State *env, int st_index, int pop)
++{
++    win_x87_begin(env);
++    floatx80 result = floatx80_mul(ST(st_index), ST0, &env->fp_status);
++    if (!(win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE))) {
++        ST(st_index) = result;
++        if (pop) {
++            fpop(env);
++        }
++    }
+ }
+ 
+-void helper_fsub_STN_ST0(CPUX86State *env, int st_index)
+-{
+-    ST(st_index) = floatx80_sub(ST(st_index), ST0, &env->fp_status);
++/**
++ * @brief 计算目标栈项减 ST(0)，在无未屏蔽操作数异常时更新目标栈项。
++ * @param env 提供 x87 寄存器、控制字和状态字的 GUEST CPU。
++ * @param st_index 目的 x87 栈项相对于当前 TOP 的编号。
++ * @param pop 本条算术指令正常提交结果后是否弹栈。
++ */
++void helper_fsub_STN_ST0(CPUX86State *env, int st_index, int pop)
++{
++    win_x87_begin(env);
++    floatx80 result = floatx80_sub(ST(st_index), ST0, &env->fp_status);
++    if (!(win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE))) {
++        ST(st_index) = result;
++        if (pop) {
++            fpop(env);
++        }
++    }
+ }
+ 
+-void helper_fsubr_STN_ST0(CPUX86State *env, int st_index)
+-{
+-    ST(st_index) = floatx80_sub(ST0, ST(st_index), &env->fp_status);
++/**
++ * @brief 计算ST(0) 减目标栈项，在无未屏蔽操作数异常时更新目标栈项。
++ * @param env 提供 x87 寄存器、控制字和状态字的 GUEST CPU。
++ * @param st_index 目的 x87 栈项相对于当前 TOP 的编号。
++ * @param pop 本条算术指令正常提交结果后是否弹栈。
++ */
++void helper_fsubr_STN_ST0(CPUX86State *env, int st_index, int pop)
++{
++    win_x87_begin(env);
++    floatx80 result = floatx80_sub(ST0, ST(st_index), &env->fp_status);
++    if (!(win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE))) {
++        ST(st_index) = result;
++        if (pop) {
++            fpop(env);
++        }
++    }
+ }
+ 
+-void helper_fdiv_STN_ST0(CPUX86State *env, int st_index)
+-{
+-    floatx80 *p;
+-
+-    p = &ST(st_index);
+-    *p = helper_fdiv(env, *p, ST0);
++/**
++ * @brief 计算目标栈项除以 ST(0)，在无未屏蔽操作数异常时更新目标栈项。
++ * @param env 提供 x87 寄存器、控制字和状态字的 GUEST CPU。
++ * @param st_index 目的 x87 栈项相对于当前 TOP 的编号。
++ * @param pop 本条算术指令正常提交结果后是否弹栈。
++ */
++void helper_fdiv_STN_ST0(CPUX86State *env, int st_index, int pop)
++{
++    win_x87_begin(env);
++    floatx80 result = helper_fdiv(env, ST(st_index), ST0);
++    if (!(win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE))) {
++        ST(st_index) = result;
++        if (pop) {
++            fpop(env);
++        }
++    }
+ }
+ 
+-void helper_fdivr_STN_ST0(CPUX86State *env, int st_index)
+-{
+-    floatx80 *p;
+-
+-    p = &ST(st_index);
+-    *p = helper_fdiv(env, ST0, *p);
++/**
++ * @brief 计算ST(0) 除以目标栈项，在无未屏蔽操作数异常时更新目标栈项。
++ * @param env 提供 x87 寄存器、控制字和状态字的 GUEST CPU。
++ * @param st_index 目的 x87 栈项相对于当前 TOP 的编号。
++ * @param pop 本条算术指令正常提交结果后是否弹栈。
++ */
++void helper_fdivr_STN_ST0(CPUX86State *env, int st_index, int pop)
++{
++    win_x87_begin(env);
++    floatx80 result = helper_fdiv(env, ST0, ST(st_index));
++    if (!(win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE))) {
++        ST(st_index) = result;
++        if (pop) {
++            fpop(env);
++        }
++    }
+ }
+ 
+ /* misc FPU operations */
+@@ -617,6 +897,8 @@ void update_fp_status(CPUX86State *env)
+         break;
+     }
+     set_floatx80_rounding_precision(rnd_type, &env->fp_status);
++    env->fp_status.floatx80_unmasked = env->uc->win
++        ? ~env->fpuc & (FPUS_OE | FPUS_UE) : 0;
+ }
+ 
+ void helper_fldcw(CPUX86State *env, uint32_t val)
+@@ -629,9 +911,18 @@ void helper_fclex(CPUX86State *env)
+     env->fpus &= 0x7f00;
+ }
+ 
++/**
++ * @brief 执行 FWAIT，存在待投递的 x87 异常时按当前控制字交付异常。
++ * @param env 提供 x87 寄存器、控制字和状态字的 GUEST CPU。
++ */
+ void helper_fwait(CPUX86State *env)
+ {
+-    if (env->fpus & FPUS_SE) {
++    bool pending = env->uc->win ? (env->fpus & ~env->fpuc & FPUC_EM) != 0 :
++                   (env->fpus & FPUS_SE) != 0;
++    if (pending) {
++        if (env->uc->win) {
++            env->fpus |= FPUS_SE | FPUS_B;
++        }
+         fpu_raise_exception(env, GETPC());
+     }
+ }
+@@ -924,13 +1215,21 @@ void helper_fyl2xp1(CPUX86State *env)
+     }
+ }
+ 
++/**
++ * @brief 计算 ST(0) 的平方根，在无未屏蔽操作数异常时提交结果。
++ * @param env 提供 x87 寄存器、控制字和状态字的 GUEST CPU。
++ */
+ void helper_fsqrt(CPUX86State *env)
+ {
+-    if (floatx80_is_neg(ST0)) {
++    if (!env->uc->win && floatx80_is_neg(ST0)) {
+         env->fpus &= ~0x4700;  /* (C3,C2,C1,C0) <-- 0000 */
+         env->fpus |= 0x400;
+     }
+-    ST0 = floatx80_sqrt(ST0, &env->fp_status);
++    win_x87_begin(env);
++    floatx80 result = floatx80_sqrt(ST0, &env->fp_status);
++    if (!(win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE))) {
++        ST0 = result;
++    }
+ }
+ 
+ void helper_fsincos(CPUX86State *env)
+@@ -948,9 +1247,17 @@ void helper_fsincos(CPUX86State *env)
+     }
+ }
+ 
++/**
++ * @brief 按 x87 当前舍入模式将 ST(0) 舍入至整数值，并在允许时提交。
++ * @param env 提供 x87 寄存器、控制字和状态字的 GUEST CPU。
++ */
+ void helper_frndint(CPUX86State *env)
+ {
+-    ST0 = floatx80_round_to_int(ST0, &env->fp_status);
++    win_x87_begin(env);
++    floatx80 result = floatx80_round_to_int(ST0, &env->fp_status);
++    if (!(win_x87_exception(env) & (FPUS_IE | FPUS_DE | FPUS_ZE))) {
++        ST0 = result;
++    }
+ }
+ 
+ void helper_fscale(CPUX86State *env)
+@@ -1577,6 +1884,10 @@ void helper_xsetbv(CPUX86State *env, uint32_t ecx, uint64_t mask)
+ #define SSE_RC_CHOP         0x6000
+ #define SSE_FZ              0x8000
+ 
++/**
++ * @brief 按 MXCSR 更新舍入、DAZ 与结果冲零设置。接管实例对 SSE 同时依据 FZ 和下溢屏蔽位。
++ * @param env 持有 MXCSR 和 SoftFloat 控制状态的 GUEST CPU。
++ */
+ void update_mxcsr_status(CPUX86State *env)
+ {
+     uint32_t mxcsr = env->mxcsr;
+@@ -1604,11 +1915,23 @@ void update_mxcsr_status(CPUX86State *env)
+     set_flush_inputs_to_zero((mxcsr & SSE_DAZ) ? 1 : 0, &env->sse_status);
+ 
+     /* set flush to zero */
+-    set_flush_to_zero((mxcsr & SSE_FZ) ? 1 : 0, &env->fp_status);
++    if (env->uc->win) {
++        set_flush_to_zero((mxcsr & SSE_FZ) && (mxcsr & (1u << 11)), &env->sse_status);
++    } else {
++        set_flush_to_zero((mxcsr & SSE_FZ) != 0, &env->fp_status);
++    }
+ }
+ 
++/**
++ * @brief 装载 MXCSR 并同步 SoftFloat 控制状态，接管实例的保留高位触发 #GP。
++ * @param env 提供当前 MXCSR 和 SoftFloat 状态的 GUEST CPU。
++ * @param val 指令读取的 32 位 MXCSR 值。
++ */
+ void helper_ldmxcsr(CPUX86State *env, uint32_t val)
+ {
++    if (env->uc->win && (val & 0xffff0000u)) {
++        raise_exception_ra(env, EXCP0D_GPF, GETPC());
++    }
+     cpu_set_mxcsr(env, val);
+ }
+ 
+@@ -1632,6 +1955,73 @@ void helper_movq(CPUX86State *env, void *d, void *s)
+     *(uint64_t *)d = *(uint64_t *)s;
+ }
+ 
++/* Windows managed execution commits SIMD results only after exception priority
++ * and MXCSR masks have been applied.  Plain Unicorn keeps its upstream path. */
++
++/**
++ * @brief 在接管实例开始一条 SSE 运算前清除 SoftFloat 临时异常标志。
++ * @param env 提供当前 MXCSR 和 SoftFloat 状态的 GUEST CPU。
++ */
++static void win_sse_begin(CPUX86State *env)
++{
++    if (env->uc->win) {
++        set_float_exception_flags(0, &env->sse_status);
++    }
++}
++
++/**
++ * @brief 按指令允许的类别、DAZ 和异常优先级合并本次 SSE 状态。
++ * @param env 提供当前 MXCSR 和 SoftFloat 状态的 GUEST CPU。
++ * @param allowed 本条指令允许报告的 x86 异常位掩码。
++ * @return 本次操作实际未被 MXCSR 屏蔽的异常位，普通 Unicorn 路径返回零。
++ */
++static unsigned win_sse_exception(CPUX86State *env, unsigned allowed)
++{
++    if (env->uc->win) {
++        unsigned flags = win_float_flags(&env->sse_status) & allowed;
++        if (env->mxcsr & SSE_DAZ) {
++            flags &= ~2u;
++        }
++        if (get_float_exception_flags(&env->sse_status) & float_flag_output_denormal) {
++            flags |= 0x30 & allowed;
++        }
++        /* Invalid and denormal operands preempt the computational exceptions. */
++        unsigned unmasked = flags & ~(env->mxcsr >> 7) & 0x3f;
++        if (unmasked & 1) {
++            flags &= 1;
++        } else if (unmasked & 2) {
++            flags &= 3;
++        }
++        env->mxcsr |= flags;
++        return flags & ~(env->mxcsr >> 7) & 0x3f;
++    }
++    return 0;
++}
++
++/** @brief 开始使用 env 和 d 的 SSE 操作，接管实例为可能的精确故障保留原目的值。 */
++#define WIN_SSE_BEGIN()                       \
++    __typeof__(*d) win_saved;                 \
++    win_sse_begin(env);                       \
++    if (env->uc->win) {                       \
++        memcpy(&win_saved, d, sizeof(*d));    \
++    }
++/**
++ * @brief 依据本次 SSE 异常决定是否提交 d，未屏蔽异常还原目的值并投递 #XM。
++ * @param mask 本条 SSE 指令允许报告的异常位掩码。
++ */
++#define WIN_SSE_END_MASK(mask)                                        \
++    do {                                                            \
++        unsigned unmasked = win_sse_exception(env, mask);             \
++        if (unmasked) {                                             \
++            memcpy(d, &win_saved, sizeof(*d));                       \
++            raise_exception_err_ra_cause(env, EXCP13_XM, 0, GETPC(), \
++                RUNTIME_EXCEPTION_ARCHITECTURAL, unmasked);          \
++        }                                                           \
++    } while (0)
++
++/** @brief 按全部六种 x86 浮点异常位完成使用 env 和 d 的 SSE 操作。 */
++#define WIN_SSE_END() WIN_SSE_END_MASK(0x3f)
++
+ #define SHIFT 0
+ #include "ops_sse.h"
+ 

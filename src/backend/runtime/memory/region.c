@@ -1,202 +1,217 @@
-#include "memory.h"
+#include "backend/runtime/wow64/memory/region.h"
 #include <stdatomic.h>
 #include <string.h>
+#include "backend/common/common.h"
+#include "backend/runtime/memory/region.h"
 
-typedef struct region_table {
-    uint64_t count; /* 构造写入有效块数；lookup与snapshot按此范围读取。 */
-    struct region_table * retired_next; /* 被替换后由写者链接待回收链；读者归零时锁内摘链、锁外释放，否则留给后续写者。 */
-    region_info_t blocks[]; /* region 写者构造并发布的有序不可变块；读者借用期内读取，旧表无人借用后释放。 */
-} region_table_t;
-/* 拓扑写调用直接传入实际动作 edit、范围及 x/host_x。edit 只选择同一范围算法的分支，
- * x/host_x 只决定本次交集或缺口的输出，不构造额外请求对象，也不进入长期表。 */
-typedef enum region_edit {
-    REGION_EDIT_ADD,        /* 将请求范围覆盖为新登记块，包括已有交集与缺口。 */
-    REGION_EDIT_PROTECT,    /* 既有交集块的 current_x */
-    REGION_EDIT_TRACK,      /* 缺口登记为带 X 块；既有交集保留原状态 */
-    REGION_EDIT_REMOVE,     /* 删除交集 */
-} region_edit_t;
+#if !defined(_WIN64)
+#define REGION_LOW_OWNER
+#endif
+#include "region_table.h"
 
-/* region.c唯一定义；顺序一致的读者登记必须先于加载根，保证仍可读old的读者先计数。
- * 新根发布后，待回收表只在读者归零时释放；VEH读者不等待写者。 */
-static _Atomic(region_table_t *) region_current_table = NULL;
-static _Atomic(uint64_t) region_readers = 0;
-static SRWLOCK region_lock = SRWLOCK_INIT;
-static region_table_t * retired = NULL;
+#if !defined(_WIN64)
+#define REGION_LOCAL(name) region_low_##name
+#else
+#define REGION_LOCAL(name) region_##name
+#endif
 
-static region_table_t * table_alloc(uint64_t capacity)
+/** @brief 分配空表并发布初始 region 索引。 */
+void region_init(void) { table_initial_publish(table_alloc(0)); }
+/** @brief 在当前编译单元持有的表内更新已有块的当前执行分类。
+ * @param address 受影响范围起始地址。
+ * @param size 字节数。
+ * @param executable 新的当前执行分类。
+ */
+void REGION_LOCAL(protect)(gaddr_t address, uint64_t size, region_execute_t executable)
+{ region_update(address, size, REGION_EDIT_PROTECT, executable, false); }
+/** @brief 在当前表内覆盖登记指定范围。
+ * @param address 受影响范围起始地址。
+ * @param size 字节数。
+ * @param executable 新块的当前和分配执行分类。
+ */
+void REGION_LOCAL(add)(gaddr_t address, uint64_t size, region_execute_t executable)
+{ region_update(address, size, REGION_EDIT_ADD, executable, false); }
+/** @brief 在当前表内登记范围的原有缺口。
+ * @param address 受影响范围起始地址。
+ * @param size 字节数。
+ * @param executable 新块的执行分类。
+ * @param host_x 是否保留真实页的执行权限。
+ */
+void REGION_LOCAL(track)(gaddr_t address, uint64_t size, region_execute_t executable, bool host_x)
+{ region_update(address, size, REGION_EDIT_TRACK, executable, host_x); }
+/** @brief 在当前表内删除指定范围的已登记部分。
+ * @param address 受影响范围起始地址。
+ * @param size 字节数。
+ */
+void REGION_LOCAL(remove)(gaddr_t address, uint64_t size)
+{ region_update(address, size, REGION_EDIT_REMOVE, REGION_EXECUTE_NONE, false); }
+/** @brief 在当前表内完成实际保留或提交的登记。
+ * @param address 实际分配范围起始地址。
+ * @param size 实际分配的字节数。
+ * @param type Windows 分配类型。
+ * @param executable 请求的样本执行分类。
+ */
+void REGION_LOCAL(allocate)(gaddr_t address, uint64_t size, DWORD type, region_execute_t executable)
 {
-    return common_alloc(sizeof(region_table_t) + capacity * sizeof(region_info_t));
+    table_allocate_range(address, size, type, executable);
 }
 
-static void table_append(region_table_t * table, region_info_t block)
+/** @brief 在当前表内查找单个地址的 region。
+ * @param address 待查询地址。
+ * @param out 命中时接收值副本。
+ * @return 地址位于受管块时为 true。
+ */
+bool REGION_LOCAL(lookup)(gaddr_t address, region_info_t * out)
 {
-    if (!block.size) return;
-    if (table->count) {
-        region_info_t * last = &table->blocks[table->count - 1];
-        if (last->base + last->size == block.base && last->current_x == block.current_x
-            && last->allocation_x == block.allocation_x && last->host_x == block.host_x) {
-            last->size += block.size;
-            return;
-        }
-    }
-    table->blocks[table->count++] = block;
+    gaddr_t stop = 0;
+    return table_lookup_span(address, address + 1, out, &stop);
 }
 
-static uint64_t table_capacity(uint64_t count, region_edit_t edit)
-{
-    switch (edit) {
-    case REGION_EDIT_ADD: case REGION_EDIT_PROTECT: return count + 2;
-    case REGION_EDIT_TRACK: return count * 2 + 1;
-    case REGION_EDIT_REMOVE: return count + 1;
-    }
-    __builtin_unreachable();
-}
-
-static void table_apply(region_table_t * fresh, const region_table_t * old,
-    gaddr_t p, gaddr_t end, region_edit_t edit, bool x, bool host_x)
-{
-    gaddr_t cursor = p;
-    for (uint64_t i = 0; i < old->count; ++i) {
-        region_info_t block = old->blocks[i];
-        gaddr_t finish = block.base + block.size;
-        if (finish <= p) { table_append(fresh, block); continue; }
-        if (block.base >= end) {
-            if (cursor < end && (edit == REGION_EDIT_ADD || edit == REGION_EDIT_TRACK))
-                table_append(fresh, (region_info_t){cursor, end - cursor, x, x, host_x});
-            cursor = end;
-            table_append(fresh, block);
-            continue;
-        }
-        if (block.base < p)
-            table_append(fresh, (region_info_t){block.base, p - block.base,
-                block.current_x, block.allocation_x, block.host_x});
-        gaddr_t begin = block.base > p ? block.base : p;
-        gaddr_t stop = finish < end ? finish : end;
-        if (cursor < begin && (edit == REGION_EDIT_ADD || edit == REGION_EDIT_TRACK))
-            table_append(fresh, (region_info_t){cursor, begin - cursor, x, x, host_x});
-        region_info_t intersection = {begin, stop - begin,
-            block.current_x, block.allocation_x, block.host_x};
-        switch (edit) {
-        case REGION_EDIT_ADD:
-            intersection.current_x = x; intersection.allocation_x = x;
-            intersection.host_x = host_x;
-            table_append(fresh, intersection);
-            break;
-        case REGION_EDIT_PROTECT:
-            intersection.current_x = x;
-            table_append(fresh, intersection);
-            break;
-        case REGION_EDIT_TRACK: table_append(fresh, intersection); break;
-        case REGION_EDIT_REMOVE: break;
-        }
-        cursor = stop;
-        if (finish > end)
-            table_append(fresh, (region_info_t){end, finish - end,
-                block.current_x, block.allocation_x, block.host_x});
-    }
-    if (cursor < end && (edit == REGION_EDIT_ADD || edit == REGION_EDIT_TRACK))
-        table_append(fresh, (region_info_t){cursor, end - cursor, x, x, host_x});
-}
-
-static void region_update(gaddr_t p, uint64_t size, region_edit_t edit, bool x, bool host_x)
-{
-    for (;;) {
-        atomic_fetch_add(&region_readers, 1);
-        region_table_t * old = atomic_load(&region_current_table);
-        region_table_t * fresh = table_alloc(table_capacity(old->count, edit));
-        table_apply(fresh, old, p, p + size, edit, x, host_x);
-        AcquireSRWLockExclusive(&region_lock);
-        region_table_t * expected = old;
-        bool published = atomic_compare_exchange_strong(&region_current_table, &expected, fresh);
-        if (published) { old->retired_next = retired; retired = old; }
-        atomic_fetch_sub(&region_readers, 1);
-        region_table_t * reclaim = NULL;
-        if (atomic_load(&region_readers) == 0) { reclaim = retired; retired = NULL; }
-        ReleaseSRWLockExclusive(&region_lock);
-        while (reclaim) {
-            region_table_t * next = reclaim->retired_next;
-            common_free(reclaim); reclaim = next;
-        }
-        if (published) return;
-        common_free(fresh);
-    }
-}
-
-void region_init(void) { atomic_store(&region_current_table, table_alloc(0)); }
-void region_protect(gaddr_t p, uint64_t n, bool x)
-{ region_update(p, n, REGION_EDIT_PROTECT, x, false); }
-void region_add(gaddr_t p, uint64_t n, bool x)
-{ region_update(p, n, REGION_EDIT_ADD, x, false); }
-void region_track(gaddr_t p, uint64_t n, bool host_x)
-{ region_update(p, n, REGION_EDIT_TRACK, true, host_x); }
-void region_remove(gaddr_t p, uint64_t n)
-{ region_update(p, n, REGION_EDIT_REMOVE, false, false); }
-void region_allocate(gaddr_t p, uint64_t n, DWORD type, bool x)
-{
-    if (type & MEM_RESERVE) region_add(p, n, x);
-    else { region_protect(p, n, x); if (x) region_track(p, n, false); }
-}
-
-static inline region_table_t * region_table_borrow(void)
-{
-    atomic_fetch_add(&region_readers, 1);
-    return atomic_load(&region_current_table);
-}
-static inline void region_table_release(void) { atomic_fetch_sub(&region_readers, 1); }
-
-static uint64_t region_lower_bound(const region_table_t * table, gaddr_t address)
-{
-    uint64_t low = 0, high = table->count;
-    while (low < high) {
-        uint64_t mid = low + (high - low) / 2;
-        const region_info_t * block = &table->blocks[mid];
-        if (address >= block->base && address - block->base >= block->size) low = mid + 1;
-        else high = mid;
-    }
-    return low;
-}
-
-bool region_lookup(gaddr_t p, region_info_t * out)
-{
-    const region_table_t * table = region_table_borrow();
-    uint64_t index = region_lower_bound(table, p);
-    bool found = index < table->count && p >= table->blocks[index].base;
-    if (found) *out = table->blocks[index];
-    region_table_release();
-    return found;
-}
-
+/** @brief 查询同一当前执行分类的访存区间，PE32 路径截短在低表边界。
+ * @param address 查询起始地址。
+ * @param size 可消费的最大字节数。
+ * @param managed 接收首址是否落在已登记区段。
+ * @param current_x 接收首址对应的当前执行分类。
+ * @return 本轮连续视图的字节长度。
+ */
 uint64_t region_access_segment(gaddr_t address, uint64_t size,
-    bool * managed, bool * current_x)
+    bool * managed, region_execute_t * current_x)
 {
-    const region_table_t * table = region_table_borrow();
-    uint64_t index = region_lower_bound(table, address);
-    *managed = index < table->count && address >= table->blocks[index].base;
-    *current_x = *managed && table->blocks[index].current_x;
-    uint64_t length = size;
-    if (*managed) {
-        const region_info_t * block = &table->blocks[index];
-        length = block->size - (address - block->base);
-        while (length < size && ++index < table->count) {
-            block = &table->blocks[index];
-            if (block->base != address + length || block->current_x != *current_x) break;
-            uint64_t remaining = size - length;
-            length += block->size < remaining ? block->size : remaining;
-        }
-        if (length > size) length = size;
-    } else if (index < table->count && table->blocks[index].base - address < length) {
-        length = table->blocks[index].base - address;
-    }
-    region_table_release();
-    return length;
+#if !defined(_WIN64)
+    size = region_low_size(address, size);
+#endif
+    return table_access_segment(address, size, managed, current_x);
 }
 
-region_info_t * region_snapshot(uint64_t * count)
+#if defined(_WIN64)
+/** @brief 在 PE32+ 的单表内定位当前受管块或缺口的可消费区间。
+ * @param address 本次查询起始地址。
+ * @param limit 调用方指定的排他上界。
+ * @param out 命中时接收当前块副本。
+ * @param stop 接收区间的排他终点。
+ * @return 命中已登记块时为 true。
+ */
+bool region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop)
 {
-    const region_table_t * table = region_table_borrow();
-    *count = table->count;
-    region_info_t * copy = common_alloc(table->count * sizeof(*copy));
-    memcpy(copy, table->blocks, (size_t)(table->count * sizeof(*copy)));
-    region_table_release();
+    return table_lookup_span(address, limit, out, stop);
+}
+#endif
+
+/** @brief 在表借用期间复制可见区段，并为调用方预留拼接空间。
+ * @param include_high 是否复制 4 GiB 及以上区间。
+ * @param tail_count 复制结果之后预留的额外块数。
+ * @param count 接收已复制的块数，不含尾部容量。
+ * @return 调用方持有、使用 common_free 释放的数组。
+ */
+region_info_t * region_table_snapshot(bool include_high, uint64_t tail_count, uint64_t * count)
+{
+    const region_index_t * table = REGION_TABLE_BORROW();
+    uint64_t whole = include_high ? table->count : region_lower_bound(table, REGION_LOW_LIMIT);
+    bool partial = whole < table->count && table->blocks[whole].base < REGION_LOW_LIMIT;
+    *count = whole + partial;
+    region_info_t * copy = common_alloc((*count + tail_count) * sizeof(*copy));
+    memcpy(copy, table->blocks, (size_t)(*count * sizeof(*copy)));
+    REGION_TABLE_RELEASE();
+    if (partial) copy[whole].size = REGION_LOW_LIMIT - copy[whole].base;
     return copy;
+}
+
+#if !defined(_WIN64)
+/** @brief 在 PE32 中按 4 GiB 边界将新范围分别登记到低表和高表。
+ * @param address 新范围起始地址。
+ * @param size 需要登记的字节数。
+ * @param executable 新块的当前与分配执行分类。
+ */
+void region_add(gaddr_t address, uint64_t size, region_execute_t executable)
+{
+    uint64_t low = region_low_size(address, size);
+    if (address < REGION_LOW_LIMIT) region_low_add(address, low, executable);
+    if (low < size) wow64_call_amd64_region_add(address + low, size - low, executable);
+}
+
+/** @brief 在 PE32 中将实际保留或提交交给所跨越的 region 表。
+ * @param address 实际分配范围起始地址。
+ * @param size 实际分配的字节数。
+ * @param type Windows 分配类型。
+ * @param executable 本次请求的样本执行分类。
+ */
+void region_allocate(gaddr_t address, uint64_t size, DWORD type, region_execute_t executable)
+{
+    uint64_t low = region_low_size(address, size);
+    if (address < REGION_LOW_LIMIT) region_low_allocate(address, low, type, executable);
+    if (low < size) wow64_call_amd64_region_allocate(address + low, size - low, type, executable);
+}
+
+/** @brief 在 PE32 中把改权覆盖到的低表和高表交集分别更新。
+ * @param address 系统实际改权首址。
+ * @param size 改权范围的字节数。
+ * @param executable 新的当前执行分类。
+ */
+void region_protect(gaddr_t address, uint64_t size, region_execute_t executable)
+{
+    uint64_t low = region_low_size(address, size);
+    if (address < REGION_LOW_LIMIT) region_low_protect(address, low, executable);
+    if (low < size) wow64_call_amd64_region_protect(address + low, size - low, executable);
+}
+
+/** @brief 在 PE32 中将范围内低表和高表的缺口分别登记。
+ * @param address 要跟踪的起始地址。
+ * @param size 要跟踪的字节数。
+ * @param executable 新登记块的当前与分配执行分类。
+ * @param host_x 新登记块是否保留真实 X。
+ */
+void region_track(gaddr_t address, uint64_t size, region_execute_t executable, bool host_x)
+{
+    uint64_t low = region_low_size(address, size);
+    if (address < REGION_LOW_LIMIT) region_low_track(address, low, executable, host_x);
+    if (low < size) wow64_call_amd64_region_track(address + low, size - low, executable, host_x);
+}
+
+/** @brief 在 PE32 中从释放范围跨越的各表移除现有重叠块。
+ * @param address 移除范围起始地址。
+ * @param size 要移除的字节数。
+ */
+void region_remove(gaddr_t address, uint64_t size)
+{
+    uint64_t low = region_low_size(address, size);
+    if (address < REGION_LOW_LIMIT) region_low_remove(address, low);
+    if (low < size) wow64_call_amd64_region_remove(address + low, size - low);
+}
+
+/** @brief 在 PE32 中按地址所属的高低表取得受管信息。
+ * @param address 待查询的真实地址。
+ * @param out 命中时接收块的值副本。
+ * @return 找到包含 address 的块时为 true。
+ */
+bool region_lookup(gaddr_t address, region_info_t * out)
+{
+    return address >= REGION_LOW_LIMIT ? wow64_call_amd64_region_lookup(address, out) : region_low_lookup(address, out);
+}
+
+/** @brief 定位当前块或缺口的可消费区间，PE32 路径按首址选择高低表。
+ * @param address 本次查询起始地址。
+ * @param limit 调用方指定的排他上界。
+ * @param out 命中时接收当前块副本。
+ * @param stop 接收区间的排他终点。
+ * @return 命中已登记块时为 true。
+ */
+bool region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop)
+{
+    if (address >= REGION_LOW_LIMIT) return wow64_call_amd64_region_lookup_span(address, limit, out, stop);
+    return table_lookup_span(address, address + region_low_size(address, limit - address), out, stop);
+}
+
+#endif
+
+/** @brief 按当前 GUEST 枚举范围取得地址顺序的 region 副本。
+ * @param include_high 是否包含超出低表边界的部分。
+ * @param count 接收复制的块数。
+ * @return 由调用方用 common_free 释放的副本数组。
+ */
+region_info_t * region_snapshot(bool include_high, uint64_t * count)
+{
+#if !defined(_WIN64)
+    if (include_high) return wow64_call_amd64_region_snapshot(true, count);
+#endif
+    return region_table_snapshot(include_high, 0, count);
 }

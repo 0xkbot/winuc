@@ -4,7 +4,7 @@
 
 ## 1 用途
 
-SystemFunction033 由同原型 handler 接管：Windows 原生分支直接调用本次导出函数项的原 SystemFunction033；Wine 分支复用系统提供的真实 SystemFunction032 执行 RC4，不自写算法、不修改样本、不修改 Wine DLL、不自行生成成功或进行额外参数预检。入口及私有类型归本实现文件，登记接口归 `api/api.h`，实现归 `src/backend/runtime/handler/crypto.c`，API_EXPORT 静态定义分别在 advapi32.dll 与 cryptsp.dll 的 SystemFunction033 导出项上登记 hook；转发及同址别名由原导出机制处理。没有 crypto_init、SDK 自造签名或 Python 接口。
+SystemFunction033 由同原型 handler 接管：Windows 原生分支直接调用本次导出函数项的原 SystemFunction033；Wine 分支复用系统提供的真实 SystemFunction032 执行 RC4，不自写算法、不修改样本、不修改 Wine DLL、不自行生成成功或进行额外参数预检。入口及私有类型归本实现文件，登记接口归 `api/api.h`，实现归 `src/backend/runtime/handler/crypto.c`。`API_EXPORT_NO_SIGNATURE` 分别在 advapi32.dll 与 cryptsp.dll 的 SystemFunction033 导出项上登记 hook；转发及同址别名由原导出机制处理。没有 crypto_init、SDK 自造签名或 Python 接口。
 
 Windows 分支始终调用原 SystemFunction033，不依赖 SystemFunction032 与 033 是否同址；Wine 中 SystemFunction033 为 stub，RC4 由真实 SystemFunction032 执行，平台依据见 [Windows 参考](../../../windows.md)。
 
@@ -34,7 +34,16 @@ static NTSTATUS WINAPI hook_advapi32_system_function033(crypto_ustring_t *data, 
 static NTSTATUS WINAPI hook_cryptsp_system_function033(crypto_ustring_t *data, const crypto_ustring_t *key);
 ```
 
-静态登记遵循 [API_EXPORT 与 API_EXPORT_MODULE](../api.md#函数项与静态登记接口)。
+两个 DLL 表各用同一具名槽登记并读取本模块的原函数项。 [静态登记接口](../api.md#函数项与静态登记接口)
+
+```c
+enum {
+    CRYPTO_SYSTEM_FUNCTION033,
+    CRYPTO_EXPORT_COUNT,
+};
+static api_export_define_t advapi32_exports[CRYPTO_EXPORT_COUNT];
+static api_export_define_t cryptsp_exports[CRYPTO_EXPORT_COUNT];
+```
 
 ### 系统加密适配的内部声明
 
@@ -51,17 +60,17 @@ static system_function_t wine_system_function032(const api_export_t *function);
 
 ```mermaid
 flowchart TD
-    ENTRY["hook_advapi32_system_function033 / hook_cryptsp_system_function033"] --> PLATFORM{"初始化事实 g_platform_wine"}
+    ENTRY["hook_advapi32_system_function033 / hook_cryptsp_system_function033"] --> PLATFORM{"初始化事实 common_platform_wine"}
     PLATFORM -->|Windows| ORIGINAL["API_ORIGINAL：真实 SystemFunction033<br/>原 data、key → 原 NTSTATUS 返回"]
     PLATFORM -->|Wine| LOOKUP["wine_system_function032<br/>由 function->target 所在模块<br/>GetModuleHandleExW 不增加引用<br/>GetProcAddress(SystemFunction032)"]
     LOOKUP --> CALL["同原型真实 SystemFunction032(data, key)"]
     CALL --> RETURN["保留系统 NTSTATUS 返回调用方"]
-    LOOKUP -->|实际解析失败| FATAL["common_failure_fatal<br/>诊断日志 → 终止"]
+    LOOKUP -->|实际解析失败| FATAL["trace_failure_fatal<br/>诊断日志 → 终止"]
 ```
 
 ### Wine 调用时序与错误值
 
-唯一平台事实由 common 的 g_platform_wine 提供，见 [初始化](../../L3-loader/init.md#后端生命周期)。handler 不重复探测 Wine。
+唯一平台事实由 common 的 common_platform_wine 提供，见 [初始化](../../L3-loader/init.md#后端生命周期)。handler 不重复探测 Wine。
 
 模块通过 `GetModuleHandleExW(FROM_ADDRESS | UNCHANGED_REFCOUNT, ...)` 按 function->target 定位；借用结果不增加引用计数，调用方不执行 FreeLibrary。GetProcAddress 的转发与依赖装载由 Windows 处理。
 
@@ -73,4 +82,4 @@ GetModuleHandleExW 或 GetProcAddress 实际失败时，在发现处使用 [comm
 
 真实 032 返回失败或产生异常时保持系统行为，不转换为后端致命错误、不重放或重试调用；如果发生部分原位写入，保留实际内容。Windows 原生分支由原 033 决定结果。
 
-Wine 分支只在真实 032 返回后，用 `trace_log` 记录入口名与复用 SystemFunction032 的动作；真实 NTSTATUS 返回调用方，由返回后的统一 API 日志记录。参数签名缺失时继续沿既有名称日志，不读取或泄露密钥/缓冲内容，不新增 sigdb 签名。停止保留当前执行现场；未返回或被 Windows 展开的调用不生成完成结果，也不回滚系统已写入的内容。
+真实 NTSTATUS 返回调用方。返回匹配后的统一 API 日志只打印入口名称。Wine 分支另在真实 032 返回后用 `trace_log` 记录复用动作。停止保留当前执行现场；未返回或被 Windows 展开的调用不生成完成结果，也不回滚系统已写入的内容。

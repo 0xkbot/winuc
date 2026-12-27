@@ -1,0 +1,106 @@
+diff --git a/dlls/kernelbase/registry.c b/dlls/kernelbase/registry.c
+index 6393cfd..7603156 100644
+--- a/dlls/kernelbase/registry.c
++++ b/dlls/kernelbase/registry.c
+@@ -1897,11 +1897,24 @@ static void apply_restrictions( DWORD dwFlags, DWORD dwType, DWORD cbData, PLONG
+  *    An exception is the case where RRF_RT_ANY is specified, because then
+  *    RRF_NOEXPAND is allowed.
+  */
++/**
++ * @brief 按 Unicode 名称查询注册表值，按标志展开字符串并应用数据类型限制。
++ * 启用 RRF_ZEROONFAILURE 时，子键打开失败等进入共同失败收尾的路径按进入时的容量清零。子键打开失败时保留原状态，类型和长度输出未经写入。
++ * @param hKey 已打开的根键或查询目标键句柄。
++ * @param pszSubKey 相对 hKey 的可选 Unicode 子键名。
++ * @param pszValue 要读取的 Unicode 值名称。
++ * @param dwFlags 指定允许的类型、字符串展开、WOW64 子键视图和失败清零。
++ * @param[out] pdwType 可选的值类型输出。
++ * @param[out] pvData 可选的值数据缓冲区，Unicode 字符串按 WCHAR 写入。
++ * @param[in,out] pcbData 以字节计的输入容量，查询完成时接收实际或所需字节数。
++ * @return Windows 注册表状态，成功为 ERROR_SUCCESS。
++ */
+ LSTATUS WINAPI RegGetValueW( HKEY hKey, LPCWSTR pszSubKey, LPCWSTR pszValue,
+                           DWORD dwFlags, LPDWORD pdwType, PVOID pvData,
+                           LPDWORD pcbData )
+ {
+     DWORD dwType, cbData = (pvData && pcbData) ? *pcbData : 0;
++    DWORD original_size = cbData;
+     PVOID pvBuf = NULL;
+     LONG ret;
+ 
+@@ -1927,7 +1940,7 @@ LSTATUS WINAPI RegGetValueW( HKEY hKey, LPCWSTR pszSubKey, LPCWSTR pszValue,
+             samDesired |= (dwFlags & RRF_SUBKEY_WOW6432KEY) ? KEY_WOW64_32KEY : KEY_WOW64_64KEY;
+ 
+         ret = RegOpenKeyExW(hKey, pszSubKey, 0, samDesired, &hKey);
+-        if (ret != ERROR_SUCCESS) return ret;
++        if (ret != ERROR_SUCCESS) goto done;
+     }
+ 
+     ret = RegQueryValueExW(hKey, pszValue, NULL, &dwType, pvData, &cbData);
+@@ -1997,12 +2010,13 @@ LSTATUS WINAPI RegGetValueW( HKEY hKey, LPCWSTR pszSubKey, LPCWSTR pszValue,
+ 
+     apply_restrictions(dwFlags, dwType, cbData, &ret);
+ 
+-    if (pvData && ret != ERROR_SUCCESS && (dwFlags & RRF_ZEROONFAILURE))
+-        ZeroMemory(pvData, *pcbData);
+-
+     if (pdwType) *pdwType = dwType;
+     if (pcbData) *pcbData = cbData;
+ 
++done:
++    if (pvData && ret != ERROR_SUCCESS && (dwFlags & RRF_ZEROONFAILURE))
++        ZeroMemory(pvData, original_size);
++
+     return ret;
+ }
+ 
+@@ -2012,11 +2026,24 @@ LSTATUS WINAPI RegGetValueW( HKEY hKey, LPCWSTR pszSubKey, LPCWSTR pszValue,
+  *
+  * See RegGetValueW.
+  */
++/**
++ * @brief 按 ANSI 名称查询注册表值，按标志展开字符串并应用数据类型限制。
++ * 启用 RRF_ZEROONFAILURE 时，子键打开失败等进入共同失败收尾的路径按进入时的容量清零。子键打开失败时保留原状态，类型和长度输出未经写入。
++ * @param hKey 已打开的根键或查询目标键句柄。
++ * @param pszSubKey 相对 hKey 的可选 ANSI 子键名。
++ * @param pszValue 要读取的 ANSI 值名称。
++ * @param dwFlags 指定允许的类型、字符串展开、WOW64 子键视图和失败清零。
++ * @param[out] pdwType 可选的值类型输出。
++ * @param[out] pvData 可选的值数据缓冲区，ANSI 字符串通过 A 接口写入。
++ * @param[in,out] pcbData 以字节计的输入容量，查询完成时接收实际或所需字节数。
++ * @return Windows 注册表状态，成功为 ERROR_SUCCESS。
++ */
+ LSTATUS WINAPI RegGetValueA( HKEY hKey, LPCSTR pszSubKey, LPCSTR pszValue,
+                              DWORD dwFlags, LPDWORD pdwType, PVOID pvData,
+                              LPDWORD pcbData )
+ {
+     DWORD dwType, cbData = (pvData && pcbData) ? *pcbData : 0;
++    DWORD original_size = cbData;
+     PVOID pvBuf = NULL;
+     LONG ret;
+ 
+@@ -2042,7 +2069,7 @@ LSTATUS WINAPI RegGetValueA( HKEY hKey, LPCSTR pszSubKey, LPCSTR pszValue,
+             samDesired |= (dwFlags & RRF_SUBKEY_WOW6432KEY) ? KEY_WOW64_32KEY : KEY_WOW64_64KEY;
+ 
+         ret = RegOpenKeyExA(hKey, pszSubKey, 0, samDesired, &hKey);
+-        if (ret != ERROR_SUCCESS) return ret;
++        if (ret != ERROR_SUCCESS) goto done;
+     }
+ 
+     ret = RegQueryValueExA(hKey, pszValue, NULL, &dwType, pvData, &cbData);
+@@ -2112,12 +2139,13 @@ LSTATUS WINAPI RegGetValueA( HKEY hKey, LPCSTR pszSubKey, LPCSTR pszValue,
+ 
+     apply_restrictions(dwFlags, dwType, cbData, &ret);
+ 
+-    if (pvData && ret != ERROR_SUCCESS && (dwFlags & RRF_ZEROONFAILURE))
+-        ZeroMemory(pvData, *pcbData);
+-
+     if (pdwType) *pdwType = dwType;
+     if (pcbData) *pcbData = cbData;
+ 
++done:
++    if (pvData && ret != ERROR_SUCCESS && (dwFlags & RRF_ZEROONFAILURE))
++        ZeroMemory(pvData, original_size);
++
+     return ret;
+ }
+ 

@@ -1,0 +1,1259 @@
+diff --git a/qemu/target/i386/translate.c b/qemu/target/i386/translate.c
+index 8278774..cb80e06 100644
+--- a/qemu/target/i386/translate.c
++++ b/qemu/target/i386/translate.c
+@@ -28,6 +28,7 @@
+ #include "exec/helper-proto.h"
+ #include "exec/helper-gen.h"
+ #include "qemu/compiler.h"
++#include "backend/runtime/exception.h"
+ 
+ #include "unicorn/platform.h"
+ #include "uc_priv.h"
+@@ -187,8 +188,94 @@ typedef struct DisasContext {
+     // Unicorn
+     struct uc_struct *uc;
+     target_ulong prev_pc; /* save address of the previous instruction */
++#ifdef TARGET_X86_64
++    win_countdown_t win_countdown;
++    TCGOp *win_countdown_arg;
++    bool win_countdown_complete;
++#endif
+ } DisasContext;
+ 
++#ifdef TARGET_X86_64
++/**
++ * @brief 确定当前译码及翻译块设置是否允许识别倒计时循环。
++ * @param s 本翻译块的 x86 译码与 TCG 生成状态。
++ * @return 当前模式、前缀与块执行标志符合识别约束时为真。
++ */
++static bool win_countdown_decode(const DisasContext *s)
++{
++    const uint32_t mpx = HF_MPX_EN_MASK | HF_MPX_IU_MASK;
++
++    return s->uc->win && (CODE64(s) || s->code32) && s->jmp_opt &&
++           !(s->flags & HF_RF_MASK) && (s->flags & mpx) != mpx &&
++           !(s->prefix & (PREFIX_LOCK | PREFIX_REPZ | PREFIX_REPNZ)) &&
++           !(tb_cflags(s->base.tb) & (CF_COUNT_MASK | CF_NOCACHE | CF_USE_ICOUNT));
++}
++
++/**
++ * @brief 记录首条倒计时指令，并生成待整个循环形态确认的块入口 helper。
++ * @param s 本翻译块的 x86 译码与 TCG 生成状态。
++ * @param kind 候选倒计时形态。
++ * @param width 计数操作数的宽度，仅支持 32 位或 64 位。
++ * @param reg 持有候选计数值的 GUEST 寄存器编号。
++ */
++static void win_countdown_start(DisasContext *s, win_countdown_kind_t kind,
++                                MemOp width, int reg)
++{
++    if (s->base.num_insns == 1 && (width == MO_32 || width == MO_64) &&
++        win_countdown_decode(s)) {
++        TCGContext *tcg_ctx = s->uc->tcg_ctx;
++        TCGv_ptr tb = tcg_const_ptr(tcg_ctx, s->base.tb);
++
++        s->win_countdown.kind = kind;
++        s->win_countdown.reg = reg;
++        s->win_countdown.wide = width == MO_64;
++        s->win_countdown_arg = tcg_last_op(tcg_ctx);
++        gen_helper_win_countdown(tcg_ctx, tcg_ctx->cpu_env, tb);
++        tcg_temp_free_ptr(tcg_ctx, tb);
++    }
++}
++
++/**
++ * @brief 在块内第二条指令为候选 JMP 时记录循环的跳转目标。
++ * @param s 本翻译块的 x86 译码与 TCG 生成状态。
++ * @param eip JMP 的段内目标 EIP。
++ */
++static void win_countdown_jmp(DisasContext *s, target_ulong eip)
++{
++    if (s->base.num_insns == 2 && s->win_countdown.kind == WIN_COUNTDOWN_DEC_JMP &&
++        win_countdown_decode(s)) {
++        s->win_countdown.insn_offsets[0] = s->pc_start - s->base.pc_first;
++        s->win_countdown.target = s->cs_base + eip;
++        s->win_countdown_complete = true;
++    }
++}
++
++/**
++ * @brief 记录独立 JNZ 尾块或块内 LEA、TEST、JNZ 环的闭合跳转。
++ * @param s 本翻译块的 x86 译码与 TCG 生成状态。
++ * @param eip JNZ 的段内目标 EIP。
++ */
++static void win_countdown_jnz(DisasContext *s, target_ulong eip)
++{
++    target_ulong target = s->cs_base + eip;
++
++    if (!win_countdown_decode(s)) {
++        return;
++    }
++    if (s->base.num_insns == 1) {
++        s->win_countdown.kind = WIN_COUNTDOWN_JNZ;
++    } else if (s->base.num_insns == 3 && target == s->base.pc_first &&
++               s->win_countdown.kind == WIN_COUNTDOWN_LEA_TEST &&
++               s->win_countdown.insn_offsets[0]) {
++        s->win_countdown.insn_offsets[1] = s->pc_start - s->base.pc_first;
++    } else {
++        return;
++    }
++    s->win_countdown.target = target;
++    s->win_countdown_complete = true;
++}
++#endif
++
+ static void gen_eob(DisasContext *s);
+ static void gen_jr(DisasContext *s, TCGv dest);
+ static void gen_jmp(DisasContext *s, target_ulong eip);
+@@ -742,11 +829,22 @@ static void gen_helper_out_func(TCGContext *tcg_ctx, MemOp ot, TCGv_i32 v, TCGv_
+     }
+ }
+ 
++/**
++ * @brief 为接管实例生成端口访问权限及虚拟化拦截逻辑。
++ * @param s 当前译码状态，T0 持有待访问端口。
++ * @param ot 端口操作数宽度。
++ * @param cur_eip 当前指令的段内 EIP，用于虚拟化拦截恢复。
++ * @param svm_flags 当前指令提供的 SVM IOIO 访问属性。
++ */
+ static void gen_check_io(DisasContext *s, MemOp ot, target_ulong cur_eip,
+                          uint32_t svm_flags)
+ {
+     // Unicorn: allow all I/O instructions
+-    return;
++    /* 集成补丁：接管实例按 Windows 用户态恢复 I/O 权限检查（docs/exception.md#非访存故障）。CPL 3 且 IOPL 不足时
++     * helper_check_io 因 TR 非可用 32 位 TSS 按 GETPC 抛带权限原因的 #GP；检查先于 IN/OUT hook。 */
++    if (!s->uc->win) {
++        return;
++    }
+ 
+     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+     target_ulong next_eip;
+@@ -1415,10 +1513,10 @@ static void gen_helper_fp_arith_ST0_FT0(TCGContext *tcg_ctx, int op)
+         gen_helper_fmul_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env);
+         break;
+     case 2:
+-        gen_helper_fcom_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env);
++        gen_helper_fcom_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, 0));
+         break;
+     case 3:
+-        gen_helper_fcom_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env);
++        gen_helper_fcom_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, 1));
+         break;
+     case 4:
+         gen_helper_fsub_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env);
+@@ -1436,27 +1534,27 @@ static void gen_helper_fp_arith_ST0_FT0(TCGContext *tcg_ctx, int op)
+ }
+ 
+ /* NOTE the exception in "r" op ordering */
+-static void gen_helper_fp_arith_STN_ST0(TCGContext *tcg_ctx, int op, int opreg)
++static void gen_helper_fp_arith_STN_ST0(TCGContext *tcg_ctx, int op, int opreg, int pop)
+ {
+     TCGv_i32 tmp = tcg_const_i32(tcg_ctx, opreg);
+     switch (op) {
+     case 0:
+-        gen_helper_fadd_STN_ST0(tcg_ctx, tcg_ctx->cpu_env, tmp);
++        gen_helper_fadd_STN_ST0(tcg_ctx, tcg_ctx->cpu_env, tmp, tcg_const_i32(tcg_ctx, pop));
+         break;
+     case 1:
+-        gen_helper_fmul_STN_ST0(tcg_ctx, tcg_ctx->cpu_env, tmp);
++        gen_helper_fmul_STN_ST0(tcg_ctx, tcg_ctx->cpu_env, tmp, tcg_const_i32(tcg_ctx, pop));
+         break;
+     case 4:
+-        gen_helper_fsubr_STN_ST0(tcg_ctx, tcg_ctx->cpu_env, tmp);
++        gen_helper_fsubr_STN_ST0(tcg_ctx, tcg_ctx->cpu_env, tmp, tcg_const_i32(tcg_ctx, pop));
+         break;
+     case 5:
+-        gen_helper_fsub_STN_ST0(tcg_ctx, tcg_ctx->cpu_env, tmp);
++        gen_helper_fsub_STN_ST0(tcg_ctx, tcg_ctx->cpu_env, tmp, tcg_const_i32(tcg_ctx, pop));
+         break;
+     case 6:
+-        gen_helper_fdivr_STN_ST0(tcg_ctx, tcg_ctx->cpu_env, tmp);
++        gen_helper_fdivr_STN_ST0(tcg_ctx, tcg_ctx->cpu_env, tmp, tcg_const_i32(tcg_ctx, pop));
+         break;
+     case 7:
+-        gen_helper_fdiv_STN_ST0(tcg_ctx, tcg_ctx->cpu_env, tmp);
++        gen_helper_fdiv_STN_ST0(tcg_ctx, tcg_ctx->cpu_env, tmp, tcg_const_i32(tcg_ctx, pop));
+         break;
+     }
+ }
+@@ -1471,6 +1569,24 @@ static void gen_exception(DisasContext *s, int trapno, target_ulong cur_eip)
+     s->base.is_jmp = DISAS_NORETURN;
+ }
+ 
++/**
++ * @brief 生成携带 runtime 原因的异常 helper，并将当前翻译块标记为无正常后继。
++ * @param s 本翻译块的 x86 译码与 TCG 生成状态。
++ * @param trapno x86 异常向量。
++ * @param cur_eip 故障指令的段内 EIP。
++ * @param cause 送给 runtime 转换的本次异常原因。
++ */
++static void gen_exception_cause(DisasContext *s, int trapno,
++                                target_ulong cur_eip, unsigned cause)
++{
++    TCGContext *tcg_ctx = s->uc->tcg_ctx;
++    gen_update_cc_op(s);
++    gen_jmp_im(s, cur_eip);
++    gen_helper_raise_exception_cause(tcg_ctx, tcg_ctx->cpu_env,
++        tcg_const_i32(tcg_ctx, trapno), tcg_const_i32(tcg_ctx, cause));
++    s->base.is_jmp = DISAS_NORETURN;
++}
++
+ /* Generate #UD for the current instruction.  The assumption here is that
+    the instruction is known, but it isn't allowed in the current cpu mode.  */
+ static void gen_illegal_opcode(DisasContext *s)
+@@ -1479,6 +1595,13 @@ static void gen_illegal_opcode(DisasContext *s)
+ }
+ 
+ /* if d == OR_TMP0, it means memory operand (address in A0) */
++/**
++ * @brief 生成整数算术或逻辑指令，记录 LOCK 路径供指令末尾完成原子操作。
++ * @param s1 提供源操作数 T1、目的地址 A0 和标志状态的译码上下文。
++ * @param op 当前算术或逻辑操作编号。
++ * @param ot 操作数宽度。
++ * @param d 目的寄存器编号，OR_TMP0 表示 A0 指向的内存操作数。
++ */
+ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
+ {
+     TCGContext *tcg_ctx = s1->uc->tcg_ctx;
+@@ -1500,6 +1623,7 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
+         gen_compute_eflags_c(s1, s1->tmp4);
+         if (s1->prefix & PREFIX_LOCK) {
+             tcg_gen_add_tl(tcg_ctx, s1->T0, s1->tmp4, s1->T1);
++
+             tcg_gen_atomic_add_fetch_tl(tcg_ctx, s1->T0, s1->A0, s1->T0,
+                                         s1->mem_index, ot | MO_LE);
+         } else {
+@@ -1515,6 +1639,7 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
+         if (s1->prefix & PREFIX_LOCK) {
+             tcg_gen_add_tl(tcg_ctx, s1->T0, s1->T1, s1->tmp4);
+             tcg_gen_neg_tl(tcg_ctx, s1->T0, s1->T0);
++
+             tcg_gen_atomic_add_fetch_tl(tcg_ctx, s1->T0, s1->A0, s1->T0,
+                                         s1->mem_index, ot | MO_LE);
+         } else {
+@@ -1527,6 +1652,7 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
+         break;
+     case OP_ADDL:
+         if (s1->prefix & PREFIX_LOCK) {
++
+             tcg_gen_atomic_add_fetch_tl(tcg_ctx, s1->T0, s1->A0, s1->T1,
+                                         s1->mem_index, ot | MO_LE);
+         } else {
+@@ -1539,6 +1665,7 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
+     case OP_SUBL:
+         if (s1->prefix & PREFIX_LOCK) {
+             tcg_gen_neg_tl(tcg_ctx, s1->T0, s1->T1);
++
+             tcg_gen_atomic_fetch_add_tl(tcg_ctx, s1->cc_srcT, s1->A0, s1->T0,
+                                         s1->mem_index, ot | MO_LE);
+             tcg_gen_sub_tl(tcg_ctx, s1->T0, s1->cc_srcT, s1->T1);
+@@ -1567,6 +1694,7 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
+     default:
+     case OP_ANDL:
+         if (s1->prefix & PREFIX_LOCK) {
++
+             tcg_gen_atomic_and_fetch_tl(tcg_ctx, s1->T0, s1->A0, s1->T1,
+                                         s1->mem_index, ot | MO_LE);
+         } else {
+@@ -1578,6 +1706,7 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
+         break;
+     case OP_ORL:
+         if (s1->prefix & PREFIX_LOCK) {
++
+             tcg_gen_atomic_or_fetch_tl(tcg_ctx, s1->T0, s1->A0, s1->T1,
+                                        s1->mem_index, ot | MO_LE);
+         } else {
+@@ -1589,6 +1718,7 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
+         break;
+     case OP_XORL:
+         if (s1->prefix & PREFIX_LOCK) {
++
+             tcg_gen_atomic_xor_fetch_tl(tcg_ctx, s1->T0, s1->A0, s1->T1,
+                                         s1->mem_index, ot | MO_LE);
+         } else {
+@@ -1622,6 +1752,13 @@ static void gen_op(DisasContext *s1, int op, MemOp ot, int d)
+ }
+ 
+ /* if d == OR_TMP0, it means memory operand (address in A0) */
++/**
++ * @brief 生成 INC 或 DEC，保持进位标志并标记 LOCK 访问的实际完成边界。
++ * @param s1 当前翻译块的 x86 译码和 TCG 生成状态。
++ * @param ot 操作数宽度。
++ * @param d 目的寄存器编号，OR_TMP0 表示 A0 指向的内存操作数。
++ * @param c 正值选择递增，其余值选择递减。
++ */
+ static void gen_inc(DisasContext *s1, MemOp ot, int d, int c)
+ {
+     TCGContext *tcg_ctx = s1->uc->tcg_ctx;
+@@ -1633,6 +1770,7 @@ static void gen_inc(DisasContext *s1, MemOp ot, int d, int c)
+             return;
+         }
+         tcg_gen_movi_tl(tcg_ctx, s1->T0, c > 0 ? 1 : -1);
++
+         tcg_gen_atomic_add_fetch_tl(tcg_ctx, s1->T0, s1->A0, s1->T0,
+                                     s1->mem_index, ot | MO_LE);
+     } else {
+@@ -2825,6 +2963,35 @@ static void gen_bnd_jmp(DisasContext *s)
+     }
+ }
+ 
++/**
++ * @brief 在当前指令结果完成后生成退出分支，普通执行只读取已有退出请求。
++ * @param s 当前指令的译码与条件码状态。
++ * @param next_eip 当前指令实际正常续行的段内地址。
++ */
++static void gen_win_memory_retire(DisasContext *s, TCGv next_eip)
++{
++    if (s->uc->win) {
++        TCGContext *tcg_ctx = s->uc->tcg_ctx;
++        TCGv_i32 requested = tcg_temp_new_i32(tcg_ctx);
++        TCGv_ptr cpu = tcg_const_ptr(tcg_ctx, s->uc->cpu);
++        TCGLabel *done = gen_new_label(tcg_ctx);
++        TCGv target = tcg_temp_local_new(tcg_ctx);
++        tcg_gen_mov_tl(tcg_ctx, target, next_eip);
++        bool dirty = s->cc_op_dirty;
++        tcg_gen_ld_i32(tcg_ctx, requested, cpu, offsetof(CPUState, tcg_exit_req));
++        tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, requested, 0, done);
++        gen_update_cc_op(s);
++        gen_helper_win_memory_retire(tcg_ctx, tcg_ctx->cpu_env, target);
++        gen_set_label(tcg_ctx, done);
++        tcg_gen_mov_tl(tcg_ctx, next_eip, target);
++        /* The stores above only run on the exiting path. */
++        s->cc_op_dirty = dirty;
++        tcg_temp_free_ptr(tcg_ctx, cpu);
++        tcg_temp_free_i32(tcg_ctx, requested);
++        tcg_temp_free(tcg_ctx, target);
++    }
++}
++
+ /* Generate an end of block. Trace exception is also generated if needed.
+    If INHIBIT, set HF_INHIBIT_IRQ_MASK if it isn't already set.
+    If RECHECK_TF, emit a rechecking helper for #DB, ignoring the state of
+@@ -2882,6 +3049,8 @@ static void gen_eob(DisasContext *s)
+ /* Jump to register */
+ static void gen_jr(DisasContext *s, TCGv dest)
+ {
++    gen_win_memory_retire(s, dest);
++    gen_op_jmp_v(s->uc->tcg_ctx, dest);
+     do_gen_eob_worker(s, false, false, true);
+ }
+ 
+@@ -3308,6 +3477,25 @@ static const struct SSEOpHelper_eppi sse_op_table7[256] = {
+     [0xdf] = AESNI_OP(aeskeygenassist),
+ };
+ 
++/**
++ * @brief 为接管实例生成 SIMD 对齐故障检查，使用已计算的有效地址 A0。
++ * @param s 本翻译块的 x86 译码与 TCG 生成状态。
++ */
++static void gen_win_sse_alignment(DisasContext *s)
++{
++    if (s->uc->win) {
++        gen_helper_win_sse_align(s->uc->tcg_ctx, s->uc->tcg_ctx->cpu_env, s->A0);
++    }
++}
++
++/**
++ * @brief 译码 SSE 操作并生成寄存器或访存指令，包括接管实例的对齐与异常语义。
++ * @param env 提供当前 CPU 特性和执行状态的 GUEST CPU。
++ * @param s 本翻译块的 x86 译码与 TCG 生成状态。
++ * @param b 当前 SSE 操作码。
++ * @param pc_start 当前指令的起始线性 PC。
++ * @param rex_r REX.R 对 ModR/M 寄存器编号的扩展。
++ */
+ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+                     target_ulong pc_start, int rex_r)
+ {
+@@ -3404,6 +3592,7 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+             if (mod == 3)
+                 goto illegal_op;
+             gen_lea_modrm(env, s, modrm);
++            gen_win_sse_alignment(s);
+             gen_sto_env_A0(s, offsetof(CPUX86State, xmm_regs[reg]));
+             break;
+         case 0x3f0: /* lddqu */
+@@ -3479,6 +3668,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+         case 0x26f: /* movdqu xmm, ea */
+             if (mod != 3) {
+                 gen_lea_modrm(env, s, modrm);
++                if (b == 0x028 || b == 0x128 || b == 0x16f) {
++                    gen_win_sse_alignment(s);
++                }
+                 gen_ldo_env_A0(s, offsetof(CPUX86State, xmm_regs[reg]));
+             } else {
+                 rm = (modrm & 7) | REX_B(s);
+@@ -3671,6 +3863,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+         case 0x27f: /* movdqu ea, xmm */
+             if (mod != 3) {
+                 gen_lea_modrm(env, s, modrm);
++                if (b == 0x029 || b == 0x129 || b == 0x17f) {
++                    gen_win_sse_alignment(s);
++                }
+                 gen_sto_env_A0(s, offsetof(CPUX86State, xmm_regs[reg]));
+             } else {
+                 rm = (modrm & 7) | REX_B(s);
+@@ -3780,7 +3975,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+             break;
+         case 0x02a: /* cvtpi2ps */
+         case 0x12a: /* cvtpi2pd */
+-            gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
++            if (!s->uc->win) {
++                gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
++            }
+             if (mod != 3) {
+                 gen_lea_modrm(env, s, modrm);
+                 op2_offset = offsetof(CPUX86State,mmx_t0);
+@@ -3801,6 +3998,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+                 gen_helper_cvtpi2pd(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1);
+                 break;
+             }
++            if (s->uc->win) {
++                gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
++            }
+             break;
+         case 0x22a: /* cvtsi2ss */
+         case 0x32a: /* cvtsi2sd */
+@@ -3825,9 +4025,14 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+         case 0x12c: /* cvttpd2pi */
+         case 0x02d: /* cvtps2pi */
+         case 0x12d: /* cvtpd2pi */
+-            gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
++            if (!s->uc->win) {
++                gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
++            }
+             if (mod != 3) {
+                 gen_lea_modrm(env, s, modrm);
++                if (b == 0x12c || b == 0x12d) {
++                    gen_win_sse_alignment(s);
++                }
+                 op2_offset = offsetof(CPUX86State,xmm_t0);
+                 gen_ldo_env_A0(s, op2_offset);
+             } else {
+@@ -3851,6 +4056,9 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+                 gen_helper_cvtpd2pi(tcg_ctx, tcg_ctx->cpu_env, s->ptr0, s->ptr1);
+                 break;
+             }
++            if (s->uc->win) {
++                gen_helper_enter_mmx(tcg_ctx, tcg_ctx->cpu_env);
++            }
+             break;
+         case 0x22c: /* cvttss2si */
+         case 0x32c: /* cvttsd2si */
+@@ -4017,9 +4225,11 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+                                         offsetof(ZMMReg, ZMM_W(0)));
+                         break;
+                     case 0x2a:            /* movntqda */
++                        gen_win_sse_alignment(s);
+                         gen_ldo_env_A0(s, op1_offset);
+                         return;
+                     default:
++                        gen_win_sse_alignment(s);
+                         gen_ldo_env_A0(s, op2_offset);
+                     }
+                 }
+@@ -4563,7 +4773,18 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+                 } else {
+                     op2_offset = offsetof(CPUX86State,xmm_t0);
+                     gen_lea_modrm(env, s, modrm);
+-                    gen_ldo_env_A0(s, op2_offset);
++                    if (s->uc->win && b == 0x0a) {
++                        gen_op_ld_v(s, MO_32, s->T0, s->A0);
++                        tcg_gen_st32_tl(tcg_ctx, s->T0, tcg_ctx->cpu_env, op2_offset);
++                    } else if (s->uc->win && b == 0x0b) {
++                        gen_ldq_env_A0(s, op2_offset);
++                    } else {
++                        /* PCMPxSTRx explicitly permits unaligned memory. */
++                        if (b < 0x60 || b > 0x63) {
++                            gen_win_sse_alignment(s);
++                        }
++                        gen_ldo_env_A0(s, op2_offset);
++                    }
+                 }
+             } else {
+                 op1_offset = offsetof(CPUX86State,fpregs[reg].mmx);
+@@ -4695,7 +4916,8 @@ static void gen_sse(CPUX86State *env, DisasContext *s, int b,
+                     gen_ldq_env_A0(s, offsetof(CPUX86State, xmm_t0.ZMM_D(0)));
+                     break;
+                 default:
+-                    /* 128 bit access */
++                    /* Legacy packed operands are aligned; VEX operands are not. */
++                    gen_win_sse_alignment(s);
+                     gen_ldo_env_A0(s, op2_offset);
+                     break;
+                 }
+@@ -4784,6 +5006,12 @@ static void sync_eflags(DisasContext *s, TCGContext *tcg_ctx)
+ 
+ /* convert one instruction. s->base.is_jmp is set if the translation must
+    be stopped. Return the next pc value */
++/**
++ * @brief 译码一条 GUEST 指令并生成 TCG 操作，按指令控制流更新本块终止状态。
++ * @param s 当前翻译块的 x86 译码和 TCG 生成状态。
++ * @param cpu 提供当前指令特性、权限和 hook 所在 Uc 的逻辑 CPU。
++ * @return 译码完成得到的后继线性 PC。
++ */
+ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+ {
+     TCGContext *tcg_ctx = s->uc->tcg_ctx;
+@@ -4804,7 +5032,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+     s->uc = env->uc;
+ 
+     // Unicorn: end address tells us to stop emulation
+-    if (uc_addr_is_exit(env->uc, s->pc)) {
++    if (!env->uc->win && uc_addr_is_exit(env->uc, s->pc)) {
+         // imitate the HLT instruction
+         gen_update_cc_op(s);
+         gen_sync_pc(tcg_ctx, pc_start - s->cs_base);
+@@ -4815,7 +5043,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+ 
+     // Unicorn: callback might need to access to EFLAGS,
+     // or want to stop emulation immediately
+-    if (HOOK_EXISTS_BOUNDED(env->uc, UC_HOOK_CODE, pc_start)) {
++    bool code_hook = HOOK_EXISTS_BOUNDED(env->uc, UC_HOOK_CODE, pc_start);
++    if (code_hook) {
+         if (s->last_cc_op != s->cc_op) {
+             sync_eflags(s, tcg_ctx);
+             s->last_cc_op = s->cc_op;
+@@ -4827,7 +5056,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+         // save the last operand
+         prev_op = tcg_last_op(tcg_ctx);
+         insn_hook = true;
+-        gen_uc_tracecode(tcg_ctx, 0xf1f1f1f1, UC_HOOK_CODE_IDX, env->uc, pc_start);
++        if (s->uc->win) {
++            gen_win_uc_tracecode(tcg_ctx, 0xf1f1f1f1, UC_HOOK_CODE_IDX, s->uc, pc_start, s->base.tb);
++        } else {
++            gen_uc_tracecode(tcg_ctx, 0xf1f1f1f1, UC_HOOK_CODE_IDX, s->uc, pc_start);
++        }
+ 
+         check_exit_request(tcg_ctx);
+ 
+@@ -4835,6 +5068,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+         gen_compute_eflags(s);
+     }
+ 
++    TCGOp *memory_start = tcg_last_op(tcg_ctx);
+     s->override = -1;
+ 
+ #ifdef TARGET_X86_64
+@@ -5215,6 +5449,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+     case 0x4e: /* dec Gv */
+     case 0x4f: /* dec Gv */
+         ot = dflag;
++#ifdef TARGET_X86_64
++        if (!code_hook) {
++            win_countdown_start(s, WIN_COUNTDOWN_DEC_JMP, ot, b & 7);
++        }
++#endif
+         gen_inc(s, ot, OR_EAX + (b & 7), -1);
+         break;
+     case 0xf6: /* GRP3 */
+@@ -5252,6 +5491,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                     goto illegal_op;
+                 }
+                 tcg_gen_movi_tl(tcg_ctx, s->T0, ~0);
++
+                 tcg_gen_atomic_xor_fetch_tl(tcg_ctx, s->T0, s->A0, s->T0,
+                                             s->mem_index, ot | MO_LE);
+             } else {
+@@ -5283,6 +5523,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                 t2 = tcg_temp_new(tcg_ctx);
+                 tcg_gen_mov_tl(tcg_ctx, t2, t0);
+                 tcg_gen_neg_tl(tcg_ctx, t1, t0);
++
+                 tcg_gen_atomic_cmpxchg_tl(tcg_ctx, t0, a0, t0, t1,
+                                           s->mem_index, ot | MO_LE);
+                 tcg_temp_free(tcg_ctx, t1);
+@@ -5471,6 +5712,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                 ot = mo_pushpop(s, dflag);
+             }
+         }
++#ifdef TARGET_X86_64
++        if (!code_hook && b == 0xff && mod == 3 && op == 1) {
++            win_countdown_start(s, WIN_COUNTDOWN_DEC_JMP, ot, rm);
++        }
++#endif
+         if (mod != 3) {
+             gen_lea_modrm(env, s, modrm);
+             if (op >= 2 && op != 3 && op != 5)
+@@ -5502,7 +5748,6 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+             next_eip = s->pc - s->cs_base;
+             tcg_gen_movi_tl(tcg_ctx, s->T1, next_eip);
+             gen_push_v(s, s->T1);
+-            gen_op_jmp_v(tcg_ctx, s->T0);
+             gen_bnd_jmp(s);
+             gen_jr(s, s->T0);
+             break;
+@@ -5532,7 +5777,6 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+             if (dflag == MO_16) {
+                 tcg_gen_ext16u_tl(tcg_ctx, s->T0, s->T0);
+             }
+-            gen_op_jmp_v(tcg_ctx, s->T0);
+             gen_bnd_jmp(s);
+             gen_jr(s, s->T0);
+             break;
+@@ -5570,6 +5814,15 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+         modrm = x86_ldub_code(env, s);
+         reg = ((modrm >> 3) & 7) | rex_r;
+ 
++#ifdef TARGET_X86_64
++        if (!code_hook && s->base.num_insns == 2 &&
++            s->win_countdown.kind == WIN_COUNTDOWN_LEA_TEST &&
++            ot == (s->win_countdown.wide ? MO_64 : MO_32) &&
++            (modrm >> 6) == 3 && reg == ((modrm & 7) | REX_B(s)) &&
++            reg == s->win_countdown.reg && win_countdown_decode(s)) {
++            s->win_countdown.insn_offsets[0] = pc_start - s->base.pc_first;
++        }
++#endif
+         gen_ldst_modrm(env, s, modrm, ot, OR_TMP0, 0);
+         gen_op_mov_v_reg(s, ot, s->T1, reg);
+         gen_op_testl_T0_T1_cc(s);
+@@ -5704,6 +5957,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+         } else {
+             gen_lea_modrm(env, s, modrm);
+             if (s->prefix & PREFIX_LOCK) {
++
+                 tcg_gen_atomic_fetch_add_tl(tcg_ctx, s->T1, s->A0, s->T0,
+                                             s->mem_index, ot | MO_LE);
+                 tcg_gen_add_tl(tcg_ctx, s->T0, s->T0, s->T1);
+@@ -5737,6 +5991,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                     goto illegal_op;
+                 }
+                 gen_lea_modrm(env, s, modrm);
++
+                 tcg_gen_atomic_cmpxchg_tl(tcg_ctx, oldv, s->A0, cmpv, newv,
+                                           s->mem_index, ot | MO_LE);
+                 gen_op_mov_reg_v(s, ot, R_EAX, oldv);
+@@ -5790,6 +6045,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                 gen_lea_modrm(env, s, modrm);
+                 if ((s->prefix & PREFIX_LOCK) &&
+                     (tb_cflags(s->base.tb) & CF_PARALLEL)) {
++
+                     gen_helper_cmpxchg16b(tcg_ctx, tcg_ctx->cpu_env, s->A0);
+                 } else {
+                     gen_helper_cmpxchg16b_unlocked(tcg_ctx, tcg_ctx->cpu_env, s->A0);
+@@ -5804,6 +6060,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+             gen_lea_modrm(env, s, modrm);
+             if ((s->prefix & PREFIX_LOCK) &&
+                 (tb_cflags(s->base.tb) & CF_PARALLEL)) {
++
+                 gen_helper_cmpxchg8b(tcg_ctx, tcg_ctx->cpu_env, s->A0);
+             } else {
+                 gen_helper_cmpxchg8b_unlocked(tcg_ctx, tcg_ctx->cpu_env, s->A0);
+@@ -6084,6 +6341,12 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+         reg = ((modrm >> 3) & 7) | rex_r;
+         {
+             AddressParts a = gen_lea_modrm_0(env, s, modrm);
++#ifdef TARGET_X86_64
++            if (!code_hook && a.base == reg && a.index == -1 && a.disp == -1 &&
++                s->aflag >= dflag) {
++                win_countdown_start(s, WIN_COUNTDOWN_LEA_TEST, dflag, reg);
++            }
++#endif
+             TCGv ea = gen_lea_modrm_1(s, a);
+             gen_lea_v_seg(s, s->aflag, ea, -1, -1);
+             gen_op_mov_reg_v(s, dflag, reg, s->A0);
+@@ -6196,6 +6459,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+             gen_lea_modrm(env, s, modrm);
+             gen_op_mov_v_reg(s, ot, s->T0, reg);
+             /* for xchg, lock is implicit */
++
+             tcg_gen_atomic_xchg_tl(tcg_ctx, s->T1, s->A0, s->T0,
+                                    s->mem_index, ot | MO_LE);
+             gen_op_mov_reg_v(s, ot, reg, s->T1);
+@@ -6344,6 +6608,15 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+             mod = (modrm >> 6) & 3;
+             rm = modrm & 7;
+             op = ((b & 7) << 3) | ((modrm >> 3) & 7);
++            if (s->uc->win) {
++                bool no_wait = (mod != 3 && (op == 0x0e || op == 0x0f ||
++                                            op == 0x2e || op == 0x2f)) ||
++                               (b == 0xdb && modrm >= 0xe0 && modrm <= 0xe4) ||
++                               (b == 0xdf && modrm == 0xe0);
++                if (!no_wait) {
++                    gen_helper_fwait(tcg_ctx, tcg_ctx->cpu_env);
++                }
++            }
+             if (mod != 3) {
+                 /* memory op */
+                 AddressParts a = gen_lea_modrm_0(env, s, modrm);
+@@ -6418,10 +6691,6 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                         }
+ 
+                         gen_helper_fp_arith_ST0_FT0(tcg_ctx, op1);
+-                        if (op1 == 3) {
+-                            /* fcomp needs pop */
+-                            gen_helper_fpop(tcg_ctx, tcg_ctx->cpu_env);
+-                        }
+                     }
+                     break;
+                 case 0x08: /* flds */
+@@ -6442,6 +6711,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                 case 0x39: /* filds, fisttps, fists, fistps */
+                 case 0x3a: /* filds, fisttps, fists, fistps */
+                 case 0x3b: /* filds, fisttps, fists, fistps */
++                    if (s->uc->win && (op & 7) != 0) {
++                        gen_helper_win_fst_ST0(tcg_ctx, tcg_ctx->cpu_env,
++                            s->A0, tcg_const_i32(tcg_ctx, op));
++                        break;
++                    }
+                     switch(op & 7) {
+                     case 0:
+                         switch(op >> 4) {
+@@ -6572,6 +6846,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                     gen_helper_fildll_ST0(tcg_ctx, tcg_ctx->cpu_env, s->tmp1_i64);
+                     break;
+                 case 0x3f: /* fistpll */
++                    if (s->uc->win) {
++                        gen_helper_win_fst_ST0(tcg_ctx, tcg_ctx->cpu_env,
++                            s->A0, tcg_const_i32(tcg_ctx, op));
++                        break;
++                    }
+                     gen_helper_fistll_ST0(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_env);
+                     tcg_gen_qemu_st_i64(tcg_ctx, s->tmp1_i64, s->A0, s->mem_index, MO_LEQ);
+                     gen_helper_fpop(tcg_ctx, tcg_ctx->cpu_env);
+@@ -6628,7 +6907,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                         break;
+                     case 4: /* ftst */
+                         gen_helper_fldz_FT0(tcg_ctx, tcg_ctx->cpu_env);
+-                        gen_helper_fcom_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env);
++                        gen_helper_fcom_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, 0));
+                         break;
+                     case 5: /* fxam */
+                         gen_helper_fxam_ST0(tcg_ctx, tcg_ctx->cpu_env);
+@@ -6753,9 +7032,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+ 
+                         op1 = op & 7;
+                         if (op >= 0x20) {
+-                            gen_helper_fp_arith_STN_ST0(tcg_ctx, op1, opreg);
+-                            if (op >= 0x30)
+-                                gen_helper_fpop(tcg_ctx, tcg_ctx->cpu_env);
++                            gen_helper_fp_arith_STN_ST0(tcg_ctx, op1, opreg, op >= 0x30);
+                         } else {
+                             gen_helper_fmov_FT0_STN(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, opreg));
+                             gen_helper_fp_arith_ST0_FT0(tcg_ctx, op1);
+@@ -6765,22 +7042,19 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                 case 0x02: /* fcom */
+                 case 0x22: /* fcom2, undocumented op */
+                     gen_helper_fmov_FT0_STN(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, opreg));
+-                    gen_helper_fcom_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env);
++                    gen_helper_fcom_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, 0));
+                     break;
+                 case 0x03: /* fcomp */
+                 case 0x23: /* fcomp3, undocumented op */
+                 case 0x32: /* fcomp5, undocumented op */
+                     gen_helper_fmov_FT0_STN(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, opreg));
+-                    gen_helper_fcom_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env);
+-                    gen_helper_fpop(tcg_ctx, tcg_ctx->cpu_env);
++                    gen_helper_fcom_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, 1));
+                     break;
+                 case 0x15: /* da/5 */
+                     switch(rm) {
+                     case 1: /* fucompp */
+                         gen_helper_fmov_FT0_STN(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, 1));
+-                        gen_helper_fucom_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env);
+-                        gen_helper_fpop(tcg_ctx, tcg_ctx->cpu_env);
+-                        gen_helper_fpop(tcg_ctx, tcg_ctx->cpu_env);
++                        gen_helper_fucom_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, 2));
+                         break;
+                     default:
+                         goto unknown_op;
+@@ -6812,7 +7086,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                     }
+                     gen_update_cc_op(s);
+                     gen_helper_fmov_FT0_STN(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, opreg));
+-                    gen_helper_fucomi_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env);
++                    gen_helper_fucomi_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, 0));
+                     set_cc_op(s, CC_OP_EFLAGS);
+                     break;
+                 case 0x1e: /* fcomi */
+@@ -6821,7 +7095,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                     }
+                     gen_update_cc_op(s);
+                     gen_helper_fmov_FT0_STN(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, opreg));
+-                    gen_helper_fcomi_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env);
++                    gen_helper_fcomi_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, 0));
+                     set_cc_op(s, CC_OP_EFLAGS);
+                     break;
+                 case 0x28: /* ffree sti */
+@@ -6839,20 +7113,17 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                     break;
+                 case 0x2c: /* fucom st(i) */
+                     gen_helper_fmov_FT0_STN(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, opreg));
+-                    gen_helper_fucom_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env);
++                    gen_helper_fucom_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, 0));
+                     break;
+                 case 0x2d: /* fucomp st(i) */
+                     gen_helper_fmov_FT0_STN(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, opreg));
+-                    gen_helper_fucom_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env);
+-                    gen_helper_fpop(tcg_ctx, tcg_ctx->cpu_env);
++                    gen_helper_fucom_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, 1));
+                     break;
+                 case 0x33: /* de/3 */
+                     switch(rm) {
+                     case 1: /* fcompp */
+                         gen_helper_fmov_FT0_STN(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, 1));
+-                        gen_helper_fcom_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env);
+-                        gen_helper_fpop(tcg_ctx, tcg_ctx->cpu_env);
+-                        gen_helper_fpop(tcg_ctx, tcg_ctx->cpu_env);
++                        gen_helper_fcom_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, 2));
+                         break;
+                     default:
+                         goto unknown_op;
+@@ -6879,8 +7150,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                     }
+                     gen_update_cc_op(s);
+                     gen_helper_fmov_FT0_STN(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, opreg));
+-                    gen_helper_fucomi_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env);
+-                    gen_helper_fpop(tcg_ctx, tcg_ctx->cpu_env);
++                    gen_helper_fucomi_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, 1));
+                     set_cc_op(s, CC_OP_EFLAGS);
+                     break;
+                 case 0x3e: /* fcomip */
+@@ -6889,8 +7159,7 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                     }
+                     gen_update_cc_op(s);
+                     gen_helper_fmov_FT0_STN(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, opreg));
+-                    gen_helper_fcomi_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env);
+-                    gen_helper_fpop(tcg_ctx, tcg_ctx->cpu_env);
++                    gen_helper_fcomi_ST0_FT0(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, 1));
+                     set_cc_op(s, CC_OP_EFLAGS);
+                     break;
+                 case 0x10: /* fcmovxx */
+@@ -7107,7 +7376,6 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+         ot = gen_pop_T0(s);
+         gen_stack_update(s, val + (1 << ot));
+         /* Note that gen_pop_T0 uses a zero-extending load.  */
+-        gen_op_jmp_v(tcg_ctx, s->T0);
+         gen_bnd_jmp(s);
+         gen_jr(s, s->T0);
+         break;
+@@ -7115,7 +7383,6 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+         ot = gen_pop_T0(s);
+         gen_pop_update(s, ot);
+         /* Note that gen_pop_T0 uses a zero-extending load.  */
+-        gen_op_jmp_v(tcg_ctx, s->T0);
+         gen_bnd_jmp(s);
+         gen_jr(s, s->T0);
+         break;
+@@ -7212,6 +7479,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+         } else if (!CODE64(s)) {
+             tval &= 0xffffffff;
+         }
++#ifdef TARGET_X86_64
++        if (!code_hook) {
++            win_countdown_jmp(s, tval);
++        }
++#endif
+         gen_bnd_jmp(s);
+         gen_jmp(s, tval);
+         break;
+@@ -7235,6 +7507,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+         if (dflag == MO_16) {
+             tval &= 0xffff;
+         }
++#ifdef TARGET_X86_64
++        if (!code_hook) {
++            win_countdown_jmp(s, tval);
++        }
++#endif
+         gen_jmp(s, tval);
+         break;
+     case 0x70: /* jcc Jb */
+@@ -7282,6 +7559,11 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+         if (dflag == MO_16) {
+             tval &= 0xffff;
+         }
++#ifdef TARGET_X86_64
++        if (!code_hook && (b & 0xf) == ((JCC_Z << 1) | 1)) {
++            win_countdown_jnz(s, tval);
++        }
++#endif
+         gen_bnd_jmp(s);
+         gen_jcc(s, b, tval, next_eip);
+         break;
+@@ -7507,16 +7789,19 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                 gen_op_ld_v(s, ot, s->T0, s->A0);
+                 break;
+             case 1: /* bts */
++
+                 tcg_gen_atomic_fetch_or_tl(tcg_ctx, s->T0, s->A0, s->tmp0,
+                                            s->mem_index, ot | MO_LE);
+                 break;
+             case 2: /* btr */
+                 tcg_gen_not_tl(tcg_ctx, s->tmp0, s->tmp0);
++
+                 tcg_gen_atomic_fetch_and_tl(tcg_ctx, s->T0, s->A0, s->tmp0,
+                                             s->mem_index, ot | MO_LE);
+                 break;
+             default:
+             case 3: /* btc */
++
+                 tcg_gen_atomic_fetch_xor_tl(tcg_ctx, s->T0, s->A0, s->tmp0,
+                                             s->mem_index, ot | MO_LE);
+                 break;
+@@ -7763,24 +8048,32 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+         gen_jmp_im(s, pc_start - s->cs_base);
+         gen_helper_into(tcg_ctx, tcg_ctx->cpu_env, tcg_const_i32(tcg_ctx, s->pc - pc_start));
+         break;
++    case 0xf1: /* ICEBP is a #DB trap, distinct from software INT 1. */
++        if (s->uc->win) {
++            gen_exception(s, EXCP01_DB, s->pc - s->cs_base);
++        } else {
+ #ifdef WANT_ICEBP
+-    case 0xf1: /* icebp (undocumented, exits to external debugger) */
+-        gen_svm_check_intercept(s, pc_start, SVM_EXIT_ICEBP);
+-        gen_debug(s, pc_start - s->cs_base);
+-        break;
++            gen_svm_check_intercept(s, pc_start, SVM_EXIT_ICEBP);
++            gen_debug(s, pc_start - s->cs_base);
++#else
++            goto unknown_op;
+ #endif
++        }
++        break;
+     case 0xfa: /* cli */
+         if (!s->vm86) {
+             if (s->cpl <= s->iopl) {
+                 gen_helper_cli(tcg_ctx, tcg_ctx->cpu_env);
+             } else {
+-                gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++                gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                    RUNTIME_EXCEPTION_PRIVILEGED);
+             }
+         } else {
+             if (s->iopl == 3) {
+                 gen_helper_cli(tcg_ctx, tcg_ctx->cpu_env);
+             } else {
+-                gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++                gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                    RUNTIME_EXCEPTION_PRIVILEGED);
+             }
+         }
+         break;
+@@ -7791,7 +8084,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+             gen_jmp_im(s, s->pc - s->cs_base);
+             gen_eob_inhibit_irq(s, true);
+         } else {
+-            gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++            gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                RUNTIME_EXCEPTION_PRIVILEGED);
+         }
+         break;
+     case 0x62: /* bound */
+@@ -7894,7 +8188,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+     case 0x130: /* wrmsr */
+     case 0x132: /* rdmsr */
+         if (s->cpl != 0) {
+-            gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++            gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                RUNTIME_EXCEPTION_PRIVILEGED);
+         } else {
+             gen_update_cc_op(s);
+             gen_jmp_im(s, pc_start - s->cs_base);
+@@ -7980,7 +8275,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+         break;
+     case 0xf4: /* hlt */
+         if (s->cpl != 0) {
+-            gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++            gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                RUNTIME_EXCEPTION_PRIVILEGED);
+         } else {
+             gen_update_cc_op(s);
+             gen_jmp_im(s, pc_start - s->cs_base);
+@@ -8006,7 +8302,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+             if (!s->pe || s->vm86)
+                 goto illegal_op;
+             if (s->cpl != 0) {
+-                gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++                gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                    RUNTIME_EXCEPTION_PRIVILEGED);
+             } else {
+                 gen_svm_check_intercept(s, pc_start, SVM_EXIT_LDTR_WRITE);
+                 gen_ldst_modrm(env, s, modrm, MO_16, OR_TMP0, 0);
+@@ -8027,7 +8324,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+             if (!s->pe || s->vm86)
+                 goto illegal_op;
+             if (s->cpl != 0) {
+-                gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++                gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                    RUNTIME_EXCEPTION_PRIVILEGED);
+             } else {
+                 gen_svm_check_intercept(s, pc_start, SVM_EXIT_TR_WRITE);
+                 gen_ldst_modrm(env, s, modrm, MO_16, OR_TMP0, 0);
+@@ -8143,7 +8441,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                 goto illegal_op;
+             }
+             if (s->cpl != 0) {
+-                gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++                gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                    RUNTIME_EXCEPTION_PRIVILEGED);
+                 break;
+             }
+             tcg_gen_concat_tl_i64(tcg_ctx, s->tmp1_i64, tcg_ctx->cpu_regs[R_EAX],
+@@ -8160,7 +8459,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                 goto illegal_op;
+             }
+             if (s->cpl != 0) {
+-                gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++                gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                    RUNTIME_EXCEPTION_PRIVILEGED);
+                 break;
+             }
+             gen_update_cc_op(s);
+@@ -8185,7 +8485,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                 goto illegal_op;
+             }
+             if (s->cpl != 0) {
+-                gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++                gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                    RUNTIME_EXCEPTION_PRIVILEGED);
+                 break;
+             }
+             gen_update_cc_op(s);
+@@ -8198,7 +8499,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                 goto illegal_op;
+             }
+             if (s->cpl != 0) {
+-                gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++                gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                    RUNTIME_EXCEPTION_PRIVILEGED);
+                 break;
+             }
+             gen_update_cc_op(s);
+@@ -8213,7 +8515,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                 goto illegal_op;
+             }
+             if (s->cpl != 0) {
+-                gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++                gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                    RUNTIME_EXCEPTION_PRIVILEGED);
+                 break;
+             }
+             gen_update_cc_op(s);
+@@ -8227,7 +8530,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                 goto illegal_op;
+             }
+             if (s->cpl != 0) {
+-                gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++                gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                    RUNTIME_EXCEPTION_PRIVILEGED);
+                 break;
+             }
+             gen_update_cc_op(s);
+@@ -8251,7 +8555,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+                 goto illegal_op;
+             }
+             if (s->cpl != 0) {
+-                gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++                gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                    RUNTIME_EXCEPTION_PRIVILEGED);
+                 break;
+             }
+             gen_update_cc_op(s);
+@@ -8261,7 +8566,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+ 
+         CASE_MODRM_MEM_OP(2): /* lgdt */
+             if (s->cpl != 0) {
+-                gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++                gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                    RUNTIME_EXCEPTION_PRIVILEGED);
+                 break;
+             }
+             gen_svm_check_intercept(s, pc_start, SVM_EXIT_GDTR_WRITE);
+@@ -8278,7 +8584,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+ 
+         CASE_MODRM_MEM_OP(3): /* lidt */
+             if (s->cpl != 0) {
+-                gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++                gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                    RUNTIME_EXCEPTION_PRIVILEGED);
+                 break;
+             }
+             gen_svm_check_intercept(s, pc_start, SVM_EXIT_IDTR_WRITE);
+@@ -8323,7 +8630,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+             break;
+         CASE_MODRM_OP(6): /* lmsw */
+             if (s->cpl != 0) {
+-                gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++                gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                    RUNTIME_EXCEPTION_PRIVILEGED);
+                 break;
+             }
+             gen_svm_check_intercept(s, pc_start, SVM_EXIT_WRITE_CR0);
+@@ -8335,7 +8643,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+ 
+         CASE_MODRM_MEM_OP(7): /* invlpg */
+             if (s->cpl != 0) {
+-                gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++                gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                    RUNTIME_EXCEPTION_PRIVILEGED);
+                 break;
+             }
+             gen_update_cc_op(s);
+@@ -8350,7 +8659,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+ #ifdef TARGET_X86_64
+             if (CODE64(s)) {
+                 if (s->cpl != 0) {
+-                    gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++                    gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                        RUNTIME_EXCEPTION_PRIVILEGED);
+                 } else {
+                     tcg_gen_mov_tl(tcg_ctx, s->T0, tcg_ctx->cpu_seg_base[R_GS]);
+                     tcg_gen_ld_tl(tcg_ctx, tcg_ctx->cpu_seg_base[R_GS], tcg_ctx->cpu_env,
+@@ -8386,7 +8696,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+     case 0x108: /* invd */
+     case 0x109: /* wbinvd */
+         if (s->cpl != 0) {
+-            gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++            gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                RUNTIME_EXCEPTION_PRIVILEGED);
+         } else {
+             gen_svm_check_intercept(s, pc_start, (b & 2) ? SVM_EXIT_INVD : SVM_EXIT_WBINVD);
+             /* nothing to do */
+@@ -8714,7 +9025,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+     case 0x120: /* mov reg, crN */
+     case 0x122: /* mov crN, reg */
+         if (s->cpl != 0) {
+-            gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++            gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                RUNTIME_EXCEPTION_PRIVILEGED);
+         } else {
+             modrm = x86_ldub_code(env, s);
+             /* Ignore the mod bits (assume (modrm&0xc0)==0xc0).
+@@ -8768,7 +9080,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+     case 0x121: /* mov reg, drN */
+     case 0x123: /* mov drN, reg */
+         if (s->cpl != 0) {
+-            gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++            gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                RUNTIME_EXCEPTION_PRIVILEGED);
+         } else {
+             modrm = x86_ldub_code(env, s);
+             /* Ignore the mod bits (assume (modrm&0xc0)==0xc0).
+@@ -8802,7 +9115,8 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+         break;
+     case 0x106: /* clts */
+         if (s->cpl != 0) {
+-            gen_exception(s, EXCP0D_GPF, pc_start - s->cs_base);
++            gen_exception_cause(s, EXCP0D_GPF, pc_start - s->cs_base,
++                RUNTIME_EXCEPTION_PRIVILEGED);
+         } else {
+             gen_svm_check_intercept(s, pc_start, SVM_EXIT_WRITE_CR0);
+             gen_helper_clts(tcg_ctx, tcg_ctx->cpu_env);
+@@ -9167,6 +9481,20 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
+         goto unknown_op;
+     }
+ 
++    if (s->uc->win && s->base.is_jmp == DISAS_NEXT) {
++        /* These operations can enter the memory helpers, including loads made
++         * by an instruction helper. The boundary follows the whole instruction. */
++        TCGOp *access = QTAILQ_NEXT(memory_start, link);
++        for (; access; access = QTAILQ_NEXT(access, link)) {
++            if (access->opc == INDEX_op_qemu_ld_i32 ||
++                access->opc == INDEX_op_qemu_ld_i64 ||
++                access->opc == INDEX_op_qemu_st_i32 ||
++                access->opc == INDEX_op_qemu_st_i64 || access->opc == INDEX_op_call) {
++                gen_win_memory_retire(s, tcg_const_tl(tcg_ctx, s->pc - s->cs_base));
++                break;
++            }
++        }
++    }
+     if (insn_hook) {
+         // Unicorn: patch the callback to have the proper instruction size.
+         if (prev_op) {
+@@ -9276,6 +9604,11 @@ void tcg_x86_init(struct uc_struct *uc)
+     }
+ }
+ 
++/**
++ * @brief 按翻译块与 CPU 初始化译码模式、段信息、临时量和倒计时识别状态。
++ * @param dcbase 嵌入本架构译码上下文的基类状态，提供当前翻译块。
++ * @param cpu 提供逻辑 CPU 特性、MMU 配置及 TCG 上下文的 CPU 状态。
++ */
+ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
+ {
+     DisasContext *dc = container_of(dcbase, DisasContext, base);
+@@ -9286,6 +9619,11 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
+ 
+     // unicorn setup
+     dc->uc = cpu->uc;
++#ifdef TARGET_X86_64
++    dc->win_countdown = (win_countdown_t){0};
++    dc->win_countdown_arg = NULL;
++    dc->win_countdown_complete = false;
++#endif
+     dc->pe = (flags >> HF_PE_SHIFT) & 1;
+     dc->code32 = (flags >> HF_CS32_SHIFT) & 1;
+     dc->ss32 = (flags >> HF_SS32_SHIFT) & 1;
+@@ -9350,6 +9688,11 @@ static void i386_tr_tb_start(DisasContextBase *db, CPUState *cpu)
+ {
+ }
+ 
++/**
++ * @brief 记录新指令的恢复位置并清空上一条指令的原子操作标记。
++ * @param dcbase 提供本条指令 PC 和当前条件码类型的译码上下文。
++ * @param cpu 通用译码回调传入的 CPU，实际生成状态由 dcbase 取得。
++ */
+ static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
+ {
+     DisasContext *dc = container_of(dcbase, DisasContext, base);
+@@ -9357,6 +9700,7 @@ static void i386_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
+ 
+     dc->prev_pc = dc->base.pc_next - dc->cs_base;
+     tcg_gen_insn_start(tcg_ctx, dc->base.pc_next, dc->cc_op);
++
+ }
+ 
+ static bool i386_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cpu,
+@@ -9380,6 +9724,11 @@ static bool i386_tr_breakpoint_check(DisasContextBase *dcbase, CPUState *cpu,
+     }
+ }
+ 
++/**
++ * @brief 翻译当前指令并决定是否切分翻译块，接管实例在跨页或下一个退出点前结束本块。
++ * @param dcbase 交付当前指令 PC 并接收后继 PC 与块终止标记的译码上下文。
++ * @param cpu 本块所属的 GUEST 逻辑 CPU。
++ */
+ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+ {
+     DisasContext *dc = container_of(dcbase, DisasContext, base);
+@@ -9408,15 +9757,39 @@ static void i386_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+         dc->base.is_jmp = DISAS_TOO_MANY;
+     } else if ((pc_next - dc->base.pc_first) >= (TARGET_PAGE_SIZE - 32)) {
+         dc->base.is_jmp = DISAS_TOO_MANY;
++    } else if (dc->uc->win && dc->base.is_jmp == DISAS_NEXT &&
++               (uc_addr_is_exit(dc->uc, pc_next) ||
++                (pc_next & TARGET_PAGE_MASK) != (dc->base.pc_first & TARGET_PAGE_MASK))) {
++        /* Stop before decoding the next page or exit. The next block entry
++         * consumes the current execution limits, even on a direct link. */
++        dc->base.is_jmp = DISAS_TOO_MANY;
+     }
+ 
+     dc->base.pc_next = pc_next;
+ }
+ 
++/**
++ * @brief 完成翻译块的续行生成，发布已识别倒计时信息或移除未确认的入口 helper。
++ * @param dcbase 持有当前翻译块、译码结果和倒计时识别状态的上下文。
++ * @param cpu 本块所属的 GUEST 逻辑 CPU，由通用译码回调传入。
++ */
+ static void i386_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+ {
+     DisasContext *dc = container_of(dcbase, DisasContext, base);
+ 
++#ifdef TARGET_X86_64
++    dcbase->tb->win_countdown = (win_countdown_t){0};
++    if (dc->win_countdown_complete) {
++        dcbase->tb->win_countdown = dc->win_countdown;
++    } else if (dc->win_countdown_arg) {
++        TCGContext *tcg_ctx = dc->uc->tcg_ctx;
++        TCGOp *arg = dc->win_countdown_arg;
++
++        /* Keep only the entry helper for a complete loop head. */
++        tcg_op_remove(tcg_ctx, QTAILQ_NEXT(arg, link));
++        tcg_op_remove(tcg_ctx, arg);
++    }
++#endif
+     if (dc->base.is_jmp == DISAS_TOO_MANY) {
+         gen_jmp_im(dc, dc->base.pc_next - dc->cs_base);
+         gen_eob(dc);

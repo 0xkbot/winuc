@@ -1,184 +1,51 @@
-#include "api.h"
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include "qemu/osdep.h"
+#include "uc_priv.h"
+#include "../handler/system.h"
+#include "backend/common/common.h"
+#include "backend/common/trace.h"
+#include "backend/runtime/api/api.h"
+#include "backend/runtime/api/call.h"
+#include "backend/runtime/api/signature.h"
+#include "backend/runtime/context/state.h"
+#include "backend/runtime/execute.h"
+#include "backend/runtime/memory/access.h"
+#include "backend/runtime/memory/region.h"
+#if !defined(_WIN64)
+#include "backend/runtime/wow64/api/api.h"
+#endif
 #include <math.h>
 #include <stdio.h>
+#include "syscall_entry.h"
 
-#define CALL_FORMAT_POINTER_DEPTH 2
+/* 供实际返回时输出日志的一条调用观察记录。 */
+typedef struct call_pending {
+    char * name; /* 名称副本，也是本记录拥有的分配基址。 */
+#if !defined(_WIN64)
+    bool format_via_wow64; /* 为 true 时使用 AMD64 日志路径及签名地址。 */
+    union {
+        const api_signature_t * signature;
+        gaddr_t wow64_signature_address;
+    };
+#else
+    const api_signature_t * signature; /* 借用进程期生成签名，允许为 NULL。 */
+#endif
+    uint8_t * arguments; /* 借用 name 分配内保存的实参字节，可为 NULL。 */
+    gaddr_t return_pc; /* 用于日志匹配的真实帧返回地址或 syscall 原续行。 */
+    gaddr_t result_address; /* 实际 ABI 的隐藏返回缓冲区地址，其余情况为 0。 */
+} call_pending_t;
 
-typedef struct text {
-    char * data;
-    uint64_t length, capacity;
-} text_t;
 typedef struct abi_source {
-    const runtime_cpu_state_t * cpu;
+    const runtime_cpu_state_t *cpu;
     gaddr_t stack;
     bool syscall;
 } abi_source_t;
-typedef enum value_place_kind { VALUE_PLACE_FRAME, VALUE_PLACE_GUEST } value_place_kind_t;
-typedef struct value_place {
-    value_place_kind_t kind;
-    const uint8_t * bytes;
-    gaddr_t address;
-} value_place_t;
 
-uint32_t syscall_number(gaddr_t target)
-{
-    const BYTE * entry = (const BYTE *)(uintptr_t)target;
-    uint32_t number = 0;
-#if defined(_WIN64)
-    /* Both the Windows stub and this project's Wine PE stub load EAX here. */
-    if (entry[0] != 0x4c || entry[1] != 0x8b || entry[2] != 0xd1 || entry[3] != 0xb8)
-        common_failure_fatal("runtime_failure operation=syscall_number target=0x%llx", (unsigned long long)target);
-    memcpy(&number, entry + 4, 4);
-#else
-    /* PE x86 uses MOV EAX, imm32. Wine's PIC template obtains the dispatcher
-     * with CALL/POP before the same MOV; its bytes come from wine/asm.h. */
-    if (entry[0] == 0xb8) memcpy(&number, entry + 1, 4);
-    else if (g_platform_wine && entry[0] == 0xe8 && entry[5] == 0x58
-        && entry[6] == 0x8b && entry[7] == 0x90 && entry[12] == 0xb8)
-        memcpy(&number, entry + 13, 4);
-    else common_failure_fatal("runtime_failure operation=syscall_number target=0x%llx", (unsigned long long)target);
-#endif
-    return number;
-}
-
-static void put(text_t * o, const char * s, uint64_t n)
-{
-    uint64_t needed = o->length + n + 1;
-    if (needed > o->capacity) {
-        uint64_t capacity = o->capacity ? o->capacity * 2 : 128;
-        if (capacity < needed) capacity = needed;
-        char * data = common_alloc(capacity);
-        if (o->length) memcpy(data, o->data, (size_t)o->length);
-        if (o->data) common_free(o->data);
-        o->data = data;
-        o->capacity = capacity;
-    }
-    memcpy(o->data + o->length, s, (size_t)n);
-    o->length += n;
-    o->data[o->length] = 0;
-}
-
-static void put_hex(text_t * o, uint64_t value)
-{
-    char text[32] = {0};
-    int length = snprintf(text, sizeof(text), "0x%llx", (unsigned long long)value);
-    put(o, text, (uint64_t)length);
-}
-
-static void put_signed(text_t * o, int64_t value)
-{
-    char text[32] = {0};
-    int length = snprintf(text, sizeof(text), "%lld", (long long)value);
-    put(o, text, (uint64_t)length);
-}
-
-static void put_float(text_t * o, double value)
-{
-    if (isnan(value)) { put(o, "NaN", 3); return; }
-    if (isinf(value)) {
-        if (signbit(value)) put(o, "-Infinity", 9);
-        else put(o, "Infinity", 8);
-        return;
-    }
-    char text[32] = {0};
-    int length = snprintf(text, sizeof(text), "%.17g", value);
-    put(o, text, (uint64_t)length);
-}
-
-static void put_codepoint(text_t * o, uint32_t code)
-{
-    switch (code) {
-    case '"': put(o, "\\\"", 2); return;
-    case '\\': put(o, "\\\\", 2); return;
-    case '\n': put(o, "\\n", 2); return;
-    case '\r': put(o, "\\r", 2); return;
-    case '\t': put(o, "\\t", 2); return;
-    case '\b': put(o, "\\b", 2); return;
-    case '\f': put(o, "\\f", 2); return;
-    }
-    if (code < 0x20 || (code >= 0xd800 && code <= 0xdfff)) {
-        char escaped[7] = {0};
-        snprintf(escaped, sizeof(escaped), "\\u%04x", (unsigned)code);
-        put(o, escaped, 6);
-    } else {
-        char encoded[4] = {0};
-        unsigned length = 0;
-        if (code < 0x80) { encoded[0] = (char)code; length = 1; }
-        else if (code < 0x800) {
-            encoded[0] = (char)(0xc0 | (code >> 6));
-            encoded[1] = (char)(0x80 | (code & 0x3f)); length = 2;
-        } else if (code < 0x10000) {
-            encoded[0] = (char)(0xe0 | (code >> 12));
-            encoded[1] = (char)(0x80 | ((code >> 6) & 0x3f));
-            encoded[2] = (char)(0x80 | (code & 0x3f)); length = 3;
-        } else {
-            encoded[0] = (char)(0xf0 | (code >> 18));
-            encoded[1] = (char)(0x80 | ((code >> 12) & 0x3f));
-            encoded[2] = (char)(0x80 | ((code >> 6) & 0x3f));
-            encoded[3] = (char)(0x80 | (code & 0x3f)); length = 4;
-        }
-        put(o, encoded, length);
-    }
-}
-
-static void put_wide(text_t * o, const wchar_t * source, uint64_t count)
-{
-    for (uint64_t i = 0; i < count; ++i) {
-        uint16_t first = 0;
-        memcpy(&first, source + i, 2);
-        uint32_t code = first;
-        if (first >= 0xd800 && first <= 0xdbff && i + 1 < count) {
-            uint16_t second = 0;
-            memcpy(&second, source + i + 1, 2);
-            if (second >= 0xdc00 && second <= 0xdfff) {
-                code = 0x10000 + (((uint32_t)first - 0xd800) << 10) + second - 0xdc00;
-                ++i;
-            }
-        }
-        put_codepoint(o, code);
-    }
-}
-
-static void put_text(text_t * o, gaddr_t address, uint64_t unit, uint64_t count)
-{
-    if (unit == 2) {
-        put(o, "L\"", 2);
-        put_wide(o, (const wchar_t *)(uintptr_t)address, count);
-    } else {
-        put(o, "\"", 1);
-        if (count) {
-            /* ACP conversion is local to this formatting call; no entry snapshot is retained. */
-            int length = MultiByteToWideChar(CP_ACP, 0, (const char *)(uintptr_t)address,
-                (int)count, NULL, 0);
-            wchar_t * wide = common_alloc((uint64_t)length * sizeof(wchar_t));
-            MultiByteToWideChar(CP_ACP, 0, (const char *)(uintptr_t)address,
-                (int)count, wide, length);
-            put_wide(o, wide, (uint64_t)length);
-            common_free(wide);
-        }
-    }
-    put(o, "\"", 1);
-}
-
-static void put_string(text_t * o, gaddr_t address, uint64_t unit, uint64_t limit)
-{
-    uint64_t count = 0;
-    while (count < limit) {
-        uint16_t value = 0;
-        memcpy(&value, (const void *)(uintptr_t)(address + count * unit), (size_t)unit);
-        if (value == 0) break;
-        ++count;
-    }
-    put_text(o, address, unit, count);
-}
-
-char * call_format_wide(const wchar_t * source, uint64_t count)
-{
-    text_t text = {0};
-    put_text(&text, (gaddr_t)(uintptr_t)source, 2, count);
-    return text.data;
-}
-
+/** @brief 将 x87 扩展浮点编码转换为日志使用的双精度值。
+ * @param bytes 指向 10 字节扩展浮点值的小端编码。
+ * @return 转换后的双精度值，包含无穷和 NaN。
+ */
 static double x87_to_double(const BYTE * bytes)
 {
     uint64_t significand = 0;
@@ -195,6 +62,12 @@ static double x87_to_double(const BYTE * bytes)
     return (exponent & 0x8000) ? -value : value;
 }
 
+/** @brief 根据当前 ABI 的片段描述组装本次日志使用的逻辑值。
+ * @param source 提供逻辑 CPU、原栈参数区及指令 ABI 标志。
+ * @param location 生成签名提供的有效片段位置。
+ * @param size 输出值的总字节数。
+ * @param frame 容纳 size 字节的调用方缓冲区。
+ */
 static void value_fetch(const abi_source_t * source, const api_abi_location_t * location,
     uint64_t size, uint8_t * frame)
 {
@@ -208,18 +81,17 @@ static void value_fetch(const abi_source_t * source, const api_abi_location_t * 
 #if defined(_WIN64)
             if (source->syscall && index == 1) index = 10;
 #endif
-            memcpy(output, (const uint8_t *)&source->cpu->gpr[index] + piece->source_offset,
-                (size_t)piece->size);
+            const uint8_t *value = (const uint8_t *)&source->cpu->gpr[index];
+            memcpy(output, value + piece->source_offset, (size_t)piece->size);
             break;
         }
-        case API_ABI_VECTOR:
-            for (uint64_t j = 0; j < piece->size; ++j) {
-                uint64_t offset = piece->source_offset + j;
-                output[j] = offset < 16
-                    ? source->cpu->fx[160 + piece->index * 16 + offset]
-                    : source->cpu->ymmh[piece->index * 16 + offset - 16];
-            }
+        case API_ABI_VECTOR: {
+            uint8_t value[32];
+            memcpy(value, source->cpu->fx + 160 + piece->index * 16, 16);
+            memcpy(value + 16, source->cpu->ymmh + piece->index * 16, 16);
+            memcpy(output, value + piece->source_offset, (size_t)piece->size);
             break;
+        }
         case API_ABI_X87: {
             double value = x87_to_double(source->cpu->fx + 32 + piece->index * 16);
             if (piece->size == 4) {
@@ -236,249 +108,72 @@ static void value_fetch(const abi_source_t * source, const api_abi_location_t * 
     }
 }
 
-static void place_read(value_place_t place, uint64_t offset, void * out, uint64_t size)
+/** @brief 为待显示的函数指针定位已监控导出的名称。
+ * @param address 函数指针的实际地址值。
+ * @return 借用至所属模块卸载的名称，无已命名项为 NULL。
+ */
+static const char * function_name(gaddr_t address)
 {
-    switch (place.kind) {
-    case VALUE_PLACE_FRAME: memcpy(out, place.bytes + offset, (size_t)size); break;
-    case VALUE_PLACE_GUEST:
-        memcpy(out, (const void *)(uintptr_t)(place.address + offset), (size_t)size); break;
-    }
+    api_export_t function = {0};
+    return api_match_address(address, &function) ? function.name : NULL;
 }
 
-static value_place_t place_offset(value_place_t place, uint64_t offset)
+/** @brief 按 Windows ANSI 代码页将计数字节转换为 UTF-16。
+ * @param text 待转换的字节字符串。
+ * @param count 实际输入字节数。
+ * @param length 接收产生的 UTF-16 代码单元数。
+ * @return 调用方用 common_free 释放的计数缓冲区。
+ */
+static wchar_t * ansi_to_wide(const char * text, uint64_t count, uint64_t * length)
 {
-    switch (place.kind) {
-    case VALUE_PLACE_FRAME: place.bytes += offset; break;
-    case VALUE_PLACE_GUEST: place.address += offset; break;
-    }
-    return place;
+    int characters = MultiByteToWideChar(CP_ACP, 0, text, (int)count, NULL, 0);
+    wchar_t * wide = common_alloc((uint64_t)characters * sizeof(*wide));
+    MultiByteToWideChar(CP_ACP, 0, text, (int)count, wide, characters);
+    *length = (uint64_t)characters;
+    return wide;
 }
 
-static int64_t sign_extend(uint64_t value, uint64_t bits)
+/** @brief 查询当前格式化 ABI 可表示的应用地址所处系统区段。
+ * @param address 待展开的指针地址。
+ * @param info 查询成功时接收真实内存区段属性。
+ * @return 地址属于应用地址范围且系统查询成功时为 true。
+ */
+static bool format_query_memory(gaddr_t address, MEMORY_BASIC_INFORMATION * info)
 {
-    if (bits == 64) return (int64_t)value;
-    uint64_t sign = UINT64_C(1) << (bits - 1);
-    return (int64_t)((value ^ sign) - sign);
+    if (address < system_application_bounds.minimum || address > system_application_bounds.maximum)
+        return false;
+    return VirtualQuery((const void *)(uintptr_t)address, info, sizeof(*info)) != 0;
 }
 
-static void put_function(text_t * text, gaddr_t address)
+#define CALL_FORMAT_ALLOC common_alloc
+#define CALL_FORMAT_FREE common_free
+#define CALL_FORMAT_STRLEN strlen
+#define CALL_FORMAT_STRCMP strcmp
+#define CALL_FORMAT_SNPRINTF snprintf
+#include "call_format.h"
+#undef CALL_FORMAT_SNPRINTF
+#undef CALL_FORMAT_STRCMP
+#undef CALL_FORMAT_STRLEN
+#undef CALL_FORMAT_FREE
+#undef CALL_FORMAT_ALLOC
+
+/** @brief 将计数的 UTF-16 内容格式化为日志文本。
+ * @param source UTF-16 输入首址。
+ * @param count 要格式化的代码单元数。
+ * @return 带引号的 UTF-8 文本，由调用方用 common_free 释放。
+ */
+char * call_format_wide(const wchar_t * source, uint64_t count)
 {
-    if (address == 0) { put(text, "NULL", 4); return; }
-    put_hex(text, address);
-    const api_export_t * function = api_match(address);
-    if (function && function->name) {
-        put(text, "(", 1); put(text, function->name, strlen(function->name)); put(text, ")", 1);
-    }
+    text_t text = {0};
+    put_text(&text, (gaddr_t)(uintptr_t)source, 2, count);
+    return text.data;
 }
 
-static void format_value(text_t *, value_place_t, const api_value_type_t *, unsigned);
-
-static void format_record(text_t * text, value_place_t place,
-    const api_value_type_t * type, unsigned depth)
-{
-    put(text, "{", 1);
-    bool separated = false;
-    uint16_t text_length = 0;
-    if (type->kind == API_VALUE_ANSI_STRING || type->kind == API_VALUE_UNICODE_STRING) {
-        for (uint64_t i = 0; i < type->count; ++i) {
-            const api_value_field_t * field = &type->fields[i];
-            if (field->name && strcmp(field->name, "Length") == 0)
-                place_read(place, field->bit_offset / 8, &text_length, sizeof(text_length));
-        }
-    }
-    for (uint64_t i = 0; i < type->count; ++i) {
-        const api_value_field_t * field = &type->fields[i];
-        value_place_t member = place_offset(place, field->bit_offset / 8);
-        if (!field->name && field->type->kind == API_VALUE_RECORD) {
-            text_t nested = {0};
-            format_record(&nested, member, field->type, depth);
-            if (nested.length > 2) {
-                if (separated) put(text, ", ", 2);
-                put(text, nested.data + 1, nested.length - 2);
-                separated = true;
-            }
-            common_free(nested.data);
-            continue;
-        }
-        if (separated) put(text, ", ", 2);
-        separated = true;
-        if (field->name) {
-            put(text, field->name, strlen(field->name)); put(text, "=", 1);
-        }
-        if ((type->kind == API_VALUE_ANSI_STRING || type->kind == API_VALUE_UNICODE_STRING)
-            && field->name && strcmp(field->name, "Buffer") == 0) {
-            uintptr_t pointer = 0;
-            place_read(member, 0, &pointer, sizeof(pointer));
-            if (pointer == 0) put(text, "NULL", 4);
-            else {
-                uint64_t unit = type->kind == API_VALUE_UNICODE_STRING ? 2 : 1;
-                put_text(text, pointer, unit, text_length / unit);
-            }
-        } else if (field->bit_offset % 8 || field->bit_size != field->type->size * 8) {
-            uint64_t value = 0;
-            for (uint64_t bit = 0; bit < field->bit_size; ++bit) {
-                uint8_t byte = 0;
-                uint64_t position = field->bit_offset + bit;
-                place_read(place, position / 8, &byte, 1);
-                value |= (uint64_t)((byte >> (position % 8)) & 1) << bit;
-            }
-            if (field->type->kind == API_VALUE_SIGNED)
-                put_signed(text, sign_extend(value, field->bit_size));
-            else put_hex(text, value);
-        } else format_value(text, member, field->type, depth);
-    }
-    put(text, "}", 1);
-}
-
-static void format_value(text_t * text, value_place_t place,
-    const api_value_type_t * type, unsigned depth)
-{
-    uint64_t value = 0;
-    switch (type->kind) {
-    case API_VALUE_SIGNED:
-        place_read(place, 0, &value, type->size);
-        put_signed(text, sign_extend(value, type->size * 8)); break;
-    case API_VALUE_UNSIGNED:
-        place_read(place, 0, &value, type->size); put_hex(text, value); break;
-    case API_VALUE_STATUS: {
-        uint32_t status = 0;
-        char output[11] = {0};
-        place_read(place, 0, &status, 4);
-        snprintf(output, sizeof(output), "0x%08x", (unsigned)status);
-        put(text, output, 10); break;
-    }
-    case API_VALUE_FLOAT: {
-        double number = 0;
-        if (type->size == 4) {
-            float narrow = 0;
-            place_read(place, 0, &narrow, 4); number = narrow;
-        } else place_read(place, 0, &number, 8);
-        put_float(text, number); break;
-    }
-    case API_VALUE_POINTER:
-        place_read(place, 0, &value, type->size);
-        if (!value) put(text, "NULL", 4);
-        else if (depth >= CALL_FORMAT_POINTER_DEPTH || !type->element || !type->element->size)
-            put_hex(text, value);
-        else format_value(text, (value_place_t){VALUE_PLACE_GUEST, NULL, value}, type->element, depth + 1);
-        break;
-    case API_VALUE_FUNCTION_POINTER:
-        place_read(place, 0, &value, type->size); put_function(text, value); break;
-    case API_VALUE_ANSI:
-    case API_VALUE_UTF16:
-        place_read(place, 0, &value, type->size);
-        if (!value) put(text, "NULL", 4);
-        else if (value < 0x10000) { put(text, "#", 1); put_signed(text, (int64_t)value); }
-        else put_string(text, value, type->kind == API_VALUE_UTF16 ? 2 : 1, UINT64_MAX);
-        break;
-    case API_VALUE_RECORD:
-    case API_VALUE_ANSI_STRING:
-    case API_VALUE_UNICODE_STRING:
-        format_record(text, place, type, depth); break;
-    case API_VALUE_ARRAY:
-        if (type->element->kind == API_VALUE_ANSI || type->element->kind == API_VALUE_UTF16) {
-            uint64_t size = type->count * type->element->size;
-            uint8_t * bytes = common_alloc(size);
-            place_read(place, 0, bytes, size);
-            put_string(text, (gaddr_t)(uintptr_t)bytes, type->element->size, type->count);
-            common_free(bytes);
-        } else {
-            put(text, "[", 1);
-            for (uint64_t i = 0; i < type->count; ++i) {
-                if (i) put(text, ", ", 2);
-                format_value(text, place_offset(place, i * type->element->size), type->element, depth);
-            }
-            put(text, "]", 1);
-        }
-        break;
-    case API_VALUE_UNKNOWN:
-    case API_VALUE_UNION:
-        put(text, "[", 1);
-        for (uint64_t i = 0; i < type->size; ++i) {
-            uint8_t byte = 0;
-            char encoded[3] = {0};
-            place_read(place, i, &byte, 1);
-            snprintf(encoded, sizeof(encoded), "%02x", (unsigned)byte);
-            if (i) put(text, " ", 1);
-            put(text, encoded, 2);
-        }
-        put(text, "]", 1); break;
-    }
-}
-
-static uint8_t * call_capture_arguments(const runtime_cpu_state_t * cpu, gaddr_t stack,
-    bool syscall, const api_signature_t * signature)
-{
-    uint64_t size = 0;
-    for (unsigned i = 0; i < signature->count; ++i) size += signature->args[i].value.type->size;
-    if (!size) return NULL;
-    uint8_t * arguments = common_alloc(size);
-    abi_source_t source = {cpu, stack, syscall};
-    uint64_t offset = 0;
-    for (unsigned i = 0; i < signature->count; ++i) {
-        const api_value_spec_t * value = &signature->args[i].value;
-        if (value->location->mode == API_ABI_INDIRECT) {
-            uintptr_t address = 0;
-            value_fetch(&source, value->location, sizeof(address), (uint8_t *)&address);
-            memcpy(arguments + offset, (const void *)address, (size_t)value->type->size);
-        } else value_fetch(&source, value->location, value->type->size, arguments + offset);
-        offset += value->type->size;
-    }
-    return arguments;
-}
-
-static void format_argument(text_t * line, const uint8_t * arguments,
-    const api_signature_t * signature, unsigned index)
-{
-    uint64_t offset = 0;
-    for (unsigned i = 0; i < index; ++i) offset += signature->args[i].value.type->size;
-    const api_parameter_t * parameter = &signature->args[index];
-    const api_value_type_t * type = parameter->value.type;
-    if (parameter->text_extent && (type->kind == API_VALUE_ANSI || type->kind == API_VALUE_UTF16)) {
-        unsigned reference = (unsigned)(parameter->text_extent < 0 ? -parameter->text_extent : parameter->text_extent) - 1;
-        uint64_t reference_offset = 0;
-        for (unsigned i = 0; i < reference; ++i) reference_offset += signature->args[i].value.type->size;
-        uint64_t count = 0, address = 0;
-        memcpy(&count, arguments + reference_offset, (size_t)signature->args[reference].value.type->size);
-        memcpy(&address, arguments + offset, (size_t)type->size);
-        uint64_t unit = type->kind == API_VALUE_UTF16 ? 2 : 1;
-        if (parameter->text_extent < 0) count /= unit;
-        if (address >= 0x10000) { put_text(line, address, unit, count); return; }
-    }
-    format_value(line, (value_place_t){VALUE_PLACE_FRAME, arguments ? arguments + offset : NULL, 0}, type, 0);
-}
-
-static void call_log_complete(const char * name, const api_signature_t * signature,
-    const uint8_t * arguments, gaddr_t result_address, const runtime_cpu_state_t * returned)
-{
-    if (!signature) { trace_log("%s", name); return; }
-    text_t line = {0};
-    put(&line, signature->name, strlen(signature->name));
-    put(&line, "(", 1);
-    for (unsigned i = 0; i < signature->count; ++i) {
-        if (i) put(&line, ", ", 2);
-        format_argument(&line, arguments, signature, i);
-    }
-    put(&line, ")", 1);
-    const api_value_spec_t * result = &signature->ret;
-    if (result->type) {
-        put(&line, " 返回=", sizeof(" 返回=") - 1);
-        if (result->location->mode == API_ABI_INDIRECT) {
-            format_value(&line, (value_place_t){VALUE_PLACE_GUEST, NULL, result_address}, result->type, 0);
-        } else {
-            uint8_t * bytes = common_alloc(result->type->size);
-            abi_source_t source = {returned, 0, false};
-            value_fetch(&source, result->location, result->type->size, bytes);
-            format_value(&line, (value_place_t){VALUE_PLACE_FRAME, bytes, 0}, result->type, 0);
-            common_free(bytes);
-        }
-    }
-    trace_log("%s", line.data);
-    common_free(line.data);
-}
-
-static void record_call(call_state_t * state, const api_export_t * function,
-    const abi_source_t * source, gaddr_t return_pc)
+/** @brief 将已捕获的普通或系统调用观察加入本线程待返回栈。
+ * @param state 持有数组并在需要时扩容的线程调用状态。
+ * @param record 随值传入并将其名称和实参分配移交给调用栈。
+ */
+static void record_append(call_state_t * state, call_pending_t record)
 {
     if (state->pending_count == state->pending_capacity) {
         uint64_t capacity = state->pending_capacity ? state->pending_capacity * 2 : 16;
@@ -489,15 +184,24 @@ static void record_call(call_state_t * state, const api_export_t * function,
         state->pending = pending;
         state->pending_capacity = capacity;
     }
+    state->pending[state->pending_count++] = record;
+}
+
+/** @brief 捕获入口实参与返回观察边界，生成本构建的待返回项。
+ * @param state 接收新条目的本线程日志栈。
+ * @param function 本次真正匹配的导出或服务号函数项。
+ * @param source 本次入口的寄存器和原参数区。
+ * @param return_pc 仅供返回日志匹配的实际续行地址。
+ */
+static void record_call(call_state_t * state, const api_export_t * function,
+    const abi_source_t * source, gaddr_t return_pc)
+{
     const char * name = function->name;
     char ordinal_name[32] = {0};
     if (!name) {
         snprintf(ordinal_name, sizeof(ordinal_name), "#%u", (unsigned)function->ordinal);
         name = ordinal_name;
     }
-    size_t length = strlen(name) + 1;
-    char * copy = common_alloc(length);
-    memcpy(copy, name, length);
     const api_signature_t * signature = function->signature;
     gaddr_t result_address = 0;
     if (signature && signature->ret.type && signature->ret.location->mode == API_ABI_INDIRECT) {
@@ -505,33 +209,180 @@ static void record_call(call_state_t * state, const api_export_t * function,
         value_fetch(source, signature->ret.location, sizeof(pointer), (uint8_t *)&pointer);
         result_address = pointer;
     }
-    state->pending[state->pending_count++] = (call_pending_t){copy, signature,
-        signature ? call_capture_arguments(source->cpu, source->stack, source->syscall, signature) : NULL,
-        return_pc, result_address};
+    uint8_t * arguments = NULL;
+    char * copy = call_capture_data(name, source, signature, common_alloc, &arguments);
+    record_append(state, (call_pending_t){
+        .name = copy,
+        .signature = signature,
+        .arguments = arguments,
+        .return_pc = return_pc,
+        .result_address = result_address,
+    });
 }
 
-void call_prepare(call_state_t * state, runtime_cpu_state_t * context,
+/** @brief 记录已匹配的调用，并按当前入口登记选择已有干预。
+ * @param state 本线程待返回日志栈。
+ * @param cpu 提供本次入口寄存器，只有登记了 hook 才改写其目标 PC。
+ * @param function 本次地址或服务号查询命中的函数项。
+ * @param stack 当前 ABI 的原栈参数区起点。
+ * @param syscall 参数寄存器是否按系统调用指令 ABI 解释。
+ * @param return_pc 实际返回日志匹配使用的边界。
+ */
+static void call_prepare(call_state_t *state, runtime_cpu_state_t *cpu,
     const api_export_t * function, gaddr_t stack, bool syscall, gaddr_t return_pc)
 {
-    if (!function) return;
-    abi_source_t source = {context, stack, syscall};
+    abi_source_t source = {cpu, stack, syscall};
     record_call(state, function, &source, return_pc);
-    if (function->hook) context->pc = function->hook;
+    if (function->hook) cpu->pc = function->hook;
 }
 
-void call_return(call_state_t * state, const runtime_cpu_state_t * returned)
+#if !defined(_WIN64)
+/** @brief 在 PE32 承载下委托 AMD64 单元观察本次原生调用并选取入口。
+ * @param state 接收 AMD64 观察项的同一待返回日志栈。
+ * @param cpu 提供入口寄存器并接收所选 hook 的 GUEST 现场。
+ * @param target 普通调用为真实地址，直接系统调用为实际服务号。
+ * @param syscall 选择地址或服务号的解释方式。
+ * @param return_pc 直接系统调用的原续行地址，普通调用由 AMD64 实际栈取得。
+ */
+static void call_prepare_wow64(call_state_t *state, runtime_cpu_state_t *cpu,
+    gaddr_t target, bool syscall, gaddr_t return_pc)
 {
-    for (uint64_t i = state->pending_count; i != 0; --i) {
-        call_pending_t * record = &state->pending[i - 1];
-        if (record->return_pc != returned->pc) continue;
-        for (uint64_t j = state->pending_count; j > i; --j) {
-            common_free(state->pending[j - 1].name);
-            if (state->pending[j - 1].arguments) common_free(state->pending[j - 1].arguments);
-        }
-        state->pending_count = i - 1;
-        call_log_complete(record->name, record->signature, record->arguments, record->result_address, returned);
-        common_free(record->name);
-        if (record->arguments) common_free(record->arguments);
+    wow64_call_observation_t observation = {0};
+    gaddr_t hook = wow64_call_amd64_api_capture(cpu, target, syscall, return_pc, &observation);
+    if (observation.name) {
+        record_append(state, (call_pending_t){
+            .name = (char *)(uintptr_t)observation.name,
+            .format_via_wow64 = true,
+            .wow64_signature_address = observation.signature,
+            .arguments = (uint8_t *)(uintptr_t)observation.arguments,
+            .return_pc = observation.return_pc,
+            .result_address = observation.result_address,
+        });
+    }
+    if (hook) cpu->pc = hook;
+}
+
+#endif
+
+/** @brief 从实际普通调用帧取得返回地址及栈参数位置，按目标查询观察项。
+ * @param state 接收本次待返回日志的本线程状态。
+ * @param uc 提供当前 GUEST 的逻辑 CPU 和模式。
+ * @param cpu 包含实际原调用目标及 SP，命中干预时更新 PC。
+ */
+void call_prepare_ordinary(call_state_t *state, uc_engine *uc, runtime_cpu_state_t *cpu)
+{
+#if !defined(_WIN64)
+    if (uc_win_guest_is_amd64(uc)) {
+        call_prepare_wow64(state, cpu, cpu->pc, false, 0);
         return;
     }
+#endif
+    api_export_t function = {0};
+    if (!api_match_address(cpu->pc, &function)) return;
+    uintptr_t return_pc = 0;
+    memcpy(&return_pc, (const void *)(uintptr_t)cpu->gpr[4], sizeof(return_pc));
+#if defined(_WIN64)
+    gaddr_t stack = cpu->gpr[4] + 0x28;
+#else
+    gaddr_t stack = cpu->gpr[4] + 4;
+#endif
+    call_prepare(state, cpu, &function, stack, false, return_pc);
+}
+
+/** @brief 消费当前指令退出，按实际模式选择已有 handler、原地址或生成入口。
+ * @param state 与普通调用共用的待返回日志记录栈。
+ * @param uc 提供指令种类、原续行和逻辑寄存器。
+ * @param cpu 提供原系统调用编号与地址，接收所选 PC 和需要的 AMD64 RCX。
+ */
+void call_prepare_syscall(call_state_t *state, uc_engine *uc, runtime_cpu_state_t *cpu)
+{
+    gaddr_t pc = cpu->pc;
+    gaddr_t next_pc = uc->win_exit.syscall.next_pc;
+    uint32_t number = (uint32_t)cpu->gpr[0];
+#if defined(_WIN64)
+    bool amd64 = true;
+    api_export_t function = {0};
+    if (api_match_syscall(number, &function))
+        call_prepare(state, cpu, &function, cpu->gpr[4] + 0x28, true, next_pc);
+#else
+    runtime_syscall_gate_t gate = uc->win_exit.syscall.gate;
+    bool amd64 = gate == RUNTIME_GATE_SYSCALL;
+    if (amd64) {
+        call_prepare_wow64(state, cpu, number, true, next_pc);
+    } else {
+        gaddr_t stack = (uint32_t)(cpu->gpr[2] + (gate == RUNTIME_GATE_SYSENTER ? 8 : 0));
+        api_export_t function = {0};
+        if (api_match_syscall(number, &function))
+            call_prepare(state, cpu, &function, stack, true, next_pc);
+    }
+#endif
+    if (cpu->pc != pc) {
+        /* SYSCALL supplies its continuation in RCX, separate from the R10 argument. */
+        if (amd64) cpu->gpr[1] = next_pc;
+        return;
+    }
+    region_info_t region = {0};
+    if (!region_lookup(pc, &region) || !region.current_x || region.host_x) return;
+    cpu->pc = syscall_entry_emit(pc, next_pc, amd64);
+}
+
+/** @brief 按入口保存的数据和实际返回现场产生一条调用日志。
+ * @param record 已按真实返回 PC 匹配的待返回项。
+ * @param cpu 已合入 Uc 的实际返回现场。
+ */
+static void call_log_complete(const call_pending_t *record, const runtime_cpu_state_t *cpu)
+{
+    char * line = NULL;
+#if !defined(_WIN64)
+    if (record->format_via_wow64) {
+        if (record->wow64_signature_address) {
+            line = wow64_call_amd64_api_format(cpu, record->wow64_signature_address,
+                record->arguments, record->result_address);
+        }
+    } else
+#endif
+    if (record->signature) {
+        abi_source_t source = {cpu, 0, false};
+        line = format_call(record->signature, record->arguments, record->result_address, &source).data;
+    }
+    trace_log("%s", line ? line : record->name);
+    if (line) common_free(line);
+}
+
+/** @brief 释放待返回记录拥有的名称和实参数据块。
+ * @param record 提供自有分配基址的待返回项。
+ */
+static void record_release(call_pending_t * record)
+{
+    common_free(record->name);
+}
+
+/** @brief 从待返回栈逆序匹配实际 PC，打印命中记录并释放其上不再保留的项。
+ * @param state 本线程待返回记录栈。
+ * @param cpu 提供实际返回 PC 和返回寄存器。
+ */
+void call_return(call_state_t *state, const runtime_cpu_state_t *cpu)
+{
+    if (!state->pending_count) return;
+    for (uint64_t i = state->pending_count; i != 0; --i) {
+        call_pending_t * record = &state->pending[i - 1];
+        if (record->return_pc != cpu->pc) continue;
+        for (uint64_t j = state->pending_count; j > i; --j)
+            record_release(&state->pending[j - 1]);
+        state->pending_count = i - 1;
+        call_log_complete(record, cpu);
+        record_release(record);
+        return;
+    }
+}
+
+/** @brief 回收本线程待返回记录和数组，然后清零该调用状态。
+ * @param state 要释放的调用日志状态。
+ */
+void call_close(call_state_t * state)
+{
+    for (uint64_t i = 0; i < state->pending_count; ++i)
+        record_release(&state->pending[i]);
+    if (state->pending) common_free(state->pending);
+    *state = (call_state_t){0};
 }

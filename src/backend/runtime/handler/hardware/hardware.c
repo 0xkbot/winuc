@@ -1,14 +1,25 @@
 #include "hardware.h"
-#include "../../runtime.h"
 #include <string.h>
 #include <wchar.h>
 #include <stdio.h>
-#include <winioctl.h>
+#include "backend/common/common.h"
+#include "backend/common/trace.h"
+#include "backend/runtime/execute.h"
+#include "backend/runtime/thread.h"
 
+/**
+ * @brief 按当前系统代码页编码 UTF-16 数据。
+ * @param output 多字节输出缓冲区。
+ * @param capacity 输出容量，单位为字节。
+ * @param written 接收实际写入字节数。
+ * @param input 源 UTF-16 数据。
+ * @param input_bytes 输入数据字节数。
+ * @return Windows 编码操作的 NTSTATUS。
+ */
 NTSYSAPI NTSTATUS NTAPI RtlUnicodeToMultiByteN(PCHAR output, ULONG capacity,
     PULONG written, PCWCH input, ULONG input_bytes);
 
-const hardware_profile_t g_hardware_profile = {
+const hardware_profile_t hardware_profile = {
     .memory_bytes = 32ULL * 1024 * 1024 * 1024,
     .available_memory_bytes = 24ULL * 1024 * 1024 * 1024,
     .disk_bytes = 2000000000000ULL, .free_disk_bytes = 1000000000000ULL,
@@ -42,52 +53,68 @@ const hardware_profile_t g_hardware_profile = {
     }
 };
 
+/**
+ * @brief 计算覆盖连续编号所需的二进制位数。
+ * @param count 待编号的项目数。
+ * @return 可表示从零开始的全部项目编号的最小位宽。
+ */
 static unsigned id_bits(unsigned count)
 {
     unsigned bits = 0;
     while ((1u << bits) < count) ++bits;
     return bits;
 }
-static unsigned smt_bits(void) { return id_bits(g_hardware_profile.performance_threads); }
+/** @brief 返回每个 P 核逻辑线程编号所占的位数。 */
+static unsigned smt_bits(void) { return id_bits(hardware_profile.performance_threads); }
+/** @brief 返回全部物理核心编号所占的位数。 */
 static unsigned core_bits(void)
 {
-    return id_bits(g_hardware_profile.performance_cores + g_hardware_profile.efficiency_cores);
+    return id_bits(hardware_profile.performance_cores + hardware_profile.efficiency_cores);
 }
-const hardware_cache_profile_t *hardware_scope_l2(hardware_cache_scope_t scope)
-{
-    for (unsigned i = 0; i < 7; ++i)
-        if (g_hardware_profile.caches[i].scope == scope && g_hardware_profile.caches[i].level == 2)
-            return &g_hardware_profile.caches[i];
-    __builtin_unreachable();
-}
+/**
+ * @brief 为确定性缓存参数叶编码 P 核或封装缓存规格。
+ * @param sub 缓存子叶号，等于或大于四时保留调用方预先清零的结果。
+ * @param out 接收 EAX、EBX、ECX、EDX 四个值。
+ */
 static void cpuid_cache(unsigned sub, unsigned out[4])
 {
     if (sub >= 4) return;
-    const hardware_cache_profile_t *c = &g_hardware_profile.caches[sub == 3 ? 6 : sub];
+    const hardware_cache_profile_t *c = &hardware_profile.caches[sub == 3 ? 6 : sub];
     unsigned type = c->type == CacheData ? 1 : c->type == CacheInstruction ? 2 : 3;
     unsigned sharing = sub == 3 ? (1u << (smt_bits() + core_bits())) : (1u << smt_bits());
     out[0] = type | (c->level << 5) | 0x100 | ((sharing - 1) << 14)
-        | ((g_hardware_profile.performance_cores + g_hardware_profile.efficiency_cores - 1) << 26);
-    out[1] = (g_hardware_profile.cache_line_bytes - 1) | ((c->ways - 1) << 22);
-    out[2] = c->bytes / (c->ways * g_hardware_profile.cache_line_bytes) - 1;
+        | ((hardware_profile.performance_cores + hardware_profile.efficiency_cores - 1) << 26);
+    out[1] = (hardware_profile.cache_line_bytes - 1) | ((c->ways - 1) << 22);
+    out[2] = c->bytes / (c->ways * hardware_profile.cache_line_bytes) - 1;
     out[3] = sub == 3 ? 4 : 0;
 }
+/**
+ * @brief 为扩展拓扑叶编码 SMT 层、核心层及层级终止。
+ * @param sub 待查询的拓扑子叶号。
+ * @param out 接收四个寄存器值，未赋值的字段沿用调用方清零值。
+ */
 static void cpuid_topology(unsigned sub, unsigned out[4])
 {
     out[2] = sub;
     if (sub == 0) {
-        out[0] = smt_bits(); out[1] = g_hardware_profile.performance_threads; out[2] |= 0x100;
+        out[0] = smt_bits(); out[1] = hardware_profile.performance_threads; out[2] |= 0x100;
     } else if (sub == 1) {
         out[0] = smt_bits() + core_bits(); out[1] = hardware_logical_processors(); out[2] |= 0x200;
     }
 }
+/**
+ * @brief 按 CPUID 叶和子叶合成固定画像，对需要实际支持的能力取型号与宿主能力交集。
+ * @param leaf CPUID 请求叶号，超出画像范围时改按最高基本叶处理。
+ * @param sub CPUID 子叶号，随查询传给型号和宿主。
+ * @param regs 输入原始型号的 EAX、EBX、ECX、EDX，原位接收画像结果。
+ */
 void hardware_cpuid(unsigned leaf, unsigned sub, unsigned *regs)
 {
-    if ((leaf > g_hardware_profile.cpuid_max_basic && leaf < 0x80000000u)
-        || leaf > g_hardware_profile.cpuid_max_extended) {
-        leaf = g_hardware_profile.cpuid_max_basic;
+    if ((leaf > hardware_profile.cpuid_max_basic && leaf < 0x80000000u)
+        || leaf > hardware_profile.cpuid_max_extended) {
+        leaf = hardware_profile.cpuid_max_basic;
         runtime_host_tls_t *tls = common_thread_tls();
-        uc_win_x86_cpuid(tls->record->runtime_thread_uc, leaf, sub, regs);
+        uc_win_cpuid(tls->record.uc, leaf, sub, regs);
     }
     unsigned model[4] = {regs[0], regs[1], regs[2], regs[3]};
     unsigned host[4] = {0};
@@ -95,14 +122,14 @@ void hardware_cpuid(unsigned leaf, unsigned sub, unsigned *regs)
     memset(regs, 0, 4 * sizeof(*regs));
     switch (leaf) {
     case 0:
-        regs[0] = g_hardware_profile.cpuid_max_basic;
-        memcpy(&regs[1], g_hardware_profile.cpu_vendor, 4);
-        memcpy(&regs[3], g_hardware_profile.cpu_vendor + 4, 4);
-        memcpy(&regs[2], g_hardware_profile.cpu_vendor + 8, 4);
+        regs[0] = hardware_profile.cpuid_max_basic;
+        memcpy(&regs[1], hardware_profile.cpu_vendor, 4);
+        memcpy(&regs[3], hardware_profile.cpu_vendor + 4, 4);
+        memcpy(&regs[2], hardware_profile.cpu_vendor + 8, 4);
         break;
     case 1:
-        regs[0] = g_hardware_profile.cpu_signature;
-        regs[1] = (hardware_logical_processors() << 16) | ((g_hardware_profile.cache_line_bytes / 8) << 8);
+        regs[0] = hardware_profile.cpu_signature;
+        regs[1] = (hardware_logical_processors() << 16) | ((hardware_profile.cache_line_bytes / 8) << 8);
         regs[2] = model[2] & host[2] & ~((1u << 31) | (1u << 28) | (1u << 12) | (1u << 29));
         regs[3] = (model[3] & host[3]) | (1u << 28);
         break;
@@ -124,27 +151,33 @@ void hardware_cpuid(unsigned leaf, unsigned sub, unsigned *regs)
         if (sub == 0) { regs[0] &= host[0]; regs[3] &= host[3]; }
         else if (sub == 1) { regs[0] &= host[0]; regs[2] &= host[2]; regs[3] &= host[3]; }
         break;
-    case 0x15: regs[0] = 1; regs[1] = g_hardware_profile.cpu_mhz; regs[2] = 1000000; break;
-    case 0x16: regs[0] = g_hardware_profile.cpu_mhz; regs[1] = g_hardware_profile.cpu_max_mhz; regs[2] = g_hardware_profile.cpu_bus_mhz; break;
+    case 0x15: regs[0] = 1; regs[1] = hardware_profile.cpu_mhz; regs[2] = 1000000; break;
+    case 0x16: regs[0] = hardware_profile.cpu_mhz; regs[1] = hardware_profile.cpu_max_mhz; regs[2] = hardware_profile.cpu_bus_mhz; break;
     case 0x1a: regs[0] = 0x40000000; break;
-    case 0x80000000: regs[0] = g_hardware_profile.cpuid_max_extended; break;
+    case 0x80000000: regs[0] = hardware_profile.cpuid_max_extended; break;
     case 0x80000001:
         regs[2] = model[2] & host[2]; regs[3] = model[3] & host[3];
         regs[2] &= ~((1u << 11) | (1u << 16));
         break;
     case 0x80000002: case 0x80000003: case 0x80000004:
-        memcpy(regs, g_hardware_profile.cpu_brand + (leaf - 0x80000002) * 16, 16); break;
+        memcpy(regs, hardware_profile.cpu_brand + (leaf - 0x80000002) * 16, 16); break;
     case 0x80000006:
-        regs[2] = ((hardware_scope_l2(HW_CACHE_PERFORMANCE)->bytes / 1024) << 16) | 0x7000 | g_hardware_profile.cache_line_bytes; break;
+        regs[2] = ((hardware_scope_l2(HW_CACHE_PERFORMANCE)->bytes / 1024) << 16) | 0x7000 | hardware_profile.cache_line_bytes; break;
     case 0x80000007: regs[3] = 1u << 8; break;
     case 0x80000008:
         regs[0] = model[0]; regs[1] = model[1] & host[1]; regs[3] = model[3] & host[3]; break;
     }
 }
+/**
+ * @brief 从当前线程的 Uc 获取 CPUID 型号原始数据，再向同一组结果应用画像。
+ * @param leaf 待查询的 CPUID 叶号。
+ * @param sub 待查询的 CPUID 子叶号。
+ * @param regs 由调用方提供的四格结果缓冲区，依序写入 EAX、EBX、ECX、EDX。
+ */
 void hardware_query_cpuid(unsigned leaf, unsigned sub, unsigned *regs)
 {
     runtime_host_tls_t *tls = common_thread_tls();
-    uc_win_x86_cpuid(tls->record->runtime_thread_uc, leaf, sub, regs);
+    uc_win_cpuid(tls->record.uc, leaf, sub, regs);
     hardware_cpuid(leaf, sub, regs);
 }
 static const struct { DWORD feature; unsigned leaf, reg, bit; } instructions[] = {
@@ -161,6 +194,11 @@ static const struct { DWORD feature; unsigned leaf, reg, bit; } instructions[] =
     {PF_SSE4_2_INSTRUCTIONS_AVAILABLE, 1, 2, 20}, {PF_AVX_INSTRUCTIONS_AVAILABLE, 1, 2, 28},
     {PF_AVX2_INSTRUCTIONS_AVAILABLE, 7, 1, 5}, {PF_AVX512F_INSTRUCTIONS_AVAILABLE, 7, 1, 16},
 };
+/**
+ * @brief 按 Windows 可用性和画像 CPUID 回答处理器特性查询。
+ * @param feature 待查询的 Windows PF_* 特性编号。
+ * @return 当前环境报告可用时返回 TRUE。
+ */
 BOOL hardware_processor_feature(DWORD feature)
 {
     if (!IsProcessorFeaturePresent(feature)) return FALSE;
@@ -173,6 +211,7 @@ BOOL hardware_processor_feature(DWORD feature)
     }
     return IsProcessorFeaturePresent(feature);
 }
+/** @brief 向当前进程的 PEB 发布画像逻辑处理器总数，PE32 同时更新 WoW64 的原生 PEB。 */
 void hardware_init(void)
 {
     BYTE *teb = (BYTE *)NtCurrentTeb();
@@ -187,35 +226,10 @@ void hardware_init(void)
     *(ULONG *)((BYTE *)(uintptr_t)native_peb + 0xb8) = hardware_logical_processors();
 #endif
 }
-char *hardware_utf8(const wchar_t *text)
-{
-    uint64_t count = wcslen(text), at = 0;
-    char *out = common_alloc(count * 6 + 1);
-    for (uint64_t i = 0; i < count; ++i) {
-        unsigned code = (uint16_t)text[i];
-        if (code >= 0xd800 && code <= 0xdbff && i + 1 < count
-            && (uint16_t)text[i + 1] >= 0xdc00 && (uint16_t)text[i + 1] <= 0xdfff) {
-            code = 0x10000 + ((code - 0xd800) << 10) + ((uint16_t)text[++i] - 0xdc00);
-        } else if (code >= 0xd800 && code <= 0xdfff) {
-            static const char hex[] = "0123456789ABCDEF";
-            out[at++] = '\\'; out[at++] = 'u';
-            for (int shift = 12; shift >= 0; shift -= 4) out[at++] = hex[(code >> shift) & 15];
-            continue;
-        }
-        if (code < 0x80) out[at++] = (char)code;
-        else if (code < 0x800) {
-            out[at++] = (char)(0xc0 | (code >> 6)); out[at++] = (char)(0x80 | (code & 63));
-        } else if (code < 0x10000) {
-            out[at++] = (char)(0xe0 | (code >> 12)); out[at++] = (char)(0x80 | ((code >> 6) & 63));
-            out[at++] = (char)(0x80 | (code & 63));
-        } else {
-            out[at++] = (char)(0xf0 | (code >> 18)); out[at++] = (char)(0x80 | ((code >> 12) & 63));
-            out[at++] = (char)(0x80 | ((code >> 6) & 63)); out[at++] = (char)(0x80 | (code & 63));
-        }
-    }
-    out[at] = 0;
-    return out;
-}
+/**
+ * @brief 将已生成的注册表字符串转换为系统 ANSI 编码。
+ * @param value 字符串内容及字节长度会原位更新的画像值，类型字段保留原值。
+ */
 void hardware_value_ansi(hardware_value_t *value)
 {
     if (value->type != REG_SZ && value->type != REG_EXPAND_SZ && value->type != REG_MULTI_SZ) return;
@@ -223,88 +237,37 @@ void hardware_value_ansi(hardware_value_t *value)
     ULONG count = 0;
     NTSTATUS status = RtlUnicodeToMultiByteN(bytes, sizeof(bytes), &count,
         (const WCHAR *)value->bytes, value->length);
-    if (status < 0) common_failure_fatal("RtlUnicodeToMultiByteN status=0x%08lx", (ULONG)status);
+    if (status < 0) trace_failure_fatal("RtlUnicodeToMultiByteN status=0x%08lx", (ULONG)status);
     memcpy(value->bytes, bytes, count); value->length = count;
 }
+/**
+ * @brief 按画像 PCI 四元组格式化显卡硬件 ID。
+ * @param id 接收零结尾 ID 的 128 宽字符缓冲区。
+ */
 void hardware_gpu_id(wchar_t id[128])
 {
-    swprintf(id, 128, L"PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X", g_hardware_profile.gpu_vendor_id,
-        g_hardware_profile.gpu_device_id, g_hardware_profile.gpu_subsystem_id, g_hardware_profile.gpu_revision);
+    swprintf(id, 128, L"PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X", hardware_profile.gpu_vendor_id,
+        hardware_profile.gpu_device_id, hardware_profile.gpu_subsystem_id, hardware_profile.gpu_revision);
 }
-void hardware_disk_id(wchar_t id[128]) { swprintf(id, 128, L"SCSI\\Disk%ls", g_hardware_profile.disk_model); }
+/**
+ * @brief 按画像磁盘型号格式化 SCSI 硬件 ID。
+ * @param id 接收零结尾 ID 的 128 宽字符缓冲区。
+ */
+void hardware_disk_id(wchar_t id[128]) { swprintf(id, 128, L"SCSI\\Disk%ls", hardware_profile.disk_model); }
+/**
+ * @brief 按磁盘型号和序列号格式化 SCSI 实例 ID。
+ * @param id 接收零结尾实例 ID 的 128 宽字符缓冲区。
+ */
 void hardware_disk_instance_id(wchar_t id[128])
 {
-    swprintf(id, 128, L"SCSI\\Disk%ls\\%ls", g_hardware_profile.disk_model, g_hardware_profile.disk_serial);
+    swprintf(id, 128, L"SCSI\\Disk%ls\\%ls", hardware_profile.disk_model, hardware_profile.disk_serial);
 }
+/**
+ * @brief 将 CPUID 签名中的系列、型号和步进格式化为注册表处理器标识。
+ * @param id 接收零结尾标识的 256 宽字符缓冲区。
+ */
 void hardware_cpu_id(wchar_t id[256])
 {
     swprintf(id, 256, L"Intel64 Family %u Model %u Stepping %u", hardware_signature_family(), hardware_signature_model(),
-        g_hardware_profile.cpu_signature & 15);
-}
-static void geometry(DISK_GEOMETRY *output)
-{
-    output->Cylinders.QuadPart = (LONGLONG)(g_hardware_profile.disk_bytes / (g_hardware_profile.disk_bytes_per_sector
-        * g_hardware_profile.disk_tracks_per_cylinder * g_hardware_profile.disk_sectors_per_track));
-    output->MediaType = FixedMedia; output->TracksPerCylinder = g_hardware_profile.disk_tracks_per_cylinder;
-    output->SectorsPerTrack = g_hardware_profile.disk_sectors_per_track; output->BytesPerSector = g_hardware_profile.disk_bytes_per_sector;
-}
-static ULONG descriptor_string(BYTE *bytes, ULONG offset, const wchar_t *text)
-{
-    ULONG count = 0;
-    NTSTATUS status = RtlUnicodeToMultiByteN((char *)bytes + offset, 512 - offset, &count,
-        text, (ULONG)((wcslen(text) + 1) * sizeof(WCHAR)));
-    if (status < 0) common_failure_fatal("RtlUnicodeToMultiByteN storage status=0x%08lx", (ULONG)status);
-    return offset + count;
-}
-bool hardware_device_output(ULONG control, const void *input, void *output, ULONG capacity,
-    NTSTATUS *status, uint64_t *bytes)
-{
-    union { BYTE bytes[512]; DISK_GEOMETRY_EX geometry; STORAGE_READ_CAPACITY capacity; } local = {0};
-    ULONG size = 0; bool descriptor = false;
-    if (control == IOCTL_DISK_GET_DRIVE_GEOMETRY) { geometry(&local.geometry.Geometry); size = sizeof(DISK_GEOMETRY); }
-    else if (control == IOCTL_DISK_GET_DRIVE_GEOMETRY_EX) {
-        geometry(&local.geometry.Geometry); local.geometry.DiskSize.QuadPart = (LONGLONG)g_hardware_profile.disk_bytes;
-        size = offsetof(DISK_GEOMETRY_EX, Data);
-    } else if (control == IOCTL_DISK_GET_LENGTH_INFO) {
-        ((GET_LENGTH_INFORMATION *)local.bytes)->Length.QuadPart = (LONGLONG)g_hardware_profile.disk_bytes;
-        size = sizeof(GET_LENGTH_INFORMATION);
-    } else if (control == IOCTL_STORAGE_READ_CAPACITY) {
-        local.capacity.Version = sizeof(STORAGE_READ_CAPACITY); local.capacity.Size = sizeof(STORAGE_READ_CAPACITY);
-        local.capacity.BlockLength = g_hardware_profile.disk_bytes_per_sector;
-        local.capacity.NumberOfBlocks.QuadPart = (LONGLONG)(g_hardware_profile.disk_bytes / g_hardware_profile.disk_bytes_per_sector);
-        local.capacity.DiskLength.QuadPart = (LONGLONG)g_hardware_profile.disk_bytes; size = sizeof(STORAGE_READ_CAPACITY);
-    } else if (control == IOCTL_STORAGE_QUERY_PROPERTY) {
-        STORAGE_PROPERTY_QUERY query = {0}; memcpy(&query, input, offsetof(STORAGE_PROPERTY_QUERY, AdditionalParameters));
-        if (query.QueryType != PropertyStandardQuery) return false;
-        if (query.PropertyId == StorageDeviceProperty) {
-            STORAGE_DEVICE_DESCRIPTOR *d = (STORAGE_DEVICE_DESCRIPTOR *)local.bytes;
-            d->Version = sizeof(*d); d->DeviceType = 0; d->CommandQueueing = TRUE; d->BusType = BusTypeNvme;
-            ULONG offset = sizeof(*d);
-            d->VendorIdOffset = offset; offset = descriptor_string(local.bytes, offset, g_hardware_profile.disk_manufacturer);
-            d->ProductIdOffset = offset; offset = descriptor_string(local.bytes, offset, g_hardware_profile.disk_model);
-            d->ProductRevisionOffset = offset; offset = descriptor_string(local.bytes, offset, g_hardware_profile.disk_firmware);
-            d->SerialNumberOffset = offset; offset = descriptor_string(local.bytes, offset, g_hardware_profile.disk_serial);
-            d->Size = offset; size = offset; descriptor = true;
-        } else if (query.PropertyId == StorageAccessAlignmentProperty) {
-            STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR *d = (STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR *)local.bytes;
-            d->Version = sizeof(*d); d->Size = sizeof(*d); d->BytesPerLogicalSector = g_hardware_profile.disk_bytes_per_sector;
-            d->BytesPerPhysicalSector = g_hardware_profile.disk_bytes_per_sector; size = sizeof(*d);
-        } else if (query.PropertyId == StorageAdapterProperty) {
-            STORAGE_ADAPTER_DESCRIPTOR *d = (STORAGE_ADAPTER_DESCRIPTOR *)local.bytes;
-            d->Version = sizeof(*d); d->Size = sizeof(*d); d->MaximumTransferLength = 1024 * 1024;
-            d->MaximumPhysicalPages = 256; d->AlignmentMask = 0; d->CommandQueueing = TRUE;
-            d->BusType = BusTypeNvme; d->BusMajorVersion = 1; d->BusMinorVersion = 4; size = sizeof(*d);
-        } else if (query.PropertyId == StorageDeviceSeekPenaltyProperty) {
-            DEVICE_SEEK_PENALTY_DESCRIPTOR *d = (DEVICE_SEEK_PENALTY_DESCRIPTOR *)local.bytes;
-            d->Version = sizeof(*d); d->Size = sizeof(*d); d->IncursSeekPenalty = FALSE; size = sizeof(*d);
-        } else return false;
-    } else return false;
-    *bytes = 0;
-    if (descriptor && capacity == sizeof(STORAGE_DESCRIPTOR_HEADER)) {
-        memcpy(output, local.bytes, capacity); *bytes = capacity; *status = 0;
-    } else if (descriptor && capacity < size) {
-        memcpy(output, local.bytes, capacity); *bytes = capacity; *status = (NTSTATUS)0x80000005;
-    } else if (capacity < size) *status = (NTSTATUS)0xc0000023;
-    else { memcpy(output, local.bytes, size); *bytes = size; *status = 0; }
-    return true;
+        hardware_profile.cpu_signature & 15);
 }

@@ -1,0 +1,31 @@
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+index a989f99..740994c 100644
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -680,6 +680,12 @@ NTSTATUS WINAPI wow64_NtClose( UINT *args )
+ /**********************************************************************
+  *           wow64_NtContinueEx
+  */
++/**
++ * @brief 安装 WoW64 用户现场，并在现场地址匹配系统保存的 APC 帧时交回对应原生续行。
++ * APC 回调中间提交的其它现场沿普通用户续行处理，保留 APC 链供原分派帧完成等待。
++ * @param args 32 位调用现场的参数区，依次提供用户 CONTEXT 地址以及 KCONTINUE_ARGUMENT 指针或传统 alert 标志。
++ * @return 普通续行路径沿用输入现场的返回寄存器值，匹配 APC 时由原生 NtContinueEx 消费续行。
++ */
+ NTSTATUS WINAPI wow64_NtContinueEx( UINT *args )
+ {
+     void *context = get_ptr( &args );
+@@ -692,8 +698,11 @@ NTSTATUS WINAPI wow64_NtContinueEx( UINT *args )
+     pBTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, context );
+ 
+     while (frame && frame->wow_context != context) frame = frame->prev_frame;
+-    NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST] = frame ? frame->prev_frame : NULL;
+-    if (frame) NtContinueEx( frame->context, cont_args );
++    if (frame)
++    {
++        NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST] = frame->prev_frame;
++        NtContinueEx( frame->context, cont_args );
++    }
+ 
+     if ((UINT_PTR)cont_args > 0xff)
+         alertable = cont_args->ContinueFlags & KCONTINUE_FLAG_TEST_ALERT;

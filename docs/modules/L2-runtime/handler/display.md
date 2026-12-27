@@ -19,7 +19,16 @@ static BOOL WINAPI hook_user32_enum_display_devices_w(LPCWSTR device, DWORD inde
 static BOOL WINAPI hook_user32_enum_display_devices_a(LPCSTR device, DWORD index, PDISPLAY_DEVICEA output, DWORD flags);
 ```
 
-静态登记遵循 [API_EXPORT 与 API_EXPORT_MODULE](../api.md#函数项与静态登记接口)。
+登记和原目标读取使用同一个具名槽。 [静态登记接口](../api.md#函数项与静态登记接口)
+
+```c
+enum {
+    DISPLAY_ENUM_DEVICES_W,
+    DISPLAY_ENUM_DEVICES_A,
+    DISPLAY_USER32_EXPORT_COUNT,
+};
+static api_export_define_t user32_exports[DISPLAY_USER32_EXPORT_COUNT];
+```
 
 ## 3 执行流程
 
@@ -33,7 +42,7 @@ flowchart TD
     DEVICE -->|是| ORIGINAL["原 EnumDisplayDevicesW / A<br/>返回真实子设备枚举结果"]
     DEVICE -->|否| INDEX{"index 是否为 0？"}
     INDEX -->|否| END["FALSE：固定顶层枚举结束"]
-    INDEX -->|是| BUILD["本次 DISPLAY_DEVICE 局部输出<br/>g_hardware_profile.gpu；hardware_gpu_id<br/>A 入口按 ACP 转换"]
+    INDEX -->|是| BUILD["本次 DISPLAY_DEVICE 局部输出<br/>hardware_profile.gpu；hardware_gpu_id<br/>A 入口按 ACP 转换"]
     BUILD --> OUTPUT["按调用方 cb 复制输出<br/>返回 TRUE"]
 ```
 

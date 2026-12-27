@@ -1,0 +1,40 @@
+diff --git a/qemu/target/i386/cpu.h b/qemu/target/i386/cpu.h
+index 10d93b8..cf5bccd 100644
+--- a/qemu/target/i386/cpu.h
++++ b/qemu/target/i386/cpu.h
+@@ -998,6 +998,7 @@ typedef uint64_t FeatureWordArray[FEATURE_WORDS];
+ #define EXCP10_COPR	16
+ #define EXCP11_ALGN	17
+ #define EXCP12_MCHK	18
++#define EXCP13_XM       19
+ 
+ #define EXCP_VMEXIT     0x100 /* only for system emulation */
+ #define EXCP_SYSCALL    0x101 /* only for user emulation */
+@@ -1506,6 +1507,9 @@ typedef struct CPUX86State {
+         struct CPUWatchpoint *cpu_watchpoint[4];
+     }; /* break/watchpoints for dr[0..3] */
+     int old_exception;  /* exception in flight */
++    /* Produced with the current architectural exception, consumed at TCG exit. */
++    unsigned win_exception_cause;
++    uint32_t win_simd_cause;
+ 
+     uint64_t vm_vmcb;
+     uint64_t tsc_offset;
+@@ -1982,6 +1986,17 @@ void QEMU_NORETURN raise_exception_err(CPUX86State *env, int exception_index,
+                                        int error_code);
+ void QEMU_NORETURN raise_exception_err_ra(CPUX86State *env, int exception_index,
+                                           int error_code, uintptr_t retaddr);
++/**
++ * @brief 记录本次架构异常及其原因，恢复故障指令位置后退出内层执行。
++ * @param env 当前 Uc 的 x86 GUEST 逻辑 CPU。
++ * @param exception_index x86 异常向量。
++ * @param error_code 架构异常的错误码，无错误码的向量传零。
++ * @param retaddr 用于恢复故障指令位置的 TCG 返回地址，零表示沿用已同步现场。
++ * @param cause 供 runtime 识别当前异常来源的分类。
++ * @param simd_cause 本条 SIMD 指令实际未屏蔽的异常位，其它异常传零。
++ */
++void QEMU_NORETURN raise_exception_err_ra_cause(CPUX86State *env, int exception_index,
++    int error_code, uintptr_t retaddr, unsigned cause, uint32_t simd_cause);
+ void QEMU_NORETURN raise_interrupt(CPUX86State *nenv, int intno, int is_int,
+                                    int error_code, int next_eip_addend);
+ 

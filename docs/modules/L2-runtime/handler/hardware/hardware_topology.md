@@ -58,12 +58,19 @@ static DWORD ex_size(LOGICAL_PROCESSOR_RELATIONSHIP kind);
  * Cache：Level/Associativity/LineSize/Size/Type取cache规格，掩码覆盖共享线程。
  * NumaNode：NodeNumber=0、mask=0xFFFFFF。
  * Group：MaximumGroupCount=ActiveGroupCount=1；GroupInfo[0]的最大/活动处理器数均24、mask=0xFFFFFF。
- * Ex的GroupCount=1，GroupMask.Group=0，保留字节为0。 */
+ * Ex 处理器、Cache 和 NUMA 记录各交付一个 GroupMask，Group=0。
+ * SDK 将该位置声明为 GroupCount 时填 1，其余保留字节为 0。 */
 static void ex_record(const topo_record_t * r, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX * e);
 static void legacy_record(const topo_record_t * r, SYSTEM_LOGICAL_PROCESSOR_INFORMATION * e);
 ```
 
+Cache 和 NUMA 的当前 SDK 结构在 18 字节保留区后放置 `WORD GroupCount`。旧 SDK 的 20 字节保留区继续保持为零，组掩码按本 ABI 的 SDK 布局输出。 [Cache 布局](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-cache_relationship) · [NUMA 布局](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-numa_node_relationship)
+
 ## 拓扑记录
+
+处理器核心记录和 CPU Set 共享每个核心的逻辑处理器起始编号及线程数。CPU Set 由该编号生成逻辑处理器索引、核心索引和效率类别，再写入本次 SDK 输出结构；记录属于本次调用。
+
+`hardware_cpu_set_write(SYSTEM_CPU_SET_INFORMATION *information)` 写出按逻辑处理器编号排列的 `hardware_logical_processors()` 项。系统查询入口完成本次长度协商后传入调用方输出，生成器仅在此调用中借用该数组。
 
 缓存归属的 L2 定位由 handler 的 hardware_scope_l2 唯一实现，CPUID 与本节拓扑输出共用该只读结果；完整声明见 [画像类型与处理器接口](hardware.md#画像类型与处理器接口声明)。
 

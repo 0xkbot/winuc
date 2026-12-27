@@ -1,0 +1,113 @@
+diff --git a/qemu/target/i386/helper.h b/qemu/target/i386/helper.h
+index 399cc0d..f91df4c 100644
+--- a/qemu/target/i386/helper.h
++++ b/qemu/target/i386/helper.h
+@@ -1,4 +1,13 @@
+ DEF_HELPER_4(uc_tracecode, void, i32, i32, ptr, i64)
++/**
++ * @brief 生成受管 CODE 或 BLOCK hook 的调用入口。
++ * @param size 指令或块的字节长度。
++ * @param index 钩子类型索引。
++ * @param handle 拥有该钩子的 Uc。
++ * @param address 触发钩子的 GUEST 地址。
++ * @param tb 本次访问借用的翻译块。
++ */
++DEF_HELPER_5(win_uc_tracecode, void, i32, i32, ptr, i64, ptr)
+ DEF_HELPER_6(uc_traceopcode, void, ptr, i64, i64, i32, ptr, i64)
+ 
+ DEF_HELPER_FLAGS_4(cc_compute_all, TCG_CALL_NO_RWG_SE, tl, tl, tl, tl, int)
+@@ -15,6 +24,12 @@ DEF_HELPER_2(idivl_EAX, void, env, tl)
+ #ifdef TARGET_X86_64
+ DEF_HELPER_2(divq_EAX, void, env, tl)
+ DEF_HELPER_2(idivq_EAX, void, env, tl)
++/**
++ * @brief 生成已识别倒计时循环的块入口 helper。
++ * @param env 当前 Uc 的 x86 GUEST 逻辑 CPU。
++ * @param block 保存候选循环元数据的翻译块。
++ */
++DEF_HELPER_2(win_countdown, void, env, ptr)
+ #endif
+ DEF_HELPER_FLAGS_2(cr4_testbit, TCG_CALL_NO_WG, void, env, i32)
+ 
+@@ -67,6 +82,13 @@ DEF_HELPER_1(debug, void, env)
+ DEF_HELPER_1(reset_rf, void, env)
+ DEF_HELPER_3(raise_interrupt, void, env, int, int)
+ DEF_HELPER_2(raise_exception, void, env, int)
++/**
++ * @brief 生成携带异常原因的架构异常出口。
++ * @param env 当前 Uc 的 x86 GUEST 逻辑 CPU。
++ * @param exception_index 本次 x86 异常向量。
++ * @param cause 本次 runtime 异常原因。
++ */
++DEF_HELPER_3(raise_exception_cause, void, env, int, int)
+ DEF_HELPER_1(cli, void, env)
+ DEF_HELPER_1(sti, void, env)
+ DEF_HELPER_1(clac, void, env)
+@@ -77,6 +99,12 @@ DEF_HELPER_1(rsm, void, env)
+ DEF_HELPER_2(into, void, env, int)
+ DEF_HELPER_2(cmpxchg8b_unlocked, void, env, tl)
+ DEF_HELPER_2(cmpxchg8b, void, env, tl)
++/**
++ * @brief 生成访存指令结果和标志提交后消费退出请求的调用。
++ * @param env 当前 Uc 的 x86 GUEST 逻辑 CPU。
++ * @param next_eip 本条指令的正常后继 EIP。
++ */
++DEF_HELPER_2(win_memory_retire, void, env, tl)
+ #ifdef TARGET_X86_64
+ DEF_HELPER_2(cmpxchg16b_unlocked, void, env, tl)
+ DEF_HELPER_2(cmpxchg16b, void, env, tl)
+@@ -133,6 +161,8 @@ DEF_HELPER_2(fldt_ST0, void, env, tl)
+ DEF_HELPER_2(fstt_ST0, void, env, tl)
+ DEF_HELPER_1(fpush, void, env)
+ DEF_HELPER_1(fpop, void, env)
++/* op is the decoded x87 memory-store form, defining format and stack action. */
++DEF_HELPER_3(win_fst_ST0, void, env, tl, int)
+ DEF_HELPER_1(fdecstp, void, env)
+ DEF_HELPER_1(fincstp, void, env)
+ DEF_HELPER_2(ffree_STN, void, env, int)
+@@ -141,22 +171,22 @@ DEF_HELPER_2(fmov_FT0_STN, void, env, int)
+ DEF_HELPER_2(fmov_ST0_STN, void, env, int)
+ DEF_HELPER_2(fmov_STN_ST0, void, env, int)
+ DEF_HELPER_2(fxchg_ST0_STN, void, env, int)
+-DEF_HELPER_1(fcom_ST0_FT0, void, env)
+-DEF_HELPER_1(fucom_ST0_FT0, void, env)
+-DEF_HELPER_1(fcomi_ST0_FT0, void, env)
+-DEF_HELPER_1(fucomi_ST0_FT0, void, env)
++DEF_HELPER_2(fcom_ST0_FT0, void, env, int)
++DEF_HELPER_2(fucom_ST0_FT0, void, env, int)
++DEF_HELPER_2(fcomi_ST0_FT0, void, env, int)
++DEF_HELPER_2(fucomi_ST0_FT0, void, env, int)
+ DEF_HELPER_1(fadd_ST0_FT0, void, env)
+ DEF_HELPER_1(fmul_ST0_FT0, void, env)
+ DEF_HELPER_1(fsub_ST0_FT0, void, env)
+ DEF_HELPER_1(fsubr_ST0_FT0, void, env)
+ DEF_HELPER_1(fdiv_ST0_FT0, void, env)
+ DEF_HELPER_1(fdivr_ST0_FT0, void, env)
+-DEF_HELPER_2(fadd_STN_ST0, void, env, int)
+-DEF_HELPER_2(fmul_STN_ST0, void, env, int)
+-DEF_HELPER_2(fsub_STN_ST0, void, env, int)
+-DEF_HELPER_2(fsubr_STN_ST0, void, env, int)
+-DEF_HELPER_2(fdiv_STN_ST0, void, env, int)
+-DEF_HELPER_2(fdivr_STN_ST0, void, env, int)
++DEF_HELPER_3(fadd_STN_ST0, void, env, int, int)
++DEF_HELPER_3(fmul_STN_ST0, void, env, int, int)
++DEF_HELPER_3(fsub_STN_ST0, void, env, int, int)
++DEF_HELPER_3(fsubr_STN_ST0, void, env, int, int)
++DEF_HELPER_3(fdiv_STN_ST0, void, env, int, int)
++DEF_HELPER_3(fdivr_STN_ST0, void, env, int, int)
+ DEF_HELPER_1(fchs_ST0, void, env)
+ DEF_HELPER_1(fabs_ST0, void, env)
+ DEF_HELPER_1(fxam_ST0, void, env)
+@@ -173,6 +203,12 @@ DEF_HELPER_1(fnstcw, i32, env)
+ DEF_HELPER_2(fldcw, void, env, i32)
+ DEF_HELPER_1(fclex, void, env)
+ DEF_HELPER_1(fwait, void, env)
++/**
++ * @brief 生成在 SIMD 访存之前执行的对齐检查调用。
++ * @param env 当前 Uc 的 x86 GUEST 逻辑 CPU。
++ * @param address 需要满足 16 字节对齐的 GUEST 线性地址。
++ */
++DEF_HELPER_2(win_sse_align, void, env, tl)
+ DEF_HELPER_1(fninit, void, env)
+ DEF_HELPER_2(fbld_ST0, void, env, tl)
+ DEF_HELPER_2(fbst_ST0, void, env, tl)

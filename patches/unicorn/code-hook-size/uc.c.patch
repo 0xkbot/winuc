@@ -1,0 +1,16 @@
+diff --git a/uc.c b/uc.c
+index cab2116..bee3a0d 100644
+--- a/uc.c
++++ b/uc.c
+@@ -2228,9 +2228,8 @@ static inline __attribute__((always_inline)) void dispatch_tracecode(
+             continue;
+         }
+ 
+-        // on invalid block/instruction, call instruction counter (if enable),
+-        // then quit
+-        if (size == 0) {
++        /* WinUc CODE hooks receive zero when the instruction length is unknown. */
++        if (size == 0 && (!uc->win || index != UC_HOOK_CODE_IDX)) {
+             if (index == UC_HOOK_CODE_IDX && uc->count_hook) {
+                 // this is the instruction counter (first hook in the list)
+                 JIT_CALLBACK_GUARD(((uc_cb_hookcode_t)hook->callback)(

@@ -1,176 +1,182 @@
 #ifndef WINUC_MEMORY_H
 #define WINUC_MEMORY_H
-#include "backend/common/common.h"
+#include "backend/runtime/memory/region.h"
 #include <unicorn/unicorn.h>
-typedef struct runtime_atomic_value {
-    uint64_t lo, hi; /* CAS的compare/new输入或observed输出；16字节用lo/hi，小宽度只用lo。 */
-} runtime_atomic_value_t;
-/* memory.h，调用方cputlb；本承载线程、无项目锁、非VEH。直接路径的R/W与对齐由实际TLB语义满足，宽度由当前HOST可执行的原子指令承担；其余使用既有GUEST实际CAS。 */
-/* compare/value 由调用方持有，observed 在正常返回写入真实旧值；不分配或等待。 */
-void runtime_atomic_cmpxchg_direct(uint64_t address, unsigned size,
-    const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value, runtime_atomic_value_t * observed);
-/* 同承载线程进入GUEST执行一次真实CAS；正常返回交付observed，匹配由observed与compare判断；异常交系统。 */
-/* 本次 compare/value/observed 仅借用到实际往返结束；真实处理器决定提交与原生异常，不返回辅助故障对象。 */
-void runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
-    const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value,
-    runtime_atomic_value_t * observed);
 
-typedef enum runtime_fetch {
-    RUNTIME_FETCH_EMULATE,
-    RUNTIME_FETCH_WINDOWS,
-    RUNTIME_FETCH_NATIVE,
-    RUNTIME_FETCH_FAULT,
-} runtime_fetch_t;
-typedef struct runtime_memory_view {
-    gaddr_t base;
-    uint64_t size;
-    uint32_t rw; /* UC_PROT_READ / WRITE。 */
-    runtime_fetch_t fetch;
-    bool redirect;
-} runtime_memory_view_t;
-/* 本线程 HOST、无项目锁、非 VEH；从 address 开始返回连续同语义区间。
- * 结果按值交付，不取得内存引用；系统查询实际失败沿既有致命边界。 */
-runtime_memory_view_t runtime_memory_query(gaddr_t address);
-/* invalid-memory hook 未消费后，调用方用同一Uc同步后的样本PC、真实故障地址及原UC访问类别
- * 填写EXCEPTION_RECORD64，再由本入口写入 uc->win_exit（RUNTIME_EXIT_MEMORY_FAULT）并请求退出内层。
- * 跨页时故障地址取失败片段，不能用请求首址覆盖；ExceptionAddress取样本故障PC，
- * 不能取HOST helper或探测指令PC。系统记录由内层退出后的Windows投递消费。
- * uc/record 仅本次借用；记录随 win_exit 持有至 runtime_execute 消费，下一次事实覆盖。
- * 普通仿真 AV 使用首次机会投递；不为记录分配额外对象，不捕获 GUEST 原生异常。 */
-void runtime_memory_fault(uc_engine * uc, const EXCEPTION_RECORD64 * record);
+/** @brief 按真实系统区段查询本进程的虚拟内存属性。
+ * @param address 待查询的地址。
+ * @param result 接收完整宽度的 Windows 区段和分配信息。
+ * @note 供 HOST 查询，系统调用失败沿 common 致命边界。
+ */
+void memory_query_information(gaddr_t address, MEMORY_BASIC_INFORMATION64 *result);
+/** @brief 使用可覆盖目标范围的实际 ABI 修改本进程页面保护。
+ * @param address 起始地址。
+ * @param size 修改的字节数。
+ * @param protection 请求的 Windows 保护标志。
+ * @param old 接收系统报告的旧保护标志。
+ * @return 系统改权成功时为 true。
+ */
+bool memory_protect_range(gaddr_t address, uint64_t size, DWORD protection, DWORD * old);
+#if !defined(_WIN64)
+/** @brief 判定地址范围是否需要 AMD64 路径。
+ * @param address 起始地址。
+ * @param size 要按指针宽度传递的字节数。
+ * @return 首址、长度或范围超出 PE32 表达能力时为 true。
+ */
+static inline bool memory_range_exceeds_pe32(gaddr_t address, uint64_t size)
+{
+    return address > UINTPTR_MAX || size > UINTPTR_MAX || size > UINT64_C(0x100000000) - address;
+}
+#endif
+/** @brief 判断真实 Windows 保护是否允许直接读取。
+ * @param protection 页面保护标志。
+ * @return 包含读权限且没有 guard 或 noaccess 标志时为 true。
+ */
+static inline bool memory_protection_readable(DWORD protection)
+{
+    return !(protection & (PAGE_GUARD | PAGE_NOACCESS)) &&
+        (protection & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
+}
 
-typedef struct region_info {
-    gaddr_t base; /* region 写者发布的块首地址；查找/快照按值复制，副本不延长原表借用。 */
-    uint64_t size;                 // region 发布的当前块范围，不随 HOST 指针宽度收窄
-    bool current_x, allocation_x;   // region 发布当前/登记 X；供取指和查询视图读取
-    bool host_x;                    // 样本改过的普通模块映像页：保留宿主 X、不去 X；memory_track_code 写，
-                                    // Protect HOOK 读并以原请求直接调用；其余块为 false
-} region_info_t;
+/** @brief 提取 region 需要保留的样本执行分类。
+ * @param protection Windows 保护标志。
+ * @return 不可执行、可读可执行或仅执行的分类。
+ */
+static inline region_execute_t memory_region_execute(DWORD protection)
+{
+    DWORD base = protection & 0xffu;
+    if (base == PAGE_EXECUTE) return REGION_EXECUTE_ONLY;
+    return base & 0xf0u ? REGION_EXECUTE_READABLE : REGION_EXECUTE_NONE;
+}
 
+/** @brief 换算后端撤 X 后应安装的 Windows 页面保护。
+ * @param protection 撤 X 前的 Windows 保护标志。
+ * @return 去掉执行权限与 CFG 更新控制位后的保护，仅执行页改为可读以供 HOST 取指。
+ */
+static inline DWORD memory_nx_protection(DWORD protection)
+{
+    DWORD base = protection & 0xffu;
+    if (base == PAGE_EXECUTE) base = PAGE_READONLY;
+    else if (base & 0xf0u) base >>= 4;
+    return base | (protection & ~0xffu & ~PAGE_TARGETS_NO_UPDATE);
+}
 
-/* memory.h；本线程、无后端锁、非 VEH。系统查询与撤 X 在锁外完成，
- * 实际失败沿原有致命边界处理；不转移资源所有权。 */
-bool memory_track_code(gaddr_t p, uint64_t n);
+/** @brief 将真实保护转换为样本应看到的保护。
+ * @param protection Windows 当前报告的页面保护。
+ * @param executable region 保存的样本执行分类。
+ * @return 按执行分类还原的样本可见 Windows 保护。
+ */
+static inline DWORD memory_guest_protection(DWORD protection, region_execute_t executable)
+{
+    DWORD base = protection & 0xffu;
+    if (executable == REGION_EXECUTE_ONLY && (base == PAGE_READONLY || base == PAGE_EXECUTE))
+        return PAGE_EXECUTE | (protection & ~0xffu);
+    if (base & 0xf0u) base >>= 4;
+    if (executable != REGION_EXECUTE_NONE) base <<= 4;
+    return base | (protection & ~0xffu);
+}
 
 typedef struct memory_mapping memory_mapping_t;
-/* 本线程、无项目锁、非 VEH；系统查询/撤 X 实际失败沿 common 致命边界。 */
+/** @brief 按系统区段收集映像原保护并撤去执行权限。
+ * @param base 映像起始地址。
+ * @param size 映像范围的字节数。
+ * @return 由本次构造帧持有、随后交给 publish 或 discard 消费的记录链。
+ * @note 本线程、无项目锁、非 VEH。系统查询或撤 X 失败沿 common 致命边界。
+ */
 memory_mapping_t * memory_mapping_prepare(gaddr_t base, uint64_t size);
-/* 本次构造线程 HOST、无项目锁/非 VEH；借原保护发布 region 并消费整链所有权，之后调用方不再访问 mapping。 */
+/** @brief 发布已准备映像的 region 和缓存失效范围。
+ * @param mapping 待消费并释放的完整映像记录链。
+ * @note 由本次构造的 HOST 帧或 GUEST 装载通知帧调用。无项目锁、非 VEH。
+ */
 void memory_mapping_publish(memory_mapping_t * mapping); /* 消费所有权 */
-/* 本次构造线程 HOST、无项目锁/非 VEH；恢复本次原保护并消费整链，实际恢复失败沿 common，不恢复内容字节。 */
+/** @brief 撤销本次映像准备施加的改权。
+ * @param mapping 保存原保护、由本次调用消费并释放的记录链。
+ * @note 由本次构造线程的 HOST 调用。无项目锁、非 VEH，恢复失败沿 common 致命边界。
+ */
 void memory_mapping_discard(memory_mapping_t * mapping); /* 消费所有权 */
 
-/* 本线程、非 VEH、无后端锁。每段完成后更新 region。 */
-/* owner 仅作归属身份，地址/大小/权限按值输入；实际 Windows 分配失败返回 UC_ERR_MAP，成功范围由 owner 关闭时释放。 */
+/** @brief 在系统成功映射后登记区段并发布缓存失效。
+ * @param base Windows 交付的视图基址。
+ * @param size 系统交付的视图字节数，映像视图改用 PE 映像大小。
+ */
+void memory_commit_mapping(gaddr_t base, uint64_t size);
+/** @brief 提交实际分配范围的 NX、region 和缓存变化。
+ * @param base Windows 已成功保留或提交的范围首址。
+ * @param size 系统实际处理的字节数。
+ * @param type 本次 Windows 分配类型。
+ * @param protection 成功分配请求的页面保护。
+ * @return 本次撤去执行权限时为 true。
+ */
+bool memory_commit_allocation(gaddr_t base, uint64_t size, DWORD type, DWORD protection);
+
+/** @brief 按确定地址为脚本建立或提交真实内存。
+ * @param owner 持有新建 reservation 并在关闭时释放的 Uc。
+ * @param address 请求映射的实际地址。
+ * @param size 请求提交的字节数。
+ * @param perms UC_PROT_* 权限位。
+ * @return 成功为 UC_ERR_OK，系统分配失败为 UC_ERR_MAP。
+ * @note 本线程、非 VEH、无后端锁。每个完成段发布到 region。
+ */
 uc_err memory_script_map(uc_engine * owner, gaddr_t address,
                          uint64_t size, uint32_t perms);
-/* 首选地址分配，供 loader 原始二进制和 Python 鸭子分配方法使用；本线程、非 VEH、无后端锁。
+/* 在 loader 承载 ABI 中为原始映像分配首选地址；本线程、非 VEH、无后端锁。
  * *base 为 0 时由 Windows 选址；非零先请求首选范围，不能取得时再请求 Windows 选址。
  * 成功后输出实际基址；size 为请求字节数，不枚举备用地址。
  * 按 perms 提交并完成 NX/region 登记；取得的 allocation 归 owner，memory_script_close 释放。
  * 最终 Windows 分配失败返回 UC_ERR_MAP；撤 X 等内部失败沿既有致命边界。 */
+/** @brief 按首选地址语义为原始映像保留并提交真实内存。
+ * @param owner 持有所得 reservation 的 Uc。
+ * @param base 输入首选地址或零，成功时接收实际基址。
+ * @param size 请求提交的字节数。
+ * @param perms UC_PROT_* 权限位。
+ * @return 成功为 UC_ERR_OK，系统无法完成分配为 UC_ERR_MAP。
+ */
 uc_err memory_script_allocate(uc_engine * owner, gaddr_t * base,
                               uint64_t size, uint32_t perms);
-/* 本线程 HOST、无项目锁、非 VEH；逐段 MEM_DECOMMIT，成功返回 UC_ERR_OK，失败 UC_ERR_ARG，不转移 reservation。 */
+/** @brief 逐段取消提交并发布实际移除范围。
+ * @param address 请求取消提交的起始地址。
+ * @param size 请求处理的字节数。
+ * @return 成功为 UC_ERR_OK，系统拒绝取消提交为 UC_ERR_ARG。
+ * @note 本线程 HOST、无项目锁、非 VEH。已有 reservation 仍归原 Uc。
+ */
 uc_err memory_script_unmap(gaddr_t address, uint64_t size);
-/* Uc 销毁前 HOST 调用，owner 仅作归属键；取得并释放自有记录及 reservation，实际释放失败沿 common。 */
+/** @brief 释放 Uc 所有的脚本保留范围及登记。
+ * @param owner 用于定位待释放 reservation 的 Uc。
+ * @note 销毁 Uc 前由其 HOST 调用。实际释放失败沿 common 致命边界。
+ */
 void memory_script_close(uc_engine * owner);
 /* GUEST 的 MEM_RELEASE 已成功；本线程、调用方不持项目锁，且不在 VEH 回调中执行。
  * base/size 借用系统实际释放范围，在当前 GUEST 帧直接摘除脚本归属记录、
  * 移除 region 并发布缓存失效后返回，不拆出独立的“仅撤销归属”公共入口。
  * 不再执行 Windows 释放；实际元数据资源失败沿 common 致命边界处理。 */
+/** @brief 消费 GUEST 已完成的释放并更新后端元数据。
+ * @param base 系统实际释放范围的起始地址。
+ * @param size 系统实际释放的字节数。
+ */
 void memory_release(gaddr_t base, uint64_t size);
-/* Windows 改权成功后共用：按完整范围提交 NX／region，并在实际范围发布缓存失效；返回是否撤 X。 */
-/* HOST/GUEST 无项目锁、非 VEH；范围/保护按值输入，不取得 Windows 对象；内部 NX 实际失败沿 common，成功发布失效并返回是否撤 X。 */
+/** @brief 发布真实改权完成后的样本执行分类及失效范围。
+ * @param base 系统实际改权范围的起始地址。
+ * @param size 系统实际改权的字节数。
+ * @param protection 本次请求并由系统应用的保护标志。
+ * @return 实际需要撤 X 且已撤去时为 true。
+ * @note Windows 改权成功后在 HOST 或 GUEST 调用。无项目锁、非 VEH，撤 X 失败沿 common 致命边界。
+ */
 bool memory_commit_protection(gaddr_t base, uint64_t size, DWORD protection);
+/** @brief 在原生改权成功后完成干预日志并交付样本可见的旧保护。
+ * @param name 供干预日志使用的 API 名称。
+ * @param base 实际改权范围的起始地址。
+ * @param size 实际改权的字节数。
+ * @param protection 样本请求的 Windows 保护。
+ * @param previous 指向 Windows 返回的旧保护，必要时原地换算为样本可见值。
+ */
+void memory_commit_protection_result(const char * name, gaddr_t base, uint64_t size,
+    DWORD protection, DWORD * previous);
 
-/* 按值映射 UC 权限为 Windows 保护；无锁、分配、阻塞或所有权转移。 */
+/** @brief 将 Unicorn 权限映射为 Windows 页面保护。
+ * @param perms UC_PROT_* 权限位。
+ * @return 相应的 Windows 保护标志。
+ */
 DWORD memory_uc_protection(uint32_t perms);
 
-/* 当前承载线程的页归属查询；只回答是否需 GUEST TEB 字段改道，不保存页面副本或跨调用借用。 */
-bool runtime_teb_page(gaddr_t page);
-/* 按 address/size 读取 GUEST 环境字段或实际页；不取得对象，原生异常交系统。
- * 样本 PE 对应的静态 TLS 根字段按实际重叠字节处理：
- * allocation 非空或 root_written 为 true 时返回 runtime_tls_view.root，
- * 否则读取真实 TEB 当前字段，不返回初始化快照。
- * 只使用该固定 PE 的字段宽度；PE32 切入 AMD64 不增加另一套样本表。 */
-uint64_t runtime_redirect_read(uint64_t address, unsigned size);
-/* 按本次实际宽度写 GUEST 环境字段或真实页；原生异常交系统。
- * 静态 TLS 根写入在上述当前可见值上合并重叠字节，保存 root 并置 root_written=true，
- * 包括显式写入 0；不写真实 TEB，不转移自定义根或其数据的释放责任。
- * PE32 字段按 4 字节消费，保存到内部地址时零扩展；其他环境字段沿原契约。 */
-void runtime_redirect_write(uint64_t address, unsigned size, uint64_t value);
-/* write选择读或写；按Windows当前连续区段以本处原生指针memcpy。
- * uc_mem_*使用prot=0，需要时临时取得R/W权限；只读/COW文件视图用PAGE_WRITECOPY，
- * 可共享写视图保持共享写。uc_vmem_*传单一READ/WRITE/EXEC，X取region.current_x，
- * R/W取Windows；guard/noaccess不可读，权限不足返回对应UC_ERR_*_PROT。
- * 每段完整复制后才推进；实际访问未完成返回UC_ERR_READ_UNMAPPED/WRITE_UNMAPPED，
- * 保留已完成前缀，读取失败不消费该段输出，不承诺精确部分完成量。
- * __finally恢复原保护，恢复X时使用PAGE_TARGETS_NO_UPDATE；我方恢复失败沿内部致命边界。
- * 写入及可能部分写入的尝试区段均失效相交TB；归还保护后刷新原生指令缓存。
- * 缓存刷新失败返回UC_ERR_WRITE_UNMAPPED，不回滚已写字节或已发生的TB失效。 */
-uc_err runtime_mem_access(uc_engine *uc, uint64_t address, uint32_t prot,
-    void * bytes, uint64_t size, bool write);
-/* 严格按address映射：新范围按系统粒度保留，仅提交请求页；同Uc已有reservation内直接提交。
- * 成功段的current_x/allocation_x取perms中的EXEC，真实X请求成功后撤X并登记region，按完成点发布实际范围失效。
- * Windows分配失败返回UC_ERR_MAP，已完成段保留；我方撤X失败沿内部致命边界。
- * reservation归uc，由关闭路径释放；不同于Python鸭子方法的首选地址分配。 */
-uc_err runtime_mem_map(uc_engine *uc, uint64_t address, uint64_t size, uint32_t perms);
-/* 按perms请求真实Protect；成功后与原生handler共用NX/region完成流程（含实际范围失效发布），
- * 按既有块、host_x和缺口处理完整范围，更新current_x并登记结果带X的缺口。
- * Protect失败返回UC_ERR_ARG且不发布region；我方撤X失败沿内部失败边界。 */
-uc_err runtime_mem_protect(uc_engine *uc, uint64_t address, uint64_t size, uint32_t perms);
-/* 按Windows当前区段与请求范围的交集逐段MEM_DECOMMIT，移除实际完成段的region并发布该范围失效。
- * reservation保留至uc关闭，同Uc可重新提交；失败返回UC_ERR_ARG，已完成段不回滚。 */
-uc_err runtime_mem_unmap(uc_engine *uc, uint64_t address, uint64_t size);
-/* 将region块与Windows属性区段取交集，输出分段样本视图；不改变系统状态。
- * R/W取该段实际可访问性，X取可访问性与current_x的交集，guard/noaccess与uc_vmem_*一致，
- * 不用首页属性代表整块。 */
-uc_err runtime_mem_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count);
-
-void runtime_cache_invalidate(uint64_t address, uint64_t size);
-void runtime_cache_flush(void);
-void region_init(void);
-void region_protect(gaddr_t p, uint64_t n, bool x);
-void region_add(gaddr_t p, uint64_t n, bool x);
-void region_allocate(gaddr_t p, uint64_t n, DWORD type, bool x);
-void region_remove(gaddr_t p, uint64_t n);
-void region_track(gaddr_t p, uint64_t n, bool host_x);
-bool region_lookup(gaddr_t p, region_info_t * out);
-/* 当前线程 HOST、无项目锁、非 VEH；size 为输入上限。
- * 返回 managed/current_x 一致的连续长度；缺口输出 false/false，不取得资源。 */
-uint64_t region_access_segment(gaddr_t address, uint64_t size,
-    bool * managed, bool * current_x);
-region_info_t * region_snapshot(uint64_t * count);
-/* Current instruction's HOST frame; native page access executes once in GUEST.
- * Normal return carries the actual value/completed store; native exceptions stay with Windows. */
-uint64_t runtime_access_read(uc_engine * uc, uint64_t address, unsigned size);
-void runtime_access_write(uc_engine * uc, uint64_t address, unsigned size, uint64_t value);
-
-/* cache 发布与 Unicorn 内部缓存请求共用相同页数阈值，超过时全清。 */
-enum { CACHE_RANGE_PAGE_LIMIT = 0x400 };
-/* runtime 内部事件；对象及链指针使用承载 ABI 宽度，范围与读者数保留声明的数值宽度和所需对齐。
- * 发布后范围不再修改，readers 在 cache 叶锁下消费。 */
-typedef struct runtime_cache_event {
-    struct runtime_cache_event * next; /* 发布者在叶锁内串链；消费/回收遍历，节点引用归零后锁外释放。 */
-    uint64_t begin, end; /* 实际变更生产的半开区间；发布后只读，所属 Uc 同步消费。 */
-    uint64_t readers; /* 发布时登记的实例数；sync/detach在cache锁内递减，归零后锁外释放。后建Uc没有旧TB，不引用旧事件。 */
-    bool all; /* 全清事件置 true：覆盖共享 section 的执行别名，或范围超过页数上限升级；普通范围不合并不相交修改，只失效相交 TB。 */
-} runtime_cache_event_t;
-/* 缓存登记节点，记录在全局线程记录 runtime_thread_record_t.cache 字段中；HOST/GUEST 发布者共享访问，
- * 全部字段由同一 cache 叶锁保护。Uc 取自所属记录的 runtime_thread_uc（按记录布局反查），不另存副本。 */
-typedef struct runtime_cache_registration {
-    struct runtime_cache_registration * next; /* attach/detach 维护进程登记链，仅借用各线程记录。 */
-    runtime_cache_event_t * pending; /* 发布者写首个待消费事件，所属 HOST 推进；detach 撤销引用。 */
-} runtime_cache_registration_t;
-
-/* Only the owning HOST touches TB/TLB; metadata is shared under leaf locks. */
-void runtime_cache_sync(uc_engine * uc);
-void runtime_cache_attach(uc_engine * uc);
-void runtime_cache_detach(void);
-__declspec(noreturn) void runtime_access_guest(uintptr_t actual, unsigned size, bool write,
-    uint64_t value, uint64_t * result);
-__declspec(noreturn) void runtime_atomic_guest(uintptr_t address, unsigned size,
-    const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value,
-    runtime_atomic_value_t * observed);
 #endif

@@ -1,8 +1,21 @@
 #include "api.h"
+#include "backend/common/pe_exports.h"
 #include "../handler/wbem/wbem.h"
 #include "../handler/dxgi.h"
 #include <psapi.h>
+#include <stdlib.h>
 #include <wchar.h>
+#include "backend/common/common.h"
+#include "backend/common/trace.h"
+#include "backend/runtime/api/registration.h"
+#include "backend/runtime/api/signature.h"
+#include "backend/runtime/api/syscall_number.h"
+#include "backend/runtime/context/context.h"
+#include "backend/runtime/context/environment.h"
+#include "backend/runtime/memory/cache.h"
+#include "backend/runtime/memory/memory.h"
+#include "backend/runtime/memory/region.h"
+#include "backend/runtime/thread.h"
 
 /* Actual Windows loader ABI, borrowed only during the synchronous notification. */
 typedef struct _LDR_DLL_LOADED_NOTIFICATION_DATA {
@@ -26,28 +39,67 @@ typedef VOID (CALLBACK * PLDR_DLL_NOTIFICATION_FUNCTION)(ULONG,
     PCLDR_DLL_NOTIFICATION_DATA, PVOID);
 #define LDR_DLL_NOTIFICATION_REASON_LOADED 1
 #define LDR_DLL_NOTIFICATION_REASON_UNLOADED 2
+/** @brief 声明 ntdll 的同步 DLL 装卸通知登记入口。
+ * @param flags 保留，调用传零。
+ * @param callback Windows 装卸模块时调用的函数。
+ * @param context 随通知交付给 callback 的调用方上下文。
+ * @param cookie 接收系统登记标识。
+ * @return Windows NTSTATUS。
+ */
 NTSYSAPI NTSTATUS NTAPI LdrRegisterDllNotification(ULONG flags,
     PLDR_DLL_NOTIFICATION_FUNCTION callback, PVOID context, PVOID * cookie);
+/** @brief 声明 ntdll 的模块装载锁获取入口。
+ * @param flags 系统锁获取模式，本模块使用零。
+ * @param disposition 可选的系统获取结果，本模块传 NULL。
+ * @param cookie 接收交给解锁调用的系统标识。
+ * @return Windows NTSTATUS。
+ */
+NTSYSAPI NTSTATUS NTAPI LdrLockLoaderLock(ULONG flags, ULONG *disposition, ULONG_PTR *cookie);
+/** @brief 声明 ntdll 的模块装载锁释放入口。
+ * @param flags 系统解锁标志，本模块使用零。
+ * @param cookie 系统加锁时交付的标识。
+ * @return Windows NTSTATUS。
+ */
+NTSYSAPI NTSTATUS NTAPI LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie);
 
+static __typeof__(&LdrLockLoaderLock) loader_lock = NULL;
+static __typeof__(&LdrUnlockLoaderLock) loader_unlock = NULL;
 
-__declspec(allocate("ucapi$a")) const api_export_module_t * const api_exports_begin = NULL;
-__declspec(allocate("ucapi$z")) const api_export_module_t * const api_exports_end = NULL;
-__declspec(allocate("ucsys$a")) const api_export_module_t * const api_syscalls_begin = NULL;
-__declspec(allocate("ucsys$z")) const api_export_module_t * const api_syscalls_end = NULL;
+__declspec(allocate("ucapi$a")) __attribute__((used))
+static const api_export_module_t * const api_exports_begin = NULL;
+__declspec(allocate("ucapi$z")) __attribute__((used))
+static const api_export_module_t * const api_exports_end = NULL;
+__declspec(allocate("ucsys$a")) __attribute__((used))
+static const api_export_module_t * const api_syscalls_begin = NULL;
+__declspec(allocate("ucsys$z")) __attribute__((used))
+static const api_export_module_t * const api_syscalls_end = NULL;
 
+typedef struct api_forwarder {
+    api_export_t *source;
+    const char *module, *symbol;
+} api_forwarder_t;
 typedef struct api_module {
     gaddr_t base;
     uint64_t size;
     wchar_t * name;
     api_export_t * exports;
     uint64_t export_count;
+    api_export_t ** direct_exports;
+    uint64_t direct_export_count;
+    api_forwarder_t *forwarders;
+    uint64_t forwarder_count;
     char * names;
+    bool monitored; /* 装载通知发布 region 后设置，由同一映射的卸载通知消费。 */
 } api_module_t;
 typedef struct api_method_location {
     wchar_t * module;
     DWORD rva;
     api_export_t * function;
 } api_method_location_t;
+typedef struct api_monitor_entry {
+    struct api_monitor_entry *next;
+    wchar_t name_or_path[];
+} api_monitor_entry_t;
 
 static api_module_t ** api_modules = NULL;
 static uint64_t api_module_count = 0, api_module_capacity = 0;
@@ -56,7 +108,58 @@ static uint64_t api_method_location_count = 0;
 static api_export_t * syscall_exports = NULL;
 static uint64_t syscall_export_count = 0;
 static SRWLOCK api_lock = SRWLOCK_INIT;
+/* 由控制入口替换，由同步装载通知借用，均在 Windows loader lock 内。 */
+static api_monitor_entry_t *monitor_entries = NULL;
 
+/** @brief 为模块遍历或监控选择替换取得 Windows loader lock。
+ * @return 必须交给 module_list_unlock 的系统标识。
+ */
+static ULONG_PTR module_list_lock(void)
+{
+    ULONG_PTR cookie = 0;
+    NTSTATUS status = loader_lock(0, NULL, &cookie);
+    if (status < 0) trace_failure_fatal("runtime_failure operation=LdrLockLoaderLock status=0x%08x", (unsigned)status);
+    return cookie;
+}
+
+/** @brief 归还本次取得的 Windows loader lock。
+ * @param cookie module_list_lock 返回的系统标识。
+ */
+static void module_list_unlock(ULONG_PTR cookie)
+{
+    NTSTATUS status = loader_unlock(0, cookie);
+    if (status < 0) trace_failure_fatal("runtime_failure operation=LdrUnlockLoaderLock status=0x%08x", (unsigned)status);
+}
+
+/** @brief 复制脚本的 DLL 监控选择，并在 Windows 装载锁内替换当前列表。
+ * @param modules NUL 结尾的 DLL 短名或路径数组。
+ * @param count 本次列表的条数，零用于清空。
+ */
+void api_monitor_modules(const wchar_t *const *modules, size_t count)
+{
+    api_monitor_entry_t *selected = NULL;
+    for (size_t i = 0; i < count; ++i) {
+        size_t bytes = (wcslen(modules[i]) + 1) * sizeof(wchar_t);
+        api_monitor_entry_t *entry = common_alloc(sizeof(*entry) + bytes);
+        memcpy(entry->name_or_path, modules[i], bytes);
+        entry->next = selected;
+        selected = entry;
+    }
+    ULONG_PTR cookie = module_list_lock();
+    api_monitor_entry_t *previous = monitor_entries;
+    monitor_entries = selected;
+    module_list_unlock(cookie);
+    while (previous) {
+        api_monitor_entry_t *next = previous->next;
+        common_free(previous);
+        previous = next;
+    }
+}
+
+/** @brief 在持有 API 索引锁时查找模块基址的有序插入位置。
+ * @param base 待定位的基址或地址。
+ * @return 首个基址不小于 base 的模块下标，可等于模块数。
+ */
 static uint64_t module_position(gaddr_t base)
 {
     uint64_t first = 0, last = api_module_count;
@@ -68,6 +171,10 @@ static uint64_t module_position(gaddr_t base)
     return first;
 }
 
+/** @brief 在 API 索引锁保护下查询地址所属的已登记模块。
+ * @param address 目标实际地址。
+ * @return 仅在锁内使用的模块记录，未覆盖地址为 NULL。
+ */
 static api_module_t * module_find(gaddr_t address)
 {
     uint64_t position = module_position(address);
@@ -77,20 +184,72 @@ static api_module_t * module_find(gaddr_t address)
     return address - module->base < module->size ? module : NULL;
 }
 
-static api_export_t * export_find(api_module_t * module, gaddr_t target)
+/** @brief 为 qsort 按 RVA 和原导出登记顺序排列直接导出引用。
+ * @param left 指向第一个导出指针槽。
+ * @param right 指向第二个导出指针槽。
+ * @return 排序关系为负、零或正。
+ */
+static int direct_export_order(const void * left, const void * right)
 {
-    api_export_t * selected = NULL;
-    for (uint64_t i = 0; i < module->export_count; ++i) {
-        api_export_t * function = &module->exports[i];
-        /* Forwarders name another module's code; only its actual owner matches it. */
-        if (!function->target || function->target != target) continue;
-        unsigned weight = (function->hook ? 4u : 0u) + (function->signature ? 2u : 0u) + (function->name ? 1u : 0u);
-        unsigned selected_weight = selected ? (selected->hook ? 4u : 0u) + (selected->signature ? 2u : 0u) + (selected->name ? 1u : 0u) : 0;
-        if (!selected || weight > selected_weight) selected = function;
+    const api_export_t * a = *(api_export_t * const *)left;
+    const api_export_t * b = *(api_export_t * const *)right;
+    if (a->rva != b->rva) return a->rva < b->rva ? -1 : 1;
+    return (a > b) - (a < b);
+}
+
+/** @brief 为同址导出选择计算以 handler、签名和名称为顺序的优先级。
+ * @param function 同址组内待比较的记录。
+ * @return 越大越优先的权重。
+ */
+static unsigned export_weight(const api_export_t * function)
+{
+    return (function->hook ? 4u : 0u) + (function->signature ? 2u : 0u) + (function->name ? 1u : 0u);
+}
+
+/** @brief 从同一 RVA 的直接导出组选择观察入口并推进扫描位置。
+ * @param module 持有有序直接导出索引的模块。
+ * @param next 输入本组首项下标，输出下一组首项或表尾。
+ * @return 借用的优先导出项。
+ */
+static api_export_t * export_select_group(const api_module_t * module, uint64_t * next)
+{
+    api_export_t * selected = module->direct_exports[(*next)++];
+    unsigned selected_weight = export_weight(selected);
+    while (*next < module->direct_export_count) {
+        api_export_t * function = module->direct_exports[*next];
+        if (function->rva != selected->rva) break;
+        unsigned weight = export_weight(function);
+        if (weight > selected_weight) {
+            selected = function;
+            selected_weight = weight;
+        }
+        ++*next;
     }
     return selected;
 }
 
+/** @brief 按真实目标地址查询模块内的直接导出。
+ * @param module API 索引锁内借用的目标模块。
+ * @param target 待匹配的真实入口地址。
+ * @return 同址组优先记录，未命中为 NULL。
+ */
+static api_export_t * export_find(api_module_t * module, gaddr_t target)
+{
+    gaddr_t rva = target - module->base;
+    uint64_t first = 0, last = module->direct_export_count;
+    while (first < last) {
+        uint64_t middle = first + (last - first) / 2;
+        if (module->direct_exports[middle]->rva < rva) first = middle + 1;
+        else last = middle;
+    }
+    if (first == module->direct_export_count || module->direct_exports[first]->rva != rva) return NULL;
+    return export_select_group(module, &first);
+}
+
+/** @brief 在本承载 ABI 的生成表中按符号名二分查找。
+ * @param name NUL 结尾的导出名称或 COM 方法键。
+ * @return 命中的只读签名，无匹配时为 NULL。
+ */
 const api_signature_t * sigdb_find(const char * name)
 {
 #if defined(_WIN64)
@@ -111,11 +270,20 @@ const api_signature_t * sigdb_find(const char * name)
     return NULL;
 }
 
+/** @brief 按模块名称匹配约定折叠 ASCII 大写字母。
+ * @param value 待折叠的宽字符。
+ * @return ASCII 小写形式或原字符。
+ */
 static wchar_t module_lower(wchar_t value)
 {
     return value >= L'A' && value <= L'Z' ? (wchar_t)(value + L'a' - L'A') : value;
 }
 
+/** @brief 比较静态 DLL 名与系统提供的计数名称。
+ * @param name NUL 结尾的 UTF-16 模块名。
+ * @param base_name Windows 提供的模块短名，使用其字节长度。
+ * @return 忽略 ASCII 大小写后完全相同时为 true。
+ */
 static bool module_name_equal(const wchar_t * name, const UNICODE_STRING * base_name)
 {
     uint64_t length = base_name->Length / sizeof(wchar_t);
@@ -125,6 +293,12 @@ static bool module_name_equal(const wchar_t * name, const UNICODE_STRING * base_
     return name[length] == 0;
 }
 
+/** @brief 按转发记录中的模块名识别相应的 DLL。
+ * @param name 已登记的 NUL 结尾 UTF-16 模块名。
+ * @param ascii 转发目标的 ASCII 模块名。
+ * @param length ASCII 模块名的字节数。
+ * @return 忽略 ASCII 大小写后相同，或登记名仅多出 .dll 后缀时为 true。
+ */
 static bool module_ascii_equal(const wchar_t * name, const char * ascii, size_t length)
 {
     for (size_t i = 0; i < length; ++i) {
@@ -135,6 +309,10 @@ static bool module_ascii_equal(const wchar_t * name, const char * ascii, size_t 
         && module_lower(name[length + 3]) == L'l' && name[length + 4] == 0);
 }
 
+/** @brief 从系统已装载映像定位承载 ABI 的 NT 头。
+ * @param base 实际映像基址。
+ * @return 借用映像映射中的 NT 头，仅在映像存活时有效。
+ */
 static IMAGE_NT_HEADERS * module_headers(gaddr_t base)
 {
     const BYTE * image = (const BYTE *)(uintptr_t)base;
@@ -142,38 +320,69 @@ static IMAGE_NT_HEADERS * module_headers(gaddr_t base)
     return (IMAGE_NT_HEADERS *)(image + dos->e_lfanew);
 }
 
+/** @brief 让同址直接导出共享共同的 handler 和日志签名。
+ * @param module 索引独占锁内更新的模块导出记录。
+ */
 static void module_aliases(api_module_t * module)
 {
-    for (uint64_t i = 0; i < module->export_count; ++i) {
-        api_export_t * function = &module->exports[i];
-        if (!function->target) continue;
-        api_export_t * actual = export_find(module, function->target);
-        function->hook = actual->hook;
-        function->signature = actual->signature;
+    uint64_t next = 0;
+    while (next < module->direct_export_count) {
+        uint64_t first = next;
+        const api_export_t * actual = export_select_group(module, &next);
+        for (uint64_t i = first; i < next; ++i) {
+            api_export_t * function = module->direct_exports[i];
+            function->hook = actual->hook;
+            function->signature = actual->signature;
+        }
     }
 }
 
+/** @brief 在指定模块的已复制导出记录中按确切名称查找。
+ * @param module 持有待查导出的模块。
+ * @param name NUL 结尾的导出名称。
+ * @return 命中记录的借用指针，找不到返回 NULL。
+ */
+static api_export_t *export_named(const api_module_t *module, const char *name)
+{
+    for (uint64_t i = 0; i < module->export_count; ++i) {
+        api_export_t *function = &module->exports[i];
+        if (function->name && !strcmp(function->name, name)) return function;
+    }
+    return NULL;
+}
+
+/** @brief 从当前模块的生成签名与静态登记重建普通绑定。
+ * @param module 在 API 索引独占锁内改写的模块记录。
+ */
 static void module_bind(api_module_t * module)
 {
     UNICODE_STRING name = {(USHORT)(wcslen(module->name) * 2), 0, module->name};
+    for (uint64_t i = 0; i < module->export_count; ++i) {
+        api_export_t *function = &module->exports[i];
+        function->hook = 0;
+        function->signature = function->name ? sigdb_find(function->name) : NULL;
+    }
+    for (uint64_t i = 0; i < module->forwarder_count; ++i)
+        module->forwarders[i].source->target = 0;
     for (const api_export_module_t * const * registered = &api_exports_begin + 1;
          registered < &api_exports_end; ++registered) {
         const api_export_module_t * definition = *registered;
         if (!module_name_equal(definition->name, &name)) continue;
         for (uint64_t i = 0; i < definition->count; ++i) {
-            api_export_define_t * binding = &definition->exports[i];
-            for (uint64_t j = 0; j < module->export_count; ++j) {
-                api_export_t * function = &module->exports[j];
-                if (!function->name || strcmp(function->name, binding->name)) continue;
-                function->hook = binding->hook;
-                function->signature = binding->signature;
-                if (function->target) binding->function = function;
-            }
+            const api_export_define_t *binding = &definition->exports[i];
+            api_export_t *function = export_named(module, binding->name);
+            if (!function) continue;
+            function->hook = binding->hook;
+            function->signature = binding->signature;
         }
     }
     module_aliases(module);
 }
 
+/** @brief 在模块装载时以当前基址恢复同名 COM 方法的实际地址。
+ * @param module 新装载的模块记录。
+ * @param name 本次同步通知提供的模块短名。
+ */
 static void module_methods(api_module_t * module, const UNICODE_STRING * name)
 {
     for (uint64_t i = 0; i < api_method_location_count; ++i) {
@@ -183,20 +392,24 @@ static void module_methods(api_module_t * module, const UNICODE_STRING * name)
     }
 }
 
+/** @brief 把已取得的 COM 入口换算为模块名称和相对地址。
+ * @param location 接收复制的模块名及 RVA 的位置记录。
+ * @param target 方法的当前真实地址。
+ */
 static void method_location(api_method_location_t * location, gaddr_t target)
 {
     HMODULE module = NULL;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         (const wchar_t *)(uintptr_t)target, &module))
-        common_failure_fatal("runtime_failure operation=GetModuleHandleExW(method) error=%u", (unsigned)GetLastError());
+        trace_failure_fatal("runtime_failure operation=GetModuleHandleExW(method) error=%u", (unsigned)GetLastError());
     DWORD capacity = 256;
-    for (;;) {
+    while (true) {
         wchar_t * name = common_alloc((uint64_t)capacity * sizeof(wchar_t));
         DWORD length = K32GetModuleBaseNameW(GetCurrentProcess(), module, name, capacity);
         if (!length) {
             DWORD error = GetLastError();
             common_free(name);
-            common_failure_fatal("runtime_failure operation=K32GetModuleBaseNameW error=%u", (unsigned)error);
+            trace_failure_fatal("runtime_failure operation=K32GetModuleBaseNameW error=%u", (unsigned)error);
         }
         if (length < capacity - 1) {
             location->module = name;
@@ -208,97 +421,133 @@ static void method_location(api_method_location_t * location, gaddr_t target)
     }
 }
 
-void api_methods_record(api_export_t * methods, uint64_t count)
+/** @brief 从临时 COM 对象已解析的目标地址发布模块归属和 RVA。
+ * @param methods handler 持有、在进程期有效的方法记录数组。
+ * @param count 待处理的数组条数。
+ */
+void api_methods_record(api_export_t *methods, uint64_t count)
 {
+    /* api_init is the sole producer of new positions. Loader notifications may
+     * update targets of published methods while the system queries below run. */
+    uint64_t old_count = api_method_location_count;
+    api_method_location_t *positions = common_alloc((old_count + count) * sizeof(*positions));
+    uint64_t published = old_count;
     for (uint64_t i = 0; i < count; ++i) {
         if (!methods[i].target) continue; /* No adapter means no DXGI method was obtained. */
-        api_method_location_t * location = &api_method_locations[api_method_location_count++];
-        location->function = &methods[i];
-        method_location(location, methods[i].target);
+        api_method_location_t *position = &positions[published++];
+        position->function = &methods[i];
+        method_location(position, methods[i].target);
     }
+
+    AcquireSRWLockExclusive(&api_lock);
+    api_method_location_t *old = api_method_locations;
+    if (old_count) memcpy(positions, old, (size_t)(old_count * sizeof(*positions)));
+    api_method_locations = positions;
+    api_method_location_count = published;
+    ReleaseSRWLockExclusive(&api_lock);
+    if (old) common_free(old);
 }
 
-static void module_forwarders(void)
+/** @brief 在已登记的模块与导出中解析当前转发目标。
+ * @param forwarder 持有目标模块名及名称或序号字符串的索引项。
+ * @return 当前已能解析的实际目标地址，尚未解析时为零。
+ */
+static gaddr_t forwarder_target(const api_forwarder_t *forwarder)
 {
-    /* Windows serializes real module notifications. All image reads happen before
-     * taking the index leaf lock; only copied names and final metadata are used inside. */
-    AcquireSRWLockExclusive(&api_lock);
-    for (uint64_t m = 0; m < api_module_count; ++m) module_bind(api_modules[m]);
-    ReleaseSRWLockExclusive(&api_lock);
-    bool changed = false;
-    do {
-    changed = false;
-    for (uint64_t m = 0; m < api_module_count; ++m) {
-        api_module_t * module = api_modules[m];
-        UNICODE_STRING owner_name = {(USHORT)(wcslen(module->name) * 2), 0, module->name};
-        const IMAGE_NT_HEADERS * headers = module_headers(module->base);
-        IMAGE_DATA_DIRECTORY directory = headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-        for (uint64_t i = 0; i < module->export_count; ++i) {
-            api_export_t * forward = &module->exports[i];
-            if (!forward->rva || forward->rva < directory.VirtualAddress
-                || forward->rva - directory.VirtualAddress >= directory.Size) continue;
-            const char * source = (const char *)(uintptr_t)(module->base + forward->rva);
-            size_t length = strlen(source) + 1;
-            char * name = common_alloc(length);
-            memcpy(name, source, length);
-            char * separator = strrchr(name, '.');
-            size_t module_length = (size_t)(separator - name);
-            const char * symbol = separator + 1;
-            uint32_t ordinal = 0;
-            if (*symbol == '#') {
-                for (const char * digit = symbol + 1; *digit; ++digit)
-                    ordinal = ordinal * 10 + (unsigned)(*digit - '0');
-            }
-            AcquireSRWLockExclusive(&api_lock);
-            api_export_t * actual = NULL;
-            for (uint64_t j = 0; j < api_module_count && !actual; ++j) {
-                api_module_t * owner = api_modules[j];
-                if (!module_ascii_equal(owner->name, name, module_length)) continue;
-                for (uint64_t k = 0; k < owner->export_count; ++k) {
-                    api_export_t * candidate = &owner->exports[k];
-                    if ((*symbol == '#' && candidate->ordinal == ordinal)
-                        || (*symbol != '#' && candidate->name && !strcmp(candidate->name, symbol))) {
-                        if (candidate->target) actual = candidate;
-                        break;
-                    }
-                }
-            }
-            if (actual) {
-                uintptr_t previous_target = forward->target, previous_hook = forward->hook;
-                const api_signature_t * previous_signature = forward->signature;
-                forward->target = actual->target;
-                if (actual->hook) {
-                    forward->hook = actual->hook;
-                    forward->signature = actual->signature;
-                } else if (forward->hook) {
-                    changed = true;
-                    actual->hook = forward->hook;
-                    actual->signature = forward->signature;
-                } else if (actual->signature) forward->signature = actual->signature;
-                if (previous_target != forward->target || previous_hook != forward->hook
-                    || previous_signature != forward->signature) changed = true;
-                for (const api_export_module_t * const * p = &api_exports_begin + 1; p < &api_exports_end; ++p) {
-                    const api_export_module_t * definition = *p;
-                    for (uint64_t n = 0; n < definition->count; ++n) {
-                        api_export_define_t * binding = &definition->exports[n];
-                        if (module_ascii_equal(definition->name, name, module_length)
-                            && !strcmp(binding->name, symbol)) binding->function = actual;
-                        /* Bind a forwarder's own ordinary definition as well. */
-                        if (forward->name && module_name_equal(definition->name, &owner_name)
-                            && !strcmp(binding->name, forward->name)) binding->function = actual;
-                    }
-                }
-            }
-            ReleaseSRWLockExclusive(&api_lock);
-            common_free(name);
+    const char *symbol = forwarder->symbol;
+    size_t module_length = strlen(forwarder->module);
+    uint32_t ordinal = 0;
+    if (*symbol == '#') {
+        for (const char *digit = symbol + 1; *digit; ++digit)
+            ordinal = ordinal * 10 + (unsigned)(*digit - '0');
+    }
+    for (uint64_t i = 0; i < api_module_count; ++i) {
+        api_module_t *module = api_modules[i];
+        if (!module_ascii_equal(module->name, forwarder->module, module_length)) continue;
+        for (uint64_t j = 0; j < module->export_count; ++j) {
+            const api_export_t *candidate = &module->exports[j];
+            bool match = *symbol == '#' ? candidate->ordinal == ordinal :
+                candidate->name && !strcmp(candidate->name, symbol);
+            if (match && candidate->target) return candidate->target;
         }
     }
-    AcquireSRWLockExclusive(&api_lock);
-    for (uint64_t m = 0; m < api_module_count; ++m) module_aliases(api_modules[m]);
-    ReleaseSRWLockExclusive(&api_lock);
-    } while (changed);
+    return 0;
 }
 
+/* Read only copied EAT metadata under the same leaf lock as publication.
+ * Rebuild from the attached modules so an unloaded source cannot leave its
+ * handler on a still loaded destination. */
+/** @brief 依据仍驻留模块重建转发、同址共享和普通定义的原函数引用。 */
+static void module_bindings(void)
+{
+    for (uint64_t i = 0; i < api_module_count; ++i) module_bind(api_modules[i]);
+
+    bool resolved = false;
+    do {
+        resolved = false;
+        for (uint64_t i = 0; i < api_module_count; ++i) {
+            api_module_t *module = api_modules[i];
+            for (uint64_t j = 0; j < module->forwarder_count; ++j) {
+                const api_forwarder_t *forwarder = &module->forwarders[j];
+                api_export_t *source = forwarder->source;
+                if (source->target) continue;
+                source->target = (uintptr_t)forwarder_target(forwarder);
+                if (source->target) resolved = true;
+            }
+        }
+    } while (resolved);
+
+    /* Direct hooks win. Resolved aliases share the actual target's final binding. */
+    for (uint64_t i = 0; i < api_module_count; ++i) {
+        api_module_t *module = api_modules[i];
+        for (uint64_t j = 0; j < module->forwarder_count; ++j) {
+            const api_export_t *source = module->forwarders[j].source;
+            if (!source->target) continue;
+            api_export_t *target = export_find(module_find(source->target), source->target);
+            if (target->hook) continue;
+            if (source->hook) {
+                target->hook = source->hook;
+                target->signature = source->signature;
+            } else if (!target->signature) {
+                target->signature = source->signature;
+            }
+        }
+    }
+    for (uint64_t i = 0; i < api_module_count; ++i) module_aliases(api_modules[i]);
+    for (uint64_t i = 0; i < api_module_count; ++i) {
+        api_module_t *module = api_modules[i];
+        for (uint64_t j = 0; j < module->forwarder_count; ++j) {
+            api_export_t *source = module->forwarders[j].source;
+            if (!source->target) continue;
+            const api_export_t *target = export_find(module_find(source->target), source->target);
+            source->hook = target->hook;
+            source->signature = target->signature;
+        }
+    }
+
+    for (const api_export_module_t *const *p = &api_exports_begin + 1; p < &api_exports_end; ++p) {
+        const api_export_module_t *registration = *p;
+        for (uint64_t i = 0; i < registration->count; ++i) {
+            api_export_define_t *definition = &registration->exports[i];
+            api_export_t *function = NULL;
+            for (uint64_t j = 0; j < api_module_count; ++j) {
+                api_module_t *module = api_modules[j];
+                UNICODE_STRING name = {(USHORT)(wcslen(module->name) * 2), 0, module->name};
+                if (!module_name_equal(registration->name, &name)) continue;
+                api_export_t *source = export_named(module, definition->name);
+                if (!source || !source->target) continue;
+                function = source->target == module->base + source->rva ? source :
+                    export_find(module_find(source->target), source->target);
+            }
+            if (definition->function != function) definition->function = function;
+        }
+    }
+}
+
+/** @brief 从承载 ABI 的 ntdll 已加载入口构造并发布已覆盖的服务号索引。
+ * @param exports 本次只读借用的普通导出记录。
+ * @param count 导出记录的条数。
+ */
 static void syscall_register_exports(const api_export_t * exports, uint64_t count)
 {
     uint64_t definitions = 0;
@@ -315,7 +564,8 @@ static void syscall_register_exports(const api_export_t * exports, uint64_t coun
             for (uint64_t j = 0; j < count; ++j) {
                 const api_export_t * function = &exports[j];
                 if (!function->name || strcmp(function->name, definition->name) || !function->target) continue;
-                uint32_t number = syscall_number(function->target);
+                uint32_t number = 0;
+                if (!syscall_number(function->target, &number)) break;
                 selected[used++] = (api_export_t){definition->name, 0, 0, number, definition->hook, definition->signature};
                 if ((uint64_t)number + 1 > range) range = (uint64_t)number + 1;
                 break;
@@ -330,62 +580,89 @@ static void syscall_register_exports(const api_export_t * exports, uint64_t coun
     AcquireSRWLockExclusive(&api_lock);
     syscall_exports = entries;
     syscall_export_count = range;
-    for (const api_export_module_t * const * p = &api_syscalls_begin + 1; p < &api_syscalls_end; ++p) {
-        for (uint64_t i = 0; i < (*p)->count; ++i) {
-            api_export_define_t * definition = &(*p)->exports[i];
-            for (uint64_t j = 0; j < used; ++j) {
-                if (!strcmp(definition->name, selected[j].name))
-                    definition->function = &entries[selected[j].target];
-            }
-        }
-    }
     ReleaseSRWLockExclusive(&api_lock);
     common_free(selected);
 }
 
-void api_register_module(gaddr_t base, uint64_t size, const UNICODE_STRING * name)
+/** @brief 从真实映像复制 EAT 元数据并发布模块索引。
+ * @param base Windows 已加载映像的基址。
+ * @param size 系统记录的映像字节数。
+ * @param name 本次借用并复制的 UTF-16 模块短名。
+ * @param initializing 为 true 时把绑定工作留给初始枚举完成步骤。
+ * @return 由 API 索引持有的模块记录，在对应卸载时释放。
+ */
+static api_module_t *api_register_module(gaddr_t base, uint64_t size, const UNICODE_STRING *name,
+    bool initializing)
 {
-    const IMAGE_NT_HEADERS * headers = module_headers(base);
-    api_module_t * module = common_alloc(sizeof(*module));
+    const BYTE *image = (const void *)(uintptr_t)base;
+    pe_exports_t exports = pe_exports_open(image);
+    api_module_t *module = common_alloc(sizeof(*module));
     module->base = base;
     module->size = size;
-    module->name = common_alloc((uint64_t)name->Length + 2);
+    module->name = common_alloc((uint64_t)name->Length + sizeof(wchar_t));
     memcpy(module->name, name->Buffer, name->Length);
-    IMAGE_DATA_DIRECTORY directory = headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    if (directory.VirtualAddress) {
-        const BYTE * image = (const BYTE *)(uintptr_t)base;
-        const IMAGE_EXPORT_DIRECTORY * table = (const IMAGE_EXPORT_DIRECTORY *)(image + directory.VirtualAddress);
-        const DWORD * functions = (const DWORD *)(image + table->AddressOfFunctions);
-        const DWORD * names = (const DWORD *)(image + table->AddressOfNames);
-        const WORD * ordinals = (const WORD *)(image + table->AddressOfNameOrdinals);
-        uint64_t total = 0, name_bytes = 0;
-        for (DWORD f = 0; f < table->NumberOfFunctions; ++f) {
+    if (exports.table) {
+        uint64_t name_bytes = 0, export_count = 0, direct_export_count = 0, forwarder_count = 0;
+        for (DWORD n = 0; n < exports.table->NumberOfNames; ++n)
+            name_bytes += strlen(pe_export_name(&exports, n)) + 1;
+        for (DWORD f = 0; f < exports.table->NumberOfFunctions; ++f) {
             uint64_t aliases = 0;
-            for (DWORD n = 0; n < table->NumberOfNames; ++n) if (ordinals[n] == f) ++aliases;
-            total += aliases ? aliases : 1;
+            for (DWORD n = 0; n < exports.table->NumberOfNames; ++n)
+                if (exports.ordinals[n] == f) ++aliases;
+            uint64_t entries = aliases ? aliases : 1;
+            export_count += entries;
+            DWORD rva = exports.functions[f];
+            if (pe_export_is_forwarder(&exports, rva)) {
+                name_bytes += strlen((const char *)image + rva) + 1;
+                forwarder_count += entries;
+            } else if (rva) {
+                direct_export_count += entries;
+            }
         }
-        for (DWORD n = 0; n < table->NumberOfNames; ++n) name_bytes += strlen((const char *)image + names[n]) + 1;
-        module->export_count = total;
-        module->exports = total ? common_alloc(total * sizeof(*module->exports)) : NULL;
-        module->names = name_bytes ? common_alloc(name_bytes) : NULL;
-        char * destination = module->names;
-        uint64_t index = 0;
-        for (DWORD f = 0; f < table->NumberOfFunctions; ++f) {
-            uintptr_t target = functions[f] ? (uintptr_t)(base + functions[f]) : 0;
-            if (functions[f] >= directory.VirtualAddress && functions[f] - directory.VirtualAddress < directory.Size)
-                target = 0;
-            uint64_t first = index;
-            for (DWORD n = 0; n < table->NumberOfNames; ++n) {
-                if (ordinals[n] != f) continue;
-                const char * source = (const char *)image + names[n];
+        if (export_count) module->exports = common_alloc(export_count * sizeof(*module->exports));
+        if (direct_export_count)
+            module->direct_exports = common_alloc(direct_export_count * sizeof(*module->direct_exports));
+        if (name_bytes) module->names = common_alloc(name_bytes);
+        if (forwarder_count) module->forwarders = common_alloc(forwarder_count * sizeof(*module->forwarders));
+
+        char *destination = module->names;
+        for (DWORD f = 0; f < exports.table->NumberOfFunctions; ++f) {
+            DWORD rva = exports.functions[f];
+            uintptr_t target = (uintptr_t)pe_export_direct(&exports, rva);
+            uint64_t first = module->export_count;
+            for (DWORD n = 0; n < exports.table->NumberOfNames; ++n) {
+                if (exports.ordinals[n] != f) continue;
+                const char *source = pe_export_name(&exports, n);
                 size_t length = strlen(source) + 1;
                 memcpy(destination, source, length);
-                module->exports[index++] = (api_export_t){destination, table->Base + f, functions[f], target, 0, sigdb_find(source)};
+                module->exports[module->export_count++] = (api_export_t){
+                    destination, exports.table->Base + f, rva, target, 0, NULL
+                };
                 destination += length;
             }
-            if (index == first)
-                module->exports[index++] = (api_export_t){NULL, table->Base + f, functions[f], target, 0, NULL};
+            if (module->export_count == first)
+                module->exports[module->export_count++] = (api_export_t){
+                    NULL, exports.table->Base + f, rva, target, 0, NULL
+                };
+            if (pe_export_is_forwarder(&exports, rva)) {
+                const char *forwarder = (const char *)image + rva;
+                size_t length = strlen(forwarder) + 1;
+                memcpy(destination, forwarder, length);
+                char *symbol = strrchr(destination, '.');
+                *symbol++ = 0;
+                for (uint64_t j = first; j < module->export_count; ++j)
+                    module->forwarders[module->forwarder_count++] = (api_forwarder_t){
+                        &module->exports[j], destination, symbol
+                    };
+                destination += length;
+            } else if (target) {
+                for (uint64_t j = first; j < module->export_count; ++j)
+                    module->direct_exports[module->direct_export_count++] = &module->exports[j];
+            }
         }
+        if (module->direct_export_count)
+            qsort(module->direct_exports, (size_t)module->direct_export_count,
+                sizeof(*module->direct_exports), direct_export_order);
     }
     /* Module notifications are serialized by Windows; capacity is obtained outside the leaf lock. */
     api_module_t ** expanded = NULL;
@@ -407,14 +684,20 @@ void api_register_module(gaddr_t base, uint64_t size, const UNICODE_STRING * nam
         (size_t)((api_module_count - position) * sizeof(*api_modules)));
     api_modules[position] = module;
     ++api_module_count;
-    module_bind(module);
-    module_methods(module, name);
+    if (!initializing) {
+        module_bindings();
+        module_methods(module, name);
+    }
     ReleaseSRWLockExclusive(&api_lock);
     if (old) common_free(old);
-    module_forwarders();
-    if (module_name_equal(L"ntdll.dll", name)) syscall_register_exports(module->exports, module->export_count);
+    if (!initializing && module_name_equal(L"ntdll.dll", name))
+        syscall_register_exports(module->exports, module->export_count);
+    return module;
 }
 
+/** @brief 按真实卸载通知撤销模块及其导出、方法和服务号引用。
+ * @param base Windows 已卸载模块的原基址。
+ */
 static void module_unload(gaddr_t base)
 {
     AcquireSRWLockExclusive(&api_lock);
@@ -426,26 +709,7 @@ static void module_unload(gaddr_t base)
     api_export_t * removed_syscalls = NULL;
     UNICODE_STRING removed_name = {(USHORT)(wcslen(module->name) * 2), 0, module->name};
     bool ntdll = module_name_equal(L"ntdll.dll", &removed_name);
-    for (const api_export_module_t * const * p = &api_exports_begin + 1; p < &api_exports_end; ++p) {
-        for (uint64_t i = 0; i < (*p)->count; ++i) {
-            api_export_define_t * definition = &(*p)->exports[i];
-            if (!definition->function) continue;
-            uintptr_t address = (uintptr_t)definition->function;
-            if ((address >= (uintptr_t)module->exports
-                && address - (uintptr_t)module->exports < module->export_count * sizeof(*module->exports))
-                || (definition->function->target >= base && definition->function->target - base < module->size))
-                definition->function = NULL;
-        }
-    }
-    for (uint64_t m = 0; m < api_module_count; ++m) {
-        api_module_t * other = api_modules[m];
-        for (uint64_t i = 0; i < other->export_count; ++i) {
-            api_export_t * function = &other->exports[i];
-            if (function->target >= base && function->target - base < module->size) {
-                function->target = 0; function->hook = 0; function->signature = NULL;
-            }
-        }
-    }
+    module_bindings();
     for (uint64_t i = 0; i < api_method_location_count; ++i) {
         api_export_t * function = api_method_locations[i].function;
         if (function->target >= base && function->target - base < module->size) function->target = 0;
@@ -453,35 +717,99 @@ static void module_unload(gaddr_t base)
     if (ntdll) {
         removed_syscalls = syscall_exports;
         syscall_exports = NULL; syscall_export_count = 0;
-        for (const api_export_module_t * const * p = &api_syscalls_begin + 1; p < &api_syscalls_end; ++p)
-            for (uint64_t i = 0; i < (*p)->count; ++i) (*p)->exports[i].function = NULL;
     }
     ReleaseSRWLockExclusive(&api_lock);
+    if (module->monitored) {
+        region_remove(base, module->size);
+        runtime_cache_invalidate(base, module->size);
+    }
     if (removed_syscalls) common_free(removed_syscalls);
+    if (module->direct_exports) common_free(module->direct_exports);
     if (module->exports) common_free(module->exports);
     if (module->names) common_free(module->names);
+    if (module->forwarders) common_free(module->forwarders);
     common_free(module->name);
     common_free(module);
 }
 
-static VOID CALLBACK api_dll_notification(ULONG reason, PCLDR_DLL_NOTIFICATION_DATA data, PVOID context)
+/** @brief 判断同步加载事件是否属于脚本选择监控的 GUEST DLL。
+ * @param loaded 仅在本次 Windows 装载通知中借用的数据。
+ * @return 当前 GUEST 加载与配置中的名称或完整路径匹配时为 true。
+ */
+static bool module_monitor_match(const LDR_DLL_LOADED_NOTIFICATION_DATA *loaded)
 {
-    if (reason == LDR_DLL_NOTIFICATION_REASON_LOADED)
-        api_register_module((uintptr_t)data->Loaded.DllBase, data->Loaded.SizeOfImage, data->Loaded.BaseDllName);
-    else if (reason == LDR_DLL_NOTIFICATION_REASON_UNLOADED) module_unload((uintptr_t)data->Unloaded.DllBase);
+    if (!monitor_entries) return false;
+    runtime_host_tls_t *tls = common_thread_tls();
+    if (!tls) return false;
+    const context_thread_env_t *env = &tls->context;
+    bool guest = env->host_context->ContextFlags != 0;
+#if !defined(_WIN64)
+    guest = guest || context_wow64_cpu(env) != NULL;
+#endif
+    if (!guest) return false;
+
+    for (const api_monitor_entry_t *entry = monitor_entries; entry; entry = entry->next) {
+        const UNICODE_STRING *name = wcspbrk(entry->name_or_path, L"\\/") ?
+            loaded->FullDllName : loaded->BaseDllName;
+        int length = name->Length / sizeof(wchar_t);
+        if (CompareStringOrdinal(entry->name_or_path, -1, name->Buffer, length, TRUE) == CSTR_EQUAL)
+            return true;
+    }
+    return false;
 }
 
+/** @brief 在 Windows 同步装卸回调中更新索引及已选模块的受管范围。
+ * @param reason 系统交付的装载或卸载原因。
+ * @param data 由 reason 决定使用 Loaded 或 Unloaded 的通知载荷。
+ * @param context 登记时交给 Windows 的上下文，本实现以 NULL 登记。
+ */
+static VOID CALLBACK api_dll_notification(ULONG reason, PCLDR_DLL_NOTIFICATION_DATA data, PVOID context)
+{
+    if (reason == LDR_DLL_NOTIFICATION_REASON_LOADED) {
+        api_module_t *module = api_register_module((uintptr_t)data->Loaded.DllBase, data->Loaded.SizeOfImage,
+            data->Loaded.BaseDllName, false);
+        if (module_monitor_match(&data->Loaded)) {
+            memory_mapping_t *mapping = memory_mapping_prepare(module->base, module->size);
+            memory_mapping_publish(mapping);
+            module->monitored = true;
+        }
+    } else if (reason == LDR_DLL_NOTIFICATION_REASON_UNLOADED) {
+        module_unload((uintptr_t)data->Unloaded.DllBase);
+    }
+}
+
+/** @brief 在初始 loader lock 枚举中登记一个已有映像。
+ * @param base 系统模块链提供的映像基址。
+ * @param name 从系统路径借用的模块短名。
+ */
 static void module_initial(gaddr_t base, const UNICODE_STRING * name)
 {
     const IMAGE_NT_HEADERS * headers = module_headers(base);
-    api_register_module(base, headers->OptionalHeader.SizeOfImage, name);
+    api_register_module(base, headers->OptionalHeader.SizeOfImage, name, true);
 }
 
+/** @brief 绑定本 ABI 的 ntdll 装载接口，登记当前模块及后续通知并初始化 COM 方法。 */
 void api_init(void)
 {
-    PVOID cookie = NULL;
-    NTSTATUS status = LdrRegisterDllNotification(0, api_dll_notification, NULL, &cookie);
-    if (status < 0) common_failure_fatal("runtime_failure operation=LdrRegisterDllNotification status=0x%08x", (unsigned)status);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    loader_lock =
+        (__typeof__(&LdrLockLoaderLock))(uintptr_t)GetProcAddress(ntdll, "LdrLockLoaderLock");
+    if (!loader_lock)
+        trace_failure_fatal("runtime_failure operation=GetProcAddress(LdrLockLoaderLock) error=%u", (unsigned)GetLastError());
+    loader_unlock =
+        (__typeof__(&LdrUnlockLoaderLock))(uintptr_t)GetProcAddress(ntdll, "LdrUnlockLoaderLock");
+    if (!loader_unlock)
+        trace_failure_fatal("runtime_failure operation=GetProcAddress(LdrUnlockLoaderLock) error=%u", (unsigned)GetLastError());
+    __typeof__(&LdrRegisterDllNotification) register_notification =
+        (__typeof__(&LdrRegisterDllNotification))(uintptr_t)GetProcAddress(ntdll, "LdrRegisterDllNotification");
+    if (!register_notification)
+        trace_failure_fatal("runtime_failure operation=GetProcAddress(LdrRegisterDllNotification) error=%u",
+            (unsigned)GetLastError());
+
+    ULONG_PTR loader_cookie = module_list_lock();
+    PVOID notification_cookie = NULL;
+    NTSTATUS status = register_notification(0, api_dll_notification, NULL, &notification_cookie);
+    if (status < 0) trace_failure_fatal("runtime_failure operation=LdrRegisterDllNotification status=0x%08x", (unsigned)status);
     const PEB_LDR_DATA * loader = NtCurrentTeb()->ProcessEnvironmentBlock->Ldr;
     const LIST_ENTRY * head = &loader->InMemoryOrderModuleList;
     for (const LIST_ENTRY * link = head->Flink; link != head; link = link->Flink) {
@@ -496,12 +824,23 @@ void api_init(void)
         }
         module_initial((uintptr_t)entry->DllBase, &name);
     }
-    api_method_locations = common_alloc((WBEM_METHOD_COUNT + DXGI_METHOD_COUNT) * sizeof(*api_method_locations));
+    AcquireSRWLockExclusive(&api_lock);
+    module_bindings();
+    const api_module_t *ntdll_module = module_find((uintptr_t)ntdll);
+    ReleaseSRWLockExclusive(&api_lock);
+    syscall_register_exports(ntdll_module->exports, ntdll_module->export_count);
+
+    module_list_unlock(loader_cookie);
     wbem_init();
     dxgi_init();
 }
 
-const api_export_t * api_match(gaddr_t target)
+/** @brief 查询实际地址，优先选择同址的已登记 COM 方法。
+ * @param target 原调用的真实入口地址。
+ * @param result 命中时接收对应函数项副本。
+ * @return 有地址匹配时为 true。
+ */
+bool api_match_address(gaddr_t target, api_export_t *result)
 {
     AcquireSRWLockShared(&api_lock);
     api_module_t * module = module_find(target);
@@ -513,15 +852,24 @@ const api_export_t * api_match(gaddr_t target)
         }
         if (!found) found = export_find(module, target);
     }
+    bool matched = found != NULL;
+    if (matched) *result = *found;
     ReleaseSRWLockShared(&api_lock);
-    return found;
+    return matched;
 }
 
-const api_export_t * api_match_syscall(uint32_t number)
+/** @brief 在本 ABI 的服务号索引中查询非空槽。
+ * @param number 系统调用时的完整 EAX 值。
+ * @param result 命中时接收监控项副本。
+ * @return 索引中已登记该服务号时为 true。
+ */
+bool api_match_syscall(uint32_t number, api_export_t *result)
 {
     AcquireSRWLockShared(&api_lock);
     const api_export_t * found = number < syscall_export_count && syscall_exports[number].name
         ? &syscall_exports[number] : NULL;
+    bool matched = found != NULL;
+    if (matched) *result = *found;
     ReleaseSRWLockShared(&api_lock);
-    return found;
+    return matched;
 }

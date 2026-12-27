@@ -116,7 +116,7 @@ bool wbem_query_selected(wbem_query_t * query, LPCWSTR property);
 /* 本组只在查询构造帧使用解析器，发布后不再推进 parser。
  * identifier/literal 返回计划拥有的字符串，node 接手左右子树；
  * operand/predicate/conjunction/disjunction 借用同一解析器并返回计划拥有的子树。
- * 字符扫描和数值转换无外部调用等待；实际私有分配失败或表内语法无法生成时，在发现处直接 common_failure_fatal 记录具体操作或语法位置并终止。 */
+ * 字符扫描和数值转换无外部调用等待；实际私有分配失败或表内语法无法生成时，在发现处直接 trace_failure_fatal 记录具体操作或语法位置并终止。 */
 static wchar_t * identifier(const query_parser_t * p);
 static bool word(const query_parser_t * p, const wchar_t * text);
 static bool name_char(wchar_t c);
@@ -129,7 +129,7 @@ static query_node_t * predicate(query_parser_t * p);
 static query_node_t * conjunction(query_parser_t * p);
 static query_node_t * disjunction(query_parser_t * p);
 static const wbem_class_t * parse_head(const wchar_t * text, const wchar_t * * after_class);
-static bool parse(wbem_query_t * q, const wchar_t * text, uint64_t length, const wchar_t * after_class);
+static void parse(wbem_query_t * q, const wchar_t * text, uint64_t length, const wchar_t * after_class);
 /* 创建引用为 1；静态 klass 只借用。capture_processor_id 仅在发布前原 caller 线程取值，
  * 将实际 VARIANT 交计划持有，最后 query_release 清理。 */
 static wbem_query_t * query_create(const wbem_class_t * klass);
