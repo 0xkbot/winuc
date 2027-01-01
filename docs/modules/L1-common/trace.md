@@ -4,7 +4,7 @@
 
 ## 职责与输出
 
-trace 提供本线程普通日志的同步写入（`trace_log` / `trace_vlog`）以及后端实际失败的记录与终止（`trace_failure_record` / `trace_failure_fatal`）。承载 ABI 的调用日志始终开启。API 参数和返回值由 runtime 在实际返回匹配后交付，干预及事件由各模块按自己的完成点交付；common 不查询 Uc、签名、pending 或读取 guest 内容。使用方法见[阅读日志](../../guide.md#日志与跨进程写入归档)。
+trace 提供本线程普通日志的同步写入（`trace_log`）以及后端实际失败的记录与终止（`trace_failure_record` / `trace_failure_fatal`）。承载 ABI 的调用日志始终开启。API 参数和返回值由 runtime 在实际返回匹配后交付，干预及事件由各模块按自己的完成点交付；common 不查询 Uc、签名、pending 或读取 guest 内容。使用方法见[阅读日志](../../guide.md#日志与跨进程写入归档)。
 
 <a id="通道与目录接口"></a>
 
@@ -17,13 +17,16 @@ trace 提供本线程普通日志的同步写入（`trace_log` / `trace_vlog`）
  * printf 风格 UTF-8，添加真实 tid/QPC 前缀和换行；va_list 按当前 ABI 解释。
  * 日志设施按可用前提使用，不提供其自身失败结果。 */
 void trace_log(const char * format, ...);
-/* 与 trace_log 共用调用约束。 */
-void trace_vlog(const char * format, va_list args);
 /* PE32 的 AMD64 WoW64 调用点，使用同一线程文件和相同的 UTF-8 格式。 */
 void wow64_amd64_trace(const char * format, ...);
 ```
 
-PE32+ 的 `trace_vlog` 在函数序言对齐自身的 AMD64 栈帧，再读取 tid/QPC、格式化和写入。`va_list` 继续引用调用方交付的原有参数槽。日志返回时恢复入口栈位置，handler 沿原 GUEST 调用帧继续。对齐由 clang-cl 生成，允许普通干预日志处理样本以偏移 8 字节的栈进入 handler 的调用。
+`trace_log` 通过 `trace.c` 私有的 `trace_vlog` 读取 tid/QPC、格式化和写入。PE32+ 的 `trace_vlog` 在函数序言对齐自身的 AMD64 栈帧，`va_list` 继续引用调用方交付的原有参数槽。日志返回时恢复入口栈位置，handler 沿原 GUEST 调用帧继续。对齐由 clang-cl 生成，允许普通干预日志处理样本以偏移 8 字节的栈进入 handler 的调用。
+
+```c
+/* trace.c 私有。args 在本次同 ABI 调用中借用，线程、锁和阻塞条件沿 trace_log。 */
+static void trace_vlog(const char *format, va_list args);
+```
 
 ### 通道与目录声明
 
@@ -68,7 +71,7 @@ flowchart TD
     INIT --> OPEN[以追加方式打开 runtime-fault.log，再保存长期目录]
     OPEN --> THREAD[runtime_thread_open：打开线程日志文件]
     OPEN --> DIAG[诊断通道可用：含线程日志建立前及 VEH]
-    THREAD --> LOG[trace_log / trace_vlog]
+    THREAD --> LOG[trace_log]
     THREAD --> AMD64[wow64_amd64_trace：PE32 的 AMD64 handler]
     LOG --> PREFIX[读取一次真实 tid/QPC]
     AMD64 --> PREFIX

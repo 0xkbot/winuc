@@ -10,6 +10,7 @@
 #include "backend/runtime/context/environment.h"
 #include "backend/runtime/context/state.h"
 #include "backend/runtime/execute.h"
+#include "backend/runtime/hook.h"
 #include "backend/runtime/memory/cache.h"
 #include "backend/runtime/memory/memory.h"
 #include "backend/runtime/thread.h"
@@ -18,6 +19,23 @@ __declspec(thread) runtime_host_tls_t runtime_host_tls_block;
 static runtime_thread_record_t * thread_record_head = NULL;
 static SRWLOCK thread_index_lock = SRWLOCK_INIT;
 gaddr_t runtime_main_tls_index_address = 0;
+
+const runtime_thread_record_t *runtime_thread_identity_lock(void)
+{
+    AcquireSRWLockExclusive(&thread_index_lock);
+    return thread_record_head;
+}
+
+const runtime_thread_record_t *runtime_thread_identity_wait(CONDITION_VARIABLE *condition)
+{
+    SleepConditionVariableSRW(condition, &thread_index_lock, INFINITE, 0);
+    return thread_record_head;
+}
+
+void runtime_thread_identity_unlock(void)
+{
+    ReleaseSRWLockExclusive(&thread_index_lock);
+}
 
 /**
  * @brief 在身份锁内将本线程配对记录接入线程索引。
@@ -29,10 +47,10 @@ void runtime_thread_identity_open(runtime_thread_record_t *record, HANDLE identi
 {
     record->identity_handle = identity;
     record->teb = teb;
-    AcquireSRWLockExclusive(&thread_index_lock);
+    runtime_thread_identity_lock();
     record->next = thread_record_head;
     thread_record_head = record;
-    ReleaseSRWLockExclusive(&thread_index_lock);
+    runtime_thread_identity_unlock();
 }
 
 /**
@@ -41,22 +59,25 @@ void runtime_thread_identity_open(runtime_thread_record_t *record, HANDLE identi
  */
 void runtime_thread_identity_close(runtime_thread_record_t *record)
 {
-    AcquireSRWLockExclusive(&thread_index_lock);
+    runtime_thread_identity_lock();
     runtime_thread_record_t **link = &thread_record_head;
     while (*link != record) link = &(*link)->next;
     *link = record->next;
-    ReleaseSRWLockExclusive(&thread_index_lock);
+    runtime_thread_identity_unlock();
     if (!CloseHandle(record->identity_handle))
         trace_failure_fatal("runtime_failure operation=CloseHandle(thread) error=%u", (unsigned)GetLastError());
 }
 
-/** @brief 在身份锁内撤销本线程记录中的 Uc 引用。 */
+/** @brief 摘除缓存登记、清空本线程的 Uc 槽并等待当前 hook 更新归还。 */
 void runtime_thread_unregister(void)
 {
     runtime_host_tls_t * tls = common_thread_tls();
-    AcquireSRWLockExclusive(&thread_index_lock);
+    runtime_cache_detach();
+    runtime_thread_identity_lock();
+    uc_engine *uc = tls->record.uc;
     tls->record.uc = NULL;
-    ReleaseSRWLockExclusive(&thread_index_lock);
+    runtime_hook_wait_for_uc(uc);
+    runtime_thread_identity_unlock();
 }
 
 /**
@@ -71,12 +92,12 @@ runtime_thread_record_t * runtime_thread_find(HANDLE handle)
     const bool amd64 = sizeof(void *) == 8;
     context_teb_values_t errors = {0};
     context_teb_save_errors(&errors, teb, amd64);
-    AcquireSRWLockShared(&thread_index_lock);
+    runtime_thread_identity_lock();
     for (runtime_thread_record_t * record = thread_record_head; record; record = record->next)
         if (CompareObjectHandles(handle, record->identity_handle)) {
             found = record; break;
         }
-    ReleaseSRWLockShared(&thread_index_lock);
+    runtime_thread_identity_unlock();
     context_teb_install_errors(&errors, teb, amd64);
     return found;
 }
@@ -91,8 +112,8 @@ static HANDLE thread_wait_handle(const runtime_thread_record_t * self)
     HANDLE process = GetCurrentProcess();
     HANDLE thread = NULL;
     DWORD duplicate_error = ERROR_SUCCESS;
-    AcquireSRWLockShared(&thread_index_lock);
-    for (runtime_thread_record_t * record = thread_record_head; record; record = record->next) {
+    const runtime_thread_record_t *head = runtime_thread_identity_lock();
+    for (const runtime_thread_record_t *record = head; record; record = record->next) {
         uc_engine * uc = record->uc;
         if (record != self && uc && !uc->win_stack_allocation_base) {
             if (!DuplicateHandle(process, record->identity_handle, process, &thread, SYNCHRONIZE, FALSE, 0))
@@ -100,7 +121,7 @@ static HANDLE thread_wait_handle(const runtime_thread_record_t * self)
             break;
         }
     }
-    ReleaseSRWLockShared(&thread_index_lock);
+    runtime_thread_identity_unlock();
     if (duplicate_error != ERROR_SUCCESS)
         trace_failure_fatal("runtime_failure operation=DuplicateHandle(thread wait) error=%u", (unsigned)duplicate_error);
     return thread;
@@ -206,9 +227,11 @@ uc_err runtime_thread_register(uc_engine *uc, runtime_guest_start_t start)
         break;
     }
     uc->win = true;
-    AcquireSRWLockExclusive(&thread_index_lock);
-    tls->record.uc = uc;
-    ReleaseSRWLockExclusive(&thread_index_lock);
+    uc_err error = uc_init_engine(uc, start);
+    if (error != UC_ERR_OK) return error;
+    error = runtime_hook_publish(&tls->record, uc);
+    if (error != UC_ERR_OK) return error;
+    runtime_cache_attach();
     return UC_ERR_OK;
 }
 
@@ -223,7 +246,6 @@ void runtime_thread_init_guest(uc_engine *uc, runtime_guest_start_t start)
         context_guest_import_nx(uc, &tls->context, &cpu);
     else
         uc_win_cpu_state_set(uc, &cpu);
-    runtime_cache_attach();
 }
 
 /** @brief 取 Windows 发布的样本 TLS 块，为仿真 TEB 建立本线程的固定寻址表。 */
@@ -260,18 +282,15 @@ void runtime_thread_entry(void)
 #endif
         if (error != UC_ERR_OK)
             trace_failure_fatal("runtime_failure operation=uc_open(thread) error=%u", (unsigned)error);
-        runtime_thread_register(uc, RUNTIME_GUEST_START_NX);
-    }
-    if (uc->init_done) {
+        error = runtime_thread_register(uc, RUNTIME_GUEST_START_NX);
+        if (error != UC_ERR_OK)
+            trace_failure_fatal("runtime_failure operation=runtime_thread_register(NX) error=%u", (unsigned)error);
+    } else {
         runtime_cpu_state_t cpu = {0};
         uc_win_cpu_state_get(uc, &cpu);
         context_guest_import_nx(uc, &tls->context, &cpu);
-    } else {
-        uc_err error = uc_init_engine(uc, RUNTIME_GUEST_START_NX);
-        if (error != UC_ERR_OK)
-            trace_failure_fatal("runtime_failure operation=uc_init_engine(thread) error=%u", (unsigned)error);
     }
-    uc_err error = uc_emu_start_internal(uc, uc->get_pc(uc), 0, 0, 0);
+    uc_err error = uc_emu_start(uc, uc->get_pc(uc), 0, 0, 0);
     trace_failure_fatal("runtime_failure operation=runtime_thread_entry returned error=%u", (unsigned)error);
 }
 
@@ -283,7 +302,6 @@ void runtime_thread_detach(void)
     uc_engine * uc = tls->record.uc;
     if (uc) {
         bool owned = uc->win_stack_allocation_base == 0;
-        runtime_cache_detach();
         runtime_thread_unregister();
         if (owned) {
             memory_script_close(uc);

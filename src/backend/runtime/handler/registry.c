@@ -85,10 +85,9 @@ static const hardware_registry_directory_t *get_value_directory(HKEY key, LPCWST
  * @param[out] type 可选，接收 REG_* 值类型。
  * @param[out] output 可选，接收值的数据。
  * @param[in,out] length 提供数据缓冲区的容量并接收所需字节数。
- * @param result 完成输出时要返回的状态。
- * @return 缓冲区不足时为 ERROR_MORE_DATA，否则为传入状态。
+ * @return 数据缓冲区不足时为 ERROR_MORE_DATA，完成时为 ERROR_SUCCESS。
  */
-static LSTATUS registry_output(hardware_value_t *value, LPDWORD type, PVOID output, LPDWORD length, LSTATUS result)
+static LSTATUS registry_output(hardware_value_t *value, LPDWORD type, PVOID output, LPDWORD length)
 {
     DWORD capacity = length ? *length : 0;
     if (type) *type = value->type;
@@ -98,7 +97,7 @@ static LSTATUS registry_output(hardware_value_t *value, LPDWORD type, PVOID outp
         memcpy(output, value->bytes, value->length);
     }
     trace_log("注册表画像生成：type=%lu，bytes=%lu", value->type, value->length);
-    return result;
+    return ERROR_SUCCESS;
 }
 
 /**
@@ -211,7 +210,7 @@ static LSTATUS registry_query_value_ex_w(__typeof__(&RegQueryValueExW) original,
     hardware_value_t value = {0};
     bool matched = hardware_registry_value(directory, wide_name, &value);
     if (!matched) return ERROR_FILE_NOT_FOUND;
-    return registry_output(&value, type, output, length, ERROR_SUCCESS);
+    return registry_output(&value, type, output, length);
 }
 
 /**
@@ -262,7 +261,7 @@ static LSTATUS registry_enum_value_w(__typeof__(&RegEnumValueW) original, HKEY k
     DWORD capacity = *name_length;
     if (capacity > chars) memcpy(name, wide_name, (chars + 1) * sizeof(wchar_t));
     *name_length = chars;
-    LSTATUS result = registry_output(&value, type, output, length, ERROR_SUCCESS);
+    LSTATUS result = registry_output(&value, type, output, length);
     return capacity <= chars ? ERROR_MORE_DATA : result;
 }
 
@@ -283,7 +282,7 @@ static LSTATUS registry_query_value_ex_a(__typeof__(&RegQueryValueExA) original,
     if (!directory) return original(key, name, reserved, type, output, length);
     hardware_value_t value = {0};
     if (!registry_find_ansi_value(directory, name, &value)) return ERROR_FILE_NOT_FOUND;
-    return registry_output(&value, type, output, length, ERROR_SUCCESS);
+    return registry_output(&value, type, output, length);
 }
 
 /**
@@ -338,7 +337,7 @@ static LSTATUS registry_enum_value_a(__typeof__(&RegEnumValueA) original, HKEY k
     DWORD capacity = *name_length;
     if (capacity > chars) WideCharToMultiByte(CP_ACP, 0, wide_name, -1, name, bytes, NULL, NULL);
     *name_length = chars;
-    LSTATUS result = registry_output(&value, type, output, length, ERROR_SUCCESS);
+    LSTATUS result = registry_output(&value, type, output, length);
     return capacity <= chars ? ERROR_MORE_DATA : result;
 }
 

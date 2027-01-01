@@ -10,22 +10,15 @@
 
 static VOID WINAPI hook_kernel32_sleep(DWORD milliseconds);
 static DWORD WINAPI hook_kernel32_sleep_ex(DWORD milliseconds, BOOL alertable);
-static DWORD WINAPI hook_kernel32_get_tick_count(void);
-static ULONGLONG WINAPI hook_kernel32_get_tick_count64(void);
-static VOID WINAPI hook_kernel32_get_system_time_as_file_time(LPFILETIME file_time);
-static VOID WINAPI hook_kernel32_get_system_time_precise_as_file_time(LPFILETIME file_time);
-static VOID WINAPI hook_kernel32_get_system_time(LPSYSTEMTIME system_time);
-static VOID WINAPI hook_kernel32_get_local_time(LPSYSTEMTIME system_time);
+static DWORD WINAPI hook_get_tick_count(void);
+static ULONGLONG WINAPI hook_get_tick_count64(void);
+static VOID WINAPI hook_get_system_time_as_file_time(LPFILETIME file_time);
+static VOID WINAPI hook_get_system_time_precise_as_file_time(LPFILETIME file_time);
+static VOID WINAPI hook_get_system_time(LPSYSTEMTIME system_time);
+static VOID WINAPI hook_get_local_time(LPSYSTEMTIME system_time);
 static VOID WINAPI hook_kernelbase_sleep(DWORD milliseconds);
 static DWORD WINAPI hook_kernelbase_sleep_ex(DWORD milliseconds, BOOL alertable);
-static DWORD WINAPI hook_kernelbase_get_tick_count(void);
-static ULONGLONG WINAPI hook_kernelbase_get_tick_count64(void);
-static VOID WINAPI hook_kernelbase_get_system_time_as_file_time(LPFILETIME file_time);
-static VOID WINAPI hook_kernelbase_get_system_time_precise_as_file_time(LPFILETIME file_time);
-static VOID WINAPI hook_kernelbase_get_system_time(LPSYSTEMTIME system_time);
-static VOID WINAPI hook_kernelbase_get_local_time(LPSYSTEMTIME system_time);
-static DWORD WINAPI hook_kernel32_time_get_time(void);
-static DWORD WINAPI hook_winmm_time_get_time(void);
+static DWORD WINAPI hook_time_get_time(void);
 static BOOL WINAPI hook_kernel32_query_performance_counter(LARGE_INTEGER *counter);
 static BOOL NTAPI hook_ntdll_rtl_query_performance_counter(LARGE_INTEGER *counter);
 static __time32_t __cdecl hook_ucrtbase_time32(__time32_t *out);
@@ -70,31 +63,31 @@ enum {
 static api_export_define_t kernel32_exports[] = {
     [TIME_SLEEP] = API_EXPORT(Sleep, hook_kernel32_sleep),
     [TIME_SLEEP_EX] = API_EXPORT(SleepEx, hook_kernel32_sleep_ex),
-    [TIME_GET_TICK_COUNT] = API_EXPORT(GetTickCount, hook_kernel32_get_tick_count),
-    [TIME_GET_TICK_COUNT64] = API_EXPORT(GetTickCount64, hook_kernel32_get_tick_count64),
-    [TIME_GET_SYSTEM_TIME_AS_FILE_TIME] = API_EXPORT(GetSystemTimeAsFileTime, hook_kernel32_get_system_time_as_file_time),
-    [TIME_GET_SYSTEM_TIME_PRECISE_AS_FILE_TIME] = API_EXPORT(GetSystemTimePreciseAsFileTime, hook_kernel32_get_system_time_precise_as_file_time),
-    [TIME_GET_SYSTEM_TIME] = API_EXPORT(GetSystemTime, hook_kernel32_get_system_time),
-    [TIME_GET_LOCAL_TIME] = API_EXPORT(GetLocalTime, hook_kernel32_get_local_time),
-    [TIME_KERNEL32_TIME_GET_TIME] = API_EXPORT(timeGetTime, hook_kernel32_time_get_time),
+    [TIME_GET_TICK_COUNT] = API_EXPORT(GetTickCount, hook_get_tick_count),
+    [TIME_GET_TICK_COUNT64] = API_EXPORT(GetTickCount64, hook_get_tick_count64),
+    [TIME_GET_SYSTEM_TIME_AS_FILE_TIME] = API_EXPORT(GetSystemTimeAsFileTime, hook_get_system_time_as_file_time),
+    [TIME_GET_SYSTEM_TIME_PRECISE_AS_FILE_TIME] = API_EXPORT(GetSystemTimePreciseAsFileTime, hook_get_system_time_precise_as_file_time),
+    [TIME_GET_SYSTEM_TIME] = API_EXPORT(GetSystemTime, hook_get_system_time),
+    [TIME_GET_LOCAL_TIME] = API_EXPORT(GetLocalTime, hook_get_local_time),
+    [TIME_KERNEL32_TIME_GET_TIME] = API_EXPORT(timeGetTime, hook_time_get_time),
     [TIME_QUERY_PERFORMANCE_COUNTER] = API_EXPORT(QueryPerformanceCounter, hook_kernel32_query_performance_counter),
 };
 API_EXPORT_MODULE(L"kernel32.dll", kernel32_exports);
 static api_export_define_t kernelbase_exports[] = {
     [TIME_SLEEP] = API_EXPORT(Sleep, hook_kernelbase_sleep),
     [TIME_SLEEP_EX] = API_EXPORT(SleepEx, hook_kernelbase_sleep_ex),
-    [TIME_GET_TICK_COUNT] = API_EXPORT(GetTickCount, hook_kernelbase_get_tick_count),
-    [TIME_GET_TICK_COUNT64] = API_EXPORT(GetTickCount64, hook_kernelbase_get_tick_count64),
-    [TIME_GET_SYSTEM_TIME_AS_FILE_TIME] = API_EXPORT(GetSystemTimeAsFileTime, hook_kernelbase_get_system_time_as_file_time),
-    [TIME_GET_SYSTEM_TIME_PRECISE_AS_FILE_TIME] = API_EXPORT(GetSystemTimePreciseAsFileTime, hook_kernelbase_get_system_time_precise_as_file_time),
-    [TIME_GET_SYSTEM_TIME] = API_EXPORT(GetSystemTime, hook_kernelbase_get_system_time),
-    [TIME_GET_LOCAL_TIME] = API_EXPORT(GetLocalTime, hook_kernelbase_get_local_time),
+    [TIME_GET_TICK_COUNT] = API_EXPORT(GetTickCount, hook_get_tick_count),
+    [TIME_GET_TICK_COUNT64] = API_EXPORT(GetTickCount64, hook_get_tick_count64),
+    [TIME_GET_SYSTEM_TIME_AS_FILE_TIME] = API_EXPORT(GetSystemTimeAsFileTime, hook_get_system_time_as_file_time),
+    [TIME_GET_SYSTEM_TIME_PRECISE_AS_FILE_TIME] = API_EXPORT(GetSystemTimePreciseAsFileTime, hook_get_system_time_precise_as_file_time),
+    [TIME_GET_SYSTEM_TIME] = API_EXPORT(GetSystemTime, hook_get_system_time),
+    [TIME_GET_LOCAL_TIME] = API_EXPORT(GetLocalTime, hook_get_local_time),
     [TIME_KERNELBASE_TIME64] = API_EXPORT(_time64, hook_kernelbase_time64),
     [TIME_KERNELBASE_TIME] = API_EXPORT(time, hook_kernelbase_time),
 };
 API_EXPORT_MODULE(L"kernelbase.dll", kernelbase_exports);
 static api_export_define_t winmm_exports[] = {
-    API_EXPORT(timeGetTime, hook_winmm_time_get_time),
+    API_EXPORT(timeGetTime, hook_time_get_time),
 };
 API_EXPORT_MODULE(L"winmm.dll", winmm_exports);
 static api_export_define_t ntdll_exports[] = {
@@ -202,30 +195,30 @@ static DWORD WINAPI hook_kernel32_sleep_ex(DWORD milliseconds, BOOL alertable)
 }
 
 /**
- * @brief kernel32 入口，从统一运行时间视图读取低 32 位计数。
+ * @brief 从统一运行时间视图读取低 32 位计数。
  * @return 运行时间的低 32 位，单位为毫秒。
  */
-static DWORD WINAPI hook_kernel32_get_tick_count(void)
+static DWORD WINAPI hook_get_tick_count(void)
 {
     trace_log("GetTickCount 时间改写");
     return (DWORD)(runtime_time_uptime() / TIME_UNITS_PER_MS);
 }
 
 /**
- * @brief kernel32 入口，从统一运行时间视图读取完整计数。
+ * @brief 从统一运行时间视图读取完整计数。
  * @return 64 位运行时间，单位为毫秒。
  */
-static ULONGLONG WINAPI hook_kernel32_get_tick_count64(void)
+static ULONGLONG WINAPI hook_get_tick_count64(void)
 {
     trace_log("GetTickCount64 时间改写");
     return (ULONGLONG)(runtime_time_uptime() / TIME_UNITS_PER_MS);
 }
 
 /**
- * @brief kernel32 入口，将运行时统一墙钟写为 FILETIME。
+ * @brief 将运行时统一墙钟写为 FILETIME。
  * @param[out] file_time 接收 UTC 墙钟，自 1601-01-01 起以 100 纳秒计。
  */
-static VOID WINAPI hook_kernel32_get_system_time_as_file_time(LPFILETIME file_time)
+static VOID WINAPI hook_get_system_time_as_file_time(LPFILETIME file_time)
 {
     uint64_t value = runtime_time_wall();
     memcpy(file_time, &value, sizeof(value));
@@ -233,10 +226,10 @@ static VOID WINAPI hook_kernel32_get_system_time_as_file_time(LPFILETIME file_ti
 }
 
 /**
- * @brief kernel32 入口，通过精确时间 API 的原型交付统一墙钟。
+ * @brief 通过精确时间 API 的原型交付统一墙钟。
  * @param[out] file_time 接收 UTC 墙钟，自 1601-01-01 起以 100 纳秒计。
  */
-static VOID WINAPI hook_kernel32_get_system_time_precise_as_file_time(LPFILETIME file_time)
+static VOID WINAPI hook_get_system_time_precise_as_file_time(LPFILETIME file_time)
 {
     uint64_t value = runtime_time_wall();
     memcpy(file_time, &value, sizeof(value));
@@ -244,19 +237,19 @@ static VOID WINAPI hook_kernel32_get_system_time_precise_as_file_time(LPFILETIME
 }
 
 /**
- * @brief kernel32 入口，输出运行时墙钟对应的 UTC 日历。
+ * @brief 输出运行时墙钟对应的 UTC 日历。
  * @param[out] system_time 接收 UTC 日历字段。
  */
-static VOID WINAPI hook_kernel32_get_system_time(LPSYSTEMTIME system_time)
+static VOID WINAPI hook_get_system_time(LPSYSTEMTIME system_time)
 {
     time_write_calendar(system_time, false);
 }
 
 /**
- * @brief kernel32 入口，按当前系统时区输出运行时墙钟。
+ * @brief 按当前系统时区输出运行时墙钟。
  * @param[out] system_time 接收本地日历字段。
  */
-static VOID WINAPI hook_kernel32_get_local_time(LPSYSTEMTIME system_time)
+static VOID WINAPI hook_get_local_time(LPSYSTEMTIME system_time)
 {
     time_write_calendar(system_time, true);
 }
@@ -282,80 +275,10 @@ static DWORD WINAPI hook_kernelbase_sleep_ex(DWORD milliseconds, BOOL alertable)
 }
 
 /**
- * @brief kernelbase 入口，从统一运行时间视图读取低 32 位计数。
+ * @brief 为多媒体计时入口提供统一运行时间。
  * @return 运行时间的低 32 位，单位为毫秒。
  */
-static DWORD WINAPI hook_kernelbase_get_tick_count(void)
-{
-    trace_log("GetTickCount 时间改写");
-    return (DWORD)(runtime_time_uptime() / TIME_UNITS_PER_MS);
-}
-
-/**
- * @brief kernelbase 入口，从统一运行时间视图读取完整计数。
- * @return 64 位运行时间，单位为毫秒。
- */
-static ULONGLONG WINAPI hook_kernelbase_get_tick_count64(void)
-{
-    trace_log("GetTickCount64 时间改写");
-    return (ULONGLONG)(runtime_time_uptime() / TIME_UNITS_PER_MS);
-}
-
-/**
- * @brief kernelbase 入口，将运行时统一墙钟写为 FILETIME。
- * @param[out] file_time 接收 UTC 墙钟，自 1601-01-01 起以 100 纳秒计。
- */
-static VOID WINAPI hook_kernelbase_get_system_time_as_file_time(LPFILETIME file_time)
-{
-    uint64_t value = runtime_time_wall();
-    memcpy(file_time, &value, sizeof(value));
-    trace_log("GetSystemTimeAsFileTime 时间改写：time=%llu", (unsigned long long)value);
-}
-
-/**
- * @brief kernelbase 入口，通过精确时间 API 的原型交付统一墙钟。
- * @param[out] file_time 接收 UTC 墙钟，自 1601-01-01 起以 100 纳秒计。
- */
-static VOID WINAPI hook_kernelbase_get_system_time_precise_as_file_time(LPFILETIME file_time)
-{
-    uint64_t value = runtime_time_wall();
-    memcpy(file_time, &value, sizeof(value));
-    trace_log("GetSystemTimePreciseAsFileTime 时间改写：time=%llu", (unsigned long long)value);
-}
-
-/**
- * @brief kernelbase 入口，输出运行时墙钟对应的 UTC 日历。
- * @param[out] system_time 接收 UTC 日历字段。
- */
-static VOID WINAPI hook_kernelbase_get_system_time(LPSYSTEMTIME system_time)
-{
-    time_write_calendar(system_time, false);
-}
-
-/**
- * @brief kernelbase 入口，按当前系统时区输出运行时墙钟。
- * @param[out] system_time 接收本地日历字段。
- */
-static VOID WINAPI hook_kernelbase_get_local_time(LPSYSTEMTIME system_time)
-{
-    time_write_calendar(system_time, true);
-}
-
-/**
- * @brief kernel32 入口，为多媒体计时入口提供统一运行时间。
- * @return 运行时间的低 32 位，单位为毫秒。
- */
-static DWORD WINAPI hook_kernel32_time_get_time(void)
-{
-    trace_log("timeGetTime 时间改写");
-    return (DWORD)(runtime_time_uptime() / TIME_UNITS_PER_MS);
-}
-
-/**
- * @brief winmm 入口，为多媒体计时入口提供统一运行时间。
- * @return 运行时间的低 32 位，单位为毫秒。
- */
-static DWORD WINAPI hook_winmm_time_get_time(void)
+static DWORD WINAPI hook_time_get_time(void)
 {
     trace_log("timeGetTime 时间改写");
     return (DWORD)(runtime_time_uptime() / TIME_UNITS_PER_MS);

@@ -15,7 +15,7 @@ flowchart TD
     TRACEINIT --> PLATFORM["core：common_platform_init<br/>发布 common_platform_wine 与 DEP 策略"]
     PE["pe：按实际寻址模式读取已映射映像的导出表"] -->|借用导出目录、名称和地址表| INDEX["runtime 模块索引与原生入口绑定"]
     THREAD["runtime 线程登记帧"] -->|借用 trace_directory 与 TLS 定位| FILE["trace：取得本线程日志文件"]
-    CONTENT["dispatch / handler 形成的日志内容"] --> LOG["trace_log / trace_vlog"]
+    CONTENT["dispatch / handler 形成的日志内容"] --> LOG["trace_log"]
     QPC["调用点直接 QueryPerformanceCounter"] --> LOG
     TLS["core：common_host_tls_slot / common_thread_tls"] -->|借用 HOST 后端模块 TLS 块| LOG
     FILE --> LOG

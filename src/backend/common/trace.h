@@ -1,6 +1,5 @@
 #ifndef WINUC_TRACE_H
 #define WINUC_TRACE_H
-#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -19,18 +18,11 @@ void trace_init(void);
 /**
  * @brief 给正文加上真实线程 ID、QPC 前缀和换行，同步写入本线程日志。
  * @details 当前真实线程普通帧调用，无项目锁、非 VEH。写入可阻塞。
- * 只消费调用方交付的正文和变参，不读取 Uc、签名或 GUEST。文本和变参借用至本次返回，va_list 限同一 ABI 使用。
+ * 只消费调用方交付的正文和变参，不读取 Uc、签名或 GUEST。文本和变参借用至本次返回。
  * @param format printf 风格的 UTF-8 格式串。
  * @param ... 与格式项匹配的值。
  */
 void trace_log(const char * format, ...);
-/**
- * @brief 用已取得的变参列表同步写入本线程日志。
- * @details 线程、锁、阻塞与借用约束同 trace_log。
- * @param format printf 风格的 UTF-8 格式串。
- * @param args 当前 ABI 的变参列表，只在本次调用中借用。
- */
-void trace_vlog(const char * format, va_list args);
 
 /**
  * @brief 后端发现实际失败时，向 runtime-fault.log 同步写入一条无前缀诊断。

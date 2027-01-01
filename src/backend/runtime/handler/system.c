@@ -39,10 +39,9 @@ static DWORD memory_load(uint64_t total, uint64_t available) { return (DWORD)((t
  */
 static BOOL topo_win32(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, void *buffer, PDWORD length)
 {
-    DWORD required = (DWORD)hardware_topology_write(ex, relation, NULL), capacity = *length;
-    *length = required;
+    DWORD capacity = *length;
+    DWORD required = hardware_topology_write(ex, relation, buffer, capacity, length);
     if (capacity < required) { SetLastError(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    hardware_topology_write(ex, relation, buffer);
     trace_log("处理器拓扑画像生成：bytes=%lu", required);
     return TRUE;
 }

@@ -101,15 +101,14 @@ const wbem_property_t *wbem_property_find(const wbem_class_t *klass, LPCWSTR nam
  */
 ULONG wbem_profile_instances(const wbem_class_t *klass);
 /**
- * @brief 从固定类定义和画像生成候选实例的属性值。
+ * @brief 从固定类定义和画像生成已识别的普通属性值。
  * @param klass 借用的固定类定义。
+ * @param property 借用的普通属性定义。
  * @param instance_index 候选实例的零基索引。
- * @param name 以 NUL 终止的属性名，可为系统属性。
- * @param [out] value 命中时写入值，调用方负责 VariantClear。
- * @param [out] type 命中时写入固定 CIM 类型。
- * @return 属性存在时为 true。
+ * @param [out] value 写入画像值，调用方负责 VariantClear。
  */
-bool wbem_profile_value(const wbem_class_t *klass, ULONG instance_index, LPCWSTR name, VARIANT *value, CIMTYPE *type);
+void wbem_profile_property_value(const wbem_class_t *klass, const wbem_property_t *property,
+    ULONG instance_index, VARIANT *value);
 /**
  * @brief 将本次生成的画像值写入 trace 日志。
  * @param entry 本次读取属性的方法名，调用期间借用。
@@ -141,15 +140,14 @@ void wbem_query_add_ref(wbem_query_t *query);
  */
 void wbem_query_release(wbem_query_t *query);
 /**
- * @brief 读取共享画像属性，其中 ProcessorId 复制发起线程捕获的值。
+ * @brief 按已识别的普通属性定义取值，ProcessorId 复制发起线程捕获的值。
  * @param query 已发布的借用计划。
  * @param instance_index 候选实例的零基索引。
- * @param property 以 NUL 终止的属性名。
- * @param [out] value 命中时写入值，调用方负责 VariantClear。
- * @param [out] type 命中时写入固定 CIM 类型。
- * @return 属性存在时为 true。
+ * @param property 计划所属类的借用属性定义。
+ * @param [out] value 写入属性值，调用方负责 VariantClear。
  */
-bool wbem_query_value(wbem_query_t *query, ULONG instance_index, LPCWSTR property, VARIANT *value, CIMTYPE *type);
+void wbem_query_property_value(const wbem_query_t *query, ULONG instance_index,
+    const wbem_property_t *property, VARIANT *value);
 /**
  * @brief 以候选实例的完整固定属性求值 WHERE 条件。
  * @param query 已发布的借用计划，调用时无项目锁。
@@ -204,6 +202,8 @@ IWbemCallResult *wbem_call_result_create(IWbemClassObject *object, HRESULT statu
 extern const IWbemClassObjectVtbl wbem_view_vtbl;
 extern const IWbemCallResultVtbl wbem_call_result_vtbl;
 extern const IEnumWbemClassObjectVtbl wbem_enum_vtbl;
+/** @brief 取得带键实例的键值，返回借用的固定串或调用方缓冲中的生成串。 */
+const wchar_t *wbem_profile_instance_key(const wbem_class_t *klass, ULONG index, wchar_t buffer[32]);
 /**
  * @brief 在普通调用帧生成固定实例的相对 WMI 路径，调用时无项目锁且不在 VEH 中。
  * @param klass 借用的固定类定义。

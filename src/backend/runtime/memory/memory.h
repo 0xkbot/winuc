@@ -5,10 +5,12 @@
 
 /** @brief 按真实系统区段查询本进程的虚拟内存属性。
  * @param address 待查询的地址。
- * @param result 接收完整宽度的 Windows 区段和分配信息。
- * @note 供 HOST 查询，系统调用失败沿 common 致命边界。
+ * @param result 成功时接收完整宽度的 Windows 区段和分配信息。
+ * @return 实际系统查询状态，由调用方决定失败边界。
  */
-void memory_query_information(gaddr_t address, MEMORY_BASIC_INFORMATION64 *result);
+NTSTATUS memory_query_information(gaddr_t address, MEMORY_BASIC_INFORMATION64 *result);
+/** @brief 在必须取得页面信息的路径上报告实际系统查询失败。 */
+void memory_require_query(NTSTATUS status);
 /** @brief 使用可覆盖目标范围的实际 ABI 修改本进程页面保护。
  * @param address 起始地址。
  * @param size 修改的字节数。
@@ -101,6 +103,10 @@ void memory_mapping_discard(memory_mapping_t * mapping); /* 消费所有权 */
  * @param size 系统交付的视图字节数，映像视图改用 PE 映像大小。
  */
 void memory_commit_mapping(gaddr_t base, uint64_t size);
+/** @brief 完成 Win32 已映射视图的区段登记、撤 X 和缓存失效，保留原调用的线程错误值。
+ * @param address Windows 映射成功交付的本进程视图地址。
+ */
+void memory_commit_mapped_view(gaddr_t address);
 /** @brief 提交实际分配范围的 NX、region 和缓存变化。
  * @param base Windows 已成功保留或提交的范围首址。
  * @param size 系统实际处理的字节数。

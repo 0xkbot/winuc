@@ -41,21 +41,21 @@ static void disk_clusters(LPDWORD sectors_per_cluster, LPDWORD bytes_per_sector,
 }
 
 /**
- * @brief 为 kernel32 的 UTF-16 查询返回画像容量和可用空间。
+ * @brief 为 UTF-16 查询返回画像容量和可用空间。
  * @param directory 调用者传入的目录路径，固定画像按同一磁盘应答。
  * @param available 可选，接收调用者可用字节数。
  * @param total 可选，接收磁盘总字节数。
  * @param free 可选，接收磁盘空闲字节数。
  * @return 固定应答返回 TRUE。
  */
-static BOOL WINAPI hook_kernel32_get_disk_free_space_ex_w(LPCWSTR directory, PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free)
+static BOOL WINAPI hook_get_disk_free_space_ex_w(LPCWSTR directory, PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free)
 {
     disk_ex(available, total, free);
     return TRUE;
 }
 
 /**
- * @brief 为 kernel32 的 UTF-16 查询返回画像几何与簇数量。
+ * @brief 为 UTF-16 查询返回画像几何与簇数量。
  * @param root 调用者传入的卷根路径，固定画像按同一磁盘应答。
  * @param sectors_per_cluster 可选，接收每簇扇区数。
  * @param bytes_per_sector 可选，接收每扇区字节数。
@@ -63,28 +63,28 @@ static BOOL WINAPI hook_kernel32_get_disk_free_space_ex_w(LPCWSTR directory, PUL
  * @param total_clusters 可选，接收总簇数。
  * @return 固定应答返回 TRUE。
  */
-static BOOL WINAPI hook_kernel32_get_disk_free_space_w(LPCWSTR root, LPDWORD sectors_per_cluster, LPDWORD bytes_per_sector, LPDWORD free_clusters, LPDWORD total_clusters)
+static BOOL WINAPI hook_get_disk_free_space_w(LPCWSTR root, LPDWORD sectors_per_cluster, LPDWORD bytes_per_sector, LPDWORD free_clusters, LPDWORD total_clusters)
 {
     disk_clusters(sectors_per_cluster, bytes_per_sector, free_clusters, total_clusters);
     return TRUE;
 }
 
 /**
- * @brief 为 kernel32 的 ANSI 查询返回画像容量和可用空间。
+ * @brief 为 ANSI 查询返回画像容量和可用空间。
  * @param directory 调用者传入的目录路径，固定画像按同一磁盘应答。
  * @param available 可选，接收调用者可用字节数。
  * @param total 可选，接收磁盘总字节数。
  * @param free 可选，接收磁盘空闲字节数。
  * @return 固定应答返回 TRUE。
  */
-static BOOL WINAPI hook_kernel32_get_disk_free_space_ex_a(LPCSTR directory, PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free)
+static BOOL WINAPI hook_get_disk_free_space_ex_a(LPCSTR directory, PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free)
 {
     disk_ex(available, total, free);
     return TRUE;
 }
 
 /**
- * @brief 为 kernel32 的 ANSI 查询返回画像几何与簇数量。
+ * @brief 为 ANSI 查询返回画像几何与簇数量。
  * @param root 调用者传入的卷根路径，固定画像按同一磁盘应答。
  * @param sectors_per_cluster 可选，接收每簇扇区数。
  * @param bytes_per_sector 可选，接收每扇区字节数。
@@ -92,81 +92,24 @@ static BOOL WINAPI hook_kernel32_get_disk_free_space_ex_a(LPCSTR directory, PULA
  * @param total_clusters 可选，接收总簇数。
  * @return 固定应答返回 TRUE。
  */
-static BOOL WINAPI hook_kernel32_get_disk_free_space_a(LPCSTR root, LPDWORD sectors_per_cluster, LPDWORD bytes_per_sector, LPDWORD free_clusters, LPDWORD total_clusters)
+static BOOL WINAPI hook_get_disk_free_space_a(LPCSTR root, LPDWORD sectors_per_cluster, LPDWORD bytes_per_sector, LPDWORD free_clusters, LPDWORD total_clusters)
 {
     disk_clusters(sectors_per_cluster, bytes_per_sector, free_clusters, total_clusters);
     return TRUE;
 }
 
-/**
- * @brief 为 kernelbase 的 UTF-16 查询返回画像容量和可用空间。
- * @param directory 调用者传入的目录路径，固定画像按同一磁盘应答。
- * @param available 可选，接收调用者可用字节数。
- * @param total 可选，接收磁盘总字节数。
- * @param free 可选，接收磁盘空闲字节数。
- * @return 固定应答返回 TRUE。
- */
-static BOOL WINAPI hook_kernelbase_get_disk_free_space_ex_w(LPCWSTR directory, PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free)
-{
-    disk_ex(available, total, free);
-    return TRUE;
-}
-
-/**
- * @brief 为 kernelbase 的 UTF-16 查询返回画像几何与簇数量。
- * @param root 调用者传入的卷根路径，固定画像按同一磁盘应答。
- * @param sectors_per_cluster 可选，接收每簇扇区数。
- * @param bytes_per_sector 可选，接收每扇区字节数。
- * @param free_clusters 可选，接收空闲簇数。
- * @param total_clusters 可选，接收总簇数。
- * @return 固定应答返回 TRUE。
- */
-static BOOL WINAPI hook_kernelbase_get_disk_free_space_w(LPCWSTR root, LPDWORD sectors_per_cluster, LPDWORD bytes_per_sector, LPDWORD free_clusters, LPDWORD total_clusters)
-{
-    disk_clusters(sectors_per_cluster, bytes_per_sector, free_clusters, total_clusters);
-    return TRUE;
-}
-
-/**
- * @brief 为 kernelbase 的 ANSI 查询返回画像容量和可用空间。
- * @param directory 调用者传入的目录路径，固定画像按同一磁盘应答。
- * @param available 可选，接收调用者可用字节数。
- * @param total 可选，接收磁盘总字节数。
- * @param free 可选，接收磁盘空闲字节数。
- * @return 固定应答返回 TRUE。
- */
-static BOOL WINAPI hook_kernelbase_get_disk_free_space_ex_a(LPCSTR directory, PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free)
-{
-    disk_ex(available, total, free);
-    return TRUE;
-}
-
-/**
- * @brief 为 kernelbase 的 ANSI 查询返回画像几何与簇数量。
- * @param root 调用者传入的卷根路径，固定画像按同一磁盘应答。
- * @param sectors_per_cluster 可选，接收每簇扇区数。
- * @param bytes_per_sector 可选，接收每扇区字节数。
- * @param free_clusters 可选，接收空闲簇数。
- * @param total_clusters 可选，接收总簇数。
- * @return 固定应答返回 TRUE。
- */
-static BOOL WINAPI hook_kernelbase_get_disk_free_space_a(LPCSTR root, LPDWORD sectors_per_cluster, LPDWORD bytes_per_sector, LPDWORD free_clusters, LPDWORD total_clusters)
-{
-    disk_clusters(sectors_per_cluster, bytes_per_sector, free_clusters, total_clusters);
-    return TRUE;
-}
 static api_export_define_t kernel32_exports[4] = {
-    API_EXPORT(GetDiskFreeSpaceExW, hook_kernel32_get_disk_free_space_ex_w),
-    API_EXPORT(GetDiskFreeSpaceW, hook_kernel32_get_disk_free_space_w),
-    API_EXPORT(GetDiskFreeSpaceExA, hook_kernel32_get_disk_free_space_ex_a),
-    API_EXPORT(GetDiskFreeSpaceA, hook_kernel32_get_disk_free_space_a),
+    API_EXPORT(GetDiskFreeSpaceExW, hook_get_disk_free_space_ex_w),
+    API_EXPORT(GetDiskFreeSpaceW, hook_get_disk_free_space_w),
+    API_EXPORT(GetDiskFreeSpaceExA, hook_get_disk_free_space_ex_a),
+    API_EXPORT(GetDiskFreeSpaceA, hook_get_disk_free_space_a),
 };
 API_EXPORT_MODULE(L"kernel32.dll", kernel32_exports);
 
 static api_export_define_t kernelbase_exports[4] = {
-    API_EXPORT(GetDiskFreeSpaceExW, hook_kernelbase_get_disk_free_space_ex_w),
-    API_EXPORT(GetDiskFreeSpaceW, hook_kernelbase_get_disk_free_space_w),
-    API_EXPORT(GetDiskFreeSpaceExA, hook_kernelbase_get_disk_free_space_ex_a),
-    API_EXPORT(GetDiskFreeSpaceA, hook_kernelbase_get_disk_free_space_a),
+    API_EXPORT(GetDiskFreeSpaceExW, hook_get_disk_free_space_ex_w),
+    API_EXPORT(GetDiskFreeSpaceW, hook_get_disk_free_space_w),
+    API_EXPORT(GetDiskFreeSpaceExA, hook_get_disk_free_space_ex_a),
+    API_EXPORT(GetDiskFreeSpaceA, hook_get_disk_free_space_a),
 };
 API_EXPORT_MODULE(L"kernelbase.dll", kernelbase_exports);

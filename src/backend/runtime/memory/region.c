@@ -211,7 +211,7 @@ bool region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gad
 region_info_t * region_snapshot(bool include_high, uint64_t * count)
 {
 #if !defined(_WIN64)
-    if (include_high) return wow64_call_amd64_region_snapshot(true, count);
+    if (include_high) return wow64_call_amd64_region_snapshot(count);
 #endif
     return region_table_snapshot(include_high, 0, count);
 }

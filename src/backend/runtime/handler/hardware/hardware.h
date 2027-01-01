@@ -170,10 +170,13 @@ void hardware_registry_at(const hardware_registry_directory_t *directory, uint64
  * @brief 按本 ABI 计算或写入画像拓扑记录。
  * @param ex 选择扩展布局，旧式布局输出所有关系。
  * @param relation 扩展布局下的关系过滤条件。
- * @param out NULL 时仅计数，否则提供按返回字节数取得的缓冲区。
- * @return 所需或实际写入的字节数。
+ * @param out 接收完整记录的输出缓冲区，可为 NULL。
+ * @param capacity 输出缓冲区容量，单位为字节。
+ * @param returned 可选，在写记录前接收所需字节数。
+ * @return 所需字节数，容量不足时只交付长度。
  */
-uint64_t hardware_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, BYTE *out);
+ULONG hardware_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation,
+    BYTE *out, ULONG capacity, PULONG returned);
 /**
  * @brief 判断扩展处理器关系是否属于固定拓扑范围。
  * @param relation 调用者请求的关系类别。

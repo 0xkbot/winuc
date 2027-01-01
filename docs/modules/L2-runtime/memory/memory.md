@@ -22,7 +22,9 @@ WinUc 的访存消费 Windows 的实际页面状态与 region 的样本执行权
 真实页面查询按地址交付 Windows 信息。读写调用通过借用的 HOST 缓冲区复制具有相应访问权限的真实地址字节。
 
 ```c
-void memory_query_information(gaddr_t address, MEMORY_BASIC_INFORMATION64 *result);
+NTSTATUS memory_query_information(gaddr_t address, MEMORY_BASIC_INFORMATION64 *result);
+/* 已知的内部页面查询失败在此记录并终止。 */
+void memory_require_query(NTSTATUS status);
 void memory_read(gaddr_t address, void *bytes, uint64_t size);
 void memory_write(gaddr_t address, const void *bytes, uint64_t size);
 ```
@@ -36,8 +38,10 @@ void memory_mapping_publish(memory_mapping_t * mapping);
 /* 本次构造 HOST，无项目锁、非 VEH；消费 mapping 整链，保护恢复失败沿 common。 */
 void memory_mapping_discard(memory_mapping_t * mapping);
 
-/* Windows 已成功建立本进程视图；按系统区段撤 X、登记并发布一次实际视图范围失效。 */
+/* Windows 已成功建立本进程视图；逐段登记和撤 X，最后发布一次视图范围失效。 */
 void memory_commit_mapping(gaddr_t base, uint64_t size);
+/* Win32 已交付视图地址；遍历实际分配的每个区段并发布，映像以 SizeOfImage 为界。 */
+void memory_commit_mapped_view(gaddr_t address);
 /* Windows 已成功保留或提交给定范围；完成撤 X、region 和缓存发布，返回是否撤 X。 */
 bool memory_commit_allocation(gaddr_t base, uint64_t size, DWORD type, DWORD protection);
 
@@ -114,7 +118,7 @@ static uint64_t mapped_segment(gaddr_t page, gaddr_t end, DWORD * protection);
 
 `memory.c` 和 PE32 的 AMD64 内存 handler 按实际 ABI 编译 `memory_commit.h`，各自提供系统查询和改权入口，共用执行分类、撤 X、登记和失效发布的完成逻辑。缓存与 region 仍由各自的所有者维护。 [变更失效发布](#变更失效发布)
 
-实际映射完成后在当前调用帧内按系统区段登记，映像视图采用 `SizeOfImage`。跨装载步骤的构造沿[映像撤 X 与发布](#映像撤-x-与发布)。两条路径共用撤 X 的保护转换。`PAGE_EXECUTE` 撤 X 后使用 `PAGE_READONLY` 供 HOST 取字节，region 保留执行分类供查询还原。guard、未提交和不可访问状态按[页面语义](access.md#页面语义)处理。
+实际映射完成后在当前调用帧内按系统区段登记，映像视图采用 `SizeOfImage`。Win32 入口交付返回地址，普通视图从实测 `AllocationBase` 逐段推进到分配边界。NT 入口交付系统回写的范围。两路把本次页查询取得的保护与范围交给同一个单段操作，先发布 region，再撤 X，最后对整个视图发布一次缓存失效。跨装载步骤的构造沿[映像撤 X 与发布](#映像撤-x-与发布)。`PAGE_EXECUTE` 撤 X 后使用 `PAGE_READONLY` 供 HOST 取字节，region 保留执行分类供查询还原。guard、未提交和不可访问状态按[页面语义](access.md#页面语义)处理。
 
 ```c
 /* memory.h：请求保护、撤 X 和可见值转换。 */
@@ -164,6 +168,8 @@ flowchart TD
 
 准备记录保存撤 X 前的实际保护。discard 恢复 X 时使用 `PAGE_TARGETS_NO_UPDATE` 保留 CFG，准备和恢复都只操作保护。已匹配 DLL 的装载通知在同一 GUEST 帧完成准备和发布，卸载后撤销 region 并发布失效。
 
+对仍可执行的驻留 DLL，名单新增使用 `memory_commit_mapping`。它按实际保护逐段先登记 region，再撤掉真实 X，使原生线程在变更期间触发的我方 NX 可由 VEH 认领。整个映像处理完成后发布缓存失效。 [驻留映像发布](../../L0-patches/unicorn/module-monitoring.md#驻留映像发布)
+
 ```mermaid
 flowchart LR
     PREP["memory_mapping_prepare<br/>在项目锁外按系统区段保存原保护并撤 X"] --> HOLD["loader 构造帧持有整链"]
@@ -193,7 +199,7 @@ flowchart TD
 
 | 实际变更 | 完成点与发布范围 |
 |---|---|
-| 改权、分配或视图映射 | `memory_commit_protection`、`memory_commit_allocation` 或 `memory_commit_mapping`，完成整个实际区间后发布一次 |
+| 改权、分配或视图映射 | `memory_commit_protection`、`memory_commit_allocation`、`memory_commit_mapping` 或 `memory_commit_mapped_view`，完成整个实际区间后发布一次 |
 | loader 或 DLL 装载通知交付映像 | `memory_mapping_publish`，按准备记录逐段登记和发布 |
 | release、解除映射或 Uc 关闭 | `memory_release`、解除映射 handler 或 `memory_script_close`，移除对应 region，按已释放范围发布 |
 | 脚本 `mem_unmap` | `memory_script_unmap`，逐段取消提交，移除成功段的 region 并发布，reservation 保留 |
@@ -212,6 +218,6 @@ flowchart TD
 | region 发布 CAS 冲突 | 按[表发布与回收](region.md#region-状态与发布)重新构造 |
 | 仿真取指、访存拒绝或实际 guard | 按[页面语义](access.md#页面语义)区分原 UC hook、样本故障投递和 Windows 的原生现场。内部查询或读取失败沿后端地址来源与有效期修复 |
 | GUEST 原生代码、原子操作产生的异常 | 使用系统当场取得的现场，沿 Windows/Wine 原分派 |
-| UC 内存接口的访问、映射、改权失败 | 按原型返回对应 `UC_ERR_*`（如 `UC_ERR_MAP`、`UC_ERR_ARG`、`UC_ERR_*_PROT`）；已完成段或已复制前缀保留，不回滚 |
+| UC 内存接口的访问、映射、改权失败 | 按原型返回对应 `UC_ERR_*`。系统拒绝查询调用方地址时，读写返回对应未映射错误，解除映射返回 `UC_ERR_ARG`。已完成段或已复制前缀保留 |
 | 写入后原生指令缓存刷新失败 | `uc_memory_access` 返回 `UC_ERR_WRITE_UNMAPPED`，不回滚已写字节或已发生的 TB 失效 |
 | 翻译缓存操作 | 按实际变更和所属 HOST 的消费点应用原 Unicorn 缓存流程。 [缓存同步](cache.md#缓存同步控制流) |

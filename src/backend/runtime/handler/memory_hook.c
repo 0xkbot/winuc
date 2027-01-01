@@ -9,6 +9,7 @@
 #include "backend/common/trace.h"
 #include "backend/runtime/api/call.h"
 #include "backend/runtime/api/registration.h"
+#include "backend/runtime/context/context_teb.h"
 #include "backend/runtime/memory/cache.h"
 #include "backend/runtime/memory/memory.h"
 #include "backend/runtime/memory/region.h"
@@ -54,54 +55,41 @@ static api_export_define_t kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_S
 
 API_NT_HANDLERS(MEMORY_NT_HANDLERS);
 
+#define MEMORY_ALLOCATION_QUERY NtQueryVirtualMemory
+#include "backend/runtime/memory/memory_allocation.h"
+
 /**
  * @brief 通过当前实际 ABI 的系统查询取得地址所属分配的基址和连续范围。
  * @param address 要查找的当前进程地址。
- * @param[out] base 接收系统报告的分配基址。
- * @param[out] size 接收连续范围字节数，MEM_FREE 时为 0。
+ * @return 查询状态及范围，MEM_FREE 时范围为空。辅助查询保留当前线程的错误值。
  */
-static void allocation_range(gaddr_t address, gaddr_t *base, uint64_t *size)
+static allocation_range_t allocation_range(gaddr_t address)
 {
-    MEMORY_BASIC_INFORMATION info = {0};
-    NTSTATUS status = NtQueryVirtualMemory(GetCurrentProcess(), (void *)(uintptr_t)address,
-        MemoryBasicInformation, &info, sizeof(info), NULL);
-    if (!NT_SUCCESS(status)) trace_failure_fatal("runtime_failure operation=NtQueryVirtualMemory(range) status=0x%x", (unsigned)status);
-    *base = (uintptr_t)info.AllocationBase; *size = 0;
-    if (info.State == MEM_FREE) return;
-    gaddr_t cursor = *base;
-    while (true) {
-        status = NtQueryVirtualMemory(GetCurrentProcess(), (void *)(uintptr_t)cursor,
-            MemoryBasicInformation, &info, sizeof(info), NULL);
-        if (!NT_SUCCESS(status)) {
-            trace_failure_fatal("runtime_failure operation=NtQueryVirtualMemory(range) status=0x%x", (unsigned)status);
-        }
-        if ((uintptr_t)info.AllocationBase != *base) break;
-        cursor = (uintptr_t)info.BaseAddress + info.RegionSize;
-        *size = cursor - *base;
-    }
+    BYTE *teb = (BYTE *)NtCurrentTeb();
+    const bool amd64 = sizeof(void *) == 8;
+    context_teb_values_t errors = {0};
+    context_teb_save_errors(&errors, teb, amd64);
+    allocation_range_t range = memory_allocation_range(GetCurrentProcess(), address);
+    context_teb_install_errors(&errors, teb, amd64);
+    return range;
 }
 
-/**
- * @brief 取得 Windows 实际完成的本进程映射范围并登记。
- * @param address 原映射接口返回的视图地址。
- */
-static void mapping_commit_address(gaddr_t address)
+/** @brief 原系统操作成功后处理范围查询的实际失败。 */
+static void allocation_range_require(NTSTATUS status)
 {
-    gaddr_t base = 0;
-    uint64_t size = 0;
-    allocation_range(address, &base, &size);
-    memory_commit_mapping(base, size);
+    if (!NT_SUCCESS(status))
+        trace_failure_fatal("runtime_failure operation=NtQueryVirtualMemory(range) status=0x%x", (unsigned)status);
 }
 
 /**
  * @brief 成功解除映射后移除 region 记录并发布翻译缓存失效。
- * @param base 解除映射前取得的视图基址。
- * @param span 解除映射前记录的实际视图字节数。
+ * @param range 解除映射前取得的查询状态及视图范围。
  */
-static void memory_unmap_commit(gaddr_t base, uint64_t span)
+static void memory_unmap_commit(allocation_range_t range)
 {
-    region_remove(base, span);
-    runtime_cache_invalidate(base, span);
+    allocation_range_require(range.status);
+    region_remove(range.base, range.size);
+    runtime_cache_invalidate(range.base, range.size);
 }
 
 /**
@@ -159,13 +147,13 @@ enum { NAME_BYTES = 0x10000, WRITE_CHUNK = 0x10000 };
 
 /**
  * @brief 跨进程原写入返回后归档请求的源缓冲区，并用真实结果命名文件。
- * @param process 目标进程句柄的完整数值，用于查询映像名。
+ * @param process 目标进程的原生句柄，用于查询映像名。
  * @param address 原请求的目标地址，用于文件名。
  * @param buffer 原请求的源缓冲地址，在 handler 返回前由调用方保持有效。
  * @param size 请求的完整字节数，包括失败或部分写入的情形。
  * @param success 原写入的成功判定，仅用于归档命名。
  */
-static void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buffer,
+static void memory_archive_write(HANDLE process, gaddr_t address, const void *buffer,
     uint64_t size, bool success)
 {
     void *name_buffer = common_alloc(NAME_BYTES);
@@ -173,7 +161,7 @@ static void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buff
     void *chunk = NULL;
     HANDLE file = INVALID_HANDLE_VALUE;
     __try {
-    NTSTATUS status = NtQueryInformationProcess((HANDLE)(uintptr_t)process, ProcessImageFileName,
+    NTSTATUS status = NtQueryInformationProcess(process, ProcessImageFileName,
         name_buffer, NAME_BYTES, NULL);
     if (!NT_SUCCESS(status)) trace_failure_fatal("runtime_failure operation=NtQueryInformationProcess(archive) status=0x%x", (unsigned)status);
     const UNICODE_STRING *name = name_buffer;
@@ -189,10 +177,10 @@ static void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buff
     chunk = common_alloc(WRITE_CHUNK);
     for (uint64_t offset = 0; offset < size;) {
         DWORD request = (DWORD)(size - offset > WRITE_CHUNK ? WRITE_CHUNK : size - offset), written = 0;
-        const void *source = (const void *)(uintptr_t)(buffer + offset);
+        const void *source = (const BYTE *)buffer + offset;
         memcpy(chunk, source, request);
         if (!WriteFile(file, chunk, request, &written, NULL) || written != request)
-            trace_failure_fatal("runtime_failure operation=WriteFile(archive) error=%u source=0x%llx request=%u written=%u", (unsigned)GetLastError(), (unsigned long long)(buffer + offset), (unsigned)request, (unsigned)written);
+            trace_failure_fatal("runtime_failure operation=WriteFile(archive) error=%u source=0x%llx request=%u written=%u", (unsigned)GetLastError(), (unsigned long long)(uintptr_t)source, (unsigned)request, (unsigned)written);
         offset += written;
     }
     if (!CloseHandle(file)) trace_failure_fatal("runtime_failure operation=CloseHandle(archive) error=%u", (unsigned)GetLastError());
@@ -467,6 +455,22 @@ static BOOL WINAPI hook_kernelbase_virtual_protect_ex(HANDLE process, LPVOID add
 
 typedef __typeof__(&VirtualFree) virtual_free_t;
 
+/** @brief 发布原 Win32 释放或取消提交成功的本进程范围。 */
+static void memory_virtual_free_commit(gaddr_t address, SIZE_T size, DWORD type,
+    allocation_range_t range)
+{
+    if (size) {
+        uint64_t mask = (uint64_t)common_page_size - 1;
+        range.base = address & ~mask;
+        range.size = ((address + size + mask) & ~mask) - range.base;
+    } else if (type & MEM_DECOMMIT) {
+        range = allocation_range(address);
+    }
+    allocation_range_require(range.status);
+    if (type & MEM_RELEASE) memory_release(range.base, range.size);
+    else runtime_cache_invalidate(range.base, range.size);
+}
+
 /**
  * @brief 原释放成功后撤销受管范围，取消提交则只发布缓存失效。
  * @param original 对应模块绑定的原 Win32 入口。
@@ -478,14 +482,10 @@ typedef __typeof__(&VirtualFree) virtual_free_t;
 static BOOL memory_virtual_free(virtual_free_t original,
     LPVOID address, SIZE_T size, DWORD type)
 {
-    gaddr_t base = 0; uint64_t span = 0;
-    if ((type & MEM_RELEASE) && size == 0) allocation_range((uintptr_t)address, &base, &span);
+    allocation_range_t range = {0};
+    if ((type & MEM_RELEASE) && size == 0) range = allocation_range((uintptr_t)address);
     BOOL result = original(address, size, type);
-    if (result != 0) {
-        if (size) { base = (uintptr_t)address & ~(uint64_t)(common_page_size - 1); span = (((uintptr_t)address + size + common_page_size - 1) & ~(uint64_t)(common_page_size - 1)) - base; }
-        else if (type & MEM_DECOMMIT) allocation_range((uintptr_t)address, &base, &span);
-        if (type & MEM_RELEASE) memory_release(base, span); else runtime_cache_invalidate(base, span);
-    }
+    if (result != 0) memory_virtual_free_commit((uintptr_t)address, size, type, range);
     return result;
 }
 
@@ -531,15 +531,11 @@ typedef __typeof__(&VirtualFreeEx) virtual_free_ex_t;
 static BOOL memory_virtual_free_ex(virtual_free_ex_t original,
     HANDLE process, LPVOID address, SIZE_T size, DWORD type)
 {
-    gaddr_t base = 0; uint64_t span = 0;
+    allocation_range_t range = {0};
     bool self = NtCompareObjects(process, GetCurrentProcess()) == 0;
-    if (self && (type & MEM_RELEASE) && size == 0) allocation_range((uintptr_t)address, &base, &span);
+    if (self && (type & MEM_RELEASE) && size == 0) range = allocation_range((uintptr_t)address);
     BOOL result = original(process, address, size, type);
-    if (result != 0 && self) {
-        if (size) { base = (uintptr_t)address & ~(uint64_t)(common_page_size - 1); span = (((uintptr_t)address + size + common_page_size - 1) & ~(uint64_t)(common_page_size - 1)) - base; }
-        else if (type & MEM_DECOMMIT) allocation_range((uintptr_t)address, &base, &span);
-        if (type & MEM_RELEASE) memory_release(base, span); else runtime_cache_invalidate(base, span);
-    }
+    if (result != 0 && self) memory_virtual_free_commit((uintptr_t)address, size, type, range);
     return result;
 }
 
@@ -925,7 +921,7 @@ static LPVOID memory_map_view_of_file(map_view_of_file_t original,
 {
     LPVOID result = original(mapping, access, offset_high, offset_low, size);
     if (result != 0) {
-        mapping_commit_address((uintptr_t)result);
+        memory_commit_mapped_view((uintptr_t)result);
     }
     return result;
 }
@@ -980,7 +976,7 @@ static LPVOID memory_map_view_of_file_ex(map_view_of_file_ex_t original,
 {
     LPVOID result = original(mapping, access, offset_high, offset_low, size, address);
     if (result != 0) {
-        mapping_commit_address((uintptr_t)result);
+        memory_commit_mapped_view((uintptr_t)result);
     }
     return result;
 }
@@ -1038,7 +1034,7 @@ static LPVOID memory_map_view_of_file_ex_numa(map_view_of_file_ex_numa_t origina
 {
     LPVOID result = original(mapping, access, offset_high, offset_low, size, address, node);
     if (result != 0) {
-        mapping_commit_address((uintptr_t)result);
+        memory_commit_mapped_view((uintptr_t)result);
     }
     return result;
 }
@@ -1090,12 +1086,9 @@ typedef __typeof__(&UnmapViewOfFile) unmap_view_of_file_t;
 static BOOL memory_unmap_view_of_file(unmap_view_of_file_t original,
     LPCVOID address)
 {
-    gaddr_t base = 0; uint64_t span = 0;
-    allocation_range((uintptr_t)address, &base, &span);
+    allocation_range_t range = allocation_range((uintptr_t)address);
     BOOL result = original(address);
-    if (result != 0) {
-        memory_unmap_commit(base, span);
-    }
+    if (result != 0) memory_unmap_commit(range);
     return result;
 }
 
@@ -1140,7 +1133,7 @@ static PVOID WINAPI hook_kernelbase_map_view_of_file3(HANDLE mapping, HANDLE pro
 {
     PVOID result = ((__typeof__(&MapViewOfFile3))(uintptr_t)kernelbase_exports[KERNELBASE_MAP_VIEW_OF_FILE3].function->target)(mapping, process, address, offset, size, type, protect, parameters, count);
     if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) {
-        mapping_commit_address((uintptr_t)result);
+        memory_commit_mapped_view((uintptr_t)result);
     }
     return result;
 }
@@ -1162,7 +1155,7 @@ static PVOID WINAPI hook_kernelbase_map_view_of_file3_from_app(HANDLE mapping, H
 {
     PVOID result = ((__typeof__(&MapViewOfFile3FromApp))(uintptr_t)kernelbase_exports[KERNELBASE_MAP_VIEW_OF_FILE3_FROM_APP].function->target)(mapping, process, address, offset, size, type, protect, parameters, count);
     if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) {
-        mapping_commit_address((uintptr_t)result);
+        memory_commit_mapped_view((uintptr_t)result);
     }
     return result;
 }
@@ -1179,7 +1172,7 @@ static PVOID WINAPI hook_kernelbase_map_view_of_file_from_app(HANDLE mapping, UL
 {
     PVOID result = ((__typeof__(&MapViewOfFileFromApp))(uintptr_t)kernelbase_exports[KERNELBASE_MAP_VIEW_OF_FILE_FROM_APP].function->target)(mapping, access, offset, size);
     if (result != 0) {
-        mapping_commit_address((uintptr_t)result);
+        memory_commit_mapped_view((uintptr_t)result);
     }
     return result;
 }
@@ -1200,7 +1193,7 @@ static PVOID WINAPI hook_kernelbase_map_view_of_file_numa2(HANDLE mapping, HANDL
 {
     PVOID result = ((__typeof__(&MapViewOfFileNuma2))(uintptr_t)kernelbase_exports[KERNELBASE_MAP_VIEW_OF_FILE_NUMA2].function->target)(mapping, process, offset, address, size, type, protect, node);
     if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) {
-        mapping_commit_address((uintptr_t)result);
+        memory_commit_mapped_view((uintptr_t)result);
     }
     return result;
 }
@@ -1214,13 +1207,10 @@ static PVOID WINAPI hook_kernelbase_map_view_of_file_numa2(HANDLE mapping, HANDL
  */
 static BOOL WINAPI hook_kernelbase_unmap_view_of_file2(HANDLE process, PVOID address, ULONG flags)
 {
-    gaddr_t base = 0; uint64_t span = 0;
     bool self = NtCompareObjects(process, GetCurrentProcess()) == 0;
-    if (self) allocation_range((uintptr_t)address, &base, &span);
+    allocation_range_t range = self ? allocation_range((uintptr_t)address) : (allocation_range_t){0};
     BOOL result = ((__typeof__(&UnmapViewOfFile2))(uintptr_t)kernelbase_exports[KERNELBASE_UNMAP_VIEW_OF_FILE2].function->target)(process, address, flags);
-    if (result != 0 && self) {
-        memory_unmap_commit(base, span);
-    }
+    if (result != 0 && self) memory_unmap_commit(range);
     return result;
 }
 
@@ -1232,12 +1222,9 @@ static BOOL WINAPI hook_kernelbase_unmap_view_of_file2(HANDLE process, PVOID add
  */
 static BOOL WINAPI hook_kernelbase_unmap_view_of_file_ex(PVOID address, ULONG flags)
 {
-    gaddr_t base = 0; uint64_t span = 0;
-    allocation_range((uintptr_t)address, &base, &span);
+    allocation_range_t range = allocation_range((uintptr_t)address);
     BOOL result = ((__typeof__(&UnmapViewOfFileEx))(uintptr_t)kernelbase_exports[KERNELBASE_UNMAP_VIEW_OF_FILE_EX].function->target)(address, flags);
-    if (result != 0) {
-        memory_unmap_commit(base, span);
-    }
+    if (result != 0) memory_unmap_commit(range);
     return result;
 }
 
@@ -1306,14 +1293,10 @@ static NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section_ex(HANDLE section, HANDL
  */
 static NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section(HANDLE process, PVOID address)
 {
-    gaddr_t base = 0; uint64_t span = 0;
     bool self = NtCompareObjects(process, GetCurrentProcess()) == 0;
-    if (self) allocation_range((uintptr_t)address, &base, &span);
+    allocation_range_t range = self ? allocation_range((uintptr_t)address) : (allocation_range_t){0};
     NTSTATUS result = hook_ntdll_nt_unmap_view_of_section_original()(process, address);
-    if (NT_SUCCESS(result) && self) {
-        /* Unmap range was captured before the native call. */
-        memory_unmap_commit(base, span);
-    }
+    if (NT_SUCCESS(result) && self) memory_unmap_commit(range);
     return result;
 }
 
@@ -1330,14 +1313,10 @@ static NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section(HANDLE process, PVOID 
  */
 static NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section_ex(HANDLE process, PVOID address, ULONG flags)
 {
-    gaddr_t base = 0; uint64_t span = 0;
     bool self = NtCompareObjects(process, GetCurrentProcess()) == 0;
-    if (self) allocation_range((uintptr_t)address, &base, &span);
+    allocation_range_t range = self ? allocation_range((uintptr_t)address) : (allocation_range_t){0};
     NTSTATUS result = hook_ntdll_nt_unmap_view_of_section_ex_original()(process, address, flags);
-    if (NT_SUCCESS(result) && self) {
-        /* Unmap range was captured before the native call. */
-        memory_unmap_commit(base, span);
-    }
+    if (NT_SUCCESS(result) && self) memory_unmap_commit(range);
     return result;
 }
 
@@ -1351,13 +1330,13 @@ typedef __typeof__(&WriteProcessMemory) write_process_memory_t;
  * @param size 原请求的完整字节数，包含原调用失败的情形。
  * @param succeeded 原 Windows 调用的实际成功判定，用于跨进程归档命名。
  */
-static void memory_complete_write(HANDLE process, gaddr_t address, gaddr_t buffer,
+static void memory_complete_write(HANDLE process, gaddr_t address, const void *buffer,
     uint64_t size, bool succeeded)
 {
     if (NtCompareObjects(process, GetCurrentProcess()) == 0)
         runtime_cache_invalidate(address, size);
     else if (size > 0x100)
-        memory_archive_write((uintptr_t)process, address, buffer, size, succeeded);
+        memory_archive_write(process, address, buffer, size, succeeded);
 }
 
 /**
@@ -1368,13 +1347,18 @@ static void memory_complete_write(HANDLE process, gaddr_t address, gaddr_t buffe
  * @param buffer 原写入的数据来源。
  * @param size 原请求的写入字节数。
  * @param[out] written 可选，由 Windows 写入实际完成的字节数。
- * @return 对应 Windows 调用的 BOOL 结果。
+ * @return 原 Windows 调用的 BOOL 结果，线程错误值恢复为原调用返回时的值。
  */
 static BOOL memory_write_process_memory(write_process_memory_t original,
     HANDLE process, LPVOID address, LPCVOID buffer, SIZE_T size, SIZE_T *written)
 {
+    BYTE *teb = (BYTE *)NtCurrentTeb();
+    const bool amd64 = sizeof(void *) == 8;
+    context_teb_values_t errors = {0};
     BOOL result = original(process, address, buffer, size, written);
-    memory_complete_write(process, (uintptr_t)address, (uintptr_t)buffer, size, result != 0);
+    context_teb_save_errors(&errors, teb, amd64);
+    memory_complete_write(process, (uintptr_t)address, buffer, size, result != 0);
+    context_teb_install_errors(&errors, teb, amd64);
     return result;
 }
 
@@ -1426,7 +1410,7 @@ static BOOL WINAPI hook_kernelbase_write_process_memory(HANDLE process, LPVOID a
 static NTSTATUS NTAPI hook_ntdll_nt_write_virtual_memory(HANDLE process, PVOID address, PVOID buffer, SIZE_T size, PSIZE_T written)
 {
     NTSTATUS result = hook_ntdll_nt_write_virtual_memory_original()(process, address, buffer, size, written);
-    memory_complete_write(process, (uintptr_t)address, (uintptr_t)buffer, size, NT_SUCCESS(result));
+    memory_complete_write(process, (uintptr_t)address, buffer, size, NT_SUCCESS(result));
     return result;
 }
 

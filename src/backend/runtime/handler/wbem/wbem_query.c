@@ -537,8 +537,8 @@ static wbem_query_t *query_create(const wbem_class_t *klass)
 static void capture_processor_id(wbem_query_t *q)
 {
     if ((_wcsicmp(q->klass->name, L"Win32_Processor") == 0)) {
-        CIMTYPE type = 0;
-        wbem_profile_value(q->klass, 0, L"ProcessorId", &q->processor_id, &type);
+        const wbem_property_t *property = wbem_property_find(q->klass, L"ProcessorId");
+        wbem_profile_property_value(q->klass, property, 0, &q->processor_id);
     }
 }
 /**
@@ -713,6 +713,25 @@ static void value_from_variant(query_value_t *v, CIMTYPE type)
         v->number = type == CIM_UINT32 ? (long double)(ULONG)V_I4(&v->owned) : (long double)V_I4(&v->owned);
     }
 }
+/** @brief 按条件节点保留的名称取得候选实例完整定义中的属性或系统字段。 */
+static bool query_value_by_name(wbem_query_t *query, ULONG instance_index, LPCWSTR name, VARIANT *value, CIMTYPE *type)
+{
+    const wbem_class_t *klass = query->klass;
+    const wbem_property_t *property = wbem_property_find(klass, name);
+    if (property != NULL) {
+        wbem_query_property_value(query, instance_index, property, value);
+        *type = property->type;
+        return true;
+    }
+
+    int field = wbem_system_property_find(name);
+    if (field < 0)
+        return false;
+    wbem_system_property_value(klass, instance_index, WBEM_OBJECT_INSTANCE, (ULONG)klass->property_count,
+        (wbem_system_property_t)field, value, type);
+    return true;
+}
+
 /**
  * @brief 从固定实例提取条件节点引用的属性并转换为求值值。
  * @param n 持有属性名的节点。
@@ -724,7 +743,7 @@ static query_value_t property_value(const query_node_t *n, wbem_query_t *q, ULON
 {
     query_value_t v = {0};
     CIMTYPE type = 0;
-    if (wbem_query_value(q, instance_index, n->text, &v.owned, &type))
+    if (query_value_by_name(q, instance_index, n->text, &v.owned, &type))
         value_from_variant(&v, type);
     return v;
 }
@@ -843,30 +862,24 @@ static query_value_t evaluate(const query_node_t *n, wbem_query_t *q, ULONG inst
     return boolean_value(result);
 }
 /**
- * @brief 为条件求值或对象生成取得属性；处理器 ID 来自构造期快照。
+ * @brief 按已知普通属性生成值，或复制构造期捕获的处理器 ID。
  * @param query 已发布的查询计划。
  * @param instance_index 固定候选的零基索引。
- * @param property 以 NUL 终止的属性名称。
- * @param [out] value 命中时写入值，接收者负责 VariantClear。
- * @param [out] type 命中时写入 schema 的 CIM 类型。
- * @return 属性存在时为 true。
+ * @param property 查询类的普通属性定义。
+ * @param [out] value 写入属性值，接收者负责 VariantClear。
  */
-bool wbem_query_value(wbem_query_t *query, ULONG instance_index, LPCWSTR property, VARIANT *value, CIMTYPE *type)
+void wbem_query_property_value(const wbem_query_t *query, ULONG instance_index,
+    const wbem_property_t *property, VARIANT *value)
 {
-
-    bool found = false;
-    if ((_wcsicmp(query->klass->name, L"Win32_Processor") == 0) && (_wcsicmp(property, L"ProcessorId") == 0)) {
-        VariantInit(value);
-        HRESULT status = VariantCopy(value, &query->processor_id);
-        if (FAILED(status))
-            trace_failure_fatal("operation=VariantCopy status=0x%08x", (unsigned)((uint32_t)status));
-        *type = wbem_property_find(query->klass, property)->type;
-        found = true;
-    } else {
-        found = wbem_profile_value(query->klass, instance_index, property, value, type);
+    if (property->kind != WBEM_PROCESSOR_ID) {
+        wbem_profile_property_value(query->klass, property, instance_index, value);
+        return;
     }
 
-    return found;
+    VariantInit(value);
+    HRESULT status = VariantCopy(value, &query->processor_id);
+    if (FAILED(status))
+        trace_failure_fatal("operation=VariantCopy status=0x%08x", (unsigned)((uint32_t)status));
 }
 /**
  * @brief 判断完整固定候选是否满足计划中的 WHERE 条件。

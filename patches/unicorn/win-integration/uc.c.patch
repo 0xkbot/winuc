@@ -1,5 +1,5 @@
 diff --git a/uc.c b/uc.c
-index 75b89a0..8489871 100644
+index 75b89a0..8d68c5c 100644
 --- a/uc.c
 +++ b/uc.c
 @@ -13,8 +13,20 @@
@@ -23,7 +23,7 @@ index 75b89a0..8489871 100644
  
  // target specific headers
  #include "qemu/target/m68k/unicorn.h"
-@@ -247,7 +259,7 @@
+@@ -247,7 +259,7 @@ bool uc_arch_supported(uc_arch arch)
  #define UC_INIT(uc)                                                            \
      save_jit_state(uc);                                                        \
      if (unlikely(!(uc)->init_done)) {                                          \
@@ -32,20 +32,21 @@ index 75b89a0..8489871 100644
          if (unlikely(__init_ret != UC_ERR_OK)) {                               \
              return __init_ret;                                                 \
          }                                                                      \
-@@ -267,6 +279,12 @@ static gint uc_exits_cmp(gconstpointer a, gpointer b, gpointer user_data)
+@@ -267,7 +279,13 @@ static gint uc_exits_cmp(gconstpointer a, gconstpointer b, gpointer user_data)
      }
  }
  
+-static uc_err uc_init_engine(uc_engine *uc)
 +/**
 + * @brief 完成 Unicorn 延迟初始化，并为接管实例设置 GUEST 逻辑 CPU 的初始状态。
 + * @param uc 待初始化的实例，提供架构和接管属性并持有初始化后的资源。
 + * @param start 接管实例的 GUEST 初态来源。
 + * @return 初始化成功、重复初始化或机器资源建立失败对应的 UC 状态。
 + */
--static uc_err uc_init_engine(uc_engine *uc)
 +uc_err uc_init_engine(uc_engine *uc, runtime_guest_start_t start)
  {
      if (uc->init_done) {
+         return UC_ERR_HANDLE;
 @@ -297,6 +315,10 @@ static uc_err uc_init_engine(uc_engine *uc)
          uc->reg_reset(uc);
      }
@@ -57,31 +58,7 @@ index 75b89a0..8489871 100644
      uc->context_content = UC_CTL_CONTEXT_CPU;
  
      uc->unmapped_regions = g_array_new(false, false, sizeof(MemoryRegion *));
-@@ -306,6 +328,23 @@ static uc_err uc_init_engine(uc_engine *uc)
-     return UC_ERR_OK;
- }
- 
-+/**
-+ * @brief 在 loader 首次执行前安装实际 GUEST 入口段、PC、SP 和寄存器实参。
-+ * @param uc 本次 RUN 使用的接管实例。
-+ * @param pc 实际 GUEST 入口虚拟地址。
-+ * @param sp loader 准备的 GUEST 栈指针，x86 实参已置于栈上。
-+ * @param amd64_args 借用的 AMD64 前四个机器字实参，到返回为止。
-+ * @return 原 UC 延迟初始化状态，或现场就绪后的 UC_ERR_OK。
-+ */
-+uc_err uc_win_prepare_run(uc_engine *uc, uintptr_t pc, uintptr_t sp,
-+                          const uintptr_t *amd64_args)
-+{
-+    UC_INIT(uc);
-+    uc_x86_prepare_run(uc, pc, sp, amd64_args);
-+    restore_jit_state(uc);
-+    return UC_ERR_OK;
-+}
-+
- UNICORN_EXPORT
- uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
- {
-@@ -493,8 +532,25 @@ uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
+@@ -493,8 +515,25 @@ uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
      }
  }
  
@@ -107,7 +84,7 @@ index 75b89a0..8489871 100644
  {
      int i;
      MemoryRegion *mr;
-@@ -574,13 +630,21 @@ uc_err uc_close(uc_engine *uc)
+@@ -574,13 +613,21 @@ uc_err uc_close(uc_engine *uc)
      return UC_ERR_OK;
  }
  
@@ -130,7 +107,7 @@ index 75b89a0..8489871 100644
      int i;
  
      for (i = 0; i < count; i++) {
-@@ -598,6 +662,14 @@ uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
+@@ -598,6 +645,14 @@ uc_err uc_reg_read_batch(uc_engine *uc, int const *regs, void **vals, int count)
      return UC_ERR_OK;
  }
  
@@ -145,7 +122,7 @@ index 75b89a0..8489871 100644
  UNICORN_EXPORT
  uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
                            int count)
-@@ -605,7 +677,7 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
+@@ -605,7 +660,7 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
      UC_INIT(uc);
      reg_write_t reg_write = uc->reg_write;
      void *env = uc->cpu->env_ptr;
@@ -154,7 +131,7 @@ index 75b89a0..8489871 100644
      int setpc = 0;
      int i;
  
-@@ -622,6 +694,9 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
+@@ -622,6 +677,9 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
      if (setpc) {
          // force to quit execution and flush TB
          uc->quit_request = true;
@@ -164,7 +141,7 @@ index 75b89a0..8489871 100644
          break_translation_loop(uc);
      }
  
-@@ -629,6 +704,15 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
+@@ -629,6 +687,15 @@ uc_err uc_reg_write_batch(uc_engine *uc, int const *regs, void *const *vals,
      return UC_ERR_OK;
  }
  
@@ -180,7 +157,7 @@ index 75b89a0..8489871 100644
  UNICORN_EXPORT
  uc_err uc_reg_read_batch2(uc_engine *uc, int const *regs, void *const *vals,
                            size_t *sizes, int count)
-@@ -636,7 +720,7 @@ uc_err uc_reg_read_batch2(uc_engine *uc, int const *regs, void *const *vals,
+@@ -636,7 +703,7 @@ uc_err uc_reg_read_batch2(uc_engine *uc, int const *regs, void *const *vals,
      UC_INIT(uc);
      reg_read_t reg_read = uc->reg_read;
      void *env = uc->cpu->env_ptr;
@@ -189,7 +166,7 @@ index 75b89a0..8489871 100644
      int i;
  
      for (i = 0; i < count; i++) {
-@@ -653,6 +737,15 @@ uc_err uc_reg_read_batch2(uc_engine *uc, int const *regs, void *const *vals,
+@@ -653,6 +720,15 @@ uc_err uc_reg_read_batch2(uc_engine *uc, int const *regs, void *const *vals,
      return UC_ERR_OK;
  }
  
@@ -205,7 +182,7 @@ index 75b89a0..8489871 100644
  UNICORN_EXPORT
  uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
                             const void *const *vals, size_t *sizes, int count)
-@@ -660,7 +753,7 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
+@@ -660,7 +736,7 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
      UC_INIT(uc);
      reg_write_t reg_write = uc->reg_write;
      void *env = uc->cpu->env_ptr;
@@ -214,7 +191,7 @@ index 75b89a0..8489871 100644
      int setpc = 0;
      int i;
  
-@@ -676,6 +769,9 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
+@@ -676,6 +752,9 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
      if (setpc) {
          // force to quit execution and flush TB
          uc->quit_request = true;
@@ -224,7 +201,7 @@ index 75b89a0..8489871 100644
          break_translation_loop(uc);
      }
  
-@@ -683,16 +779,30 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
+@@ -683,16 +762,30 @@ uc_err uc_reg_write_batch2(uc_engine *uc, int const *regs,
      return UC_ERR_OK;
  }
  
@@ -256,7 +233,7 @@ index 75b89a0..8489871 100644
  UNICORN_EXPORT
  uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
  {
-@@ -700,7 +810,7 @@ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
+@@ -700,7 +793,7 @@ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
      int setpc = 0;
      size_t size = (size_t)-1;
      uc_err err =
@@ -265,7 +242,7 @@ index 75b89a0..8489871 100644
      if (err) {
          restore_jit_state(uc);
          return err;
-@@ -716,22 +826,38 @@ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
+@@ -716,22 +809,38 @@ uc_err uc_reg_write(uc_engine *uc, int regid, const void *value)
      return UC_ERR_OK;
  }
  
@@ -306,7 +283,7 @@ index 75b89a0..8489871 100644
      if (err) {
          restore_jit_state(uc);
          return err;
-@@ -739,6 +865,9 @@ uc_err uc_reg_write2(uc_engine *uc, int regid, const void *value, size_t *size)
+@@ -739,6 +848,9 @@ uc_err uc_reg_write2(uc_engine *uc, int regid, const void *value, size_t *size)
      if (setpc) {
          // force to quit execution and flush TB
          uc->quit_request = true;
@@ -316,7 +293,7 @@ index 75b89a0..8489871 100644
          break_translation_loop(uc);
      }
  
-@@ -777,9 +906,22 @@ static bool check_mem_area(uc_engine *uc, uint64_t address, size_t size)
+@@ -777,9 +889,22 @@ static bool check_mem_area(uc_engine *uc, uint64_t address, size_t size)
      return (count == size);
  }
  
@@ -339,7 +316,7 @@ index 75b89a0..8489871 100644
      UC_INIT(uc);
  
      if (!(UC_PROT_READ == prot || UC_PROT_WRITE == prot ||
-@@ -812,10 +954,22 @@ uc_err uc_vmem_translate(uc_engine *uc, uint64_t address, uc_prot prot,
+@@ -812,10 +937,22 @@ uc_err uc_vmem_translate(uc_engine *uc, uint64_t address, uc_prot prot,
      return UC_ERR_OK;
  }
  
@@ -347,7 +324,7 @@ index 75b89a0..8489871 100644
 + * @brief 按虚拟地址和请求保护读取内存，接管实例读取实际进程页面。
 + * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
 + * @param address 请求读取的 GUEST 虚拟地址。
-+ * @param prot 访问时使用的 UC 保护位，接管路径传入 0 时允许临时调整保护。
++ * @param prot 请求的单一 UC 保护位，需在实际复制前成立。
 + * @param[out] _bytes 接收内存内容的宿主缓冲区，容量至少为 size 字节。
 + * @param size 请求的字节数。
 + * @return 操作完成或失败的 UC 状态。
@@ -357,12 +334,12 @@ index 75b89a0..8489871 100644
                             void *_bytes, size_t size)
  {
 +    if (uc->win) {
-+        return uc_memory_access(uc, address, prot, _bytes, size, false);
++        return uc_memory_access(uc, address, prot, _bytes, size, false, true);
 +    }
      size_t count = 0, len;
      uint8_t *bytes = _bytes;
      uint64_t align;
-@@ -858,10 +1012,22 @@ uc_err uc_vmem_read(uc_engine *uc, uint64_t address, uc_prot prot,
+@@ -858,10 +995,22 @@ uc_err uc_vmem_read(uc_engine *uc, uint64_t address, uc_prot prot,
      return UC_ERR_OK;
  }
  
@@ -370,7 +347,7 @@ index 75b89a0..8489871 100644
 + * @brief 按虚拟地址和请求保护写入内存，接管实例发布已发生写入的翻译失效。
 + * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
 + * @param address 请求写入的 GUEST 虚拟地址。
-+ * @param prot 访问时使用的 UC 保护位，接管路径传入 0 时允许临时调整保护。
++ * @param prot 请求的单一 UC 保护位，需在实际复制前成立。
 + * @param _bytes 提供至少 size 字节数据的宿主缓冲区。
 + * @param size 请求的字节数。
 + * @return 操作完成或失败的 UC 状态。
@@ -380,12 +357,12 @@ index 75b89a0..8489871 100644
                             void *_bytes, size_t size)
  {
 +    if (uc->win) {
-+        return uc_memory_access(uc, address, prot, _bytes, size, true);
++        return uc_memory_access(uc, address, prot, _bytes, size, true, true);
 +    }
      size_t count = 0, len;
      uint8_t *bytes = _bytes;
      uint64_t align;
-@@ -909,9 +1075,20 @@ uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
+@@ -909,9 +1058,20 @@ uc_err uc_vmem_write(uc_engine *uc, uint64_t address, uc_prot prot,
      return UC_ERR_OK;
  }
  
@@ -401,12 +378,12 @@ index 75b89a0..8489871 100644
  uc_err uc_mem_read(uc_engine *uc, uint64_t address, void *_bytes, uint64_t size)
  {
 +    if (uc->win) {
-+        return uc_memory_access(uc, address, 0, _bytes, (size_t)size, false);
++        return uc_memory_access(uc, address, UC_PROT_NONE, _bytes, size, false, false);
 +    }
      uint64_t count = 0, len;
      uint8_t *bytes = _bytes;
  
-@@ -948,10 +1125,21 @@ uc_err uc_mem_read(uc_engine *uc, uint64_t address, void *_bytes, uint64_t size)
+@@ -948,10 +1108,21 @@ uc_err uc_mem_read(uc_engine *uc, uint64_t address, void *_bytes, uint64_t size)
      }
  }
  
@@ -423,12 +400,12 @@ index 75b89a0..8489871 100644
                      uint64_t size)
  {
 +    if (uc->win) {
-+        return uc_memory_access(uc, address, 0, (void *)_bytes, (size_t)size, true);
++        return uc_memory_access(uc, address, UC_PROT_NONE, (void *)_bytes, size, true, false);
 +    }
      uint64_t count = 0, len;
      const uint8_t *bytes = _bytes;
  
-@@ -1010,10 +1198,15 @@ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
+@@ -1010,10 +1181,15 @@ uc_err uc_mem_write(uc_engine *uc, uint64_t address, const void *_bytes,
  }
  
  #define TIMEOUT_STEP 2 // microseconds
@@ -445,7 +422,7 @@ index 75b89a0..8489871 100644
  
      do {
          usleep(TIMEOUT_STEP);
-@@ -1021,7 +1214,7 @@ static void *_timeout_fn(void *arg)
+@@ -1021,7 +1197,7 @@ static void *_timeout_fn(void *arg)
          if (uc->emulation_done) {
              break;
          }
@@ -454,7 +431,7 @@ index 75b89a0..8489871 100644
  
      // timeout before emulation is done?
      if (!uc->emulation_done) {
-@@ -1033,13 +1226,113 @@ static void *_timeout_fn(void *arg)
+@@ -1033,13 +1209,113 @@ static void *_timeout_fn(void *arg)
      return NULL;
  }
  
@@ -569,12 +546,12 @@ index 75b89a0..8489871 100644
  static void hook_count_cb(struct uc_struct *uc, uint64_t address, uint32_t size,
                            void *user_data)
  {
-@@ -1072,9 +1365,34 @@ static void clear_deleted_hooks(uc_engine *uc)
+@@ -1072,6 +1348,15 @@ static void clear_deleted_hooks(uc_engine *uc)
      list_clear(&uc->hooks_to_del);
  }
  
 +/**
-+ * @brief 使用指定的开始位置及停止条件同步执行一次 Unicorn 仿真。
++ * @brief 按开始位置和停止条件同步执行一次 Unicorn 仿真并完成本轮计时收尾。
 + * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
 + * @param begin 本次执行的起始虚拟地址。
 + * @param until 停止 VA，接管实例以零表示无单一停止地址；开启多出口时由列表控制。
@@ -585,26 +562,7 @@ index 75b89a0..8489871 100644
  UNICORN_EXPORT
  uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
                      uint64_t timeout, size_t count)
-+{
-+    return uc_emu_start_internal(uc, begin, until, timeout, count);
-+}
-+
-+/**
-+ * @brief 准备本轮 PC、计数和计时，按实例类型进入受管执行循环或普通 VM。
-+ * @param uc 持有当前逻辑 CPU 状态的 Unicorn 实例。
-+ * @param begin 本次执行的起始虚拟地址。
-+ * @param until 停止 VA，接管实例以零表示无单一停止地址；开启多出口时由列表控制。
-+ * @param timeout 本次仿真的超时预算，单位为微秒，0 表示不限时。
-+ * @param count 原 UC 的仿真指令数限制，0 表示不限数量。
-+ * @details 接管实例按实际 GUEST 逻辑模式设置 PC，并结束本轮 Windows 计时线程。
-+ * @return 本次执行及计时收尾后的 UC 状态。
-+ */
-+uc_err uc_emu_start_internal(uc_engine *uc, uint64_t begin, uint64_t until,
-+                           uint64_t timeout, size_t count)
- {
-     uc_err err;
- 
-@@ -1110,6 +1428,10 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+@@ -1110,6 +1395,10 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
  #endif
  #ifdef UNICORN_HAS_X86
      case UC_ARCH_X86:
@@ -615,7 +573,7 @@ index 75b89a0..8489871 100644
          switch (uc->mode) {
          default:
              break;
-@@ -1221,11 +1543,22 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+@@ -1221,11 +1510,22 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
          uc->exits[uc->nested_level - 1] = until;
      }
  
@@ -640,7 +598,7 @@ index 75b89a0..8489871 100644
  
      uc->nested_level--;
  
-@@ -1241,8 +1574,11 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
+@@ -1241,8 +1541,11 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
          restore_jit_state(uc);
      }
  
@@ -654,7 +612,19 @@ index 75b89a0..8489871 100644
          qemu_thread_join(&uc->timer);
      }
  
-@@ -1350,8 +1686,16 @@ static uc_err mem_map(uc_engine *uc, MemoryRegion *block)
+@@ -1257,6 +1560,11 @@ UNICORN_EXPORT
+ uc_err uc_emu_stop(uc_engine *uc)
+ {
+     UC_INIT(uc);
++    if (uc->win_load_stop) {
++        *uc->win_load_stop = true;
++        restore_jit_state(uc);
++        return UC_ERR_OK;
++    }
+     uc->stop_request = true;
+     uc_err err = break_translation_loop(uc);
+     restore_jit_state(uc);
+@@ -1350,8 +1658,16 @@ static uc_err mem_map(uc_engine *uc, MemoryRegion *block)
      return UC_ERR_OK;
  }
  
@@ -672,7 +642,7 @@ index 75b89a0..8489871 100644
  {
      if (size == 0) {
          // invalid memory mapping
-@@ -1386,10 +1730,21 @@ static uc_err mem_map_check(uc_engine *uc, uint64_t address, uint64_t size,
+@@ -1386,10 +1702,21 @@ static uc_err mem_map_check(uc_engine *uc, uint64_t address, uint64_t size,
      return UC_ERR_OK;
  }
  
@@ -689,12 +659,12 @@ index 75b89a0..8489871 100644
                    uint32_t perms)
  {
 +    if (uc->win) {
-+        return uc_memory_map(uc, address, size, perms);
++        return memory_script_map(uc, address, size, perms);
 +    }
      uc_err res;
  
      UC_INIT(uc);
-@@ -1405,10 +1760,22 @@ uc_err uc_mem_map(uc_engine *uc, uint64_t address, uint64_t size,
+@@ -1405,10 +1732,22 @@ uc_err uc_mem_map(uc_engine *uc, uint64_t address, uint64_t size,
      return res;
  }
  
@@ -717,7 +687,7 @@ index 75b89a0..8489871 100644
      uc_err res;
  
      UC_INIT(uc);
-@@ -1429,11 +1796,25 @@ uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
+@@ -1429,11 +1768,25 @@ uc_err uc_mem_map_ptr(uc_engine *uc, uint64_t address, uint64_t size,
      return res;
  }
  
@@ -743,7 +713,7 @@ index 75b89a0..8489871 100644
      uc_err res;
  
      UC_INIT(uc);
-@@ -1709,10 +2090,21 @@ error:
+@@ -1709,10 +2062,21 @@ error:
      return false;
  }
  
@@ -760,12 +730,12 @@ index 75b89a0..8489871 100644
                        uint32_t perms)
  {
 +    if (uc->win) {
-+        return uc_memory_protect(uc, address, size, perms);
++        return uc_memory_protect(address, size, perms);
 +    }
      MemoryRegion *mr;
      uint64_t addr = address;
      uint64_t pc;
-@@ -1832,9 +2224,19 @@ static uc_err uc_mem_unmap_snapshot(struct uc_struct *uc, uint64_t address,
+@@ -1832,9 +2196,19 @@ static uc_err uc_mem_unmap_snapshot(struct uc_struct *uc, uint64_t address,
      return UC_ERR_OK;
  }
  
@@ -780,12 +750,52 @@ index 75b89a0..8489871 100644
  uc_err uc_mem_unmap(struct uc_struct *uc, uint64_t address, uint64_t size)
  {
 +    if (uc->win) {
-+        return uc_memory_unmap(uc, address, size);
++        return memory_script_unmap(address, size);
 +    }
      MemoryRegion *mr;
      uint64_t addr;
      uint64_t count, len;
-@@ -2094,12 +2496,20 @@ void helper_uc_traceopcode(struct hook *hook, uint64_t arg1, uint64_t arg2,
+@@ -2003,18 +2377,19 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
+         if ((type >> i) & 1) {
+             // TODO: invalid hook error?
+             if (i < UC_HOOK_MAX) {
+-                if (uc->hook_insert) {
+-                    if (hook_insert(&uc->hook[i], hook) == NULL) {
+-                        free(hook);
+-                        restore_jit_state(uc);
+-                        return UC_ERR_NOMEM;
+-                    }
+-                } else {
+-                    if (hook_append(&uc->hook[i], hook) == NULL) {
+-                        free(hook);
+-                        restore_jit_state(uc);
+-                        return UC_ERR_NOMEM;
++                void *item = uc->hook_insert ? hook_insert(&uc->hook[i], hook)
++                                             : hook_append(&uc->hook[i], hook);
++                if (item == NULL) {
++                    // Keep one reference until previously inserted entries are removed.
++                    hook->refs++;
++                    for (int previous = 0; previous < i; previous++) {
++                        if (list_remove(&uc->hook[previous], hook)) {
++                            uc->hooks_count[previous]--;
++                        }
+                     }
++                    hook_delete(hook);
++                    restore_jit_state(uc);
++                    return UC_ERR_NOMEM;
+                 }
+                 uc->hooks_count[i]++;
+             }
+@@ -2025,6 +2400,8 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
+     // we didn't use the hook
+     // TODO: return an error?
+     if (hook->refs == 0) {
++        *hh = 0;
++        g_hash_table_destroy(hook->hooked_regions);
+         free(hook);
+     }
+ 
+@@ -2094,12 +2471,20 @@ void helper_uc_traceopcode(struct hook *hook, uint64_t arg1, uint64_t arg2,
      }
  }
  
@@ -811,7 +821,7 @@ index 75b89a0..8489871 100644
      struct list_item *cur;
      struct hook *hook;
      int hook_flags =
-@@ -2146,8 +2556,19 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+@@ -2146,8 +2531,19 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
          }
  
          if (HOOK_BOUND_CHECK(hook, (uint64_t)address)) {
@@ -831,7 +841,7 @@ index 75b89a0..8489871 100644
          }
  
          // the last callback may already asked to stop emulation
-@@ -2164,9 +2585,46 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
+@@ -2164,9 +2560,46 @@ void helper_uc_tracecode(int32_t size, uc_hook_idx index, void *handle,
      }
  }
  
@@ -878,7 +888,7 @@ index 75b89a0..8489871 100644
      uint32_t i;
      uc_mem_region *r = NULL;
  
-@@ -2230,20 +2688,58 @@ uc_err uc_query(uc_engine *uc, uc_query_type type, size_t *result)
+@@ -2230,20 +2663,58 @@ uc_err uc_query(uc_engine *uc, uc_query_type type, size_t *result)
      return UC_ERR_OK;
  }
  
@@ -941,7 +951,7 @@ index 75b89a0..8489871 100644
          restore_jit_state(uc);
          return UC_ERR_OK;
      } else {
-@@ -2259,20 +2755,26 @@ uc_err uc_free(void *mem)
+@@ -2259,20 +2730,26 @@ uc_err uc_free(void *mem)
      return UC_ERR_OK;
  }
  
@@ -974,7 +984,7 @@ index 75b89a0..8489871 100644
  UNICORN_EXPORT
  uc_err uc_context_save(uc_engine *uc, uc_context *context)
  {
-@@ -2304,6 +2806,10 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context)
+@@ -2304,6 +2781,10 @@ uc_err uc_context_save(uc_engine *uc, uc_context *context)
      context->snapshot_level = uc->snapshot_level;
  
      if (uc->context_content & UC_CTL_CONTEXT_CPU) {
@@ -985,7 +995,7 @@ index 75b89a0..8489871 100644
          if (!uc->context_save) {
              memcpy(context->data, uc->cpu->env_ptr, context->context_size);
              restore_jit_state(uc);
-@@ -2557,6 +3063,12 @@ uc_err uc_context_reg_read_batch2(uc_context *ctx, int const *regs,
+@@ -2557,6 +3038,12 @@ uc_err uc_context_reg_read_batch2(uc_context *ctx, int const *regs,
      return UC_ERR_OK;
  }
  
@@ -998,7 +1008,7 @@ index 75b89a0..8489871 100644
  UNICORN_EXPORT
  uc_err uc_context_restore(uc_engine *uc, uc_context *context)
  {
-@@ -2581,6 +3093,13 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
+@@ -2581,6 +3068,13 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
      }
  
      if (uc->context_content & UC_CTL_CONTEXT_CPU) {
@@ -1012,7 +1022,7 @@ index 75b89a0..8489871 100644
          if (!uc->context_restore) {
              memcpy(uc->cpu->env_ptr, context->data, context->context_size);
              restore_jit_state(uc);
-@@ -2594,6 +3113,11 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
+@@ -2594,6 +3088,11 @@ uc_err uc_context_restore(uc_engine *uc, uc_context *context)
      return UC_ERR_OK;
  }
  
@@ -1024,7 +1034,7 @@ index 75b89a0..8489871 100644
  UNICORN_EXPORT
  uc_err uc_context_free(uc_context *context)
  {
-@@ -2601,7 +3125,12 @@ uc_err uc_context_free(uc_context *context)
+@@ -2601,7 +3100,12 @@ uc_err uc_context_free(uc_context *context)
          free(context->fv->ranges);
          g_free(context->fv);
      }
@@ -1037,7 +1047,7 @@ index 75b89a0..8489871 100644
  }
  
  typedef struct _uc_ctl_exit_request {
-@@ -2619,6 +3148,16 @@ static inline gboolean uc_read_exit_iter(gpointer key, gpointer val,
+@@ -2619,6 +3123,16 @@ static inline gboolean uc_read_exit_iter(gpointer key, gpointer val,
      return false;
  }
  
@@ -1046,7 +1056,7 @@ index 75b89a0..8489871 100644
 + * @param uc 消费控制请求和维护实例状态的 Uc。
 + * @param control 编码操作类型、读写方向及实参数量的控制字。
 + * @param ... 按所选控制项读取的可变实参。
-+ * @details UC_CTL_WIN_INIT 依次接收 UTF-16 路径、首选基址、结果结构和可选的 DLL 列表及项数。
++ * @details UC_CTL_WIN_INIT 依次接收 UTF-16 路径、首选基址和结果结构。
 + * UC_CTL_WIN_RUN 接收入口 RVA、64 位实参数组、参数数、初始化标志、停止 VA、微秒预算和完成结果。
 + * UC_CTL_WIN_ALLOC 接收首选地址和最终地址的共享槽、字节数及 UC 权限。
 + * @return 操作完成或失败的 UC 状态。
@@ -1054,7 +1064,7 @@ index 75b89a0..8489871 100644
  UNICORN_EXPORT
  uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
  {
-@@ -2632,6 +3171,37 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+@@ -2632,6 +3146,31 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
      va_start(args, control);
  
      switch (type) {
@@ -1062,13 +1072,7 @@ index 75b89a0..8489871 100644
 +        const wchar_t *path = va_arg(args, const wchar_t *);
 +        uint64_t base = va_arg(args, uint64_t);
 +        uc_win_info *info = va_arg(args, uc_win_info *);
-+        const wchar_t *const *modules = NULL;
-+        size_t module_count = 0;
-+        if (control == UC_CTL_READ_WRITE(UC_CTL_WIN_INIT, 5)) {
-+            modules = va_arg(args, const wchar_t *const *);
-+            module_count = va_arg(args, size_t);
-+        }
-+        err = loader_init(uc, path, base, info, modules, module_count);
++        err = loader_init(uc, path, base, info);
 +        break;
 +    }
 +    case UC_CTL_WIN_RUN: {
@@ -1092,7 +1096,7 @@ index 75b89a0..8489871 100644
      case UC_CTL_UC_MODE: {
          if (rw == UC_CTL_IO_READ) {
              int *pmode = va_arg(args, int *);
-@@ -2708,6 +3278,8 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+@@ -2708,6 +3247,8 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
          if (rw == UC_CTL_IO_WRITE) {
              int use_exits = va_arg(args, int);
              uc->use_exits = use_exits;
@@ -1101,7 +1105,7 @@ index 75b89a0..8489871 100644
          } else {
              err = UC_ERR_ARG;
          }
-@@ -2758,6 +3330,8 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+@@ -2758,6 +3299,8 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
              for (size_t i = 0; i < cnt; i++) {
                  uc_add_exit(uc, exits[i]);
              }
@@ -1110,7 +1114,7 @@ index 75b89a0..8489871 100644
          } else {
              err = UC_ERR_ARG;
          }
-@@ -2911,6 +3485,11 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
+@@ -2911,6 +3454,11 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
  
          if (rw == UC_CTL_IO_WRITE) {
              uc->tb_flush(uc);

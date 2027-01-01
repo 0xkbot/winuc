@@ -28,16 +28,16 @@ flowchart LR
 ```mermaid
 flowchart TD
     QUERY["HOST：本 ABI 查询系统区间和所属 region<br/>PE32 高地址在一次 AMD64 HOST 调用完成"] --> VIEW["与 TEB / KUSER 改道边界取交集<br/>局部 memory_access_view_t"]
-    VIEW --> FILL["TLB 按页安装权限和改道<br/>CPUIOTLBEntry 写入 win_size / win_fetch / win_page"]
+    VIEW --> FILL["TLB 按页安装权限和改道<br/>同一次填充交付连续长度、取指与页面属性"]
     FILL --> ACCESS["当前慢路径按值消费区间<br/>同语义跨页保留原宽度"]
     ACCESS --> CHANGE["hook / GUEST 往返后结束旧视图有效期<br/>实际结果直接交付，后续访问重新查询"]
 ```
 
-`win_size`、`win_fetch` 与 `win_page` 随 TLB 项替换、victim 迁移和失效。慢路径消费本次填充，SMC 与 watchpoint 仍按实际页处理。 [缓存同步](cache.md#缓存同步控制流)
+连续长度、取指与页面属性随 TLB 项替换、victim 迁移和失效。慢路径从同一次填充取得页面是否改道，SMC 与 watchpoint 仍按实际页处理。 [缓存同步](cache.md#缓存同步控制流)
 
 ## UC 内存入口与页面视图
 
-对应目标实现：`src/backend/runtime/memory/uc_memory.c`。本文件将UC内存请求适配为真实地址操作；分配归属由 [分配归属](memory.md#脚本分配归属)处理。
+`uc_memory.c` 将公开 UC 的访存、改权和枚举适配为真实地址操作。接管实例的 `uc_mem_map`、`uc_mem_unmap` 直接调用 `memory_script_map`、`memory_script_unmap`，分配和取消提交的契约归 [脚本分配归属](memory.md#脚本分配归属)。
 
 ```c
 typedef enum memory_access_fetch {
@@ -82,18 +82,10 @@ void memory_access_redirect_write(uint64_t address, unsigned size, uint64_t valu
  * 逐段复制、保护恢复及失败后的结果见脚本读写流程图。 */
 uc_err uc_memory_access(uc_engine *uc, uint64_t address, uint32_t prot,
     void * bytes, uint64_t size, bool write);
-/* 严格按 address 映射。新范围按系统粒度保留，仅提交请求页；同 Uc 已有 reservation 内直接提交。
- * 成功段的current_x/allocation_x取perms中的EXEC，真实X请求成功后撤X并登记region，按完成点发布实际范围失效。
- * address 为 0 或 Windows 分配失败时返回 UC_ERR_MAP，已完成段保留；我方撤 X 失败沿内部致命边界。
- * reservation归uc，由关闭路径释放；不同于Python鸭子方法的首选地址分配。 */
-uc_err uc_memory_map(uc_engine *uc, uint64_t address, uint64_t size, uint32_t perms);
-/* 按perms请求真实Protect；成功后与原生handler共用NX/region完成流程（含实际范围失效发布），
- * 按既有块、host_x和缺口处理完整范围，更新current_x并登记结果带X的缺口。
- * Protect失败返回UC_ERR_ARG且不发布region；我方撤X失败沿内部失败边界。 */
-uc_err uc_memory_protect(uc_engine *uc, uint64_t address, uint64_t size, uint32_t perms);
-/* 按Windows当前区段与请求范围的交集逐段MEM_DECOMMIT，移除实际完成段的region并发布该范围失效。
- * reservation保留至uc关闭，同Uc可重新提交；失败返回UC_ERR_ARG，已完成段不回滚。 */
-uc_err uc_memory_unmap(uc_engine *uc, uint64_t address, uint64_t size);
+/* 按 perms 改变进程范围内的真实页保护，成功后与原生 handler 共用 NX、region 和失效发布。
+ * 按既有块、host_x 和缺口处理完整范围，更新 current_x 并登记结果带 X 的缺口。
+ * 系统拒绝改权时返回 UC_ERR_ARG；我方撤 X 失败沿内部失败边界。 */
+uc_err uc_memory_protect(uint64_t address, uint64_t size, uint32_t perms);
 /* 本线程 HOST、无项目锁、非 VEH。按 uc 的 GUEST 逻辑模式取得本次可见范围。
  * 成功时 count 为输出区段数，regions 按地址升序，末地址包含在内。调用方用 uc_free 释放。 */
 uc_err uc_memory_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count);
@@ -103,7 +95,7 @@ uc_err uc_memory_regions(uc_engine *uc, uc_mem_region **regions, uint32_t *count
 
 本节定义 WinUc 底层真实地址适配的目标接口契约。脚本通过 WinUc 的内存方法访问同一进程地址空间，公开方法见 [Python 接口](../../../python.md#内存寄存器与-cpu-context)；接口设计遵守[项目定位](../../../architecture.md#项目定位)，不由与普通 Uc 的差异推导额外能力要求。
 
-[接管实例](../../L3-loader/init.md#c-控制接口)通过原 Unicorn 接口管理内存，直接作用于真实进程内存，并按请求中的 `UC_PROT_EXEC` 确定 X 权限。脚本经原接口映射或标为可执行的内存即为样本代码，与样本经 HOOK 分配、改权的内存采用同一套登记与去 X 规则。调用方按接口约定传入地址、长度和权限，后端不重复执行 Unicorn 的参数预检；实际分配和改权结果由 Windows 决定。
+[接管实例](../../L0-patches/unicorn/binding.md#c-控制接口)通过原 Unicorn 接口管理内存，直接作用于真实进程内存，并按请求中的 `UC_PROT_EXEC` 确定 X 权限。脚本经原接口映射或标为可执行的内存即为样本代码，与样本经 HOOK 分配、改权的内存采用同一套登记与去 X 规则。调用方按接口约定传入地址、长度和权限，后端不重复执行 Unicorn 的参数预检；实际分配和改权结果由 Windows 决定。
 
 WinUc 直接使用真实 Windows 地址。Windows/Wine 接管下，Python 的 `mem_map_ptr` 与 `mmio_map` 是同名鸭子方法：从 Windows 地址空间取得实际范围，传入地址仅为首选请求，返回最终地址；不沿用原 UC 的外部缓冲映射或 MMIO 回调模型，不修改 `uc_mem_map_ptr` / `uc_mmio_map` 的公开 C 原型。普通实例保持原 UC 语义。调用发生在调用方线程的 HOST 域，可位于用户 hook 内；调用时无项目锁，且不在 VEH 中。映射、改权与解除映射的失效由完成点按[变更失效发布](memory.md#变更失效发布)发布范围事件，各 Uc 在自身 HOST 执行边界消费。
 
@@ -115,7 +107,7 @@ Python `mem_map_ptr` 使用请求的 `perms`，`mmio_map` 分配 `UC_PROT_READ |
 
 ### 公开内存枚举
 
-`uc_memory_regions` 将本次 [`uc_win_guest_is_amd64(uc)`](../execute.md#创建配置与当前模式) 的结果作为 [`region_snapshot(include_high, &blocks)`](region.md#读侧查询与借用接口) 的 `include_high` 参数。CPU 尚未初始化时按创建模式取值，枚举不触发初始化。已交付的快照独立于后续模式和范围变更。PE32 的 x86 模式只取低于 4 GiB 的低表，AMD64 模式有序取两张表。PE32+ 取本构建的表。
+`uc_memory_regions` 将本次 [`uc_win_guest_is_amd64(uc)`](../../L0-patches/unicorn/x86.md#创建配置与当前模式) 的结果作为 [`region_snapshot(include_high, &blocks)`](region.md#读侧查询与借用接口) 的 `include_high` 参数。CPU 尚未初始化时按创建模式取值，枚举不触发初始化。已交付的快照独立于后续模式和范围变更。PE32 的 x86 模式只取低于 4 GiB 的低表，AMD64 模式有序取两张表。PE32+ 取本构建的表。
 
 1. 按地址顺序取得范围值副本，结束表借用后再查询 Windows。枚举不改动登记、页面状态或权限。
 2. 将每个块与 Windows 同属性区段取交集。先将区段基址提升到 `gaddr_t` 再加区段长度，保证 PE32 的排他上界可达 `0x1_0000_0000`。每段 `[begin, stop)` 输出为 `(begin, stop - 1, perms)`。权限感知的 `uc_vmem_*` 和枚举使用同一视图。guard、NOACCESS 和未提交段无权限。仅执行段只交付 `UC_PROT_EXEC`，其余段的 R/W 来自实际可访问性，X 取可访问性与 `current_x` 的交集。
@@ -129,24 +121,25 @@ Python `mem_map_ptr` 使用请求的 `perms`，`mmio_map` 分配 `UC_PROT_READ |
 
 ```mermaid
 flowchart TD
-    INPUT["HOST：uc_memory_access<br/>按 Windows 当前区段推进"] --> CHECK{"prot"}
-    CHECK -->|0：公开 mem_*| TEMP["必要时临时取得 R/W<br/>只读或 COW 视图用 WRITECOPY，共享写保持共享"]
-    CHECK -->|READ / WRITE / EXEC：vmem_*| VIEW["R/W 取 Windows，X 取 region<br/>权限不足返回 UC_ERR_*_PROT"]
+    INPUT["HOST：按 Windows 当前区段推进"] -->|系统拒绝调用方地址| ERROR["返回 READ_UNMAPPED / WRITE_UNMAPPED<br/>保留已完成前缀，不消费失败段读输出"]
+    INPUT -->|取得区段| CHECK{"公开读写入口"}
+    CHECK -->|mem_*| TEMP["按复制方向必要时临时取得 R/W<br/>只读或 COW 视图用 WRITECOPY，共享写保持共享"]
+    CHECK -->|vmem_*| VIEW["检查指定 READ / WRITE / EXEC<br/>R/W 取 Windows，X 取 region"]
+    VIEW -->|请求权限成立| TEMP
+    VIEW -->|请求权限不足| PROT["返回对应 UC 权限错误"]
     TEMP --> COPY["本处原生指针 memcpy"]
-    VIEW --> COPY
-    COPY -->|本段完整完成| ADVANCE["推进已完成前缀"]
-    COPY -->|局部处理器捕获访问异常| ERROR["返回 READ_UNMAPPED / WRITE_UNMAPPED<br/>保留已完成前缀，不消费失败段读输出"]
     COPY -->|原生异常保持未处理| SYSTEM["沿系统异常分派与终止流程"]
-    COPY -->|写入或可能部分写入| TB["失效本次尝试区段的相交 TB"]
-    TB --> FINALLY["finally 归还原保护<br/>恢复 X 使用 PAGE_TARGETS_NO_UPDATE"]
-    ADVANCE --> FINALLY
-    ERROR --> FINALLY
-    FINALLY -->|写入| FLUSH["刷新原生指令缓存<br/>失败返回 WRITE_UNMAPPED，保留字节与 TB 失效"]
-    FINALLY -->|读 / vmem 结果| RESULT["交付实际 UC 结果"]
-    FLUSH --> RESULT
+    COPY -->|本段返回复制结果| FINALLY["在复制帧内先归还原保护<br/>恢复 X 使用 PAGE_TARGETS_NO_UPDATE"]
+    FINALLY -->|写入或可能部分写入| TB["失效本次尝试区段的相交 TB"]
+    FINALLY -->|读取或复制未开始| RESULT{"消费本段复制结果"}
+    TB --> FLUSH["刷新原生指令缓存"]
+    FLUSH -->|失败，保留字节与 TB 失效| ERROR
+    FLUSH -->|成功| RESULT
+    RESULT -->|复制完整| ADVANCE["推进已完成前缀"]
+    RESULT -->|实际复制失败| ERROR
 ```
 
-每段复制完成才推进，不承诺失败段的精确部分完成量。原保护恢复失败沿内部致命边界。原生指令缓存刷新和 UC TB 失效各有消费者，不能互相替代，依据见[动态代码与指令缓存](../../../windows/memory.md#动态代码与指令缓存)。
+公开复制使用真实 VA 和 Windows 区段。`vmem_*` 还消费相应的 region 执行分类，用以区分仅执行页及其撤 X 后的真实保护。`vmem_*` 接收单一 `READ`、`WRITE` 或 `EXEC` 请求权限，以此决定页面是否符合本次访问要求。符合后按实际复制方向取得必要页保护，例如以 `READ` 权限选中的只读页可完成一次显式写入并恢复保护。每段复制完成才推进，失败保留已完成前缀。公开解除映射遇到系统拒绝查询请求地址时返回 `UC_ERR_ARG`。原保护恢复失败沿内部致命边界。原生指令缓存刷新和 UC TB 失效各有消费者。 [动态代码与指令缓存](../../../windows/memory.md#动态代码与指令缓存)
 
 ## 真实地址访存模型
 
@@ -174,9 +167,11 @@ memory_copy_result_t wow64_call_amd64_memory_copy(gaddr_t address, void *bytes,
     uint64_t size, bool write, DWORD temporary);
 ```
 
-取指、读写和对齐的直接 CAS 按本次实际地址和操作宽度选择 HOST 函数。高地址代码页用完整 GUEST 地址参与缓存，Unicorn 通过原访存 helper 取得字节。公开读写由原 HOST 路径选取 Windows 区间和权限，AMD64 调用点在原 PE32 HOST 栈上建立实际调用帧并执行复制。返回后原 UC 调用点消费结果，原缓存所有者发布并消费失效。
+取指、读写和对齐的直接 CAS 按本次实际地址和操作宽度选择 HOST 函数。PE32 的普通仿真读写判断整个访问范围。范围位于低地址时直接访问，即使当前 GUEST 使用 AMD64 指令。范围超出 x86 HOST 的寻址能力时，直接调用 `wow64_call_amd64_memory_read` 或 `wow64_call_amd64_memory_write`，由 AMD64 HOST 访问真实字节。高地址代码页用完整 GUEST 地址参与缓存，Unicorn 通过原访存 helper 取得字节。公开读写由原 HOST 路径选取 Windows 区间和权限，AMD64 调用点在原 PE32 HOST 栈上建立实际调用帧并执行复制。返回后原 UC 调用点消费结果，原缓存所有者发布并消费失效。
 
-AMD64 复制的硬件异常沿系统原生分派。系统执行局部处理器及其 `finally` 时，原 UC 调用点处理错误，临时保护沿该帧恢复。如果原 PE32 HOST 栈超出系统接受的 AMD64 展开范围且异常保持未处理，系统沿第二次机会和终止流程处理，UC 调用可能随进程终止。见 [Windows 用户态分派](../../../windows/exception.md#首次机会如何交付用户态)和[第二次机会](../../../windows/termination.md#第二次机会与系统错误处理通道)。需要真实 GUEST 环境的原生访问与异常归 [WoW64 原生交接](../context.md#已配对线程的-amd64-原生往返)。
+承载 ABI 和高地址 AMD64 路径分别编译 `memory_copy.h` 的公开 UC 单段复制。它们在实际复制所在的 SEH 帧内处理异常并执行 `finally`。承载侧用 `VirtualProtect`，AMD64 侧用 `NtProtectVirtualMemory`，恢复时消费该系统调用回写的实际改权范围。原 UC 调用点消费复制结果并发布缓存失效。公开寄存器接口读取描述符时复用无改权的单段复制，由段寄存器入口将复制失败返回为 `UC_ERR_EXCEPTION`。
+
+AMD64 复制的硬件异常沿系统原生分派。如果原 PE32 HOST 栈超出系统接受的 AMD64 展开范围且异常保持未处理，系统沿第二次机会和终止流程处理，UC 调用可能随进程终止。见 [Windows 用户态分派](../../../windows/exception.md#首次机会如何交付用户态)和[第二次机会](../../../windows/termination.md#第二次机会与系统错误处理通道)。需要真实 GUEST 环境的原生访问与异常归 [WoW64 原生交接](../context.md#已配对线程的-amd64-原生往返)。
 
 接管实例没有引擎私有 RAM。Unicorn 的软件访存映射使用 guest 地址直接定位本进程真实页：页面的提交和读写权限取自 Windows 的基本页面查询结果，样本可见执行权限取自 region。HOST 的原 x86 页查询继续沿 WoW64 原系统路径使用。PE32 HOST 通过 AMD64 内存函数查询和访问高地址，PE32+ 直接用本 ABI 查询和访问。memory_access_query 交付连续范围，TLB 按页安装下表的直接访问、字段改道或实际访问路径；无直接权限的项不能命中对应快路径。
 
@@ -229,21 +224,13 @@ extern NTSTATUS (NTAPI *wow64_amd64_nt_flush_icache)(HANDLE, PVOID, SIZE_T);
 ### 页面视图的私有声明
 
 ```c
-/* 取得系统区间并与 region 和改道范围取交集，info / current_x 交付本次查询结果。 */
-static memory_access_view_t memory_view_query(gaddr_t address,
-    MEMORY_BASIC_INFORMATION64 *info, region_execute_t *current_x);
+/* 返回系统查询状态。成功时给出系统区段与同一 region 执行属性交集。 */
+static NTSTATUS memory_query_region(gaddr_t address, MEMORY_BASIC_INFORMATION64 *info,
+    uint64_t *length, bool *managed, region_execute_t *current_x);
 /* size 为区间上限；按当前线程已知 TEB/KUSER 边界交付 redirect 及连续长度。 */
 static uint64_t redirect_segment(gaddr_t address, uint64_t size, bool *redirect);
 /* state/protection 为系统查询结果，executable 来自 region；返回 UC 权限位。 */
 static uint32_t view_perms(DWORD state, DWORD protection, region_execute_t executable);
 ```
 
-### Unicorn 区间交付字段
-
-```c
-/* qemu/include/exec/cpu-defs.h：CPUIOTLBEntry 中的项目新增字段。
- * 原生布局；仅由 WinUc 填充和本次慢路径消费，不改变 TCG 快路径项布局。 */
-uint64_t win_size; /* 从本 TLB 页首开始的连续同语义长度。 */
-uint8_t win_fetch; /* memory_access_fetch_t。 */
-uint8_t win_page; /* memory_access_page_t。 */
-```
+Unicorn 将本次查询的结果保存到 [TCG 的 IOTLB 表项](../../L0-patches/unicorn/tcg.md#unicorn-区间交付字段)。

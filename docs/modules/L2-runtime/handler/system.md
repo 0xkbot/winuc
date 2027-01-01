@@ -261,6 +261,8 @@ flowchart TD
 
 系统查询在实际调用 ABI 中生成画像输出。PE32 的 AMD64 NT 入口和独立 PE32+ 后端使用 AMD64 SDK 拓扑布局，PE32 的 x86 入口使用 x86 布局。两者消费同一进程期只读画像和拓扑算法。PE32 构建将 `hardware_topology.c` 同时按 x86 和 AMD64 ABI 编译，每份生成器只写自己的 SDK 输出。
 
+一次拓扑查询只生成一份局部记录。生成器先发布所需字节数，容量足够时再按实际 ABI 编码到调用方缓冲。Win32 和 NT 入口各自按本次返回的所需字节数交付状态和日志。 [拓扑输出契约](hardware/hardware_topology.md#处理器接口)
+
 `system.h` 由实际入口与签名生成共同使用，提供补充的系统原型。`system_policy.h` 维护两个 ABI 的基本信息、内核调试信息、NT 拓扑输出及状态。各 ABI 的实际入口取得各自的地址边界与原目标。CPU Set 使用硬件拓扑同一套核心和逻辑处理器编号，由 SDK 的 `SYSTEM_CPU_SET_INFORMATION` 交付，每个 DLL 入口共用该输出。
 
 ```c
@@ -268,7 +270,8 @@ flowchart TD
 static NTSTATUS system_query_basic_information(PVOID info, ULONG length, PULONG returned);
 
 /* wow64/handler/policy.h，原生 AMD64 拓扑输出。 */
-uint64_t wow64_amd64_hardware_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, BYTE *out);
+ULONG wow64_amd64_hardware_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation,
+    BYTE *out, ULONG capacity, PULONG returned);
 bool wow64_amd64_hardware_relation_known(LOGICAL_PROCESSOR_RELATIONSHIP relation);
 uint64_t wow64_amd64_hardware_processor_mask(void);
 ```

@@ -93,11 +93,11 @@ static const hardware_registry_directory_t *registry_directory(HKEY key, const w
 /* 本次 ANSI 命名查询，命中后把 value 转为调用方的 ACP 格式。 */
 static bool registry_find_ansi_value(const hardware_registry_directory_t *directory,
     LPCSTR name, hardware_value_t *value);
-/* 输出函数同步借用 value 和原输出槽，按容量/类型请求返回本章 LSTATUS；
- * type 选择和 uses_original 只决定本次分支，不建立状态或接管缓冲。 */
+/* 同步借用 value 和原输出槽，数据缓冲区不足时返回 ERROR_MORE_DATA，完成时返回 ERROR_SUCCESS。 */
 static LSTATUS registry_output(hardware_value_t *value, LPDWORD type, PVOID output,
-                               LPDWORD length, LSTATUS result);
+                               LPDWORD length);
 static const hardware_registry_directory_t *get_value_directory(HKEY key, LPCWSTR subkey, DWORD flags);
+/* type 选择和 uses_original 只决定本次分支，不建立状态或接管缓冲。 */
 static bool get_value_uses_original(DWORD flags, PVOID output, LPDWORD length);
 static LSTATUS get_value_type(DWORD flags, const hardware_value_t *value);
 static LSTATUS get_value_output(const hardware_value_t *value, bool matched,
@@ -131,7 +131,7 @@ flowchart TD
 
 固定值路径中的 RegGetValueA/W 沿 [RegGetValueW](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-reggetvaluew) 的类型限制、失败清零和子键视图语义交付画像。类型限制包含 `RRF_RT_REG_EXPAND_SZ`，且既未允许全部类型也未指定 `RRF_NOEXPAND` 时，以原参数调用原 RegGetValue。指定视图时，路径身份取 Windows 在该视图实际打开的键；辅助打开或路径定位未取得画像目录时，以原参数调用原 RegGetValue，由 Windows 完成实际错误与 `RRF_ZEROONFAILURE` 输出清零。表外查询同样交原 API。
 
-子键打开失败时按本次输入容量清零失败输出，保留原错误及未取得的类型、长度输出；成功查询与类型限制沿系统原实现执行。Wine 平台依据见 [Windows 参考](../../../windows.md)。
+子键打开失败时，失败清零按本次输入容量执行，原错误以及未取得的类型、长度输出沿原接口交付。成功查询和类型限制由实际查询路径处理。 [Wine 注册表失败输出](../../L0-patches/wine/registry-output.md)
 
 `RegEnumValueA/W` 命中目录内的值时，按各自容量交付名称和数据。名称或请求的数据缓冲区不足时返回 `ERROR_MORE_DATA`，两者均满足时返回 `ERROR_SUCCESS`。数据输出路径完成时，画像干预行记录类型及数据长度。最终返回码由[统一 API 日志](../api.md#返回时统一打印)记录。
 

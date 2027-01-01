@@ -210,7 +210,7 @@ static uint64_t cache_kb(unsigned level)
  * @param [out] buffer 生成动态键值时使用的 32 个 UTF-16 代码单元。
  * @return 借用静态键值或 buffer 中的生成文本。
  */
-static const wchar_t *instance_key_value(const wbem_class_t *klass, ULONG index, wchar_t buffer[32])
+const wchar_t *wbem_profile_instance_key(const wbem_class_t *klass, ULONG index, wchar_t buffer[32])
 {
     if (klass->key_value != NULL)
         return klass->key_value;
@@ -223,10 +223,12 @@ static const wchar_t *instance_key_value(const wbem_class_t *klass, ULONG index,
  * @param klass 属性所属的固定类定义。
  * @param p 决定数据来源与 CIM 类型的属性定义。
  * @param instance_index 画像实例的零基索引。
- * @param [out] out 已初始化的 VARIANT，调用方负责清理写入的值。
+ * @param [out] out 写入画像值，调用方负责清理。
  */
-static void profile_variant(const wbem_class_t *klass, const wbem_property_t *p, ULONG instance_index, VARIANT *out)
+void wbem_profile_property_value(const wbem_class_t *klass, const wbem_property_t *p,
+    ULONG instance_index, VARIANT *out)
 {
+    VariantInit(out);
     VARTYPE vt = p->type == CIM_STRING || p->type == CIM_UINT64 ? VT_BSTR : VT_I4;
     wchar_t buffer[128] = {0};
     const wchar_t *text = NULL;
@@ -406,7 +408,7 @@ static void profile_variant(const wbem_class_t *klass, const wbem_property_t *p,
         text = buffer;
         break;
     case WBEM_INSTANCE_KEY:
-        text = instance_key_value(klass, instance_index, buffer);
+        text = wbem_profile_instance_key(klass, instance_index, buffer);
         break;
     case WBEM_MEMORY_FORM_FACTOR:
         number = 8;
@@ -516,7 +518,7 @@ BSTR wbem_profile_relpath(const wbem_class_t *klass, ULONG instance_index)
     size_t length = class_length + 2;
     if (klass->key_name != NULL) {
         name_length = wcslen(klass->key_name);
-        key = instance_key_value(klass, instance_index, index_buffer);
+        key = wbem_profile_instance_key(klass, instance_index, index_buffer);
         length = class_length + name_length + 4;
         for (const wchar_t *ch = key; *ch != 0; ch++)
             length += *ch == L'\\' || *ch == L'"' ? 2 : 1;
@@ -590,29 +592,3 @@ void wbem_system_property_value(const wbem_class_t *klass, ULONG index, wbem_obj
     V_VT(value) = VT_BSTR;
 }
 
-/**
- * @brief 优先从普通属性定义取值，系统字段由统一生成器按实例语义生成。
- * @param klass 固定画像类定义。
- * @param instance_index 要读取的实例零基索引。
- * @param name 以 NUL 终止的属性名。
- * @param [out] value 属性存在时写入 VARIANT，接收者负责 VariantClear。
- * @param [out] type 属性存在时写入 CIM 类型。
- * @return 属性存在时为 true，否则不写入输出。
- */
-bool wbem_profile_value(const wbem_class_t *klass, ULONG instance_index, LPCWSTR name, VARIANT *value, CIMTYPE *type)
-{
-    const wbem_property_t *property = wbem_property_find(klass, name);
-    if (property != NULL) {
-        VariantInit(value);
-        profile_variant(klass, property, instance_index, value);
-        *type = property->type;
-        return true;
-    }
-
-    int field = wbem_system_property_find(name);
-    if (field < 0)
-        return false;
-    wbem_system_property_value(klass, instance_index, WBEM_OBJECT_INSTANCE, (ULONG)klass->property_count,
-        (wbem_system_property_t)field, value, type);
-    return true;
-}

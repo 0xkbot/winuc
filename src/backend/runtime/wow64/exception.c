@@ -11,15 +11,13 @@ typedef struct wow64_exception_call {
 } wow64_exception_call_t;
 
 static NTSTATUS (NTAPI * raise_exception)(EXCEPTION_RECORD *, CONTEXT *, BOOLEAN);
-static void (NTAPI * raise_status)(NTSTATUS);
 
 void wow64_amd64_exception_entry(void);
 
-/** @brief 在 AMD64 ntdll 可用后绑定系统异常投递及状态抛出入口。 */
+/** @brief 在 AMD64 ntdll 可用后绑定系统异常投递入口。 */
 void wow64_amd64_exception_init(void)
 {
     raise_exception = wow64_amd64_ntdll_export("NtRaiseException");
-    raise_status = wow64_amd64_ntdll_export("RtlRaiseStatus");
 }
 
 /**
@@ -70,6 +68,6 @@ void wow64_amd64_exception_deliver(runtime_cpu_state_t *cpu, context_teb_views_t
 __declspec(noreturn) void wow64_amd64_exception_raise(wow64_exception_call_t * call)
 {
     NTSTATUS status = raise_exception(&call->record, call->fault, call->first);
-    raise_status(status);
+    wow64_amd64_rtl_raise_status(status);
     __builtin_unreachable();
 }

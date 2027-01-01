@@ -338,10 +338,9 @@ AMD64_LANDING region_lookup, 8, 4
 AMD64_LANDING region_lookup_span, 8, 8, 4, 4
 ; @brief 取得可供 PE32 消费的受管范围副本。
 ; @param ECX 原 PE32 调用栈地址，供落点读取实参。
-; @param RCX 调用本机入口时交付是否追加高表。
-; @param RDX 调用本机入口时交付条目数输出。
+; @param RCX 调用本机入口时交付条目数输出。
 ; @return 由 PE32 调用者释放的数组。
-AMD64_LANDING region_snapshot, 4, 4
+AMD64_LANDING region_snapshot, 4
 
 ; @brief 按目标 x86 形参宽度将 AMD64 寄存器值写到 cdecl 参数区。
 ; @param arg_offset 相对当前 RSP 的字节偏移。

@@ -8,6 +8,7 @@ runtime 将 Unicorn 的逻辑 CPU、真实 Windows 调用和线程环境衔接�
 |---|---|---|
 | 执行、内层退出、停止与继续 | `execute.h`、Unicorn 补丁的 `uc_priv.h` | [execute](execute.md) 消费 Uc 的退出输入，向 loader 或公开接口交付执行结果 |
 | 线程初次接入与退出 | `thread.h` | [thread](thread.md) 建立线程记录、独立栈、固定样本 TLS 视图及唯一 Uc，供 execute、context 和线程 handler 使用 |
+| 用户 hook 登记与转发 | `hook.h`、Unicorn 补丁的 `unicorn.h` | [进程级用户 hook](../L0-patches/unicorn/hook.md) 交付脚本登记结果，在线程接入时把当前登记安装到本地 Uc |
 | 现场与环境交接 | `context/context.h`、`context/state.h`、`context/environment.h` | [context](context.md) 消费来源现场和目标输入，安装目标续行。HOST 接收实际 GUEST 交回现场 |
 | 仿真访问、权限归属和内存变更 | `memory/` 下的 `memory.h`、`uc_memory.h`、`region.h`、`access.h`、`atomic.h`、`cache.h` | [memory](memory/memory.md) 向 Unicorn 交付访问结果与取指归属，变更事件由所属 Uc 的 HOST 执行边界消费 |
 | 原生目标与返回观察 | `api/api.h`、`api/registration.h`、`api/signature.h`、`api/call.h` | [api](api.md) 向执行链交付原生入口，消费实际返回现场并把格式化文本交 common |

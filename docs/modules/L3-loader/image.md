@@ -1,6 +1,6 @@
 # image：样本装载与 TLS
 
-image 负责 PE/raw 装载、TLS 载体和主模块身份恢复。`loader_init` 消费实际基址、入口和 TLS 数组地址，`loader_close` 恢复该 Uc 改写的 PEB 主模块字段。 [C 控制接口](init.md#c-控制接口) · [执行职责边界](#执行职责边界)
+image 负责 PE/raw 装载、TLS 载体和主模块身份恢复。`loader_init` 消费实际基址、入口和 TLS 数组地址，`loader_close` 恢复该 Uc 改写的 PEB 主模块字段。 [C 控制接口](../L0-patches/unicorn/binding.md#c-控制接口) · [执行职责边界](#执行职责边界)
 
 ## 接口
 
@@ -12,11 +12,11 @@ image 负责 PE/raw 装载、TLS 载体和主模块身份恢复。`loader_init` 
 /* loader_init 在当前线程的 HOST 中调用，调用方不持后端锁，且不能位于 VEH 中。
  * owner 为该线程唯一 Uc，base 是首选地址请求。
  * 成功时 info 写入实际装载结果，并按实际路径写 owner->win_image_kind（PE EXE / PE DLL / RAW）；
- * 实际 IO 或装载失败返回 UC_ERR_MAP；监控依赖执行失败沿原 uc_err 返回。
+ * 实际 IO、装载失败或 hook 请求中断构造返回 UC_ERR_MAP；监控依赖执行失败沿原 uc_err 返回。
  * 文件 IO 和依赖初始化可以阻塞，Windows 回调沿本次真实装载帧执行。
  */
 uc_err loader_image_init(uc_engine * owner, const wchar_t * path,
-    uint64_t base, uc_win_info * info, bool monitor_imports);
+    uint64_t base, uc_win_info * info);
 /* loader_close 关闭 owner 时在 HOST 中调用。
  * 调用方不持后端锁，不能位于 VEH 中；本函数不等待样本线程。
  * 仅恢复该 Uc 曾改写的主模块身份；未改写身份的 Uc 没有恢复动作。
@@ -24,9 +24,9 @@ uc_err loader_image_init(uc_engine * owner, const wchar_t * path,
 void loader_image_detach(uc_engine * owner);
 /* 当前 GUEST 帧，按本构建 ABI 遍历映像当前的 TLS callback 数组。 */
 void loader_image_tls_notify(uintptr_t base, DWORD reason, PVOID reserved);
-/* 构造期间借用参数槽，经当前 GUEST 调用帧执行依赖操作并交付整数返回槽。 */
-uc_err loader_call_guest(uc_engine *uc, uintptr_t target, const uint64_t *arguments,
-    size_t count, uintptr_t *result);
+/* 构造期间借用本 ABI 实参和停止请求槽；实际目标返回时写入非空 result。 */
+uc_err loader_call_guest(uc_engine *uc, uintptr_t target, const uintptr_t *arguments,
+    size_t count, bool *stop_requested, uintptr_t *result);
 ```
 
 ### 声明与实现
@@ -43,7 +43,7 @@ uc_err loader_call_guest(uc_engine *uc, uintptr_t target, const uint64_t *argume
 
 ### 原始二进制
 
-`image_raw_init` 以本线程 Uc 为 owner，用文件长度和 `UC_PROT_ALL` 向 `memory_script_allocate` 请求地址，分块读取后以 `memory_write` 写入 `base + offset`。PE32 的首选范围超出本位数寻址能力时，由 Windows 在本位数选址。raw 交付实际基址作为 `image_base` 和 `entry`，TLS 数组地址为 0，PEB 主模块身份保持原值。 [脚本分配归属](../L2-runtime/memory/memory.md#脚本分配归属) · [Python 入口规则](../../python.md#run)
+`image_raw_init` 以本线程 Uc 为 owner，用文件长度和 `UC_PROT_ALL` 向 `memory_script_allocate` 请求地址，再由 `ReadFile` 分块直接填写 `base + offset` 对应的已提交页面。PE32 的首选范围超出本位数寻址能力时，由 Windows 在本位数选址。raw 交付实际基址作为 `image_base` 和 `entry`，TLS 数组地址为 0，PEB 主模块身份保持原值。 [脚本分配归属](../L2-runtime/memory/memory.md#脚本分配归属) · [Python 入口规则](../../python.md#run)
 
 ### PE 映像
 
@@ -127,7 +127,7 @@ flowchart TD
     TLS -->|失败或展开| CLEAN
 ```
 
-存在监控名单且样本有导入时，绑定经同一 Uc 的 GUEST 帧执行，失败后沿该方式返还已取得的依赖引用。`loader_call_guest` 的结果来自该帧实际执行和返回寄存器，其等待边界为该调用实际结束。装载通知仅接管名单匹配的依赖。 [系统装载通知](../L2-runtime/api.md#系统装载通知)
+样本有导入时，绑定前读取当前附加 DLL 名单是否为空。名单有条目时，绑定经同一 Uc 的 GUEST 帧执行，失败后沿该方式返还已取得的依赖引用。`loader_call_guest` 在目标实际返回后交付其整数 ABI 结果。构造期 hook 调用 `emu_stop` 时，Uc 在借用的装载帧中记录请求，当前 Windows 依赖调用及其回调继续沿原栈返回。`image_bind` 在 `LoadLibraryA` 返回并接手引用后，或在 `GetProcAddress` 返回后，消费停止请求并以 `UC_ERR_MAP` 中断构造。装载帧随后归还已取得的依赖引用。归还期间的 hook 请求不缩短该次归还。装载通知接管名单匹配的依赖。 [系统装载通知](../L2-runtime/api.md#系统装载通知)
 
 ## 内部声明与局部常量
 
@@ -150,8 +150,10 @@ static bool reloc_apply(gaddr_t base, const IMAGE_NT_HEADERS * file_nt, uint64_t
  * false 表示没有需要应用的差值，不表示装载失败。 */
 static bool image_relocate(gaddr_t base);
 /* 同步 LoadLibraryA/GetProcAddress，可执行依赖初始化并阻塞；无后端锁、非 VEH。
- * deps/count 交付已取得的引用及数量。 */
-static uc_err image_bind(uintptr_t base, gaddr_t * deps, uint64_t * count);
+ * deps/count 交付已取得的引用及数量，每个系统调用实际返回后消费 stop_requested。 */
+static uc_err image_bind(uintptr_t base, gaddr_t *deps, uint64_t *count, const bool *stop_requested);
+/* 沿本次真实调用帧按取得的反序归还依赖引用。整数零为 GUEST 入口的 ABI 返回值。 */
+static uintptr_t image_release_dependencies(gaddr_t *deps, size_t count);
 /* 按承载 ABI 读取活动 PE 的 TLS directory，结果借用映像。 */
 static const IMAGE_TLS_DIRECTORY * image_tls_directory(const BYTE * image, const IMAGE_NT_HEADERS * nt);
 static uintptr_t image_tls_callbacks(const IMAGE_TLS_DIRECTORY * tls);
@@ -167,10 +169,10 @@ static bool image_tls_register(const IMAGE_NT_HEADERS * sample, const IMAGE_TLS_
  * base 为首选 VA。成功返回副本实际映像地址及文件转换事实；失败返回 0，调用方继续用原映像。 */
 static gaddr_t load_preferred(const wchar_t * path, HMODULE original, gaddr_t base, bool * relocated);
 /* 在 HOST 中同步装载，依赖初始化可以运行和阻塞。
- * 调用方不能持后端锁或位于 VEH 中。monitor_imports 选择 GUEST 帧执行依赖操作。
+ * 调用方不能持后端锁或位于 VEH 中。
  * 成功时发布或复用映像，实际装载失败返回 UC_ERR_MAP，受监控依赖执行失败返回原 uc_err。
  * 发生异常时保留原展开。 */
-static uc_err image_pe_init(uc_engine *owner, const wchar_t * path, uint64_t base, bool monitor_imports);
+static uc_err image_pe_init(uc_engine *owner, const wchar_t * path, uint64_t base);
 /* 从已发布 PE 交付本实例的装载信息。EXE 保存并改写本 ABI 的 PEB 主模块字段。 */
 static void image_pe_attach(uc_engine * owner, uc_win_info * info);
 /* file 由外层装载帧保持打开；按块读取文件，IO 可以阻塞。

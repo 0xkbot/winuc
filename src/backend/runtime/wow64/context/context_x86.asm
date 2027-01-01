@@ -224,10 +224,10 @@ X86_LANDING first_thread_open, context_wow64_first_thread_open
 X86_LANDING first_thread_entry, runtime_thread_entry
 ; @brief 经 PE32 线程所有者为已暂停目标安装 GUEST 现场。
 ; @param ESP 已准备好的 cdecl 参数，依次为已暂停的实际线程句柄。
-X86_LANDING thread_suspend, wow64_x86_thread_suspend
+X86_LANDING thread_suspend, thread_suspend_guest
 ; @brief 经 PE32 线程所有者在原 Resume 前恢复目标 HOST 现场。
 ; @param ESP 已准备好的 cdecl 参数，依次为仍处于暂停状态的目标线程句柄。
-X86_LANDING thread_resume, wow64_x86_thread_resume
+X86_LANDING thread_resume, thread_resume_host
 ; @brief 向 PE32 真实线程记录查询其唯一 Uc。
 ; @param ESP 已准备好的 cdecl 参数，依次为目标真实线程句柄。
 ; @return EAX 交付给 AMD64 续行。借用的 Uc，未匹配时为空。

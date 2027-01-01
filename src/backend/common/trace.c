@@ -65,7 +65,7 @@ __attribute__((force_align_arg_pointer, noinline))
  * @param format 正文的 UTF-8 格式串。
  * @param args 只在本次同 ABI 调用中借用的变参列表。
  */
-void trace_vlog(const char * format, va_list args)
+static void trace_vlog(const char * format, va_list args)
 {
     DWORD tid = GetCurrentThreadId();
     LARGE_INTEGER counter = {0};

@@ -15,7 +15,7 @@
 void wow64_call_amd64_exception_deliver(runtime_cpu_state_t *cpu, context_teb_views_t *views,
     gaddr_t *environment, const EXCEPTION_RECORD64 *record, bool first, CONTEXT *host32);
 #elif defined(WINUC_WOW64_NATIVE)
-/** @brief 在 AMD64 ntdll 可用后绑定系统异常投递及状态抛出入口。 */
+/** @brief 在 AMD64 ntdll 可用后绑定系统异常投递入口。 */
 void wow64_amd64_exception_init(void);
 #endif
 

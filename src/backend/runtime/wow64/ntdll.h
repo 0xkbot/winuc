@@ -19,6 +19,8 @@ NTSTATUS wow64_call_amd64_init(uint32_t context_offset, uint32_t nx_cpu_offset, 
 #define WOW64_CURRENT_PROCESS ((HANDLE)(LONG_PTR)-1)
 
 extern void * wow64_amd64_c_specific_handler;
+/* AMD64 ntdll 初始化绑定，原生异常投递与 VEH 共用。 */
+extern void (NTAPI *wow64_amd64_rtl_raise_status)(NTSTATUS);
 /**
  * @brief 借用已绑定的本进程 AMD64 ntdll 直接导出，缺失时按后端致命失败处理。
  * @param name 导出名称。
@@ -43,7 +45,6 @@ const BYTE * wow64_amd64_ntdll_image(void);
  */
 NTSTATUS wow64_amd64_init(uint32_t context_offset, uint32_t nx_cpu_offset, uint32_t nx_flags_offset,
     uint64_t xstate, runtime_cpu_segment_t * amd64_code, uint64_t *failed_operation);
-extern void (NTAPI *wow64_amd64_rtl_raise_status)(NTSTATUS);
 #endif
 
 #endif

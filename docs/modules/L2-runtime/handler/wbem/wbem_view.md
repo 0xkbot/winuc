@@ -32,7 +32,7 @@ flowchart LR
 
 ```c
 typedef enum wbem_object_kind { WBEM_OBJECT_CLASS, WBEM_OBJECT_INSTANCE } wbem_object_kind_t;
-/* wbem_int.h：kind 供系统属性、文本与 Clone 消费；分配失败沿 common。 */
+/* wbem_int.h：按已知属性定义初始化值槽；kind 供系统属性、文本与 Clone 消费。 */
 IWbemClassObject * wbem_view_create(wbem_query_t * query, ULONG instance_index, wbem_object_kind_t kind);
 /* object 在失败终态为 NULL；status 为发起调用的最终 HRESULT。 */
 IWbemCallResult * wbem_call_result_create(IWbemClassObject * object, HRESULT status);

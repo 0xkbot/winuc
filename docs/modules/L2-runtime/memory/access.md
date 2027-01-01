@@ -24,7 +24,7 @@ Windows 的提交、R/W、guard 与 region 的影子 X 共同决定 guest 访问
 ```mermaid
 flowchart TD
     SOURCE{"本次访问来源"} -->|UC 自身故障| HOOK["原 invalid-memory hook"]
-    HOOK -->|处理并要求重试| RETRY["重新读取 CPU、地址与页面视图"]
+    HOOK -->|处理并要求重试| RETRY["沿已有指令续行重新计算尚未提交的访问"]
     HOOK -->|请求停止| STOP["原 UC 停止，不投递"]
     HOOK -->|未处理| UCFAULT["win_memory_failure<br/>写入样本 PC 与实际故障片段地址<br/>退出后由 HOST 循环安排投递"]
     SOURCE -->|guard 或实际执行专用页的读| ACTUAL["按 GUEST CS 选择实际访存入口<br/>唯一 context_switch 安装 GUEST"]
@@ -58,9 +58,9 @@ void memory_access_guest_write(uc_engine * uc, gaddr_t address, unsigned size, u
 ```
 ### 同属性跨页访问
 
-访存先消费本次 TLB 填充取得的连续区间；同一次访问跨页但处理语义一致时保留原地址和宽度。覆盖多个系统区间时，只有 page、rw、fetch、redirect 相同才继续合并本次范围。标量写入先解析整个原操作数的页面语义，普通权限故障在任何字节提交前交原 invalid-memory hook；hook 要求重试后重新解析整次访问。停止或未消费故障时保留未写入的原内存，故障记录使用实际失败地址。普通合法范围按原宽度提交；改道字段仅按实际重叠范围处理。guard 使用原宽度 GUEST 实际访问，由 Windows 处理当次异常及恢复。区间边界不构成标量指令的写入完成边界。
+访存先消费本次 TLB 填充取得的连续区间；处理语义一致的跨页访问保留原地址和宽度。覆盖多个系统区间时，只有 page、rw、fetch、redirect 相同才继续合并。标量数据读写按原操作数顺序解析各段，普通权限故障在提交标量结果之前交原 invalid-memory hook；到达 guard 时，按原起址和宽度执行一次 GUEST 实际读写，由 Windows 处理当次异常及恢复。其余合法区段按实际页面语义访问，改道字段按重叠范围处理。故障记录使用实际失败地址。区间边界不构成标量指令的提交边界。
 
-外层访问按原地址和宽度发出 MEM/READ_AFTER 通知，内部读取片段由本次调用参数标记。区间值只在本次调用中借用，hook 或 GUEST 往返后结束其有效期。读前 hook 撤销当前指令时停止旧事件分派并重新取指；READ_AFTER 已经完成读取，保留该次读值，完成当前指令的结果后再离开旧翻译，不重放读取。代码成员和 watchpoint 仍按实际覆盖的页处理。
+外层访问按本次尝试的原地址和宽度发出 MEM 通知，内部读取片段沿用外层事件。invalid-memory hook 返回 `true` 时，以当前逻辑现场重新计算未完成的访问地址、写入值和页面视图。停止和显式改写 PC 按原执行边界优先处理。重试沿用本次执行预算和架构续行点，已提交结果沿各自的指令完成边界继续。READ_AFTER 通知对应实际完成的读取，通知后保留该次读值并完成指令结果。区间值只在本次调用中借用，hook 或 GUEST 往返后结束其有效期。代码成员和 watchpoint 仍按实际覆盖的页处理。
 
 GUEST 实际访问正常完成后直接交付读写结果；后续访问及 hook 重试时重新取得当前区间，不复用跨回调的旧视图。取指完成实际读之后仍按当前 region 消费影子 X，必要时交原 UC hook；Windows 异常不转换为 UC 仿真故障。原子操作保持完整 CAS，不能拆成普通访存片段。
 

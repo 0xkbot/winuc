@@ -1,8 +1,8 @@
 diff --git a/bindings/python/unicorn/unicorn_py3/arch/intel.py b/bindings/python/unicorn/unicorn_py3/arch/intel.py
-index cc0e110..c841ea4 100644
+index cc0e110..1579c83 100644
 --- a/bindings/python/unicorn/unicorn_py3/arch/intel.py
 +++ b/bindings/python/unicorn/unicorn_py3/arch/intel.py
-@@ -5,6 +5,7 @@
+@@ -5,13 +5,14 @@
  from typing import Any, Callable, Tuple, Type
  
  import ctypes
@@ -10,6 +10,48 @@ index cc0e110..c841ea4 100644
  
  # traditional unicorn imports
  from unicorn import x86_const as const
+-from unicorn.unicorn_const import UC_ERR_ARG, UC_HOOK_INSN
++from unicorn.unicorn_const import UC_ERR_ARG, UC_ERR_HANDLE, UC_HOOK_INSN
+ 
+ # newly introduced unicorn imports
+-from ..unicorn import Uc, UcError, uccallback
++from ..unicorn import RegStateManager, Uc, UcError
+ from .types import uc_engine, UcTupledReg, UcReg128, UcReg256, UcReg512
+ 
+ X86MMRReg = Tuple[int, int, int, int]
+@@ -85,28 +86,28 @@ class UcIntel(Uc):
+         insn = ctypes.c_int(aux1)
+ 
+         def __hook_insn_in():
+-            @uccallback(self, HOOK_INSN_IN_CFUNC)
++            @self._hook_callback(HOOK_INSN_IN_CFUNC)
+             def __hook_insn_in_cb(uc: Uc, port: int, size: int, key: int) -> int:
+                 return callback(uc, port, size, user_data)
+ 
+             return __hook_insn_in_cb
+ 
+         def __hook_insn_out():
+-            @uccallback(self, HOOK_INSN_OUT_CFUNC)
++            @self._hook_callback(HOOK_INSN_OUT_CFUNC)
+             def __hook_insn_out_cb(uc: Uc, port: int, size: int, value: int, key: int):
+                 callback(uc, port, size, value, user_data)
+ 
+             return __hook_insn_out_cb
+ 
+         def __hook_insn_syscall():
+-            @uccallback(self, HOOK_INSN_SYSCALL_CFUNC)
++            @self._hook_callback(HOOK_INSN_SYSCALL_CFUNC)
+             def __hook_insn_syscall_cb(uc: Uc, key: int):
+                 callback(uc, user_data)
+ 
+             return __hook_insn_syscall_cb
+ 
+         def __hook_insn_cpuid():
+-            @uccallback(self, HOOK_INSN_CPUID_CFUNC)
++            @self._hook_callback(HOOK_INSN_CPUID_CFUNC)
+             def __hook_insn_cpuid_cb(uc: Uc, key: int) -> int:
+                 return callback(uc, user_data)
+ 
 @@ -129,11 +130,17 @@ class UcIntel(Uc):
  
          return getattr(self, '_Uc__do_hook_add')(htype, fptr, begin, end, insn)
@@ -28,3 +70,32 @@ index cc0e110..c841ea4 100644
          reg_class = (
              (UcIntel.REG_RANGE_MSR, UcRegMSR),
              (UcIntel.REG_RANGE_MMR, UcRegMMR),
+@@ -167,4 +174,28 @@ class UcIntel(Uc):
+         self.reg_write(const.UC_X86_REG_MSR, (msr_id, value))
+ 
+ 
++class _BorrowedHookUc(RegStateManager):
++    """Register, memory, and stop operations for the duration of a native hook."""
++
++    def __init__(self, handle: int) -> None:
++        self._handle = uc_engine(handle)
++
++    @property
++    def _uch(self) -> uc_engine:
++        if self._handle is None:
++            raise UcError(UC_ERR_HANDLE)
++        return self._handle
++
++    _select_reg_class = UcIntel._select_reg_class
++    _do_reg_read = Uc._do_reg_read
++    _do_reg_write = Uc._do_reg_write
++    _do_reg_read_batch = Uc._do_reg_read_batch
++    _do_reg_write_batch = Uc._do_reg_write_batch
++    msr_read = UcIntel.msr_read
++    msr_write = UcIntel.msr_write
++    mem_read = Uc.mem_read
++    mem_write = Uc.mem_write
++    emu_stop = Uc.emu_stop
++
++
+ __all__ = ['UcRegMMR', 'UcRegMSR', 'UcRegFPR', 'UcIntel']

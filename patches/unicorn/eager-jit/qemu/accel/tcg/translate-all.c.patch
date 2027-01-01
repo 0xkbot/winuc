@@ -2,7 +2,18 @@ diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
 index 71b6b2b..852202d 100644
 --- a/qemu/accel/tcg/translate-all.c
 +++ b/qemu/accel/tcg/translate-all.c
-@@ -863,145 +863,18 @@ static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
+@@ -767,7 +767,9 @@
+ # define MAX_CODE_GEN_BUFFER_SIZE  ((size_t)-1)
+ #endif
+ 
+-#if TCG_TARGET_REG_BITS == 32
++#if defined(_WIN32)
++#define DEFAULT_CODE_GEN_BUFFER_SIZE_1 (128 * MiB)
++#elif TCG_TARGET_REG_BITS == 32
+ #define DEFAULT_CODE_GEN_BUFFER_SIZE_1 (32 * MiB)
+ #else /* TCG_TARGET_REG_BITS == 64 */
+ /*
+@@ -863,145 +865,18 @@ static inline void *alloc_code_gen_buffer(struct uc_struct *uc)
      return buf;
  }
  #elif defined(_WIN32)

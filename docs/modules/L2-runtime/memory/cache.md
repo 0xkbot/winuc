@@ -1,6 +1,6 @@
 # cache：代码变更与缓存同步
 
-`cache.c` 将实际内存变更交付各登记 Uc，所属 HOST 消费事件并使翻译失效。本页也定义 Unicorn 集成补丁对现有代码页和执行边界的消费。 [内存变更完成点](memory.md#变更失效发布)
+`cache.c` 将实际内存变更交付各登记 Uc，所属 HOST 消费事件并使翻译失效。各 Uc 在自身执行边界消费失效。 [内存变更完成点](memory.md#变更失效发布)
 
 ## 缓存变更发布接口
 
@@ -65,21 +65,13 @@ flowchart TD
     FLUSH --> DONE
 ```
 
-`runtime_cache_sync` 在 HOST 的内层入场、hook 返回等同步点执行。GUEST 发布后沿真实调用链返回 HOST 才消费，公开 UC 写入在返回前同步本 Uc。发布者向其它执行中的 Uc 请求内层退出，由各自 HOST 操作翻译缓存。 [UC 集成补丁](../execute.md#unicorn-集成补丁)
+`runtime_cache_sync` 在 HOST 的内层入场、hook 返回等同步点执行。GUEST 发布后沿真实调用链返回 HOST 才消费，公开 UC 写入在返回前同步本 Uc。发布者向其它执行中的 Uc 请求内层退出，由各自 HOST 操作翻译缓存。 [UC 集成补丁](../../L0-patches/unicorn/tcg.md#执行入口与退出)
 
 ## 代码一致性
 
 本节定义接管实例的变更驱动失效；普通 Uc 保留原有缓存行为。
 
-接管实例在实际写入地址上复用 Unicorn 的精确 SMC 失效流程，`PageDesc` 提供代码页成员关系。Windows 构建的 RAM 偏移和 TB 页键保留完整 GUEST 地址，后端对象与链指针使用承载 ABI 宽度。 [动态代码与指令缓存](../../../windows/memory.md#动态代码与指令缓存)
-
-| 时点 | 动作 |
-|---|---|
-| 生成翻译块 | 沿原 `PageDesc` 链登记块覆盖的页，并清除本实例该页 TLB 写入口 |
-| 填 TLB | `PageDesc.first_tb` 非空时写入口带 `TLB_NOTDIRTY` |
-| `notdirty_write` | 接管实例不查 `memory_mapping`，以实际写入地址和长度调用原精确 SMC 失效流程；该页已无翻译块时写入口恢复直通 |
-
-普通 store 与原子写沿 UC 的精确失效及当前 TB 退出路径。UC 持有 TB、页成员及失效链，数据页没有 TB 时直接写入。
+各 Uc 在实际写入地址上执行精确 SMC 失效。代码页成员、页键和写入时的引擎行为归 [TCG 翻译缓存](../../L0-patches/unicorn/tcg.md#翻译缓存与代码页)。
 
 | 实际变更 | 缓存动作与完成边界 |
 |---|---|
@@ -94,7 +86,7 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    CREATE["HOST 完成 Uc 创建与 CPU attach"] --> ATTACH["runtime_cache_attach<br/>叶锁内登记线程记录的 cache 字段"]
+    CREATE["HOST 完成 CPU 初始化和 hook 安装<br/>发布 Uc 槽"] --> ATTACH["runtime_cache_attach<br/>叶锁内登记线程记录的 cache 字段"]
     ATTACH --> INDEX["cache_registrations 借用线程记录内的节点<br/>停止与返回期间保留登记"]
     INDEX -.->|pending 引用| EVENTS["cache.c 持有事件链<br/>发布范围只读，引用数由叶锁保护"]
     INDEX -.->|本 Uc 全清标记由所属 HOST 消费| UC
@@ -131,81 +123,3 @@ static void cache_events_free(runtime_cache_event_t * events);
  * 撤销该节点引用并记录局部全清。分配失败沿 common。 */
 static void cache_publish(uint64_t begin, uint64_t end, bool all);
 ```
-
-## 代码页消费者的集成声明
-
-此查询由实际访存写入与失效路径消费，读取引擎已有代码页成员关系，不建立独立代码页登记或字节镜像；线程与锁沿本章实际调用边界。
-
-```c
-/* page 为引擎实际页键，查询既有 PageDesc 成员。 */
-bool uc_win_page_has_code(struct uc_struct *uc, uint64_t page);
-```
-
-## 页面与执行边界
-
-Windows 提交、R/W、guard 与 region 逻辑 X 由 memory_access_query 按连续区间交付，在原 UC 的页级 TLB 填充及实际访存路径消费。CPUIOTLBEntry 的 win_size、win_fetch 和 win_page 只交付本次填充结果；代码页成员及 watchpoint 仍按页消费。慢路径写入在每个实际覆盖页入口取一次代码成员，命中时按实际重叠字节执行精确失效。失效范围由已有 `PageDesc` 与 UC 失效流程消费，撤销相交 TB 及直链。下次访问按实际页面状态重新填充 TLB。
-
-范围迭代以本次实际处理的区间末端推进，到达请求末端即结束，含最高地址页时以完整宽度处理边界。范围超过 `CACHE_RANGE_PAGE_LIMIT` 或其末端回绕时发布全清，失效成本取决于已翻译 TB、TLB 项及登记 Uc。UC 内部的范围失效请求沿同一契约。
-
-接管实例的下一条指令起于另一页时结束本块。跨页的单条指令仍属本块，两页沿[实际取指语义](access.md#页面语义)消费，guard 由 GUEST 实际访问触发。
-
-### 倒数循环的双块匹配
-
-候选形态、译码所得操作数和分支目标由各自的 TB 持有，随翻译发布。头块进入执行时，从已填入的 CPU 跳转缓存按目标 PC、CS 基址、翻译标志和 TB 有效性借用另一块，只在本次入口使用匹配结果。缓存未命中、模式不符或回边不符时继续执行原指令，按原路径查找和取指。
-
-写入、改权、取消映射及显式清缓存沿现有页成员关系撤销相交 TB、跳转缓存项和直链。任一块撤销后，下次运行只有按原路径取得相应翻译，才可再次匹配。跨实例发布沿所属 Uc 已有的执行退出及缓存消费边界处理。合并的寄存器写入和停止条件见[寄存器倒数循环](../execute.md#寄存器倒数循环)。
-
-### 仿真停止与重新翻译
-
-公开执行入场、RUN 安装目标限制或公开设置出口后，新的 `until` 或多出口地址可能位于已有翻译块内部。出口的写入方交付一项待消费的本 Uc 翻译失效，HOST 在下一次内层执行或从当前 hook 继续前消费。普通原生交回沿用本次已生效的出口。仅检查块首会错过这个停止点。接管实例在 HOST 中复用 Unicorn 对出口前一字节的局部失效，撤销覆盖该边界的旧块和直链。重新翻译时，上一条指令结束在出口处便结束本块，下一块入口沿已有停止语义返回，不在块中嵌入本次出口的 HLT。变更只影响当前 Uc 的翻译，不发布内存写事件。普通 Unicorn 仍在执行后清除带有出口指令的块。
-
-```c
-/* 当前 HOST，消费本 Uc 待应用的出口边界，失效覆盖这些边界的块。 */
-void uc_win_sync_exits(uc_engine *uc);
-```
-
-```mermaid
-flowchart LR
-    UPDATE["公开执行入场 / RUN 目标限制 / 出口配置"] --> PENDING["同一 Uc 持有待生效的出口失效"]
-    PENDING --> APPLY["HOST 在内层入场或 hook 返回时消费"]
-    APPLY --> NEXT["失效交叉 TB，沿实际出口继续"]
-```
-
-| 执行位置 / 动作 | 顺序与禁止事项 |
-|---|---|
-| 下一块查找或翻译前 | 先消费 until、已用尽的 count；本块指令上限受剩余 count 限制 |
-| 直链入口 | 由 `win_tb_entry` 一次消费停止、剩余预算和异步退出；有 BLOCK 回调时，其返回是新的退出请求消费点 |
-| 已停止 | 不探测下一指令页面，不触发其 guard 或访存异常 |
-| CODE / BLOCK / 提交前 MEM 中修改 | 写入、改权、显式清缓存走同一变更路径 |
-| hook 返回 | 消费实际失效；必要时退出旧 JIT 重取指，不再次查询页面或比较字节 |
-| 内部失效重试 | 沿既有计数器处理尚未完成指令 |
-
-相同保护且代码未变不触发反复重译。实际停止、原生转移及故障先于内部重试消费；内部重试不返回脚本，不重建公开执行层、不重置 count／timeout，也不暂停和恢复样本线程。普通 Uc 保留既有 inline 优化。
-
-**当前指令退出边界**：x86 接管的 CODE 和 BLOCK 回调由生成点借用当前 TB，MEM 回调从实际 JIT 返回地址定位。每个回调返回都消费缓存变更及已请求的停止，再以回调前的 `tb_flush_count` 确认 TB 存储仍有效；局部失效由当前 TB 的 `CF_INVALID` 表达。CODE、BLOCK 和提交前 MEM 撤销当前指令后立即结束旧事件分派并退出重取指，后续回调取得实际重译后的指令。内部重试按 BLOCK 尚未计数、CODE／提交前 MEM 已计数的时点只退回一次计数。
-
-READ_AFTER 和原子提交后回调已经消费真实访存。此时失效只请求在本条指令完成结果、标志和实际续行位置后退出，不能从访存 helper 回退或重放读取，也不退回指令计数。顺序续行和控制转移沿各自已有指令出口消费请求；hook 显式写入 PC 时保留该目标。整块 flush 后不再借用旧 TB 或其查找地址。
-
-接管实例的成功访存不再使用普通 UC 紧接 load/store 的指令内退出点；实际访存失败和读写前取消仍在访存 helper 内立即退出。译码器为含访存或指令 helper 调用的顺序指令生成提交后出口，间接跳转及 RET 在安装实际目标前消费同一请求。同条指令后续访存借用已有的退出请求，完成既已开始的指令，不新增跨指令阶段字段。
-
-指令前 hook 写入 PC、装载代码段或恢复改变取指位置与译码条件的 CPU 快照时，复用 `quit_request` 退出当前块。快照恢复依据 Unicorn 的线性 PC、CS 基址和翻译标志确定是否需要重新取指。该请求与块失效同时发生时，未执行的指令只退回一次计数。后续从已安装的 PC 和段缓存继续，`skip_sync_pc_on_exit` 仅覆盖这一次退出，内部继续前结束其有效期。复用既有计数器、退出标记和 timer，不新增全局计数、控制模型或 hook 收尾协议。TB 缓冲区耗尽时仍通过原 UC 执行请求的既有退出分支返回 runtime 内部循环，再继续执行，不把它当作公开调用完成。
-
-```c
-/* hook 调用点读取 uc_struct.tb_flush_count，判断当前 TB 是否经过整体 flush。 */
-/* flush_count 为 callback 前代次；counted 为本条未完成指令已经过 count hook。 */
-/* 所属 HOST 的 MEM hook 返回；jit_return 定位调用者的 TB。无项目锁。 */
-void uc_win_hook_return(uc_engine * uc, uintptr_t jit_return,
-                        unsigned flush_count, bool counted);
-/* 已完成访存的回调返回；失效只请求在当前指令完成后退出，不回退计数。 */
-void uc_win_hook_return_after(uc_engine * uc, uintptr_t jit_return,
-                              unsigned flush_count);
-/* 所属 HOST 的 CODE/BLOCK hook 返回；tb 由生成点借用，flush_count 匹配时才读取。无项目锁。 */
-void uc_win_hook_return_tb(uc_engine * uc, struct TranslationBlock * tb,
-                           unsigned flush_count, bool counted);
-/* helper.h / mem_helper.c：当前指令的结果与 flags 已写回，无项目锁。
- * 有退出请求时保留 hook 显式写入的 PC，否则安装实际 next_eip；不重放指令。
- * 顺序指令与间接控制转移的生成出口共用本 helper。 */
-void helper_win_memory_retire(CPUX86State *env, target_ulong next_eip);
-```
-
-执行准备保留真实访存与停机语义：Unicorn 集成补丁保证写 hook 请求停止后不继续 store、实际访问失败立即退出；执行入口与访存使用同一份后端接口。

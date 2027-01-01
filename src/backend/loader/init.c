@@ -6,7 +6,7 @@
 #include "backend/common/common.h"
 #include "backend/common/trace.h"
 #include "backend/loader/image.h"
-#include "backend/runtime/api/api.h"
+#include "backend/runtime/api/module.h"
 #include "backend/runtime/context/context.h"
 #include "backend/runtime/context/state.h"
 #include "backend/runtime/exception.h"
@@ -59,26 +59,29 @@ static BOOL CALLBACK loader_backend_init(PINIT_ONCE once, PVOID parameter, PVOID
     return TRUE;
 }
 
+UNICORN_EXPORT
+uc_err uc_win_monitor_modules_add(const wchar_t *const *modules, size_t count)
+{
+    InitOnceExecuteOnce(&loader_once, loader_backend_init, NULL, NULL);
+    return api_monitor_modules_add(modules, count);
+}
+
 /**
- * @brief 建立一次性后端资源，接入当前 Uc，并在登记监控名单后按需装载样本。
+ * @brief 建立一次性后端资源，接入当前 Uc 并按需装载样本。
  * @param uc 要完成 Windows 接管构造的实例。
  * @param path 样本文件路径，NULL 时仅接入实例。
  * @param base 首选装载 VA，零沿默认分配。
  * @param[out] info 成功后接收映像的实际基址、入口及 TLS 回调数组地址。
- * @param modules 要纳入监控的 DLL 名或路径数组。
- * @param module_count modules 中的数组元素个数。
  * @return UC_ERR_OK 或实例初始化、映像装载的 uc_err。
  */
-uc_err loader_init(uc_engine * uc, const wchar_t * path, uint64_t base, uc_win_info * info,
-    const wchar_t *const *modules, size_t module_count)
+uc_err loader_init(uc_engine *uc, const wchar_t *path, uint64_t base, uc_win_info *info)
 {
     InitOnceExecuteOnce(&loader_once, loader_backend_init, NULL, NULL);
     uc_err error = runtime_thread_register(uc, RUNTIME_GUEST_START_DEFAULT);
     if (error != UC_ERR_OK) return error;
-    api_monitor_modules(modules, module_count);
     uc_win_info loaded = {0};
     if (path) {
-        error = loader_image_init(uc, path, base, &loaded, module_count != 0);
+        error = loader_image_init(uc, path, base, &loaded);
         if (error != UC_ERR_OK) return error;
     }
     uc->win_image_base = loaded.image_base;
@@ -176,6 +179,16 @@ dll_returned:
     return true;
 }
 
+/** @brief 在 GUEST 启动帧完成后交付 UC 状态并恢复当前 HOST 续行。 */
+static __declspec(noreturn) void loader_guest_finish(uc_engine *uc, uc_err error)
+{
+    uc->invalid_error = error;
+    uc->emulation_done = true;
+    runtime_host_tls_t *tls = common_thread_tls();
+    context_switch(&tls->record, NULL);
+    __builtin_unreachable();
+}
+
 /**
  * @brief 在同一真实 GUEST 启动帧完成所请求的初始化和目标调用，再交回 HOST。
  * @param uc 持有映像信息并消费执行结果的实例。
@@ -186,7 +199,7 @@ dll_returned:
  * @param until 仅用于请求目标的停止 VA，零不限地址。
  * @param timeout 请求目标的计时预算，单位为微秒，零不限时。
  */
-static void loader_guest_start(uc_engine * uc, uintptr_t target,
+static __declspec(noreturn) void loader_guest_start(uc_engine * uc, uintptr_t target,
     const uint64_t * arguments, size_t count, bool init, uint64_t until, uint64_t timeout)
 {
     uintptr_t * copied = NULL;
@@ -216,87 +229,64 @@ static void loader_guest_start(uc_engine * uc, uintptr_t target,
             uc_win_run_target(uc, 0, 0);
         }
     }
-    /* loader_call has already imported the actual ABI return state into Uc. */
-    uc->invalid_error = error;
-    uc->emulation_done = true;
-    runtime_host_tls_t *tls = common_thread_tls();
-    context_switch(&tls->record, NULL);
-    __builtin_unreachable();
+    loader_guest_finish(uc, error);
 }
 
 /**
- * @brief 从 HOST 按本构建 ABI 安装 GUEST 启动帧，运行原 UC 执行核心。
- * @param uc 持有实际 GUEST 逻辑 CPU 和本次运行状态的实例。
- * @param target 传给 GUEST 启动帧的目标 VA，零表示没有目标调用。
- * @param arguments 供 GUEST 启动帧入场时借用并复制的实参槽，NULL 选择默认实参。
- * @param count arguments 中的实参槽个数。
- * @param init 是否让 GUEST 启动帧先执行映像初始化。
- * @param until 传给请求目标的停止 VA，零不限地址。
- * @param timeout 传给请求目标的微秒预算，零不限时。
- * @return 现场准备或执行核心返回的 uc_err。
+ * @brief 在构造的 GUEST 启动帧调用实际依赖操作，按实际返回交付整数结果。
+ * @param result 由存活的 HOST 装载帧持有；归还依赖时为 NULL。
  */
-static uc_err loader_execute(uc_engine *uc, uintptr_t target, const uint64_t *arguments,
-    size_t count, bool init, uint64_t until, uint64_t timeout)
+static __declspec(noreturn) void loader_guest_dependency(uc_engine *uc, uintptr_t target,
+    const uintptr_t *arguments, size_t count, uintptr_t *result)
 {
-    runtime_host_tls_t * tls = common_thread_tls();
-    uintptr_t pc = (uintptr_t)loader_guest_start;
-    uintptr_t sp = (uintptr_t)tls->context.views.guest.stack_base - 0x100;
+    uintptr_t returned = loader_call(uc, target, arguments, count);
+    if (result) *result = returned;
+    loader_guest_finish(uc, UC_ERR_OK);
+}
+
+/** @brief 按本构建 ABI 安装 GUEST 的实际启动入口、参数和栈，再进入 UC 执行。 */
+static uc_err loader_execute(uc_engine *uc, uintptr_t entry, const uintptr_t *arguments, size_t count)
+{
+    runtime_host_tls_t *tls = common_thread_tls();
+    uintptr_t sp = ((uintptr_t)tls->context.views.guest.stack_base - 0x100) & ~(uintptr_t)15;
 #if defined(_WIN64)
-    sp = (sp & ~(uintptr_t)15) - 0x48;
-    uintptr_t * frame = (uintptr_t *)sp;
-    memset(frame, 0, 0x48);
-    const uintptr_t amd64_args[] = {(uintptr_t)uc, target, (uintptr_t)arguments, count};
-    frame[5] = init;
-    frame[6] = (uintptr_t)until;
-    frame[7] = (uintptr_t)timeout;
+    size_t stack_size = ((count * sizeof(uintptr_t) + 15) & ~(size_t)15) + sizeof(uintptr_t);
+    sp -= stack_size;
+    uintptr_t *frame = (uintptr_t *)sp;
+    memset(frame, 0, stack_size);
+    for (size_t i = 4; i < count; ++i) frame[i + 1] = arguments[i];
+    const uintptr_t *amd64_args = arguments;
 #else
-    sp = (sp & ~(uintptr_t)15) - 40;
-    uintptr_t * frame = (uintptr_t *)sp;
+    sp -= (count + 1) * sizeof(uintptr_t);
+    uintptr_t *frame = (uintptr_t *)sp;
     frame[0] = 0;
-    frame[1] = (uintptr_t)uc;
-    frame[2] = target;
-    frame[3] = (uintptr_t)arguments;
-    frame[4] = (uintptr_t)count;
-    frame[5] = init;
-    frame[6] = (uintptr_t)until;
-    frame[7] = (uintptr_t)(until >> 32);
-    frame[8] = (uintptr_t)timeout;
-    frame[9] = (uintptr_t)(timeout >> 32);
-    const uintptr_t * amd64_args = NULL;
+    for (size_t i = 0; i < count; ++i) frame[i + 1] = arguments[i];
+    const uintptr_t *amd64_args = NULL;
 #endif
-    uc_err error = uc_win_prepare_run(uc, pc, sp, amd64_args);
-    if (error != UC_ERR_OK) return error;
+    uc_x86_prepare_run(uc, entry, sp, amd64_args);
+    uc_err error = UC_ERR_OK;
     bool use_exits = uc->use_exits;
     uc->use_exits = false;
-    uc->win_run = true;
     __try {
-        error = uc_emu_start_internal(uc, pc, 0, 0, 0);
+        error = uc_emu_start(uc, entry, 0, 0, 0);
     } __finally {
-        uc->win_run = false;
         uc->use_exits = use_exits;
     }
     return error;
 }
 
-/**
- * @brief 由已有实例执行依赖操作的 GUEST 调用，并读取实际 ABI 的整数结果。
- * @param uc 运行该调用的 Uc。
- * @param target 依赖绑定或引用归还入口 VA。
- * @param arguments GUEST 启动帧读取的 64 位实参槽。
- * @param count 实参槽个数。
- * @param[out] result 接收 RAX 或 EAX 中的整数返回值。
- * @return 执行函数或读取返回寄存器的 uc_err。
- */
-uc_err loader_call_guest(uc_engine *uc, uintptr_t target, const uint64_t *arguments,
-    size_t count, uintptr_t *result)
+uc_err loader_call_guest(uc_engine *uc, uintptr_t target, const uintptr_t *arguments,
+    size_t count, bool *stop_requested, uintptr_t *result)
 {
-    uc_err error = loader_execute(uc, target, arguments, count, false, 0, 0);
-    if (error != UC_ERR_OK) return error;
-#if defined(_WIN64)
-    return uc_reg_read(uc, UC_X86_REG_RAX, result);
-#else
-    return uc_reg_read(uc, UC_X86_REG_EAX, result);
-#endif
+    const uintptr_t frame[] = {(uintptr_t)uc, target, (uintptr_t)arguments, count, (uintptr_t)result};
+    uc_err error = UC_ERR_OK;
+    uc->win_load_stop = stop_requested;
+    __try {
+        error = loader_execute(uc, (uintptr_t)loader_guest_dependency, frame, sizeof(frame) / sizeof(frame[0]));
+    } __finally {
+        uc->win_load_stop = NULL;
+    }
+    return error;
 }
 
 /**
@@ -320,7 +310,20 @@ uc_err loader_run(uc_engine * uc, uint64_t entry, const uint64_t * arguments,
     bool pe = uc->win_image_kind == UC_WIN_IMAGE_PE_EXE || uc->win_image_kind == UC_WIN_IMAGE_PE_DLL;
     if (!entry && init && uc->win_image_kind == UC_WIN_IMAGE_PE_DLL) target = 0;
     if (target || (init && pe)) {
-        uc_err error = loader_execute(uc, target, arguments, count, init, until, timeout);
+        const uintptr_t frame[] = {(uintptr_t)uc, target, (uintptr_t)arguments, count, init,
+#if defined(_WIN64)
+            until, timeout
+#else
+            (uintptr_t)until, (uintptr_t)(until >> 32), (uintptr_t)timeout, (uintptr_t)(timeout >> 32)
+#endif
+        };
+        uc_err error = UC_ERR_OK;
+        uc->win_run = true;
+        __try {
+            error = loader_execute(uc, (uintptr_t)loader_guest_start, frame, sizeof(frame) / sizeof(frame[0]));
+        } __finally {
+            uc->win_run = false;
+        }
         if (error != UC_ERR_OK || uc->stop_request) return error;
     }
     uc->timed_out = !runtime_thread_wait(timeout, uc->win_run_target_ns);

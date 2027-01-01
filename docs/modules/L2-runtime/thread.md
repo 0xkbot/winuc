@@ -68,9 +68,8 @@ typedef struct runtime_tls_view {
 ```
 
 ```c
-/* 本线程 HOST/GUEST、VEH 外、无项目锁；清空身份叶锁保护的唯一 Uc 槽。
- * 调用方须在释放 Uc 前完成注销和缓存摘除；返回后记录仍可借用，Uc 槽为 NULL。
- * 不运行 Uc、不操作 TB/TLB。 */
+/* 本线程 HOST/GUEST、VEH 外、无项目锁；依次摘除缓存登记、清空唯一 Uc 槽、等待 hook 归还。
+ * 调用方在释放 Uc 前完成注销。返回后记录仍可借用，Uc 槽为 NULL。 */
 void runtime_thread_unregister(void);
 ```
 
@@ -82,7 +81,7 @@ void runtime_thread_unregister(void);
 
 ```c
 /* 全局线程记录的唯一身份链与叶锁，归 runtime/thread.c。
- * 身份叶锁内定位/维护记录及 Uc 槽，并可为 RUN 等待复制已登记的线程句柄。 */
+ * 链表维护、身份查询、Uc 槽与 RUN 候选扫描统一使用同一对独占加锁和解锁入口。 */
 static runtime_thread_record_t * thread_record_head;
 static SRWLOCK thread_index_lock = SRWLOCK_INIT;
 
@@ -90,6 +89,12 @@ static SRWLOCK thread_index_lock = SRWLOCK_INIT;
 void runtime_thread_identity_open(runtime_thread_record_t *record, HANDLE identity, BYTE *teb);
 /* 本线程配对结束时先摘链，再在锁外关闭自有句柄，实际关闭失败沿 common。 */
 void runtime_thread_identity_close(runtime_thread_record_t *record);
+/* 在 HOST 取得身份独占锁并借用链头。即使链为空也须配对解锁。 */
+const runtime_thread_record_t *runtime_thread_identity_lock(void);
+/* 调用方持有身份独占锁。等待期间释放该锁，返回时重新持锁并交付当前链头。 */
+const runtime_thread_record_t *runtime_thread_identity_wait(CONDITION_VARIABLE *condition);
+/* 结束身份链遍历及对节点的借用。 */
+void runtime_thread_identity_unlock(void);
 
 /* 后端镜像 DllMain 的 DLL_THREAD_DETACH 转发入口，VEH 外、无项目锁。
  * 经 common_thread_tls() 取本线程块与记录；回收次序见线程登记与回收图。
@@ -121,7 +126,7 @@ extern __declspec(thread) runtime_host_tls_t runtime_host_tls_block;
 
 ### GUEST 实例接入与初始化
 
-公开构造先取得 Uc 自有 GUEST 栈，再登记实例。Unicorn 保留延迟创建 CPU 的行为，脚本可在首次 CPU 操作前设置型号。首次受管 NX 沿用 Windows 原 GUEST 栈及调用帧，在 HOST 取得同一线程的 Uc。两条路径创建逻辑 CPU 时都通过 `runtime_thread_init_guest` 使用该线程的 TEB 和进程段模板建立初始段缓存与默认 GDT。 [初始段模板与线程绑定](context.md#初始段模板与线程绑定)
+公开构造先取得 Uc 自有 GUEST 栈。首次受管 NX 沿用 Windows 原 GUEST 栈及调用帧。两条路径都在所属 HOST 立即创建逻辑 CPU，通过 `runtime_thread_init_guest` 使用该线程的 TEB 和进程段模板建立初始段缓存与默认 GDT。初始化后安装当前有效的进程级 hook，再发布 Uc 和缓存登记。公开构造的 CPU 型号在接管前应用。 [初始段模板与线程绑定](context.md#初始段模板与线程绑定) · [接入时安装 hook](../L0-patches/unicorn/hook.md#调用流程)
 
 ```c
 typedef enum runtime_guest_start {
@@ -130,11 +135,11 @@ typedef enum runtime_guest_start {
 } runtime_guest_start_t;
 
 /* 本线程 HOST、VEH 外、无项目锁。公开构造先分配 GUEST 栈，再准备线程资源。
- * NX 路径已在 landing 准备配对及 HOST 栈。两条路径均设置接管标志并发布唯一 Uc。
- * 公开构造的 GUEST 栈分配实际失败时返回 UC_ERR_NOMEM。 */
+ * NX 路径已在 landing 准备配对及 HOST 栈。两条路径均初始化逻辑 CPU，安装当前 hook，再发布唯一 Uc 和缓存登记。
+ * 公开构造的 GUEST 栈分配实际失败时返回 UC_ERR_NOMEM，初始化或安装失败返回原 UC 状态。 */
 uc_err runtime_thread_register(uc_engine *uc, runtime_guest_start_t start);
-/* Unicorn 创建并 reset 逻辑 CPU 后调用，Uc 已接入本线程。
- * 安装 Windows CPU 初态和 SP；首次 NX 合入实际有效组，然后登记缓存。 */
+/* Unicorn 创建并 reset 逻辑 CPU 后调用，Uc 尚未发布。
+ * 安装 Windows CPU 初态和 SP；首次 NX 合入实际有效组。 */
 void runtime_thread_init_guest(uc_engine *uc, runtime_guest_start_t start);
 ```
 
@@ -148,12 +153,10 @@ flowchart TD
     LAND --> OPEN["VEH 外：runtime_thread_open(CONTEXT_ENV_ORIGIN_GUEST)<br/>取得或复用配对及线程资源"]
     OPEN --> SWITCH["context：安装 HOST 环境与入口"]
     SWITCH --> ENTRY["HOST：runtime_thread_entry"]
-    ENTRY -->|Uc 槽为空| CREATE["uc_open → runtime_thread_register(NX)<br/>发布唯一 Uc"]
-    ENTRY -->|已有 Uc| CPU
-    CREATE --> CPU{"CPU 已建立？"}
-    CPU -->|是| IMPORT["直接合入 NX 有效组"]
-    CPU -->|否| INIT["uc_init_engine(NX)<br/>初始化 CPU，合入有效组并登记缓存"]
-    IMPORT --> CORE["uc_emu_start_internal 从 Uc 当前 PC 执行"]
+    ENTRY -->|Uc 槽为空| CREATE["uc_open → runtime_thread_register(NX)"]
+    ENTRY -->|已有 Uc| IMPORT["直接合入 NX 有效组"]
+    CREATE --> INIT["初始化 CPU，合入有效组<br/>安装 hook，再发布 Uc 和缓存登记"]
+    IMPORT --> CORE["uc_emu_start 从 Uc 当前 PC 执行"]
     INIT --> CORE
     CORE -->|意外返回| FATAL["runtime-fault.log 记录实际 uc_err 后终止"]
 ```
@@ -176,12 +179,12 @@ Windows 为线程提供静态 TLS 块。后端在公开构造和首次受管 NX 
 flowchart TD
     PAIR["context 建立配对：取得自有身份句柄及唯一 HOST 现场存储<br/>身份链借用 TLS 内嵌记录"]
     PAIR --> LIVE["登记 Uc 与缓存<br/>执行、停止、返回、callback、继续沿用同一槽"]
-    LIVE -->|公开 Uc 在所属线程退出前关闭| CLOSE["摘缓存、清 Uc 槽，再释放 Uc 自有资源<br/>配对及已取得的线程资源保留"]
+    LIVE -->|公开 Uc 在所属线程退出前关闭| CLOSE["摘缓存、清 Uc 槽并等待 hook 归还<br/>释放 Uc 自有资源，保留配对及线程资源"]
     CLOSE -->|同线程再次取得实例| LIVE
     DETACH["DLL_THREAD_DETACH → runtime_thread_detach"] --> HASPAIR{"已配对？"}
     HASPAIR -->|否| SYSTEM
     HASPAIR -->|是| HASUC{"Uc 槽有值？"}
-    HASUC -->|有| UNREG["摘缓存并清 Uc 槽"]
+    HASUC -->|有| UNREG["摘缓存、清 Uc 槽并等待 hook 归还"]
     UNREG -->|首次 NX 自建 Uc| FREEUC["memory_script_close → uc_destroy"]
     UNREG -->|公开 Uc| FREETHREAD
     HASUC -->|无| FREETHREAD
@@ -191,7 +194,7 @@ flowchart TD
     PAIR -.持有至解除配对.-> UNPAIR
 ```
 
-公开 Uc 由构造线程销毁，detach 仅销毁首次 NX 自建的 Uc。身份叶锁保护记录链、身份字段和 Uc 槽，缓存登记节点使用 cache 叶锁。执行 Uc、跨端切换、访问 guest 和等待线程退出均在锁外。 [实例关闭](execute.md#实例关闭) · [DllMain](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain)
+公开 Uc 由构造线程销毁，detach 仅销毁首次 NX 自建的 Uc。身份叶锁保护记录链、身份字段、Uc 槽及进程级 hook 更新的交接，缓存登记节点使用 cache 叶锁。关闭与线程退出都经 `runtime_thread_unregister` 撤销 Uc 登记。该函数先完成缓存摘除，再持身份锁清空 Uc 槽，并等待在途 hook 更新归还该 Uc。身份链节点的借用到释放身份锁为止，锁外的 hook 更新只借用 Uc。执行 Uc、跨端切换、访问 guest 和等待线程退出均在锁外。 [进程级 hook 同步](../L0-patches/unicorn/hook.md#调用流程) · [实例关闭](execute.md#实例关闭) · [DllMain](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain)
 
 ### 运行结束时等待工作线程
 
@@ -281,7 +284,7 @@ flowchart LR
 | `runtime_tls_prepare` 自有表分配失败 | 发现处写 `runtime-fault.log` 后终止，不交付残缺视图（[含准备流程](#静态-tls-寻址视图)） |
 | 首次线程接入取得自有 HOST 栈失败 | 写后端诊断日志并终止，Windows 继续拥有原 GUEST 栈 |
 | 公开实例 GUEST 栈分配失败 | 记录 `RtlCreateUserStack` 的实际状态，构造返回 `UC_ERR_NOMEM` |
-| 首次 NX 接入创建 Uc 或初始化逻辑 CPU 失败 | 记录实际 `uc_err` 并沿 common 致命边界终止 |
+| 首次 NX 接入创建 Uc、初始化逻辑 CPU 或安装 hook 失败 | 记录实际 `uc_err` 并沿 common 致命边界终止 |
 | 无公开调用方的执行意外返回 | 向 `runtime-fault.log` 写实际 `uc_err` 和原因后终止 |
 | 样本输入句柄无效等请求错误 | 交原 Windows Get/Set 消费，不作为后端自有资源失败 |
 | 进程退出 / TerminateThread | 沿 Windows 原行为，不补线程扫描 |

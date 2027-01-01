@@ -45,12 +45,6 @@ void memory_read(gaddr_t address, void * bytes, uint64_t size);
  */
 void memory_write(gaddr_t address, const void * bytes, uint64_t size);
 
-
-/** @brief 查询当前线程的 TEB 页面是否承载改道字段。
- * @param page 待查询的页对齐地址。
- * @return 属于该线程的改道页面时为 true。
- */
-bool memory_access_teb_page(gaddr_t page);
 /* 按 address/size 读取 GUEST 环境字段或实际页；不取得对象，原生异常交系统。
  * 样本 PE 对应的静态 TLS 根字段按实际重叠字节处理：
  * allocation 非空或 root_written 为 true 时返回 context.guest_tls.root，

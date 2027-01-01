@@ -11,10 +11,11 @@
 以下 Windows 拓扑输出接口仍归 hardware.h：
 
 ```c
-/* out==NULL 只计算所需字节；否则调用方提供已按该长度取得的输出。
- * ex 选择本 ABI 的 Ex/旧记录，旧记录不消费 relation；返回写出/所需字节数。
+/* ex 选择本 ABI 的 Ex/旧记录，旧记录不消费 relation。
+ * 返回所需字节数并先写入可选 returned；out 非空且容量足够时写入完整记录。
  * 普通访存异常交 Windows。 */
-uint64_t hardware_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, BYTE * out);
+ULONG hardware_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation,
+    BYTE *out, ULONG capacity, PULONG returned);
 /* 纯取值：判断是否覆盖 relation、从画像签名解出 family/model、生成本 ABI 亲和掩码。
  * 无锁、分配、等待或错误协议，不读取宿主硬件状态。 */
 bool hardware_relation_known(LOGICAL_PROCESSOR_RELATIONSHIP relation);
@@ -23,9 +24,9 @@ unsigned hardware_signature_model(void);
 uint64_t hardware_processor_mask(void);
 ```
 
-`hardware_topology_write` 在 out 为 NULL 时只返回所需字节数；out 非 NULL 时，调用方已提供相应容量。ex 为 false 时忽略 relation。`hardware_relation_known` 判断关系是否属于本模块的生成范围，未知关系由入口转交 Windows。
+`hardware_topology_write` 在本次调用生成一份局部记录，计算所需字节后先发布长度，再用同一份记录编码。仅查询容量或缓冲不足时，生成器只交付所需长度。`hardware_relation_known` 判断关系是否属于本模块的生成范围，未知关系由入口转交 Windows。
 
-型号原始数据接口的完整声明归 [runtime CPU 数据接口](../../execute.md#unicorn-cpu-数据接口)。handler 的 hardware_query_cpuid 消费该结果并应用一次画像；原始读取不依赖画像实现。
+handler 的 `hardware_query_cpuid` 消费 Uc 的型号原始结果并应用一次画像。 [Unicorn CPU 数据接口](../../../L0-patches/unicorn/x86.md#unicorn-cpu-数据接口)
 
 ### 拓扑记录的本次表示
 
@@ -60,7 +61,7 @@ static DWORD ex_size(LOGICAL_PROCESSOR_RELATIONSHIP kind);
  * Group：MaximumGroupCount=ActiveGroupCount=1；GroupInfo[0]的最大/活动处理器数均24、mask=0xFFFFFF。
  * Ex 处理器、Cache 和 NUMA 记录各交付一个 GroupMask，Group=0。
  * SDK 将该位置声明为 GroupCount 时填 1，其余保留字节为 0。 */
-static void ex_record(const topo_record_t * r, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX * e);
+static DWORD ex_record(const topo_record_t * r, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX * e);
 static void legacy_record(const topo_record_t * r, SYSTEM_LOGICAL_PROCESSOR_INFORMATION * e);
 ```
 

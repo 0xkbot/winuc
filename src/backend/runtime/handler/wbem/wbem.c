@@ -107,50 +107,71 @@ static const wchar_t *path_skip_space(const wchar_t *p, const wchar_t *end)
     return p;
 }
 
+typedef struct wbem_path_key {
+    const wchar_t *name;
+    size_t name_length;
+    const wchar_t *value;
+} wbem_path_key_t;
+
 /**
- * @brief 将请求与固定实例路径的键部分规范化为同一种比较形式。
+ * @brief 解析传入路径的键或单例标记。
  * @param p 类名之后的键语法起始位置。
  * @param end 输入片段的尾后位置。
- * @param [out] identity 至少容纳输入片段长度加一个 UTF-16 代码单元的缓冲区。
+ * @param [out] key 普通键名借用原路径，键值借用 value；单例的键名为空。
+ * @param [out] value 至少容纳输入片段长度加一个 UTF-16 代码单元的缓冲区。
  * @return 成功时返回 WBEM_S_NO_ERROR，语法无效时返回 WBEM_E_INVALID_OBJECT_PATH。
  */
-static HRESULT path_identity(const wchar_t *p, const wchar_t *end, wchar_t *identity)
+static HRESULT path_key(const wchar_t *p, const wchar_t *end, wbem_path_key_t *key, wchar_t *value)
 {
-    wchar_t *out = identity;
     p = path_skip_space(p, end);
     if (p != end && *p == L'=') {
         p = path_skip_space(p + 1, end);
         if (p == end || *p++ != L'@' || path_skip_space(p, end) != end)
             return WBEM_E_INVALID_OBJECT_PATH;
-        *out++ = L'@';
-    } else {
-        if (p == end || *p++ != L'.')
-            return WBEM_E_INVALID_OBJECT_PATH;
-        p = path_skip_space(p, end);
-        if (p == end || (!(towlower(*p) >= L'a' && towlower(*p) <= L'z') && *p != L'_'))
-            return WBEM_E_INVALID_OBJECT_PATH;
-        while (p != end && path_name(*p))
-            *out++ = towlower(*p++);
-        p = path_skip_space(p, end);
-        if (p == end || *p++ != L'=')
-            return WBEM_E_INVALID_OBJECT_PATH;
-        *out++ = L'=';
-        p = path_skip_space(p, end);
-        if (p == end || (*p != L'\'' && *p != L'"'))
-            return WBEM_E_INVALID_OBJECT_PATH;
-        wchar_t quote = *p++;
-        while (p != end && *p != quote) {
-            if (*p == L'\\')
-                p++;
-            if (p == end || *p == 0)
-                return WBEM_E_INVALID_OBJECT_PATH;
-            *out++ = towlower(*p++);
-        }
-        if (p == end || path_skip_space(p + 1, end) != end)
-            return WBEM_E_INVALID_OBJECT_PATH;
+        *key = (wbem_path_key_t){0};
+        return WBEM_S_NO_ERROR;
     }
+
+    if (p == end || *p++ != L'.')
+        return WBEM_E_INVALID_OBJECT_PATH;
+    p = path_skip_space(p, end);
+    if (p == end || (!(towlower(*p) >= L'a' && towlower(*p) <= L'z') && *p != L'_'))
+        return WBEM_E_INVALID_OBJECT_PATH;
+    const wchar_t *name = p;
+    while (p != end && path_name(*p))
+        p++;
+    size_t name_length = (size_t)(p - name);
+    p = path_skip_space(p, end);
+    if (p == end || *p++ != L'=')
+        return WBEM_E_INVALID_OBJECT_PATH;
+    p = path_skip_space(p, end);
+    if (p == end || (*p != L'\'' && *p != L'"'))
+        return WBEM_E_INVALID_OBJECT_PATH;
+
+    wchar_t quote = *p++, *out = value;
+    while (p != end && *p != quote) {
+        if (*p == L'\\')
+            p++;
+        if (p == end || *p == 0)
+            return WBEM_E_INVALID_OBJECT_PATH;
+        *out++ = *p++;
+    }
+    if (p == end || path_skip_space(p + 1, end) != end)
+        return WBEM_E_INVALID_OBJECT_PATH;
     *out = 0;
+    *key = (wbem_path_key_t){name, name_length, value};
     return WBEM_S_NO_ERROR;
+}
+
+/** @brief 按路径既定的大小写折叠规则比较名称片段或解码后的键值。 */
+static bool path_equal(const wchar_t *text, size_t length, const wchar_t *expected)
+{
+    if (length != wcslen(expected))
+        return false;
+    for (size_t i = 0; i < length; i++)
+        if (towlower(text[i]) != towlower(expected[i]))
+            return false;
+    return true;
 }
 
 /**
@@ -191,24 +212,28 @@ static bool image_object(BSTR path, IWbemClassObject **object, HRESULT *result)
     wbem_object_kind_t kind = p == end ? WBEM_OBJECT_CLASS : WBEM_OBJECT_INSTANCE;
     ULONG index = 0;
     if (kind == WBEM_OBJECT_INSTANCE) {
-        wchar_t *identity = common_alloc(((size_t)(end - p) + 1) * sizeof(*identity));
-        *result = path_identity(p, end, identity);
+        wchar_t *value = common_alloc(((size_t)(end - p) + 1) * sizeof(*value));
+        wbem_path_key_t key = {0};
+        *result = path_key(p, end, &key, value);
         if (SUCCEEDED(*result)) {
             *result = WBEM_E_NOT_FOUND;
-            for (; index < wbem_profile_instances(klass); index++) {
-                BSTR fixed = wbem_profile_relpath(klass, index);
-                wchar_t *expected = common_alloc((SysStringLen(fixed) + 1) * sizeof(*expected));
-                path_identity(fixed + wcslen(klass->name), fixed + SysStringLen(fixed), expected);
-                bool equal = !wcscmp(identity, expected);
-                common_free(expected);
-                SysFreeString(fixed);
-                if (equal) {
+            if (key.name == NULL) {
+                if (klass->key_name == NULL)
                     *result = WBEM_S_NO_ERROR;
-                    break;
+            } else if (klass->key_name != NULL && path_equal(key.name, key.name_length, klass->key_name)) {
+                size_t length = wcslen(key.value);
+                ULONG count = wbem_profile_instances(klass);
+                for (; index < count; index++) {
+                    wchar_t expected[32] = {0};
+                    const wchar_t *key_value = wbem_profile_instance_key(klass, index, expected);
+                    if (path_equal(key.value, length, key_value)) {
+                        *result = WBEM_S_NO_ERROR;
+                        break;
+                    }
                 }
             }
         }
-        common_free(identity);
+        common_free(value);
         if (FAILED(*result))
             return true;
     }

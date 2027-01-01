@@ -8,6 +8,8 @@ WinUc 将 Unicorn 仿真与真实 Windows 执行衔接在同一进程、同一�
 
 ## 功能整体与依赖层级
 
+L0 patches 按依赖组织补丁设计。[Unicorn 补丁](modules/L0-patches/unicorn/unicorn.md) 说明 UC 接口和引擎适配，[Wine 补丁](modules/L0-patches/wine/wine.md) 说明固定 Wine 的平台适配。WinUc 后端的实现职责和依赖如下。
+
 | 层 | 职责与交付 | 依赖 |
 |---|---|---|
 | [L3 loader](modules/L3-loader/loader.md) | 解释路径、映像类型、基址、RVA 与启动要求，交付执行输入并负责整体关闭 | runtime、common |
@@ -88,6 +90,7 @@ Windows/Wine 维护真实调用帧、系统转换、callback、异常分派与�
 | 资源 | 所有者与期限 |
 |---|---|
 | GUEST 逻辑 CPU、hooks、实例栈及缓存 | Uc 持有实例资源。停止、返回及继续沿用同一 Uc。关闭撤销 Uc 槽与缓存登记并释放自有资源。 [实例状态](modules/L2-runtime/execute.md#实例状态) |
+| 进程级用户 hook 登记 | WinUc 持有转发参数，安装脚本持有登记句柄并发起卸载。各 Uc 持有本地 hook，Python 绑定持有回调引用。 [进程级用户 hook](modules/L0-patches/unicorn/hook.md#进程级用户-hook) |
 | 线程记录与身份句柄 | HOST 后端静态 TLS 内嵌记录，全局身份链在配对期间借用，GUEST 借用同一 TLS 定位。解除配对时摘链并关闭身份句柄。 [线程登记与回收](modules/L2-runtime/thread.md#线程登记与回收) |
 | 两端环境和唯一 HOST 现场 | context 配对环境持有。普通交接保存实际 HOST 续行，Suspend 成功后保存被中断现场。 [配对环境](modules/L2-runtime/context.md#配对环境建立与回收) · [HOST 现场](modules/L2-runtime/context.md#host-现场的唯一存储) |
 | 固定样本 TLS 寻址数组 | 每线程按需建立一次，供仿真 TEB 使用，跨 Uc 关闭保留。Windows 持有系统 TLS 根、索引和模块块，动态 TLS、FLS 沿系统期限。 [静态 TLS 寻址视图](modules/L2-runtime/thread.md#静态-tls-寻址视图) |

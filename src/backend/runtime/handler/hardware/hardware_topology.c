@@ -194,8 +194,9 @@ static DWORD ex_size(LOGICAL_PROCESSOR_RELATIONSHIP kind)
  * @brief 以本 ABI 的 Windows 扩展拓扑布局编码一条记录。
  * @param r 待编码记录，缓存规格由画像持有。
  * @param e 输出位置，至少有 ex_size(r->kind) 字节。
+ * @return 当前记录的实际字节数。
  */
-static void ex_record(const topo_record_t *r, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e)
+static DWORD ex_record(const topo_record_t *r, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e)
 {
     DWORD size = ex_size(r->kind); memset(e, 0, size); e->Relationship = r->kind; e->Size = size;
     const WORD group_count = 1;
@@ -223,6 +224,7 @@ static void ex_record(const topo_record_t *r, SYSTEM_LOGICAL_PROCESSOR_INFORMATI
         ((BYTE *)&e->Processor)[1] = r->efficiency;
         e->Processor.GroupCount = group_count; e->Processor.GroupMask[0].Mask = (KAFFINITY)r->mask;
     }
+    return size;
 }
 /**
  * @brief 以本 ABI 的 Windows 旧式拓扑布局编码一条记录。
@@ -240,23 +242,38 @@ static void legacy_record(const topo_record_t *r, SYSTEM_LOGICAL_PROCESSOR_INFOR
     } else if (r->kind == RelationNumaNode) e->NumaNode.NodeNumber = 0;
 }
 /**
- * @brief 选择拓扑记录，按当前 ABI 编码并累加记录字节数。
+ * @brief 生成本次拓扑记录，交付所需长度及容量允许的完整输出。
  * @param ex 选择扩展记录，否则生成旧式记录。
  * @param relation 扩展记录的筛选条件。
- * @param out 输出缓冲区或 NULL，NULL 时只计算容量。
- * @return 写入或所需的字节数。
+ * @param out 接收完整记录的输出缓冲区，可为 NULL。
+ * @param capacity 输出缓冲区容量，单位为字节。
+ * @param returned 可选，在写记录前接收所需字节数。
+ * @return 所需字节数。
  */
-uint64_t HARDWARE_TOPOLOGY_FN(topology_write)(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, BYTE *out)
+ULONG HARDWARE_TOPOLOGY_FN(topology_write)(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation,
+    BYTE *out, ULONG capacity, PULONG returned)
 {
     /* Six records per core plus package/node/group cover the fixed 16-core profile. */
-    topo_record_t records[104] = {0}; uint64_t count = topo_build(ex, records), offset = 0;
+    topo_record_t records[104] = {0};
+    uint64_t count = topo_build(ex, records);
+    const ULONG legacy_size = sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION);
+    ULONG required = 0;
     for (uint64_t i = 0; i < count; ++i) {
         if (ex && !relation_selects(relation, records[i].kind)) continue;
-        if (out) {
-            if (ex) ex_record(&records[i], (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(out + offset));
-            else legacy_record(&records[i], (SYSTEM_LOGICAL_PROCESSOR_INFORMATION *)(out + offset));
-        }
-        offset += ex ? ex_size(records[i].kind) : sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION);
+        required += ex ? ex_size(records[i].kind) : legacy_size;
     }
-    return offset;
+    if (returned) *returned = required;
+    if (!out || capacity < required) return required;
+
+    ULONG offset = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        if (ex) {
+            if (relation_selects(relation, records[i].kind))
+                offset += ex_record(&records[i], (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(out + offset));
+        } else {
+            legacy_record(&records[i], (SYSTEM_LOGICAL_PROCESSOR_INFORMATION *)(out + offset));
+            offset += legacy_size;
+        }
+    }
+    return required;
 }

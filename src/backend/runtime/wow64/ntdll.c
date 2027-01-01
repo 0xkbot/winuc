@@ -17,6 +17,7 @@ NTSTATUS (NTAPI *wow64_amd64_nt_flush_icache)(HANDLE, PVOID, SIZE_T);
 NTSTATUS (NTAPI *wow64_amd64_nt_write_file)(HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID,
     PIO_STATUS_BLOCK, PVOID, ULONG, PLARGE_INTEGER, PULONG);
 NTSTATUS (NTAPI *wow64_amd64_nt_terminate_process)(HANDLE, NTSTATUS);
+void (NTAPI *wow64_amd64_rtl_raise_status)(NTSTATUS);
 BOOL (NTAPI *wow64_amd64_rtl_query_performance_counter)(LARGE_INTEGER *);
 void (NTAPI *wow64_amd64_rtl_acquire_lock)(SRWLOCK *);
 void (NTAPI *wow64_amd64_rtl_release_lock)(SRWLOCK *);
@@ -122,6 +123,7 @@ static void ntdll_init(void)
         / sizeof(RUNTIME_FUNCTION));
     if (!add_table(wow64_functions_begin, count, (uintptr_t)&__ImageBase))
         wow64_amd64_failure_status("RtlAddFunctionTable", (NTSTATUS)0xc0000001u);
+    wow64_amd64_rtl_raise_status = wow64_amd64_ntdll_export("RtlRaiseStatus");
 }
 
 /**

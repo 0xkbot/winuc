@@ -48,13 +48,6 @@ bool api_match_syscall(uint32_t number, api_export_t *result);
  * @note 在 HOST 初始化时、GUEST 执行前调用。无项目锁、非 VEH，系统或资源失败沿 common 致命边界。
  */
 void api_init(void);
-/** @brief 替换后续 GUEST DLL 装载通知使用的监控选择。
- * @param modules 提供 NUL 结尾的 DLL 名或完整路径，调用内复制。
- * @param count 要复制的条数，零清空选择。
- * @note 接管构造时由当前 HOST 调用。无项目锁、非 VEH。
- */
-void api_monitor_modules(const wchar_t *const *modules, size_t count);
-
 /** @brief 登记已取得的 COM 方法所属模块和相对位置。
  * @param methods handler 持有的进程期静态函数项数组，API 保留元素地址。
  * @param count 输入数组条数，尚无目标地址的项不发布。

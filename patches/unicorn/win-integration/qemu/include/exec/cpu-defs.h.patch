@@ -1,8 +1,8 @@
 diff --git a/qemu/include/exec/cpu-defs.h b/qemu/include/exec/cpu-defs.h
-index 5c11015..c4a9396 100644
+index 5c11015..11b4038 100644
 --- a/qemu/include/exec/cpu-defs.h
 +++ b/qemu/include/exec/cpu-defs.h
-@@ -141,6 +141,10 @@ typedef struct CPUIOTLBEntry {
+@@ -141,6 +141,11 @@ typedef struct CPUIOTLBEntry {
       */
      hwaddr addr;
      MemTxAttrs attrs;
@@ -10,6 +10,7 @@ index 5c11015..c4a9396 100644
 +    uint64_t win_size;
 +    uint8_t win_fetch; /* memory_access_fetch_t; consumed only by WinUc. */
 +    uint8_t win_page; /* memory_access_page_t; consumed only by WinUc. */
++    bool win_redirect; /* TEB or shared page in this fill. */
  } CPUIOTLBEntry;
  
  /*

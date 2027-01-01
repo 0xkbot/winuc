@@ -1,0 +1,14 @@
+diff --git a/bindings/python/unicorn/__init__.py b/bindings/python/unicorn/__init__.py
+index a93e12a..dd99ad4 100644
+--- a/bindings/python/unicorn/__init__.py
++++ b/bindings/python/unicorn/__init__.py
+@@ -1,4 +1,9 @@
+ # Forwarding defs for compatibility
++import sys as _sys
++
+ from . import arm_const, arm64_const, mips_const, sparc_const, m68k_const, x86_const, riscv_const, s390x_const, tricore_const
+ from .unicorn_const import *
+ from .unicorn import Uc, ucsubclass, uc_version, uc_arch_supported, version_bind, debug, UcError, __version__
++
++if _sys.platform == 'win32' and _sys.version_info.major >= 3:
++    from .unicorn import monitor_modules_add, monitor_modules_remove

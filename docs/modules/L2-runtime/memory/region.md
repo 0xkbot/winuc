@@ -223,8 +223,6 @@ region 的内部对象按承载 ABI 使用原生布局；地址数值保留实�
 
 ## WoW64 扩展的分表与回收
 
-独立 AMD64 目标 [`test_wow64_region`](../../../guide.md#windows-与-wine-功能回归) 同时编译 `memory/region.c` 和 `wow64/memory/region.c`，前者持有低表，后者持有高表。两表均使用该目标链接的 `ucwin_backend` 提供的 `common_alloc` 和 `common_free`。输入的地址和长度都是数值，无需在进程中实际映射相应地址。该目标只覆盖双表元数据，不包含跨位数接入或混合执行。
-
 ### 双表元数据接口
 
 PE32 产品使用 4 GiB 分表。低表由原 `region.c` 持有，高表由 AMD64 `wow64/memory/region.c` 持有。当前调用点在表边界分发范围，同位数的表直接调用，另一张表的非空范围经固定 ABI 交付。表内算法与各表的发布及回收独立。跨 ABI 传递完整地址和属性值，调用方取得枚举副本后即可结束表借用。PE32+ 使用本构建的原表。
@@ -258,8 +256,8 @@ bool wow64_amd64_region_lookup_span(gaddr_t address, gaddr_t limit, region_info_
 /* AMD64 HOST 查询高表；独立 AMD64 测试在两张表中按起址分流。 */
 uint64_t wow64_amd64_region_access_segment(gaddr_t address, uint64_t size,
     bool * managed, region_execute_t * current_x);
-region_info_t * wow64_call_amd64_region_snapshot(bool include_high, uint64_t * count);
-region_info_t * wow64_amd64_region_snapshot(bool include_high, uint64_t * count);
+region_info_t * wow64_call_amd64_region_snapshot(uint64_t * count);
+region_info_t * wow64_amd64_region_snapshot(uint64_t * count);
 ```
 
 ```c
@@ -285,7 +283,7 @@ static bool wow64_low_lookup_span(gaddr_t address, gaddr_t limit, region_info_t 
 
 单地址和区间查询按起址选表。PE32 在 x86 帧直接查询低表，通过固定 ABI 向 AMD64 查询高表。命中时 `region_lookup_span` 返回实际块属性和末端。访问视图在完成系统页查询的 ABI 内读取同一地址所属表，取得 `managed/current_x` 一致的连续长度。两种区间查询的命中段和缺口都止于本表地址域上界。独立 AMD64 测试目标在其同位数的两张表上分流。
 
-`wow64_call_amd64_region_snapshot(false, count)` 直接取得 `region_table_snapshot(false, 0, count)` 的低表快照。枚举两表时，先无锁借用高表，将该版本的块数作为 `tail_count` 传给 `region_table_snapshot(false, tail_count, count)`。低表一次分配整个数组，复制可见块并结束低表借用。随后从同一高表版本按值填入数组尾部，将高表条目计入 `*count`，归还高表借用。
+PE32 在 x86 逻辑模式直接取得 `region_table_snapshot(false, 0, count)` 的低表快照。在 AMD64 逻辑模式通过 `wow64_call_amd64_region_snapshot(count)` 枚举两表。AMD64 先无锁借用高表，将该版本的块数作为 `tail_count` 传给 `region_table_snapshot(false, tail_count, count)`。低表一次分配整个数组，复制可见块并结束低表借用。随后从同一高表版本按值填入数组尾部，将高表条目计入 `*count`，归还高表借用。
 
 两表只读借用可重叠，各表独立取值，不保证跨表的同一时点视图。输出按地址升序先低后高，跨表相邻块不合并。返回的 `region_info_t` 数组独立于后续变更，由调用方用 `common_free` 释放。
 

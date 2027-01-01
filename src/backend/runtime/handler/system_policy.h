@@ -111,12 +111,9 @@ static NTSTATUS system_write_debugger(PVOID info, ULONG length, PULONG returned)
 static NTSTATUS system_nt_topology(bool extended, LOGICAL_PROCESSOR_RELATIONSHIP relation,
     PVOID info, ULONG length, PULONG returned)
 {
-    ULONG required = (ULONG)SYSTEM_TOPOLOGY_WRITE(extended, relation, NULL);
-    if (returned)
-        *returned = required;
+    ULONG required = SYSTEM_TOPOLOGY_WRITE(extended, relation, info, length, returned);
     if (length < required)
         return (NTSTATUS)0xc0000004u;
-    SYSTEM_TOPOLOGY_WRITE(extended, relation, info);
     SYSTEM_TRACE("处理器拓扑画像生成：bytes=%lu", required);
     return 0;
 }

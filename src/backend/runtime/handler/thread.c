@@ -131,7 +131,10 @@ static NTSTATUS thread_context(uc_engine *uc, CONTEXT *guest, bool output)
  * @brief 在原系统挂起成功后，将已配对目标线程的 GUEST 逻辑现场安装为实际线程现场。
  * @param thread 目标 Windows 线程句柄。
  */
-static void thread_suspend_guest(HANDLE thread)
+#if defined(_WIN64)
+static
+#endif
+void thread_suspend_guest(HANDLE thread)
 {
     runtime_thread_record_t *record = runtime_thread_find(thread);
     if (record && record->uc) {
@@ -145,7 +148,10 @@ static void thread_suspend_guest(HANDLE thread)
  * @brief 在实际恢复调用前安装已配对目标线程的 HOST 续行现场。
  * @param thread 目标 Windows 线程句柄。
  */
-static void thread_resume_host(HANDLE thread)
+#if defined(_WIN64)
+static
+#endif
+void thread_resume_host(HANDLE thread)
 {
     runtime_thread_record_t *record = runtime_thread_find(thread);
     if (record && record->uc) context_switch(record, NULL);
@@ -382,29 +388,9 @@ static api_export_define_t ntdll_exports[THREAD_NTDLL_ORDINARY_COUNT] = {
 API_EXPORT_MODULE(L"ntdll.dll", ntdll_exports);
 
 #if !defined(_WIN64)
-void wow64_x86_thread_suspend(HANDLE thread);
-void wow64_x86_thread_resume(HANDLE thread);
 void *wow64_x86_thread_uc(HANDLE thread);
 void wow64_x86_thread_cpu_get(void *uc, runtime_cpu_state_t *cpu, uint64_t *debug);
 void wow64_x86_thread_cpu_set(void *uc, const runtime_cpu_state_t *cpu, const uint64_t *debug);
-
-/**
- * @brief 供 WoW64 调用链在实际挂起后从 x86 侧安装目标 GUEST 现场。
- * @param thread 目标 Windows 线程句柄。
- */
-void wow64_x86_thread_suspend(HANDLE thread)
-{
-    thread_suspend_guest(thread);
-}
-
-/**
- * @brief 供 WoW64 调用链在实际恢复前从 x86 侧安装目标 HOST 现场。
- * @param thread 目标 Windows 线程句柄。
- */
-void wow64_x86_thread_resume(HANDLE thread)
-{
-    thread_resume_host(thread);
-}
 
 /**
  * @brief 从 x86 侧定位与系统线程配对的 Uc。

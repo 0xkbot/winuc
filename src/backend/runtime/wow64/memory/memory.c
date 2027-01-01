@@ -133,43 +133,8 @@ void wow64_amd64_memory_write(gaddr_t address, const void * bytes, uint64_t size
     memcpy((void *)address, bytes, size);
 }
 
-/**
- * @brief 在 AMD64 SEH 帧内执行复制并在帧退出时恢复临时保护。
- * @param address 实际访问起址。
- * @param bytes 读取的目标缓冲或写入的来源缓冲。
- * @param size 复制字节数。
- * @param write 为真时写入地址，否则从地址读出。
- * @param temporary 临时保护，零表示沿现有保护复制。
- * @return 完成、复制期间发生异常或改权失败而尚未开始。
- */
-memory_copy_result_t wow64_amd64_memory_copy(gaddr_t address, void * bytes, uint64_t size,
-    bool write, DWORD temporary)
-{
-    gaddr_t protection_base = address;
-    uint64_t protection_size = size;
-    DWORD old = 0;
-    if (temporary && wow64_amd64_memory_protect(&protection_base, &protection_size,
-        temporary, &old) < 0) return MEMORY_COPY_UNAVAILABLE;
-
-    memory_copy_result_t result = MEMORY_COPY_FAULT;
-    __try {
-        __try {
-            if (write) memcpy((void *)address, bytes, size);
-            else memcpy(bytes, (const void *)address, size);
-            result = MEMORY_COPY_COMPLETE;
-        } __except(EXCEPTION_EXECUTE_HANDLER) {
-            result = MEMORY_COPY_FAULT;
-        }
-    } __finally {
-        if (temporary) {
-            DWORD ignored = 0;
-            NTSTATUS status = wow64_amd64_memory_protect(&protection_base,
-                &protection_size, old | ((old & 0xf0) ? PAGE_TARGETS_NO_UPDATE : 0), &ignored);
-            if (status < 0) wow64_amd64_failure_status("NtProtectVirtualMemory(mem restore)", status);
-        }
-    }
-    return result;
-}
+#define MEMORY_COPY_AMD64
+#include "backend/runtime/memory/memory_copy.h"
 
 /**
  * @brief 在真实 AMD64 地址以给定宽度执行一次原子比较交换。

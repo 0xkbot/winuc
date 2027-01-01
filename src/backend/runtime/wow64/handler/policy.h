@@ -59,10 +59,13 @@ bool wow64_amd64_hardware_device_output(ULONG control, const void *input, ULONG 
  * @brief 按 AMD64 SDK 布局生成固定逻辑处理器拓扑。
  * @param ex 是否使用可变长扩展布局。
  * @param relation 扩展查询的关系筛选。
- * @param out 输出起址，空指针用于取得容量。
- * @return 选定拓扑布局的总字节数。
+ * @param out 接收完整记录的输出缓冲区，可为 NULL。
+ * @param capacity 输出缓冲区容量，单位为字节。
+ * @param returned 可选，在写记录前接收所需字节数。
+ * @return 所需字节数，容量不足时只交付长度。
  */
-uint64_t wow64_amd64_hardware_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation, BYTE *out);
+ULONG wow64_amd64_hardware_topology_write(bool ex, LOGICAL_PROCESSOR_RELATIONSHIP relation,
+    BYTE *out, ULONG capacity, PULONG returned);
 /**
  * @brief 判断处理器关系是否属于固定画像支持的拓扑类型。
  * @param relation SDK 逻辑处理器关系。

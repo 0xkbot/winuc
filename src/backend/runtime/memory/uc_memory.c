@@ -13,6 +13,7 @@
 #include "backend/runtime/time.h"
 #include "backend/runtime/wow64/context/context.h"
 #include "backend/runtime/wow64/memory/memory.h"
+#include "memory_copy.h"
 
 /** @brief 将实际页面状态与样本执行分类合成为 Unicorn 可见权限。
  * @param state Windows 页面提交状态。
@@ -68,17 +69,6 @@ static bool includes_page(const gaddr_t * pages, unsigned count, gaddr_t page)
     return false;
 }
 
-/** @brief 按本线程实际 TEB 位置查询页面是否承载需要改道的字段。
- * @param page 需要查询的页对齐地址。
- * @return 页地址属于所求列表时为 true。
- */
-bool memory_access_teb_page(gaddr_t page)
-{
-    gaddr_t pages[TEB_REDIRECT_PAGES] = {0};
-    teb_redirect_pages(pages);
-    return includes_page(pages, ARRAYSIZE(pages), page);
-}
-
 /** @brief 将区段截短在当前 TEB 或共享页改道属性的边界。
  * @param address 本轮访问的起始地址。
  * @param size 区段的最大字节数。
@@ -105,54 +95,51 @@ static uint64_t redirect_segment(gaddr_t address, uint64_t size, bool * redirect
     return length;
 }
 
-/** @brief 结合系统区段、region 与改道状态形成连续访存和取指视图。
+/** @brief 查询实际页面属性及所属执行分类的连续区间。
  * @param address 查询起始地址。
- * @param info 接收实际 Windows 区段信息。
- * @param current_x 接收 region 当前执行分类。
- * @return 用于仿真访存和执行分发的按值视图。
+ * @param info 成功时接收实际 Windows 区段信息。
+ * @param length 成功时接收可使用同一执行分类的连续字节数。
+ * @param managed 成功时接收是否命中受管范围。
+ * @param current_x 成功时接收 region 当前执行分类。
+ * @return 实际系统查询状态。
  */
-static memory_access_view_t memory_view_query(gaddr_t address,
-    MEMORY_BASIC_INFORMATION64 * info, region_execute_t * current_x)
+static NTSTATUS memory_query_region(gaddr_t address, MEMORY_BASIC_INFORMATION64 *info,
+    uint64_t *length, bool *managed, region_execute_t *current_x)
 {
-    bool managed = false;
-    uint64_t length = 0;
 #if !defined(_WIN64)
-    if (address > UINTPTR_MAX) {
-        NTSTATUS status = wow64_call_amd64_memory_query_segment(address, info, &length, &managed, current_x);
-        if (status < 0)
-            trace_failure_fatal("runtime_failure operation=NtQueryVirtualMemory status=0x%08x", (unsigned)status);
-    } else
+    if (address > UINTPTR_MAX)
+        return wow64_call_amd64_memory_query_segment(address, info, length, managed, current_x);
 #endif
-    {
-        memory_query_information(address, info);
-        length = info->RegionSize - (address - info->BaseAddress);
-        length = region_access_segment(address, length, &managed, current_x);
+    NTSTATUS status = memory_query_information(address, info);
+    if (status >= 0) {
+        uint64_t remaining = info->RegionSize - (address - info->BaseAddress);
+        *length = region_access_segment(address, remaining, managed, current_x);
     }
-    memory_access_view_t view = {.base = address,
-        .rw = view_perms(info->State, info->Protect, REGION_EXECUTE_NONE)};
-    view.size = redirect_segment(address, length, &view.redirect);
-    if (info->State != MEM_COMMIT) view.page = MEMORY_ACCESS_PAGE_UNCOMMITTED;
-    else if (info->Protect & PAGE_GUARD) view.page = MEMORY_ACCESS_PAGE_GUARD;
-    else if ((info->Protect & 0xffu) == PAGE_EXECUTE) view.page = MEMORY_ACCESS_PAGE_EXECUTE_ONLY;
-
-    if (!managed) view.fetch = MEMORY_ACCESS_FETCH_NATIVE;
-    else if (view.page == MEMORY_ACCESS_PAGE_GUARD) view.fetch = MEMORY_ACCESS_FETCH_GUARD;
-    else if (view.page == MEMORY_ACCESS_PAGE_UNCOMMITTED || (info->Protect & PAGE_NOACCESS)
-             || *current_x == REGION_EXECUTE_NONE)
-        view.fetch = MEMORY_ACCESS_FETCH_FAULT;
-    else view.fetch = MEMORY_ACCESS_FETCH_EMULATE;
-    return view;
+    return status;
 }
 
-/** @brief 读取仿真器消费的连续访存视图及取指决策。
- * @param address 本次 GUEST 查询起点。
- * @return 该地址开始的访问视图。
- */
+/** @brief 读取仿真器消费的连续访存视图及取指决策。 */
 memory_access_view_t memory_access_query(gaddr_t address)
 {
     MEMORY_BASIC_INFORMATION64 info = {0};
     region_execute_t current_x = REGION_EXECUTE_NONE;
-    return memory_view_query(address, &info, &current_x);
+    bool managed = false;
+    uint64_t length = 0;
+    memory_require_query(memory_query_region(address, &info, &length, &managed, &current_x));
+    memory_access_view_t view = {.base = address,
+        .rw = view_perms(info.State, info.Protect, REGION_EXECUTE_NONE)};
+    view.size = redirect_segment(address, length, &view.redirect);
+    if (info.State != MEM_COMMIT) view.page = MEMORY_ACCESS_PAGE_UNCOMMITTED;
+    else if (info.Protect & PAGE_GUARD) view.page = MEMORY_ACCESS_PAGE_GUARD;
+    else if ((info.Protect & 0xffu) == PAGE_EXECUTE) view.page = MEMORY_ACCESS_PAGE_EXECUTE_ONLY;
+
+    if (!managed) view.fetch = MEMORY_ACCESS_FETCH_NATIVE;
+    else if (view.page == MEMORY_ACCESS_PAGE_GUARD) view.fetch = MEMORY_ACCESS_FETCH_GUARD;
+    else if (view.page == MEMORY_ACCESS_PAGE_UNCOMMITTED || (info.Protect & PAGE_NOACCESS)
+             || current_x == REGION_EXECUTE_NONE)
+        view.fetch = MEMORY_ACCESS_FETCH_FAULT;
+    else view.fetch = MEMORY_ACCESS_FETCH_EMULATE;
+    return view;
 }
 
 #if !defined(_WIN64)
@@ -257,42 +244,6 @@ void memory_access_redirect_write(uint64_t address, unsigned size, uint64_t valu
     } else memory_write(address, &value, 1);
 }
 
-/** @brief 复制真实内存区段，必要时临时取得权限并在系统收尾中恢复。
- * @param address 真实内存起始地址。
- * @param buffer 公开 UC 路径的 HOST 缓冲区。
- * @param length 本次复制的字节数。
- * @param write 为 true 写入真实内存，否则读到 buffer。
- * @param temporary 临时 Windows 保护，零表示保持当前保护。
- * @return 区分临时改权失败、复制完成或访问异常。
- */
-static memory_copy_result_t memory_copy(gaddr_t address, void * buffer, uint64_t length,
-    bool write, DWORD temporary)
-{
-#if !defined(_WIN64)
-    if (memory_range_exceeds_pe32(address, length))
-        return wow64_call_amd64_memory_copy(address, buffer, length, write, temporary);
-#endif
-    DWORD old = 0;
-    if (temporary && !VirtualProtect((void *)(uintptr_t)address, (SIZE_T)length, temporary, &old))
-        return MEMORY_COPY_UNAVAILABLE;
-    memory_copy_result_t result = MEMORY_COPY_FAULT;
-    __try {
-        __try {
-            if (write) memcpy((void *)(uintptr_t)address, buffer, (size_t)length);
-            else memcpy(buffer, (const void *)(uintptr_t)address, (size_t)length);
-            result = MEMORY_COPY_COMPLETE;
-        } __except(EXCEPTION_EXECUTE_HANDLER) { result = MEMORY_COPY_FAULT; }
-    } __finally {
-        if (temporary) {
-            DWORD ignored = 0;
-            if (!VirtualProtect((void *)(uintptr_t)address, (SIZE_T)length,
-                old | ((old & 0xf0) ? PAGE_TARGETS_NO_UPDATE : 0), &ignored))
-                trace_failure_fatal("runtime_failure operation=VirtualProtect(mem restore) error=%u", (unsigned)GetLastError());
-        }
-    }
-    return result;
-}
-
 /** @brief 刷新已写入地址范围的真实处理器指令缓存。
  * @param address 写入范围的起始地址。
  * @param size 写入范围的字节数。
@@ -309,63 +260,68 @@ static bool memory_flush_written(gaddr_t address, uint64_t size)
 /** @brief 按真实页面区段完成 UC 读写，在写入尝试完成后更新执行缓存。
  * @param uc 写路径消费缓存变更请求的当前 Uc。
  * @param address 本次内存访问的起始地址。
- * @param prot 要遵守的 UC 权限位，零允许临时改权。
+ * @param prot 虚拟访存要遵守的 UC 权限位。
  * @param bytes 调用方接收或提供字节的 HOST 缓冲区。
  * @param size 请求读写的字节数。
  * @param write 为 true 时写入真实内存，为 false 时读到 bytes。
+ * @param virtual_access 为 true 时先消费单一请求权限。
  * @return UC_ERR_OK 或实际权限、复制、缓存刷新错误对应的 UC 状态。
  */
-uc_err uc_memory_access(uc_engine * uc, uint64_t address, uint32_t prot,
-    void * bytes, uint64_t size, bool write)
+uc_err uc_memory_access(uc_engine * uc, uint64_t address, uc_prot prot,
+    void * bytes, uint64_t size, bool write, bool virtual_access)
 {
+    if (virtual_access && prot != UC_PROT_READ && prot != UC_PROT_WRITE && prot != UC_PROT_EXEC)
+        return UC_ERR_ARG;
+
     BYTE * buffer = bytes;
-    for (uint64_t end = address + size; address < end;) {
+    uc_err unmapped = write ? UC_ERR_WRITE_UNMAPPED : UC_ERR_READ_UNMAPPED;
+    while (size) {
         MEMORY_BASIC_INFORMATION64 info = {0};
         region_execute_t current_x = REGION_EXECUTE_NONE;
-        memory_access_view_t view = memory_view_query(address, &info, &current_x);
-        uint64_t length = view.size < end - address ? view.size : end - address;
-        uint32_t perms = view_perms(info.State, info.Protect, current_x);
-        if (prot && (perms & prot) != prot)
+        bool managed = false;
+        uint64_t length = 0;
+        NTSTATUS status = virtual_access
+            ? memory_query_region(address, &info, &length, &managed, &current_x)
+            : memory_query_information(address, &info);
+        if (status == (NTSTATUS)STATUS_INVALID_PARAMETER) return unmapped;
+        memory_require_query(status);
+        if (!virtual_access) length = info.RegionSize - (address - info.BaseAddress);
+        if (length > size) length = size;
+
+        if (virtual_access && !(view_perms(info.State, info.Protect, current_x) & prot))
             return prot == UC_PROT_WRITE ? UC_ERR_WRITE_PROT
                 : prot == UC_PROT_EXEC ? UC_ERR_FETCH_PROT : UC_ERR_READ_PROT;
-        if (info.State != MEM_COMMIT) return write ? UC_ERR_WRITE_UNMAPPED : UC_ERR_READ_UNMAPPED;
-        DWORD required = write ? UC_PROT_WRITE : UC_PROT_READ;
+        if (info.State != MEM_COMMIT) return unmapped;
+
+        uint32_t required = write ? UC_PROT_WRITE : UC_PROT_READ;
+        uint32_t actual = view_perms(info.State, info.Protect, REGION_EXECUTE_NONE);
         DWORD temporary = 0;
-        if (!prot && (view.rw & required) != required) {
+        if (!(actual & required)) {
             temporary = write ? (info.Type == MEM_MAPPED || info.Type == MEM_IMAGE)
                 && !(info.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) ? PAGE_WRITECOPY : PAGE_READWRITE : PAGE_READONLY;
         }
-        memory_copy_result_t copied = memory_copy(address, buffer, length, write, temporary);
+        memory_copy_result_t copied = uc_memory_copy_segment(address, buffer, length, write, temporary);
         if (write && copied != MEMORY_COPY_UNAVAILABLE) {
             runtime_cache_invalidate(address, length);
             runtime_cache_sync(uc);
-            if (!memory_flush_written(address, length)) return UC_ERR_WRITE_UNMAPPED;
+            if (!memory_flush_written(address, length)) return unmapped;
         }
-        if (copied != MEMORY_COPY_COMPLETE) return write ? UC_ERR_WRITE_UNMAPPED : UC_ERR_READ_UNMAPPED;
-        address += length; buffer += (size_t)length;
+        if (copied != MEMORY_COPY_COMPLETE) return unmapped;
+        address += length;
+        buffer += (size_t)length;
+        size -= length;
     }
     return UC_ERR_OK;
 }
 
-/** @brief 将公开映射请求按固定地址交给脚本内存分配。
- * @param uc 取得保留范围归属的 Uc。
- * @param address 请求的映射首址。
- * @param size 请求映射的字节数。
- * @param perms 交给真实语义转换的 UC 权限位。
- * @return 脚本范围映射返回的 UC 状态。
- */
-uc_err uc_memory_map(uc_engine * uc, uint64_t address, uint64_t size, uint32_t perms)
-{ return memory_script_map(uc, address, size, perms); }
 /** @brief 提交 Windows 改权，在实际页对齐范围内完成 NX 与 region 发布。
- * @param uc 发起公开调用的实例，实际改权按进程范围处理。
  * @param address 请求改权的起始地址。
  * @param size 请求改权的字节数。
  * @param perms 要转换为 Windows 保护的 UC 权限。
  * @return 改权成功为 UC_ERR_OK，系统拒绝为 UC_ERR_ARG。
  */
-uc_err uc_memory_protect(uc_engine * uc, uint64_t address, uint64_t size, uint32_t perms)
+uc_err uc_memory_protect(uint64_t address, uint64_t size, uint32_t perms)
 {
-    (void)uc;
     DWORD old = 0, protection = memory_uc_protection(perms);
     if (!memory_protect_range(address, size, protection, &old)) return UC_ERR_ARG;
     uint64_t begin = address & ~(uint64_t)(common_page_size - 1);
@@ -373,15 +329,6 @@ uc_err uc_memory_protect(uc_engine * uc, uint64_t address, uint64_t size, uint32
     memory_commit_protection(begin, end - begin, protection);
     return UC_ERR_OK;
 }
-/** @brief 将公开解除映射请求交由逐段取消提交实现处理。
- * @param uc 发起公开调用的实例，实际取消提交按进程范围处理。
- * @param address 请求取消提交的首址。
- * @param size 请求取消提交的字节数。
- * @return 脚本取消提交路径返回的 UC 状态。
- */
-uc_err uc_memory_unmap(uc_engine * uc, uint64_t address, uint64_t size)
-{ (void)uc; return memory_script_unmap(address, size); }
-
 /** @brief 将 region 快照与真实 Windows 页面区段取交集，按 UC 格式输出。
  * @param uc 提供枚举时的 GUEST 逻辑模式。
  * @param regions 成功时接收调用方持有的 UC 区段数组。
@@ -399,7 +346,7 @@ uc_err uc_memory_regions(uc_engine * uc, uc_mem_region ** regions, uint32_t * co
         const region_info_t * block = &snapshot[i];
         for (gaddr_t p = block->base, end = p + block->size; p < end;) {
             MEMORY_BASIC_INFORMATION64 info = {0};
-            memory_query_information(p, &info);
+            memory_require_query(memory_query_information(p, &info));
             gaddr_t stop = info.BaseAddress + info.RegionSize;
             if (stop > end) stop = end;
             if (used == capacity) {

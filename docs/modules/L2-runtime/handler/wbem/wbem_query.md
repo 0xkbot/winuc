@@ -99,7 +99,8 @@ void wbem_query_add_ref(wbem_query_t * query);
  * 不持项目锁，不调用 provider/sink；不产生等待结果或转移静态类所有权。 */
 void wbem_query_release(wbem_query_t * query);
 /* 成功输出的 VARIANT 归 caller VariantClear；发布后的读取不依赖 env 当前层。 */
-bool wbem_query_value(wbem_query_t * query, ULONG instance_index, LPCWSTR property, VARIANT * value, CIMTYPE * type);
+void wbem_query_property_value(const wbem_query_t * query, ULONG instance_index,
+    const wbem_property_t * property, VARIANT * value);
 /* 对完整固定候选求值；返回是否匹配，不受投影影响，不创建 COM 对象。
  * query/节点仅本次借用，内部临时 VARIANT 在求值结束时清理；无项目锁、非 VEH。 */
 bool wbem_query_matches(wbem_query_t * query, ULONG instance_index);
@@ -164,6 +165,8 @@ parse_head 负责识别类头：它先使用同一 lexer 找到 FROM 类名，�
 SELECT 范围保持单类 FROM、* / 属性投影、括号、AND / OR / NOT、关系比较、LIKE（% / _ / 字符集合与范围）、IS [NOT] NULL、布尔/字符串/整数/浮点常量和属性比较。字符串比较不区分大小写；NULL 使用三值逻辑；未定义属性按 NULL 求值。解析器消费完整 BSTR；无法执行画像表达式语义时经 common 终止，不把查询发送给宿主并等待其接受。
 
 条件求值直接读取完整固定实例，投影只决定已交付对象的可见字段。因此，__PROPERTY_COUNT 在筛选时表示完整属性数，交付后表示投影属性数。Skip 不创建对象。ProcessorId 只从原调用方的当前 Uc 捕获一次，其后跨线程使用时只复制该值；其 CIMTYPE 始终读取静态属性定义，不随查询计划另存。
+
+条件求值按名称取得普通属性或系统字段。结果对象构造已持有普通属性定义，直接按定义取值。普通属性的两条取值路径共享 query 的 ProcessorId 捕获值和 profile 的画像值生成。
 
 属性求值只消费固定画像生成的三种 VARIANT 表示：字符串和 uint64 使用 VT_BSTR，布尔使用 VT_BOOL，其余画像整数使用 VT_I4；uint64 的数值解码及 VT_I4 的有无符号解释由同一属性定义的 CIMTYPE 决定。数字常量直接形成内部数值，NULL 常量及未定义属性直接形成内部 NULL，不经属性 VARIANT 解码。
 

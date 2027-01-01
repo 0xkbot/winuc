@@ -172,15 +172,12 @@ uint64_t wow64_amd64_region_access_segment(gaddr_t address, uint64_t size,
 }
 
 /**
- * @brief 复制低表，按需要追加高表并按地址返回。
- * @param include_high 是否纳入高表范围。
+ * @brief 复制低表和高表并按地址返回。
  * @param count 接收有效记录数。
  * @return PE32 所有者或独立构建分配的数组，由调用方使用 common_free 释放。
  */
-region_info_t * wow64_amd64_region_snapshot(bool include_high, uint64_t * count)
+region_info_t * wow64_amd64_region_snapshot(uint64_t *count)
 {
-    if (!include_high) return REGION_LOW_SNAPSHOT(false, 0, count);
-
     const region_index_t * high = REGION_TABLE_BORROW();
     region_info_t * copy = REGION_LOW_SNAPSHOT(false, high->count, count);
     for (uint64_t i = 0; i < high->count; ++i)

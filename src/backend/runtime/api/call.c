@@ -15,7 +15,6 @@
 #if !defined(_WIN64)
 #include "backend/runtime/wow64/api/api.h"
 #endif
-#include <math.h>
 #include <stdio.h>
 #include "syscall_entry.h"
 
@@ -35,78 +34,6 @@ typedef struct call_pending {
     gaddr_t return_pc; /* 用于日志匹配的真实帧返回地址或 syscall 原续行。 */
     gaddr_t result_address; /* 实际 ABI 的隐藏返回缓冲区地址，其余情况为 0。 */
 } call_pending_t;
-
-typedef struct abi_source {
-    const runtime_cpu_state_t *cpu;
-    gaddr_t stack;
-    bool syscall;
-} abi_source_t;
-
-/** @brief 将 x87 扩展浮点编码转换为日志使用的双精度值。
- * @param bytes 指向 10 字节扩展浮点值的小端编码。
- * @return 转换后的双精度值，包含无穷和 NaN。
- */
-static double x87_to_double(const BYTE * bytes)
-{
-    uint64_t significand = 0;
-    uint16_t exponent = 0;
-    memcpy(&significand, bytes, 8);
-    memcpy(&exponent, bytes + 8, 2);
-    unsigned magnitude = exponent & 0x7fff;
-    double value = 0;
-    if (magnitude == 0x7fff) {
-        value = (significand & UINT64_C(0x7fffffffffffffff)) ? NAN : INFINITY;
-    } else {
-        value = ldexp((double)significand, (int)(magnitude ? magnitude : 1) - 16383 - 63);
-    }
-    return (exponent & 0x8000) ? -value : value;
-}
-
-/** @brief 根据当前 ABI 的片段描述组装本次日志使用的逻辑值。
- * @param source 提供逻辑 CPU、原栈参数区及指令 ABI 标志。
- * @param location 生成签名提供的有效片段位置。
- * @param size 输出值的总字节数。
- * @param frame 容纳 size 字节的调用方缓冲区。
- */
-static void value_fetch(const abi_source_t * source, const api_abi_location_t * location,
-    uint64_t size, uint8_t * frame)
-{
-    memset(frame, 0, (size_t)size);
-    for (unsigned i = 0; i < location->count; ++i) {
-        const api_abi_piece_t * piece = &location->pieces[i];
-        uint8_t * output = frame + piece->value_offset;
-        switch (piece->space) {
-        case API_ABI_GPR: {
-            unsigned index = piece->index;
-#if defined(_WIN64)
-            if (source->syscall && index == 1) index = 10;
-#endif
-            const uint8_t *value = (const uint8_t *)&source->cpu->gpr[index];
-            memcpy(output, value + piece->source_offset, (size_t)piece->size);
-            break;
-        }
-        case API_ABI_VECTOR: {
-            uint8_t value[32];
-            memcpy(value, source->cpu->fx + 160 + piece->index * 16, 16);
-            memcpy(value + 16, source->cpu->ymmh + piece->index * 16, 16);
-            memcpy(output, value + piece->source_offset, (size_t)piece->size);
-            break;
-        }
-        case API_ABI_X87: {
-            double value = x87_to_double(source->cpu->fx + 32 + piece->index * 16);
-            if (piece->size == 4) {
-                float narrow = (float)value;
-                memcpy(output, &narrow, 4);
-            } else memcpy(output, &value, 8);
-            break;
-        }
-        case API_ABI_STACK:
-            memcpy(output, (const void *)(uintptr_t)(source->stack + piece->source_offset),
-                (size_t)piece->size);
-            break;
-        }
-    }
-}
 
 /** @brief 为待显示的函数指针定位已监控导出的名称。
  * @param address 函数指针的实际地址值。

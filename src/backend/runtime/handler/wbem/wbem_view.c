@@ -366,10 +366,8 @@ IWbemClassObject *wbem_view_create(wbem_query_t *query, ULONG instance_index, wb
 
     wbem_view_t *view = view_allocate(query, instance_index, kind);
     const wbem_class_t *klass = query->klass;
-    for (size_t i = 0; i < klass->property_count; i++) {
-        CIMTYPE type = 0;
-        wbem_query_value(query, instance_index, klass->properties[i].name, &view->values[i]->value, &type);
-    }
+    for (size_t i = 0; i < klass->property_count; i++)
+        wbem_query_property_value(query, instance_index, &klass->properties[i], &view->values[i]->value);
 
     return &view->iface;
 }

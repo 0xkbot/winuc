@@ -1,5 +1,5 @@
 diff --git a/include/uc_priv.h b/include/uc_priv.h
-index 0be8bcf..fa20d00 100644
+index 0be8bcf..7efce12 100644
 --- a/include/uc_priv.h
 +++ b/include/uc_priv.h
 @@ -11,6 +11,7 @@
@@ -19,7 +19,32 @@ index 0be8bcf..fa20d00 100644
  
  // Request generating TB at given address
  typedef uc_err (*uc_gen_tb_t)(struct uc_struct *uc, uint64_t pc, uc_tb *out_tb);
-@@ -269,8 +270,108 @@ static inline bool _hook_exists_bounded(struct list_item *cur, uint64_t addr)
+@@ -170,6 +171,7 @@ struct hook {
+     void *callback;      // a uc_cb_* type
+     void *user_data;
+     GHashTable *hooked_regions; // The regions this hook instrumented on
++    uc_hook win_registration;   // Process registration associated with this WinUc hook.
+ };
+ 
+ // Add an inline hook to helper_table
+@@ -214,10 +216,16 @@ typedef enum uc_hook_idx {
+     UC_HOOK_EDGE_GENERATED_IDX,
+     UC_HOOK_TCG_OPCODE_IDX,
+     UC_HOOK_TLB_FILL_IDX,
++    UC_HOOK_WIN_MODULE_LOAD_IDX,
+ 
+     UC_HOOK_MAX,
+ } uc_hook_idx;
+ 
++/* After managed publication, dispatch on the loading thread's Uc while
++ * borrowing the system path. The call site holds no project leaf lock. */
++void uc_win_dispatch_module_load(uc_engine *uc, const wchar_t *path,
++    size_t path_length, uint64_t base, uint64_t size);
++
+ // Copy the essential information from TranslationBlock
+ #define UC_TB_COPY(uc_tb, tb)                                                  \
+     do {                                                                       \
+@@ -269,8 +277,109 @@ static inline bool _hook_exists_bounded(struct list_item *cur, uint64_t addr)
  typedef struct TargetPageBits TargetPageBits;
  typedef struct TCGContext TCGContext;
  
@@ -117,6 +142,7 @@ index 0be8bcf..fa20d00 100644
 +    uintptr_t *win_image_identity_slot;
 +    uintptr_t win_image_identity_original;
 +    bool win_run; /* Current public RUN control only; cleared before a later emu_start. */
++    bool *win_load_stop; /* Stop request in the active private loader call frame. */
 +    bool win_exits_pending; /* HOST must invalidate blocks at the active exit boundaries. */
 +    uint64_t win_run_target_ns; /* Start time until timer join, then elapsed target time. */
 +#ifdef _WIN32
@@ -128,7 +154,7 @@ index 0be8bcf..fa20d00 100644
      uc_mode mode;
      uc_err errnum; // qemu/cpu-exec.c
      AddressSpace address_space_memory;
-@@ -417,6 +518,7 @@ struct uc_struct {
+@@ -417,6 +526,7 @@ struct uc_struct {
      sigjmp_buf jmp_bufs[UC_MAX_NESTED_LEVEL]; // To support nested uc_emu_start
      int nested_level;                         // Current nested_level
  
@@ -136,7 +162,7 @@ index 0be8bcf..fa20d00 100644
      struct TranslationBlock *last_tb; // The real last tb we executed.
  
      FlatView *empty_view; // Static function variable moved from flatviews_init
-@@ -430,6 +532,17 @@ struct uc_struct {
+@@ -430,6 +540,17 @@ struct uc_struct {
      bool skip_sync_pc_on_exit;
  };
  
@@ -154,7 +180,7 @@ index 0be8bcf..fa20d00 100644
  // Metadata stub for the variable-size cpu context used with uc_context_*()
  struct uc_context {
      size_t context_size;  // size of the real internal context structure
-@@ -439,7 +552,11 @@ struct uc_context {
+@@ -439,7 +560,11 @@ struct uc_context {
      bool ramblock_freed;  // wheter there was a some ramblock freed
      RAMBlock *last_block; // The last element of the ramblock list
      FlatView *fv;         // The current flatview of the memory
@@ -166,7 +192,7 @@ index 0be8bcf..fa20d00 100644
  };
  
  // We have to support 32bit system so we can't hold uint64_t on void*
-@@ -461,7 +578,8 @@ static inline int uc_addr_is_exit(uc_engine *uc, uint64_t addr)
+@@ -457,7 +582,8 @@ static inline int uc_addr_is_exit(uc_engine *uc, uint64_t addr)
      if (uc->use_exits) {
          return g_tree_lookup(uc->ctl_exits, (gpointer)(&addr)) == (gpointer)1;
      } else {
@@ -176,22 +202,3 @@ index 0be8bcf..fa20d00 100644
      }
  }
  
-@@ -573,5 +691,18 @@ void trace_end(uc_tracer *tracer, trace_loc loc, const char *fmt, ...);
- #define UC_TRACE_END(loc, fmt, ...)
- #endif
- 
-+/* Internal execution core, including the original setup and timer-thread join. */
-+/**
-+ * @brief 运行 Unicorn 内部执行核心，完成原执行准备和计时线程收尾。
-+ * @param uc 持有待执行逻辑 CPU 的实例。
-+ * @param begin GUEST 起始 VA。
-+ * @param until 可选的 GUEST 停止 VA，接管实例以零表示无单一停止地址。
-+ * @param timeout 执行时间预算，单位微秒，零表示不限时。
-+ * @param count 最多执行的指令数，零表示不限指令数。
-+ * @return 执行的 Unicorn 错误码。
-+ */
-+uc_err uc_emu_start_internal(uc_engine *uc, uint64_t begin, uint64_t until,
-+                           uint64_t timeout, size_t count);
-+
- #endif
- /* vim: set ts=4 noet:  */

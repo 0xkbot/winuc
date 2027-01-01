@@ -9,8 +9,12 @@ typedef enum memory_copy_result {
     MEMORY_COPY_FAULT,
 } memory_copy_result_t;
 
+/* 在实际 ABI 的 SEH 帧内复制本段。temporary 非零时按本次请求改权，随后归还原保护。 */
+memory_copy_result_t uc_memory_copy_segment(gaddr_t address, void *buffer,
+    uint64_t size, bool write, DWORD temporary);
+
 /* write选择读或写；按Windows当前连续区段以本处原生指针memcpy。
- * uc_mem_*使用prot=0，需要时临时取得R/W权限；只读/COW文件视图用PAGE_WRITECOPY，
+ * 复制需要时临时取得R/W权限；只读/COW文件视图用PAGE_WRITECOPY，
  * 可共享写视图保持共享写。uc_vmem_*传单一READ/WRITE/EXEC，X取region.current_x，
  * R/W取Windows；guard/noaccess不可读，权限不足返回对应UC_ERR_*_PROT。
  * 每段完整复制后才推进；局部处理器捕获的访问异常返回 UC_ERR_READ_UNMAPPED/WRITE_UNMAPPED，
@@ -22,46 +26,25 @@ typedef enum memory_copy_result {
 /** @brief 处理公开 Unicorn 内存读写或虚拟访存请求。
  * @param uc 发起请求的 Uc，写入后由其 HOST 消费缓存失效。
  * @param address GUEST 读写的起始地址。
- * @param prot 需遵守的单一 UC 权限位，零表示允许暂时改权。
+ * @param prot 虚拟访存需遵守的单一 UC 权限位。
  * @param bytes HOST 读出或写入缓冲区，由 write 决定数据方向。
  * @param size 请求的字节数。
  * @param write 为 true 写入 GUEST，为 false 读出。
+ * @param virtual_access 为 true 时先检查 prot 请求的权限。
  * @return 成功为 UC_ERR_OK，权限或实际访问失败返回相应 UC 错误。
  */
-uc_err uc_memory_access(uc_engine *uc, uint64_t address, uint32_t prot,
-    void * bytes, uint64_t size, bool write);
-/* 严格按address映射：新范围按系统粒度保留，仅提交请求页；同Uc已有reservation内直接提交。
- * 成功段的current_x/allocation_x取perms中的EXEC，真实X请求成功后撤X并登记region，按完成点发布实际范围失效。
- * Windows分配失败返回UC_ERR_MAP，已完成段保留；我方撤X失败沿内部致命边界。
- * reservation归uc，由关闭路径释放；不同于Python鸭子方法的首选地址分配。 */
-/** @brief 实现公开 Unicorn 的固定地址映射。
- * @param uc 持有新建 reservation 的 Uc。
- * @param address 请求映射的起始地址。
- * @param size 请求的字节数。
- * @param perms 要交付给样本的 UC_PROT_* 权限位。
- * @return 成功为 UC_ERR_OK，分配失败为 UC_ERR_MAP。
- */
-uc_err uc_memory_map(uc_engine *uc, uint64_t address, uint64_t size, uint32_t perms);
+uc_err uc_memory_access(uc_engine *uc, uint64_t address, uc_prot prot,
+    void * bytes, uint64_t size, bool write, bool virtual_access);
 /* 按perms请求真实Protect；成功后与原生handler共用NX/region完成流程（含实际范围失效发布），
  * 按既有块、host_x和缺口处理完整范围，更新current_x并登记结果带X的缺口。
  * Protect失败返回UC_ERR_ARG且不发布region；我方撤X失败沿内部失败边界。 */
 /** @brief 实现公开 Unicorn 的真实内存改权。
- * @param uc 本次公开调用的 Uc，页面归属由进程级 region 管理。
  * @param address 请求改权的起始地址。
  * @param size 请求改权的字节数。
  * @param perms 样本可见的 UC_PROT_* 权限位。
  * @return 成功为 UC_ERR_OK，系统拒绝改权为 UC_ERR_ARG。
  */
-uc_err uc_memory_protect(uc_engine *uc, uint64_t address, uint64_t size, uint32_t perms);
-/* 按Windows当前区段与请求范围的交集逐段MEM_DECOMMIT，移除实际完成段的region并发布该范围失效。
- * reservation保留至uc关闭，同Uc可重新提交；失败返回UC_ERR_ARG，已完成段不回滚。 */
-/** @brief 实现公开 Unicorn 的内存取消提交。
- * @param uc 本次公开调用的 Uc，取消提交按真实系统范围执行。
- * @param address 请求取消提交的起始地址。
- * @param size 请求取消提交的字节数。
- * @return 成功为 UC_ERR_OK，系统失败为 UC_ERR_ARG。
- */
-uc_err uc_memory_unmap(uc_engine *uc, uint64_t address, uint64_t size);
+uc_err uc_memory_protect(uint64_t address, uint64_t size, uint32_t perms);
 /* 按传入 Uc 的模式枚举，将 region 块与 Windows 属性区段取交集，输出分段样本视图。
  * R/W取该段实际可访问性，X取可访问性与current_x的交集，guard/noaccess与uc_vmem_*一致，
  * 不用首页属性代表整块。 */

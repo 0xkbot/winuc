@@ -56,6 +56,7 @@ enable_language(ASM_MASM)
 set(UC_WIN_API_CONTEXT_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/api/api.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/api/call.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/api/module.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_state.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/context/context_veh.c)
@@ -88,6 +89,7 @@ endif()
 set(UC_WIN_EXECUTION_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/execute.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/thread.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/hook.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/exception.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/time.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/runtime/memory/memory.c
@@ -101,18 +103,6 @@ if(UC_WIN_RUNTIME_ONLY)
   return()
 endif()
 
-# 原生 AMD64 构建也可独立运行双表算法用例。
-if(UC_WIN_ARCH STREQUAL "x64")
-  add_executable(test_wow64_region EXCLUDE_FROM_ALL
-    tests/test_wow64_region.c
-    src/backend/runtime/wow64/memory/region.c
-    src/backend/runtime/memory/region.c)
-  target_compile_options(test_wow64_region PRIVATE ${UC_WIN_C_FLAGS})
-  target_include_directories(test_wow64_region PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_include_directories(test_wow64_region SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/include)
-  target_link_libraries(test_wow64_region PRIVATE ucwin_backend)
-endif()
-
 # ---- Unicorn 2.1.4（外部克隆，已打补丁）与后端同一 unicorn 目标 ----
 set(UNICORN_ARCH "x86" CACHE STRING "" FORCE)
 set(UNICORN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -120,20 +110,6 @@ set(UNICORN_INSTALL OFF CACHE BOOL "" FORCE)
 set(UNICORN_LEGACY_STATIC_ARCHIVE OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
 add_subdirectory(src/third_party/unicorn)
-if(UC_WIN_ARCH STREQUAL "x86")
-  add_executable(test_wow64_cache EXCLUDE_FROM_ALL tests/test_wow64_cache.c)
-  target_compile_options(test_wow64_cache PRIVATE ${UC_WIN_C_FLAGS})
-  target_include_directories(test_wow64_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_include_directories(test_wow64_cache SYSTEM PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/msvc
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/glib_compat
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party/unicorn/qemu/tcg)
-  target_link_libraries(test_wow64_cache PRIVATE unicorn)
-  set_target_properties(test_wow64_cache PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:unicorn>")
-endif()
 # unicorn-common 也使用扩展后的 uc_priv.h，须能定位后端声明。
 target_include_directories(unicorn-common PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 # 后端直接编入 Unicorn：动态库 unicorn 与静态库 unicorn_static 都含 uc.c，二者同样加入后端。

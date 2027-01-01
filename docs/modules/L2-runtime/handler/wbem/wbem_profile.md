@@ -157,10 +157,10 @@ const wbem_class_t * wbem_class_find(LPCWSTR name, uint64_t length);
 const wbem_property_t * wbem_property_find(const wbem_class_t * klass, LPCWSTR name);
 /* 由固定画像给出候选数；条件筛选由 query 执行。 */
 ULONG wbem_profile_instances(const wbem_class_t * klass);
-/* 成功交付 value，调用方 VariantClear；type 来自同一 schema。
+/* 由已取得的普通属性定义生成 value，调用方 VariantClear。
  * 生成 BSTR 的实际资源失败在发现处记录并终止；无 provider 等待或样本执行。 */
-bool wbem_profile_value(const wbem_class_t * klass, ULONG instance_index,
-    LPCWSTR name, VARIANT * value, CIMTYPE * type);
+void wbem_profile_property_value(const wbem_class_t * klass, const wbem_property_t * property,
+    ULONG instance_index, VARIANT * value);
 /* 只格式化本次值。类名和属性名借用后端文本，trace 负责 UTF-16 输出转换。
  * BSTR 使用 call 的计数文本格式化。 */
 void wbem_profile_log(const char * entry, LPCWSTR klass, LPCWSTR name, const VARIANT * value);
@@ -190,15 +190,16 @@ void wbem_system_property_value(const wbem_class_t *klass, ULONG index, wbem_obj
 
 ```c
 static uint64_t cache_kb(unsigned level);
-static const wchar_t * instance_key_value(const wbem_class_t * klass, ULONG index, wchar_t buffer[32]);
-static void profile_variant(const wbem_class_t * klass, const wbem_property_t * p, ULONG instance_index, VARIANT * out);
 ```
 
 ## 实例路径交付
 
-服务入口匹配 GetObject 路径和系统属性 __RELPATH 使用同一生成结果。公开的固定键属性使用同一键值，格式化为路径时转义反斜线和双引号。内存条 Tag 随实例索引生成一次规则。
+服务入口匹配 GetObject 路径、键属性取值与 __RELPATH 输出均使用同一键值。路径匹配消费传入路径解码后的键名和键值。__RELPATH 输出负责转义反斜线和双引号。内存条 Tag 按实例索引生成。
 
 ```c
+/* wbem_int.h；当前普通调用帧，无项目锁、非 VEH。
+ * 调用方使用借用的固定串或 32 个 UTF-16 代码单元的缓冲区内容。 */
+const wchar_t * wbem_profile_instance_key(const wbem_class_t * klass, ULONG index, wchar_t buffer[32]);
 /* wbem_int.h；当前普通调用帧，无项目锁、非 VEH。
  * klass 只读借用；返回新 BSTR，调用方以 SysFreeString 释放。
  * 分配失败沿 common 致命边界，不调用 provider 或执行样本。 */

@@ -22,6 +22,8 @@ API 时间输出与仿真 TSC、KUSER_SHARED_DATA 读取共同消费 HOST 初始
 
 ### 同原型 API 入口与登记
 
+`kernel32.dll` 与 `kernelbase.dll` 的同名 uptime、FILETIME 和日历导出共用相应入口。`kernel32.dll` 与 `winmm.dll` 的 `timeGetTime` 共用一个入口。各 DLL 分别登记原导出名和签名。依赖原函数的入口按各自模块的实际绑定调用。
+
 ```c
 /* time.c 的普通导出项及文件私有入口。 */
 enum {
@@ -59,22 +61,16 @@ static VOID WINAPI hook_kernel32_sleep(DWORD milliseconds);
 /* alertable为TRUE时保持原请求，让APC/WAIT_IO_COMPLETION由Windows处理。 */
 static DWORD WINAPI hook_kernel32_sleep_ex(DWORD milliseconds, BOOL alertable);
 /* uptime以毫秒返回，保留DWORD回绕；GetTickCount64返回64位毫秒。 */
-static DWORD WINAPI hook_kernel32_get_tick_count(void);
-static ULONGLONG WINAPI hook_kernel32_get_tick_count64(void);
+static DWORD WINAPI hook_get_tick_count(void);
+static ULONGLONG WINAPI hook_get_tick_count64(void);
 static BOOL WINAPI hook_kernel32_query_performance_counter(LARGE_INTEGER *counter);
-static VOID WINAPI hook_kernel32_get_system_time_as_file_time(LPFILETIME file_time);
-static VOID WINAPI hook_kernel32_get_system_time_precise_as_file_time(LPFILETIME file_time);
-static VOID WINAPI hook_kernel32_get_system_time(LPSYSTEMTIME system_time);
-static VOID WINAPI hook_kernel32_get_local_time(LPSYSTEMTIME system_time);
-static DWORD WINAPI hook_kernel32_time_get_time(void);
+static VOID WINAPI hook_get_system_time_as_file_time(LPFILETIME file_time);
+static VOID WINAPI hook_get_system_time_precise_as_file_time(LPFILETIME file_time);
+static VOID WINAPI hook_get_system_time(LPSYSTEMTIME system_time);
+static VOID WINAPI hook_get_local_time(LPSYSTEMTIME system_time);
+static DWORD WINAPI hook_time_get_time(void);
 static VOID WINAPI hook_kernelbase_sleep(DWORD milliseconds);
 static DWORD WINAPI hook_kernelbase_sleep_ex(DWORD milliseconds, BOOL alertable);
-static DWORD WINAPI hook_kernelbase_get_tick_count(void);
-static ULONGLONG WINAPI hook_kernelbase_get_tick_count64(void);
-static VOID WINAPI hook_kernelbase_get_system_time_as_file_time(LPFILETIME file_time);
-static VOID WINAPI hook_kernelbase_get_system_time_precise_as_file_time(LPFILETIME file_time);
-static VOID WINAPI hook_kernelbase_get_system_time(LPSYSTEMTIME system_time);
-static VOID WINAPI hook_kernelbase_get_local_time(LPSYSTEMTIME system_time);
 static __time64_t __cdecl hook_kernelbase_time64(__time64_t *out);
 static time_t __cdecl hook_kernelbase_time(time_t *out);
 static NTSTATUS NTAPI hook_ntdll_nt_delay_execution(BOOLEAN alertable, PLARGE_INTEGER interval);
@@ -82,7 +78,6 @@ static NTSTATUS NTAPI hook_ntdll_nt_query_system_time(PLARGE_INTEGER system_time
 /* 原调用成功后改写counter；frequency保持系统返回的真实频率。 */
 static NTSTATUS NTAPI hook_ntdll_nt_query_performance_counter(PLARGE_INTEGER counter, PLARGE_INTEGER frequency);
 static BOOL NTAPI hook_ntdll_rtl_query_performance_counter(PLARGE_INTEGER counter);
-static DWORD WINAPI hook_winmm_time_get_time(void);
 static __time32_t __cdecl hook_ucrtbase_time32(__time32_t *out);
 static __time64_t __cdecl hook_ucrtbase_time64(__time64_t *out);
 static clock_t __cdecl hook_ucrtbase_clock(void);

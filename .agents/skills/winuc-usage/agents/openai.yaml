@@ -1,0 +1,4 @@
+interface:
+  display_name: "WinUc 使用指南"
+  short_description: "对比传统 Unicorn 与 WinUc，迁移 Python 脚本并运行示例"
+  default_prompt: "用 $winuc-usage 对比传统 UC 和 WinUc，演示如何迁移一个调用 x64 函数的 Python 脚本。"

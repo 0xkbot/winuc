@@ -34,7 +34,14 @@ wbem 在 handler 中承担 [固定画像直接应答](../hardware/hardware.md#�
 static bool path_space(wchar_t c);
 static bool path_name(wchar_t c);
 static const wchar_t * path_skip_space(const wchar_t * p, const wchar_t * end);
-static HRESULT path_identity(const wchar_t * p, const wchar_t * end, wchar_t * identity);
+/* 单例的 name 为空。普通键名借用路径片段，键值借用本次解码缓冲。 */
+typedef struct wbem_path_key {
+    const wchar_t *name;
+    size_t name_length;
+    const wchar_t *value;
+} wbem_path_key_t;
+static HRESULT path_key(const wchar_t * p, const wchar_t * end, wbem_path_key_t * key, wchar_t * value);
+static bool path_equal(const wchar_t * text, size_t length, const wchar_t * expected);
 /* false 时交原服务；true 时 result 是本地结果，成功 object 交 caller Release。 */
 static bool image_object(BSTR path, IWbemClassObject ** object, HRESULT * result);
 /* 把本地 GetObject 结果交付同步输出或立即完成对象，消费 generated 的引用。 */
@@ -232,7 +239,7 @@ WBEM_FLAG_PROTOTYPE 表示系统原型请求，只作用于四个查询/枚举�
 
 IWbemServices 的 GetObject / GetObjectAsync 在请求入口按静态类表识别请求；表外类以及 NULL 或空路径交原方法。
 
-裸类名返回本地类对象，其 __GENUS=1，__RELPATH 为类名；固定实例路径返回本地实例，其 __GENUS=2。实例路径与 __RELPATH 共用同一个生成器：普通类使用 wbem_class_t.relpath，PhysicalMemory 按固定 index 生成。实例的五项系统属性（__CLASS、__GENUS、__NAMESPACE、__RELPATH、__PROPERTY_COUNT）及画像属性均由同一定义生成。
+裸类名返回本地类对象，其 __GENUS=1，__RELPATH 为类名；固定实例路径返回本地实例，其 __GENUS=2。服务解析传入路径的单例标记或键名和键值，直接按静态类定义匹配。普通类的固定键值来自类定义，PhysicalMemory 的键值由候选实例序号生成。实例的五项系统属性（__CLASS、__GENUS、__NAMESPACE、__RELPATH、__PROPERTY_COUNT）及画像属性均由同一定义生成，__RELPATH 在属性取值时输出路径文本。
 
 类对象使用同一属性 schema 与画像值，实例专属索引取 0。GetObjectText 为类对象生成含 CIMTYPE 类型声明的 class 定义（例如 `uint32 NumberOfCores = 16;`），为实例生成 instance of 赋值。创建入口写入对象种类，Get、文本生成和 Clone 读取该种类；引用终止时，这一状态随对象释放。
 

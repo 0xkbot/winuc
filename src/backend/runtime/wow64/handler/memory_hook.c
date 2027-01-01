@@ -84,41 +84,19 @@ typedef MEMORY_BASIC_INFORMATION memory_commit_info_t;
 /* 此处按 AMD64 布局编译共用完成函数，读取系统实际范围并经 x86 所有者发布缓存失效。 */
 #include "backend/runtime/memory/memory_commit.h"
 
-/**
- * @brief 按实际 AMD64 页面查询的分配基址取得完整映射范围。
- * @param address 待解除映射视图中的地址。
- * @param base 接收实际分配基址。
- * @param size 接收具有同一 AllocationBase 的字节范围。
- * @return 遍历结束时的 NT 查询状态。
- */
-static NTSTATUS memory_allocation_range(gaddr_t address, gaddr_t *base, uint64_t *size)
-{
-    MEMORY_BASIC_INFORMATION info = {0};
-    NTSTATUS status = wow64_amd64_nt_query_vm(WOW64_CURRENT_PROCESS, (void *)address,
-        MemoryBasicInformation, &info, sizeof(info), NULL);
-    if (!NT_SUCCESS(status) || info.State == MEM_FREE) return status;
-    *base = (uintptr_t)info.AllocationBase;
-    for (gaddr_t cursor = *base;;) {
-        status = wow64_amd64_nt_query_vm(WOW64_CURRENT_PROCESS, (void *)cursor,
-            MemoryBasicInformation, &info, sizeof(info), NULL);
-        if (!NT_SUCCESS(status) || (uintptr_t)info.AllocationBase != *base) return status;
-        cursor = (uintptr_t)info.BaseAddress + info.RegionSize;
-        *size = cursor - *base;
-    }
-}
+#define MEMORY_ALLOCATION_QUERY wow64_amd64_nt_query_vm
+#include "backend/runtime/memory/memory_allocation.h"
 
 /**
  * @brief 在本次原生取消映射成功后移除 region 并发布缓存失效。
- * @param base 取消映射前取得的视图基址。
- * @param size 取消映射前取得的长度，单位为字节。
- * @param range_status 捕获该视图范围时的系统查询状态。
+ * @param range 取消映射前取得的视图范围和查询状态。
  */
-static void memory_unmap_commit(gaddr_t base, uint64_t size, NTSTATUS range_status)
+static void memory_unmap_commit(allocation_range_t range)
 {
-    if (!NT_SUCCESS(range_status))
-        wow64_amd64_failure("runtime_failure operation=NtQueryVirtualMemory(AMD64 unmap range) status=0x%x", (unsigned)range_status);
-    wow64_amd64_region_remove(base, size);
-    wow64_call_x86_cache_invalidate(base, size);
+    if (!NT_SUCCESS(range.status))
+        wow64_amd64_failure("runtime_failure operation=NtQueryVirtualMemory(AMD64 unmap range) status=0x%x", (unsigned)range.status);
+    wow64_amd64_region_remove(range.base, range.size);
+    wow64_call_x86_cache_invalidate(range.base, range.size);
 }
 
 /**
@@ -460,12 +438,10 @@ static NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section_ex(HANDLE section, HANDL
  */
 static NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section(HANDLE process, PVOID address)
 {
-    gaddr_t base = 0;
-    uint64_t size = 0;
     bool self = memory_is_current_process(process);
-    NTSTATUS range_status = self ? memory_allocation_range((uintptr_t)address, &base, &size) : 0;
+    allocation_range_t range = self ? memory_allocation_range(WOW64_CURRENT_PROCESS, (uintptr_t)address) : (allocation_range_t){0};
     NTSTATUS result = hook_ntdll_nt_unmap_view_of_section_original()(process, address);
-    if (NT_SUCCESS(result) && self) memory_unmap_commit(base, size, range_status);
+    if (NT_SUCCESS(result) && self) memory_unmap_commit(range);
     return result;
 }
 
@@ -481,12 +457,10 @@ static NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section(HANDLE process, PVOID 
  */
 static NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section_ex(HANDLE process, PVOID address, ULONG flags)
 {
-    gaddr_t base = 0;
-    uint64_t size = 0;
     bool self = memory_is_current_process(process);
-    NTSTATUS range_status = self ? memory_allocation_range((uintptr_t)address, &base, &size) : 0;
+    allocation_range_t range = self ? memory_allocation_range(WOW64_CURRENT_PROCESS, (uintptr_t)address) : (allocation_range_t){0};
     NTSTATUS result = hook_ntdll_nt_unmap_view_of_section_ex_original()(process, address, flags);
-    if (NT_SUCCESS(result) && self) memory_unmap_commit(base, size, range_status);
+    if (NT_SUCCESS(result) && self) memory_unmap_commit(range);
     return result;
 }
 

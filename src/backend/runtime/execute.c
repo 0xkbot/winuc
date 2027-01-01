@@ -87,8 +87,7 @@ void runtime_execute(uc_engine * uc)
 void runtime_close(uc_engine * uc)
 {
     runtime_host_tls_t * tls = common_thread_tls();
-    if (uc->init_done) runtime_cache_detach();
-    runtime_thread_unregister();
+    if (tls->record.uc == uc) runtime_thread_unregister();
     call_close(&tls->call);
     memory_script_close(uc);
     if (uc->win_stack_allocation_base) {

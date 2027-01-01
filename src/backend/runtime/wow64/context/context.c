@@ -20,7 +20,6 @@ typedef struct wow64_thread_context {
 } wow64_thread_context_t;
 
 static NTSTATUS (NTAPI * continue_thread)(CONTEXT *, BOOLEAN);
-void (NTAPI *wow64_amd64_rtl_raise_status)(NTSTATUS);
 static NTSTATUS (NTAPI *get_thread_context)(HANDLE, CONTEXT *);
 static NTSTATUS (NTAPI *set_thread_context)(HANDLE, CONTEXT *);
 NTSTATUS (NTAPI *wow64_amd64_rtl_copy_context)(PCONTEXT, ULONG, PCONTEXT);
@@ -298,7 +297,6 @@ void wow64_amd64_context_init(uint32_t slot_offset, uint32_t nx_cpu_offset,
     pe_exports_t ntdll = pe_exports_open(wow64_amd64_ntdll_image());
     if (!pe_export_find_direct(&ntdll, "wine_get_version")) bind_windows_cpu();
     continue_thread = wow64_amd64_ntdll_export("NtContinue");
-    wow64_amd64_rtl_raise_status = wow64_amd64_ntdll_export("RtlRaiseStatus");
     get_thread_context = wow64_amd64_ntdll_export("NtGetContextThread");
     set_thread_context = wow64_amd64_ntdll_export("NtSetContextThread");
     wow64_amd64_rtl_copy_context = wow64_amd64_ntdll_export("RtlCopyContext");

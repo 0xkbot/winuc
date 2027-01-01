@@ -25,31 +25,6 @@ void runtime_execute(uc_engine * uc);
 void runtime_close(uc_engine * uc);
 
 /**
- * @brief 在当前 HOST 帧完成原 UC 延迟初始化，并安装 RUN 的实际代码段、PC 和 SP。
- * @param uc 本次 RUN 使用的接管实例。
- * @param pc 实际 GUEST 入口虚拟地址。
- * @param sp loader 准备的 GUEST 栈指针。x86 参数已位于栈上。
- * @param amd64_args AMD64 的前四个机器字参数，借用到返回。
- * @return 原 UC 初始化失败码，或现场就绪后的 UC_ERR_OK。
- */
-uc_err uc_win_prepare_run(uc_engine * uc, uintptr_t pc, uintptr_t sp,
-    const uintptr_t * amd64_args);
-
-/**
- * @brief 沿原 Unicorn 核心同步执行本轮仿真。
- * 由所属线程 HOST 在 VEH 外且无项目锁时调用，可等待原生调用、回调和本轮计时线程。
- * 停止后的 CPU 和在途 GUEST 帧由实例保留。
- * @param uc 所属 Uc，借用到返回。
- * @param begin 本轮起始虚拟地址。
- * @param until 本轮停止虚拟地址，接管实例以零表示无单一停止地址。
- * @param timeout 本轮超时预算，单位为微秒。
- * @param count 原 UC 指令数限制。
- * @return 原 UC 执行及收尾路径返回的 uc_err。
- */
-uc_err uc_emu_start_internal(uc_engine * uc, uint64_t begin, uint64_t until,
-    uint64_t timeout, size_t count);
-
-/**
  * @brief 在 HOST 普通帧查询 GUEST 实际逻辑模式，CPU 尚未建立时使用创建模式。
  * @param uc 本次查询借用的 Uc。
  * @return GUEST 使用 AMD64 模式为 true。

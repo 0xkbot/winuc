@@ -22,9 +22,7 @@ process handler 在 api 分发后的 GUEST 真实调用帧中执行，按[共同
 
 ### Wine 亲和性兼容
 
-项目固定的 Wine 12.0-rc2 经 [PEB 亲和性补丁](../../../../patches/wine/peb-affinity) 恢复 Wine 11.0 的进程、线程亲和性掩码来源：相关查询及设置路径按 `peb->NumberOfProcessors` 生成合法位掩码，而非未修补版本的全局 `cpu_count`。WinUc 初始化时将承载 PEB 的处理器数写为画像的 24；Wine 的进程亲和性查询按同一掩码输出结果，设置请求也按该来源判断合法位。该适配由 [fetch 脚本](../../../../scripts/fetch-wine.sh)应用到固定源码，构建及使用范围见 [Wine 构建与运行](../../../guide.md#wine-构建与运行)。
-
-WinUc 仍将原 NT 请求交给修补后的 Wine，不在 handler 中裁剪请求、生成成功结果或建立替代调度。该补丁恢复的是 Wine 的亲和性掩码来源，不改变真实线程创建与调度的归属。
+WinUc 初始化时将承载 PEB 的处理器数写为画像的 24。原 NT 亲和性查询及设置请求由固定 Wine 消费该字段，真实对象和调度由 Wine 管理。各信息类的掩码来源及服务端交接见 [PEB 亲和性补丁](../../L0-patches/wine/peb-affinity.md)。
 
 ## 类型与接口
 

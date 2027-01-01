@@ -159,7 +159,7 @@ cmake -S . -B build/x86 "-DCMAKE_SHARED_LINKER_FLAGS_RELWITHDEBINFO=/DEBUG /INCR
 
 `scripts/build.ps1` 使用 Ninja 单配置生成器，固定设置 `CMAKE_BUILD_TYPE=RelWithDebInfo`，生成带调试信息的优化构建。构建和 wheel 打包共用此配置；脚本没有单独选择 Debug / Release 的参数。配置含义见 [CMake 构建类型](https://cmake.org/cmake/help/latest/variable/CMAKE_BUILD_TYPE.html)。
 
-C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`。clang-cl 的 `returns_twice` 属性参与 Unicorn 执行循环的寄存器分配，原因见 [runtime 的专用跳转](modules/L2-runtime/execute.md#x64-跳转缓冲区)；本项目不支持改用 MSVC cl 构建。
+C 编译器固定为 clang-cl，汇编使用 MASM，链接使用 MSVC `link.exe`。clang-cl 的 `returns_twice` 属性参与 Unicorn 执行循环的寄存器分配，原因见 [runtime 的专用跳转](modules/L0-patches/unicorn/tcg.md#代码缓冲区与-host-续行)；本项目不支持改用 MSVC cl 构建。
 
 | `-Arch` | `vcvarsall.bat` 参数 | C 目标选项 | 汇编器 | 构建目录 |
 |---|---|---|---|---|
@@ -275,7 +275,7 @@ bash scripts/fetch-wine.sh
 bash scripts/build-wine.sh
 ```
 
-fetch 脚本并行下载官方 12.0-rc2 xz 源码包，应用 rc2 到该固定 master 提交的上游增量，再按下表顺序应用项目补丁。[Wine 补丁](../patches/wine)按阶段和上游源文件路径存放，例如 `patches/wine/peb-affinity/dlls/ntdll/unix/thread.c.patch`。已有源码由调用方管理替换，`WINE_SOURCE_URL` 可指定同一 rc2 源码包的镜像 URL。下载目录由本次 fetch 调用取得并在退出时释放。默认提交只在明确升级时更新，不跟随浮动 master 自动变化。
+fetch 脚本并行下载官方 12.0-rc2 xz 源码包，应用 rc2 到该固定 master 提交的上游增量，再按固定顺序应用项目补丁。已有源码由调用方管理替换，`WINE_SOURCE_URL` 可指定同一 rc2 源码包的镜像 URL。下载目录由本次 fetch 调用取得并在退出时释放。默认提交只在明确升级时更新，不跟随浮动 master 自动变化。 [Wine 补丁应用顺序与实现索引](modules/L0-patches/wine/wine.md#补丁应用顺序与实现索引)
 
 build 脚本完整编译同一份源码的 Unix 运行组件、wineserver 和两种 PE 模块，再安装到 `build/wine-context/install`。当前 Linux x86-64 平台的可选运行功能通过显式 with 选项启用，包括 X11/Wayland、OpenGL/Vulkan/OpenCL、ALSA/PulseAudio/OSS、VA-API/FFmpeg/GStreamer、打印、摄像与扫描、USB、智能卡、网络认证和 Win16；构建机提供对应开发依赖，镜像提供对应运行库。测试目标独立于运行功能，继续按需回归。当前固定源码配套 Wine Mono 11.3.0 和 Wine Gecko 2.47.4；build 脚本按源码中的配套版本下载两种 Gecko 架构和 Mono 的官方安装包，保存在正式运行目录的 share/wine/mono、share/wine/gecko，供干净前缀离线初始化和实际加载使用。运行组件均来自本次固定源码构建，不混装其它版本的 ntdll、wow64 或 server。替换旧版本时，先结束使用该目录的 Wine 进程并移除旧 obj、install，再从新源码构建；构建与安装期间不从该输出目录启动 Wine。
 
@@ -284,13 +284,6 @@ build 脚本完整编译同一份源码的 Unix 运行组件、wineserver 和两
 ```sh
 bash scripts/build-wine.sh src/third_party/wine build/wine-context
 ```
-
-| 补丁阶段 | 当前固定源码中的职责 |
-|---|---|
-| [amd64-exception-flags](../patches/wine/amd64-exception-flags) | [AMD64 软件异常分派](modules/L2-runtime/exception.md#wine-amd64-软件异常分派)时清除分派器的 TF、DF、AC，保留故障现场 |
-| [wow64-apc-continue](../patches/wine/wow64-apc-continue) | [WoW64 APC 续行](windows/wow64.md#apc系统回调与嵌套执行)时按匹配的 x86 `CONTEXT` 更新 APC 链 |
-| [registry-output](../patches/wine/registry-output) | [注册表失败输出](modules/L2-runtime/handler/registry.md#输出与编码) |
-| [peb-affinity](../patches/wine/peb-affinity) | [Wine 亲和性兼容](modules/L2-runtime/handler/process.md#wine-亲和性兼容) |
 
 新 WoW64 使用固定 Wine 自带的系统转换、现场处理和异常桥。WinUc 的 [context](modules/L2-runtime/context.md#线程上下文切换) 负责 HOST/GUEST 交接。
 
@@ -346,62 +339,9 @@ cd "$runtime_root"
 
 ## Windows 与 Wine 功能回归
 
-[tests/test_instruction_commit.py](../tests/test_instruction_commit.py) 在两种构建中观察标量跨页写入的故障、停止与重试，逐个访存回调的代码失效，以及 READ_AFTER 的结果、计数和实际续行；同时覆盖四种 SSE 比较的 denormal、x87 精度异常、弹栈、存储和未屏蔽溢出/下溢结果。使用下文相同的宿主和环境运行该文件。READ_AFTER 沿现有 C 注册入口登记，不改变 Python 公开 hook 类型。
+回归使用完整的 Windows PE 文件。为目标选择配套位数的 `python-host.exe`，在独立进程中运行分析脚本。脚本通过 `Uc(path=...)` 装载原文件，调用 `run()` 执行实际入口；需要显式调用 DLL 导出时，按正常脚本入口传入对应 RVA。以目标实际返回、输出、工作线程续行和日志判断结果。 [Python 装载与执行](python.md) · [平台范围](architecture.md#平台范围)
 
-[tests/test_uc_state.py](../tests/test_uc_state.py) 使用 Python 标准库 `unittest`。两种构建分别运行，覆盖受管执行、Windows 线程首次 NX 接入和下列状态操作。PE32 还覆盖 AMD64 原生往返。
-
-- 首次内存枚举、迭代期间的范围可见性，以及缓存块内变更 `until` 和多个出口。
-- 虚拟寄存器与离线快照、自有 GDTR 的重定位、外部表地址的保留，以及 x87 栈顶 TOP 改变后 ST 与 FP 的对应关系。
-- 恢复快照后执行 XMM15 和 x87 算术，保留 YMM15 上半部。CODE hook 中恢复 PC 后只执行目标指令，单独恢复操作数时直接使用新值。
-
-PE32 还使用虚拟段表覆盖同一 Uc 的 CS 写入、仿真远转移、跨模式算术及 CODE hook 停止继续。在相同 PC 改变模式后，用 `count=1` 观察重新译码的指令长度、实际执行结果和下一条 PC。
-
-PE32 的高地址回归使用真实的 4 GiB 以上映射，覆盖显式读写和改权、按逻辑模式枚举、AMD64 受管取指和直接原子操作、在同一 Uc 中恢复 x86 指令以及解除映射与实例回收。
-
-PE32 还在独立子进程内触发 AMD64 HOST 复制的真实访问违例，观察原 PE32 HOST 栈上的未处理异常是否沿系统流程终止该进程。见 [AMD64 HOST 地址访问](modules/L2-runtime/memory/uc_memory.md#amd64-host-地址访问)。
-
-从仓库根目录运行，沿用上文已安装当前项目对应位数绑定的 Windows Python。Windows 使用[部署目录](#部署文件与-windows-启动)中的两个宿主。
-
-```powershell
-& "$runtimeRoot\python-x86\python-host.exe" tests/test_uc_state.py
-& "$runtimeRoot\python-x64\python-host.exe" tests/test_uc_state.py
-```
-
-Wine 沿用[启动 Windows Python](#启动-windows-python)中的环境变量和专用 prefix。
-
-```sh
-"$wine_root/bin/wine" "$runtime_root/python-x86/python-host.exe" tests/test_uc_state.py
-"$wine_root/bin/wine" "$runtime_root/python-x64/python-host.exe" tests/test_uc_state.py
-```
-
-### WoW64 功能回归
-
-Windows WoW64 与固定 Wine 分别运行以下 PE32 场景，预期结果沿用各平台实际的分派和返回契约。
-
-| 场景 | 预期外部结果 |
-|---|---|
-| x86 HOST 从同一 Uc 调用 AMD64 算术例程 | 真实返回帧在受管页触发 NX，往返均经 AMD64 HOST 落点，沿原 x86 HOST 帧继续。同一 Uc 获得交回的 AMD64 寄存器及栈位置。 [CPU 状态用例](../tests/test_uc_state.py) |
-| GUEST 在原生执行中切换 x86/AMD64 后触发 NX | 交回进入与 NX 来源同位数的 HOST 落点，沿原 HOST 帧继续，同一 Uc 合入来源有效组。AMD64 GUEST 改写 `R14` 后交回时，x86 HOST 仍可沿原 WoW64 工作帧执行系统调用。 [跨模式用例](../tests/test_wow64_cross_mode.py) |
-| 首次 AMD64 受管 NX | PE32 模块 TLS 已发布的线程从原 RIP 开始仿真。Uc 已关闭时复用线程配对，系统交付的有效 AVX 高半部可随 Uc 再次切出。 [线程接入用例](../tests/test_wow64_thread_start.py) |
-| TEB 字段保存与安装 | AMD64 GUEST 读写自身栈边界和错误值，交回后 HOST 恢复自己的栈边界和错误值。 [TEB 环境用例](../tests/test_wow64_teb_state.py) |
-| AMD64 NT 入口控制正在仿真 AMD64 GUEST 的 PE32 线程 | Suspend 后用 GetContext 读取 Uc 的 GUEST 现场，通过 SetContext 修改后 Resume，观察同一 Uc 消费修改。 [线程控制用例](../tests/test_wow64_thread_control.py) |
-| AMD64 仿真故障和系统回调 | 系统沿真实异常及回调链执行，受管入口交回同一 Uc。 [原生故障用例](../tests/test_wow64_native_fault.py) |
-| PE32 x86 可警报等待收到 x86 APC | 系统沿原 x86 分派帧执行受管回调，由同一 Uc 仿真。回调返回后，原 `SleepEx` 续行交付 `WAIT_IO_COMPLETION`。 [APC 用例](../tests/test_wow64_apc.py) · [Windows 与固定 Wine 的 APC 恢复路径](windows/wow64.md#apc系统回调与嵌套执行) |
-| x64 ntdll 普通调用和直接 syscall | 各入口按自身 ABI 消费参数，未纳入监控的有效服务继续执行，数值相同的服务号按来源 ABI 解释。 [NT 调用用例](../tests/test_wow64_nt_observation.py) |
-| 撤 X 页上的 x86 直接系统调用无 handler | 从 x86 可执行入口使用原参数和调用帧。平台实际正常返回时沿原控制流继续，进入受管代码后由同一 Uc 仿真。 [原生入口与续行契约](modules/L2-runtime/api.md#撤-x-指令的原生入口) |
-| 撤 X 页上的 AMD64 `SYSCALL` 无 handler | Windows 及启用 syscall user dispatch 的固定 Wine 使用原服务号、寄存器和调用帧。正常回到 `next_pc` 时 RCX 为同一地址，栈及实际结果保留。进入受管代码后由同一 Uc 仿真。 [NT 调用用例](../tests/test_wow64_nt_observation.py) |
-| AMD64 NT 操作改写低地址 region 或跨受管范围查询 | 低表更新由 PE32 所有者发布，两种模式读取同一低表。普通及 syscall 查询均返回第一段可见保护连续的页范围。 [NT 内存用例](../tests/test_wow64_nt_memory.py) |
-| 一个 Uc 积压失效，另一个 Uc 持续同步 | 暂停的 x86 Uc 恢复时全清一次并读取新代码，活跃的 AMD64 Uc 继续消费区间失效。实际 `FlushInstructionCache` 触发两个 Uc 同步。 [双 Uc 缓存用例](../tests/test_wow64_cache.c) |
-| 高地址内存、双表及公开枚举 | 读写和改权使用完整实际地址，枚举范围随同一 Uc 的逻辑模式变化，交付的快照独立于后续更新。 [双表元数据接口](modules/L2-runtime/memory/region.md#双表元数据接口) |
-
-构建 PE32 的 `test_wow64_cache` 目标后，从 `build/x86/src/third_party/unicorn` 运行 `test_wow64_cache.exe`。
-
-完成 [Windows x64 构建配置](#windows-构建)后，在已载入 x64 MSVC 环境的 PowerShell 中从仓库根目录单独运行[双表元数据测试](modules/L2-runtime/memory/region.md#双表元数据接口)。`tests/test_wow64_region.c` 用数值地址验证跨 4 GiB 的登记与分段查询、两种枚举范围以及更新后旧快照的独立性。该目标使用 `EXCLUDE_FROM_ALL`，不进入默认构建或产品。
-
-```powershell
-cmake --build build/x64 --target test_wow64_region
-.\build\x64\test_wow64_region.exe
-```
+Windows 使用[部署目录](#部署文件与-windows-启动)中的对应宿主。Wine 使用[启动 Windows Python](#启动-windows-python)中的环境与对应位数宿主。覆盖 WoW64 行为时，使用目标本身会进入相应 Windows 调用或线程路径的 PE32 文件。
 
 ## 日志与跨进程写入归档
 

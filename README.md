@@ -22,6 +22,7 @@ WinUc 在同一进程和线程上衔接 Unicorn 仿真与 Windows/Wine 原生执
 | 装载 EXE、DLL 或原始机器码 | 按 PE 入口或函数 RVA 执行，也可由脚本写入指令后直接运行。通过 `win_info` 取得实际基址、入口和初始 TLS 回调地址。 |
 | 控制和观察执行 | 用 Unicorn 的 CODE/MEM hooks 观察指令和访存。暂停后读取或修改寄存器、内存，再继续当前调用。 |
 | 在实际 Windows 环境中执行 | 让 Windows/Wine 执行原生 API 和系统调用，管理真实调用帧、线程及异常。在 WoW64 的 PE32 路径中，同一个 `Uc` 可按样本的执行模式仿真 x86 与 AMD64 指令。 |
+| 监控附加 DLL | 用 [`monitor_modules_add()`](docs/python.md#监控加载的-dll) 选择驻留 DLL 或将来装载的依赖，在受管执行中用 hook 观察指令。 |
 | 观察 Windows API 行为 | 按线程查看受监控 API 的名称、参数、返回值和干预记录。内置策略涵盖反调试、时间调整和一致的硬件画像。 |
 | 接入 Python 分析流程 | 沿用 `unicorn` 的对象和方法。调用者可以准备函数参数、读取输出缓冲区，并在自己的脚本中实现样本分析策略。 |
 

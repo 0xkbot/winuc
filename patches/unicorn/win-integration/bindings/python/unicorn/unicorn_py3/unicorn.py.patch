@@ -1,52 +1,140 @@
 diff --git a/bindings/python/unicorn/unicorn_py3/unicorn.py b/bindings/python/unicorn/unicorn_py3/unicorn.py
-index 6f50eab..b5302fd 100644
+index 6f50eab..fbac95c 100644
 --- a/bindings/python/unicorn/unicorn_py3/unicorn.py
 +++ b/bindings/python/unicorn/unicorn_py3/unicorn.py
-@@ -7,6 +7,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Generic, Iterable, Iterat
+@@ -7,6 +7,11 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Generic, Iterable, Iterat
  
  import ctypes
  import functools
 +import os
 +import sys
++import traceback
 +from itertools import takewhile
 +from types import SimpleNamespace
  import weakref
  import warnings
  from unicorn import unicorn_const as uc
-@@ -625,34 +629,28 @@ def ucsubclass(cls):
+@@ -202,6 +207,11 @@ def __set_lib_prototypes(lib: ctypes.CDLL) -> None:
+     __set_prototype('uc_free', uc_err, void_p)
+     __set_prototype('uc_hook_add', uc_err, uc_engine, PTR(uc_hook_h), s32, void_p, void_p, u64, u64)
+     __set_prototype('uc_hook_del', uc_err, uc_engine, uc_hook_h)
++    if sys.platform == 'win32':
++        __set_prototype('uc_win_hook_add', uc_err, PTR(uc_hook_h), s32, void_p, void_p, u64, u64)
++        __set_prototype('uc_win_hook_del', uc_err, uc_hook_h)
++        __set_prototype('uc_win_monitor_modules_add', uc_err, PTR(ctypes.c_wchar_p), ctypes.c_size_t)
++        __set_prototype('uc_win_monitor_modules_remove', uc_err, PTR(ctypes.c_wchar_p), ctypes.c_size_t)
+     __set_prototype('uc_mem_map', uc_err, uc_engine, u64, u64, u32)
+     __set_prototype('uc_mem_map_ptr', uc_err, uc_engine, u64, u64, u32, void_p)
+     __set_prototype('uc_mem_protect', uc_err, uc_engine, u64, u64, u32)
+@@ -277,6 +287,29 @@ class UcError(Exception):
+         return uclib.uc_strerror(self.errno).decode('ascii')
+ 
+ 
++def _update_monitor_modules(operation: Callable[..., int], modules: list[str | os.PathLike[str]]) -> None:
++    names_or_paths = []
++    for module in modules:
++        name_or_path = os.fspath(module)
++        if isinstance(module, os.PathLike) or os.path.dirname(name_or_path):
++            name_or_path = os.path.abspath(name_or_path)
++        names_or_paths.append(name_or_path)
++    entries = (ctypes.c_wchar_p * len(names_or_paths))(*names_or_paths)
++    status = operation(entries, len(entries))
++    if status != uc.UC_ERR_OK:
++        raise UcError(status)
++
++
++def monitor_modules_add(modules: list[str | os.PathLike[str]]) -> None:
++    """Select additional DLLs for WinUc, before construction or during runtime."""
++    _update_monitor_modules(uclib.uc_win_monitor_modules_add, modules)
++
++
++def monitor_modules_remove(modules: list[str | os.PathLike[str]]) -> None:
++    """Remove DLL selectors after WinUc initialization."""
++    _update_monitor_modules(uclib.uc_win_monitor_modules_remove, modules)
++
++
+ def uc_version() -> Tuple[int, int, int]:
+     """Retrieve Unicorn library version.
+ 
+@@ -373,6 +406,41 @@ def uccallback(uc: Uc, functype: Type[_CFP]):
+     return decorate
+ 
+ 
++def _win_hook_callback(functype: Type[_CFP]):
++    """Dispatch a process-wide hook using the native engine that invoked it."""
++
++    def decorate(func) -> _CFP:
++        @functools.wraps(func)
++        def wrapper(handle: int, *args, **kwargs):
++            target = _win_hook_engines.get(handle)
++            borrowed = target is None
++            if borrowed:
++                from .arch.intel import _BorrowedHookUc
++
++                target = _BorrowedHookUc(handle)
++
++            try:
++                return func(target, *args, **kwargs)
++            except BaseException as error:
++                if borrowed:
++                    try:
++                        traceback.print_exception(type(error), error, error.__traceback__)
++                    finally:
++                        target.emu_stop()
++                else:
++                    if target._hook_exception is None:
++                        target._hook_exception = error
++                    target.emu_stop()
++                return None if functype._restype_ is None else 0
++            finally:
++                if borrowed:
++                    target._handle = None
++
++        return functype(wrapper)
++
++    return decorate
++
++
+ class RegStateManager:
+     """Registers state manager.
+ 
+@@ -625,34 +693,32 @@ def ucsubclass(cls):
      return cls
  
  
-+class _UcWinInfo(ctypes.Structure):
-+    _fields_ = tuple((name, ctypes.c_uint64) for name in
-+                    ('image_base', 'entry', 'tls_callbacks'))
-+
-+
- class Uc(RegStateManager):
-     """Unicorn Engine class.
-     """
- 
+-class Uc(RegStateManager):
+-    """Unicorn Engine class.
+-    """
+-
 -    @staticmethod
 -    def __is_compliant() -> bool:
 -        """Checks whether Unicorn binding version complies with Unicorn library.
--
++class _UcWinInfo(ctypes.Structure):
++    _fields_ = tuple((name, ctypes.c_uint64) for name in
++                    ('image_base', 'entry', 'tls_callbacks'))
+ 
 -        Returns: `True` if versions match, `False` otherwise
 -        """
--
+ 
 -        uc_maj, uc_min, _ = uc_version()
 -        bnd_maj, bnd_min, _ = version_bind()
--
++_win_hook_callbacks: Dict[int, ctypes._FuncPointer] = {}
++_win_hook_engines: weakref.WeakValueDictionary[int, Uc] = weakref.WeakValueDictionary()
+ 
 -        return (uc_maj, uc_min) == (bnd_maj, bnd_min)
--
+ 
 -    def __new__(cls, arch: int, mode: int, cpu: Optional[int] = None):
 -        # verify version compatibility with the core before doing anything
 -        if not Uc.__is_compliant():
 -            raise UcError(uc.UC_ERR_VERSION)
--
++class Uc(RegStateManager):
++    """Unicorn Engine class.
++    """
+ 
 +    # cls 是接收构造调用的类型，arch 决定要创建的 Unicorn 子类。
-+    # mode 和 cpu 交给初始化选择 CPU 模式和型号。path、base、monitor_modules 用于 Windows 装载。
++    # mode 和 cpu 交给初始化选择 CPU 模式和型号。path 和 base 用于 Windows 装载。
 +    def __new__(cls, arch: int, mode: int, cpu: Optional[int] = None, *,
-+                path=None, base=0, monitor_modules=None):
++                path=None, base=0):
          import importlib
  
 +        # 返回延迟导入 pkgname 架构包并取出 clsname 子类的工厂。
@@ -59,7 +147,7 @@ index 6f50eab..b5302fd 100644
              def __wrapped() -> Type[Uc]:
                  archmod = importlib.import_module(f'.arch.{pkgname}', 'unicorn.unicorn_py3')
  
-@@ -660,6 +658,7 @@ class Uc(RegStateManager):
+@@ -660,6 +726,7 @@ class Uc(RegStateManager):
  
              return __wrapped
  
@@ -67,15 +155,15 @@ index 6f50eab..b5302fd 100644
          def __uc_generic():
              return Uc
  
-@@ -681,13 +680,19 @@ class Uc(RegStateManager):
+@@ -681,13 +748,18 @@ class Uc(RegStateManager):
          # return the appropriate unicorn subclass type
          return super(Uc, cls).__new__(subclass)
  
 -    def __init__(self, arch: int, mode: int, cpu: Optional[int] = None) -> None:
 +    # 按 arch 和 mode 初始化 self，cpu 可选指定 CPU 型号。
-+    # path 是样本文件，base 是首选基址，monitor_modules 指定额外监控的 DLL 名称或路径。
++    # path 是样本文件，base 是首选基址。
 +    def __init__(self, arch: int, mode: int, cpu: Optional[int] = None, *,
-+                 path=None, base=0, monitor_modules=None) -> None:
++                 path=None, base=0) -> None:
          """Initialize a Unicorn engine instance.
  
          Args:
@@ -84,11 +172,10 @@ index 6f50eab..b5302fd 100644
              cpu: emulated cpu model (see UC_CPU_* constants) [optional]
 +            path: optional EXE/DLL path on Windows, including Windows Python under Wine
 +            base: preferred image address; Windows returns the actual address
-+            monitor_modules: optional DLL name, path, or sequence of names and paths
          """
  
          self._arch = arch
-@@ -701,9 +706,6 @@ class Uc(RegStateManager):
+@@ -701,19 +773,93 @@ class Uc(RegStateManager):
              self._uch = None
              raise UcError(status)
  
@@ -98,7 +185,11 @@ index 6f50eab..b5302fd 100644
          # we have to keep a reference to the callbacks so they do not get gc-ed
          # see: https://docs.python.org/3/library/ctypes.html#callback-functions
          self._callbacks: Dict[int, ctypes._FuncPointer] = {}
-@@ -714,6 +716,81 @@ class Uc(RegStateManager):
+         self._mmio_callbacks: Dict[Tuple[int, int], Tuple[Optional[MMIO_READ_CFUNC], Optional[MMIO_WRITE_CFUNC]]] = {}
+ 
+-        self._hook_exception: Optional[Exception] = None
++        self._hook_exception: Optional[BaseException] = None
+ 
          # create a finalizer object that will appropriately free up resources when
          # this instance undergoes garbage collection.
          self.__finalizer = weakref.finalize(self, Uc.release_handle, self._uch)
@@ -106,22 +197,14 @@ index 6f50eab..b5302fd 100644
 +            if cpu is not None:
 +                self.ctl_set_cpu_model(cpu)
 +            if sys.platform == 'win32' and arch == uc.UC_ARCH_X86:
-+                if monitor_modules is None:
-+                    monitor_modules = ()
-+                elif isinstance(monitor_modules, (str, os.PathLike)):
-+                    monitor_modules = (monitor_modules,)
-+                names_or_paths = []
-+                for module in monitor_modules:
-+                    name_or_path = os.fspath(module)
-+                    if isinstance(module, os.PathLike) or os.path.dirname(name_or_path):
-+                        name_or_path = os.path.abspath(name_or_path)
-+                    names_or_paths.append(name_or_path)
-+                modules = (ctypes.c_wchar_p * len(names_or_paths))(*names_or_paths)
++                _win_hook_engines[self._uch.value] = self
 +                info = _UcWinInfo()
-+                self.ctl(uc.UC_CTL_WIN_INIT, uc.UC_CTL_IO_READ_WRITE,
-+                         ctypes.c_wchar_p(None if path is None else os.fspath(path)),
-+                         ctypes.c_uint64(base), ctypes.byref(info),
-+                         modules, ctypes.c_size_t(len(modules)))
++                try:
++                    self.ctl(uc.UC_CTL_WIN_INIT, uc.UC_CTL_IO_READ_WRITE,
++                             ctypes.c_wchar_p(None if path is None else os.fspath(path)),
++                             ctypes.c_uint64(base), ctypes.byref(info))
++                finally:
++                    self._raise_hook_exception()
 +                callbacks = ()
 +                if info.tls_callbacks:
 +                    pointers = ctypes.cast(info.tls_callbacks, ctypes.POINTER(ctypes.c_void_p))
@@ -135,13 +218,22 @@ index 6f50eab..b5302fd 100644
 +    # 关闭 self 的后端实例，再撤销自动回收和 Python 回调引用。
 +    def close(self) -> None:
 +        """Release the engine; live Windows frames finish on their original thread."""
++        handle = self._uch.value
 +        status = uclib.uc_close(self._uch)
 +        if status != uc.UC_ERR_OK:
 +            raise UcError(status)
++        if _win_hook_engines.get(handle) is self:
++            del _win_hook_engines[handle]
 +        self.__finalizer.detach()
 +        self._uch = None
 +        self._callbacks.clear()
 +        self._mmio_callbacks.clear()
++
++    def _raise_hook_exception(self) -> None:
++        error = self._hook_exception
++        self._hook_exception = None
++        if error is not None:
++            raise error from None
 +
 +    # 启动 self 的目标调用。entry 是入口 RVA，args 提供整数或指针实参，init 决定是否先初始化样本。
 +    # until 是目标停止 VA，timeout 是目标执行和正常返回后等待工作线程共享的微秒预算。
@@ -168,19 +260,20 @@ index 6f50eab..b5302fd 100644
 +        count = 0 if args is None else len(args)
 +        arguments = (ctypes.POINTER(ctypes.c_uint64)() if args is None else
 +                     (ctypes.c_uint64 * count)(*args))
-+        self.ctl(uc.UC_CTL_WIN_RUN, uc.UC_CTL_IO_READ_WRITE,
-+                 ctypes.c_uint64(0 if entry is None else entry),
-+                 arguments, ctypes.c_size_t(count), ctypes.c_int(bool(init)),
-+                 ctypes.c_uint64(0 if until is None else until),
-+                 ctypes.c_uint64(0 if timeout is None else timeout), ctypes.byref(completed))
-+        if self._hook_exception is not None:
-+            raise self._hook_exception
++        try:
++            self.ctl(uc.UC_CTL_WIN_RUN, uc.UC_CTL_IO_READ_WRITE,
++                     ctypes.c_uint64(0 if entry is None else entry),
++                     arguments, ctypes.c_size_t(count), ctypes.c_int(bool(init)),
++                     ctypes.c_uint64(0 if until is None else until),
++                     ctypes.c_uint64(0 if timeout is None else timeout), ctypes.byref(completed))
++        finally:
++            self._raise_hook_exception()
 +        return bool(completed.value)
 +
  
      @staticmethod
      def release_handle(uch: uc_engine) -> None:
-@@ -745,13 +822,15 @@ class Uc(RegStateManager):
+@@ -745,13 +891,15 @@ class Uc(RegStateManager):
      #  Emulation controllers  #
      ###########################
  
@@ -197,7 +290,17 @@ index 6f50eab..b5302fd 100644
              count   : limit emulation to a certain amount of instructions
  
          Raises:
-@@ -833,9 +912,22 @@ class Uc(RegStateManager):
+@@ -762,6 +910,9 @@ class Uc(RegStateManager):
+         self._hook_exception = None
+         status = uclib.uc_emu_start(self._uch, begin, until, timeout, count)
+ 
++        if sys.platform == 'win32' and self._arch == uc.UC_ARCH_X86:
++            self._raise_hook_exception()
++
+         if status != uc.UC_ERR_OK:
+             raise UcError(status)
+ 
+@@ -833,9 +984,22 @@ class Uc(RegStateManager):
          if status != uc.UC_ERR_OK:
              raise UcError(status)
  
@@ -221,7 +324,7 @@ index 6f50eab..b5302fd 100644
          Args:
              address : range base address
              size    : range size (in bytes)
-@@ -845,6 +937,9 @@ class Uc(RegStateManager):
+@@ -845,6 +1009,9 @@ class Uc(RegStateManager):
          Raises: `UcError` in case memory could not be mapped
          """
  
@@ -231,7 +334,7 @@ index 6f50eab..b5302fd 100644
          assert (perms & ~uc.UC_PROT_ALL) == 0, 'unexpected perms bitmask'
  
          status = uclib.uc_mem_map_ptr(self._uch, address, size, perms, ptr)
-@@ -897,12 +992,18 @@ class Uc(RegStateManager):
+@@ -897,12 +1064,18 @@ class Uc(RegStateManager):
          if status != uc.UC_ERR_OK:
              raise UcError(status)
  
@@ -252,7 +355,7 @@ index 6f50eab..b5302fd 100644
          Args:
              address  : range base address
              size     : range size (in bytes)
-@@ -914,6 +1015,9 @@ class Uc(RegStateManager):
+@@ -914,6 +1087,9 @@ class Uc(RegStateManager):
              write_ud : optional context object to pass on to the write callback
          """
  
@@ -262,7 +365,137 @@ index 6f50eab..b5302fd 100644
          @uccallback(self, MMIO_READ_CFUNC)
          def __mmio_map_read_cb(uc: Uc, offset: int, size: int, key: int) -> int:
              assert read_cb is not None
-@@ -1493,6 +1597,15 @@ class UcContext(RegStateManager):
+@@ -1001,29 +1177,38 @@ class Uc(RegStateManager):
+     #  Event hooks management #
+     ###########################
+ 
++    def _hook_callback(self, functype: Type[_CFP]):
++        if sys.platform == 'win32' and self._arch == uc.UC_ARCH_X86:
++            return _win_hook_callback(functype)
++        return uccallback(self, functype)
++
+     def __do_hook_add(self, htype: int, fptr: ctypes._FuncPointer, begin: int, end: int, *args: ctypes.c_int) -> int:
+         handle = uc_hook_h()
++        managed = sys.platform == 'win32' and self._arch == uc.UC_ARCH_X86
+ 
+         # we do not need a callback counter to reference the callback and user data anymore,
+         # so just pass a dummy value. that value will become the unused 'key' argument
+         dummy = 0
+ 
+-        status = uclib.uc_hook_add(
+-            self._uch,
++        arguments = (
+             ctypes.byref(handle),
+             htype,
+             fptr,
+             ctypes.cast(dummy, ctypes.c_void_p),
+             ctypes.c_uint64(begin),
+             ctypes.c_uint64(end),
+-            *args
+         )
++        if managed:
++            status = uclib.uc_win_hook_add(*arguments, *(ctypes.c_int(arg.value) for arg in args))
++        else:
++            status = uclib.uc_hook_add(self._uch, *arguments, *args)
+ 
+         if status != uc.UC_ERR_OK:
+             raise UcError(status)
+ 
+         # hold a reference to the function pointer to prevent it from being gc-ed
+-        self._callbacks[handle.value] = fptr
++        callbacks = _win_hook_callbacks if managed else self._callbacks
++        callbacks[handle.value] = fptr
+ 
+         return handle.value
+ 
+@@ -1045,7 +1230,7 @@ class Uc(RegStateManager):
+         """
+ 
+         def __hook_intr():
+-            @uccallback(self, HOOK_INTR_CFUNC)
++            @self._hook_callback(HOOK_INTR_CFUNC)
+             def __hook_intr_cb(uc: Uc, intno: int, key: int) -> None:
+                 callback(uc, intno, user_data)
+ 
+@@ -1058,42 +1243,42 @@ class Uc(RegStateManager):
+             raise UcError(uc.UC_ERR_ARG)
+ 
+         def __hook_code():
+-            @uccallback(self, HOOK_CODE_CFUNC)
++            @self._hook_callback(HOOK_CODE_CFUNC)
+             def __hook_code_cb(uc: Uc, address: int, size: int, key: int) -> None:
+                 callback(uc, address, size, user_data)
+ 
+             return (__hook_code_cb,)
+ 
+         def __hook_invalid_mem():
+-            @uccallback(self, HOOK_MEM_INVALID_CFUNC)
++            @self._hook_callback(HOOK_MEM_INVALID_CFUNC)
+             def __hook_mem_invalid_cb(uc: Uc, access: int, address: int, size: int, value: int, key: int) -> bool:
+                 return callback(uc, access, address, size, value, user_data)
+ 
+             return (__hook_mem_invalid_cb,)
+ 
+         def __hook_mem():
+-            @uccallback(self, HOOK_MEM_ACCESS_CFUNC)
++            @self._hook_callback(HOOK_MEM_ACCESS_CFUNC)
+             def __hook_mem_access_cb(uc: Uc, access: int, address: int, size: int, value: int, key: int) -> None:
+                 callback(uc, access, address, size, value, user_data)
+ 
+             return (__hook_mem_access_cb,)
+ 
+         def __hook_invalid_insn():
+-            @uccallback(self, HOOK_INSN_INVALID_CFUNC)
++            @self._hook_callback(HOOK_INSN_INVALID_CFUNC)
+             def __hook_insn_invalid_cb(uc: Uc, key: int) -> bool:
+                 return callback(uc, user_data)
+ 
+             return (__hook_insn_invalid_cb,)
+ 
+         def __hook_edge_gen():
+-            @uccallback(self, HOOK_EDGE_GEN_CFUNC)
++            @self._hook_callback(HOOK_EDGE_GEN_CFUNC)
+             def __hook_edge_gen_cb(uc: Uc, cur: ctypes._Pointer[uc_tb], prev: ctypes._Pointer[uc_tb], key: int) -> None:
+                 callback(uc, cur.contents, prev.contents, user_data)
+ 
+             return (__hook_edge_gen_cb,)
+ 
+         def __hook_tcg_opcode():
+-            @uccallback(self, HOOK_TCG_OPCODE_CFUNC)
++            @self._hook_callback(HOOK_TCG_OPCODE_CFUNC)
+             def __hook_tcg_op_cb(uc: Uc, address: int, arg1: int, arg2: int, size: int, key: int) -> None:
+                 callback(uc, address, arg1, arg2, size, user_data)
+ 
+@@ -1103,7 +1288,7 @@ class Uc(RegStateManager):
+             return (__hook_tcg_op_cb, opcode, flags)
+ 
+         def __hook_tlb_fill():
+-            @uccallback(self, HOOK_TLB_FILL_CFUNC)
++            @self._hook_callback(HOOK_TLB_FILL_CFUNC)
+             def __hook_tlb_fill_cb(uc: Uc, vaddr: int, access: int, entry: ctypes._Pointer[uc_tlb_entry], key: int) -> bool:
+                 return callback(uc, vaddr, access, entry.contents, user_data)
+ 
+@@ -1161,12 +1346,17 @@ class Uc(RegStateManager):
+         """
+ 
+         h = uc_hook_h(handle)
+-        status = uclib.uc_hook_del(self._uch, h)
++        managed = sys.platform == 'win32' and self._arch == uc.UC_ARCH_X86
++        if managed:
++            status = uclib.uc_win_hook_del(h)
++        else:
++            status = uclib.uc_hook_del(self._uch, h)
+ 
+         if status != uc.UC_ERR_OK:
+             raise UcError(status)
+ 
+-        del self._callbacks[handle]
++        callbacks = _win_hook_callbacks if managed else self._callbacks
++        del callbacks[handle]
+ 
+     def query(self, prop: int) -> int:
+         """Query an internal Unicorn property.
+@@ -1493,6 +1683,15 @@ class UcContext(RegStateManager):
          self._arch = arch
          self._mode = mode
  
@@ -278,7 +511,7 @@ index 6f50eab..b5302fd 100644
      @property
      def context(self):
          """Underlying context data.
-@@ -1552,10 +1665,21 @@ class UcContext(RegStateManager):
+@@ -1552,10 +1751,21 @@ class UcContext(RegStateManager):
      def __getstate__(self) -> Tuple[bytes, int, int, int]:
          return bytes(self), self.size, self.arch, self.mode
  
@@ -301,3 +534,9 @@ index 6f50eab..b5302fd 100644
          self._size = size
          self._arch = arch
          self._mode = mode
+@@ -1577,3 +1787,5 @@ UC_MMIO_WRITE_TYPE = Callable[[Uc, int, int, int, Any], None]
+ 
+ 
+ __all__ = ['Uc', 'UcContext', 'ucsubclass', 'UcError', 'uc_version', 'version_bind', 'uc_arch_supported', 'debug']
++if sys.platform == 'win32':
++    __all__ += ['monitor_modules_add', 'monitor_modules_remove']

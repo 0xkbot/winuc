@@ -107,9 +107,6 @@ static inline __typeof__(&NtSetContextThread) hook_ntdll_nt_set_context_thread_o
 static NTSTATUS thread_managed_context(HANDLE thread, CONTEXT *context, bool output);
 /* 接收原 Win32 结果，只转换本次追加操作的 NT 错误。 */
 static BOOL thread_win32_context_result(BOOL result, HANDLE thread, CONTEXT *context, bool output);
-/* 在原 Resume 调用前恢复受管目标的 HOST 现场。 */
-static void thread_resume_host(HANDLE thread);
-
 /* x86 CONTEXT 的实际访问位于局部 SEH 内，实际 AV/分页失败转为 NTSTATUS。
  * ContextFlags以volatile读取一次，保留该字段访问的异步故障边界；其余请求组由RtlCopyContext复制。
  * 内部Uc访问和系统调用均在外；不要求memcpy独立被调帧或禁止内建展开。 */
@@ -156,6 +153,8 @@ NTSYSAPI PVOID NTAPI RtlAddVectoredExceptionHandler(ULONG first,
 ### PE32 的 AMD64 NT 入口
 
 `wow64/handler/thread.c` 按 AMD64 SDK 编译四个 NT 主体及对应指令入口。Suspend 在原调用成功后、Resume 在原调用前，通过固定原型将线程句柄交给 PE32 配对所有者。Get/Set 把原句柄和完整 AMD64 CONTEXT 地址交给本进程的原生 ntdll。原调用成功后借用 PE32 目标 Uc，由该所有者按固定原型读写 CPU 数值和所请求的调试寄存器组。AMD64 handler 在自身调用帧解释完整地址及请求组，沿用上节的 AMD64 转换和样本 CONTEXT 访问边界。 [暂停目标现场接口](../context.md#暂停目标的现场交接接口)
+
+Suspend 和 Resume 的 PE32 汇编落点直接调用承载 handler 共用的 `thread_suspend_guest` 和 `thread_resume_host`。这两个函数在 PE32 上向汇编交付内部符号，在 PE32+ 上为文件私有。
 
 ```c
 /* wow64/handler/thread.c，原生 AMD64 NT 入口展开本篇共享声明。 */

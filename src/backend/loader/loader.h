@@ -11,12 +11,9 @@
  * @param path 样本路径，NULL 时仅建立实例。
  * @param base 首选装载 VA，零沿默认分配。
  * @param[out] info 成功时接收装载信息。
- * @param modules 借用的待监控 DLL 名或绝对路径数组，在装载目标前复制。
- * @param module_count modules 中的模块名个数。
  * @return UC_ERR_OK 或初始化、装载返回的 uc_err。
  */
-uc_err loader_init(uc_engine * uc, const wchar_t * path, uint64_t base, uc_win_info * info,
-    const wchar_t *const *modules, size_t module_count);
+uc_err loader_init(uc_engine *uc, const wchar_t *path, uint64_t base, uc_win_info *info);
 /**
  * @brief 从 HOST 启动同一 GUEST 帧中的映像初始化和目标调用，正常完成后等待受管线程。
  * @details 停止时保留现场和栈，供后续 emu_start 继续。

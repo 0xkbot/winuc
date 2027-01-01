@@ -49,22 +49,28 @@ void runtime_thread_identity_open(runtime_thread_record_t *record, HANDLE identi
  * @param record 本线程已发布的记录，内存仍随模块静态 TLS 持有。
  */
 void runtime_thread_identity_close(runtime_thread_record_t *record);
+/* 取得身份独占锁并返回借用的链头。链为空时仍须配对解锁。 */
+const runtime_thread_record_t *runtime_thread_identity_lock(void);
+/* 以独占模式等待条件，等待期间释放锁，返回时重新取得锁并交付当前链头。 */
+const runtime_thread_record_t *runtime_thread_identity_wait(CONDITION_VARIABLE *condition);
+/* 释放身份独占锁并结束对链节点的借用。 */
+void runtime_thread_identity_unlock(void);
 /** @brief 在首次受管 NX 的独立 HOST 栈上接入该线程，导入故障现场后启动本线程的 Uc。 */
 void runtime_thread_entry(void);
 /**
- * @brief 在本线程 HOST 设置接管标志，并在身份叶锁内发布唯一 Uc。
+ * @brief 在所属 HOST 初始化 Uc 并安装已有 hook，再发布 Uc 和缓存登记。
  * @param uc 本线程配对记录借用的实例，直到关闭或线程退出。
  * @param start 公开构造取得 GUEST 栈和线程资源；NX 路径已在 landing 准备线程环境。
- * @return 成功为 UC_ERR_OK，公开实例 GUEST 栈分配失败为 UC_ERR_NOMEM。
+ * @return 初始化及安装的 UC 状态，公开实例 GUEST 栈分配失败为 UC_ERR_NOMEM。
  */
 uc_err runtime_thread_register(uc_engine *uc, runtime_guest_start_t start);
 /**
- * @brief Unicorn 创建并 reset CPU 后设置 GUEST 初态、按来源合入现场并登记缓存。
- * @param uc 当前 HOST 帧已接入本线程的 Uc。
+ * @brief Unicorn 创建并 reset CPU 后设置 GUEST 初态，按来源合入现场。
+ * @param uc 当前 HOST 帧尚未发布的 Uc。
  * @param start NX 来源消费线程 TLS 中由 Windows 交付的有效现场组。
  */
 void runtime_thread_init_guest(uc_engine *uc, runtime_guest_start_t start);
-/** @brief 在身份叶锁下清空本线程唯一 Uc 槽，保留线程身份与配对记录。 */
+/** @brief 先摘除缓存登记，再清空本线程唯一 Uc 槽并等待在途 hook 更新归还。 */
 void runtime_thread_unregister(void);
 /**
  * @brief 按真实线程对象身份查找已配对线程的后端记录，并保留调用方的线程错误值。

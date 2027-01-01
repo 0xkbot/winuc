@@ -1,5 +1,5 @@
 diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
-index 3d0bebd..7f1455e 100644
+index 3d0bebd..1ae43e2 100644
 --- a/qemu/accel/tcg/cputlb.c
 +++ b/qemu/accel/tcg/cputlb.c
 @@ -36,6 +36,11 @@
@@ -10,7 +10,7 @@ index 3d0bebd..7f1455e 100644
 +#include "backend/runtime/memory/access.h"
 +#include "backend/runtime/memory/atomic.h"
 +#include "backend/runtime/memory/region.h"
-+#include "backend/runtime/time.h"
++#include "backend/runtime/wow64/memory/memory.h"
  
  /* DEBUG defines, enable DEBUG_TLB_LOG to log to the CPU_LOG_MMU target */
  /* #define DEBUG_TLB */
@@ -120,7 +120,7 @@ index 3d0bebd..7f1455e 100644
      wp_flags = cpu_watchpoint_address_matches(cpu, vaddr_page,
                                                TARGET_PAGE_SIZE);
  
-@@ -933,6 +977,11 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
+@@ -933,6 +977,12 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
       */
      desc->iotlb[index].addr = iotlb - vaddr_page;
      desc->iotlb[index].attrs = attrs;
@@ -128,11 +128,12 @@ index 3d0bebd..7f1455e 100644
 +        desc->iotlb[index].win_size = win_view.size;
 +        desc->iotlb[index].win_fetch = win_view.fetch;
 +        desc->iotlb[index].win_page = win_view.page;
++        desc->iotlb[index].win_redirect = win_view.redirect;
 +    }
  
      /* Now calculate the new entry */
      tn.addend = addend - vaddr_page;
-@@ -1130,15 +1179,13 @@ static bool victim_tlb_hit(CPUArchState *env, size_t mmu_idx, size_t index,
+@@ -1130,15 +1180,13 @@ static bool victim_tlb_hit(CPUArchState *env, size_t mmu_idx, size_t index,
    victim_tlb_hit(env, mmu_idx, index, offsetof(CPUTLBEntry, TY), \
                   (ADDR) & TARGET_PAGE_MASK)
  
@@ -155,7 +156,7 @@ index 3d0bebd..7f1455e 100644
   */
  tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
                                          void **hostp)
-@@ -1163,6 +1210,13 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
+@@ -1163,6 +1211,13 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
                  return -1;
              }
          }
@@ -169,7 +170,7 @@ index 3d0bebd..7f1455e 100644
          assert(tlb_hit(uc, entry->addr_code, addr));
      }
  
-@@ -1171,6 +1225,12 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
+@@ -1171,6 +1226,12 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
          if (hostp) {
              *hostp = NULL;
          }
@@ -182,7 +183,7 @@ index 3d0bebd..7f1455e 100644
          return -1;
      }
  
-@@ -1178,6 +1238,9 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
+@@ -1178,6 +1239,9 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, target_ulong addr,
      if (hostp) {
          *hostp = p;
      }
@@ -192,7 +193,7 @@ index 3d0bebd..7f1455e 100644
      return qemu_ram_addr_from_host_nofail(env->uc, p);
  }
  
-@@ -1186,6 +1249,15 @@ tb_page_addr_t get_page_addr_code(CPUArchState *env, target_ulong addr)
+@@ -1186,6 +1250,15 @@ tb_page_addr_t get_page_addr_code(CPUArchState *env, target_ulong addr)
      return get_page_addr_code_hostp(env, addr, NULL);
  }
  
@@ -208,7 +209,7 @@ index 3d0bebd..7f1455e 100644
  static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
                             CPUIOTLBEntry *iotlbentry, uintptr_t retaddr,
                             CPUTLBEntry *tlbe)
-@@ -1194,7 +1266,20 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+@@ -1194,7 +1267,20 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
      struct uc_struct *uc = cpu->uc;
  #endif
      ram_addr_t ram_addr = mem_vaddr + iotlbentry->addr;
@@ -230,7 +231,7 @@ index 3d0bebd..7f1455e 100644
  
      if (mr && (mr->perms & UC_PROT_EXEC) != 0) {
          struct page_collection *pages
-@@ -1507,10 +1592,251 @@ load_memop(const void *haddr, MemOp op)
+@@ -1507,6 +1593,251 @@ load_memop(const void *haddr, MemOp op)
      }
  }
  
@@ -337,6 +338,10 @@ index 3d0bebd..7f1455e 100644
 +        JIT_CALLBACK_GUARD_VAR(handled, ((uc_cb_eventmem_t)hook->callback)(
 +            uc, event, address, size, value, hook->user_data));
 +        if (retaddr) {
++            if (handled && !uc->stop_request) {
++                /* Reexecute from the restored instruction, not its captured operands. */
++                uc->quit_request = true;
++            }
 +            uc_win_hook_return(uc, retaddr, flush_count, uc->count_hook != 0);
 +        }
 +        if (handled || uc->stop_request || uc->quit_request) {
@@ -376,7 +381,8 @@ index 3d0bebd..7f1455e 100644
 +}
 +
 +/**
-+ * @brief 交付故障 hook 并消费返回后的退出请求，未消费故障时转入 Windows 投递。
++ * @brief 交付故障 hook，退出到原指令续行或安排 Windows 投递。
++ * 译码阶段的取指有固定地址，hook 处理后由原译码调用重试。
 + * @param env 当前 GUEST 逻辑 CPU。
 + * @param address 交给 hook 的原始访问起始地址。
 + * @param size 访问的字节数。
@@ -433,7 +439,7 @@ index 3d0bebd..7f1455e 100644
 +                | (tlb_addr_write(entry) != (target_ulong)-1 ? UC_PROT_WRITE : 0),
 +            .fetch = (memory_access_fetch_t)io->win_fetch,
 +            .page = (memory_access_page_t)io->win_page,
-+            .redirect = page == TIME_SHARED_PAGE || memory_access_teb_page(page),
++            .redirect = io->win_redirect,
 +        };
 +        if (type == MMU_INST_FETCH) {
 +            switch (view.fetch) {
@@ -472,18 +478,12 @@ index 3d0bebd..7f1455e 100644
 + * @param op 用于解码读取字节的访问宽度和字节序。
 + * @param code_read 是否属于指令取指。
 + * @param full_load 普通 Unicorn 非对齐访问使用的完整读取入口。
-+ * @param fragment 接管实例的分段读取，原始访问的读前事件只由外层发出。
 + * @return 按 op 解码的读取值。
 + */
  static inline uint64_t
  load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
              uintptr_t retaddr, MemOp op, bool code_read,
--            FullLoadHelper *full_load)
-+            FullLoadHelper *full_load, bool fragment)
- {
-     uintptr_t mmu_idx = get_mmuidx(oi);
-     uintptr_t index = tlb_index(env, mmu_idx, addr);
-@@ -1533,12 +1859,83 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+@@ -1533,12 +1864,115 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
      MemoryRegion *mr;
      bool synced = false;
  
@@ -498,7 +498,7 @@ index 3d0bebd..7f1455e 100644
  
 +    if (uc->win) {
 +        paddr = addr;
-+        if (!code_read && !fragment) {
++        if (!code_read) {
 +            win_memory_hook(env, addr, size, UC_HOOK_MEM_READ_IDX,
 +                UC_MEM_READ, 0, retaddr, &synced, committed);
 +        }
@@ -508,28 +508,47 @@ index 3d0bebd..7f1455e 100644
 +win_load:;
 +        memory_access_view_t view = win_memory_access(env, addr, size, oi, access_type,
 +            0, retaddr, &synced);
-+        if (view.size < size) {
++        if (code_read && view.size < size) {
 +            res = 0;
 +            for (unsigned i = 0; i < size; ++i) {
 +                uint64_t byte = load_helper(env, addr + i,
-+                    make_memop_idx(MO_UB, mmu_idx), retaddr, MO_UB, code_read, full_load, true);
++                    make_memop_idx(MO_UB, mmu_idx), retaddr, MO_UB, true, full_load);
 +                unsigned shift = memop_big_endian(op) ? (size - 1 - i) * 8 : i * 8;
 +                res |= byte << shift;
 +            }
 +            goto _out;
 +        }
-+        int watch = code_read ? 0 : cpu_watchpoint_address_matches(env_cpu(env), addr, size);
-+        if (watch & BP_MEM_READ) {
-+            cpu_check_watchpoint(env_cpu(env), addr, size,
-+                env_tlb(env)->d[mmu_idx].iotlb[tlb_index(env, mmu_idx, addr)].attrs,
-+                BP_MEM_READ, retaddr);
-+        }
-+        bool windows = view.page == MEMORY_ACCESS_PAGE_GUARD || view.page == MEMORY_ACCESS_PAGE_EXECUTE_ONLY;
-+        if (!code_read && !windows && !(view.rw & UC_PROT_READ)) {
-+            uc_err error = view.page == MEMORY_ACCESS_PAGE_UNCOMMITTED
-+                ? UC_ERR_READ_UNMAPPED : UC_ERR_READ_PROT;
-+            win_memory_fault_retry(env, addr, size, 0, retaddr, error, addr, &synced);
-+            goto win_load;
++        bool windows = view.page == MEMORY_ACCESS_PAGE_GUARD ||
++            view.page == MEMORY_ACCESS_PAGE_EXECUTE_ONLY;
++        memory_access_view_t spans[8];
++        unsigned span_count = 0;
++        if (!code_read) {
++            /* Resolve in operand order before consuming any bytes. When
++             * Windows must perform the read, it gets the original operand. */
++            for (unsigned offset = 0; !windows; ) {
++                if (!(view.rw & UC_PROT_READ)) {
++                    uc_err error = view.page == MEMORY_ACCESS_PAGE_UNCOMMITTED
++                        ? UC_ERR_READ_UNMAPPED : UC_ERR_READ_PROT;
++                    win_memory_fault_retry(env, view.base, size, 0, retaddr,
++                        error, view.base, &synced);
++                    goto win_load;
++                }
++                view.size = MIN(view.size, size - offset);
++                spans[span_count++] = view;
++                offset += view.size;
++                if (offset == size) {
++                    break;
++                }
++                view = win_memory_access(env, addr + offset, size - offset, oi,
++                    MMU_DATA_LOAD, 0, retaddr, &synced);
++                windows = view.page == MEMORY_ACCESS_PAGE_GUARD ||
++                    view.page == MEMORY_ACCESS_PAGE_EXECUTE_ONLY;
++            }
++            if (cpu_watchpoint_address_matches(env_cpu(env), addr, size) & BP_MEM_READ) {
++                cpu_check_watchpoint(env_cpu(env), addr, size,
++                    env_tlb(env)->d[mmu_idx].iotlb[tlb_index(env, mmu_idx, addr)].attrs,
++                    BP_MEM_READ, retaddr);
++            }
 +        }
 +        if (windows) {
 +            if (!synced && retaddr) {
@@ -546,6 +565,19 @@ index 3d0bebd..7f1455e 100644
 +                }
 +            }
 +            res = load_memop(&loaded, op);
++        } else if (span_count > 1) {
++            uint8_t bytes[8];
++            for (unsigned i = 0, offset = 0; i < span_count; ++i) {
++                const memory_access_view_t *span = &spans[i];
++                if (span->redirect) {
++                    uint64_t loaded = memory_access_redirect_read(span->base, span->size);
++                    memcpy(bytes + offset, &loaded, span->size);
++                } else {
++                    memory_read(span->base, bytes + offset, span->size);
++                }
++                offset += span->size;
++            }
++            res = load_memop(bytes, op);
 +        } else if (view.redirect) {
 +            uint64_t loaded = memory_access_redirect_read(addr, size);
 +            res = load_memop(&loaded, op);
@@ -553,7 +585,7 @@ index 3d0bebd..7f1455e 100644
 +#if HOST_LONG_BITS == 32
 +            if (addr > UINTPTR_MAX || size - 1 > UINTPTR_MAX - addr) {
 +                uint64_t loaded = 0;
-+                memory_read(addr, &loaded, size);
++                wow64_call_amd64_memory_read(addr, &loaded, size);
 +                res = load_memop(&loaded, op);
 +            } else
 +#endif
@@ -567,14 +599,14 @@ index 3d0bebd..7f1455e 100644
      /* If the TLB entry is for a different page, reload and try again.  */
      if (!tlb_hit(env->uc, tlb_addr, addr)) {
          if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
-@@ -1846,8 +2243,13 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
+@@ -1846,8 +2280,13 @@ load_helper(CPUArchState *env, target_ulong addr, TCGMemOpIdx oi,
  
  _out:
      // Unicorn: callback on successful data read
 -    if (!code_read) {
 -        if (!uc->size_recur_mem) { // disabling read callback if in recursive call
 +    if (uc->win) {
-+        if (!code_read && !fragment) {
++        if (!code_read) {
 +            win_memory_hook(env, addr, size, UC_HOOK_MEM_READ_AFTER_IDX,
 +                UC_MEM_READ_AFTER, res, retaddr, &synced, true);
 +        }
@@ -583,7 +615,7 @@ index 3d0bebd..7f1455e 100644
              HOOK_FOREACH(uc, hook, UC_HOOK_MEM_READ_AFTER) {
                  if (hook->to_delete)
                      continue;
-@@ -1878,10 +2280,18 @@ _out:
+@@ -1878,6 +2317,14 @@ _out:
   * We don't bother with this widened value for SOFTMMU_CODE_ACCESS.
   */
  
@@ -598,12 +630,7 @@ index 3d0bebd..7f1455e 100644
  static uint64_t full_ldub_mmu(CPUArchState *env, target_ulong addr,
                                TCGMemOpIdx oi, uintptr_t retaddr)
  {
--    return load_helper(env, addr, oi, retaddr, MO_UB, false, full_ldub_mmu);
-+    return load_helper(env, addr, oi, retaddr, MO_UB, false, full_ldub_mmu, false);
- }
- 
- tcg_target_ulong helper_ret_ldub_mmu(CPUArchState *env, target_ulong addr,
-@@ -1890,11 +2300,19 @@ tcg_target_ulong helper_ret_ldub_mmu(CPUArchState *env, target_ulong addr,
+@@ -1890,6 +2337,14 @@ tcg_target_ulong helper_ret_ldub_mmu(CPUArchState *env, target_ulong addr,
      return full_ldub_mmu(env, addr, oi, retaddr);
  }
  
@@ -618,13 +645,7 @@ index 3d0bebd..7f1455e 100644
  static uint64_t full_le_lduw_mmu(CPUArchState *env, target_ulong addr,
                                   TCGMemOpIdx oi, uintptr_t retaddr)
  {
-     return load_helper(env, addr, oi, retaddr, MO_LEUW, false,
--                       full_le_lduw_mmu);
-+                       full_le_lduw_mmu, false);
- }
- 
- tcg_target_ulong helper_le_lduw_mmu(CPUArchState *env, target_ulong addr,
-@@ -1903,11 +2321,19 @@ tcg_target_ulong helper_le_lduw_mmu(CPUArchState *env, target_ulong addr,
+@@ -1903,6 +2358,14 @@ tcg_target_ulong helper_le_lduw_mmu(CPUArchState *env, target_ulong addr,
      return full_le_lduw_mmu(env, addr, oi, retaddr);
  }
  
@@ -639,13 +660,7 @@ index 3d0bebd..7f1455e 100644
  static uint64_t full_be_lduw_mmu(CPUArchState *env, target_ulong addr,
                                   TCGMemOpIdx oi, uintptr_t retaddr)
  {
-     return load_helper(env, addr, oi, retaddr, MO_BEUW, false,
--                       full_be_lduw_mmu);
-+                       full_be_lduw_mmu, false);
- }
- 
- tcg_target_ulong helper_be_lduw_mmu(CPUArchState *env, target_ulong addr,
-@@ -1916,11 +2342,19 @@ tcg_target_ulong helper_be_lduw_mmu(CPUArchState *env, target_ulong addr,
+@@ -1916,6 +2379,14 @@ tcg_target_ulong helper_be_lduw_mmu(CPUArchState *env, target_ulong addr,
      return full_be_lduw_mmu(env, addr, oi, retaddr);
  }
  
@@ -660,13 +675,7 @@ index 3d0bebd..7f1455e 100644
  static uint64_t full_le_ldul_mmu(CPUArchState *env, target_ulong addr,
                                   TCGMemOpIdx oi, uintptr_t retaddr)
  {
-     return load_helper(env, addr, oi, retaddr, MO_LEUL, false,
--                       full_le_ldul_mmu);
-+                       full_le_ldul_mmu, false);
- }
- 
- tcg_target_ulong helper_le_ldul_mmu(CPUArchState *env, target_ulong addr,
-@@ -1929,11 +2363,19 @@ tcg_target_ulong helper_le_ldul_mmu(CPUArchState *env, target_ulong addr,
+@@ -1929,6 +2400,14 @@ tcg_target_ulong helper_le_ldul_mmu(CPUArchState *env, target_ulong addr,
      return full_le_ldul_mmu(env, addr, oi, retaddr);
  }
  
@@ -681,13 +690,7 @@ index 3d0bebd..7f1455e 100644
  static uint64_t full_be_ldul_mmu(CPUArchState *env, target_ulong addr,
                                   TCGMemOpIdx oi, uintptr_t retaddr)
  {
-     return load_helper(env, addr, oi, retaddr, MO_BEUL, false,
--                       full_be_ldul_mmu);
-+                       full_be_ldul_mmu, false);
- }
- 
- tcg_target_ulong helper_be_ldul_mmu(CPUArchState *env, target_ulong addr,
-@@ -1942,18 +2384,34 @@ tcg_target_ulong helper_be_ldul_mmu(CPUArchState *env, target_ulong addr,
+@@ -1942,6 +2421,14 @@ tcg_target_ulong helper_be_ldul_mmu(CPUArchState *env, target_ulong addr,
      return full_be_ldul_mmu(env, addr, oi, retaddr);
  }
  
@@ -702,9 +705,8 @@ index 3d0bebd..7f1455e 100644
  uint64_t helper_le_ldq_mmu(CPUArchState *env, target_ulong addr,
                             TCGMemOpIdx oi, uintptr_t retaddr)
  {
-     return load_helper(env, addr, oi, retaddr, MO_LEQ, false,
--                       helper_le_ldq_mmu);
-+                       helper_le_ldq_mmu, false);
+@@ -1949,6 +2436,14 @@ uint64_t helper_le_ldq_mmu(CPUArchState *env, target_ulong addr,
+                        helper_le_ldq_mmu);
  }
  
 +/**
@@ -718,13 +720,7 @@ index 3d0bebd..7f1455e 100644
  uint64_t helper_be_ldq_mmu(CPUArchState *env, target_ulong addr,
                             TCGMemOpIdx oi, uintptr_t retaddr)
  {
-     return load_helper(env, addr, oi, retaddr, MO_BEQ, false,
--                       helper_be_ldq_mmu);
-+                       helper_be_ldq_mmu, false);
- }
- 
- /*
-@@ -2152,6 +2610,15 @@ store_memop(void *haddr, uint64_t val, MemOp op)
+@@ -2152,6 +2647,15 @@ store_memop(void *haddr, uint64_t val, MemOp op)
      }
  }
  
@@ -740,7 +736,7 @@ index 3d0bebd..7f1455e 100644
  static inline void
  store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
               TCGMemOpIdx oi, uintptr_t retaddr, MemOp op)
-@@ -2172,12 +2639,89 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+@@ -2172,12 +2676,89 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
      MemoryRegion *mr;
      bool synced = false;
  
@@ -817,7 +813,7 @@ index 3d0bebd..7f1455e 100644
 +            if (addr > UINTPTR_MAX || size - 1 > UINTPTR_MAX - addr) {
 +                uint64_t stored = 0;
 +                store_memop(&stored, val, op);
-+                memory_write(addr, &stored, size);
++                wow64_call_amd64_memory_write(addr, &stored, size);
 +            } else
 +#endif
 +            {
@@ -830,7 +826,7 @@ index 3d0bebd..7f1455e 100644
      /* If the TLB entry is for a different page, reload and try again.  */
      if (!tlb_hit(env->uc, tlb_addr, addr)) {
          if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
-@@ -2451,42 +2995,98 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
+@@ -2451,42 +3032,98 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
      store_memop(haddr, val, op);
  }
  
@@ -929,7 +925,7 @@ index 3d0bebd..7f1455e 100644
  void helper_be_stq_mmu(CPUArchState *env, target_ulong addr, uint64_t val,
                         TCGMemOpIdx oi, uintptr_t retaddr)
  {
-@@ -2497,6 +3097,15 @@ void helper_be_stq_mmu(CPUArchState *env, target_ulong addr, uint64_t val,
+@@ -2497,6 +3134,15 @@ void helper_be_stq_mmu(CPUArchState *env, target_ulong addr, uint64_t val,
   * Store Helpers for cpu_ldst.h
   */
  
@@ -945,7 +941,7 @@ index 3d0bebd..7f1455e 100644
  static inline void
  cpu_store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
                   int mmu_idx, uintptr_t retaddr, MemOp op) // qq
-@@ -2575,8 +3184,258 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2575,8 +3221,258 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
      cpu_stq_data_ra(env, ptr, val, 0);
  }
  
@@ -1206,7 +1202,7 @@ index 3d0bebd..7f1455e 100644
  
  #define EXTRA_ARGS     , TCGMemOpIdx oi, uintptr_t retaddr
  #define ATOMIC_NAME(X) \
-@@ -2585,6 +3444,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2585,6 +3481,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define ATOMIC_MMU_LOOKUP atomic_mmu_lookup(env, addr, oi, retaddr)
  #define ATOMIC_MMU_CLEANUP
  #define ATOMIC_MMU_IDX   get_mmuidx(oi)
@@ -1214,7 +1210,7 @@ index 3d0bebd..7f1455e 100644
  
  #define DATA_SIZE 1
  #include "atomic_template.h"
-@@ -2595,7 +3455,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2595,7 +3492,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define DATA_SIZE 4
  #include "atomic_template.h"
  
@@ -1223,7 +1219,7 @@ index 3d0bebd..7f1455e 100644
  #define DATA_SIZE 8
  #include "atomic_template.h"
  #endif
-@@ -2605,11 +3465,13 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2605,11 +3502,13 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #include "atomic_template.h"
  #endif
  
@@ -1238,7 +1234,7 @@ index 3d0bebd..7f1455e 100644
  #define EXTRA_ARGS         , TCGMemOpIdx oi
  #define ATOMIC_NAME(X)     HELPER(glue(glue(atomic_ ## X, SUFFIX), END))
  #define ATOMIC_MMU_LOOKUP  atomic_mmu_lookup(env, addr, oi, GETPC())
-@@ -2623,7 +3485,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2623,7 +3522,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define DATA_SIZE 4
  #include "atomic_template.h"
  
@@ -1247,7 +1243,7 @@ index 3d0bebd..7f1455e 100644
  #define DATA_SIZE 8
  #include "atomic_template.h"
  #endif
-@@ -2631,10 +3493,18 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2631,6 +3530,14 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  
  /* Code access functions.  */
  
@@ -1262,12 +1258,7 @@ index 3d0bebd..7f1455e 100644
  static uint64_t full_ldub_code(CPUArchState *env, target_ulong addr,
                                 TCGMemOpIdx oi, uintptr_t retaddr)
  {
--    return load_helper(env, addr, oi, retaddr, MO_8, true, full_ldub_code);
-+    return load_helper(env, addr, oi, retaddr, MO_8, true, full_ldub_code, false);
- }
- 
- uint32_t cpu_ldub_code(CPUArchState *env, abi_ptr addr)
-@@ -2643,10 +3513,18 @@ uint32_t cpu_ldub_code(CPUArchState *env, abi_ptr addr)
+@@ -2643,6 +3550,14 @@ uint32_t cpu_ldub_code(CPUArchState *env, abi_ptr addr)
      return full_ldub_code(env, addr, oi, 0);
  }
  
@@ -1282,12 +1273,7 @@ index 3d0bebd..7f1455e 100644
  static uint64_t full_lduw_code(CPUArchState *env, target_ulong addr,
                                 TCGMemOpIdx oi, uintptr_t retaddr)
  {
--    return load_helper(env, addr, oi, retaddr, MO_TEUW, true, full_lduw_code);
-+    return load_helper(env, addr, oi, retaddr, MO_TEUW, true, full_lduw_code, false);
- }
- 
- uint32_t cpu_lduw_code(CPUArchState *env, abi_ptr addr)
-@@ -2655,10 +3533,18 @@ uint32_t cpu_lduw_code(CPUArchState *env, abi_ptr addr)
+@@ -2655,6 +3570,14 @@ uint32_t cpu_lduw_code(CPUArchState *env, abi_ptr addr)
      return full_lduw_code(env, addr, oi, 0);
  }
  
@@ -1302,12 +1288,7 @@ index 3d0bebd..7f1455e 100644
  static uint64_t full_ldl_code(CPUArchState *env, target_ulong addr,
                                TCGMemOpIdx oi, uintptr_t retaddr)
  {
--    return load_helper(env, addr, oi, retaddr, MO_TEUL, true, full_ldl_code);
-+    return load_helper(env, addr, oi, retaddr, MO_TEUL, true, full_ldl_code, false);
- }
- 
- uint32_t cpu_ldl_code(CPUArchState *env, abi_ptr addr)
-@@ -2667,10 +3553,18 @@ uint32_t cpu_ldl_code(CPUArchState *env, abi_ptr addr)
+@@ -2667,6 +3590,14 @@ uint32_t cpu_ldl_code(CPUArchState *env, abi_ptr addr)
      return full_ldl_code(env, addr, oi, 0);
  }
  
@@ -1322,8 +1303,3 @@ index 3d0bebd..7f1455e 100644
  static uint64_t full_ldq_code(CPUArchState *env, target_ulong addr,
                                TCGMemOpIdx oi, uintptr_t retaddr)
  {
--    return load_helper(env, addr, oi, retaddr, MO_TEQ, true, full_ldq_code);
-+    return load_helper(env, addr, oi, retaddr, MO_TEQ, true, full_ldq_code, false);
- }
- 
- uint64_t cpu_ldq_code(CPUArchState *env, abi_ptr addr)

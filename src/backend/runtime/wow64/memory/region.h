@@ -75,12 +75,11 @@ bool wow64_amd64_region_lookup_span(gaddr_t address, gaddr_t limit, region_info_
 uint64_t wow64_amd64_region_access_segment(gaddr_t address, uint64_t size,
     bool * managed, region_execute_t * current_x);
 /**
- * @brief 复制低表，按需要追加高表并按地址返回。
- * @param include_high 是否纳入高表范围。
+ * @brief 复制低表和高表并按地址返回。
  * @param count 接收有效记录数。
  * @return PE32 所有者或独立构建分配的数组，由调用方使用 common_free 释放。
  */
-region_info_t * wow64_amd64_region_snapshot(bool include_high, uint64_t * count);
+region_info_t * wow64_amd64_region_snapshot(uint64_t *count);
 #else
 /* 写入前调用者释放项目锁。PE32 调用交付高段，独立 AMD64 目标在两张表间分发。 */
 
@@ -137,12 +136,11 @@ bool wow64_call_amd64_region_lookup(gaddr_t address, region_info_t * out);
  */
 bool wow64_call_amd64_region_lookup_span(gaddr_t address, gaddr_t limit, region_info_t * out, gaddr_t * stop);
 /**
- * @brief 复制低表，按需要追加高表并按地址返回。
- * @param include_high 是否纳入高表范围。
+ * @brief 复制低表和高表并按地址返回。
  * @param count 接收有效记录数。
  * @return PE32 所有者或独立构建分配的数组，由调用方使用 common_free 释放。
  */
-region_info_t * wow64_call_amd64_region_snapshot(bool include_high, uint64_t * count);
+region_info_t * wow64_call_amd64_region_snapshot(uint64_t *count);
 #endif
 
 /**

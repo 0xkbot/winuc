@@ -2,6 +2,8 @@
 #include <string.h>
 #include "backend/common/common.h"
 #include "backend/common/trace.h"
+#include "backend/runtime/context/context_teb.h"
+#include "backend/runtime/handler/memory_api.h"
 #include "backend/runtime/memory/access.h"
 #include "backend/runtime/memory/cache.h"
 #include "backend/runtime/memory/region.h"
@@ -27,28 +29,28 @@ struct memory_mapping {
 static SRWLOCK reservation_lock = SRWLOCK_INIT;
 static script_reservation_t * reservations = NULL;
 
-/** @brief 按地址调用本 ABI 的 VirtualQuery 或 AMD64 查询入口，统一交付完整区段信息。
- * @param address 待查询的完整地址。
- * @param result 接收真实区段及分配基址的缓冲区。
- */
-void memory_query_information(gaddr_t address, MEMORY_BASIC_INFORMATION64 * result)
+NTSTATUS memory_query_information(gaddr_t address, MEMORY_BASIC_INFORMATION64 * result)
 {
 #if !defined(_WIN64)
-    if (address > UINTPTR_MAX) {
-        NTSTATUS status = wow64_call_amd64_memory_query(address, result);
-        if (status < 0)
-            trace_failure_fatal("runtime_failure operation=NtQueryVirtualMemory status=0x%08x", (unsigned)status);
-        return;
-    }
+    if (address > UINTPTR_MAX) return wow64_call_amd64_memory_query(address, result);
 #endif
     MEMORY_BASIC_INFORMATION info = {0};
-    if (!VirtualQuery((const void *)(uintptr_t)address, &info, sizeof(info)))
-        trace_failure_fatal("runtime_failure operation=VirtualQuery(memory) error=%u", (unsigned)GetLastError());
-    *result = (MEMORY_BASIC_INFORMATION64){
-        .BaseAddress = (uintptr_t)info.BaseAddress, .AllocationBase = (uintptr_t)info.AllocationBase,
-        .AllocationProtect = info.AllocationProtect, .RegionSize = info.RegionSize,
-        .State = info.State, .Protect = info.Protect, .Type = info.Type,
-    };
+    NTSTATUS status = NtQueryVirtualMemory(GetCurrentProcess(), (void *)(uintptr_t)address,
+        MemoryBasicInformation, &info, sizeof(info), NULL);
+    if (status >= 0) {
+        *result = (MEMORY_BASIC_INFORMATION64){
+            .BaseAddress = (uintptr_t)info.BaseAddress, .AllocationBase = (uintptr_t)info.AllocationBase,
+            .AllocationProtect = info.AllocationProtect, .RegionSize = info.RegionSize,
+            .State = info.State, .Protect = info.Protect, .Type = info.Type,
+        };
+    }
+    return status;
+}
+
+void memory_require_query(NTSTATUS status)
+{
+    if (status < 0)
+        trace_failure_fatal("runtime_failure operation=NtQueryVirtualMemory status=0x%08x", (unsigned)status);
 }
 
 /** @brief 按实际目标范围选择 Windows 改权入口。
@@ -149,21 +151,6 @@ DWORD memory_uc_protection(uint32_t perms)
         : perms & UC_PROT_READ ? PAGE_READONLY : PAGE_NOACCESS;
 }
 
-/** @brief 取得映像处理或取消提交的当前系统区段边界。
- * @param page 本轮处理的起始地址。
- * @param end 调用方范围的排他终点。
- * @param protection 接收已提交段的页面保护，未提交段为 PAGE_NOACCESS。
- * @return 系统区段与调用方范围相交后的排他终点。
- */
-static uint64_t mapped_segment(gaddr_t page, gaddr_t end, DWORD * protection)
-{
-    MEMORY_BASIC_INFORMATION64 info = {0};
-    memory_query_information(page, &info);
-    *protection = info.State == MEM_COMMIT ? info.Protect : PAGE_NOACCESS;
-    uint64_t stop = info.BaseAddress + info.RegionSize;
-    return stop < end ? stop : end;
-}
-
 /** @brief 将新取得的真实保留范围登记到脚本 Uc。
  * @param owner 将在关闭时释放 reservation 的 Uc。
  * @param base 实际保留范围起始地址。
@@ -222,13 +209,40 @@ typedef MEMORY_BASIC_INFORMATION64 memory_commit_info_t;
 #define MEMORY_COMMIT_LINKAGE
 #define MEMORY_COMMIT_FN(name) memory_commit_##name
 #define MEMORY_COMMIT_REGION(name) region_##name
-#define MEMORY_COMMIT_QUERY memory_query_information
+#define MEMORY_COMMIT_QUERY(address, info) memory_require_query(memory_query_information(address, info))
 #define MEMORY_COMMIT_INVALIDATE runtime_cache_invalidate
 #define MEMORY_COMMIT_TRACE trace_log
 /** @brief 以承载 ABI 的内存系统操作实例化分配、改权、映射的完成函数。
  * @note 生成 memory_commit_allocation、memory_commit_protection、memory_commit_protection_result 和 memory_commit_mapping。
  */
 #include "memory_commit.h"
+
+void memory_commit_mapped_view(gaddr_t address)
+{
+    BYTE *teb = (BYTE *)NtCurrentTeb();
+    const bool amd64 = sizeof(void *) == 8;
+    context_teb_values_t errors = {0};
+    context_teb_save_errors(&errors, teb, amd64);
+
+    MEMORY_BASIC_INFORMATION64 info = {0};
+    memory_require_query(memory_query_information(address, &info));
+    gaddr_t base = info.AllocationBase;
+    if (info.BaseAddress != base) memory_require_query(memory_query_information(base, &info));
+    if (info.Type == MEM_IMAGE) {
+        memory_commit_mapping_range(base, memory_mapping_image_size(base), &info);
+    } else {
+        gaddr_t cursor = base;
+        do {
+            gaddr_t stop = info.BaseAddress + info.RegionSize;
+            memory_commit_mapping_segment(cursor, stop, &info);
+            cursor = stop;
+            memory_require_query(memory_query_information(cursor, &info));
+        } while (info.AllocationBase == base);
+        runtime_cache_invalidate(base, cursor - base);
+    }
+
+    context_teb_install_errors(&errors, teb, amd64);
+}
 
 /** @brief 按当前真实区段建立原保护记录链，并对含 X 的段施加 NX。
  * @param base 映像范围起始地址。
@@ -240,8 +254,11 @@ memory_mapping_t * memory_mapping_prepare(gaddr_t base, uint64_t size)
     memory_mapping_t * head = NULL;
     memory_mapping_t ** tail = &head;
     for (gaddr_t p = base, end = base + size; p < end;) {
-        DWORD protection = 0;
-        gaddr_t stop = mapped_segment(p, end, &protection);
+        MEMORY_BASIC_INFORMATION64 info = {0};
+        memory_require_query(memory_query_information(p, &info));
+        gaddr_t stop = info.BaseAddress + info.RegionSize;
+        if (stop > end) stop = end;
+        DWORD protection = info.State == MEM_COMMIT ? info.Protect : PAGE_NOACCESS;
         memory_mapping_t * node = common_alloc(sizeof(*node));
         *node = (memory_mapping_t){p, stop - p, protection, NULL};
         *tail = node; tail = &node->next;
@@ -337,7 +354,7 @@ uc_err memory_script_allocate(uc_engine * owner, gaddr_t * base, uint64_t size, 
             MEM_RESERVE, PAGE_NOACCESS);
     if (!allocation) return UC_ERR_MAP;
     MEMORY_BASIC_INFORMATION64 info = {0};
-    memory_query_information(allocation, &info);
+    memory_require_query(memory_query_information(allocation, &info));
     if (!memory_allocate_range(allocation, size, MEM_COMMIT, protection)) {
         if (!memory_free_range(allocation, 0, MEM_RELEASE))
             trace_failure_fatal("runtime_failure operation=VirtualFree(allocate failure) error=%u", (unsigned)GetLastError());
@@ -357,13 +374,18 @@ uc_err memory_script_allocate(uc_engine * owner, gaddr_t * base, uint64_t size, 
  */
 uc_err memory_script_unmap(gaddr_t address, uint64_t size)
 {
-    for (gaddr_t end = address + size; address < end;) {
-        DWORD protection = 0;
-        gaddr_t stop = mapped_segment(address, end, &protection);
-        if (!memory_free_range(address, stop - address, MEM_DECOMMIT)) return UC_ERR_ARG;
-        region_remove(address, stop - address);
-        runtime_cache_invalidate(address, stop - address);
-        address = stop;
+    while (size) {
+        MEMORY_BASIC_INFORMATION64 info = {0};
+        NTSTATUS status = memory_query_information(address, &info);
+        if (status == (NTSTATUS)STATUS_INVALID_PARAMETER) return UC_ERR_ARG;
+        memory_require_query(status);
+        uint64_t length = info.RegionSize - (address - info.BaseAddress);
+        if (length > size) length = size;
+        if (!memory_free_range(address, length, MEM_DECOMMIT)) return UC_ERR_ARG;
+        region_remove(address, length);
+        runtime_cache_invalidate(address, length);
+        address += length;
+        size -= length;
     }
     return UC_ERR_OK;
 }

@@ -361,7 +361,7 @@ Windows 结果槽在原调用成功后由本处原生指针按实际外部 ABI �
 
 带进程句柄的入口使用本次实际 ABI 的私有 `NtCompareObjects(process, 当前进程伪句柄)` 判定是否为本进程。命中本进程时，按各操作章节处理；其余请求以原实参调用原函数，不提交 region。跨进程写入仅执行[归档策略](#跨进程写入归档)，其它组不打印干预行。不带进程句柄的入口作用于本进程。VirtualAlloc2 / VirtualAlloc2FromApp 的 process 为 NULL 时，本模块同样走本进程处理分支；当前进程伪句柄仍交同一对象身份接口判断。
 
-分配、改权、映射的成功收尾按实际 ABI 编译同一份逻辑，见 [内存变更完成](../memory/memory.md#变更完成的共源实现)。HOST 可由承载 ABI 表达的改权和基本查询直接使用 VirtualProtect / VirtualQuery；GUEST 原生帧按本次真实 ABI 调用所需入口，完整地址和长度沿既有内存接口交付。Win32 release 在释放前取得原分配范围。真实系统成功后在本次调用帧完成干预及元数据更新，原函数地址来自本次绑定。
+分配、改权、映射的成功收尾按实际 ABI 编译同一份逻辑，见 [内存变更完成](../memory/memory.md#变更完成的共源实现)。HOST 的承载 ABI 路径用 `VirtualProtect` 改权，用 `NtQueryVirtualMemory` 取得页面属性及实际查询状态。GUEST 原生帧按本次真实 ABI 调用所需入口，完整地址和长度沿既有内存接口交付。承载 ABI 的 `allocation_range` 只交付查询状态、基址和长度，并保留调用前的 `LastErrorValue` 与 `LastStatusValue`。需要在操作前取范围时，handler 先保存查询结果，再调用原系统入口。原调用失败直接交付原结果。原调用成功后才消费查询结果，所需范围的查询失败沿内部致命边界。
 
 撤 X 的实际失败在发现处记录系统错误、地址与长度并沿 [致命终止](../../L1-common/trace.md#致命终止) 结束。承载内存入口记录 DOS 错误，PE32 的 AMD64 原生 handler 记录 NTSTATUS。Nt 入口在原调用成功后按本次 ABI 读取系统回写的基址与长度，普通读取异常沿 Windows 调用帧分派。
 
@@ -384,7 +384,7 @@ HOOK 在原调用成功后将实际范围、分配类型及保护交 `memory_com
 
 | 入口与类型 | 范围取得 | 成功后 |
 |---|---|---|
-| Win32 `MEM_RELEASE`，长度为零 | 调用前通过本次实际 ABI 的私有 `NtQueryVirtualMemory` 取得请求地址所在分配的 AllocationBase，再从该基址累加 AllocationBase 相同的连续区段，将范围保存在本次调用栈；请求地址为 `MEM_FREE`（不在任何分配内）时范围为空，原调用按 Windows 返回失败 | 成功时由 `memory_release` 撤销归属、移除 region 并发布失效 |
+| Win32 `MEM_RELEASE`，长度为零 | 调用前通过本次实际 ABI 的私有 `NtQueryVirtualMemory` 取得请求地址所在分配的 AllocationBase，再从该基址累加 AllocationBase 相同的连续区段，将查询状态和范围保存在本次调用栈；请求地址为 `MEM_FREE` 时范围为空 | 消费查询结果，随后由 `memory_release` 撤销归属、移除 region 并发布失效 |
 | Win32 `MEM_RELEASE`，长度非零（占位符拆分） | 实际范围 | `memory_release` 撤销归属、移除 region 并发布失效 |
 | Win32 `MEM_DECOMMIT`，长度非零 | Windows 按原请求处理；取请求实际覆盖的页对齐范围 | `runtime_cache_invalidate(实际范围)`，不改变 region 表 |
 | Win32 `MEM_DECOMMIT`，长度为零 | 原调用成功后，复用 `allocation_range`，通过本次实际 ABI 的私有 `NtQueryVirtualMemory` 取得仍保留的分配基址，并累加 AllocationBase 相同的连续区段 | `runtime_cache_invalidate(完整分配范围)`，不改变 region 表 |
@@ -405,15 +405,13 @@ HOOK 在原调用成功后将实际范围、分配类型及保护交 `memory_com
 
 原调用使用原实参。MapViewOfFile、Ex、ExNuma 与 FromApp 入口以 `FILE_MAP_*` 访问权表达请求；MapViewOfFile3、3FromApp 与 Numa2 使用保护常量。原请求带 X 时，视图由 Windows 按 X 建立，完成 [CFG 有效调用目标](#cfg-有效调用目标)的第一步。
 
-Win32 原调用返回非 NULL，或 Nt 原调用满足 `NT_SUCCESS`（含 `STATUS_IMAGE_NOT_AT_BASE` 等信息状态），且目标为本进程后，HOOK 取得实际视图范围：Nt 入口为系统回写的基址与视图大小；Win32 入口先查询返回地址所属的 AllocationBase，再从该基址经 本次实际 ABI 的私有 `NtQueryVirtualMemory` 累加 AllocationBase 相同的连续区段（请求大小可为 0，表示整个 section）。
+Win32 原调用返回非 NULL 且目标为本进程时，将返回地址交给 `memory_commit_mapped_view`。该操作查询所属 `AllocationBase`，普通视图在同一分配内逐段查询并立即登记。Nt 原调用满足 `NT_SUCCESS`（含 `STATUS_IMAGE_NOT_AT_BASE` 等信息状态）且目标为本进程时，将系统回写的基址和长度交给 `memory_commit_mapping`。
 
-映像视图（首页 `MEM_IMAGE`）的范围取头部 `SizeOfImage`，不将该范围之外的相邻页纳入映像登记或撤 X。
-
-取得范围后，HOOK 调用 `memory_commit_mapping`。该入口按 Windows 实际区段推进，使用已提交段的实际保护和执行分类，撤 X 后登记，未提交段登记为无 X。整个视图登记完成后发布一次实际范围失效。SEC_IMAGE 视图与普通视图使用同一路径。
+两条路径均以 PE 头部 `SizeOfImage` 限定映像视图。每个区段使用实际保护登记 region 再撤 X，未提交段登记为无 X。视图处理完成后发布一次实际范围失效。Win32 视图的辅助查询和提交保留原调用交付的线程错误值。
 
 ### 解除映射
 
-目标为本进程时，HOOK 在调用前以与 Win32 release 相同的方式（先查询地址所属的 AllocationBase，再从该基址累加同属此分配的连续区段）取得视图范围，并保存在局部变量中；地址为 `MEM_FREE`（不属于任何分配）时范围为空。原调用成功后，HOOK 对该范围调用 `region_remove`，并按[变更失效发布](../memory/memory.md#变更失效发布)发布该范围失效。`MEM_PRESERVE_PLACEHOLDER` 使视图变回占位符时，也撤销对应 region 并发布失效。调用失败时不提交变更；内部查询失败属于后端缺陷，沿来源修复，不转换为“范围为空”。
+目标为本进程时，HOOK 在调用前以与 Win32 release 相同的方式取得视图范围，并在当前帧保留查询状态。地址为 `MEM_FREE` 时范围为空。随后按原实参执行原系统入口。原调用失败时直接返回其结果。原调用成功后，HOOK 消费查询状态和范围，调用 `region_remove` 并按[变更失效发布](../memory/memory.md#变更失效发布)发布该范围失效。`MEM_PRESERVE_PLACEHOLDER` 使视图变回占位符时，也撤销对应 region 并发布失效。
 
 ### 改权
 
@@ -468,7 +466,7 @@ flowchart LR
 
 撤 X 使用不含执行阶段 CFG 高位的非 X 保护，不再次标记有效目标。原请求中的 INVALID、NO_UPDATE 和显式有效目标仍交 Windows；后端不保存或重建 CFG 位图。第一次系统调用失败按原结果返回；成功后我方撤 X 实际失败沿既有后端致命边界处理。两次调用间的 X 窗口仍由样本按真实 Windows 对象同步前提使用，不另加调度。
 
-x64 CFG 宿主中的 Unicorn 执行循环使用[自有跳转实现](../execute.md#x64-跳转缓冲区)，不经 CRT 或主动展开。
+x64 CFG 宿主中的 Unicorn 执行循环使用[自有跳转实现](../../L0-patches/unicorn/tcg.md#代码缓冲区与-host-续行)，不经 CRT 或主动展开。
 
 ## 指令缓存同步
 
@@ -484,14 +482,16 @@ handler 在 GUEST 的真实调用帧调用原目标，不改参数、返回值�
 
 归档内容为本次源缓冲区 `[buffer, buffer + size)`，不回读目标进程，不替换、读取或补写完成量输出。调用抛出异常而未正常返回时，沿 Windows 原帧分派与展开，没有返回状态，不归档该次调用。源缓冲区和目标句柄在 handler 返回前的寿命、同步由样本维持。
 
+Win32 `WriteProcessMemory` 的 handler 在原调用返回后保存当时的 `LastErrorValue` 和 `LastStatusValue`，在完成本进程失效发布或跨进程归档后、交付原 `BOOL` 前恢复。归档使用本次调用 ABI 的 `HANDLE` 和源缓冲指针。
+
 原调用返回后，归档以相对路径 `dumps` 和 `dumps\文件名` 创建目录及文件，使用各次文件操作时进程的当前工作目录，不保存调用开始时的目录。`CreateDirectoryW` 失败且 `GetLastError() == ERROR_ALREADY_EXISTS` 时沿用已有目录。文件名为 `目标进程映像文件名_0x地址_0x请求大小_True或False.bin`，进程名保留扩展名，地址及大小使用无前导零的小写十六进制，例如 `notepad.exe_0x12340000_0x101_False.bin`。进程名从真实 `NtQueryInformationProcess(ProcessImageFileName)` 的路径末段取得，不使用样本主模块身份替换。
 
 同名文件以 `CREATE_ALWAYS` 覆盖。
 
 ```c
-/* memory_hook.c 文件私有。process 保留完整句柄值，address/buffer/size 保留完整数值宽度。
+/* memory_hook.c 文件私有。process 和 buffer 使用当前调用 ABI 的原生类型。
  * 原 API 已正常返回；success 只决定产物命名，失败调用也按请求范围归档。 */
-static void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buffer,
+static void memory_archive_write(HANDLE process, gaddr_t address, const void *buffer,
     uint64_t size, bool success);
 ```
 
@@ -508,21 +508,31 @@ static void memory_archive_write(uint64_t process, gaddr_t address, gaddr_t buff
 ```c
 /* runtime/handler/memory_hook.c 的文件私有声明。 */
 static void alloc_commit(DWORD type, DWORD protect, gaddr_t base, uint64_t size);
-static void mapping_commit_address(gaddr_t address);
 static void win32_protection_commit(const char *name, gaddr_t address, uint64_t size, DWORD protect,
     DWORD *previous);
 /* 原缓存刷新已经成功；按请求的实际映射类型发布范围或全清事件。
  * 内部查询失败沿 common。 */
 static void cache_flush_request(const void *address, SIZE_T size);
-/* 在当前 GUEST handler 帧查询同一 AllocationBase 的完整连续范围，不持项目锁、非 VEH。
- * release / 解除映射在原调用前使用；Win32 零长度 decommit 在原调用成功后使用仍保留的 reservation。
- * 查询失败沿本章内部失败边界。 */
-static void allocation_range(gaddr_t address, gaddr_t *base, uint64_t *n);
+/* memory_allocation.h：两种 ABI 以本机 NtQueryVirtualMemory 编译同一范围采集。 */
+typedef struct allocation_range {
+    NTSTATUS status;
+    gaddr_t base;
+    uint64_t size;
+} allocation_range_t;
+static allocation_range_t memory_allocation_range(HANDLE process, gaddr_t address);
+/* 本次 GUEST handler 帧查询同一 AllocationBase 的连续范围，保留线程错误值，无项目锁、非 VEH。
+ * 零长度 release 和解除映射在原调用前取得结果；零长度 decommit 在原调用成功后查询。 */
+static allocation_range_t allocation_range(gaddr_t address);
+/* 仅在原系统操作成功且提交实际范围时消费查询状态。 */
+static void allocation_range_require(NTSTATUS status);
+/* 原 Win32 本进程释放或取消提交成功后取得实际范围并发布。 */
+static void memory_virtual_free_commit(gaddr_t address, SIZE_T size, DWORD type,
+    allocation_range_t range);
 /* Win32 与 NT 原写入返回后共用，按进程身份选择本地缓存或跨进程归档。 */
-static void memory_complete_write(HANDLE process, gaddr_t address, gaddr_t buffer,
+static void memory_complete_write(HANDLE process, gaddr_t address, const void *buffer,
     uint64_t size, bool succeeded);
 /* 原解除映射成功后消费原先捕获的映射范围。 */
-static void memory_unmap_commit(gaddr_t base, uint64_t span);
+static void memory_unmap_commit(allocation_range_t range);
 ```
 
 ```c
@@ -540,8 +550,7 @@ enum { NAME_BYTES = 0x10000, WRITE_CHUNK = 0x10000 };
 /* wow64/handler/memory_hook.c 的本机 GUEST 助手。地址及长度以完整数值交付。 */
 static bool memory_is_current_process(HANDLE process);
 static void memory_query(gaddr_t address, MEMORY_BASIC_INFORMATION *info);
-static NTSTATUS memory_allocation_range(gaddr_t address, gaddr_t *base, uint64_t *size);
-static void memory_unmap_commit(gaddr_t base, uint64_t size, NTSTATUS range_status);
+static void memory_unmap_commit(allocation_range_t range);
 static void memory_allocation_commit(gaddr_t base, uint64_t size, DWORD type, DWORD protection);
 static void memory_flush_request(gaddr_t address, uint64_t size);
 static void memory_archive_close(HANDLE file);
@@ -562,6 +571,6 @@ AMD64 解除映射先取得原分配范围。原函数按原参数执行，成�
 | 我方撤 X 或恢复保护实际失败 | 在发现处记录实际系统错误并沿 [common 致命终止](../../L1-common/trace.md#致命终止) 结束 |
 | 本进程写入后需要发布失效 | 成功与失败可能已有部分效果相同，均按实际尝试范围发布；不读取系统未承诺的完成量 |
 | 归档查询、目录/文件创建、写入或关闭的实际系统调用失败 | 在发现处写入 `trace/runtime-fault.log` 后按 common 致命终止；部分文件保留；不改变原 API 返回值 |
-| 内部查询或读取失败（包括 release/解除映射前、零长度 decommit 成功后的分配范围查询及页状态查询） | 后端缺陷，沿来源修复；不转换为“范围为空”、默认值或不缓存结论（真实的 `MEM_FREE` 页面语义仍按 Windows 结果处理） |
+| 原调用成功后消费的范围查询失败，或实际内部页状态查询、读取失败 | 后端缺陷，沿来源修复。`MEM_FREE` 仍按 Windows 结果处理 |
 | 原调用抛出异常而未正常返回 | 沿 Windows 原帧分派与展开；不归档该次调用，不提交元数据 |
 | 归档以外的普通跨进程请求 | 只执行原 Windows 调用，不提交 region、不打印干预行 |

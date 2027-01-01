@@ -4,8 +4,8 @@
 #include <wchar.h>
 #include "backend/common/common.h"
 #include "backend/common/trace.h"
+#include "backend/runtime/api/module.h"
 #include "backend/runtime/handler/process.h"
-#include "backend/runtime/memory/access.h"
 #include "backend/runtime/memory/memory.h"
 #include "backend/runtime/thread.h"
 
@@ -144,9 +144,10 @@ static bool image_relocate(gaddr_t base)
  * @param base 要绑定导入的样本实际基址。
  * @param[out] deps 接收成功取得的模块引用，容量覆盖导入描述符数。
  * @param[in,out] count 已记录的引用数，每次取得模块即推进，失败时仍供调用方归还引用。
- * @return 全部绑定完成时为 UC_ERR_OK，装载模块或取符号失败时为 UC_ERR_MAP。
+ * @param stop_requested 由本次构造持有，系统依赖调用实际返回后读取。
+ * @return 全部绑定完成时为 UC_ERR_OK，实际失败或构造中断时为 UC_ERR_MAP。
  */
-static uc_err image_bind(uintptr_t base, gaddr_t * deps, uint64_t * count)
+static uc_err image_bind(uintptr_t base, gaddr_t *deps, uint64_t *count, const bool *stop_requested)
 {
     BYTE * image = (BYTE *)(uintptr_t)base;
     const IMAGE_NT_HEADERS * nt = (const IMAGE_NT_HEADERS *)(image + ((IMAGE_DOS_HEADER *)image)->e_lfanew);
@@ -160,6 +161,7 @@ static uc_err image_bind(uintptr_t base, gaddr_t * deps, uint64_t * count)
             return UC_ERR_MAP;
         }
         deps[(*count)++] = (uintptr_t)dependency;
+        if (*stop_requested) return UC_ERR_MAP;
         const IMAGE_THUNK_DATA * source = (const IMAGE_THUNK_DATA *)(image
             + (descriptor->OriginalFirstThunk ? descriptor->OriginalFirstThunk : descriptor->FirstThunk));
         IMAGE_THUNK_DATA * target = (IMAGE_THUNK_DATA *)(image + descriptor->FirstThunk);
@@ -172,6 +174,7 @@ static uc_err image_bind(uintptr_t base, gaddr_t * deps, uint64_t * count)
                 trace_failure_record("runtime_failure operation=GetProcAddress(import) error=%u", (unsigned)GetLastError());
                 return UC_ERR_MAP;
             }
+            if (*stop_requested) return UC_ERR_MAP;
             uintptr_t value = (uintptr_t)function;
             image_write(&target->u1.Function, &value, sizeof(value));
         }
@@ -498,12 +501,13 @@ static gaddr_t load_preferred(const wchar_t * path, HMODULE original, gaddr_t ba
  * @param owner 用于执行受监控导入绑定与依赖收尾的实例。
  * @param path 样本文件的绝对路径。
  * @param base 首选装载 VA，零沿系统装载结果。
- * @param monitor_imports 是否在实际 GUEST 调用帧中观察依赖操作。
  * @return UC_ERR_OK 或装载、绑定返回的 uc_err。
  */
-static uc_err image_pe_init(uc_engine *owner, const wchar_t * path, uint64_t base, bool monitor_imports)
+static uc_err image_pe_init(uc_engine *owner, const wchar_t *path, uint64_t base)
 {
     bool relocated = false, published = false;
+    bool monitor_imports = false;
+    bool stop_requested = false;
     gaddr_t module = 0;
     gaddr_t * deps = NULL;
     uint64_t count = 0;
@@ -550,13 +554,15 @@ static uc_err image_pe_init(uc_engine *owner, const wchar_t * path, uint64_t bas
         }
         deps = common_alloc(capacity * sizeof(*deps));
         uc_err bind_error = UC_ERR_OK;
-        if (monitor_imports && capacity) {
-            const uint64_t arguments[] = {module, (uintptr_t)deps, (uintptr_t)&count};
+        monitor_imports = capacity && api_monitor_modules_enabled();
+        if (monitor_imports) {
+            const uintptr_t arguments[] = {(uintptr_t)module, (uintptr_t)deps, (uintptr_t)&count,
+                (uintptr_t)&stop_requested};
             uintptr_t result = 0;
-            bind_error = loader_call_guest(owner, (uintptr_t)image_bind, arguments, 3, &result);
+            bind_error = loader_call_guest(owner, (uintptr_t)image_bind, arguments, 4, &stop_requested, &result);
             if (bind_error == UC_ERR_OK) bind_error = (uc_err)result;
         } else {
-            bind_error = image_bind((uintptr_t)module, deps, &count);
+            bind_error = image_bind((uintptr_t)module, deps, &count, &stop_requested);
         }
         if (bind_error != UC_ERR_OK) {
             error = bind_error;
@@ -580,9 +586,8 @@ static uc_err image_pe_init(uc_engine *owner, const wchar_t * path, uint64_t bas
     } __finally {
         if (!published) {
             if (monitor_imports && count) {
-                const uint64_t arguments[] = {(uintptr_t)deps, count};
-                uintptr_t released = 0;
-                loader_call_guest(owner, (uintptr_t)image_release_dependencies, arguments, 2, &released);
+                const uintptr_t arguments[] = {(uintptr_t)deps, (uintptr_t)count};
+                loader_call_guest(owner, (uintptr_t)image_release_dependencies, arguments, 2, &stop_requested, NULL);
             } else {
                 image_release_dependencies(deps, (size_t)count);
             }
@@ -650,11 +655,10 @@ static uc_err image_raw_init(uc_engine * owner, HANDLE file, uint64_t base, uc_w
 #endif
     uc_err error = memory_script_allocate(owner, &base, length, UC_PROT_ALL);
     if (error != UC_ERR_OK) return error;
-    BYTE buffer[65536] = {0};
     for (uint64_t offset = 0; offset < length;) {
-        DWORD requested = (DWORD)(length - offset > sizeof(buffer) ? sizeof(buffer) : length - offset);
+        DWORD requested = (DWORD)MIN(length - offset, 65536u);
         DWORD read = 0;
-        if (!ReadFile(file, buffer, requested, &read, NULL)) {
+        if (!ReadFile(file, (void *)(uintptr_t)(base + offset), requested, &read, NULL)) {
             trace_failure_record("runtime_failure operation=ReadFile(raw) error=%u", (unsigned)GetLastError());
             return UC_ERR_MAP;
         }
@@ -662,7 +666,6 @@ static uc_err image_raw_init(uc_engine * owner, HANDLE file, uint64_t base, uc_w
             trace_failure_record("runtime_failure operation=ReadFile(raw) error=%u", ERROR_HANDLE_EOF);
             return UC_ERR_MAP;
         }
-        memory_write(base + offset, buffer, read);
         offset += read;
     }
     info->image_base = base;
@@ -677,11 +680,9 @@ static uc_err image_raw_init(uc_engine * owner, HANDLE file, uint64_t base, uc_w
  * @param path 调用方提供的宽字符样本路径。
  * @param base 首选装载 VA，零沿默认分配。
  * @param[out] info 装载成功后接收实际基址、入口及 TLS 回调数组地址。
- * @param monitor_imports 是否在 GUEST 调用帧中观察导入依赖的取得与归还。
  * @return UC_ERR_OK 或文件、装载及实例分配路径返回的 uc_err。
  */
-uc_err loader_image_init(uc_engine * owner, const wchar_t * path, uint64_t base, uc_win_info * info,
-    bool monitor_imports)
+uc_err loader_image_init(uc_engine *owner, const wchar_t *path, uint64_t base, uc_win_info *info)
 {
     wchar_t * full_path = NULL;
     HANDLE file = INVALID_HANDLE_VALUE;
@@ -721,7 +722,7 @@ uc_err loader_image_init(uc_engine * owner, const wchar_t * path, uint64_t base,
             __leave;
         }
         if (read == sizeof(magic) && magic == IMAGE_DOS_SIGNATURE) {
-            error = image_pe_init(owner, full_path, base, monitor_imports);
+            error = image_pe_init(owner, full_path, base);
             if (error == UC_ERR_OK) image_pe_attach(owner, info);
         } else {
             error = image_raw_init(owner, file, base, info);

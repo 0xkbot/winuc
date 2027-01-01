@@ -12,16 +12,14 @@
 
 ### 同原型 API 入口与登记
 
+`kernel32.dll` 与 `kernelbase.dll` 各自登记原导出名和签名，对应的同原型入口共用一个实现。
+
 ```c
 /* volume.c 文件私有入口。 */
-static BOOL WINAPI hook_kernel32_get_disk_free_space_ex_w(LPCWSTR directory, PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free);
-static BOOL WINAPI hook_kernel32_get_disk_free_space_ex_a(LPCSTR directory, PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free);
-static BOOL WINAPI hook_kernel32_get_disk_free_space_w(LPCWSTR root, LPDWORD sectors_per_cluster, LPDWORD bytes_per_sector, LPDWORD free_clusters, LPDWORD total_clusters);
-static BOOL WINAPI hook_kernel32_get_disk_free_space_a(LPCSTR root, LPDWORD sectors_per_cluster, LPDWORD bytes_per_sector, LPDWORD free_clusters, LPDWORD total_clusters);
-static BOOL WINAPI hook_kernelbase_get_disk_free_space_ex_w(LPCWSTR directory, PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free);
-static BOOL WINAPI hook_kernelbase_get_disk_free_space_ex_a(LPCSTR directory, PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free);
-static BOOL WINAPI hook_kernelbase_get_disk_free_space_w(LPCWSTR root, LPDWORD sectors_per_cluster, LPDWORD bytes_per_sector, LPDWORD free_clusters, LPDWORD total_clusters);
-static BOOL WINAPI hook_kernelbase_get_disk_free_space_a(LPCSTR root, LPDWORD sectors_per_cluster, LPDWORD bytes_per_sector, LPDWORD free_clusters, LPDWORD total_clusters);
+static BOOL WINAPI hook_get_disk_free_space_ex_w(LPCWSTR directory, PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free);
+static BOOL WINAPI hook_get_disk_free_space_ex_a(LPCSTR directory, PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free);
+static BOOL WINAPI hook_get_disk_free_space_w(LPCWSTR root, LPDWORD sectors_per_cluster, LPDWORD bytes_per_sector, LPDWORD free_clusters, LPDWORD total_clusters);
+static BOOL WINAPI hook_get_disk_free_space_a(LPCSTR root, LPDWORD sectors_per_cluster, LPDWORD bytes_per_sector, LPDWORD free_clusters, LPDWORD total_clusters);
 /* 信息类3/7/11按画像生成容量与扇区输出，返回状态及IOSB按本次NT查询协议填写；其余类调用原API。 */
 static NTSTATUS NTAPI hook_ntdll_nt_query_volume_information_file(HANDLE file,
     PIO_STATUS_BLOCK status, PVOID output, ULONG length, FS_INFORMATION_CLASS info_class);
@@ -94,8 +92,8 @@ static NTSTATUS volume_write_information(PIO_STATUS_BLOCK status, PVOID output, 
 
 ```mermaid
 flowchart TD
-    EX["hook_kernel32_get_disk_free_space_ex_w / a"] --> DISK["disk_ex：读取 disk_bytes / free_disk_bytes<br/>写调用方各可选输出"]
-    CLUSTER["hook_kernel32_get_disk_free_space_w / a"] --> COUNT["disk_clusters：按每扇区字节及簇大小换算<br/>写原接口 DWORD 输出"]
+    EX["hook_get_disk_free_space_ex_w / a"] --> DISK["disk_ex：读取 disk_bytes / free_disk_bytes<br/>写调用方各可选输出"]
+    CLUSTER["hook_get_disk_free_space_w / a"] --> COUNT["disk_clusters：按每扇区字节及簇大小换算<br/>写原接口 DWORD 输出"]
     NT["hook_ntdll_nt_query_volume_information_file"] --> CLASS{"class 为 3 / 7 / 11？"}
     CLASS -->|否| ORIGINAL["原 NtQueryVolumeInformationFile<br/>保留真实结果与完成流程"]
     CLASS -->|是| BUILD["构造 size / full_size / sector 局部输出<br/>消费 length 决定实际交付"]

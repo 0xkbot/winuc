@@ -12,30 +12,9 @@ init 通过 `loader_init` 接管原 Uc，完成一次性后端初始化和实例
 | 其它宿主或架构 | 原 UC 路径。宿主由实际 Python 环境决定 |
 | 导出边界 | 使用原 `uc_open`、`uc_ctl`、`uc_close`。 [Python 接口](../../python.md) |
 
-## C 控制接口
+## RUN 完成结果
 
-```c
-/* loader_init 成功才填写；未装载映像时各项均为 0。 */
-typedef struct uc_win_info {
-    uint64_t image_base;    /* Windows 返回的实际基址，后续 RVA 以此为准。 */
-    uint64_t entry;         /* PE 入口或 raw 基址的 VA；PE 无入口为 0。 */
-    uint64_t tls_callbacks; /* 映像内初始 TLS callback 数组的 VA，Python 构造时复制为元组；
-                            * 不长期借用数组，RUN 和真实通知仍读取样本当前数组。 */
-} uc_win_info;
-/* uc_open 后、首次 CPU 操作前、本线程、无锁/非 VEH。
- * 参数依次为 const wchar_t *、uint64_t、uc_win_info *。 */
-uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_INIT, 3), path, base, &info);
-/* 可追加 const wchar_t *const * 和 size_t。
- * 借用 count 条 DLL 名或完整 Win32 路径，装载目标前复制。 */
-uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_INIT, 5), path, base, &info, modules, count);
-/* 本线程、无锁/非 VEH；参数依次为 uint64_t、const uint64_t *、size_t、int、
- * uint64_t、uint64_t、int *；args 借用 count 个 uint64_t 参数槽。 */
-uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_RUN, 7),
-       entry, args, count, init, until, timeout, &completed);
-/* 接管实例的脚本分配，参数依次为 uint64_t *、uint64_t、uint32_t。
- * base 传入首选 VA，成功时写回实际 VA。该入口由 runtime memory 执行。 */
-uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_ALLOC, 3), &base, size, perms);
-```
+控制项的参数、借用期限和返回边界见 [UC 的 C 控制接口](../L0-patches/unicorn/binding.md#c-控制接口)。
 
 | RUN 实际结果 | C 调用方可消费的结果 |
 |---|---|
@@ -50,14 +29,13 @@ uc_ctl(uc, UC_CTL_READ_WRITE(UC_CTL_WIN_ALLOC, 3), &base, size, perms);
 
 ## 接管构造
 
-绑定按 Python 构造契约提交 DLL 名单和预设 CPU 型号。静态导入需要 GUEST 调用时，在同一 Uc 上初始化 CPU。 [Python 构造](../../python.md#构造) · [模块通知与名单](../L2-runtime/api.md#系统装载通知)
+绑定按 Python 构造契约提交预设 CPU 型号。接管时初始化本线程 Uc 并安装已有的进程级 hook，随后进入主样本装载及其可能发生的 GUEST 调用。附加 DLL 名单由独立的 `uc_win_monitor_modules_add` 和 `uc_win_monitor_modules_remove` 维护。 [Python 构造](../../python.md#构造) · [线程接入](../L2-runtime/thread.md#guest-实例接入与初始化) · [模块通知与名单](../L2-runtime/api.md#系统装载通知)
 
 ```mermaid
 flowchart TD
     INIT[UC_CTL_WIN_INIT] --> ONCE[InitOnceExecuteOnce：进程期初始化与通知注册]
     ONCE --> RESOURCE["runtime_thread_register：实例与线程资源"]
-    RESOURCE --> MONITOR[复制 DLL 监控名单]
-    MONITOR --> PATH{path 是否为空}
+    RESOURCE --> PATH{path 是否为空}
     PATH -->|是| DONE[只准备实例]
     PATH -->|否| LOAD[loader_image_init]
     LOAD -->|成功| INFO[交付 info，返回同一 Uc]
@@ -69,12 +47,11 @@ flowchart TD
 /* uc_open 后、首次 CPU 操作前，在当前线程 HOST 中调用；不持项目锁，不在 VEH 中。
  * path == NULL 只准备实例，否则按文件内容选择 PE/raw；base 为 0 由 Windows 选址，
  * 非零只请求首选地址，info.image_base 始终给出实际地址。
- * modules 借用 module_count 个 DLL 名或完整路径，装载目标前复制。
  * 目标自身的初始入口由后续执行接口调用。依赖初始化交 Windows，可以等待实际返回。
- * 设置 CPU 型号须在首次 CPU 操作之前。成功才填写 info。
+ * CPU 型号在调用前设置。成功才填写 info。
  * 进程期初始化致命失败沿 common 终止，不经 INIT 返回。 */
 uc_err loader_init(uc_engine * uc, const wchar_t * path,
-    uint64_t base, uc_win_info * info, const wchar_t *const *modules, size_t module_count);
+    uint64_t base, uc_win_info * info);
 ```
 
 ## 后端生命周期
@@ -84,7 +61,7 @@ uc_err loader_init(uc_engine * uc, const wchar_t * path,
 ### 进程期初始化入口
 
 ```c
-/* 承载模块唯一的 InitOnce，供 loader_init 在取得实例资源前完成后端初始化。 */
+/* 承载模块唯一的 InitOnce，供构造和独立名单新增入口完成后端初始化。 */
 static INIT_ONCE loader_once = INIT_ONCE_STATIC_INIT;
 /* Windows InitOnce 回调：初始化线程 HOST、无项目锁、非 VEH。
  * parameter/context 不交付业务数据，调用点均传 NULL。
@@ -94,20 +71,20 @@ static INIT_ONCE loader_once = INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK loader_backend_init(PINIT_ONCE once, PVOID parameter, PVOID *context);
 ```
 
-`loader_init` 在取得实例资源前调用 `InitOnceExecuteOnce(&loader_once, loader_backend_init, NULL, NULL)`。单独执行 `uc_open` 保持原 Unicorn 行为。 [InitOnceExecuteOnce](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-initonceexecuteonce) · [INIT_ONCE_FN](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nc-synchapi-pinit_once_fn)
+`loader_init` 在取得实例资源前调用 `InitOnceExecuteOnce(&loader_once, loader_backend_init, NULL, NULL)`。`uc_win_monitor_modules_add` 在提交批次前调用同一个 `InitOnce`，可先于首次构造调用。单独执行 `uc_open` 保持原 Unicorn 行为。 [InitOnceExecuteOnce](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-initonceexecuteonce) · [INIT_ONCE_FN](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nc-synchapi-pinit_once_fn)
 
 ### 初始化顺序
 
 ```mermaid
 flowchart TD
-    INIT["首次 UC_CTL_WIN_INIT：InitOnceExecuteOnce"] --> BASE["common_init()<br/>trace_init → common_platform_init"]
+    INIT["首次构造或名单新增：InitOnceExecuteOnce"] --> BASE["common_init()<br/>trace_init → common_platform_init"]
     BASE --> REGION["region_init()：PE32 低表或 PE32+ 本机表"]
     REGION --> STATE["context_init()：承载 ABI 的系统现场布局和 VEH"]
     STATE --> EXCEPTION["runtime_exception_init()：承载 ABI 的未处理通知"]
     EXCEPTION --> VIEW["system_init → runtime_time_init → hardware_init → process_init"]
     VIEW --> API["api_init()：承载 ABI 的 DLL 通知、模块登记和 WMI / DXGI COM 方法主动获取"]
     API -->|PE32| WOW64["一次固定 ABI 调用：AMD64 进程初始化"]
-    WOW64 -->|交付实际 AMD64 CS，返回 x86 HOST| DONE["InitOnce 完成，交回 loader_init"]
+    WOW64 -->|交付实际 AMD64 CS，返回 x86 HOST| DONE["InitOnce 完成，交回调用入口"]
     API -->|PE32+| DONE
 ```
 
@@ -148,7 +125,7 @@ uc_err loader_run(uc_engine * uc, uint64_t entry,
     uint64_t until, uint64_t timeout, int * completed);
 ```
 
-有目标或需初始化 PE 时，`loader_run` 调用 `loader_execute` 准备现场。`uc_win_prepare_run` 或执行核心的实际失败沿原 `uc_err` 返回。
+有目标或需初始化 PE 时，`loader_run` 调用 `loader_execute` 准备现场。执行核心的实际失败沿原 `uc_err` 返回。
 
 ### DLL 启动 CONTEXT
 
@@ -164,7 +141,7 @@ uc_err loader_run(uc_engine * uc, uint64_t entry,
 
 ```mermaid
 flowchart TD
-    RUN["HOST：loader_run"] -->|有目标或需初始化 PE| FRAME["loader_execute → uc_win_prepare_run → loader_guest_start"]
+    RUN["HOST：loader_run"] -->|有目标或需初始化 PE| FRAME["loader_execute → uc_x86_prepare_run → loader_guest_start"]
     RUN -->|无启动动作| WAIT["HOST：使用剩余预算等待受管工作线程"]
     FRAME -->|PE 且 init=True| TLS["依次执行初始 TLS callback"]
     FRAME -->|跳过前置初始化| TARGET{"是否有请求目标？"}
@@ -223,7 +200,7 @@ flowchart TD
     STOP -->|再次 emu_start| CONTINUE["使用当前 PC、栈和该次执行参数继续"]
 ```
 
-HOST 经 `uc_win_prepare_run` 完成延迟初始化并安装实际 CS、入口 PC、SP 及 AMD64 寄存器参数。段描述按实际 CS 读取，x86 参数由栈槽交付，其余逻辑 CPU 字段沿用当前 Uc。
+`loader_execute` 使用已初始化 Uc 的 GUEST 栈建立对应入口的实际 ABI 调用帧，通过 `uc_x86_prepare_run` 安装 CS、入口 PC、SP 及 AMD64 寄存器参数。公开 RUN 的入口是 `loader_guest_start`，构造期依赖操作的入口是 `loader_guest_dependency`。两者沿同一 `uc_emu_start` 执行，入口参数分别按各自的真实原型交付。
 
 `loader_invoke` 在 GUEST 栈执行实际调用。x86 按 32 位机器字传参并兼容调用方或被调方收栈。AMD64 使用 RCX/RDX/R8/R9、shadow space 及栈参数，入口 RSP 为 8 mod 16，汇编帧提供 Windows 展开信息。栈增长由 Windows 处理。 [Microsoft x64 栈使用](https://learn.microsoft.com/en-us/cpp/build/stack-usage?view=msvc-170)
 
@@ -240,16 +217,19 @@ uintptr_t loader_invoke(uintptr_t target, const uintptr_t *arguments, size_t cou
 /* init.c 私有，持有本次局部现场，合入同一 Uc 后返回本 ABI 的整数返回槽。 */
 static uintptr_t loader_call(uc_engine *uc, uintptr_t target,
     const uintptr_t *arguments, size_t count);
-/* Unicorn 私有集成接口；在请求目标调用前、实际返回后于 GUEST 普通帧调用。
- * 本次公开控制为 RUN 时，调用前以 until VA / timeout 微秒安装目标限制，
- * 实际返回以 0/0 结束限制，包括唤醒并 join 已启动的计时线程。
- * 新的 emu_start 按其自身参数执行，本接口不以旧 RUN 参数覆盖该次控制。
- * 不执行 Uc、不运行用户 hook；公开停止时仍由原 UC 收尾 join 该次计时线程。 */
-void uc_win_run_target(uc_engine * uc, uint64_t until, uint64_t timeout);
 /* init.c 文件私有；GUEST 实际启动帧，参数均来自本次栈上的实际 ABI 参数槽。
  * 完成后设置原 UC 的 emulation_done，经当前有效 HOST 续行返回。 */
-static void loader_guest_start(uc_engine * uc, uintptr_t target,
+static __declspec(noreturn) void loader_guest_start(uc_engine * uc, uintptr_t target,
     const uint64_t * arguments, size_t count, bool init, uint64_t until, uint64_t timeout);
+/* init.c 文件私有；GUEST 实际依赖帧。目标正常返回后将实际现场合入 Uc，
+ * 并将整数结果写入非空 result。 */
+static __declspec(noreturn) void loader_guest_dependency(uc_engine *uc, uintptr_t target,
+    const uintptr_t *arguments, size_t count, uintptr_t *result);
+/* init.c 文件私有；在实际 GUEST 入口完成后交付其 UC 状态，经已有 HOST 续行返回。 */
+static __declspec(noreturn) void loader_guest_finish(uc_engine *uc, uc_err error);
+/* init.c 文件私有；在当前 GUEST 栈按实际入口原型排入本 ABI 机器字实参。
+ * 调用期间使用单出口且地址、时间和指令数均不限，返回时恢复原 use_exits。 */
+static uc_err loader_execute(uc_engine *uc, uintptr_t entry, const uintptr_t *arguments, size_t count);
 /* 同一 GUEST 调用帧；自动建立临时 CONTEXT，消费 BOOL 和改写后的启动入口。
  * requested 表示它是本次请求目标，其实际返回后结束 RUN 限制，再消费自动入口。
  * false 仅表示 DLL 实际返回 FALSE；系统异常及展开继续原流程。 */
@@ -265,7 +245,7 @@ struct {
 } __attribute__((aligned(64))) floating;
 ```
 
-`loader_execute` 在进入执行核心前保存 `use_exits`、设置 `win_run`，在 `__finally` 恢复前者并清除后者。`uc_win_run_target` 只在本次 RUN 控制期间更新 `exits`。前置初始化与自动入口在目标限制之外，用户 hook 仍可停止。目标正常返回时以入场的同一单调时钟计算耗时，通知并 join 原计时线程，再由适用的自动入口或启动帧收尾。公开停止和错误退出由原 UC 收尾 join 尚存的计时线程。 [执行计时](../L2-runtime/execute.md#接管实例的执行计时)
+`loader_execute` 保存和恢复 `use_exits`。`loader_run` 在执行公开启动帧时设置 `win_run`，返回或展开时清除。`uc_win_run_target` 在本次 RUN 控制期间更新 `exits`。前置初始化与自动入口在目标限制之外，用户 hook 仍可停止。目标正常返回时以入场的同一单调时钟计算耗时，通知并 join 原计时线程，再由适用的自动入口或启动帧收尾。公开停止和错误退出由原 UC 收尾 join 尚存的计时线程。构造期依赖操作使用自己的实际返回及停止边界。 [执行计时](../L0-patches/unicorn/tcg.md#接管实例的执行计时) · [构造期依赖操作](image.md#函数控制流交接图)
 
 启动帧设置 `emulation_done` 后交回 HOST。runtime 在导入 NX 输入前结束执行循环，保留已合入同一 Uc 的目标返回现场。只有实际正常完成才由 `loader_run` 将原微秒预算与目标耗时交给线程等待。仅初始化或无启动动作时目标耗时为零。等待超时设置 `timed_out` 并保留目标现场。 [工作线程等待](../L2-runtime/thread.md#运行结束时等待工作线程)
 
@@ -302,6 +282,9 @@ uintptr_t win_image_identity_original;
 /* loader_run 写入，uc_win_run_target 同线程读取；
  * 只在本次公开 RUN 调用期间为 true，返回或展开时清除，不随 GUEST 帧跨暂停保留。 */
 bool win_run;
+/* loader_call_guest 在本次构造依赖操作期间借用该装载帧的停止请求槽。
+ * emu_stop 向槽写入请求，实际依赖调用按原栈续行。返回或展开时清除借用。 */
+bool *win_load_stop;
 /* RUN 私有计时值，单位为纳秒。目标计时开始时存单调时钟起点，
  * 实际返回并 join 后存已用时间；未调用目标时为零。 */
 uint64_t win_run_target_ns;

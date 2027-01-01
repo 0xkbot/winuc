@@ -81,32 +81,44 @@ MEMORY_COMMIT_LINKAGE void MEMORY_COMMIT_FN(protection_result)(const char * name
             (unsigned)visible);
 }
 
-/** @brief 按页面保护逐段发布已成功的视图映射。
- * @param base 实际视图起始地址。
- * @param size 数据视图的字节数，映像视图使用 PE 声明的映像大小。
- */
+static uint64_t memory_mapping_image_size(gaddr_t base)
+{
+    const IMAGE_DOS_HEADER *dos = (const void *)(uintptr_t)base;
+    const IMAGE_NT_HEADERS *headers = (const void *)(uintptr_t)(base + dos->e_lfanew);
+    return headers->OptionalHeader.SizeOfImage;
+}
+
+/** @brief 发布本次页查询交付的区段，并按原保护撤去真实 X。 */
+static void memory_commit_mapping_segment(gaddr_t begin, gaddr_t end, const memory_commit_info_t *info)
+{
+    region_execute_t x = info->State == MEM_COMMIT
+        ? memory_region_execute(info->Protect) : REGION_EXECUTE_NONE;
+    MEMORY_COMMIT_REGION(add)(begin, end - begin, x);
+    if (x != REGION_EXECUTE_NONE)
+        memory_remove_x(begin, end - begin, memory_nx_protection(info->Protect));
+}
+
+/** @brief 消费已取得的首段属性，沿已知视图范围发布其余区段。 */
+static void memory_commit_mapping_range(gaddr_t base, uint64_t size, memory_commit_info_t *info)
+{
+    gaddr_t end = base + size;
+    for (gaddr_t cursor = base; cursor < end;) {
+        gaddr_t stop = (gaddr_t)info->BaseAddress + info->RegionSize;
+        if (stop > end) stop = end;
+        memory_commit_mapping_segment(cursor, stop, info);
+        cursor = stop;
+        if (cursor < end) MEMORY_COMMIT_QUERY(cursor, info);
+    }
+    MEMORY_COMMIT_INVALIDATE(base, size);
+}
+
+/** @brief 按实际页保护逐段发布系统已交付范围的视图映射。 */
 MEMORY_COMMIT_LINKAGE void MEMORY_COMMIT_FN(mapping)(gaddr_t base, uint64_t size)
 {
     memory_commit_info_t info = {0};
     MEMORY_COMMIT_QUERY(base, &info);
-    if (info.Type == MEM_IMAGE) {
-        const IMAGE_DOS_HEADER * dos = (const void *)(uintptr_t)base;
-        const IMAGE_NT_HEADERS * headers = (const void *)(uintptr_t)(base + dos->e_lfanew);
-        size = headers->OptionalHeader.SizeOfImage;
-    }
-    gaddr_t end = base + size;
-    for (gaddr_t cursor = base; cursor < end;) {
-        gaddr_t stop = (gaddr_t)info.BaseAddress + info.RegionSize;
-        if (stop > end) stop = end;
-        region_execute_t x = info.State == MEM_COMMIT
-            ? memory_region_execute(info.Protect) : REGION_EXECUTE_NONE;
-        if (x != REGION_EXECUTE_NONE)
-            memory_remove_x(cursor, stop - cursor, memory_nx_protection(info.Protect));
-        MEMORY_COMMIT_REGION(add)(cursor, stop - cursor, x);
-        cursor = stop;
-        if (cursor < end) MEMORY_COMMIT_QUERY(cursor, &info);
-    }
-    MEMORY_COMMIT_INVALIDATE(base, size);
+    if (info.Type == MEM_IMAGE) size = memory_mapping_image_size(base);
+    memory_commit_mapping_range(base, size, &info);
 }
 
 #undef MEMORY_COMMIT_LINKAGE

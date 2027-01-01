@@ -17,12 +17,6 @@
 /* Clang's AMD64 floating-point marker for this freestanding object. */
 int _fltused = 0x9875;
 
-typedef struct abi_source {
-    const runtime_cpu_state_t *cpu;
-    gaddr_t stack;
-    bool syscall;
-} abi_source_t;
-
 typedef struct wow64_api_index {
     api_export_t *items;
     size_t count;
@@ -234,46 +228,6 @@ static wchar_t * ansi_to_wide(const char * text, uint64_t count, uint64_t * leng
     if (status < 0) wow64_amd64_failure_status("RtlMultiByteToUnicodeN", status);
     *length = size / sizeof(*wide);
     return wide;
-}
-
-/**
- * @brief 按 AMD64 签名描述从入口或返回现场取得供日志使用的字节。
- * @param source CPU、参数区及 syscall ABI 来源。
- * @param location 签名生成的寄存器和栈分片描述。
- * @param size 目的值的总字节数。
- * @param frame 接收依签名重组的值。
- */
-static void value_fetch(const abi_source_t *source, const api_abi_location_t * location,
-    uint64_t size, uint8_t * frame)
-{
-    const runtime_cpu_state_t *cpu = source->cpu;
-    memset(frame, 0, (size_t)size);
-    for (unsigned i = 0; i < location->count; ++i) {
-        const api_abi_piece_t * piece = &location->pieces[i];
-        uint8_t * output = frame + piece->value_offset;
-        switch (piece->space) {
-        case API_ABI_GPR: {
-            unsigned index = piece->index;
-            if (source->syscall && index == 1) index = 10;
-            const uint8_t * value = (const uint8_t *)&cpu->gpr[index];
-            memcpy(output, value + piece->source_offset, (size_t)piece->size);
-            break;
-        }
-        case API_ABI_VECTOR: {
-            uint8_t vector[32] = {0};
-            memcpy(vector, cpu->fx + 160 + piece->index * 16, 16);
-            memcpy(vector + 16, cpu->ymmh + piece->index * 16, 16);
-            memcpy(output, vector + piece->source_offset, (size_t)piece->size);
-            break;
-        }
-        case API_ABI_X87:
-            wow64_amd64_failure_status("AMD64 API signature x87 location", (NTSTATUS)0xc000007bu);
-        case API_ABI_STACK:
-            memcpy(output, (const void *)(uintptr_t)(source->stack + piece->source_offset),
-                (size_t)piece->size);
-            break;
-        }
-    }
 }
 
 /**

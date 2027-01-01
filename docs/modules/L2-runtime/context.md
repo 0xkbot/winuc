@@ -537,7 +537,7 @@ static inline void context_amd64_read(runtime_cpu_state_t *cpu, const CONTEXT *s
 static inline void context_amd64_write(const runtime_cpu_state_t *cpu, CONTEXT *target);
 ```
 
-PE32 的 `CONTEXT_INTEGER` 只提供 EAX、ECX、EDX、EBX、ESI 和 EDI，`CONTEXT_CONTROL` 提供 ESP 和 EBP。合入同一 Uc 时，每项只写对应通用寄存器的低 32 位，高 32 位由该 Uc 保留。单次 NX 输入槽只交付这些低位，不为高位提供数据。EIP 表示完整的 x86 续行地址，零扩展为 PC。公开寄存器写入仍按[寄存器别名规则](execute.md#公开虚拟寄存器与快照)处理。
+PE32 的 `CONTEXT_INTEGER` 只提供 EAX、ECX、EDX、EBX、ESI 和 EDI，`CONTEXT_CONTROL` 提供 ESP 和 EBP。合入同一 Uc 时，每项只写对应通用寄存器的低 32 位，高 32 位由该 Uc 保留。单次 NX 输入槽只交付这些低位，不为高位提供数据。EIP 表示完整的 x86 续行地址，零扩展为 PC。公开寄存器写入仍按[寄存器别名规则](../L0-patches/unicorn/x86.md#公开虚拟寄存器与快照)处理。
 
 PE32 的传输结构只读写 8 项整数、XMM 和 AVX 上半部。系统 `ExtendedRegisters` 与 `fx` 之间复制 512 字节，Uc 只从其中读写 x87 和 XMM0–7 等有效字段。AVX 上半部传输 128 字节。R8–15、XMM8–15 和 YMM8–15 上半部留在 Uc 中。PE32+ 读写 16 项。纯仿真模式变化及公开快照不经过本结构。
 
@@ -710,7 +710,7 @@ flowchart LR
 | `InitializeContext2` 容量查询 | `ERROR_INSUFFICIENT_BUFFER` 是系统给出大小的正常结果；其余实际系统失败在发现处记录并按原失败边界终止 |
 | `NtContinue` 实际返回到任一方向的安装调用点 | 恢复来源环境，在发现处按当前实际 ABI 记录目标端和原 NTSTATUS，经 [common 致命终止](../L1-common/trace.md#致命终止)结束进程 |
 | 已暂停目标的现场采集或安装失败 | 在实际系统入口处记录错误，经后端诊断日志终止进程 |
-| VEH 查询候选受管 NX 的页状态失败 | 认领前，承载 ABI 记录 `VirtualQuery` 的 Win32 错误并终止。PE32 的 AMD64 VEH 通过 `RtlRaiseStatus` 提交 `NtQueryVirtualMemory` 的原 NTSTATUS |
+| VEH 查询候选受管 NX 的页状态失败 | 认领前，承载 ABI 记录 `VirtualQuery` 的 Win32 错误并终止。PE32 的 AMD64 VEH 通过 AMD64 ntdll 初始化绑定的 `RtlRaiseStatus` 提交 `NtQueryVirtualMemory` 的原 NTSTATUS，入口与原生异常投递共用 |
 | VEH 遇到非我方 NX | 返回 `EXCEPTION_CONTINUE_SEARCH`，交 Windows 搜索；不恢复 guest 修改的字节或权限 |
 | VEH 登记或摘除（Add/Remove）失败 | 先释放叶锁，再经后端诊断日志记录并终止，不发布部分登记 |
 | 系统未处理异常通知 | 经同一环境切换返回原 UC 错误通道；不表示展开或调用已完成，保留 pending，见 [真实调用返回与异常](execute.md#真实调用返回与异常) |
