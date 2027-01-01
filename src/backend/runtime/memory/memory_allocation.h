@@ -7,9 +7,10 @@ typedef struct allocation_range {
     uint64_t size;
 } allocation_range_t;
 
-/* 使用本编译单元的 NtQueryVirtualMemory，交付同一分配的连续区段及查询结果。 */
-static allocation_range_t memory_allocation_range(HANDLE process, gaddr_t address)
+/* 使用本编译单元的 NtQueryVirtualMemory，交付当前进程内同一分配的连续区段及查询结果。 */
+static allocation_range_t memory_allocation_range(gaddr_t address)
 {
+    HANDLE process = MEMORY_ALLOCATION_PROCESS;
     MEMORY_BASIC_INFORMATION info = {0};
     allocation_range_t range = {
         .status = MEMORY_ALLOCATION_QUERY(process, (void *)(uintptr_t)address,
@@ -31,5 +32,6 @@ static allocation_range_t memory_allocation_range(HANDLE process, gaddr_t addres
     return range;
 }
 
+#undef MEMORY_ALLOCATION_PROCESS
 #undef MEMORY_ALLOCATION_QUERY
 #endif

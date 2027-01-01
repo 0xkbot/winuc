@@ -80,18 +80,6 @@ static BYTE * teb32_address(const BYTE * teb64)
 }
 
 /**
- * @brief 从 TEB32 的 WowTebOffset 查找对应 TEB64。
- * @param teb32 真实 TEB32。
- * @return 同一线程的真实 TEB64。
- */
-static BYTE *teb64_from_teb32(BYTE *teb32)
-{
-    LONG offset = 0;
-    memcpy(&offset, teb32 + 0xfdc, sizeof(offset));
-    return teb32 + offset;
-}
-
-/**
  * @brief 从真实 TEB32 的系统 TLS 表定位后端模块块。
  * @param teb32 已配对或等待接入的真实线程 TEB32。
  * @return 系统 TLS 模块块，尚未发布或未填充时为空。
@@ -256,8 +244,7 @@ static const BYTE *system_module(PWSTR module_name, USHORT name_bytes)
 static void bind_windows_cpu(void)
 {
     WCHAR cpu_name[] = L"wow64cpu.dll";
-    pe_exports_t exports = pe_exports_open(system_module(cpu_name, sizeof(cpu_name)));
-    windows_cpu_simulate = pe_export_find_direct(&exports, "BTCpuSimulate");
+    windows_cpu_simulate = pe_export_find_direct(system_module(cpu_name, sizeof(cpu_name)), "BTCpuSimulate");
     if (!windows_cpu_simulate)
         wow64_amd64_failure_status("wow64cpu!BTCpuSimulate", (NTSTATUS)0xc0000139u);
 
@@ -294,8 +281,7 @@ void wow64_amd64_context_init(uint32_t slot_offset, uint32_t nx_cpu_offset,
     guest_xstate = xstate;
     guest_flags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_SEGMENTS | CONTEXT_FLOATING_POINT;
     if (xstate & XSTATE_MASK_AVX) guest_flags |= CONTEXT_XSTATE;
-    pe_exports_t ntdll = pe_exports_open(wow64_amd64_ntdll_image());
-    if (!pe_export_find_direct(&ntdll, "wine_get_version")) bind_windows_cpu();
+    if (!pe_export_find_direct(wow64_amd64_ntdll_image(), "wine_get_version")) bind_windows_cpu();
     continue_thread = wow64_amd64_ntdll_export("NtContinue");
     get_thread_context = wow64_amd64_ntdll_export("NtGetContextThread");
     set_thread_context = wow64_amd64_ntdll_export("NtSetContextThread");
@@ -308,31 +294,18 @@ void wow64_amd64_context_init(uint32_t slot_offset, uint32_t nx_cpu_offset,
     set_extended_mask = wow64_amd64_ntdll_export("RtlSetExtendedFeaturesMask");
     NTSTATUS status = context_length(guest_flags | CONTEXT_DEBUG_REGISTERS, &guest_length, guest_xstate);
     if (status < 0) wow64_amd64_failure_status("RtlGetExtendedContextLength2(AMD64 GUEST)", status);
-    if (!wow64_amd64_context_veh_register())
-        wow64_amd64_failure_status("RtlAddVectoredExceptionHandler(AMD64)", (NTSTATUS)0xc0000001u);
+    wow64_amd64_context_veh_register();
 }
 
-/**
- * @brief 取得 AMD64 系统现场缓冲所需长度。
- * @return 包含调试寄存器及所需扩展特性的存储字节数。
- */
-ULONG wow64_amd64_context_length(void)
+ULONG wow64_amd64_context_layout(DWORD *flags)
 {
+    *flags = guest_flags;
     return guest_length;
 }
 
 /**
- * @brief 取得用于普通 AMD64 GUEST 交接的 Windows 现场组。
- * @return Windows CONTEXT 标志。
- */
-DWORD wow64_amd64_context_flags(void)
-{
-    return guest_flags;
-}
-
-/**
  * @brief 按选定组在调用方缓冲中建立 AMD64 系统现场。
- * @param storage 容量至少为 wow64_amd64_context_length 的字节缓冲。
+ * @param storage 容量至少为 wow64_amd64_context_layout 的字节缓冲。
  * @param flags Windows CONTEXT 组。
  * @return 借用 storage 内的标准 CONTEXT 部分。
  */
@@ -453,7 +426,7 @@ static void wow64_context_switch(wow64_thread_context_t *env, HANDLE suspended_t
     bool to_guest = guest_cpu != NULL;
     CONTEXT *next = to_guest ? guest_cpu : host_cpu;
     if (suspended_thread) {
-        BYTE *teb64 = teb64_from_teb32(teb32);
+        BYTE *teb64 = (BYTE *)(uintptr_t)wow64_teb64_address((uintptr_t)teb32);
         bool guest_stack = env->guest_teb64_stack_installed;
         context_teb_transfer(env->views, to_guest, teb64, CONTEXT_WOW64_TEB64,
             to_guest || guest_stack, !to_guest || guest_stack);
@@ -853,7 +826,7 @@ bool wow64_amd64_context_suspend(HANDLE thread, context_teb_views_t *views,
     gaddr_t *environment, BYTE *teb32, bool amd64_guest,
     const runtime_cpu_state_t *cpu, const uint64_t *debug)
 {
-    BYTE *teb64 = teb64_from_teb32(teb32);
+    BYTE *teb64 = (BYTE *)(uintptr_t)wow64_teb64_address((uintptr_t)teb32);
     wow64_thread_context_t *env = context_get(views, environment, teb64, CONTEXT_ENV_ORIGIN_HOST);
     CONTEXT *host = env->host_context;
     host->ContextFlags = guest_flags | CONTEXT_DEBUG_REGISTERS;
@@ -899,7 +872,7 @@ bool wow64_amd64_context_resume(HANDLE thread, gaddr_t environment, BYTE *teb32)
         host->ContextFlags = 0;
         env->guest_teb64_stack_installed = false;
     } else {
-        context_teb_transfer(env->views, false, teb64_from_teb32(teb32), CONTEXT_WOW64_TEB64, false, false);
+        context_teb_transfer(env->views, false, (BYTE *)(uintptr_t)wow64_teb64_address((uintptr_t)teb32), CONTEXT_WOW64_TEB64, false, false);
     }
     return native_sdk;
 }

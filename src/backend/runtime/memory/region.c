@@ -61,6 +61,9 @@ void REGION_LOCAL(allocate)(gaddr_t address, uint64_t size, DWORD type, region_e
  * @param out 命中时接收值副本。
  * @return 地址位于受管块时为 true。
  */
+#if !defined(_WIN64)
+static
+#endif
 bool REGION_LOCAL(lookup)(gaddr_t address, region_info_t * out)
 {
     gaddr_t stop = 0;

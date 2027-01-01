@@ -110,14 +110,6 @@ ULONG wbem_profile_instances(const wbem_class_t *klass);
 void wbem_profile_property_value(const wbem_class_t *klass, const wbem_property_t *property,
     ULONG instance_index, VARIANT *value);
 /**
- * @brief 将本次生成的画像值写入 trace 日志。
- * @param entry 本次读取属性的方法名，调用期间借用。
- * @param klass 调用期间借用的 UTF-16 类名。
- * @param name 调用期间借用的 UTF-16 属性名。
- * @param value 调用期间借用的属性值。
- */
-void wbem_profile_log(const char *entry, LPCWSTR klass, LPCWSTR name, const VARIANT *value);
-/**
  * @brief 识别 FROM 类头，并在发起线程发布固定画像类的投影、条件和所需的 ProcessorId。
  * @param text 仅在构造时借用的原 WQL BSTR。
  * @return 调用方持有初始引用的计划；类头未命中画像类时返回 NULL，已选定的画像语法失败沿 common 致命边界。
@@ -204,11 +196,4 @@ extern const IWbemCallResultVtbl wbem_call_result_vtbl;
 extern const IEnumWbemClassObjectVtbl wbem_enum_vtbl;
 /** @brief 取得带键实例的键值，返回借用的固定串或调用方缓冲中的生成串。 */
 const wchar_t *wbem_profile_instance_key(const wbem_class_t *klass, ULONG index, wchar_t buffer[32]);
-/**
- * @brief 在普通调用帧生成固定实例的相对 WMI 路径，调用时无项目锁且不在 VEH 中。
- * @param klass 借用的固定类定义。
- * @param instance_index 固定实例的零基索引，用于生成内存条键值。
- * @return 调用方用 SysFreeString 释放的新 BSTR，分配失败沿 common 致命边界。
- */
-BSTR wbem_profile_relpath(const wbem_class_t * klass, ULONG instance_index);
 #endif

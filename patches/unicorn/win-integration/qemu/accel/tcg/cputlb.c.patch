@@ -1,5 +1,5 @@
 diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
-index 3d0bebd..1ae43e2 100644
+index 3d0bebd..01204b7 100644
 --- a/qemu/accel/tcg/cputlb.c
 +++ b/qemu/accel/tcg/cputlb.c
 @@ -36,6 +36,11 @@
@@ -243,13 +243,15 @@ index 3d0bebd..1ae43e2 100644
 + * @param uc 即将退出执行循环的接管实例。
 + * @param retaddr 用于恢复逻辑 CPU 的已调整 JIT 返回位置，非 JIT 路径为 0。
 + * @param synced 此前是否已经恢复本条指令的 CPU 位置。
++ * @param request 为真时向 UC 执行外层交付原生切出或故障。
 + */
-+static void win_access_exit(struct uc_struct *uc, uintptr_t retaddr, bool synced)
++static void win_access_exit(struct uc_struct *uc, uintptr_t retaddr, bool synced, bool request)
 +{
 +    if (!synced && !uc->skip_sync_pc_on_exit && retaddr) {
 +        cpu_restore_state(uc->cpu, retaddr, false);
 +    }
-+    cpu_exit(uc->cpu);
++    if (request) uc_win_request_exit(uc);
++    else cpu_exit(uc->cpu);
 +    cpu_loop_exit(uc->cpu);
 +}
 +
@@ -376,8 +378,7 @@ index 3d0bebd..1ae43e2 100644
 +        },
 +    };
 +    uc->win_exit.kind = RUNTIME_EXIT_MEMORY_FAULT;
-+    uc_win_request_exit(uc);
-+    win_access_exit(uc, retaddr, true);
++    win_access_exit(uc, retaddr, true, true);
 +}
 +
 +/**
@@ -399,7 +400,7 @@ index 3d0bebd..1ae43e2 100644
 +    struct uc_struct *uc = env->uc;
 +    bool handled = win_memory_invalid(env, address, size, value, retaddr, error, synced);
 +    if (uc->stop_request || uc->quit_request)
-+        win_access_exit(uc, retaddr, *synced);
++        win_access_exit(uc, retaddr, *synced, false);
 +    if (!handled)
 +        win_memory_failure(env, retaddr, error, fault_address, *synced);
 +}
@@ -444,8 +445,7 @@ index 3d0bebd..1ae43e2 100644
 +        if (type == MMU_INST_FETCH) {
 +            switch (view.fetch) {
 +            case MEMORY_ACCESS_FETCH_NATIVE:
-+                uc_win_request_exit(uc);
-+                win_access_exit(uc, retaddr, *synced);
++                win_access_exit(uc, retaddr, *synced, true);
 +                break;
 +            case MEMORY_ACCESS_FETCH_FAULT: {
 +                uc_err error = view.page == MEMORY_ACCESS_PAGE_UNCOMMITTED
@@ -503,7 +503,7 @@ index 3d0bebd..1ae43e2 100644
 +                UC_MEM_READ, 0, retaddr, &synced, committed);
 +        }
 +        if (!committed && (uc->stop_request || uc->quit_request)) {
-+            win_access_exit(uc, retaddr, synced);
++            win_access_exit(uc, retaddr, synced, false);
 +        }
 +win_load:;
 +        memory_access_view_t view = win_memory_access(env, addr, size, oi, access_type,
@@ -753,7 +753,7 @@ index 3d0bebd..1ae43e2 100644
 +        win_memory_hook(env, addr, size, UC_HOOK_MEM_WRITE_IDX,
 +            UC_MEM_WRITE, val, retaddr, &synced, committed);
 +        if (!committed && (uc->stop_request || uc->quit_request)) {
-+            win_access_exit(uc, retaddr, synced);
++            win_access_exit(uc, retaddr, synced, false);
 +        }
 +win_store:;
 +        /* Resolve the scalar operand before committing any of its bytes.
@@ -941,7 +941,7 @@ index 3d0bebd..1ae43e2 100644
  static inline void
  cpu_store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
                   int mmu_idx, uintptr_t retaddr, MemOp op) // qq
-@@ -2575,8 +3221,258 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2575,8 +3221,256 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
      cpu_stq_data_ra(env, ptr, val, 0);
  }
  
@@ -1044,13 +1044,11 @@ index 3d0bebd..1ae43e2 100644
 +
 +/**
 + * @brief 按真实页视图选择是否可直接访问此原子操作的地址。
-+ * @param env 调用方的逻辑 CPU，选择直接路径时只消费进程共享页视图。
 + * @param address 原子操作的 GUEST 线性地址。
 + * @param size 原子操作宽度，以字节为单位。
 + * @return 访问对齐、落在同质范围内且该范围可读写并无改道时为 true。
 + */
-+static bool win_atomic_direct_page(CPUArchState *env, target_ulong address,
-+                                   unsigned size)
++static bool win_atomic_direct_page(target_ulong address, unsigned size)
 +{
 +    memory_access_view_t view = memory_access_query(address);
 +    return (view.rw & (UC_PROT_READ | UC_PROT_WRITE)) == (UC_PROT_READ | UC_PROT_WRITE) &&
@@ -1110,7 +1108,7 @@ index 3d0bebd..1ae43e2 100644
 +    unsigned size, uintptr_t retaddr, const runtime_atomic_value_t *compare,
 +    const runtime_atomic_value_t *value, runtime_atomic_value_t *observed)
 +{
-+    if (win_atomic_direct_page(env, address, size)) {
++    if (win_atomic_direct_page(address, size)) {
 +        runtime_atomic_cmpxchg_direct(address, size, compare, value, observed);
 +    } else {
 +        cpu_restore_state(env->uc->cpu, retaddr, false);
@@ -1146,7 +1144,7 @@ index 3d0bebd..1ae43e2 100644
 +    win_memory_hook(env, address, size, UC_HOOK_MEM_READ_IDX, UC_MEM_READ, 0,
 +                    retaddr + GETPC_ADJ, &synced, false);
 +    if (uc->stop_request || uc->quit_request) {
-+        win_access_exit(uc, retaddr, synced);
++        win_access_exit(uc, retaddr, synced, false);
 +    }
 +    if (operation == WIN_ATOMIC_CMPXCHG) {
 +        runtime_atomic_value_t physical_compare = win_atomic_endian(compare, size, op);
@@ -1202,7 +1200,7 @@ index 3d0bebd..1ae43e2 100644
  
  #define EXTRA_ARGS     , TCGMemOpIdx oi, uintptr_t retaddr
  #define ATOMIC_NAME(X) \
-@@ -2585,6 +3481,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2585,6 +3479,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define ATOMIC_MMU_LOOKUP atomic_mmu_lookup(env, addr, oi, retaddr)
  #define ATOMIC_MMU_CLEANUP
  #define ATOMIC_MMU_IDX   get_mmuidx(oi)
@@ -1210,7 +1208,7 @@ index 3d0bebd..1ae43e2 100644
  
  #define DATA_SIZE 1
  #include "atomic_template.h"
-@@ -2595,7 +3492,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2595,7 +3490,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define DATA_SIZE 4
  #include "atomic_template.h"
  
@@ -1219,7 +1217,7 @@ index 3d0bebd..1ae43e2 100644
  #define DATA_SIZE 8
  #include "atomic_template.h"
  #endif
-@@ -2605,11 +3502,13 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2605,11 +3500,13 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #include "atomic_template.h"
  #endif
  
@@ -1234,7 +1232,7 @@ index 3d0bebd..1ae43e2 100644
  #define EXTRA_ARGS         , TCGMemOpIdx oi
  #define ATOMIC_NAME(X)     HELPER(glue(glue(atomic_ ## X, SUFFIX), END))
  #define ATOMIC_MMU_LOOKUP  atomic_mmu_lookup(env, addr, oi, GETPC())
-@@ -2623,7 +3522,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2623,7 +3520,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  #define DATA_SIZE 4
  #include "atomic_template.h"
  
@@ -1243,7 +1241,7 @@ index 3d0bebd..1ae43e2 100644
  #define DATA_SIZE 8
  #include "atomic_template.h"
  #endif
-@@ -2631,6 +3530,14 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
+@@ -2631,6 +3528,14 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
  
  /* Code access functions.  */
  
@@ -1258,7 +1256,7 @@ index 3d0bebd..1ae43e2 100644
  static uint64_t full_ldub_code(CPUArchState *env, target_ulong addr,
                                 TCGMemOpIdx oi, uintptr_t retaddr)
  {
-@@ -2643,6 +3550,14 @@ uint32_t cpu_ldub_code(CPUArchState *env, abi_ptr addr)
+@@ -2643,6 +3548,14 @@ uint32_t cpu_ldub_code(CPUArchState *env, abi_ptr addr)
      return full_ldub_code(env, addr, oi, 0);
  }
  
@@ -1273,7 +1271,7 @@ index 3d0bebd..1ae43e2 100644
  static uint64_t full_lduw_code(CPUArchState *env, target_ulong addr,
                                 TCGMemOpIdx oi, uintptr_t retaddr)
  {
-@@ -2655,6 +3570,14 @@ uint32_t cpu_lduw_code(CPUArchState *env, abi_ptr addr)
+@@ -2655,6 +3568,14 @@ uint32_t cpu_lduw_code(CPUArchState *env, abi_ptr addr)
      return full_lduw_code(env, addr, oi, 0);
  }
  
@@ -1288,7 +1286,7 @@ index 3d0bebd..1ae43e2 100644
  static uint64_t full_ldl_code(CPUArchState *env, target_ulong addr,
                                TCGMemOpIdx oi, uintptr_t retaddr)
  {
-@@ -2667,6 +3590,14 @@ uint32_t cpu_ldl_code(CPUArchState *env, abi_ptr addr)
+@@ -2667,6 +3588,14 @@ uint32_t cpu_ldl_code(CPUArchState *env, abi_ptr addr)
      return full_ldl_code(env, addr, oi, 0);
  }
  

@@ -29,39 +29,33 @@ void runtime_execute(uc_engine * uc)
         if (uc->stop_request || uc->invalid_error != UC_ERR_OK) break;
 
         runtime_cpu_state_t cpu = {0};
-        EXCEPTION_RECORD64 record = {0};
-        const EXCEPTION_RECORD64 * fault = NULL;
-        bool first = false;
         switch (kind) {
         case RUNTIME_EXIT_NONE: {
             region_info_t region = {0};
             if (region_lookup(uc->get_pc(uc), &region)) continue;
             uc_win_cpu_state_get(uc, &cpu);
             call_prepare_ordinary(&tls->call, uc, &cpu);
+            context_switch(&tls->record, &cpu);
             break;
         }
         case RUNTIME_EXIT_SYSCALL:
             uc_win_cpu_state_get(uc, &cpu);
             call_prepare_syscall(&tls->call, uc, &cpu);
+            context_switch(&tls->record, &cpu);
             break;
         case RUNTIME_EXIT_CPU_FAULT:
             uc_win_cpu_state_get(uc, &cpu);
-            first = runtime_exception_convert(uc, &input->cpu_fault, &cpu, &record);
-            fault = &record;
+            runtime_exception_deliver_cpu(uc, &input->cpu_fault, &cpu);
             break;
-        case RUNTIME_EXIT_MEMORY_FAULT:
-            record = input->memory_fault;
+        case RUNTIME_EXIT_MEMORY_FAULT: {
+            EXCEPTION_RECORD64 record = input->memory_fault;
             uc_win_cpu_state_get(uc, &cpu);
-            fault = &record;
-            first = true;
+            runtime_exception_deliver(&cpu, &record, true);
             break;
+        }
         case RUNTIME_EXIT_UNHANDLED:
             __builtin_unreachable(); /* GUEST notification returns via the captured HOST continuation. */
         }
-        if (fault)
-            runtime_exception_deliver(&cpu, fault, first);
-        else
-            context_switch(&tls->record, &cpu);
 
         if (uc->emulation_done) break;
 #if !defined(_WIN64)

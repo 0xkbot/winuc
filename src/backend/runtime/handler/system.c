@@ -186,11 +186,11 @@ static VOID WINAPI hook_kernel32_global_memory_status(LPMEMORYSTATUS status)
 }
 
 /**
- * @brief 为 kernel32 查询交付画像物理内存容量。
+ * @brief 为查询交付画像物理内存容量。
  * @param kilobytes 接收物理内存总量，单位为 KiB。
  * @return 写入后返回 TRUE。
  */
-static BOOL WINAPI hook_kernel32_get_physically_installed_system_memory(PULONGLONG kilobytes)
+static BOOL WINAPI system_installed_memory(PULONGLONG kilobytes)
 {
     *kilobytes = hardware_profile.memory_bytes / 1024;
     trace_log("GetPhysicallyInstalledSystemMemory 画像生成：KB=%llu", *kilobytes);
@@ -198,22 +198,22 @@ static BOOL WINAPI hook_kernel32_get_physically_installed_system_memory(PULONGLO
 }
 
 /**
- * @brief 为 kernel32 查询交付固定的旧式处理器拓扑记录。
+ * @brief 为查询交付固定的旧式处理器拓扑记录。
  * @param buffer 旧式拓扑记录的输出缓冲区。
  * @param length 输入缓冲区字节容量，输出完整记录所需字节数。
  * @return 写入成功返回 TRUE，容量不足返回 FALSE 并设置线程错误值。
  */
-static BOOL WINAPI hook_kernel32_get_logical_processor_information(PSYSTEM_LOGICAL_PROCESSOR_INFORMATION buffer, PDWORD length)
+static BOOL WINAPI system_logical_processor_information(PSYSTEM_LOGICAL_PROCESSOR_INFORMATION buffer, PDWORD length)
 {
     return topo_win32(false, RelationAll, buffer, length);
 }
 
 /**
- * @brief 以 kernel32 入口查询当前画像可见的处理器特性。
+ * @brief 查询当前画像可见的处理器特性。
  * @param feature Windows PF_* 特性编号。
  * @return 特性可用时返回 TRUE。
  */
-static BOOL WINAPI hook_kernel32_is_processor_feature_present(DWORD feature)
+static BOOL WINAPI system_processor_feature_present(DWORD feature)
 {
     BOOL result = hardware_processor_feature(feature);
     trace_log("IsProcessorFeaturePresent 画像生成：feature=%lu，present=%d", feature, result);
@@ -245,10 +245,10 @@ static DWORD WINAPI hook_kernel32_get_active_processor_count(WORD group)
 }
 
 /**
- * @brief 为 kernel32 查询交付画像活动处理器组数。
+ * @brief 为查询交付画像处理器组数。
  * @return 单组画像固定返回 1。
  */
-static WORD WINAPI hook_kernel32_get_active_processor_group_count(void)
+static WORD WINAPI system_processor_group_count(void)
 {
     trace_log("处理器组画像生成：count=1");
     return 1;
@@ -263,16 +263,6 @@ static DWORD WINAPI hook_kernel32_get_maximum_processor_count(WORD group)
 {
     return system_processor_count((__typeof__(&GetMaximumProcessorCount))
         kernel32_exports[KERNEL32_MAXIMUM_PROCESSOR_COUNT].function->target, group);
-}
-
-/**
- * @brief 为 kernel32 查询交付画像最大处理器组数。
- * @return 单组画像固定返回 1。
- */
-static WORD WINAPI hook_kernel32_get_maximum_processor_group_count(void)
-{
-    trace_log("处理器组画像生成：count=1");
-    return 1;
 }
 
 /**
@@ -323,29 +313,6 @@ static VOID WINAPI hook_kernelbase_global_memory_status(LPMEMORYSTATUS status)
 }
 
 /**
- * @brief 为 kernelbase 查询交付画像物理内存容量。
- * @param kilobytes 接收物理内存总量，单位为 KiB。
- * @return 写入后返回 TRUE。
- */
-static BOOL WINAPI hook_kernelbase_get_physically_installed_system_memory(PULONGLONG kilobytes)
-{
-    *kilobytes = hardware_profile.memory_bytes / 1024;
-    trace_log("GetPhysicallyInstalledSystemMemory 画像生成：KB=%llu", *kilobytes);
-    return TRUE;
-}
-
-/**
- * @brief 为 kernelbase 查询交付固定的旧式处理器拓扑记录。
- * @param buffer 旧式拓扑记录的输出缓冲区。
- * @param length 输入缓冲区字节容量，输出完整记录所需字节数。
- * @return 写入成功返回 TRUE，容量不足返回 FALSE 并设置线程错误值。
- */
-static BOOL WINAPI hook_kernelbase_get_logical_processor_information(PSYSTEM_LOGICAL_PROCESSOR_INFORMATION buffer, PDWORD length)
-{
-    return topo_win32(false, RelationAll, buffer, length);
-}
-
-/**
  * @brief 生成已覆盖的扩展拓扑关系，其余关系交给 kernelbase。
  * @param relation 待查询的逻辑处理器关系。
  * @param buffer 扩展拓扑记录的输出缓冲区。
@@ -362,18 +329,6 @@ static BOOL WINAPI hook_kernelbase_get_logical_processor_information_ex(LOGICAL_
 }
 
 /**
- * @brief 以 kernelbase 入口查询当前画像可见的处理器特性。
- * @param feature Windows PF_* 特性编号。
- * @return 特性可用时返回 TRUE。
- */
-static BOOL WINAPI hook_kernelbase_is_processor_feature_present(DWORD feature)
-{
-    BOOL result = hardware_processor_feature(feature);
-    trace_log("IsProcessorFeaturePresent 画像生成：feature=%lu，present=%d", feature, result);
-    return result;
-}
-
-/**
  * @brief 为 kernelbase 查询交付画像活动逻辑处理器数。
  * @param group 处理器组编号或 ALL_PROCESSOR_GROUPS。
  * @return 组零或所有组返回画像逻辑处理器数，其他组返回原函数结果。
@@ -385,16 +340,6 @@ static DWORD WINAPI hook_kernelbase_get_active_processor_count(WORD group)
 }
 
 /**
- * @brief 为 kernelbase 查询交付画像活动处理器组数。
- * @return 单组画像固定返回 1。
- */
-static WORD WINAPI hook_kernelbase_get_active_processor_group_count(void)
-{
-    trace_log("处理器组画像生成：count=1");
-    return 1;
-}
-
-/**
  * @brief 为 kernelbase 查询交付画像最大逻辑处理器数。
  * @param group 处理器组编号或 ALL_PROCESSOR_GROUPS。
  * @return 组零或所有组返回画像逻辑处理器数，其他组返回原函数结果。
@@ -403,16 +348,6 @@ static DWORD WINAPI hook_kernelbase_get_maximum_processor_count(WORD group)
 {
     return system_processor_count((__typeof__(&GetMaximumProcessorCount))
         kernelbase_exports[KERNELBASE_MAXIMUM_PROCESSOR_COUNT].function->target, group);
-}
-
-/**
- * @brief 为 kernelbase 查询交付画像最大处理器组数。
- * @return 单组画像固定返回 1。
- */
-static WORD WINAPI hook_kernelbase_get_maximum_processor_group_count(void)
-{
-    trace_log("处理器组画像生成：count=1");
-    return 1;
 }
 
 /**
@@ -520,13 +455,13 @@ static api_export_define_t kernel32_exports[KERNEL32_SYSTEM_EXPORT_COUNT] = {
     [KERNEL32_NATIVE_SYSTEM_INFO] = API_EXPORT(GetNativeSystemInfo, system_get_native_info),
     [KERNEL32_GLOBAL_MEMORY_STATUS_EX] = API_EXPORT(GlobalMemoryStatusEx, hook_kernel32_global_memory_status_ex),
     [KERNEL32_GLOBAL_MEMORY_STATUS] = API_EXPORT(GlobalMemoryStatus, hook_kernel32_global_memory_status),
-    [KERNEL32_PHYSICALLY_INSTALLED_SYSTEM_MEMORY] = API_EXPORT(GetPhysicallyInstalledSystemMemory, hook_kernel32_get_physically_installed_system_memory),
-    [KERNEL32_LOGICAL_PROCESSOR_INFORMATION] = API_EXPORT(GetLogicalProcessorInformation, hook_kernel32_get_logical_processor_information),
-    [KERNEL32_PROCESSOR_FEATURE_PRESENT] = API_EXPORT(IsProcessorFeaturePresent, hook_kernel32_is_processor_feature_present),
+    [KERNEL32_PHYSICALLY_INSTALLED_SYSTEM_MEMORY] = API_EXPORT(GetPhysicallyInstalledSystemMemory, system_installed_memory),
+    [KERNEL32_LOGICAL_PROCESSOR_INFORMATION] = API_EXPORT(GetLogicalProcessorInformation, system_logical_processor_information),
+    [KERNEL32_PROCESSOR_FEATURE_PRESENT] = API_EXPORT(IsProcessorFeaturePresent, system_processor_feature_present),
     [KERNEL32_ACTIVE_PROCESSOR_COUNT] = API_EXPORT(GetActiveProcessorCount, hook_kernel32_get_active_processor_count),
-    [KERNEL32_ACTIVE_PROCESSOR_GROUP_COUNT] = API_EXPORT(GetActiveProcessorGroupCount, hook_kernel32_get_active_processor_group_count),
+    [KERNEL32_ACTIVE_PROCESSOR_GROUP_COUNT] = API_EXPORT(GetActiveProcessorGroupCount, system_processor_group_count),
     [KERNEL32_MAXIMUM_PROCESSOR_COUNT] = API_EXPORT(GetMaximumProcessorCount, hook_kernel32_get_maximum_processor_count),
-    [KERNEL32_MAXIMUM_PROCESSOR_GROUP_COUNT] = API_EXPORT(GetMaximumProcessorGroupCount, hook_kernel32_get_maximum_processor_group_count),
+    [KERNEL32_MAXIMUM_PROCESSOR_GROUP_COUNT] = API_EXPORT(GetMaximumProcessorGroupCount, system_processor_group_count),
     [KERNEL32_SYSTEM_CPU_SET_INFORMATION] = API_EXPORT(GetSystemCpuSetInformation, system_cpu_set_information),
 };
 API_EXPORT_MODULE(L"kernel32.dll", kernel32_exports);
@@ -536,14 +471,14 @@ static api_export_define_t kernelbase_exports[KERNELBASE_SYSTEM_EXPORT_COUNT] = 
     [KERNELBASE_NATIVE_SYSTEM_INFO] = API_EXPORT(GetNativeSystemInfo, system_get_native_info),
     [KERNELBASE_GLOBAL_MEMORY_STATUS_EX] = API_EXPORT(GlobalMemoryStatusEx, hook_kernelbase_global_memory_status_ex),
     [KERNELBASE_GLOBAL_MEMORY_STATUS] = API_EXPORT(GlobalMemoryStatus, hook_kernelbase_global_memory_status),
-    [KERNELBASE_PHYSICALLY_INSTALLED_SYSTEM_MEMORY] = API_EXPORT(GetPhysicallyInstalledSystemMemory, hook_kernelbase_get_physically_installed_system_memory),
-    [KERNELBASE_LOGICAL_PROCESSOR_INFORMATION] = API_EXPORT(GetLogicalProcessorInformation, hook_kernelbase_get_logical_processor_information),
+    [KERNELBASE_PHYSICALLY_INSTALLED_SYSTEM_MEMORY] = API_EXPORT(GetPhysicallyInstalledSystemMemory, system_installed_memory),
+    [KERNELBASE_LOGICAL_PROCESSOR_INFORMATION] = API_EXPORT(GetLogicalProcessorInformation, system_logical_processor_information),
     [KERNELBASE_LOGICAL_PROCESSOR_INFORMATION_EX] = API_EXPORT(GetLogicalProcessorInformationEx, hook_kernelbase_get_logical_processor_information_ex),
-    [KERNELBASE_PROCESSOR_FEATURE_PRESENT] = API_EXPORT(IsProcessorFeaturePresent, hook_kernelbase_is_processor_feature_present),
+    [KERNELBASE_PROCESSOR_FEATURE_PRESENT] = API_EXPORT(IsProcessorFeaturePresent, system_processor_feature_present),
     [KERNELBASE_ACTIVE_PROCESSOR_COUNT] = API_EXPORT(GetActiveProcessorCount, hook_kernelbase_get_active_processor_count),
-    [KERNELBASE_ACTIVE_PROCESSOR_GROUP_COUNT] = API_EXPORT(GetActiveProcessorGroupCount, hook_kernelbase_get_active_processor_group_count),
+    [KERNELBASE_ACTIVE_PROCESSOR_GROUP_COUNT] = API_EXPORT(GetActiveProcessorGroupCount, system_processor_group_count),
     [KERNELBASE_MAXIMUM_PROCESSOR_COUNT] = API_EXPORT(GetMaximumProcessorCount, hook_kernelbase_get_maximum_processor_count),
-    [KERNELBASE_MAXIMUM_PROCESSOR_GROUP_COUNT] = API_EXPORT(GetMaximumProcessorGroupCount, hook_kernelbase_get_maximum_processor_group_count),
+    [KERNELBASE_MAXIMUM_PROCESSOR_GROUP_COUNT] = API_EXPORT(GetMaximumProcessorGroupCount, system_processor_group_count),
     [KERNELBASE_SYSTEM_CPU_SET_INFORMATION] = API_EXPORT(GetSystemCpuSetInformation, system_cpu_set_information),
 };
 API_EXPORT_MODULE(L"kernelbase.dll", kernelbase_exports);

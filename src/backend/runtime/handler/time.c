@@ -323,6 +323,35 @@ static uint64_t unix_time_seconds(void)
     return (runtime_time_wall() - 116444736000000000ULL) / TIME_UNITS_PER_SECOND;
 }
 
+static __time32_t time32_result(__time32_t result, __time32_t *out)
+{
+    if (result != (__time32_t)-1) {
+        result = (__time32_t)unix_time_seconds();
+        if (out) *out = result;
+        trace_log("_time32 时间改写");
+    }
+    return result;
+}
+
+static __time64_t time64_result(__time64_t result, __time64_t *out)
+{
+    if (result != (__time64_t)-1) {
+        result = (__time64_t)unix_time_seconds();
+        if (out) *out = result;
+        trace_log("_time64 时间改写");
+    }
+    return result;
+}
+
+static clock_t clock_result(clock_t result)
+{
+    if (result != (clock_t)-1) {
+        result = (clock_t)((uint64_t)result + runtime_time_clock_offset());
+        trace_log("clock 时间改写");
+    }
+    return result;
+}
+
 /**
  * @brief ucrtbase 入口，原 CRT 调用成功后提供32 位的运行时纪元时间。
  * @param[out] out 可选，接收自 Unix 纪元起的秒数。
@@ -331,13 +360,7 @@ static uint64_t unix_time_seconds(void)
 static __time32_t __cdecl hook_ucrtbase_time32(__time32_t *out)
 {
     __time32_t result = ((__time32_t(__cdecl *)(__time32_t * out)) ucrtbase_exports[TIME_CRT_TIME32].function->target)(out);
-    if (result != (__time32_t)-1) {
-        result = (__time32_t)(unix_time_seconds());
-        if (out)
-            *out = result;
-        trace_log("_time32 时间改写");
-    }
-    return result;
+    return time32_result(result, out);
 }
 
 /**
@@ -348,13 +371,7 @@ static __time32_t __cdecl hook_ucrtbase_time32(__time32_t *out)
 static __time64_t __cdecl hook_ucrtbase_time64(__time64_t *out)
 {
     __time64_t result = ((__time64_t(__cdecl *)(__time64_t * out)) ucrtbase_exports[TIME_CRT_TIME64].function->target)(out);
-    if (result != (__time64_t)-1) {
-        result = (__time64_t)(unix_time_seconds());
-        if (out)
-            *out = result;
-        trace_log("_time64 时间改写");
-    }
-    return result;
+    return time64_result(result, out);
 }
 
 /**
@@ -364,11 +381,7 @@ static __time64_t __cdecl hook_ucrtbase_time64(__time64_t *out)
 static clock_t __cdecl hook_ucrtbase_clock(void)
 {
     clock_t result = ((clock_t(__cdecl *)(void))ucrtbase_exports[TIME_CRT_CLOCK].function->target)();
-    if (result != (clock_t)-1) {
-        result = (clock_t)((uint64_t)result + runtime_time_clock_offset());
-        trace_log("clock 时间改写");
-    }
-    return result;
+    return clock_result(result);
 }
 
 /**
@@ -379,13 +392,7 @@ static clock_t __cdecl hook_ucrtbase_clock(void)
 static __time32_t __cdecl hook_msvcrt_time32(__time32_t *out)
 {
     __time32_t result = ((__time32_t(__cdecl *)(__time32_t * out)) msvcrt_exports[TIME_CRT_TIME32].function->target)(out);
-    if (result != (__time32_t)-1) {
-        result = (__time32_t)(unix_time_seconds());
-        if (out)
-            *out = result;
-        trace_log("_time32 时间改写");
-    }
-    return result;
+    return time32_result(result, out);
 }
 
 /**
@@ -396,13 +403,7 @@ static __time32_t __cdecl hook_msvcrt_time32(__time32_t *out)
 static __time64_t __cdecl hook_msvcrt_time64(__time64_t *out)
 {
     __time64_t result = ((__time64_t(__cdecl *)(__time64_t * out)) msvcrt_exports[TIME_CRT_TIME64].function->target)(out);
-    if (result != (__time64_t)-1) {
-        result = (__time64_t)(unix_time_seconds());
-        if (out)
-            *out = result;
-        trace_log("_time64 时间改写");
-    }
-    return result;
+    return time64_result(result, out);
 }
 
 /**
@@ -412,11 +413,7 @@ static __time64_t __cdecl hook_msvcrt_time64(__time64_t *out)
 static clock_t __cdecl hook_msvcrt_clock(void)
 {
     clock_t result = ((clock_t(__cdecl *)(void))msvcrt_exports[TIME_CRT_CLOCK].function->target)();
-    if (result != (clock_t)-1) {
-        result = (clock_t)((uint64_t)result + runtime_time_clock_offset());
-        trace_log("clock 时间改写");
-    }
-    return result;
+    return clock_result(result);
 }
 
 /**
@@ -428,13 +425,7 @@ static __time64_t __cdecl hook_kernelbase_time64(__time64_t *out)
 {
     __time64_t result =
         ((__time64_t(__cdecl *)(__time64_t * out)) kernelbase_exports[TIME_KERNELBASE_TIME64].function->target)(out);
-    if (result != (__time64_t)-1) {
-        result = (__time64_t)(unix_time_seconds());
-        if (out)
-            *out = result;
-        trace_log("_time64 时间改写");
-    }
-    return result;
+    return time64_result(result, out);
 }
 
 /**

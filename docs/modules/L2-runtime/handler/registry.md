@@ -86,7 +86,7 @@ Advapi32 与 KernelBase 的同原型入口共享各自 A/W 查询、取值和枚
 /* runtime/handler/registry.c 的文件私有声明。 */
 /* 这些函数在原线程的 GUEST 调用帧中执行，不持有项目锁，也不在 VEH 中执行。
  * key_path 返回本次取得的私有堆路径，调用方使用 common_free 释放；
- * 无法取得路径返回 NULL；directory/get_value_directory/registry_nt_directory 返回静态目录借用。
+ * 无法取得路径返回 NULL；directory/get_value_directory 返回静态目录借用。
  * 系统路径查询或指定视图打开使用真实对象，可能执行系统操作，不跨返回保存 HKEY。 */
 static wchar_t *key_path(HKEY key, const wchar_t *subkey);
 static const hardware_registry_directory_t *registry_directory(HKEY key, const wchar_t *subkey);
@@ -102,7 +102,6 @@ static bool get_value_uses_original(DWORD flags, PVOID output, LPDWORD length);
 static LSTATUS get_value_type(DWORD flags, const hardware_value_t *value);
 static LSTATUS get_value_output(const hardware_value_t *value, bool matched,
                                 DWORD flags, LPDWORD type, PVOID output, LPDWORD length);
-static const hardware_registry_directory_t *registry_nt_directory(HANDLE key);
 /* registry_policy.h：按 NT 信息类写出已选值及所需字节数。 */
 static NTSTATUS registry_write_nt_value(PUNICODE_STRING name, USHORT name_bytes, ULONG info_class,
     const hardware_value_t *value, PVOID output, ULONG length, PULONG returned);
@@ -115,7 +114,7 @@ static NTSTATUS registry_write_nt_value(PUNICODE_STRING name, USHORT name_bytes,
 ```mermaid
 flowchart TD
     WIN32["GUEST：hook_advapi32_reg_query_value_ex_w / a<br/>hook_advapi32_reg_get_value_w / a；hook_advapi32_reg_enum_value_w / a"] --> PATH["registry_directory / get_value_directory<br/>key_path → 实际 NtQueryKey 或既定根路径"]
-    NT["hook_ntdll_nt_query_value_key"] --> NTPATH["registry_nt_directory → 本 ABI 私有 NtQueryKey"]
+    NT["hook_ntdll_nt_query_value_key"] --> NTPATH["承载侧 registry_directory(key, NULL)<br/>AMD64 registry_nt_directory → 本机 NtQueryKey"]
     PATH --> FIND["hardware_registry_find"]
     NTPATH --> FIND
     FIND --> MATCH{"固定画像目录？"}
@@ -133,7 +132,7 @@ flowchart TD
 
 子键打开失败时，失败清零按本次输入容量执行，原错误以及未取得的类型、长度输出沿原接口交付。成功查询和类型限制由实际查询路径处理。 [Wine 注册表失败输出](../../L0-patches/wine/registry-output.md)
 
-`RegEnumValueA/W` 命中目录内的值时，按各自容量交付名称和数据。名称或请求的数据缓冲区不足时返回 `ERROR_MORE_DATA`，两者均满足时返回 `ERROR_SUCCESS`。数据输出路径完成时，画像干预行记录类型及数据长度。最终返回码由[统一 API 日志](../api.md#返回时统一打印)记录。
+`RegEnumValueA/W` 命中目录内的值时，按各自容量交付名称和数据。名称或请求的数据缓冲区不足时返回 `ERROR_MORE_DATA`，两者均满足时返回 `ERROR_SUCCESS`。按索引查询返回枚举结束时，handler 返回 `ERROR_NO_MORE_ITEMS`。数据输出路径完成时，画像干预行记录类型及数据长度。最终返回码由[统一 API 日志](../api.md#返回时统一打印)记录。
 
 ### 注册表的原生 x64 后端入口
 
@@ -145,8 +144,9 @@ typedef struct policy_key_name {
     ULONG bytes;
     wchar_t name[];
 } policy_key_name_t;
-static const hardware_registry_directory_t *registry_nt_directory(HANDLE key);
 
+/* wow64/handler/registry.c 私有，按 AMD64 系统查询取得键路径。 */
+static const hardware_registry_directory_t *registry_nt_directory(HANDLE key);
 /* wow64/handler/policy.h，PE32 的 AMD64 GUEST 帧。目录借用为进程期。 */
 const hardware_registry_directory_t *wow64_call_x86_registry_find(const wchar_t *path);
 bool wow64_call_x86_registry_value(const hardware_registry_directory_t *directory,

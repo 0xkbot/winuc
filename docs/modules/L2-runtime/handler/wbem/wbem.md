@@ -150,6 +150,9 @@ static HRESULT STDMETHODCALLTYPE hook_wbem_get_object(IWbemServices *self, const
     IWbemContext *context, IWbemClassObject **object, IWbemCallResult **call_result);
 static HRESULT STDMETHODCALLTYPE hook_wbem_get_object_async(IWbemServices *self, const BSTR path, long flags,
     IWbemContext *context, IWbemObjectSink *sink);
+/* 两种同步或两种异步入口分别移交初始计划引用。沿实际调用帧释放。 */
+static HRESULT wbem_complete_enum(wbem_query_t *plan, long flags, IEnumWbemClassObject **result);
+static HRESULT wbem_complete_enum_async(wbem_query_t *plan, IWbemObjectSink *sink);
 static HRESULT STDMETHODCALLTYPE hook_wbem_exec_query(IWbemServices *self, const BSTR language, const BSTR query, long flags,
                                                IWbemContext *context, IEnumWbemClassObject **result);
 static HRESULT STDMETHODCALLTYPE hook_wbem_create_instance_enum(IWbemServices *self, const BSTR filter, long flags,

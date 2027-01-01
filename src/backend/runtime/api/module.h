@@ -17,8 +17,4 @@ uc_err api_monitor_modules_add(const wchar_t *const *modules, size_t count);
 /* 构造绑定静态导入前在 HOST 调用，内部借用 loader lock。 */
 bool api_monitor_modules_enabled(void);
 
-/* 借用 ntdll 普通导出至返回。服务号表归调用方，entry_count 接收表范围。
- * 没有覆盖时交付 NULL 和零。在 HOST 中调用，此时不持有项目锁。 */
-api_export_t *api_syscall_build(const api_export_t *exports, uint64_t count, uint64_t *entry_count);
-
 #endif

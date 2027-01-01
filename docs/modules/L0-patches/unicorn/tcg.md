@@ -183,7 +183,7 @@ bool uc_win_page_has_code(struct uc_struct *uc, uint64_t page);
 
 ```c
 /* 同一 Uc 的当前 HOST helper；必要时按 retaddr 恢复现场后退出内层，不返回本 helper，不释放调用方数据。 */
-static void win_access_exit(struct uc_struct *uc, uintptr_t retaddr, bool synced);
+static void win_access_exit(struct uc_struct *uc, uintptr_t retaddr, bool synced, bool request);
 /* 本条访存的 HOST 执行帧调用，无项目锁；env/retaddr 借用，synced 为本次现场同步输出。
  * 每个回调返回消费缓存失效；committed 表示已发生访存，退出延后至指令结果完成。 */
 static void win_memory_hook(CPUArchState *env, target_ulong address,
@@ -288,8 +288,7 @@ static runtime_atomic_value_t win_atomic_new(win_atomic_op_t operation,
     runtime_atomic_value_t old, runtime_atomic_value_t compare,
     runtime_atomic_value_t value, unsigned size);
 /* 消费本条地址、宽度、TLB 权限和对齐事实，决定实际 CAS 路径；不建立页副本或替代权限规则。 */
-static bool win_atomic_direct_page(CPUArchState *env, target_ulong address,
-                                   unsigned size);
+static bool win_atomic_direct_page(target_ulong address, unsigned size);
 /* 普通原生写入及本条 RMW 提交前按真实页键失效相交 TB，沿 UC 页成员锁完成；不取后端叶锁、不触碰代码字节。 */
 static void win_memory_invalidate(CPUArchState *env, target_ulong address,
                                   unsigned size, uintptr_t retaddr);

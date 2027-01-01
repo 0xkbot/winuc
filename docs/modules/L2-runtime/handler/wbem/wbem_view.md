@@ -31,6 +31,8 @@ flowchart LR
 内部引用维持锁外复制的源值寿命，使并发 Put 不会释放仍在读取的值；它不代替对象的 COM 引用。
 
 ```c
+/* wbem_view.c 私有；格式化实际读出的属性，BSTR 使用 call 的计数文本格式。 */
+static void wbem_view_log(const char *entry, LPCWSTR klass, LPCWSTR name, const VARIANT *value);
 typedef enum wbem_object_kind { WBEM_OBJECT_CLASS, WBEM_OBJECT_INSTANCE } wbem_object_kind_t;
 /* wbem_int.h：按已知属性定义初始化值槽；kind 供系统属性、文本与 Clone 消费。 */
 IWbemClassObject * wbem_view_create(wbem_query_t * query, ULONG instance_index, wbem_object_kind_t kind);

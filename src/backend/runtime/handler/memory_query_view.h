@@ -46,4 +46,18 @@ static void memory_query_view(MEMORY_BASIC_INFORMATION *info)
 }
 
 #undef MEMORY_LOOKUP_SPAN
+/* The current ABI supplies the query and handles actual system failures. */
+static inline bool memory_flush_entire(gaddr_t address, uint64_t size,
+    void (*query)(gaddr_t, MEMORY_BASIC_INFORMATION *))
+{
+    if (!address) return true;
+    for (gaddr_t cursor = address, end = address + size; cursor < end;) {
+        MEMORY_BASIC_INFORMATION info = {0};
+        query(cursor, &info);
+        if (info.Type == MEM_IMAGE || info.Type == MEM_MAPPED) return true;
+        cursor = (uintptr_t)info.BaseAddress + info.RegionSize;
+    }
+    return false;
+}
+
 #endif

@@ -72,8 +72,7 @@ static const BYTE * ntdll_base(void)
  */
 static void * ntdll_find_export(const char *name)
 {
-    pe_exports_t exports = pe_exports_open(native_ntdll);
-    return (void *)pe_export_find_direct(&exports, name);
+    return (void *)pe_export_find_direct(native_ntdll, name);
 }
 
 /**

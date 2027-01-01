@@ -1,5 +1,5 @@
 diff --git a/qemu/target/i386/fpu_helper.c b/qemu/target/i386/fpu_helper.c
-index b3f5370..63e9dc8 100644
+index b3f5370..52a9cfa 100644
 --- a/qemu/target/i386/fpu_helper.c
 +++ b/qemu/target/i386/fpu_helper.c
 @@ -20,6 +20,7 @@
@@ -590,7 +590,7 @@ index b3f5370..63e9dc8 100644
      cpu_set_mxcsr(env, val);
  }
  
-@@ -1632,6 +1955,73 @@ void helper_movq(CPUX86State *env, void *d, void *s)
+@@ -1632,6 +1955,83 @@ void helper_movq(CPUX86State *env, void *d, void *s)
      *(uint64_t *)d = *(uint64_t *)s;
  }
  
@@ -635,6 +635,16 @@ index b3f5370..63e9dc8 100644
 +        return flags & ~(env->mxcsr >> 7) & 0x3f;
 +    }
 +    return 0;
++}
++
++/* The scalar value or condition codes are still in the instruction helper. */
++static void win_sse_scalar_finish(CPUX86State *env, unsigned allowed, uintptr_t retaddr)
++{
++    unsigned unmasked = win_sse_exception(env, allowed);
++    if (unmasked) {
++        raise_exception_err_ra_cause(env, EXCP13_XM, 0, retaddr,
++            RUNTIME_EXCEPTION_ARCHITECTURAL, unmasked);
++    }
 +}
 +
 +/** @brief 开始使用 env 和 d 的 SSE 操作，接管实例为可能的精确故障保留原目的值。 */

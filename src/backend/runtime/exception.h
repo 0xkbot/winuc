@@ -20,16 +20,13 @@ typedef struct runtime_exception_facts {
 /** @brief 在样本执行前登记应用程序未处理异常过滤器，并保留系统返回的原过滤器供回调转交。 */
 void runtime_exception_init(void);
 /**
- * @brief 根据 GUEST 的实际逻辑模式把仿真 CPU 故障转换为系统记录，并将分派用 PC 提交到同一 Uc。
- * 本线程在 HOST 的 VEH 外无项目锁调用。
- * @param uc 持有发生故障的 GUEST 逻辑 CPU 的 Uc。
- * @param fault 本次指令故障事实，只读借用到返回。
- * @param[in,out] cpu 本次交接已导出的故障现场，接收系统分派的 PC。
- * @param[out] exception 接收供系统异常投递使用的记录。
- * @return NtRaiseException 的 FirstChance 标志，普通故障为 true，fast-fail 为 false。
+ * @brief 转换 CPU 故障、提交分派 PC 并在实际 GUEST 模式投递。
+ * @param uc 持有本次故障的逻辑 CPU。
+ * @param fault 只读借用的指令故障事实。
+ * @param cpu 本次交接已导出的现场，接收实际分派 PC。
  */
-bool runtime_exception_convert(uc_engine *uc, const runtime_exception_facts_t *fault,
-    runtime_cpu_state_t *cpu, EXCEPTION_RECORD64 *exception);
+void runtime_exception_deliver_cpu(uc_engine *uc, const runtime_exception_facts_t *fault,
+    runtime_cpu_state_t *cpu);
 /**
  * @brief 经唯一上下文切换在实际 GUEST 模式投递本次仿真故障，然后沿原 HOST 续行交回。
  * 当前 HOST 在 VEH 外且无项目锁时调用。

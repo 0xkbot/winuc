@@ -45,7 +45,7 @@ C 成功返回 `UC_ERR_OK`，Python 成功返回 `None`。取消按名单项匹�
 typedef void (*uc_cb_win_module_load_t)(uc_engine *uc, const wchar_t *path,
     size_t path_length, uint64_t base, uint64_t size, void *user_data);
 
-/* uc_priv.h 声明，hook.c 实现。受管发布后在实际装载线程同步派发。
+/* hook.h 声明，hook.c 实现。受管发布后在实际装载线程同步派发。
  * 调用点位于项目叶锁外。 */
 void uc_win_dispatch_module_load(uc_engine *uc, const wchar_t *path,
     size_t path_length, uint64_t base, uint64_t size);

@@ -212,8 +212,6 @@ void hardware_gpu_id(wchar_t id[128]);
 void hardware_disk_instance_id(wchar_t id[128]);
 
 /* id 为调用方 UTF-16 固定容量输出，仅本次写入；不分配或取得设备对象。 */
-void hardware_disk_id(wchar_t id[128]);
-void hardware_cpu_id(wchar_t id[256]);
 ```
 
 ### 画像内部读取与字节接口
@@ -302,7 +300,7 @@ flowchart TD
     HIT -->|表外查询或普通资源操作| ORIGINAL["按原原型调用 Windows<br/>沿真实返回或异常展开"]
     TOPO["system 处理器查询"] --> BUILD["hardware_topology_write → topo_build<br/>relation_selects → ex_record / legacy_record<br/>按查询 ABI 输出"]
     PROFILE -.-> BUILD
-    REG["registry / SetupAPI 查询"] --> VALUE["hardware_registry_find / hardware_registry_value<br/>hardware_device_value / hardware_gpu_id / hardware_disk_id"]
+    REG["registry / SetupAPI 查询"] --> VALUE["hardware_registry_find / hardware_registry_value<br/>hardware_device_value / hardware_gpu_id"]
     PROFILE -.-> VALUE
     IO["设备 IO / 卷查询 / WMI 属性 / DXGI 描述"] --> OUTPUT["hardware_device_output / 画像读取函数<br/>按实际 API / COM 布局输出"]
     PROFILE -.-> OUTPUT

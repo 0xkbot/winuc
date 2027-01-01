@@ -37,13 +37,7 @@ NTSTATUS memory_query_information(gaddr_t address, MEMORY_BASIC_INFORMATION64 * 
     MEMORY_BASIC_INFORMATION info = {0};
     NTSTATUS status = NtQueryVirtualMemory(GetCurrentProcess(), (void *)(uintptr_t)address,
         MemoryBasicInformation, &info, sizeof(info), NULL);
-    if (status >= 0) {
-        *result = (MEMORY_BASIC_INFORMATION64){
-            .BaseAddress = (uintptr_t)info.BaseAddress, .AllocationBase = (uintptr_t)info.AllocationBase,
-            .AllocationProtect = info.AllocationProtect, .RegionSize = info.RegionSize,
-            .State = info.State, .Protect = info.Protect, .Type = info.Type,
-        };
-    }
+    if (status >= 0) *result = memory_information_widen(&info);
     return status;
 }
 

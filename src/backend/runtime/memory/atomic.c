@@ -6,6 +6,18 @@
 #include "backend/runtime/thread.h"
 #include "backend/runtime/wow64/memory/memory.h"
 
+/**
+ * @brief 进入已安装 GUEST 的真实 ABI 调用帧并调用原子访存辅助函数。
+ * @param arguments 存活 HOST 帧中的五个参数字，供 GUEST 真实 ABI 消费。
+ * @param origin_pc 原 GUEST PC，作为真实帧的异常展开返回地址。
+ */
+__declspec(noreturn) void __fastcall context_atomic_call(const uintptr_t * arguments, uintptr_t origin_pc);
+extern const uint8_t context_atomic_cas_1[], context_atomic_cas_2[];
+extern const uint8_t context_atomic_cas_4[], context_atomic_cas_8[];
+#if defined(_WIN64)
+extern const uint8_t context_atomic_cas_16[];
+#endif
+
 /** @brief 按真实地址与宽度选择本机 CAS 入口或 PE32 的 AMD64 入口。
  * @param address 原访存目标。
  * @param size 本次比较交换的字节宽度。

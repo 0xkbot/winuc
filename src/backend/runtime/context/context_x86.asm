@@ -7,14 +7,12 @@ EXTERN _common_thread_tls:PROC
 EXTERN _context_switch:PROC
 EXTERN _context_first_landing:PROC
 
-; @brief 生成保存 x86 HOST ABI 续行的入口，供原 GUEST 交回时恢复。
-; @param entry 生成的入口符号。
-CONTEXT_CAPTURE_X86 MACRO entry:REQ
-PUBLIC entry
+.code
+PUBLIC _context_host_capture
 ; @brief 从 x86 HOST 调用帧保存 ABI 续行至系统 CONTEXT。
 ; @param [ESP+4] 输出 CONTEXT 指针。保存的 PC 和 SP 指向本次调用返回后的续行。
 ; @return 捕获时 EAX 仍为现场槽地址。经现场恢复时 EAX 为零，由固定 WoW64 入口区分两条路径。
-entry PROC
+_context_host_capture PROC
     mov eax, [esp+4]
     mov DWORD PTR [eax], 10027h
     mov [eax+9ch], edi
@@ -59,11 +57,7 @@ entry PROC
     mov esi, [eax+0a0h]
     mov edi, [eax+9ch]
     ret
-entry ENDP
-ENDM
-
-.code
-CONTEXT_CAPTURE_X86 _context_host_capture
+_context_host_capture ENDP
 
 PUBLIC _context_landing
 ; @brief 从系统恢复的 x86 GUEST NX 落点交回 HOST。没有可用 HOST 续行时进入首次线程接入。

@@ -32,8 +32,8 @@ void wow64_amd64_exception_init(void)
 void wow64_amd64_exception_deliver(runtime_cpu_state_t *cpu, context_teb_views_t *views,
     gaddr_t *environment, const EXCEPTION_RECORD64 *record, bool first, const uint64_t *work)
 {
-    ULONG length = wow64_amd64_context_length();
-    DWORD flags = wow64_amd64_context_flags();
+    DWORD flags = 0;
+    ULONG length = wow64_amd64_context_layout(&flags);
     void *fault_storage = __builtin_alloca(length);
     void *target_storage = __builtin_alloca(length);
     CONTEXT *fault = wow64_amd64_context_initialize_storage(fault_storage, flags);

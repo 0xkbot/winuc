@@ -250,24 +250,10 @@ void hardware_gpu_id(wchar_t id[128])
         hardware_profile.gpu_device_id, hardware_profile.gpu_subsystem_id, hardware_profile.gpu_revision);
 }
 /**
- * @brief 按画像磁盘型号格式化 SCSI 硬件 ID。
- * @param id 接收零结尾 ID 的 128 宽字符缓冲区。
- */
-void hardware_disk_id(wchar_t id[128]) { swprintf(id, 128, L"SCSI\\Disk%ls", hardware_profile.disk_model); }
-/**
  * @brief 按磁盘型号和序列号格式化 SCSI 实例 ID。
  * @param id 接收零结尾实例 ID 的 128 宽字符缓冲区。
  */
 void hardware_disk_instance_id(wchar_t id[128])
 {
     swprintf(id, 128, L"SCSI\\Disk%ls\\%ls", hardware_profile.disk_model, hardware_profile.disk_serial);
-}
-/**
- * @brief 将 CPUID 签名中的系列、型号和步进格式化为注册表处理器标识。
- * @param id 接收零结尾标识的 256 宽字符缓冲区。
- */
-void hardware_cpu_id(wchar_t id[256])
-{
-    swprintf(id, 256, L"Intel64 Family %u Model %u Stepping %u", hardware_signature_family(), hardware_signature_model(),
-        hardware_profile.cpu_signature & 15);
 }

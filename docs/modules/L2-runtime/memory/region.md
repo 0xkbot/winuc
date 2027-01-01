@@ -271,6 +271,8 @@ static inline const region_index_t *region_low_borrow(void);
 static inline void region_low_release(void);
 /* region_table.h。返回从 p 开始的 n 字节中低于 4 GiB 的长度。 */
 static inline uint64_t region_low_size(gaddr_t address, uint64_t size);
+/* region.c 私有，PE32 低地址点查。 */
+static bool region_low_lookup(gaddr_t address, region_info_t *out);
 /* 调用方在本次借用内提供块数组；命中时复制块。缺口止于下块或 limit。 */
 static bool region_index_lookup_span(const region_index_t *index,
     gaddr_t address, gaddr_t limit, region_info_t *out, gaddr_t *stop);

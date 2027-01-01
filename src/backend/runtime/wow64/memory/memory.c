@@ -1,6 +1,7 @@
 #include <string.h>
 #include <intrin.h>
 #include "backend/runtime/memory/atomic.h"
+#include "backend/runtime/memory/memory.h"
 #include "backend/runtime/memory/region.h"
 #include "backend/runtime/memory/uc_memory.h"
 #include "backend/runtime/wow64/common.h"
@@ -19,15 +20,7 @@ NTSTATUS wow64_amd64_memory_query(gaddr_t address, MEMORY_BASIC_INFORMATION64 * 
     MEMORY_BASIC_INFORMATION result = {0};
     NTSTATUS status = wow64_amd64_nt_query_vm(WOW64_CURRENT_PROCESS, (void *)address,
         0, &result, sizeof(result), NULL);
-    if (status >= 0) {
-        *information = (MEMORY_BASIC_INFORMATION64){
-            .BaseAddress = (uintptr_t)result.BaseAddress,
-            .AllocationBase = (uintptr_t)result.AllocationBase,
-            .AllocationProtect = result.AllocationProtect,
-            .RegionSize = result.RegionSize,
-            .State = result.State, .Protect = result.Protect, .Type = result.Type,
-        };
-    }
+    if (status >= 0) *information = memory_information_widen(&result);
     return status;
 }
 

@@ -99,16 +99,6 @@ void hardware_gpu_id(wchar_t id[128]);
  */
 void hardware_disk_instance_id(wchar_t id[128]);
 /**
- * @brief 由磁盘型号生成 SCSI 硬件 ID。
- * @param id 接收以空字符结束的 ID，容量为 128 个宽字符。
- */
-void hardware_disk_id(wchar_t id[128]);
-/**
- * @brief 由画像签名生成注册表处理器标识字符串。
- * @param id 接收以空字符结束的标识，容量为 256 个宽字符。
- */
-void hardware_cpu_id(wchar_t id[256]);
-/**
  * @brief 生成覆盖的设备 IO 应答，并按缓冲容量交付完整数据或可用的描述符前缀。
  * @param control 设备 IO 控制码。
  * @param input 存储属性查询的输入结构。
@@ -143,12 +133,6 @@ bool hardware_device_instance(const GUID *class_id, hardware_value_t *value);
  */
 const hardware_registry_directory_t *hardware_registry_find(const wchar_t *path);
 /**
- * @brief 读取画像目录可枚举的字段数。
- * @param directory 借用的画像目录。
- * @return 可用字段数。
- */
-uint64_t hardware_registry_count(const hardware_registry_directory_t *directory);
-/**
  * @brief 按名称解析画像目录中的字段并编码其注册表内容。
  * @param directory 借用的画像目录。
  * @param name 待查询的字段名，匹配时忽略大小写。
@@ -160,11 +144,12 @@ bool hardware_registry_value(const hardware_registry_directory_t *directory,
 /**
  * @brief 交付画像目录中指定条目的名称及编码后的值。
  * @param directory 借用的画像目录。
- * @param index 调用者确认在目录条数内的枚举索引。
+ * @param index 零基枚举索引。
  * @param name 接收进程期只读字段名的借用指针。
  * @param value 接收已编码内容。
+ * @return 命中时为 true，枚举结束时为 false。
  */
-void hardware_registry_at(const hardware_registry_directory_t *directory, uint64_t index,
+bool hardware_registry_at(const hardware_registry_directory_t *directory, uint64_t index,
     const wchar_t **name, hardware_value_t *value);
 /**
  * @brief 按本 ABI 计算或写入画像拓扑记录。

@@ -9,7 +9,11 @@ enum {
  * @param next_pc 该指令在原地址的下一条指令地址。
  * @param entry 可写的槽内代码区，槽尾由调用方准备。
  */
-static void syscall_entry_write_amd64(gaddr_t pc, gaddr_t next_pc, uint8_t * entry)
+#if defined(WINUC_WOW64_NATIVE)
+void wow64_amd64_api_syscall_write(gaddr_t pc, gaddr_t next_pc, uint8_t *entry)
+#else
+static void syscall_entry_write_amd64(gaddr_t pc, gaddr_t next_pc, uint8_t *entry)
+#endif
 {
     size_t size = (size_t)(next_pc - pc);
     memcpy(entry, (const void *)(uintptr_t)pc, size);

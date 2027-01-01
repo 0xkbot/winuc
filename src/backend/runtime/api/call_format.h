@@ -739,17 +739,36 @@ static void format_value(text_t * text, format_memory_t * memory, value_place_t 
     }
 }
 
-/** @brief 将调用名称与入口实参存入同一块待返回日志分配。
+/* The returned text is owned by the current compilation unit's allocator. */
+#if defined(WINUC_WOW64_NATIVE)
+char *wow64_amd64_api_format_wide(const wchar_t *source, uint64_t count)
+#else
+char *call_format_wide(const wchar_t *source, uint64_t count)
+#endif
+{
+    text_t text = {0};
+    put_text(&text, (gaddr_t)(uintptr_t)source, 2, count);
+    return text.data;
+}
+
+/** @brief 采集调用名称、入口实参和隐藏返回地址。
  * @param name NUL 结尾的实际调用名称或序号文本。
  * @param source 本次 ABI 的实参来源。
  * @param signature 生成的调用签名，可为 NULL 以只保存名称。
  * @param allocate 用于取得整块记录存储的字节分配函数。
  * @param arguments 接收数据块内的实参区首址，没有实参时为 NULL。
+ * @param result_address 接收入口隐藏返回对象地址，无间接结果时为零。
  * @return 自有数据块的基址及名称首址，由记录持有。
  */
 static char * call_capture_data(const char * name, const abi_source_t * source,
-    const api_signature_t * signature, void * (*allocate)(uint64_t), uint8_t ** arguments)
+    const api_signature_t * signature, void * (*allocate)(uint64_t), uint8_t ** arguments,
+    gaddr_t *result_address)
 {
+    uintptr_t result = 0;
+    if (signature && signature->ret.type && signature->ret.location->mode == API_ABI_INDIRECT)
+        value_fetch(source, signature->ret.location, sizeof(result), (uint8_t *)&result);
+    *result_address = result;
+
     size_t name_size = CALL_FORMAT_STRLEN(name) + 1;
     unsigned count = signature ? signature->count : 0;
     uint64_t argument_size = 0;
@@ -820,7 +839,7 @@ static void format_argument(text_t * line, format_memory_t * memory, const uint8
  * @param arguments 入口已保存的实参数据块。
  * @param result_address 间接返回值使用的入口隐藏缓冲区地址。
  * @param source 当前实际返回的 ABI 取值来源，供直接结果读取。
- * @return 持有格式化文本的缓冲区对象，调用方用 common_free 释放 data。
+ * @return 持有格式化文本的缓冲区对象，调用方按本编译单元绑定的释放器归还 data。
  */
 static text_t format_call(const api_signature_t * signature,
     const uint8_t * arguments, gaddr_t result_address, const abi_source_t * source)

@@ -84,18 +84,6 @@ static bool format_query_memory(gaddr_t address, MEMORY_BASIC_INFORMATION * info
 #undef CALL_FORMAT_FREE
 #undef CALL_FORMAT_ALLOC
 
-/** @brief 将计数的 UTF-16 内容格式化为日志文本。
- * @param source UTF-16 输入首址。
- * @param count 要格式化的代码单元数。
- * @return 带引号的 UTF-8 文本，由调用方用 common_free 释放。
- */
-char * call_format_wide(const wchar_t * source, uint64_t count)
-{
-    text_t text = {0};
-    put_text(&text, (gaddr_t)(uintptr_t)source, 2, count);
-    return text.data;
-}
-
 /** @brief 将已捕获的普通或系统调用观察加入本线程待返回栈。
  * @param state 持有数组并在需要时扩容的线程调用状态。
  * @param record 随值传入并将其名称和实参分配移交给调用栈。
@@ -131,13 +119,8 @@ static void record_call(call_state_t * state, const api_export_t * function,
     }
     const api_signature_t * signature = function->signature;
     gaddr_t result_address = 0;
-    if (signature && signature->ret.type && signature->ret.location->mode == API_ABI_INDIRECT) {
-        uintptr_t pointer = 0;
-        value_fetch(source, signature->ret.location, sizeof(pointer), (uint8_t *)&pointer);
-        result_address = pointer;
-    }
-    uint8_t * arguments = NULL;
-    char * copy = call_capture_data(name, source, signature, common_alloc, &arguments);
+    uint8_t *arguments = NULL;
+    char *copy = call_capture_data(name, source, signature, common_alloc, &arguments, &result_address);
     record_append(state, (call_pending_t){
         .name = copy,
         .signature = signature,

@@ -37,7 +37,7 @@ bool uc_win_guest_is_amd64(uc_engine * uc);
  * @param sub CPUID 子叶号。
  * @param[out] regs 四项输出，依次为 EAX、EBX、ECX、EDX。
  */
-void uc_win_cpuid(uc_engine * uc, unsigned leaf, unsigned sub, unsigned * regs);
+void uc_win_cpuid(uc_engine * uc, unsigned leaf, unsigned sub, unsigned regs[4]);
 
 typedef enum runtime_syscall_gate {
     RUNTIME_GATE_SYSCALL, /* AMD64 SYSCALL 指令退出。 */
@@ -67,13 +67,6 @@ typedef struct runtime_exit_input {
     };
 } runtime_exit_input_t;
 
-/**
- * @brief 查询 Uc 已有 PageDesc 是否持有目标页的翻译块。
- * @param uc 持有待查询翻译缓存的 Uc。
- * @param page 与目标页对齐的 GUEST 虚拟地址。
- * @return 该页已有翻译块为 true。
- */
-bool uc_win_page_has_code(struct uc_struct * uc, uint64_t page);
 /**
  * @brief 在所属 HOST 的内存 hook 返回后处理本次退出或翻译缓存变更，无项目锁。
  * @param uc 执行该内存 hook 的 Uc。

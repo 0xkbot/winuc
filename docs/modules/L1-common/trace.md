@@ -56,6 +56,13 @@ __declspec(noreturn) void wow64_amd64_failure_status(const char * operation, NTS
 ### 共源写入内部声明
 
 ```c
+/* trace.c 私有。当前诊断无法继续或已完成致命输出时终止进程。 */
+static __declspec(noreturn) void trace_terminate(void);
+/* trace.c 及 wow64/common.c 各自私有。对应 WriteFile 或 NtWriteFile，成功才消费 written。 */
+static bool trace_write_chunk(HANDLE file, const char *bytes, DWORD size, DWORD *written);
+/* trace_format.h 私有共源。bytes 可空以计长，非空时写入本次正文或线程前缀。 */
+static uint64_t trace_format_body(char *bytes, const char *format, va_list args);
+static uint64_t trace_format_prefix(char *bytes, uint32_t tid, uint64_t counter);
 /* 本次同步写入。成功才消费 written。 */
 typedef bool (*trace_write_chunk_t)(HANDLE file, const char *bytes, DWORD size, DWORD *written);
 /* 在本次实际 ABI 帧格式化完整日志行，按实际完成量写入。文件、变参及文本仅本次借用。 */
@@ -98,6 +105,18 @@ API 的[调用结果行](../L2-runtime/api.md#调用结果记录)由 runtime 在
 共源格式化算法不依赖 CRT，按本构建 Windows C ABI 解释 printf 的整数、浮点、字符、字符串、指针和 `%n`，支持标志、字段宽度、精度及长度修饰符；`%p` 使用本 ABI 固定宽度大写十六进制。窄字符串为 UTF-8；显式 `%ls` / `%lc` 在输出边界编码为 UTF-8，孤立 UTF-16 代理项保留为 `\uXXXX`。浮点十进制从 binary64 实际值生成并按最近偶数舍入，不修改浮点环境。计长遍只计算 `%n` 的输出位置，填写遍才写入目标。API 参数和 handler 的 UTF-16 文本同样在各自输出边界转换。
 
 `src/backend/common/text_format.h` 为 trace 和 API 返回格式化共用的字节生成实现。UTF-16 读取按明确的代码单元数消费，代理对合成 Unicode 码点，孤立代理项由编码函数按调用方所用的十六进制大小写写成 `\uXXXX`。整数转换按调用方提供的进制、最少位数和大小写写入本次缓冲，结果长度按字节计。trace 保持 printf 的宽度、精度和诊断用的栈存储，API 格式由 [返回时统一打印](../L2-runtime/api.md#返回时统一打印) 定义。
+
+```c
+/* text_format.h。写入或计量 digits 位起的整数文本，不计 NUL。 */
+static inline unsigned text_format_uint(char *bytes, uint64_t value, unsigned base,
+    unsigned digits, bool upper);
+/* 按索引读一个 UTF-16 码元，或向前消费一个码点。 */
+static inline uint16_t text_format_utf16_unit(const void *source, uint64_t index);
+static inline uint32_t text_format_utf16_next(const void *source, uint64_t count, uint64_t *index);
+/* 写入或计量转义与 UTF-8，返回字节数。 */
+static inline unsigned text_format_unicode_escape(char *bytes, uint16_t unit, bool upper);
+static inline unsigned text_format_utf8(char *bytes, uint32_t code, bool upper);
+```
 
 ## 状态、所有权与期限
 

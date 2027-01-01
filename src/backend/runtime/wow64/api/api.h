@@ -67,7 +67,7 @@ char *wow64_amd64_api_format(const runtime_cpu_state_t *cpu, gaddr_t signature,
  * @brief 将借用的 UTF-16 文本转换为日志 UTF-8。
  * @param source 本次调用借用的 UTF-16 字符缓冲。
  * @param count 输入的 UTF-16 码元数。
- * @return AMD64 分配的 UTF-8 文本，由调用方用 wow64_amd64_free 释放。
+ * @return AMD64 分配的带引号和转义的 UTF-8 文本，由调用方用 wow64_amd64_free 释放。
  */
 char *wow64_amd64_api_format_wide(const wchar_t *source, uint64_t count);
 /**

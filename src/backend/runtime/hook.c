@@ -1,6 +1,7 @@
 #include "qemu/osdep.h"
 #include <stdarg.h>
 #include "uc_priv.h"
+#include "hook.h"
 #include "backend/common/common.h"
 #include "backend/runtime/hook.h"
 #include "backend/runtime/thread.h"

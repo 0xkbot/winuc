@@ -91,4 +91,19 @@ extern const size_t sigdb_x86_count;
  */
 const api_signature_t * sigdb_find(const char * name);
 
+/* Both builds use their native table layout and string comparison. */
+static inline const api_signature_t *signature_find(const api_signature_t *const *table,
+    size_t count, const char *name, int (*compare)(const char *, const char *))
+{
+    size_t first = 0, last = count;
+    while (first < last) {
+        size_t middle = first + (last - first) / 2;
+        int order = compare(table[middle]->name, name);
+        if (order < 0) first = middle + 1;
+        else if (order > 0) last = middle;
+        else return table[middle];
+    }
+    return NULL;
+}
+
 #endif

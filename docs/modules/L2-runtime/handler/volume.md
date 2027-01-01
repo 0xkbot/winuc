@@ -77,6 +77,9 @@ union {
 /* runtime/handler/volume.c 的文件私有声明。 */
 /* ex 输出字节容量，clusters 输出 DWORD 单元数（按本章规则饱和）。 */
 static void disk_ex(PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_INTEGER free);
+/* volume_policy.h 共源，按画像磁盘几何计算总簇数和空闲簇数。
+ * 输出类型和饱和规则由各实际查询使用。 */
+static void volume_cluster_counts(uint64_t *total, uint64_t *available);
 static void disk_clusters(LPDWORD sectors_per_cluster, LPDWORD bytes_per_sector,
                           LPDWORD free_clusters, LPDWORD total_clusters);
 /* volume_policy.h：按调用方容量交付本次信息类结果，填写 IO_STATUS_BLOCK。 */

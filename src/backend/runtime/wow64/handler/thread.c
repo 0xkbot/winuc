@@ -27,8 +27,10 @@ static NTSTATUS thread_context(void *uc, CONTEXT *guest, bool output)
     bool include_debug = (flags & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS;
     wow64_call_x86_thread_cpu_get(uc, &cpu, output && include_debug ? debug : NULL);
 
-    void *storage = __builtin_alloca(wow64_amd64_context_length());
-    DWORD local_flags = wow64_amd64_context_flags() | CONTEXT_DEBUG_REGISTERS;
+    DWORD local_flags = 0;
+    ULONG storage_length = wow64_amd64_context_layout(&local_flags);
+    void *storage = __builtin_alloca(storage_length);
+    local_flags |= CONTEXT_DEBUG_REGISTERS;
     if (output) local_flags &= ~(CONTEXT_XSTATE & ~CONTEXT_AMD64);
     CONTEXT *local = wow64_amd64_context_initialize_storage(storage, local_flags);
     if (output) {

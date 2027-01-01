@@ -131,6 +131,22 @@ static void gpu_instance_id(wchar_t id[128])
 }
 
 /**
+ * @brief 按画像磁盘型号格式化 SCSI 硬件 ID。
+ * @param id 接收零结尾 ID 的 128 宽字符缓冲区。
+ */
+static void hardware_disk_id(wchar_t id[128]) { swprintf(id, 128, L"SCSI\\Disk%ls", hardware_profile.disk_model); }
+
+/**
+ * @brief 将 CPUID 签名中的系列、型号和步进格式化为注册表处理器标识。
+ * @param id 接收零结尾标识的 256 宽字符缓冲区。
+ */
+static void hardware_cpu_id(wchar_t id[256])
+{
+    swprintf(id, 256, L"Intel64 Family %u Model %u Stepping %u", hardware_signature_family(), hardware_signature_model(),
+        hardware_profile.cpu_signature & 15);
+}
+
+/**
  * @brief 由共享字段描述编码注册表或 SetupAPI 消费的属性。
  * @param field 注册表类型、取值来源和编码方式。
  * @param value 接收编码结果。
@@ -202,13 +218,6 @@ const hardware_registry_directory_t *hardware_registry_find(const wchar_t *path)
     return suffix ? hardware_registry_control_set(suffix) : NULL;
 }
 /**
- * @brief 取得画像注册表目录中可枚举的静态字段数。
- * @param directory 已析出的画像目录。
- * @return 目录中的字段条数。
- */
-uint64_t hardware_registry_count(const hardware_registry_directory_t *directory) { return directory->count; }
-
-/**
  * @brief 在画像目录中按名称查找字段并生成注册表编码。
  * @param directory 供本次查找的画像目录。
  * @param name 待查找的零结尾名称，匹配忽略大小写。
@@ -227,15 +236,19 @@ bool hardware_registry_value(const hardware_registry_directory_t *directory, con
 /**
  * @brief 按枚举顺序交付指定目录条目的名称和已编码内容。
  * @param directory 供本次枚举的画像目录。
- * @param index 目录范围内从零开始的条目索引。
+ * @param index 从零开始的条目索引。
  * @param name 接收静态名称地址。
- * @param value 接收字段的类型、长度和内容。
+ * @param value 命中后接收字段的类型、长度和内容。
+ * @return 命中时为 true，枚举结束时为 false。
  */
-void hardware_registry_at(const hardware_registry_directory_t *directory, uint64_t index,
+bool hardware_registry_at(const hardware_registry_directory_t *directory, uint64_t index,
     const wchar_t **name, hardware_value_t *value)
 {
+    if (index >= directory->count) return false;
     const registry_field_t *field = &directory->fields[index];
-    *name = field->name; registry_field_value(field, value);
+    *name = field->name;
+    registry_field_value(field, value);
+    return true;
 }
 
 /**

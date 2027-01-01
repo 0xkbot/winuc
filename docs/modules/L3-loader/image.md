@@ -55,7 +55,7 @@ loader 使用 `LoadLibraryA` 取得依赖，并以 `GetProcAddress` 按名称或
 
 ### 重定位地址与文件布局
 
-原文件与首选地址副本共用 `image_relocate`。DLL 保留系统重定位，作为分析映像载入的 EXE 按实际基址与映射头部 `ImageBase` 的差值补充重定位。头部 `ImageBase` 写回实际地址，空重定位目录没有转换项。固定 Wine 12.0-rc2 先处理 DLL 重定位再判断导入，非主模块 EXE 不走该系统重定位路径。 [Wine 的 perform_relocations 与 build_module](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/ntdll/loader.c)
+已映射映像和首选地址文件副本共用 `reloc_apply`。已映射映像由 `image_relocate` 准备差值并写回头部。DLL 保留系统重定位，作为分析映像载入的 EXE 按实际基址与映射头部 `ImageBase` 的差值补充重定位。头部 `ImageBase` 写回实际地址，空重定位目录没有转换项。固定 Wine 12.0-rc2 先处理 DLL 重定位再判断导入，非主模块 EXE 不走该系统重定位路径。 [Wine 的 perform_relocations 与 build_module](https://github.com/wine-mirror/wine/blob/ebef8a7e271b403529f7f757c1e3e9e699165ff9/dlls/ntdll/loader.c)
 
 已映射映像的 RVA 相对实际基址。首选地址副本按选中原映像的节表将 RVA 换算为文件位置，更新文件的写时复制视图。地址数值保留所需宽度，普通指针使用承载 ABI，PE 字段按实际映像格式解释。
 
@@ -71,7 +71,7 @@ loader 使用 `LoadLibraryA` 取得依赖，并以 `GetProcAddress` 按名称或
 
 `image_tls_register` 在导入绑定后将同位数 PE DLL 写入 `%TEMP%\uc-tls-<pid>.dll`，交 `LoadLibraryW` 正常装载。载体包含返回 TRUE 的原生 DllMain、TLS directory、原生通知桥、空导入描述符和内部重定位。模板起止、`AddressOfIndex`、`SizeOfZeroFill` 与 `Characteristics` 取自样本，外部 VA 保持原值。Windows 将索引写入样本 `_tls_index`，为已有及后续真实线程初始化模块块，并管理表扩容和回收。主 EXE 的固定仿真寻址表由 runtime 持有。 [TLS directory 字段](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-tls-directory) · [DLL 静态 TLS](https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-data) · [静态 TLS 寻址视图](../L2-runtime/thread.md#静态-tls-寻址视图)
 
-`loader_image_tls_notify` 在 GUEST 帧读取样本当前 TLS 回调数组。载体接收系统的初始 `DLL_PROCESS_ATTACH`，样本的初始回调由 RUN 调用。后续真实通知由 `image_tls_bridge` 传入 Windows 交付的模块、reason 和 reserved，返回及展开沿系统原帧。TLS 回调中的 API 按通用规则记录，TLS 返回处不补记尾调用的 API 结果。C 构造交付当前数组 VA，Python 从中取得构造时可见的回调地址。 [Python win_info](../../python.md#win_info) · [初始回调参数](init.md#dll-启动-context)
+`loader_image_tls_notify` 在 GUEST 帧读取样本当前 TLS 回调数组。载体接收系统的初始 `DLL_PROCESS_ATTACH`，样本的初始回调由 RUN 调用。后续真实通知由 `image_tls_bridge` 向样本回调传入样本基址及 Windows 交付的 reason 和 reserved，返回及展开沿系统原帧。TLS 回调中的 API 按通用规则记录，TLS 返回处不补记尾调用的 API 结果。C 构造交付当前数组 VA，Python 从中取得构造时可见的回调地址。 [Python win_info](../../python.md#win_info) · [初始回调参数](init.md#dll-启动-context)
 
 ## 状态
 
@@ -135,7 +135,8 @@ flowchart TD
 
 ```c
 /* loader/image.c 的文件私有声明。 */
-/* 本次 HOST 装载帧、无后端锁；value 借用 size 字节，临时改权写入后恢复保护。
+/* HOST 装载帧或 GUEST 导入绑定帧中调用，无后端锁。
+ * value 借用 size 字节，临时改权写入后恢复保护。
  * 改权系统调用实际失败沿 common；普通复制异常沿 Windows 原流程。 */
 static void image_write(void * target, const void * value, uint64_t size);
 /* file_nt 为 NULL 时按已映射映像解释 RVA；否则从实际文件视图定位 size 字节。
@@ -156,7 +157,8 @@ static uc_err image_bind(uintptr_t base, gaddr_t *deps, uint64_t *count, const b
 static uintptr_t image_release_dependencies(gaddr_t *deps, size_t count);
 /* 按承载 ABI 读取活动 PE 的 TLS directory，结果借用映像。 */
 static const IMAGE_TLS_DIRECTORY * image_tls_directory(const BYTE * image, const IMAGE_NT_HEADERS * nt);
-static uintptr_t image_tls_callbacks(const IMAGE_TLS_DIRECTORY * tls);
+/* 从当前映像的 TLS 目录取得活动回调数组 VA。 */
+static uintptr_t image_tls_callbacks(const BYTE *image, const IMAGE_NT_HEADERS *nt);
 /* Windows 真实 TLS 通知帧调用，module/reason/reserved 来自该通知；不持项目锁。
  * 不转交初始 PROCESS_ATTACH，初始样本 callback 仍由 run 控制。
  * 可运行样本并阻塞；返回、异常和展开沿系统帧。 */

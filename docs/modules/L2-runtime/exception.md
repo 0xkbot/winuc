@@ -57,9 +57,12 @@ void runtime_exception_init(void);
  * PC 按 fault、trap 和软件中断的实际生产事实准备，ExceptionAddress 和参数保持故障事实；
  * 不应用初始化探测得到的断点 PC 补偿，后续分派和现场交付沿真实 Windows 路径。
  * 返回 NtRaiseException 的 FirstChance 实参：普通异常为 true，fast-fail 为 false。 */
-bool runtime_exception_convert(uc_engine * uc,
+static bool runtime_exception_convert(uc_engine * uc,
     const runtime_exception_facts_t * fault,
     runtime_cpu_state_t * cpu, EXCEPTION_RECORD64 * exception);
+/* HOST 在 VEH 外以 CPU 故障事实完成转换、提交 PC 及投递，无项目锁。 */
+void runtime_exception_deliver_cpu(uc_engine *uc, const runtime_exception_facts_t *fault,
+    runtime_cpu_state_t *cpu);
 /* HOST 在 VEH 外借用本次仿真故障及其 CPU 现场，无项目锁。 */
 void runtime_exception_deliver(runtime_cpu_state_t *cpu, const EXCEPTION_RECORD64 *fault, bool first);
 /* wow64/exception.h，AMD64 进程初始化，绑定原生 NtRaiseException 投递入口。 */
@@ -80,7 +83,7 @@ flowchart TD
     MEMHOOK -->|未处理| MEMIN["win_memory_failure 交付 EXCEPTION_RECORD64"]
     CPUIN --> LOOP["完全退出内层，runtime_execute 取走输入"]
     MEMIN --> LOOP
-    LOOP -->|本轮继续，CPU 故障| CONVERT["runtime_exception_convert<br/>生成记录并提交故障 PC"]
+    LOOP -->|本轮继续，CPU 故障| CONVERT["runtime_exception_deliver_cpu<br/>调用私有转换，生成记录并提交故障 PC"]
     LOOP -->|本轮继续，访存故障| DELIVER
     LOOP -->|本轮停止或 UC 错误| OUT["原 UC 返回"]
     CONVERT --> DELIVER["runtime_exception_deliver<br/>按实际模式准备原故障 CONTEXT 与 GUEST 投递入口"]

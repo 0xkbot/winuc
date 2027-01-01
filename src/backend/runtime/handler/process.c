@@ -175,6 +175,52 @@ static api_export_define_t psapi_exports[] = {
 };
 API_EXPORT_MODULE(L"psapi.dll", psapi_exports);
 
+static DWORD module_name_a(const api_export_define_t *definition, HMODULE module,
+    LPSTR name, DWORD size)
+{
+    if (sample_module((uintptr_t)module)) {
+        trace_log("GetModuleFileNameA 样本原路径");
+        return put_name_a(name, size, false);
+    }
+    __typeof__(&GetModuleFileNameA) original = (__typeof__(&GetModuleFileNameA))definition->function->target;
+    return original(module, name, size);
+}
+
+static DWORD module_name_ex_a(const api_export_define_t *definition, const char *entry,
+    HANDLE process, HMODULE module, LPSTR name, DWORD size)
+{
+    if (NtCompareObjects(process, GetCurrentProcess()) == 0 && sample_module((uintptr_t)module)) {
+        trace_log("%s 样本原路径", entry);
+        return put_name_a(name, size, true);
+    }
+    __typeof__(&K32GetModuleFileNameExA) original =
+        (__typeof__(&K32GetModuleFileNameExA))definition->function->target;
+    return original(process, module, name, size);
+}
+
+static DWORD module_name_w(const api_export_define_t *definition, HMODULE module,
+    LPWSTR name, DWORD size)
+{
+    if (sample_module((uintptr_t)module)) {
+        trace_log("GetModuleFileNameW 样本原路径");
+        return put_name_w(name, size, false);
+    }
+    __typeof__(&GetModuleFileNameW) original = (__typeof__(&GetModuleFileNameW))definition->function->target;
+    return original(module, name, size);
+}
+
+static DWORD module_name_ex_w(const api_export_define_t *definition, const char *entry,
+    HANDLE process, HMODULE module, LPWSTR name, DWORD size)
+{
+    if (NtCompareObjects(process, GetCurrentProcess()) == 0 && sample_module((uintptr_t)module)) {
+        trace_log("%s 样本原路径", entry);
+        return put_name_w(name, size, true);
+    }
+    __typeof__(&K32GetModuleFileNameExW) original =
+        (__typeof__(&K32GetModuleFileNameExW))definition->function->target;
+    return original(process, module, name, size);
+}
+
 /**
  * @brief kernel32 入口，为样本模块提供按 系统 ANSI 代码页 编码的原路径，其余模块使用原调用。
  * @param module 被查询的模块句柄，NULL 表示主模块。
@@ -184,13 +230,7 @@ API_EXPORT_MODULE(L"psapi.dll", psapi_exports);
  */
 static DWORD WINAPI hook_kernel32_get_module_file_name_a(HMODULE module, LPSTR name, DWORD size)
 {
-    if (sample_module((uintptr_t)module)) {
-        trace_log("GetModuleFileNameA 样本原路径");
-        return put_name_a(name, size, false);
-    }
-    __typeof__(&GetModuleFileNameA) original =
-        (__typeof__(&GetModuleFileNameA))kernel32_exports[PROCESS_GET_MODULE_FILE_NAME_A].function->target;
-    return original(module, name, size);
+    return module_name_a(&kernel32_exports[PROCESS_GET_MODULE_FILE_NAME_A], module, name, size);
 }
 
 /**
@@ -204,13 +244,8 @@ static DWORD WINAPI hook_kernel32_get_module_file_name_a(HMODULE module, LPSTR n
 static DWORD WINAPI hook_kernel32_k32_get_module_file_name_ex_a(HANDLE process, HMODULE module, LPSTR name,
                                                                 DWORD size)
 {
-    if (NtCompareObjects(process, GetCurrentProcess()) == 0 && sample_module((uintptr_t)module)) {
-        trace_log("K32GetModuleFileNameExA 样本原路径");
-        return put_name_a(name, size, true);
-    }
-    __typeof__(&K32GetModuleFileNameExA) original =
-        (__typeof__(&K32GetModuleFileNameExA))kernel32_exports[PROCESS_GET_MODULE_FILE_NAME_EX_A].function->target;
-    return original(process, module, name, size);
+    return module_name_ex_a(&kernel32_exports[PROCESS_GET_MODULE_FILE_NAME_EX_A],
+        "K32GetModuleFileNameExA", process, module, name, size);
 }
 
 /**
@@ -222,13 +257,7 @@ static DWORD WINAPI hook_kernel32_k32_get_module_file_name_ex_a(HANDLE process, 
  */
 static DWORD WINAPI hook_kernel32_get_module_file_name_w(HMODULE module, LPWSTR name, DWORD size)
 {
-    if (sample_module((uintptr_t)module)) {
-        trace_log("GetModuleFileNameW 样本原路径");
-        return put_name_w(name, size, false);
-    }
-    __typeof__(&GetModuleFileNameW) original =
-        (__typeof__(&GetModuleFileNameW))kernel32_exports[PROCESS_GET_MODULE_FILE_NAME_W].function->target;
-    return original(module, name, size);
+    return module_name_w(&kernel32_exports[PROCESS_GET_MODULE_FILE_NAME_W], module, name, size);
 }
 
 /**
@@ -242,13 +271,8 @@ static DWORD WINAPI hook_kernel32_get_module_file_name_w(HMODULE module, LPWSTR 
 static DWORD WINAPI hook_kernel32_k32_get_module_file_name_ex_w(HANDLE process, HMODULE module, LPWSTR name,
                                                                 DWORD size)
 {
-    if (NtCompareObjects(process, GetCurrentProcess()) == 0 && sample_module((uintptr_t)module)) {
-        trace_log("K32GetModuleFileNameExW 样本原路径");
-        return put_name_w(name, size, true);
-    }
-    __typeof__(&K32GetModuleFileNameExW) original =
-        (__typeof__(&K32GetModuleFileNameExW))kernel32_exports[PROCESS_GET_MODULE_FILE_NAME_EX_W].function->target;
-    return original(process, module, name, size);
+    return module_name_ex_w(&kernel32_exports[PROCESS_GET_MODULE_FILE_NAME_EX_W],
+        "K32GetModuleFileNameExW", process, module, name, size);
 }
 
 /**
@@ -260,13 +284,7 @@ static DWORD WINAPI hook_kernel32_k32_get_module_file_name_ex_w(HANDLE process, 
  */
 static DWORD WINAPI hook_kernelbase_get_module_file_name_a(HMODULE module, LPSTR name, DWORD size)
 {
-    if (sample_module((uintptr_t)module)) {
-        trace_log("GetModuleFileNameA 样本原路径");
-        return put_name_a(name, size, false);
-    }
-    __typeof__(&GetModuleFileNameA) original =
-        (__typeof__(&GetModuleFileNameA))kernelbase_exports[PROCESS_GET_MODULE_FILE_NAME_A].function->target;
-    return original(module, name, size);
+    return module_name_a(&kernelbase_exports[PROCESS_GET_MODULE_FILE_NAME_A], module, name, size);
 }
 
 /**
@@ -280,13 +298,8 @@ static DWORD WINAPI hook_kernelbase_get_module_file_name_a(HMODULE module, LPSTR
 static DWORD WINAPI hook_kernelbase_k32_get_module_file_name_ex_a(HANDLE process, HMODULE module, LPSTR name,
                                                                   DWORD size)
 {
-    if (NtCompareObjects(process, GetCurrentProcess()) == 0 && sample_module((uintptr_t)module)) {
-        trace_log("K32GetModuleFileNameExA 样本原路径");
-        return put_name_a(name, size, true);
-    }
-    __typeof__(&K32GetModuleFileNameExA) original =
-        (__typeof__(&K32GetModuleFileNameExA))kernelbase_exports[PROCESS_GET_MODULE_FILE_NAME_EX_A].function->target;
-    return original(process, module, name, size);
+    return module_name_ex_a(&kernelbase_exports[PROCESS_GET_MODULE_FILE_NAME_EX_A],
+        "K32GetModuleFileNameExA", process, module, name, size);
 }
 
 /**
@@ -298,13 +311,7 @@ static DWORD WINAPI hook_kernelbase_k32_get_module_file_name_ex_a(HANDLE process
  */
 static DWORD WINAPI hook_kernelbase_get_module_file_name_w(HMODULE module, LPWSTR name, DWORD size)
 {
-    if (sample_module((uintptr_t)module)) {
-        trace_log("GetModuleFileNameW 样本原路径");
-        return put_name_w(name, size, false);
-    }
-    __typeof__(&GetModuleFileNameW) original =
-        (__typeof__(&GetModuleFileNameW))kernelbase_exports[PROCESS_GET_MODULE_FILE_NAME_W].function->target;
-    return original(module, name, size);
+    return module_name_w(&kernelbase_exports[PROCESS_GET_MODULE_FILE_NAME_W], module, name, size);
 }
 
 /**
@@ -318,13 +325,8 @@ static DWORD WINAPI hook_kernelbase_get_module_file_name_w(HMODULE module, LPWST
 static DWORD WINAPI hook_kernelbase_k32_get_module_file_name_ex_w(HANDLE process, HMODULE module, LPWSTR name,
                                                                   DWORD size)
 {
-    if (NtCompareObjects(process, GetCurrentProcess()) == 0 && sample_module((uintptr_t)module)) {
-        trace_log("K32GetModuleFileNameExW 样本原路径");
-        return put_name_w(name, size, true);
-    }
-    __typeof__(&K32GetModuleFileNameExW) original =
-        (__typeof__(&K32GetModuleFileNameExW))kernelbase_exports[PROCESS_GET_MODULE_FILE_NAME_EX_W].function->target;
-    return original(process, module, name, size);
+    return module_name_ex_w(&kernelbase_exports[PROCESS_GET_MODULE_FILE_NAME_EX_W],
+        "K32GetModuleFileNameExW", process, module, name, size);
 }
 
 /**
@@ -338,13 +340,8 @@ static DWORD WINAPI hook_kernelbase_k32_get_module_file_name_ex_w(HANDLE process
 static DWORD WINAPI hook_psapi_get_module_file_name_ex_a(HANDLE process, HMODULE module, LPSTR name,
                                                          DWORD size)
 {
-    if (NtCompareObjects(process, GetCurrentProcess()) == 0 && sample_module((uintptr_t)module)) {
-        trace_log("GetModuleFileNameExA 样本原路径");
-        return put_name_a(name, size, true);
-    }
-    __typeof__(&GetModuleFileNameExA) original =
-        (__typeof__(&GetModuleFileNameExA))psapi_exports[PROCESS_PSAPI_GET_MODULE_FILE_NAME_EX_A].function->target;
-    return original(process, module, name, size);
+    return module_name_ex_a(&psapi_exports[PROCESS_PSAPI_GET_MODULE_FILE_NAME_EX_A],
+        "GetModuleFileNameExA", process, module, name, size);
 }
 
 /**
@@ -358,13 +355,8 @@ static DWORD WINAPI hook_psapi_get_module_file_name_ex_a(HANDLE process, HMODULE
 static DWORD WINAPI hook_psapi_get_module_file_name_ex_w(HANDLE process, HMODULE module, LPWSTR name,
                                                          DWORD size)
 {
-    if (NtCompareObjects(process, GetCurrentProcess()) == 0 && sample_module((uintptr_t)module)) {
-        trace_log("GetModuleFileNameExW 样本原路径");
-        return put_name_w(name, size, true);
-    }
-    __typeof__(&GetModuleFileNameExW) original =
-        (__typeof__(&GetModuleFileNameExW))psapi_exports[PROCESS_PSAPI_GET_MODULE_FILE_NAME_EX_W].function->target;
-    return original(process, module, name, size);
+    return module_name_ex_w(&psapi_exports[PROCESS_PSAPI_GET_MODULE_FILE_NAME_EX_W],
+        "GetModuleFileNameExW", process, module, name, size);
 }
 
 /**

@@ -18,14 +18,17 @@
 #define REGISTRY_FREE wow64_call_x86_free
 #define REGISTRY_VALUE wow64_call_x86_registry_value
 #define REGISTRY_TRACE wow64_amd64_trace
+static const hardware_registry_directory_t *registry_nt_directory(HANDLE key);
+#define REGISTRY_DIRECTORY(key) registry_nt_directory(key)
 #else
 #define REGISTRY_ALLOC common_alloc
 #define REGISTRY_FREE common_free
 #define REGISTRY_VALUE hardware_registry_value
 #define REGISTRY_TRACE trace_log
+static const hardware_registry_directory_t *registry_directory(HKEY key, const wchar_t *subkey);
+#define REGISTRY_DIRECTORY(key) registry_directory(key, NULL)
 #endif
 
-static const hardware_registry_directory_t *registry_nt_directory(HANDLE key);
 
 #define REGISTRY_NT_HANDLERS(X) \
     X(QUERY_VALUE_KEY, NtQueryValueKey, hook_ntdll_nt_query_value_key, \
@@ -105,7 +108,7 @@ static NTSTATUS NTAPI hook_ntdll_nt_query_value_key(HANDLE key, PUNICODE_STRING 
 {
     __typeof__(&NtQueryValueKey) original = hook_ntdll_nt_query_value_key_original();
     const hardware_registry_directory_t *directory = info_class >= 1 && info_class <= 4
-        ? registry_nt_directory(key) : NULL;
+        ? REGISTRY_DIRECTORY(key) : NULL;
     if (!directory)
         return original(key, name, info_class, output, length, returned);
 
@@ -126,3 +129,4 @@ static NTSTATUS NTAPI hook_ntdll_nt_query_value_key(HANDLE key, PUNICODE_STRING 
 #undef REGISTRY_FREE
 #undef REGISTRY_VALUE
 #undef REGISTRY_TRACE
+#undef REGISTRY_DIRECTORY

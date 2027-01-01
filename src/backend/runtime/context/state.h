@@ -76,20 +76,6 @@ void context_guest_initial_segments(const BYTE *teb,
  */
 void context_current_code_segment(runtime_cpu_segment_t * out);
 
-#if !defined(_WIN64)
-/**
- * @brief 从 x86 FXSAVE 的 x87 数据生成 Windows FLOATING_SAVE_AREA，展开每个物理寄存器的完整 tag。
- * @param fx 源 FXSAVE 映像，含 x87 控制字、指针和八个槽位。
- * @param[out] floating 接收完整的 x86 FLOATING_SAVE_AREA。
- */
-void context_fx_to_fnsave(const uint8_t * fx, FLOATING_SAVE_AREA * floating);
-/**
- * @brief 把 Windows FLOATING_SAVE_AREA 的 x87 数据合入 x86 FXSAVE 格式，压缩 tag。
- * @param[in,out] fx 目标 FXSAVE 映像，只写 x87 字段与寄存器槽有效数据。
- * @param floating 源 x86 FLOATING_SAVE_AREA。
- */
-void context_fnsave_to_fx(uint8_t * fx, const FLOATING_SAVE_AREA * floating);
-#endif
 
 /**
  * @brief 查询所需系统现场空间，或在调用方缓冲区中建立带选定 XSTATE 布局的系统 CONTEXT。

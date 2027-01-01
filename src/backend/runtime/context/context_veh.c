@@ -97,12 +97,10 @@ void context_veh_rehead(void)
         ReleaseSRWLockExclusive(&veh_lock);
         trace_failure_fatal("runtime_failure operation=RemoveVectoredExceptionHandler error=%u", (unsigned)error);
     }
-    PVOID handle = AddVectoredExceptionHandler(1, context_veh);
-    error = GetLastError();
-    if (!handle) {
+    if (!context_veh_register()) {
+        error = GetLastError();
         ReleaseSRWLockExclusive(&veh_lock);
         trace_failure_fatal("runtime_failure operation=AddVectoredExceptionHandler error=%u", (unsigned)error);
     }
-    veh_handle = handle;
     ReleaseSRWLockExclusive(&veh_lock);
 }

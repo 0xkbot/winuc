@@ -5,7 +5,6 @@
 #include <wchar.h>
 #include "backend/common/common.h"
 #include "backend/common/trace.h"
-#include "backend/runtime/api/call.h"
 
 static const wbem_property_t processor_properties[] = {
     {L"Name", WBEM_CPU_BRAND, CIM_STRING, NULL},
@@ -450,38 +449,6 @@ void wbem_profile_property_value(const wbem_class_t *klass, const wbem_property_
         trace_failure_fatal("operation=SysAllocString status=0x%08x", (unsigned)E_OUTOFMEMORY);
 }
 
-/**
- * @brief 根据实际 VARIANT 类型格式化本次生成的画像属性值。
- * @param entry 读取属性的入口名称。
- * @param klass 属性所属的 UTF-16 类名。
- * @param name UTF-16 属性名。
- * @param value 借用到日志调用返回的属性值。
- */
-void wbem_profile_log(const char *entry, LPCWSTR klass, LPCWSTR name, const VARIANT *value)
-{
-    switch (V_VT(value)) {
-    case VT_BSTR: {
-        char *text = call_format_wide(V_BSTR(value), SysStringLen(V_BSTR(value)));
-        trace_log("%s 画像生成：%ls.%ls=%s", entry, klass, name, text);
-        common_free(text);
-        break;
-    }
-    case VT_BOOL:
-        trace_log("%s 画像生成：%ls.%ls=%d", entry, klass, name, V_BOOL(value) != 0);
-        break;
-    case VT_I4:
-        trace_log("%s 画像生成：%ls.%ls=%ld", entry, klass, name, V_I4(value));
-        break;
-    case VT_EMPTY:
-    case VT_NULL:
-        trace_log("%s 画像生成：%ls.%ls=NULL", entry, klass, name);
-        break;
-    default:
-        trace_log("%s 画像生成：%ls.%ls=VARIANT(vt=%u)", entry, klass, name, (unsigned)V_VT(value));
-        break;
-    }
-}
-
 const wbem_system_field_t wbem_system_fields[WBEM_SYSTEM_PROPERTY_COUNT] = {
     [WBEM_SYSTEM_CLASS] = {L"__CLASS", CIM_STRING},
     [WBEM_SYSTEM_GENUS] = {L"__GENUS", CIM_SINT32},
@@ -509,7 +476,7 @@ int wbem_system_property_find(LPCWSTR name)
  * @param instance_index 动态实例键使用的零基索引。
  * @return 新 BSTR，由调用方 SysFreeString。
  */
-BSTR wbem_profile_relpath(const wbem_class_t *klass, ULONG instance_index)
+static BSTR wbem_profile_relpath(const wbem_class_t *klass, ULONG instance_index)
 {
     size_t class_length = wcslen(klass->name);
     size_t name_length = 0;

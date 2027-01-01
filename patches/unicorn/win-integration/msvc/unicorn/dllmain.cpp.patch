@@ -1,13 +1,10 @@
 diff --git a/msvc/unicorn/dllmain.cpp b/msvc/unicorn/dllmain.cpp
-index 3d0eb14..cd059d0 100644
+index 3d0eb14..3290d1d 100644
 --- a/msvc/unicorn/dllmain.cpp
 +++ b/msvc/unicorn/dllmain.cpp
-@@ -1,5 +1,16 @@
+@@ -1,5 +1,13 @@
  #include <windows.h>
-+#ifdef __cplusplus
-+extern "C"
-+#endif
-+void runtime_thread_detach(void);
++#include "backend/runtime/thread.h"
  
 +/**
 + * @brief 接收 Windows DLL 生命周期通知，并在实际线程分离时释放后端线程资源。
@@ -19,7 +16,7 @@ index 3d0eb14..cd059d0 100644
  BOOL APIENTRY DllMain( HMODULE hModule,
                         DWORD  ul_reason_for_call,
                         LPVOID lpReserved
-@@ -9,7 +20,10 @@ BOOL APIENTRY DllMain( HMODULE hModule,
+@@ -9,7 +17,10 @@ BOOL APIENTRY DllMain( HMODULE hModule,
  	{
  	case DLL_PROCESS_ATTACH:
  	case DLL_THREAD_ATTACH:

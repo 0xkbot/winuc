@@ -7,22 +7,22 @@ using System.Text.RegularExpressions;
 
 public static class SigdbGenerator
 {
-    [StructLayout(LayoutKind.Sequential)] public struct CXCursor { public int kind; public int xdata; public IntPtr d0, d1, d2; }
-    [StructLayout(LayoutKind.Sequential)] public struct CXType { public int kind; public IntPtr d0, d1; }
-    [StructLayout(LayoutKind.Sequential)] public struct CXString { public IntPtr data; public uint flags; }
-    [StructLayout(LayoutKind.Sequential)] public struct CXSourceLocation { public IntPtr p0, p1; public uint data; }
-    [StructLayout(LayoutKind.Sequential)] public struct CXSourceRange { public IntPtr p0, p1; public uint start, end; }
+    [StructLayout(LayoutKind.Sequential)] private struct CXCursor { public int kind; public int xdata; public IntPtr d0, d1, d2; }
+    [StructLayout(LayoutKind.Sequential)] private struct CXType { public int kind; public IntPtr d0, d1; }
+    [StructLayout(LayoutKind.Sequential)] private struct CXString { public IntPtr data; public uint flags; }
+    [StructLayout(LayoutKind.Sequential)] private struct CXSourceLocation { public IntPtr p0, p1; public uint data; }
+    [StructLayout(LayoutKind.Sequential)] private struct CXSourceRange { public IntPtr p0, p1; public uint start, end; }
     /// <summary>接收 libclang 在语法树中访问的子游标。</summary>
     /// <param name="c">当前子游标。</param>
     /// <param name="parent">当前游标的父游标。</param>
     /// <param name="data">发起遍历时传入的应用数据。</param>
     /// <returns>libclang 的停止、继续或递归动作值。</returns>
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] public delegate int ChildVisitor(CXCursor c, CXCursor parent, IntPtr data);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int ChildVisitor(CXCursor c, CXCursor parent, IntPtr data);
     /// <summary>接收 libclang 在记录类型中访问的字段游标。</summary>
     /// <param name="c">当前字段的游标。</param>
     /// <param name="data">发起遍历时传入的应用数据。</param>
     /// <returns>libclang 的字段遍历停止或继续动作值。</returns>
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] public delegate int FieldVisitor(CXCursor c, IntPtr data);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int FieldVisitor(CXCursor c, IntPtr data);
 
     const string L = "libclang.dll";
 

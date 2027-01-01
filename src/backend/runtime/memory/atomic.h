@@ -27,28 +27,4 @@ void runtime_atomic_cmpxchg_probe(uint64_t address, unsigned size,
     const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value,
     runtime_atomic_value_t * observed);
 
-/** @brief 在已安装的 GUEST 现场执行实际比较交换。
- * @param address 本次 GUEST 模式可寻址的目标。
- * @param size 访问的字节宽度。
- * @param compare 期望旧值。
- * @param value 匹配时写入的新值。
- * @param observed 正常路径写入真实旧值的缓冲区。
- * @note 正常完成后由 context_switch 恢复原 HOST 续行，原生异常交 Windows。
- */
-__declspec(noreturn) void runtime_atomic_guest(uintptr_t address, unsigned size,
-    const runtime_atomic_value_t * compare, const runtime_atomic_value_t * value,
-    runtime_atomic_value_t * observed);
-
-/**
- * @brief 进入已安装 GUEST 的真实 ABI 调用帧并调用原子访存辅助函数。
- * @param arguments 存活 HOST 帧中的五个参数字，供 GUEST 真实 ABI 消费。
- * @param origin_pc 原 GUEST PC，作为真实帧的异常展开返回地址。
- */
-__declspec(noreturn) void __fastcall context_atomic_call(const uintptr_t * arguments, uintptr_t origin_pc);
-extern const uint8_t context_atomic_cas_1[], context_atomic_cas_2[];
-extern const uint8_t context_atomic_cas_4[], context_atomic_cas_8[];
-#if defined(_WIN64)
-extern const uint8_t context_atomic_cas_16[];
-#endif
-
 #endif

@@ -93,14 +93,16 @@ static void registry_field_value(const registry_field_t * field, hardware_value_
 /* hardware.h：无项目锁、非VEH；path为终止UTF-16路径；返回静态目录借用，表外为 NULL。
  * 调用方不释放目录或枚举名称。 */
 const hardware_registry_directory_t * hardware_registry_find(const wchar_t * path);
-uint64_t hardware_registry_count(const hardware_registry_directory_t * directory);
 /* 命名项命中才生成 value 并返回 true；false 表示该目录没有此固定值。
  * name 只在调用中借用，value 存储与生成内容归调用方。 */
 bool hardware_registry_value(const hardware_registry_directory_t * directory,
     const wchar_t * name, hardware_value_t * value);
-/* index 由枚举调用方按目录 count 提供；写本次 value 与静态名称借用。 */
-void hardware_registry_at(const hardware_registry_directory_t * directory, uint64_t index,
+/* index 为零基序号。命中时写本次 value 与静态名称借用并返回 true，枚举结束返回 false。 */
+bool hardware_registry_at(const hardware_registry_directory_t * directory, uint64_t index,
     const wchar_t * * name, hardware_value_t * value);
+/* hardware_query.c 私有，生成注册表的磁盘和处理器标识。 */
+static void hardware_disk_id(wchar_t id[128]);
+static void hardware_cpu_id(wchar_t id[256]);
 /* hardware_query.c：从已识别的 SYSTEM 路径后缀选择静态目录。 */
 static const hardware_registry_directory_t *hardware_registry_control_set(const wchar_t *suffix);
 ```

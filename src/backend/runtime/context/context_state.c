@@ -2,6 +2,7 @@
 #include "uc_priv.h"
 #include "backend/common/trace.h"
 #include "backend/runtime/context/context.h"
+#include "backend/runtime/context/context_teb.h"
 #include "backend/runtime/context/environment.h"
 #include "backend/runtime/context/state.h"
 #include "backend/runtime/thread.h"
@@ -108,7 +109,7 @@ void context_guest_initial_segments(const BYTE *teb,
  * @param fx 含 x87 状态的 FXSAVE 字节映像。
  * @param[out] floating 接收完整 x86 FLOATING_SAVE_AREA。
  */
-void context_fx_to_fnsave(const uint8_t * fx, FLOATING_SAVE_AREA * floating)
+static void context_fx_to_fnsave(const uint8_t * fx, FLOATING_SAVE_AREA * floating)
 {
     uint16_t control = 0, status = 0, opcode = 0, cs = 0, ds = 0;
     uint32_t ip = 0, dp = 0;
@@ -148,7 +149,7 @@ void context_fx_to_fnsave(const uint8_t * fx, FLOATING_SAVE_AREA * floating)
  * @param[in,out] fx 接收 x87 状态的 FXSAVE 字节映像，保留其余字段。
  * @param floating 作为来源的 Windows x86 浮点现场。
  */
-void context_fnsave_to_fx(uint8_t * fx, const FLOATING_SAVE_AREA * floating)
+static void context_fnsave_to_fx(uint8_t * fx, const FLOATING_SAVE_AREA * floating)
 {
     uint16_t control = (uint16_t)floating->ControlWord;
     uint16_t status = (uint16_t)floating->StatusWord;

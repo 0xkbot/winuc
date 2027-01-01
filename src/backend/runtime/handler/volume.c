@@ -31,8 +31,8 @@ static void disk_ex(PULARGE_INTEGER available, PULARGE_INTEGER total, PULARGE_IN
  */
 static void disk_clusters(LPDWORD sectors_per_cluster, LPDWORD bytes_per_sector, LPDWORD free_clusters, LPDWORD total_clusters)
 {
-    uint64_t unit = (uint64_t)hardware_profile.disk_bytes_per_sector * hardware_profile.disk_sectors_per_cluster;
-    uint64_t free = hardware_profile.free_disk_bytes / unit, total = hardware_profile.disk_bytes / unit;
+    uint64_t free = 0, total = 0;
+    volume_cluster_counts(&total, &free);
     if (sectors_per_cluster) *sectors_per_cluster = hardware_profile.disk_sectors_per_cluster;
     if (bytes_per_sector) *bytes_per_sector = hardware_profile.disk_bytes_per_sector;
     if (free_clusters) *free_clusters = free > MAXDWORD ? MAXDWORD : (DWORD)free;

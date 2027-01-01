@@ -21,9 +21,9 @@ const BYTE *wow64_amd64_tls_module(void);
 extern WORD wow64_amd64_cs;
 /**
  * @brief 将 AMD64 NX 处理器登记到本机 VEH 链首。
- * @return 系统登记成功时为真。
+ * @note 系统登记失败由本次调用记录并终止。
  */
-bool wow64_amd64_context_veh_register(void);
+void wow64_amd64_context_veh_register(void);
 /**
  * @brief 采集已认领的 AMD64 NX 输入并设置系统恢复落点。
  * @param source 系统在本次 VEH 回调内借出的 GUEST 现场，写回恢复 PC、SP 及参数。
@@ -31,18 +31,14 @@ bool wow64_amd64_context_veh_register(void);
  */
 void wow64_amd64_context_capture_nx(CONTEXT *source, const BYTE *block);
 /**
- * @brief 取得 AMD64 系统现场缓冲所需长度。
- * @return 包含调试寄存器及所需扩展特性的存储字节数。
+ * @brief 取得 AMD64 系统现场布局。
+ * @param flags 接收基础 CONTEXT 组，调用方按实际用途调整。
+ * @return 包含调试寄存器及扩展特性的缓冲区字节数。
  */
-ULONG wow64_amd64_context_length(void);
-/**
- * @brief 取得用于普通 AMD64 GUEST 交接的 Windows 现场组。
- * @return Windows CONTEXT 标志。
- */
-DWORD wow64_amd64_context_flags(void);
+ULONG wow64_amd64_context_layout(DWORD *flags);
 /**
  * @brief 按选定组在调用方缓冲中建立 AMD64 系统现场。
- * @param storage 容量至少为 wow64_amd64_context_length 的字节缓冲。
+ * @param storage 容量至少为 wow64_amd64_context_layout 的字节缓冲。
  * @param flags Windows CONTEXT 组。
  * @return 借用 storage 内的标准 CONTEXT 部分。
  */

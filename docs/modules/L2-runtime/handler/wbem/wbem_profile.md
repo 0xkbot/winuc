@@ -161,9 +161,6 @@ ULONG wbem_profile_instances(const wbem_class_t * klass);
  * 生成 BSTR 的实际资源失败在发现处记录并终止；无 provider 等待或样本执行。 */
 void wbem_profile_property_value(const wbem_class_t * klass, const wbem_property_t * property,
     ULONG instance_index, VARIANT * value);
-/* 只格式化本次值。类名和属性名借用后端文本，trace 负责 UTF-16 输出转换。
- * BSTR 使用 call 的计数文本格式化。 */
-void wbem_profile_log(const char * entry, LPCWSTR klass, LPCWSTR name, const VARIANT * value);
 ```
 
 ## 文件私有声明
@@ -200,8 +197,8 @@ static uint64_t cache_kb(unsigned level);
 /* wbem_int.h；当前普通调用帧，无项目锁、非 VEH。
  * 调用方使用借用的固定串或 32 个 UTF-16 代码单元的缓冲区内容。 */
 const wchar_t * wbem_profile_instance_key(const wbem_class_t * klass, ULONG index, wchar_t buffer[32]);
-/* wbem_int.h；当前普通调用帧，无项目锁、非 VEH。
+/* wbem_profile.c 私有；当前普通调用帧，无项目锁、非 VEH。
  * klass 只读借用；返回新 BSTR，调用方以 SysFreeString 释放。
  * 分配失败沿 common 致命边界，不调用 provider 或执行样本。 */
-BSTR wbem_profile_relpath(const wbem_class_t * klass, ULONG instance_index);
+static BSTR wbem_profile_relpath(const wbem_class_t * klass, ULONG instance_index);
 ```

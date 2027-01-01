@@ -9,6 +9,8 @@
 #include "backend/common/trace.h"
 #include "registration.h"
 #include "signature.h"
+#include "syscall_number.h"
+#include "backend/runtime/hook.h"
 #include "backend/runtime/context/context.h"
 #include "backend/runtime/context/environment.h"
 #include "backend/runtime/memory/cache.h"
@@ -63,12 +65,16 @@ NTSYSAPI NTSTATUS NTAPI LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie);
 
 static __typeof__(&LdrLockLoaderLock) loader_lock = NULL;
 static __typeof__(&LdrUnlockLoaderLock) loader_unlock = NULL;
-static ULONG_PTR module_list_cookie = 0;
 
 __declspec(allocate("ucapi$a")) __attribute__((used))
 static const api_export_module_t * const api_exports_begin = NULL;
 __declspec(allocate("ucapi$z")) __attribute__((used))
 static const api_export_module_t * const api_exports_end = NULL;
+
+__declspec(allocate("ucsys$a")) __attribute__((used))
+static const api_export_module_t * const api_syscalls_begin = NULL;
+__declspec(allocate("ucsys$z")) __attribute__((used))
+static const api_export_module_t * const api_syscalls_end = NULL;
 
 typedef struct api_forwarder {
     api_export_t *source;
@@ -102,20 +108,6 @@ static SRWLOCK api_lock = SRWLOCK_INIT;
 /* 名单增删和装载匹配均在 Windows loader lock 内。 */
 enum { MODULE_MONITOR_LIMIT = 26 };
 static wchar_t *monitor_entries[MODULE_MONITOR_LIMIT];
-
-/** @brief 为模块遍历或监控名单访问取得 Windows loader lock，持锁后保存 cookie。 */
-static void module_list_lock(void)
-{
-    ULONG_PTR cookie = 0;
-    loader_lock(0, NULL, &cookie);
-    module_list_cookie = cookie;
-}
-
-/** @brief 在持锁时读取 cookie 并归还本次取得的 Windows loader lock。 */
-static void module_list_unlock(void)
-{
-    loader_unlock(0, module_list_cookie);
-}
 
 /** @brief 在持有 API 索引锁时查找模块基址的有序插入位置。
  * @param base 待定位的基址或地址。
@@ -481,6 +473,44 @@ static void module_bindings(void)
     }
 }
 
+/** @brief 从本 ABI 的 ntdll 普通导出构造服务号表，返回存储所有权及表范围。 */
+static api_export_t *api_syscall_build(const api_export_t *exports, uint64_t count, uint64_t *entry_count)
+{
+    uint64_t definitions = 0;
+    for (const api_export_module_t * const * p = &api_syscalls_begin + 1; p < &api_syscalls_end; ++p)
+        definitions += (*p)->count;
+    if (!definitions) {
+        *entry_count = 0;
+        return NULL;
+    }
+    api_export_t * selected = common_alloc(definitions * sizeof(*selected));
+    uint64_t used = 0, range = 0;
+    for (const api_export_module_t * const * p = &api_syscalls_begin + 1; p < &api_syscalls_end; ++p) {
+        const api_export_module_t * registration = *p;
+        for (uint64_t i = 0; i < registration->count; ++i) {
+            api_export_define_t * definition = &registration->exports[i];
+            if (!definition->hook && !definition->signature) continue;
+            for (uint64_t j = 0; j < count; ++j) {
+                const api_export_t * function = &exports[j];
+                if (!function->name || strcmp(function->name, definition->name) || !function->target) continue;
+                uint32_t number = 0;
+                if (!syscall_number(function->target, &number)) break;
+                selected[used++] = (api_export_t){definition->name, 0, 0, number, definition->hook, definition->signature};
+                if ((uint64_t)number + 1 > range) range = (uint64_t)number + 1;
+                break;
+            }
+        }
+    }
+    api_export_t * entries = range ? common_alloc(range * sizeof(*entries)) : NULL;
+    for (uint64_t i = 0; i < used; ++i) {
+        api_export_t * entry = &entries[selected[i].target];
+        if (!entry->name || (!entry->hook && selected[i].hook)) *entry = selected[i];
+    }
+    common_free(selected);
+    *entry_count = range;
+    return entries;
+}
+
 /** @brief 从承载 ABI 的 ntdll 导出构造服务号表并在索引锁内发布。
  * @param exports 本次只读借用的普通导出记录。
  * @param count 导出记录的条数。
@@ -539,7 +569,8 @@ static api_module_t *api_register_module(gaddr_t base, uint64_t size, const UNIC
         char *destination = module->names;
         for (DWORD f = 0; f < exports.table->NumberOfFunctions; ++f) {
             DWORD rva = exports.functions[f];
-            uintptr_t target = (uintptr_t)pe_export_direct(&exports, rva);
+            bool forwarder_entry = pe_export_is_forwarder(&exports, rva);
+            uintptr_t target = rva && !forwarder_entry ? (uintptr_t)(image + rva) : 0;
             uint64_t first = module->export_count;
             for (DWORD n = 0; n < exports.table->NumberOfNames; ++n) {
                 if (exports.ordinals[n] != f) continue;
@@ -555,7 +586,7 @@ static api_module_t *api_register_module(gaddr_t base, uint64_t size, const UNIC
                 module->exports[module->export_count++] = (api_export_t){
                     NULL, exports.table->Base + f, rva, target, 0, NULL
                 };
-            if (pe_export_is_forwarder(&exports, rva)) {
+            if (forwarder_entry) {
                 const char *forwarder = (const char *)image + rva;
                 size_t length = strlen(forwarder) + 1;
                 memcpy(destination, forwarder, length);
@@ -703,7 +734,8 @@ static void module_monitor_resident(gaddr_t base, const UNICODE_STRING *name, co
 
 uc_err api_monitor_modules_add(const wchar_t *const *modules, size_t count)
 {
-    module_list_lock();
+    ULONG_PTR cookie = 0;
+    loader_lock(0, NULL, &cookie);
     size_t vacancies[MODULE_MONITOR_LIMIT] = {0};
     size_t vacant_count = 0;
     for (size_t i = 0; i < MODULE_MONITOR_LIMIT; ++i)
@@ -718,7 +750,7 @@ uc_err api_monitor_modules_add(const wchar_t *const *modules, size_t count)
         while (j < pending_count && CompareStringOrdinal(pending[j], -1, name, -1, TRUE) != CSTR_EQUAL) ++j;
         if (j < pending_count) continue;
         if (pending_count == vacant_count) {
-            module_list_unlock();
+            loader_unlock(0, cookie);
             return UC_ERR_RESOURCE;
         }
         pending[pending_count++] = name;
@@ -731,7 +763,7 @@ uc_err api_monitor_modules_add(const wchar_t *const *modules, size_t count)
         monitor_entries[vacancies[i]] = entry;
     }
     module_walk(module_monitor_resident);
-    module_list_unlock();
+    loader_unlock(0, cookie);
     return UC_ERR_OK;
 }
 
@@ -740,24 +772,26 @@ uc_err uc_win_monitor_modules_remove(const wchar_t *const *modules, size_t count
 {
     wchar_t *removed[MODULE_MONITOR_LIMIT] = {0};
     size_t removed_count = 0;
-    module_list_lock();
+    ULONG_PTR cookie = 0;
+    loader_lock(0, NULL, &cookie);
     for (size_t i = 0; i < count; ++i) {
         size_t slot = monitor_slot(modules[i]);
         if (slot == MODULE_MONITOR_LIMIT) continue;
         removed[removed_count++] = monitor_entries[slot];
         monitor_entries[slot] = NULL;
     }
-    module_list_unlock();
+    loader_unlock(0, cookie);
     for (size_t i = 0; i < removed_count; ++i) common_free(removed[i]);
     return UC_ERR_OK;
 }
 
 bool api_monitor_modules_enabled(void)
 {
-    module_list_lock();
+    ULONG_PTR cookie = 0;
+    loader_lock(0, NULL, &cookie);
     size_t i = 0;
     while (i < MODULE_MONITOR_LIMIT && !monitor_entries[i]) ++i;
-    module_list_unlock();
+    loader_unlock(0, cookie);
     return i < MODULE_MONITOR_LIMIT;
 }
 
@@ -819,7 +853,8 @@ void api_module_init(void)
         trace_failure_fatal("runtime_failure operation=GetProcAddress(LdrRegisterDllNotification) error=%u",
             (unsigned)GetLastError());
 
-    module_list_lock();
+    ULONG_PTR cookie = 0;
+    loader_lock(0, NULL, &cookie);
     PVOID notification_cookie = NULL;
     NTSTATUS status = register_notification(0, api_dll_notification, NULL, &notification_cookie);
     if (status < 0) trace_failure_fatal("runtime_failure operation=LdrRegisterDllNotification status=0x%08x", (unsigned)status);
@@ -830,7 +865,7 @@ void api_module_init(void)
     ReleaseSRWLockExclusive(&api_lock);
     syscall_register_exports(ntdll_module->exports, ntdll_module->export_count);
 
-    module_list_unlock();
+    loader_unlock(0, cookie);
 }
 
 /** @brief 查询实际地址，优先选择同址的已登记 COM 方法。

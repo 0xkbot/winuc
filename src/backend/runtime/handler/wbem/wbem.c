@@ -339,6 +339,28 @@ static bool wql_language(BSTR language)
     return result;
 }
 
+/* Each completion consumes the reference owned by its calling method. */
+static HRESULT wbem_complete_enum(wbem_query_t *plan, long flags, IEnumWbemClassObject **result)
+{
+    __try {
+        *result = wbem_enum_create(plan, flags);
+    } __finally {
+        wbem_query_release(plan);
+    }
+    return WBEM_S_NO_ERROR;
+}
+
+static HRESULT wbem_complete_enum_async(wbem_query_t *plan, IWbemObjectSink *sink)
+{
+    HRESULT result = WBEM_S_NO_ERROR;
+    __try {
+        result = wbem_enum_deliver(plan, sink);
+    } __finally {
+        wbem_query_release(plan);
+    }
+    return result;
+}
+
 /**
  * @brief 为受覆盖的 WQL 查询创建本地枚举器，其余请求交给原服务。
  * @param self 原 IWbemServices 接口。
@@ -357,12 +379,7 @@ static HRESULT STDMETHODCALLTYPE hook_wbem_exec_query(IWbemServices *self, const
     wbem_query_t *plan = wbem_query_create_wql(query);
     if (!plan)
         return ((__typeof__(self->lpVtbl->ExecQuery))wbem_methods[WBEM_EXEC_QUERY].target)(self, language, query, flags, context, result);
-    __try {
-        *result = wbem_enum_create(plan, flags);
-    } __finally {
-        wbem_query_release(plan);
-    }
-    return WBEM_S_NO_ERROR;
+    return wbem_complete_enum(plan, flags, result);
 }
 
 /**
@@ -383,12 +400,7 @@ static HRESULT STDMETHODCALLTYPE hook_wbem_create_instance_enum(IWbemServices *s
     if (!klass)
         return ((__typeof__(self->lpVtbl->CreateInstanceEnum))wbem_methods[WBEM_CREATE_INSTANCE_ENUM].target)(self, filter, flags, context, result);
     wbem_query_t *plan = wbem_query_create_class(klass);
-    __try {
-        *result = wbem_enum_create(plan, flags);
-    } __finally {
-        wbem_query_release(plan);
-    }
-    return WBEM_S_NO_ERROR;
+    return wbem_complete_enum(plan, flags, result);
 }
 
 /**
@@ -409,13 +421,7 @@ static HRESULT STDMETHODCALLTYPE hook_wbem_exec_query_async(IWbemServices *self,
     wbem_query_t *plan = wbem_query_create_wql(query);
     if (!plan)
         return ((__typeof__(self->lpVtbl->ExecQueryAsync))wbem_methods[WBEM_EXEC_QUERY_ASYNC].target)(self, language, query, flags, context, sink);
-    HRESULT result = WBEM_S_NO_ERROR;
-    __try {
-        result = wbem_enum_deliver(plan, sink);
-    } __finally {
-        wbem_query_release(plan);
-    }
-    return result;
+    return wbem_complete_enum_async(plan, sink);
 }
 
 /**
@@ -436,13 +442,7 @@ static HRESULT STDMETHODCALLTYPE hook_wbem_create_instance_enum_async(IWbemServi
     if (!klass)
         return ((__typeof__(self->lpVtbl->CreateInstanceEnumAsync))wbem_methods[WBEM_CREATE_INSTANCE_ENUM_ASYNC].target)(self, filter, flags, context, sink);
     wbem_query_t *plan = wbem_query_create_class(klass);
-    HRESULT result = WBEM_S_NO_ERROR;
-    __try {
-        result = wbem_enum_deliver(plan, sink);
-    } __finally {
-        wbem_query_release(plan);
-    }
-    return result;
+    return wbem_complete_enum_async(plan, sink);
 }
 
 

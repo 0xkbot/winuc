@@ -9,6 +9,20 @@
  * @return 实际系统查询状态，由调用方决定失败边界。
  */
 NTSTATUS memory_query_information(gaddr_t address, MEMORY_BASIC_INFORMATION64 *result);
+/* Widen the fields of a successful native Windows query. */
+static inline MEMORY_BASIC_INFORMATION64 memory_information_widen(const MEMORY_BASIC_INFORMATION *info)
+{
+    return (MEMORY_BASIC_INFORMATION64){
+        .BaseAddress = (uintptr_t)info->BaseAddress,
+        .AllocationBase = (uintptr_t)info->AllocationBase,
+        .AllocationProtect = info->AllocationProtect,
+        .RegionSize = info->RegionSize,
+        .State = info->State,
+        .Protect = info->Protect,
+        .Type = info->Type,
+    };
+}
+
 /** @brief 在必须取得页面信息的路径上报告实际系统查询失败。 */
 void memory_require_query(NTSTATUS status);
 /** @brief 使用可覆盖目标范围的实际 ABI 修改本进程页面保护。

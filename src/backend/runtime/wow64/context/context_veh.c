@@ -1,4 +1,5 @@
 #include "backend/runtime/memory/region.h"
+#include "backend/runtime/wow64/common.h"
 #include "backend/runtime/wow64/context/native.h"
 #include "backend/runtime/wow64/memory/memory.h"
 #include "backend/runtime/wow64/memory/region.h"
@@ -38,11 +39,12 @@ static LONG CALLBACK context_veh(EXCEPTION_POINTERS *information)
 
 /**
  * @brief 将 AMD64 NX 处理器登记到本机 VEH 链首。
- * @return 系统登记成功时为真。
+ * @note 系统登记失败由本次调用记录并终止。
  */
-bool wow64_amd64_context_veh_register(void)
+void wow64_amd64_context_veh_register(void)
 {
     PVOID (NTAPI *add_veh)(ULONG, PVECTORED_EXCEPTION_HANDLER) =
         wow64_amd64_ntdll_export("RtlAddVectoredExceptionHandler");
-    return add_veh(1, context_veh) != NULL;
+    if (!add_veh(1, context_veh))
+        wow64_amd64_failure_status("RtlAddVectoredExceptionHandler(AMD64)", (NTSTATUS)0xc0000001u);
 }

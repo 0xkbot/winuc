@@ -102,7 +102,10 @@ static void post_confirmation(const char *name, HWND window, UINT message,
 static DLGPROC dialog_callback(DLGPROC procedure, const char *name);
 /* 原对话框回调返回后，选择按钮并向真实窗口投递确认。 */
 static void dialog_confirm_init(const ui_dialog_entry_t *entry, HWND window);
-/* x64 由 ui_x64.asm 交付绑定数据；x86 由生成入口直接交付。 */
+/* x64 由 ui_x64.asm 交付绑定数据；x86 私有函数由生成入口直接取址。 */
+#if !defined(_WIN64)
+static
+#endif
 INT_PTR WINAPI ui_dialog_dispatch(const ui_dialog_entry_t *entry, HWND window, UINT message,
                                   WPARAM command, LPARAM parameter);
 static HRESULT CALLBACK task_proc(HWND window, UINT notification, WPARAM command, LPARAM parameter,

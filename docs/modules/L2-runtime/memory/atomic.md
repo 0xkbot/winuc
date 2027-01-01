@@ -57,6 +57,7 @@ __declspec(noreturn) void runtime_atomic_guest(uintptr_t address, unsigned size,
  * arguments 为 address/size/compare/value/observed 五个本机字；
  * 借用限于本次 HOST 帧存活期，origin_pc 填入该 GUEST 调用点的返回槽。
  * x64 使用 RBP 锚定动态对齐帧并提供 unwind 信息；不切换环境或选择其它调用目标。 */
+/* atomic.c 持有 C 侧声明，汇编符号供实际 ABI 调用。 */
 __declspec(noreturn) void __fastcall context_atomic_call(
     const uintptr_t * arguments, uintptr_t origin_pc);
 

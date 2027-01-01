@@ -1,5 +1,5 @@
 diff --git a/qemu/target/i386/ops_sse.h b/qemu/target/i386/ops_sse.h
-index ec1ec74..0c86a69 100644
+index ec1ec74..e19cb5c 100644
 --- a/qemu/target/i386/ops_sse.h
 +++ b/qemu/target/i386/ops_sse.h
 @@ -579,29 +579,44 @@ void glue(helper_pshufhw, SUFFIX)(Reg *d, Reg *s, int order)
@@ -227,7 +227,7 @@ index ec1ec74..0c86a69 100644
  }
  #endif
  
-@@ -742,102 +853,270 @@ WRAP_FLOATCONV(int64_t, float32_to_int64_round_to_zero, float32, INT64_MIN)
+@@ -742,102 +853,238 @@ WRAP_FLOATCONV(int64_t, float32_to_int64_round_to_zero, float32, INT64_MIN)
  WRAP_FLOATCONV(int64_t, float64_to_int64, float64, INT64_MIN)
  WRAP_FLOATCONV(int64_t, float64_to_int64_round_to_zero, float64, INT64_MIN)
  
@@ -301,11 +301,7 @@ index ec1ec74..0c86a69 100644
 -    return x86_float32_to_int32(s->ZMM_S(0), &env->sse_status);
 +    win_sse_begin(env);
 +    int32_t result = x86_float32_to_int32(s->ZMM_S(0), &env->sse_status);
-+    unsigned unmasked = win_sse_exception(env, 0x21);
-+    if (unmasked) {
-+        raise_exception_err_ra_cause(env, EXCP13_XM, 0, GETPC(),
-+            RUNTIME_EXCEPTION_ARCHITECTURAL, unmasked);
-+    }
++    win_sse_scalar_finish(env, 0x21, GETPC());
 +    return result;
  }
  
@@ -320,11 +316,7 @@ index ec1ec74..0c86a69 100644
 -    return x86_float64_to_int32(s->ZMM_D(0), &env->sse_status);
 +    win_sse_begin(env);
 +    int32_t result = x86_float64_to_int32(s->ZMM_D(0), &env->sse_status);
-+    unsigned unmasked = win_sse_exception(env, 0x21);
-+    if (unmasked) {
-+        raise_exception_err_ra_cause(env, EXCP13_XM, 0, GETPC(),
-+            RUNTIME_EXCEPTION_ARCHITECTURAL, unmasked);
-+    }
++    win_sse_scalar_finish(env, 0x21, GETPC());
 +    return result;
  }
  
@@ -340,11 +332,7 @@ index ec1ec74..0c86a69 100644
 -    return x86_float32_to_int64(s->ZMM_S(0), &env->sse_status);
 +    win_sse_begin(env);
 +    int64_t result = x86_float32_to_int64(s->ZMM_S(0), &env->sse_status);
-+    unsigned unmasked = win_sse_exception(env, 0x21);
-+    if (unmasked) {
-+        raise_exception_err_ra_cause(env, EXCP13_XM, 0, GETPC(),
-+            RUNTIME_EXCEPTION_ARCHITECTURAL, unmasked);
-+    }
++    win_sse_scalar_finish(env, 0x21, GETPC());
 +    return result;
  }
  
@@ -359,11 +347,7 @@ index ec1ec74..0c86a69 100644
 -    return x86_float64_to_int64(s->ZMM_D(0), &env->sse_status);
 +    win_sse_begin(env);
 +    int64_t result = x86_float64_to_int64(s->ZMM_D(0), &env->sse_status);
-+    unsigned unmasked = win_sse_exception(env, 0x21);
-+    if (unmasked) {
-+        raise_exception_err_ra_cause(env, EXCP13_XM, 0, GETPC(),
-+            RUNTIME_EXCEPTION_ARCHITECTURAL, unmasked);
-+    }
++    win_sse_scalar_finish(env, 0x21, GETPC());
 +    return result;
  }
  #endif
@@ -439,11 +423,7 @@ index ec1ec74..0c86a69 100644
 -    return x86_float32_to_int32_round_to_zero(s->ZMM_S(0), &env->sse_status);
 +    win_sse_begin(env);
 +    int32_t result = x86_float32_to_int32_round_to_zero(s->ZMM_S(0), &env->sse_status);
-+    unsigned unmasked = win_sse_exception(env, 0x21);
-+    if (unmasked) {
-+        raise_exception_err_ra_cause(env, EXCP13_XM, 0, GETPC(),
-+            RUNTIME_EXCEPTION_ARCHITECTURAL, unmasked);
-+    }
++    win_sse_scalar_finish(env, 0x21, GETPC());
 +    return result;
  }
  
@@ -458,11 +438,7 @@ index ec1ec74..0c86a69 100644
 -    return x86_float64_to_int32_round_to_zero(s->ZMM_D(0), &env->sse_status);
 +    win_sse_begin(env);
 +    int32_t result = x86_float64_to_int32_round_to_zero(s->ZMM_D(0), &env->sse_status);
-+    unsigned unmasked = win_sse_exception(env, 0x21);
-+    if (unmasked) {
-+        raise_exception_err_ra_cause(env, EXCP13_XM, 0, GETPC(),
-+            RUNTIME_EXCEPTION_ARCHITECTURAL, unmasked);
-+    }
++    win_sse_scalar_finish(env, 0x21, GETPC());
 +    return result;
  }
  
@@ -478,11 +454,7 @@ index ec1ec74..0c86a69 100644
 -    return x86_float32_to_int64_round_to_zero(s->ZMM_S(0), &env->sse_status);
 +    win_sse_begin(env);
 +    int64_t result = x86_float32_to_int64_round_to_zero(s->ZMM_S(0), &env->sse_status);
-+    unsigned unmasked = win_sse_exception(env, 0x21);
-+    if (unmasked) {
-+        raise_exception_err_ra_cause(env, EXCP13_XM, 0, GETPC(),
-+            RUNTIME_EXCEPTION_ARCHITECTURAL, unmasked);
-+    }
++    win_sse_scalar_finish(env, 0x21, GETPC());
 +    return result;
  }
  
@@ -497,16 +469,12 @@ index ec1ec74..0c86a69 100644
 -    return x86_float64_to_int64_round_to_zero(s->ZMM_D(0), &env->sse_status);
 +    win_sse_begin(env);
 +    int64_t result = x86_float64_to_int64_round_to_zero(s->ZMM_D(0), &env->sse_status);
-+    unsigned unmasked = win_sse_exception(env, 0x21);
-+    if (unmasked) {
-+        raise_exception_err_ra_cause(env, EXCP13_XM, 0, GETPC(),
-+            RUNTIME_EXCEPTION_ARCHITECTURAL, unmasked);
-+    }
++    win_sse_scalar_finish(env, 0x21, GETPC());
 +    return result;
  }
  #endif
  
-@@ -921,84 +1200,163 @@ void helper_insertq_i(CPUX86State *env, ZMMReg *d, int index, int length)
+@@ -921,84 +1168,163 @@ void helper_insertq_i(CPUX86State *env, ZMMReg *d, int index, int length)
      d->ZMM_Q(0) = helper_insertq(d->ZMM_Q(0), index, length);
  }
  
@@ -674,7 +642,7 @@ index ec1ec74..0c86a69 100644
      }
  
  #define FPU_CMPEQ(size, a, b)                                           \
-@@ -1029,47 +1387,95 @@ SSE_HELPER_CMP(cmpord, FPU_CMPORD)
+@@ -1029,47 +1355,79 @@ SSE_HELPER_CMP(cmpord, FPU_CMPORD)
  
  static const int comis_eflags[4] = {CC_C, CC_Z, 0, CC_Z | CC_P | CC_C};
  
@@ -693,11 +661,7 @@ index ec1ec74..0c86a69 100644
      s0 = d->ZMM_S(0);
      s1 = s->ZMM_S(0);
      ret = float32_compare_quiet(s0, s1, &env->sse_status);
-+    unsigned unmasked = win_sse_exception(env, 0x03);
-+    if (unmasked) {
-+        raise_exception_err_ra_cause(env, EXCP13_XM, 0, GETPC(),
-+            RUNTIME_EXCEPTION_ARCHITECTURAL, unmasked);
-+    }
++    win_sse_scalar_finish(env, 0x03, GETPC());
      CC_SRC = comis_eflags[ret + 1];
  }
  
@@ -716,11 +680,7 @@ index ec1ec74..0c86a69 100644
      s0 = d->ZMM_S(0);
      s1 = s->ZMM_S(0);
      ret = float32_compare(s0, s1, &env->sse_status);
-+    unsigned unmasked = win_sse_exception(env, 0x03);
-+    if (unmasked) {
-+        raise_exception_err_ra_cause(env, EXCP13_XM, 0, GETPC(),
-+            RUNTIME_EXCEPTION_ARCHITECTURAL, unmasked);
-+    }
++    win_sse_scalar_finish(env, 0x03, GETPC());
      CC_SRC = comis_eflags[ret + 1];
  }
  
@@ -739,11 +699,7 @@ index ec1ec74..0c86a69 100644
      d0 = d->ZMM_D(0);
      d1 = s->ZMM_D(0);
      ret = float64_compare_quiet(d0, d1, &env->sse_status);
-+    unsigned unmasked = win_sse_exception(env, 0x03);
-+    if (unmasked) {
-+        raise_exception_err_ra_cause(env, EXCP13_XM, 0, GETPC(),
-+            RUNTIME_EXCEPTION_ARCHITECTURAL, unmasked);
-+    }
++    win_sse_scalar_finish(env, 0x03, GETPC());
      CC_SRC = comis_eflags[ret + 1];
  }
  
@@ -762,15 +718,11 @@ index ec1ec74..0c86a69 100644
      d0 = d->ZMM_D(0);
      d1 = s->ZMM_D(0);
      ret = float64_compare(d0, d1, &env->sse_status);
-+    unsigned unmasked = win_sse_exception(env, 0x03);
-+    if (unmasked) {
-+        raise_exception_err_ra_cause(env, EXCP13_XM, 0, GETPC(),
-+            RUNTIME_EXCEPTION_ARCHITECTURAL, unmasked);
-+    }
++    win_sse_scalar_finish(env, 0x03, GETPC());
      CC_SRC = comis_eflags[ret + 1];
  }
  
-@@ -1748,9 +2154,17 @@ void glue(helper_phminposuw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
+@@ -1748,9 +2106,17 @@ void glue(helper_phminposuw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
      d->Q(1) = 0;
  }
  
@@ -788,7 +740,7 @@ index ec1ec74..0c86a69 100644
      signed char prev_rounding_mode;
  
      prev_rounding_mode = env->sse_status.float_rounding_mode;
-@@ -1776,19 +2190,26 @@ void glue(helper_roundps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
+@@ -1776,19 +2142,26 @@ void glue(helper_roundps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
      d->ZMM_S(2) = float32_round_to_int(s->ZMM_S(2), &env->sse_status);
      d->ZMM_S(3) = float32_round_to_int(s->ZMM_S(3), &env->sse_status);
  
@@ -818,7 +770,7 @@ index ec1ec74..0c86a69 100644
      signed char prev_rounding_mode;
  
      prev_rounding_mode = env->sse_status.float_rounding_mode;
-@@ -1812,19 +2233,26 @@ void glue(helper_roundpd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
+@@ -1812,19 +2185,26 @@ void glue(helper_roundpd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
      d->ZMM_D(0) = float64_round_to_int(s->ZMM_D(0), &env->sse_status);
      d->ZMM_D(1) = float64_round_to_int(s->ZMM_D(1), &env->sse_status);
  
@@ -848,7 +800,7 @@ index ec1ec74..0c86a69 100644
      signed char prev_rounding_mode;
  
      prev_rounding_mode = env->sse_status.float_rounding_mode;
-@@ -1847,19 +2275,26 @@ void glue(helper_roundss, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
+@@ -1847,19 +2227,26 @@ void glue(helper_roundss, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
  
      d->ZMM_S(0) = float32_round_to_int(s->ZMM_S(0), &env->sse_status);
  
@@ -878,7 +830,7 @@ index ec1ec74..0c86a69 100644
      signed char prev_rounding_mode;
  
      prev_rounding_mode = env->sse_status.float_rounding_mode;
-@@ -1882,14 +2317,13 @@ void glue(helper_roundsd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
+@@ -1882,14 +2269,13 @@ void glue(helper_roundsd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s,
  
      d->ZMM_D(0) = float64_round_to_int(s->ZMM_D(0), &env->sse_status);
  
@@ -895,7 +847,7 @@ index ec1ec74..0c86a69 100644
  }
  
  #define FBLENDP(d, s, m) (m ? s : d)
-@@ -1897,8 +2331,16 @@ SSE_HELPER_I(helper_blendps, L, 4, FBLENDP)
+@@ -1897,8 +2283,16 @@ SSE_HELPER_I(helper_blendps, L, 4, FBLENDP)
  SSE_HELPER_I(helper_blendpd, Q, 2, FBLENDP)
  SSE_HELPER_I(helper_pblendw, W, 8, FBLENDP)
  
@@ -912,7 +864,7 @@ index ec1ec74..0c86a69 100644
      float32 iresult = float32_zero;
  
      if (mask & (1 << 4)) {
-@@ -1929,10 +2371,19 @@ void glue(helper_dpps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
+@@ -1929,10 +2323,19 @@ void glue(helper_dpps, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
      d->ZMM_S(1) = (mask & (1 << 1)) ? iresult : float32_zero;
      d->ZMM_S(2) = (mask & (1 << 2)) ? iresult : float32_zero;
      d->ZMM_S(3) = (mask & (1 << 3)) ? iresult : float32_zero;
@@ -932,7 +884,7 @@ index ec1ec74..0c86a69 100644
      float64 iresult = float64_zero;
  
      if (mask & (1 << 4)) {
-@@ -1949,6 +2400,7 @@ void glue(helper_dppd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
+@@ -1949,6 +2352,7 @@ void glue(helper_dppd, SUFFIX)(CPUX86State *env, Reg *d, Reg *s, uint32_t mask)
      }
      d->ZMM_D(0) = (mask & (1 << 0)) ? iresult : float64_zero;
      d->ZMM_D(1) = (mask & (1 << 1)) ? iresult : float64_zero;

@@ -487,8 +487,6 @@ static void parse(wbem_query_t *q, const wchar_t *text, uint64_t length, const w
 {
     query_parser_t p = {.cursor = text, .query = q};
     next(&p);
-    if (!word(&p, L"SELECT"))
-        trace_failure_fatal("operation=WQL parse offset=%llu token=%u", (unsigned long long)(p.begin - text), (unsigned)p.token);
     next(&p);
     if (p.token == TOKEN_STAR) {
         next(&p);

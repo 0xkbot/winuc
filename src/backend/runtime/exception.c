@@ -120,7 +120,7 @@ static DWORD floating_code(unsigned causes, bool stack_fault)
  * @param[out] exception 接收本次故障的系统记录。
  * @return 本次投递使用首次机会为 true，以 fast-fail 投递为 false。
  */
-bool runtime_exception_convert(uc_engine *uc, const runtime_exception_facts_t *fault,
+static bool runtime_exception_convert(uc_engine *uc, const runtime_exception_facts_t *fault,
     runtime_cpu_state_t *cpu, EXCEPTION_RECORD64 *exception)
 {
     memset(exception, 0, sizeof(*exception));
@@ -196,6 +196,14 @@ bool runtime_exception_convert(uc_engine *uc, const runtime_exception_facts_t *f
     cpu->pc = pc;
     uc->set_pc(uc, pc);
     return first;
+}
+
+void runtime_exception_deliver_cpu(uc_engine *uc, const runtime_exception_facts_t *fault,
+    runtime_cpu_state_t *cpu)
+{
+    EXCEPTION_RECORD64 record = {0};
+    bool first = runtime_exception_convert(uc, fault, cpu, &record);
+    runtime_exception_deliver(cpu, &record, first);
 }
 
 /**

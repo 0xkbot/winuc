@@ -442,9 +442,13 @@ PE32 的 AMD64 context、异常投递和线程控制在各自的原生调用帧�
  * amd64_code 仅借用至返回。 */
 void wow64_amd64_context_init(uint32_t slot_offset, uint32_t nx_cpu_offset,
     uint32_t nx_flags_offset, uint64_t xstate, runtime_cpu_segment_t *amd64_code);
-/* 容量以字节计，覆盖 AMD64 本构建请求的最大现场。storage 由调用方持有。 */
-ULONG wow64_amd64_context_length(void);
-DWORD wow64_amd64_context_flags(void);
+/* 返回 AMD64 现场缓冲字节容量，并交付基础 CONTEXT 组。
+ * 调用帧持有缓冲，并按当前用途选择实际组。 */
+ULONG wow64_amd64_context_layout(DWORD *flags);
+/* context_teb.h 共源，按 TEB32 的有符号偏移交付同线程 TEB64 的数值地址。 */
+static inline gaddr_t wow64_teb64_address(gaddr_t teb32);
+/* AMD64 NX 处理器登记失败由登记入口记录并终止。 */
+void wow64_amd64_context_veh_register(void);
 CONTEXT *wow64_amd64_context_initialize_storage(void *storage, DWORD flags);
 /* SDK 对象和数值现场均只在当前调用内借用。 */
 void wow64_amd64_context_guest_export(const runtime_cpu_state_t *cpu, CONTEXT *target);
@@ -479,7 +483,7 @@ WINBASEAPI BOOL WINAPI InitializeContext2(PVOID buffer, DWORD flags, PCONTEXT *c
 
 ### 现场导出、导入与 HOST 续行捕获
 
-`CONTEXT_CAPTURE_X86` 生成 PE32 的 x86 捕获入口。`CONTEXT_CAPTURE_X64` 生成 PE32+ 和 PE32 WoW64 的 AMD64 捕获入口。
+PE32 的 x86 捕获入口直接定义在 `context_x86.asm`。`CONTEXT_CAPTURE_X64` 生成 PE32+ 和 PE32 WoW64 的 AMD64 捕获入口。
 
 ```c
 /* 本位数 context 汇编；当前 HOST 调用帧，无项目锁、非 VEH。
@@ -543,7 +547,7 @@ PE32 的传输结构只读写 8 项整数、XMM 和 AVX 上半部。系统 `Exte
 
 ### x87 系统格式转换接口
 
-以下声明归 `state.h`，算法唯一实现在 `src/backend/runtime/context/context_state.c`。context 的现场导入导出及 thread handler 的实际 Get/Set 共用同一算法，不能按调用方复制实现。FXSAVE 的压缩 tag、逻辑 ST 寄存器与系统 FNSAVE 表示不同；这是 Uc CPU 与外部系统格式之间的实际语义转换，不能以普通字节复制或 Windows CopyContext 替代。系统布局见 [FLOATING_SAVE_AREA](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-floating_save_area)。
+以下转换函数私有于 `src/backend/runtime/context/context_state.c`。context 的现场导入导出及 thread handler 的实际 Get/Set 共用同一算法，不能按调用方复制实现。FXSAVE 的压缩 tag、逻辑 ST 寄存器与系统 FNSAVE 表示不同；这是 Uc CPU 与外部系统格式之间的实际语义转换，不能以普通字节复制或 Windows CopyContext 替代。系统布局见 [FLOATING_SAVE_AREA](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-floating_save_area)。
 
 ```c
 /* 当前实际调用帧，HOST/GUEST 均可；无项目锁、无分配、无阻塞，非 VEH。
@@ -551,11 +555,11 @@ PE32 的传输结构只读写 8 项整数、XMM 和 AVX 上半部。系统 `Exte
  * 完整转换 x87 tag、80 位寄存器、控制/状态和 FIP/FDP；不运行 Uc 或样本。
  * 输入输出仅借用至返回，不切 ABI 或 HOST/GUEST，不产生额外失败结果。 */
 #if !defined(_WIN64)
-void context_fx_to_fnsave(const uint8_t * fx,
+static void context_fx_to_fnsave(const uint8_t * fx,
     FLOATING_SAVE_AREA * floating);
 /* 相同线程、锁和借用约束；把 x86 浮点请求合入调用方已有 FXSAVE。
  * 只更新 x87 对应字段，保留未请求的 SSE/AVX；输出仍由本次调用帧持有。 */
-void context_fnsave_to_fx(uint8_t * fx,
+static void context_fnsave_to_fx(uint8_t * fx,
     const FLOATING_SAVE_AREA * floating);
 #endif
 ```

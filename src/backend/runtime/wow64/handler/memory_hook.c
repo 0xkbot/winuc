@@ -85,6 +85,7 @@ typedef MEMORY_BASIC_INFORMATION memory_commit_info_t;
 #include "backend/runtime/memory/memory_commit.h"
 
 #define MEMORY_ALLOCATION_QUERY wow64_amd64_nt_query_vm
+#define MEMORY_ALLOCATION_PROCESS WOW64_CURRENT_PROCESS
 #include "backend/runtime/memory/memory_allocation.h"
 
 /**
@@ -120,20 +121,10 @@ static void memory_allocation_commit(gaddr_t base, uint64_t size, DWORD type, DW
  */
 static void memory_flush_request(gaddr_t address, uint64_t size)
 {
-    if (!address) {
+    if (memory_flush_entire(address, size, memory_query))
         wow64_call_x86_cache_flush();
-        return;
-    }
-    for (gaddr_t page = address, end = address + size; page < end;) {
-        MEMORY_BASIC_INFORMATION info = {0};
-        memory_query(page, &info);
-        if (info.Type == MEM_IMAGE || info.Type == MEM_MAPPED) {
-            wow64_call_x86_cache_flush();
-            return;
-        }
-        page = (uintptr_t)info.BaseAddress + info.RegionSize;
-    }
-    wow64_call_x86_cache_invalidate(address, size);
+    else
+        wow64_call_x86_cache_invalidate(address, size);
 }
 
 enum { ARCHIVE_NAME_BYTES = 0x10000, ARCHIVE_WRITE_CHUNK = 0x10000 };
@@ -439,7 +430,7 @@ static NTSTATUS NTAPI hook_ntdll_nt_map_view_of_section_ex(HANDLE section, HANDL
 static NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section(HANDLE process, PVOID address)
 {
     bool self = memory_is_current_process(process);
-    allocation_range_t range = self ? memory_allocation_range(WOW64_CURRENT_PROCESS, (uintptr_t)address) : (allocation_range_t){0};
+    allocation_range_t range = self ? memory_allocation_range((uintptr_t)address) : (allocation_range_t){0};
     NTSTATUS result = hook_ntdll_nt_unmap_view_of_section_original()(process, address);
     if (NT_SUCCESS(result) && self) memory_unmap_commit(range);
     return result;
@@ -458,7 +449,7 @@ static NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section(HANDLE process, PVOID 
 static NTSTATUS NTAPI hook_ntdll_nt_unmap_view_of_section_ex(HANDLE process, PVOID address, ULONG flags)
 {
     bool self = memory_is_current_process(process);
-    allocation_range_t range = self ? memory_allocation_range(WOW64_CURRENT_PROCESS, (uintptr_t)address) : (allocation_range_t){0};
+    allocation_range_t range = self ? memory_allocation_range((uintptr_t)address) : (allocation_range_t){0};
     NTSTATUS result = hook_ntdll_nt_unmap_view_of_section_ex_original()(process, address, flags);
     if (NT_SUCCESS(result) && self) memory_unmap_commit(range);
     return result;

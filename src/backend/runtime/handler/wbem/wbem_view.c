@@ -6,7 +6,40 @@
 #include <stdio.h>
 #include "backend/common/common.h"
 #include "backend/common/trace.h"
+#include "backend/runtime/api/call.h"
 
+
+/**
+ * @brief 根据实际 VARIANT 类型格式化本次生成的画像属性值。
+ * @param entry 读取属性的入口名称。
+ * @param klass 属性所属的 UTF-16 类名。
+ * @param name UTF-16 属性名。
+ * @param value 借用到日志调用返回的属性值。
+ */
+static void wbem_view_log(const char *entry, LPCWSTR klass, LPCWSTR name, const VARIANT *value)
+{
+    switch (V_VT(value)) {
+    case VT_BSTR: {
+        char *text = call_format_wide(V_BSTR(value), SysStringLen(V_BSTR(value)));
+        trace_log("%s 画像生成：%ls.%ls=%s", entry, klass, name, text);
+        common_free(text);
+        break;
+    }
+    case VT_BOOL:
+        trace_log("%s 画像生成：%ls.%ls=%d", entry, klass, name, V_BOOL(value) != 0);
+        break;
+    case VT_I4:
+        trace_log("%s 画像生成：%ls.%ls=%ld", entry, klass, name, V_I4(value));
+        break;
+    case VT_EMPTY:
+    case VT_NULL:
+        trace_log("%s 画像生成：%ls.%ls=NULL", entry, klass, name);
+        break;
+    default:
+        trace_log("%s 画像生成：%ls.%ls=VARIANT(vt=%u)", entry, klass, name, (unsigned)V_VT(value));
+        break;
+    }
+}
 
 typedef struct text_buffer {
     wchar_t *data;
@@ -525,7 +558,7 @@ static HRESULT STDMETHODCALLTYPE view_get(IWbemClassObject *self, LPCWSTR name, 
     }
     fixed_property(view, index, NULL, value, type, flavor);
     if (value != NULL)
-        wbem_profile_log("IWbemClassObject::Get", view->query->klass->name, logged_name, value);
+        wbem_view_log("IWbemClassObject::Get", view->query->klass->name, logged_name, value);
 
     return WBEM_S_NO_ERROR;
 }
@@ -596,7 +629,7 @@ static HRESULT STDMETHODCALLTYPE view_next(IWbemClassObject *self, long flags, B
     }
     fixed_property(view, index, name, value, type, flavor);
     if (value != NULL)
-        wbem_profile_log("IWbemClassObject::Next", view->query->klass->name, fixed_name(view, index), value);
+        wbem_view_log("IWbemClassObject::Next", view->query->klass->name, fixed_name(view, index), value);
 
     return WBEM_S_NO_ERROR;
 }

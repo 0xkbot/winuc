@@ -56,6 +56,7 @@ static api_export_define_t kernelbase_exports[KERNELBASE_MEMORY_FIRST + MEMORY_S
 API_NT_HANDLERS(MEMORY_NT_HANDLERS);
 
 #define MEMORY_ALLOCATION_QUERY NtQueryVirtualMemory
+#define MEMORY_ALLOCATION_PROCESS GetCurrentProcess()
 #include "backend/runtime/memory/memory_allocation.h"
 
 /**
@@ -69,7 +70,7 @@ static allocation_range_t allocation_range(gaddr_t address)
     const bool amd64 = sizeof(void *) == 8;
     context_teb_values_t errors = {0};
     context_teb_save_errors(&errors, teb, amd64);
-    allocation_range_t range = memory_allocation_range(GetCurrentProcess(), address);
+    allocation_range_t range = memory_allocation_range(address);
     context_teb_install_errors(&errors, teb, amd64);
     return range;
 }
@@ -107,6 +108,15 @@ static void alloc_commit(DWORD type, DWORD protect, gaddr_t base, uint64_t size)
             (unsigned)memory_nx_protection(protect));
 }
 
+/* Windows can round a requested address down to a different allocation base. */
+static void win32_alloc_commit(DWORD type, DWORD protect, const void *address,
+    const void *result, SIZE_T size)
+{
+    uintptr_t base = (uintptr_t)result;
+    uintptr_t offset = address ? (uintptr_t)address - base : 0;
+    alloc_commit(type, protect, base, (uint64_t)size + offset);
+}
+
 /**
  * @brief 将成功的 Win32 改权请求转换为实际页范围，并补齐 GUEST 可见旧保护。
  * @param name 用于保护改写日志的原 API 名称。
@@ -124,23 +134,19 @@ static void win32_protection_commit(const char * name, gaddr_t address, uint64_t
     memory_commit_protection_result(name, base, end - base, protect, previous);
 }
 
-/**
- * @brief 整进程请求或实含映像、映射区时发布全量失效，其余按请求范围失效。
- * @param address 请求刷新范围的起点，NULL 表示整个进程。
- * @param size 操作范围的字节数。
- */
+static void cache_flush_page(gaddr_t address, MEMORY_BASIC_INFORMATION *info)
+{
+    if (!VirtualQuery((void *)(uintptr_t)address, info, sizeof(*info)))
+        trace_failure_fatal("runtime_failure operation=VirtualQuery(flush) error=%u", (unsigned)GetLastError());
+}
+
+/** @brief 发布已完成刷新对应的范围失效或全清事件。 */
 static void cache_flush_request(const void *address, SIZE_T size)
 {
-    if (!address) { runtime_cache_flush(); return; }
-    gaddr_t cursor = (uintptr_t)address, end = cursor + size;
-    while (cursor < end) {
-        MEMORY_BASIC_INFORMATION info = {0};
-        if (!VirtualQuery((void *)(uintptr_t)cursor, &info, sizeof(info)))
-            trace_failure_fatal("runtime_failure operation=VirtualQuery(flush) error=%u", (unsigned)GetLastError());
-        if (info.Type == MEM_IMAGE || info.Type == MEM_MAPPED) { runtime_cache_flush(); return; }
-        cursor = (uintptr_t)info.BaseAddress + info.RegionSize;
-    }
-    runtime_cache_invalidate((uintptr_t)address, size);
+    if (memory_flush_entire((uintptr_t)address, size, cache_flush_page))
+        runtime_cache_flush();
+    else
+        runtime_cache_invalidate((uintptr_t)address, size);
 }
 
 enum { NAME_BYTES = 0x10000, WRITE_CHUNK = 0x10000 };
@@ -210,7 +216,7 @@ static LPVOID memory_virtual_alloc(virtual_alloc_t original,
     LPVOID address, SIZE_T size, DWORD type, DWORD protect)
 {
     LPVOID result = original(address, size, type, protect);
-    if (result != 0) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
+    if (result != 0) win32_alloc_commit(type, protect, address, result, size);
     return result;
 }
 
@@ -260,7 +266,7 @@ static LPVOID memory_virtual_alloc_ex(virtual_alloc_ex_t original,
     HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect)
 {
     LPVOID result = original(process, address, size, type, protect);
-    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
+    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) win32_alloc_commit(type, protect, address, result, size);
     return result;
 }
 
@@ -313,7 +319,7 @@ static LPVOID memory_virtual_alloc_ex_numa(virtual_alloc_ex_numa_t original,
     HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect, DWORD node)
 {
     LPVOID result = original(process, address, size, type, protect, node);
-    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
+    if (result != 0 && (NtCompareObjects(process, GetCurrentProcess()) == 0)) win32_alloc_commit(type, protect, address, result, size);
     return result;
 }
 
@@ -724,7 +730,7 @@ static SIZE_T WINAPI hook_kernelbase_virtual_query_ex(HANDLE process, LPCVOID ad
 static PVOID WINAPI hook_kernelbase_virtual_alloc2(HANDLE process, PVOID address, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count)
 {
     PVOID result = ((__typeof__(&VirtualAlloc2))(uintptr_t)kernelbase_exports[KERNELBASE_VIRTUAL_ALLOC2].function->target)(process, address, size, type, protect, parameters, count);
-    if (result != 0 && (process == NULL || NtCompareObjects(process, GetCurrentProcess()) == 0)) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
+    if (result != 0 && (process == NULL || NtCompareObjects(process, GetCurrentProcess()) == 0)) win32_alloc_commit(type, protect, address, result, size);
     return result;
 }
 
@@ -739,7 +745,7 @@ static PVOID WINAPI hook_kernelbase_virtual_alloc2(HANDLE process, PVOID address
 static PVOID WINAPI hook_kernelbase_virtual_alloc_from_app(PVOID address, SIZE_T size, ULONG type, ULONG protect)
 {
     PVOID result = ((__typeof__(&VirtualAllocFromApp))(uintptr_t)kernelbase_exports[KERNELBASE_VIRTUAL_ALLOC_FROM_APP].function->target)(address, size, type, protect);
-    if (result != 0) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
+    if (result != 0) win32_alloc_commit(type, protect, address, result, size);
     return result;
 }
 
@@ -757,7 +763,7 @@ static PVOID WINAPI hook_kernelbase_virtual_alloc_from_app(PVOID address, SIZE_T
 static PVOID WINAPI hook_kernelbase_virtual_alloc2_from_app(HANDLE process, PVOID address, SIZE_T size, ULONG type, ULONG protect, MEM_EXTENDED_PARAMETER *parameters, ULONG count)
 {
     PVOID result = ((__typeof__(&VirtualAlloc2FromApp))(uintptr_t)kernelbase_exports[KERNELBASE_VIRTUAL_ALLOC2_FROM_APP].function->target)(process, address, size, type, protect, parameters, count);
-    if (result != 0 && (process == NULL || NtCompareObjects(process, GetCurrentProcess()) == 0)) alloc_commit(type, protect, (uintptr_t)result, (uint64_t)size + ((address ? (uintptr_t)address : (uintptr_t)result) - (uintptr_t)result));
+    if (result != 0 && (process == NULL || NtCompareObjects(process, GetCurrentProcess()) == 0)) win32_alloc_commit(type, protect, address, result, size);
     return result;
 }
 

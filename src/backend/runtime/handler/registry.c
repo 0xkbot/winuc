@@ -53,13 +53,6 @@ static const hardware_registry_directory_t *registry_directory(HKEY key, const w
 }
 
 /**
- * @brief 按实际 NT 键定位供画像查询使用的目录。
- * @param key 要查询的注册表键句柄或预定义根键。
- * @return 借用的固定目录，未匹配时为 NULL。
- */
-static const hardware_registry_directory_t *registry_nt_directory(HANDLE key) { return registry_directory(key, NULL); }
-
-/**
  * @brief 有显式 WoW64 视图标志时按该视图打开子键，再定位固定目录。
  * @param key 要查询的注册表键句柄或预定义根键。
  * @param subkey 可选的相对子键路径。
@@ -254,9 +247,8 @@ static LSTATUS registry_enum_value_w(__typeof__(&RegEnumValueW) original, HKEY k
 {
     const hardware_registry_directory_t *directory = registry_directory(key, NULL);
     if (!directory) return original(key, index, name, name_length, reserved, type, output, length);
-    if (index >= hardware_registry_count(directory)) return ERROR_NO_MORE_ITEMS;
     const wchar_t *wide_name = NULL; hardware_value_t value = {0};
-    hardware_registry_at(directory, index, &wide_name, &value);
+    if (!hardware_registry_at(directory, index, &wide_name, &value)) return ERROR_NO_MORE_ITEMS;
     DWORD chars = (DWORD)wcslen(wide_name);
     DWORD capacity = *name_length;
     if (capacity > chars) memcpy(name, wide_name, (chars + 1) * sizeof(wchar_t));
@@ -328,9 +320,8 @@ static LSTATUS registry_enum_value_a(__typeof__(&RegEnumValueA) original, HKEY k
 {
     const hardware_registry_directory_t *directory = registry_directory(key, NULL);
     if (!directory) return original(key, index, name, name_length, reserved, type, output, length);
-    if (index >= hardware_registry_count(directory)) return ERROR_NO_MORE_ITEMS;
     const wchar_t *wide_name = NULL; hardware_value_t value = {0};
-    hardware_registry_at(directory, index, &wide_name, &value);
+    if (!hardware_registry_at(directory, index, &wide_name, &value)) return ERROR_NO_MORE_ITEMS;
     hardware_value_ansi(&value);
     int bytes = WideCharToMultiByte(CP_ACP, 0, wide_name, -1, NULL, 0, NULL, NULL);
     DWORD chars = (DWORD)bytes - 1;

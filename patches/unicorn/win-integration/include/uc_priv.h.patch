@@ -1,5 +1,5 @@
 diff --git a/include/uc_priv.h b/include/uc_priv.h
-index 0be8bcf..7efce12 100644
+index 0be8bcf..93a6c2c 100644
 --- a/include/uc_priv.h
 +++ b/include/uc_priv.h
 @@ -11,6 +11,7 @@
@@ -27,7 +27,7 @@ index 0be8bcf..7efce12 100644
  };
  
  // Add an inline hook to helper_table
-@@ -214,10 +216,16 @@ typedef enum uc_hook_idx {
+@@ -214,6 +216,7 @@ typedef enum uc_hook_idx {
      UC_HOOK_EDGE_GENERATED_IDX,
      UC_HOOK_TCG_OPCODE_IDX,
      UC_HOOK_TLB_FILL_IDX,
@@ -35,16 +35,7 @@ index 0be8bcf..7efce12 100644
  
      UC_HOOK_MAX,
  } uc_hook_idx;
- 
-+/* After managed publication, dispatch on the loading thread's Uc while
-+ * borrowing the system path. The call site holds no project leaf lock. */
-+void uc_win_dispatch_module_load(uc_engine *uc, const wchar_t *path,
-+    size_t path_length, uint64_t base, uint64_t size);
-+
- // Copy the essential information from TranslationBlock
- #define UC_TB_COPY(uc_tb, tb)                                                  \
-     do {                                                                       \
-@@ -269,8 +277,109 @@ static inline bool _hook_exists_bounded(struct list_item *cur, uint64_t addr)
+@@ -269,8 +272,88 @@ static inline bool _hook_exists_bounded(struct list_item *cur, uint64_t addr)
  typedef struct TargetPageBits TargetPageBits;
  typedef struct TCGContext TCGContext;
  
@@ -104,27 +95,6 @@ index 0be8bcf..7efce12 100644
 +void uc_win_run_target(struct uc_struct *uc, uint64_t until, uint64_t timeout);
 +struct runtime_cpu_state;
 +/* 接管实例 CPU 状态整体读写：通用寄存器、PC、EFLAGS、x87/SSE（FXSAVE 映像）与 YMM 上半部（env 的 CONTEXT 导出/导入） */
-+/**
-+ * @brief 提供逻辑 CPU 的 CPUID 查询结果。
-+ * @param uc 持有逻辑 CPU 的 Uc。
-+ * @param leaf CPUID 主叶号。
-+ * @param sub 输入子叶号。
-+ * @param regs 按 EAX、EBX、ECX、EDX 顺序输出四个值的数组。
-+ */
-+void uc_win_cpuid(struct uc_struct *uc, unsigned leaf, unsigned sub, unsigned regs[4]);
-+/**
-+ * @brief 导出受管逻辑 CPU 的寄存器及扩展状态。
-+ * @param uc 被读取的 Uc。
-+ * @param state 接收当前 CPU 现场的输出结构。
-+ */
-+void uc_win_cpu_state_get(struct uc_struct *uc, struct runtime_cpu_state *state);
-+/**
-+ * @brief 用输入现场更新受管逻辑 CPU 的寄存器和扩展状态。
-+ * @param uc 接收状态的 Uc。
-+ * @param state 保存通用寄存器、段、标志及浮点和向量现场的输入结构。
-+ */
-+void uc_win_cpu_state_set(struct uc_struct *uc, const struct runtime_cpu_state *state);
-+
 +typedef enum uc_win_image_kind {
 +    UC_WIN_IMAGE_NONE,
 +    UC_WIN_IMAGE_PE_EXE,
@@ -154,7 +124,7 @@ index 0be8bcf..7efce12 100644
      uc_mode mode;
      uc_err errnum; // qemu/cpu-exec.c
      AddressSpace address_space_memory;
-@@ -417,6 +526,7 @@ struct uc_struct {
+@@ -417,6 +500,7 @@ struct uc_struct {
      sigjmp_buf jmp_bufs[UC_MAX_NESTED_LEVEL]; // To support nested uc_emu_start
      int nested_level;                         // Current nested_level
  
@@ -162,7 +132,7 @@ index 0be8bcf..7efce12 100644
      struct TranslationBlock *last_tb; // The real last tb we executed.
  
      FlatView *empty_view; // Static function variable moved from flatviews_init
-@@ -430,6 +540,17 @@ struct uc_struct {
+@@ -430,6 +514,17 @@ struct uc_struct {
      bool skip_sync_pc_on_exit;
  };
  
@@ -180,7 +150,7 @@ index 0be8bcf..7efce12 100644
  // Metadata stub for the variable-size cpu context used with uc_context_*()
  struct uc_context {
      size_t context_size;  // size of the real internal context structure
-@@ -439,7 +560,11 @@ struct uc_context {
+@@ -439,7 +534,11 @@ struct uc_context {
      bool ramblock_freed;  // wheter there was a some ramblock freed
      RAMBlock *last_block; // The last element of the ramblock list
      FlatView *fv;         // The current flatview of the memory
@@ -192,7 +162,7 @@ index 0be8bcf..7efce12 100644
  };
  
  // We have to support 32bit system so we can't hold uint64_t on void*
-@@ -457,7 +582,8 @@ static inline int uc_addr_is_exit(uc_engine *uc, uint64_t addr)
+@@ -457,7 +556,8 @@ static inline int uc_addr_is_exit(uc_engine *uc, uint64_t addr)
      if (uc->use_exits) {
          return g_tree_lookup(uc->ctl_exits, (gpointer)(&addr)) == (gpointer)1;
      } else {

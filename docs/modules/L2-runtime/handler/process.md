@@ -48,6 +48,13 @@ enum {
     PROCESS_PSAPI_GET_MODULE_FILE_NAME_EX_A,
     PROCESS_PSAPI_GET_MODULE_FILE_NAME_EX_W,
 };
+/* 各导出入口提供本次绑定，只有转入原调用时读取绑定目标。 */
+static DWORD module_name_a(const api_export_define_t *definition, HMODULE module, LPSTR name, DWORD size);
+static DWORD module_name_w(const api_export_define_t *definition, HMODULE module, LPWSTR name, DWORD size);
+static DWORD module_name_ex_a(const api_export_define_t *definition, const char *entry,
+    HANDLE process, HMODULE module, LPSTR name, DWORD size);
+static DWORD module_name_ex_w(const api_export_define_t *definition, const char *entry,
+    HANDLE process, HMODULE module, LPWSTR name, DWORD size);
 static DWORD WINAPI hook_kernel32_get_module_file_name_a(HMODULE module, LPSTR name, DWORD size);
 static DWORD WINAPI hook_kernel32_get_module_file_name_w(HMODULE module, LPWSTR name, DWORD size);
 static DWORD WINAPI hook_kernel32_k32_get_module_file_name_ex_a(HANDLE process, HMODULE module, LPSTR name, DWORD size);

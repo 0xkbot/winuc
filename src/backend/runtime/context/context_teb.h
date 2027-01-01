@@ -193,4 +193,16 @@ static inline BYTE *context_teb_guest_byte(context_teb_views_t *views, gaddr_t o
     }
     return NULL;
 }
+/**
+ * @brief 按 TEB32.WowTebOffset 的有符号偏移定位同一线程的真实 TEB64。
+ * @param teb32 该线程的真实 TEB32 地址。
+ * @return TEB64 地址。
+ */
+static inline gaddr_t wow64_teb64_address(gaddr_t teb32)
+{
+    LONG offset = 0;
+    __builtin_memcpy(&offset, (const BYTE *)(uintptr_t)teb32 + 0x0fdc, sizeof(offset));
+    return (gaddr_t)((int64_t)teb32 + offset);
+}
+
 #endif

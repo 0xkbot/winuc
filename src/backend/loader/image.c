@@ -208,11 +208,13 @@ static const IMAGE_TLS_DIRECTORY * image_tls_directory(const BYTE * image, const
 
 /**
  * @brief 取出静态 TLS 目录记录的回调数组地址。
- * @param tls 借用的静态 TLS 目录，允许为 NULL。
+ * @param image 借用的已映射 PE。
+ * @param nt 承载 ABI 的 PE 头。
  * @return 回调数组 VA，映像没有目录或回调数组时为零。
  */
-static uintptr_t image_tls_callbacks(const IMAGE_TLS_DIRECTORY * tls)
+static uintptr_t image_tls_callbacks(const BYTE *image, const IMAGE_NT_HEADERS *nt)
 {
+    const IMAGE_TLS_DIRECTORY *tls = image_tls_directory(image, nt);
     return tls ? (uintptr_t)tls->AddressOfCallBacks : 0;
 }
 
@@ -226,7 +228,7 @@ void loader_image_tls_notify(uintptr_t base, DWORD reason, PVOID reserved)
 {
     const BYTE * image = (const BYTE *)base;
     const IMAGE_NT_HEADERS * nt = (const IMAGE_NT_HEADERS *)(image + ((const IMAGE_DOS_HEADER *)image)->e_lfanew);
-    PIMAGE_TLS_CALLBACK * callbacks = (PIMAGE_TLS_CALLBACK *)image_tls_callbacks(image_tls_directory(image, nt));
+    PIMAGE_TLS_CALLBACK * callbacks = (PIMAGE_TLS_CALLBACK *)image_tls_callbacks(image, nt);
     if (callbacks)
         for (size_t i = 0; callbacks[i]; ++i) callbacks[i]((PVOID)base, reason, reserved);
 }
@@ -611,7 +613,7 @@ static void image_pe_attach(uc_engine * owner, uc_win_info * info)
     const IMAGE_NT_HEADERS * nt = (const IMAGE_NT_HEADERS *)(image + ((const IMAGE_DOS_HEADER *)image)->e_lfanew);
     info->image_base = module;
     info->entry = nt->OptionalHeader.AddressOfEntryPoint ? module + nt->OptionalHeader.AddressOfEntryPoint : 0;
-    info->tls_callbacks = image_tls_callbacks(image_tls_directory(image, nt));
+    info->tls_callbacks = image_tls_callbacks(image, nt);
 
     bool dll = (nt->FileHeader.Characteristics & IMAGE_FILE_DLL) != 0;
     owner->win_image_kind = dll ? UC_WIN_IMAGE_PE_DLL : UC_WIN_IMAGE_PE_EXE;

@@ -508,18 +508,26 @@ static void memory_archive_write(HANDLE process, gaddr_t address, const void *bu
 ```c
 /* runtime/handler/memory_hook.c 的文件私有声明。 */
 static void alloc_commit(DWORD type, DWORD protect, gaddr_t base, uint64_t size);
+/* Win32 成功路径将请求覆盖范围换算为从实际返回基址起算的跨度，再提交。 */
+static void win32_alloc_commit(DWORD type, DWORD protect, const void *address,
+    const void *result, SIZE_T size);
 static void win32_protection_commit(const char *name, gaddr_t address, uint64_t size, DWORD protect,
     DWORD *previous);
 /* 原缓存刷新已经成功；按请求的实际映射类型发布范围或全清事件。
  * 内部查询失败沿 common。 */
 static void cache_flush_request(const void *address, SIZE_T size);
-/* memory_allocation.h：两种 ABI 以本机 NtQueryVirtualMemory 编译同一范围采集。 */
+/* memory_query_view.h 共源，依据实际映射类型选择全清或范围失效。
+ * query 由当前 ABI 提供已成功取得的页信息，实际失败由该调用帧处理。 */
+static inline bool memory_flush_entire(gaddr_t address, uint64_t size,
+    void (*query)(gaddr_t, MEMORY_BASIC_INFORMATION *));
+static void cache_flush_page(gaddr_t address, MEMORY_BASIC_INFORMATION *info);
+/* memory_allocation.h：两种 ABI 以本机 NtQueryVirtualMemory 查询当前进程的分配范围。 */
 typedef struct allocation_range {
     NTSTATUS status;
     gaddr_t base;
     uint64_t size;
 } allocation_range_t;
-static allocation_range_t memory_allocation_range(HANDLE process, gaddr_t address);
+static allocation_range_t memory_allocation_range(gaddr_t address);
 /* 本次 GUEST handler 帧查询同一 AllocationBase 的连续范围，保留线程错误值，无项目锁、非 VEH。
  * 零长度 release 和解除映射在原调用前取得结果；零长度 decommit 在原调用成功后查询。 */
 static allocation_range_t allocation_range(gaddr_t address);

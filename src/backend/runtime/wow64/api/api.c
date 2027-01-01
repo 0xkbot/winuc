@@ -46,25 +46,6 @@ static system_application_bounds_t native_application_bounds;
 static wow64_api_index_t ordinary;
 static wow64_api_index_t syscalls;
 /**
- * @brief 在排序后的 AMD64 签名表中按名称查找日志签名。
- * @param name ntdll 导出名称。
- * @return 进程期借用的 AMD64 签名，未命中时为空。
- */
-static const api_signature_t * signature_find(const char * name)
-{
-    size_t begin = 0, end = sigdb_x64_count;
-    while (begin < end) {
-        size_t middle = begin + (end - begin) / 2;
-        const api_signature_t * signature = sigdb_x64_table[middle];
-        int order = native_strcmp(name, signature->name);
-        if (order == 0) return signature;
-        if (order < 0) end = middle;
-        else begin = middle + 1;
-    }
-    return NULL;
-}
-
-/**
  * @brief 按键、handler、签名和名称排列同址导出，以保留实际干预及观察定义。
  * @param lhs 排序中的左侧 api_export_t。
  * @param rhs 排序中的右侧 api_export_t。
@@ -192,7 +173,7 @@ void wow64_amd64_api_init(void)
             .ordinal = exports.table->Base + exports.ordinals[i],
             .rva = rva,
             .target = (uintptr_t)target,
-            .signature = signature_find(name),
+            .signature = signature_find(sigdb_x64_table, sigdb_x64_count, name, native_strcmp),
         };
     }
     /* The real exported names still exist before ordinary address aliases merge. */
@@ -274,10 +255,9 @@ gaddr_t wow64_amd64_api_capture(const runtime_cpu_state_t *cpu, gaddr_t target,
     abi_source_t source = {cpu, cpu->gpr[4] + 0x28, syscall};
     const api_signature_t * signature = function->signature;
     gaddr_t result_address = 0;
-    if (signature && signature->ret.type && signature->ret.location->mode == API_ABI_INDIRECT)
-        value_fetch(&source, signature->ret.location, sizeof(result_address), (uint8_t *)&result_address);
-    uint8_t * arguments = NULL;
-    char * name = call_capture_data(function->name, &source, signature, wow64_call_x86_alloc, &arguments);
+    uint8_t *arguments = NULL;
+    char *name = call_capture_data(function->name, &source, signature,
+        wow64_call_x86_alloc, &arguments, &result_address);
     *observation = (wow64_call_observation_t){
         .name = (gaddr_t)(uintptr_t)name,
         .signature = (gaddr_t)(uintptr_t)signature,
@@ -306,28 +286,4 @@ char * wow64_amd64_api_format(const runtime_cpu_state_t * cpu, gaddr_t signature
     memcpy(line, text.data, size);
     wow64_amd64_free(text.data);
     return line;
-}
-
-/**
- * @brief 将借用的 UTF-16 文本转换为日志 UTF-8。
- * @param source 本次调用借用的 UTF-16 字符缓冲。
- * @param count 输入的 UTF-16 码元数。
- * @return AMD64 分配的 UTF-8 文本，由调用方用 wow64_amd64_free 释放。
- */
-char *wow64_amd64_api_format_wide(const wchar_t *source, uint64_t count)
-{
-    text_t text = {0};
-    put_text(&text, (gaddr_t)(uintptr_t)source, 2, count);
-    return text.data;
-}
-
-/**
- * @brief 在 AMD64 生成执行原 syscall 并回到原控制流的入口。
- * @param pc 原 syscall 指令 PC。
- * @param next_pc 原调用点后续指令 PC。
- * @param entry 调用者提供的机器码输出缓冲。
- */
-void wow64_amd64_api_syscall_write(gaddr_t pc, gaddr_t next_pc, uint8_t * entry)
-{
-    syscall_entry_write_amd64(pc, next_pc, entry);
 }

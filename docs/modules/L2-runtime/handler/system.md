@@ -24,14 +24,11 @@
 static VOID WINAPI system_get_info(LPSYSTEM_INFO info);
 static VOID WINAPI system_get_native_info(LPSYSTEM_INFO info);
 static BOOL WINAPI hook_kernel32_global_memory_status_ex(LPMEMORYSTATUSEX status);
-static BOOL WINAPI hook_kernel32_get_physically_installed_system_memory(PULONGLONG kilobytes);
-static BOOL WINAPI hook_kernel32_get_logical_processor_information(PSYSTEM_LOGICAL_PROCESSOR_INFORMATION buffer, PDWORD length);
-static BOOL WINAPI hook_kernel32_is_processor_feature_present(DWORD feature);
+static BOOL WINAPI system_installed_memory(PULONGLONG kilobytes);
+static BOOL WINAPI system_logical_processor_information(PSYSTEM_LOGICAL_PROCESSOR_INFORMATION buffer, PDWORD length);
+static BOOL WINAPI system_processor_feature_present(DWORD feature);
 static BOOL WINAPI hook_kernelbase_global_memory_status_ex(LPMEMORYSTATUSEX status);
-static BOOL WINAPI hook_kernelbase_get_physically_installed_system_memory(PULONGLONG kilobytes);
-static BOOL WINAPI hook_kernelbase_get_logical_processor_information(PSYSTEM_LOGICAL_PROCESSOR_INFORMATION buffer, PDWORD length);
 static BOOL WINAPI hook_kernelbase_get_logical_processor_information_ex(LOGICAL_PROCESSOR_RELATIONSHIP relation, PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX buffer, PDWORD length);
-static BOOL WINAPI hook_kernelbase_is_processor_feature_present(DWORD feature);
 /* 表内基本信息、调试信息和拓扑由画像生成，按length协商输出；表外信息类调用原目标。 */
 static NTSTATUS NTAPI hook_ntdll_nt_query_system_information(SYSTEM_INFORMATION_CLASS info_class, PVOID info, ULONG length, PULONG returned);
 static NTSTATUS NTAPI hook_ntdll_nt_query_system_information_ex(SYSTEM_INFORMATION_CLASS info_class, PVOID input, ULONG input_length, PVOID info, ULONG length, PULONG returned);
@@ -41,10 +38,7 @@ static DWORD WINAPI hook_kernel32_get_active_processor_count(WORD group);
 static DWORD WINAPI hook_kernelbase_get_active_processor_count(WORD group);
 static DWORD WINAPI hook_kernel32_get_maximum_processor_count(WORD group);
 static DWORD WINAPI hook_kernelbase_get_maximum_processor_count(WORD group);
-static WORD WINAPI hook_kernel32_get_active_processor_group_count(void);
-static WORD WINAPI hook_kernelbase_get_active_processor_group_count(void);
-static WORD WINAPI hook_kernel32_get_maximum_processor_group_count(void);
-static WORD WINAPI hook_kernelbase_get_maximum_processor_group_count(void);
+static WORD WINAPI system_processor_group_count(void);
 static BOOL WINAPI system_cpu_set_information(SYSTEM_CPU_SET_INFORMATION *information,
     ULONG length, PULONG returned, HANDLE process, ULONG flags);
 static VOID WINAPI hook_kernel32_global_memory_status(LPMEMORYSTATUS status);
@@ -251,7 +245,7 @@ flowchart TD
     BOUNDS -.-> LOCAL
     LOCAL --> OUTPUT["按本接口缓冲、长度与错误约定输出<br/>返回原调用方"]
     TOPO --> OUTPUT
-    FEATURE["hook_kernel32_is_processor_feature_present"] --> CPUID["hardware_processor_feature<br/>所需 CPUID 在本次 GUEST 帧普通查询"]
+    FEATURE["system_processor_feature_present"] --> CPUID["hardware_processor_feature<br/>所需 CPUID 在本次 GUEST 帧普通查询"]
     CPUID --> OUTPUT
 ```
 

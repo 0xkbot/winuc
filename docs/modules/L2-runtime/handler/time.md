@@ -78,6 +78,10 @@ static NTSTATUS NTAPI hook_ntdll_nt_query_system_time(PLARGE_INTEGER system_time
 /* 原调用成功后改写counter；frequency保持系统返回的真实频率。 */
 static NTSTATUS NTAPI hook_ntdll_nt_query_performance_counter(PLARGE_INTEGER counter, PLARGE_INTEGER frequency);
 static BOOL NTAPI hook_ntdll_rtl_query_performance_counter(PLARGE_INTEGER counter);
+/* 真实 CRT 返回后共用成功判定、值改写和日志。 */
+static __time32_t time32_result(__time32_t result, __time32_t *out);
+static __time64_t time64_result(__time64_t result, __time64_t *out);
+static clock_t clock_result(clock_t result);
 static __time32_t __cdecl hook_ucrtbase_time32(__time32_t *out);
 static __time64_t __cdecl hook_ucrtbase_time64(__time64_t *out);
 static clock_t __cdecl hook_ucrtbase_clock(void);

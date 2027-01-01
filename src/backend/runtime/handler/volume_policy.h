@@ -64,6 +64,14 @@ static NTSTATUS volume_write_information(PIO_STATUS_BLOCK status, PVOID output, 
     return result;
 }
 
+/* Geometry is shared by the Win32 and NT result layouts. */
+static void volume_cluster_counts(uint64_t *total, uint64_t *available)
+{
+    uint64_t unit = (uint64_t)hardware_profile.disk_bytes_per_sector * hardware_profile.disk_sectors_per_cluster;
+    *total = hardware_profile.disk_bytes / unit;
+    *available = hardware_profile.free_disk_bytes / unit;
+}
+
 /**
  * @brief 交付固定的卷容量、完整容量或扇区信息，其余类别交给 Windows。
  * @param file 待查询卷的文件句柄。
@@ -78,21 +86,24 @@ static NTSTATUS NTAPI hook_ntdll_nt_query_volume_information_file(HANDLE file,
 {
     ULONG bytes = hardware_profile.disk_bytes_per_sector;
     ULONG sectors = hardware_profile.disk_sectors_per_cluster;
-    uint64_t unit = (uint64_t)bytes * sectors;
 
     switch ((ULONG)info_class) {
     case 3: {
         volume_size_t value = {0};
-        value.total.QuadPart = hardware_profile.disk_bytes / unit;
-        value.available.QuadPart = hardware_profile.free_disk_bytes / unit;
+        uint64_t total = 0, available = 0;
+        volume_cluster_counts(&total, &available);
+        value.total.QuadPart = total;
+        value.available.QuadPart = available;
         value.sectors = sectors;
         value.bytes = bytes;
         return volume_write_information(status, output, length, info_class, &value, sizeof(value));
     }
     case 7: {
         volume_full_size_t value = {0};
-        value.total.QuadPart = hardware_profile.disk_bytes / unit;
-        value.available.QuadPart = value.caller_available.QuadPart = hardware_profile.free_disk_bytes / unit;
+        uint64_t total = 0, available = 0;
+        volume_cluster_counts(&total, &available);
+        value.total.QuadPart = total;
+        value.available.QuadPart = value.caller_available.QuadPart = available;
         value.sectors = sectors;
         value.bytes = bytes;
         return volume_write_information(status, output, length, info_class, &value, sizeof(value));

@@ -23,6 +23,8 @@ WinUc 的访存消费 Windows 的实际页面状态与 region 的样本执行权
 
 ```c
 NTSTATUS memory_query_information(gaddr_t address, MEMORY_BASIC_INFORMATION64 *result);
+/* memory.h 共源，把成功查询取得的本机 SDK 字段交付为完整宽度。 */
+static inline MEMORY_BASIC_INFORMATION64 memory_information_widen(const MEMORY_BASIC_INFORMATION *info);
 /* 已知的内部页面查询失败在此记录并终止。 */
 void memory_require_query(NTSTATUS status);
 void memory_read(gaddr_t address, void *bytes, uint64_t size);
@@ -110,8 +112,6 @@ static void script_reservation_add(uc_engine * owner, gaddr_t base, uint64_t siz
 /* HOST/GUEST 归属查询；address/end 为本次范围，命中时 next 给出本 owner 已保留段的推进边界，输出不延长记录寿命。 */
 static bool script_reservation_segment(uc_engine * owner, gaddr_t address,
                                        gaddr_t end, gaddr_t * next);
-/* HOST/GUEST、无项目锁；查询 page 至 end 的实际映射区段，返回推进末尾并输出保护，不取得映射引用。 */
-static uint64_t mapped_segment(gaddr_t page, gaddr_t end, DWORD * protection);
 ```
 
 ### 变更完成的共源实现

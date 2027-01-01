@@ -76,19 +76,20 @@ static inline const BYTE *pe_export_direct(const pe_exports_t *exports, DWORD rv
 
 /**
  * @brief 按精确名称寻找直接导出，可在 AMD64 ntdll 绑定系统或 CRT 入口前调用。
- * @param exports 待查找的导出表视图。
+ * @param image 借用的已映射 PE。
  * @param name 以 NUL 结尾的目标导出名，按字节区分大小写。
  * @return 借用到映像卸载的导出地址，无匹配的直接导出时返回 NULL。
  */
-static inline const BYTE *pe_export_find_direct(const pe_exports_t *exports, const char *name)
+static inline const BYTE *pe_export_find_direct(const BYTE *image, const char *name)
 {
-    if (exports->table == NULL) return NULL;
-    for (DWORD i = 0; i < exports->table->NumberOfNames; ++i) {
-        const char *candidate = pe_export_name(exports, i);
+    pe_exports_t exports = pe_exports_open(image);
+    if (exports.table == NULL) return NULL;
+    for (DWORD i = 0; i < exports.table->NumberOfNames; ++i) {
+        const char *candidate = pe_export_name(&exports, i);
         const char *requested = name;
         while (*candidate == *requested) {
             if (*candidate == '\0')
-                return pe_export_direct(exports, exports->functions[exports->ordinals[i]]);
+                return pe_export_direct(&exports, exports.functions[exports.ordinals[i]]);
             ++candidate;
             ++requested;
         }

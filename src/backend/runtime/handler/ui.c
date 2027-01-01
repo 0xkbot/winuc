@@ -169,6 +169,9 @@ static void dialog_confirm_init(const ui_dialog_entry_t *entry, HWND window)
  * @param parameter 原消息 LPARAM。
  * @return 原回调的实际结果，原回调为空时返回 FALSE。
  */
+#if !defined(_WIN64)
+static
+#endif
 INT_PTR WINAPI ui_dialog_dispatch(const ui_dialog_entry_t *entry, HWND window, UINT message,
     WPARAM command, LPARAM parameter)
 {
