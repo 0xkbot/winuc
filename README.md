@@ -35,7 +35,7 @@ WinUc 在同一进程和线程上衔接 Unicorn 仿真与 Windows/Wine 原生执
 | Windows 10/11 x64 或项目固定的 Wine x64 | x64 Windows Python、x64 WinUc wheel、x64 目标 |
 | Windows WoW64 或项目固定的 Wine 新 WoW64 | x86 Windows Python、x86 WinUc wheel、x86 目标 |
 
-公开仓库提供文档。运行示例需要已有的 WinUc wheel 和同位数的 `python-host.exe`。包名和导入名均为 `unicorn`，wheel 内含对应位数的后端 DLL。安装和宿主准备步骤见 [Windows 安装](docs/guide.md#windows-安装) · [Wine 构建与运行](docs/guide.md#wine-构建与运行)。
+本仓库包含 WinUc 源码和文档。运行示例需要 WinUc wheel 和同位数的 `python-host.exe`。包名和导入名均为 `unicorn`，wheel 内含对应位数的后端 DLL。构建、安装和宿主准备步骤见 [构建 DLL 与 Python wheel](docs/guide.md#构建-dll-与-python-wheel) · [Windows 安装](docs/guide.md#windows-安装) · [Wine 构建与运行](docs/guide.md#wine-构建与运行)。
 
 ### 运行第一个函数
 
